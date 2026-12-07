@@ -526,10 +526,14 @@ async function reconcileRecoveryDebt(
             alert: `check recovery owed: trigger re-arm retry failed (${detail}) — it will be retried`,
             nextAttemptMs: retryAt(),
             nowMs: now(),
-          });
+          }).catch(() => false);
+          // The ACTION debt survives: a pass without a persisted retry outcome
+          // must never fall through to a Check resolution or mint.
+          continue;
         }
-        // Fall through: this pass still owes the user a Check even when the
-        // retry merely coalesced with an existing action.
+        // Fall through only after the retry outcome is durably recorded: this
+        // pass still owes the user a Check when the retry coalesced with an
+        // existing action.
       }
 
       // Discharge is proven by THIS debt's own Check, never by "some Check is
