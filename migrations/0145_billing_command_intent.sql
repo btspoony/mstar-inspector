@@ -1,0 +1,19 @@
+-- 0145_billing_command_intent.sql — the client-owned identity of a command.
+--
+-- `billing_gateway_commands.command_id` is minted by the server, so it cannot
+-- express a browser retry: after a LOST response the client never learned an id
+-- and would mint a second financial command on retry. The client therefore owns
+-- an intent key, and the row is claimed under an id derived from
+-- `(kind, intent_key)` — the existing PRIMARY KEY becomes the atomic claim, so
+-- two simultaneous submissions collide in SQLite instead of in route logic.
+--
+-- `request_hash` is the hex SHA-256 of the CLIENT payload (not of the outbound
+-- command, which carries a server-resolved catalog snapshot). It is what makes
+-- the claim honest: resubmitting the same key with the same payload replays the
+-- recorded response, while a different payload under that key is a conflict
+-- rather than a second command.
+--
+-- Nullable on purpose: rows written before this column existed were keyed by a
+-- random UUID, so they can never collide with a derived claim and need no
+-- backfill. Every new claim sets it.
+ALTER TABLE billing_gateway_commands ADD COLUMN request_hash TEXT;

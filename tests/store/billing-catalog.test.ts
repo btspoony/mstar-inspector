@@ -3,6 +3,8 @@ import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   INITIAL_SNAPSHOT_CLOCK_SKEW_MS,
   ensureBillingCatalogSnapshot,
+  quoteBillingCatalog,
+  quoteBillingPlan,
 } from "../../src/store/billing-catalog";
 import { resolveQuotaProfile } from "../../src/store/quota-store";
 
@@ -459,5 +461,51 @@ describe("a historical period resolves its own snapshot, never today's terms", (
     ).rejects.toThrow(/no snapshot covering plan 'free'/);
     // A refused historical resolution writes no row.
     expect(catalogRows(database)).toHaveLength(1);
+  });
+});
+
+describe("the sale boundary never freezes an unpriced plan", () => {
+  test("an unpriced plan is not quoted and writes no snapshot", async () => {
+    const database = db();
+    // Pro ships unpriced; Free is priced at 0.
+    const quotes = await quoteBillingCatalog(database, AT, NOW);
+
+    expect(quotes.map((quote) => quote.planId)).toEqual(["free"]);
+    expect(catalogRows(database).map((row) => row.id)).toEqual([`free:${AT}`]);
+    expect(await quoteBillingPlan(database, "pro", AT, NOW)).toBeNull();
+    expect(catalogRows(database)).toHaveLength(1);
+  });
+
+  test("the plan row stays editable, so pricing it later quotes normally", async () => {
+    const database = db();
+    await quoteBillingCatalog(database, AT, NOW);
+
+    // A freeze here would abort: the plan is still mutable because the read
+    // wrote no snapshot for it.
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run();
+
+    const quotes = await quoteBillingCatalog(database, AT, NOW);
+    expect(quotes.map((quote) => quote.planId)).toEqual(["free", "pro"]);
+    expect(quotes.find((quote) => quote.planId === "pro")?.catalogVersion.priceCents).toBe(2900);
+    expect((await quoteBillingPlan(database, "pro", AT, NOW))?.priceCents).toBe(2900);
+  });
+
+  test("an unknown plan and the operator-only tier are never quoted", async () => {
+    const database = db();
+
+    expect(await quoteBillingPlan(database, "nope", AT, NOW)).toBeNull();
+    // `unlimited` has NULL seats: not a sold plan, and not a snapshot either.
+    expect(await quoteBillingPlan(database, "unlimited", AT, NOW)).toBeNull();
+    expect(catalogRows(database)).toHaveLength(0);
+  });
+
+  test("the event path still resolves an unpriced plan's snapshot for a paid event", async () => {
+    const database = db();
+    // `ensureBillingCatalogSnapshot` is the event path's resolver as well, and a
+    // paid event must be recorded even when its plan has no price yet.
+    const snapshot = await ensureBillingCatalogSnapshot(database, "pro", AT, NOW);
+
+    expect(snapshot.planId).toBe("pro");
+    expect(snapshot.priceCents).toBeNull();
   });
 });

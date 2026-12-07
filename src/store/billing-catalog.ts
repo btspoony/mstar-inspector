@@ -347,3 +347,75 @@ export async function ensureBillingCatalogSnapshot(
   if (sameQuotaTerms(covering, quota)) return catalogVersion(covering);
   return insertSnapshot(db, planId, instant, { ...frozenPlanTerms(covering), ...quota }, nowIso);
 }
+
+/** One plan as the tenant catalog quotes it: its name plus its frozen terms. */
+export type BillingCatalogQuote = {
+  planId: string;
+  name: string;
+  catalogVersion: BillingCatalogVersion;
+};
+
+/**
+ * The sold plans, each quoted from its snapshot at `at`.
+ *
+ * This is the SALE boundary, so it is where the unpriced-plan rule belongs:
+ * `ensureBillingCatalogSnapshot` is also the event path's resolver, and a paid
+ * event must still be recorded even when its plan has no price yet. Here the
+ * question is different — can this plan be sold right now? — and the answer is
+ * no while its price is unconfigured.
+ *
+ * The first snapshot is immutable and freezes the `plans` row, so quoting an
+ * unpriced plan would make its later price configuration impossible to freeze
+ * (Phase 1 ships no plan editor). An unpriced plan is therefore reported as
+ * `null` WITHOUT writing a snapshot, and a plan priced later quotes normally.
+ *
+ * A plan with no sold seat cap (the operator-only tier) is not a catalog plan
+ * at all, so both refusals are the query's own predicates: this function never
+ * reads an unquotable plan, and therefore never freezes one.
+ */
+export async function quoteBillingCatalog(
+  db: D1Like,
+  at: string,
+  now: Date = new Date(),
+): Promise<BillingCatalogQuote[]> {
+  const rows = await db
+    .prepare(
+      `SELECT id, name FROM plans
+        WHERE included_members IS NOT NULL AND monthly_price_cents IS NOT NULL
+        ORDER BY id`,
+    )
+    .all<{ id: string; name: string }>();
+  const quotes: BillingCatalogQuote[] = [];
+  for (const row of rows.results) {
+    quotes.push({
+      planId: row.id,
+      name: row.name,
+      catalogVersion: await ensureBillingCatalogSnapshot(db, row.id, at, now),
+    });
+  }
+  return quotes;
+}
+
+/**
+ * The one plan a checkout may start, or `null` when it cannot be sold.
+ *
+ * `null` covers an unknown id, the operator-only tier, and a plan whose price
+ * is unconfigured — and in every case nothing is written, so the price can still
+ * be configured afterwards and the next quote succeeds.
+ */
+export async function quoteBillingPlan(
+  db: D1Like,
+  planId: string,
+  at: string,
+  now: Date = new Date(),
+): Promise<BillingCatalogVersion | null> {
+  const sellable = await db
+    .prepare(
+      `SELECT 1 AS sellable FROM plans
+        WHERE id = ?1 AND included_members IS NOT NULL AND monthly_price_cents IS NOT NULL`,
+    )
+    .bind(planId)
+    .first<{ sellable: number }>();
+  if (sellable === null) return null;
+  return ensureBillingCatalogSnapshot(db, planId, at, now);
+}

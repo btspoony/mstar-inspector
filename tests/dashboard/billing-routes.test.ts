@@ -226,6 +226,27 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     expect(JSON.stringify(body)).not.toContain("unlimited");
   });
 
+  test("an unpriced plan is omitted and never frozen, and prices once configured", async () => {
+    const db = fixture();
+    // Pro ships with no configured price (migrations/0031_plans_usage.sql).
+    const before = (await (await call(db, "/ws-acme/api/billing/catalog", { login: "frank" })).json()) as {
+      plans: Array<{ id: string }>;
+    };
+    expect(before.plans.map((plan) => plan.id)).toEqual(["free"]);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions").get()).toEqual({ n: 1 });
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro'").get(),
+    ).toEqual({ n: 0 });
+
+    // The read did not freeze Pro, so the operator can still price it.
+    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    const after = (await (await call(db, "/ws-acme/api/billing/catalog", { login: "frank" })).json()) as {
+      plans: Array<{ id: string; priceCents: number | null }>;
+    };
+    expect(after.plans.map((plan) => plan.id)).toEqual(["free", "pro"]);
+    expect(after.plans.find((plan) => plan.id === "pro")?.priceCents).toBe(2900);
+  });
+
   test("self-hosted answers the tenant 404", async () => {
     const db = fixture();
     const res = await call(db, "/ws-acme/api/billing/catalog", {
@@ -236,32 +257,50 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
   });
 });
 
+const INTENT = "intent-portal-0001";
+
+/** The claim's payload digest, so a fixture row carries the real hash. */
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function commandEnv(): Partial<Env> {
+  return { BILLING_GATEWAY_URL: GATEWAY_URL, BILLING_GATEWAY_SECRET: GATEWAY_SECRET };
+}
+
+/** One command POST; the intent key defaults to a stable per-test value. */
+async function post(
+  db: TestD1,
+  path: string,
+  body: Record<string, unknown>,
+  options: { login?: string; env?: Partial<Env> } = {},
+): Promise<Response> {
+  return call(db, `/ws-acme/api/billing/subscription/${path}`, {
+    login: options.login ?? "dana",
+    method: "POST",
+    body,
+    env: options.env ?? commandEnv(),
+  });
+}
+
 describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
   test("an owner and an admin may run a command; a member may not", async () => {
     const db = fixture();
     const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
     stubGateway(seen);
-    const env = { BILLING_GATEWAY_URL: GATEWAY_URL, BILLING_GATEWAY_SECRET: GATEWAY_SECRET };
 
     for (const login of ["dana", "aidan"]) {
-      const res = await call(db, "/ws-acme/api/billing/subscription/portal", {
-        login,
-        method: "POST",
-        body: {},
-        env,
-      });
+      const res = await post(db, "portal", { intentKey: `${INTENT}-${login}` }, { login });
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ url: "https://gateway.example.com/session/1" });
     }
 
-    const refused = await call(db, "/ws-acme/api/billing/subscription/portal", {
-      login: "frank",
-      method: "POST",
-      body: {},
-      env,
-    });
+    const refused = await post(db, "portal", { intentKey: `${INTENT}-frank` }, { login: "frank" });
     expect(refused.status).toBe(403);
+    // The refused member never reached the gateway or the journal.
     expect(seen).toHaveLength(2);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_gateway_commands").get()).toEqual({ n: 2 });
   });
 
   test("checkout pins the server's snapshot and never a client price", async () => {
@@ -270,12 +309,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     stubGateway(seen);
     seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
 
-    const res = await call(db, "/ws-acme/api/billing/subscription/checkout", {
-      login: "dana",
-      method: "POST",
-      body: { planId: "pro", priceCents: 1, catalogVersionId: "forged" },
-      env: { BILLING_GATEWAY_URL: GATEWAY_URL, BILLING_GATEWAY_SECRET: GATEWAY_SECRET },
-    });
+    const res = await post(db, "checkout", { planId: "pro", intentKey: INTENT, priceCents: 1, catalogVersionId: "forged" });
     expect(res.status).toBe(200);
 
     expect(seen).toHaveLength(1);
@@ -285,54 +319,77 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     expect(seen[0]!.signature).toMatch(/^[0-9a-f]{64}$/);
 
     const stored = db.raw
-      .query("SELECT kind, request, status, response FROM billing_gateway_commands")
-      .all() as Array<{ kind: string; request: string; status: string; response: string }>;
+      .query("SELECT command_id, kind, request, status, response FROM billing_gateway_commands")
+      .all() as Array<{
+      command_id: string;
+      kind: string;
+      request: string;
+      status: string;
+      response: string;
+    }>;
     expect(stored).toHaveLength(1);
+    expect(stored[0]!.command_id).toBe(`ws-acme:subscription.checkout:${INTENT}`);
     expect(stored[0]!.kind).toBe("subscription.checkout");
     expect(stored[0]!.status).toBe("sent");
-    expect(JSON.parse(stored[0]!.request)).toEqual({ kind: "subscription.checkout", planId: "pro", catalogVersionId: command.catalogVersionId });
+    expect(JSON.parse(stored[0]!.request)).toEqual({
+      kind: "subscription.checkout",
+      planId: "pro",
+      catalogVersionId: command.catalogVersionId,
+    });
     expect(JSON.parse(stored[0]!.response)).toEqual({ url: "https://gateway.example.com/session/1" });
+  });
+
+  test("a command without a valid intent key is refused before any work", async () => {
+    const db = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+
+    for (const body of [{}, { intentKey: "short" }, { intentKey: 42 }, { intentKey: "has spaces here" }]) {
+      expect((await post(db, "portal", body)).status).toBe(400);
+    }
+    expect(seen).toHaveLength(0);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_gateway_commands").get()).toEqual({ n: 0 });
   });
 
   test("an unknown or non-sold plan is refused before any gateway call", async () => {
     const db = fixture();
     const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
     stubGateway(seen);
-    const env = { BILLING_GATEWAY_URL: GATEWAY_URL, BILLING_GATEWAY_SECRET: GATEWAY_SECRET };
 
     for (const planId of ["nope", "unlimited"]) {
-      const res = await call(db, "/ws-acme/api/billing/subscription/checkout", {
-        login: "dana",
-        method: "POST",
-        body: { planId },
-        env,
-      });
-      expect(res.status).toBe(404);
+      const res = await post(db, "checkout", { planId, intentKey: `${INTENT}-${planId}` });
+      expect(res.status).toBe(409);
     }
     expect(seen).toHaveLength(0);
+  });
+
+  test("checkout of an unpriced plan writes no snapshot and succeeds once priced", async () => {
+    const db = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+
+    const refused = await post(db, "checkout", { planId: "pro", intentKey: INTENT });
+    expect(refused.status).toBe(409);
+    expect(seen).toHaveLength(0);
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro'").get(),
+    ).toEqual({ n: 0 });
+
+    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    const res = await post(db, "checkout", { planId: "pro", intentKey: INTENT });
+    expect(res.status).toBe(200);
+    expect(seen).toHaveLength(1);
   });
 
   test("cancel requires atPeriodEnd and changes no local subscription state", async () => {
     const db = fixture();
     const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
     stubGateway(seen);
-    const env = { BILLING_GATEWAY_URL: GATEWAY_URL, BILLING_GATEWAY_SECRET: GATEWAY_SECRET };
 
-    const refused = await call(db, "/ws-acme/api/billing/subscription/cancel", {
-      login: "dana",
-      method: "POST",
-      body: {},
-      env,
-    });
-    expect(refused.status).toBe(400);
+    expect((await post(db, "cancel", { intentKey: INTENT })).status).toBe(400);
     expect(seen).toHaveLength(0);
 
-    const res = await call(db, "/ws-acme/api/billing/subscription/cancel", {
-      login: "dana",
-      method: "POST",
-      body: { atPeriodEnd: true },
-      env,
-    });
+    const res = await post(db, "cancel", { atPeriodEnd: true, intentKey: INTENT });
     expect(res.status).toBe(200);
     expect(seen[0]!.body.command).toEqual({ kind: "subscription.cancel", atPeriodEnd: true });
 
@@ -342,58 +399,130 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     expect(subscription).toEqual({ status: "active", cancel_at_period_end: 0 });
   });
 
-  test("a retried command reuses its commandId; a new intent after success does not", async () => {
+  test("a retry after a lost successful response returns the recorded url and sends once", async () => {
     const db = fixture();
     const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
     stubGateway(seen);
-    const env = { BILLING_GATEWAY_URL: GATEWAY_URL, BILLING_GATEWAY_SECRET: GATEWAY_SECRET };
 
-    const first = (await (
-      await call(db, "/ws-acme/api/billing/subscription/portal", {
-        login: "dana",
-        method: "POST",
-        body: {},
-        env,
-      })
-    ).json()) as { commandId: string; url: string };
+    const first = (await (await post(db, "portal", { intentKey: INTENT })).json()) as {
+      commandId: string;
+      url: string;
+    };
     expect(first.url).toBe("https://gateway.example.com/session/1");
 
-    // A failed send leaves the row pending/failed, so its identity is reusable.
-    seed(db, "UPDATE billing_gateway_commands SET status = 'failed' WHERE command_id = ?", first.commandId);
+    // The browser never received that answer; the same intent arrives again.
+    const retry = await post(db, "portal", { intentKey: INTENT });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(first);
 
-    const retry = (await (
-      await call(db, "/ws-acme/api/billing/subscription/portal", {
-        login: "dana",
-        method: "POST",
-        body: {},
-        env,
-      })
-    ).json()) as { commandId: string; url: string };
-    expect(retry.commandId).toBe(first.commandId);
+    // Exactly one send, one journal row, still `sent`.
+    expect(seen).toHaveLength(1);
+    const stored = db.raw
+      .query("SELECT command_id, status FROM billing_gateway_commands")
+      .all() as Array<{ command_id: string; status: string }>;
+    expect(stored).toEqual([{ command_id: `ws-acme:subscription.portal:${INTENT}`, status: "sent" }]);
+  });
+
+  test("a different payload under the same intent key is a conflict, not a second command", async () => {
+    const db = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+
+    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    seed(db, "UPDATE plans SET monthly_price_cents = 900 WHERE id = 'free'");
+    expect((await post(db, "checkout", { planId: "pro", intentKey: INTENT })).status).toBe(200);
+
+    // Same action and key, different plan: a second financial command, refused.
+    const conflict = await post(db, "checkout", { planId: "free", intentKey: INTENT });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error: "billing_intent_conflict" });
+    expect(seen).toHaveLength(1);
+    expect((await post(db, "cancel", { atPeriodEnd: true, intentKey: INTENT })).status).toBe(200);
+  });
+
+  test("the intent key is scoped to the authenticated workspace", async () => {
+    const db = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+
+    // The same key names a different intent in another tenant.
+    expect((await post(db, "portal", { intentKey: INTENT })).status).toBe(200);
+    const other = await call(db, "/ws-other/api/billing/subscription/portal", {
+      login: "olga",
+      method: "POST",
+      body: { intentKey: INTENT },
+      env: commandEnv(),
+    });
+    expect(other.status).toBe(200);
     expect(seen).toHaveLength(2);
-    expect((seen[1]!.body as { commandId: string }).commandId).toBe(first.commandId);
-
-    // The retry recorded success again; the next click is a fresh intent.
-    const fresh = (await (
-      await call(db, "/ws-acme/api/billing/subscription/portal", {
-        login: "dana",
-        method: "POST",
-        body: {},
-        env,
-      })
-    ).json()) as { commandId: string };
-    expect(fresh.commandId).not.toBe(first.commandId);
     expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_gateway_commands").get()).toEqual({ n: 2 });
+  });
+
+  test("a new action after a successful one uses a new key and sends again", async () => {
+    const db = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+
+    expect((await post(db, "portal", { intentKey: `${INTENT}-a` })).status).toBe(200);
+    expect((await post(db, "portal", { intentKey: `${INTENT}-b` })).status).toBe(200);
+    expect(seen).toHaveLength(2);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_gateway_commands").get()).toEqual({ n: 2 });
+  });
+
+  test("a failed command is reclaimed by the same key and sends once more", async () => {
+    const db = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    globalThis.fetch = (async () => new Response("nope", { status: 500 })) as unknown as typeof fetch;
+
+    const failed = await post(db, "portal", { intentKey: INTENT });
+    expect(failed.status).toBe(502);
+    expect(db.raw.query("SELECT status FROM billing_gateway_commands").get()).toEqual({ status: "failed" });
+
+    stubGateway(seen);
+    const retry = await post(db, "portal", { intentKey: INTENT });
+    expect(retry.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(db.raw.query("SELECT status FROM billing_gateway_commands").get()).toEqual({ status: "sent" });
+  });
+
+  test("an in-flight claim answers in-progress instead of sending a second command", async () => {
+    const db = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+
+    // Another request holds the claim and has not recorded an answer yet.
+    seed(
+      db,
+      `INSERT INTO billing_gateway_commands
+         (command_id, workspace_id, kind, request_hash, request, status, response, created_at, updated_at)
+       VALUES (?, 'ws-acme', 'subscription.portal', ?, '{"kind":"subscription.portal"}', 'pending', NULL, ?, ?)`,
+      `ws-acme:subscription.portal:${INTENT}`,
+      await sha256Hex(JSON.stringify({})),
+      TS,
+      TS,
+    );
+
+    const res = await post(db, "portal", { intentKey: INTENT });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "billing_command_in_progress" });
+    expect(seen).toHaveLength(0);
   });
 
   test("an unconfigured gateway refuses without persisting a command", async () => {
     const db = fixture();
     seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
     for (const path of ["portal", "checkout", "cancel"]) {
+      const body =
+        path === "checkout"
+          ? { planId: "pro", intentKey: INTENT }
+          : path === "cancel"
+            ? { atPeriodEnd: true, intentKey: INTENT }
+            : { intentKey: INTENT };
       const res = await call(db, `/ws-acme/api/billing/subscription/${path}`, {
         login: "dana",
         method: "POST",
-        body: path === "checkout" ? { planId: "pro" } : path === "cancel" ? { atPeriodEnd: true } : {},
+        body,
       });
       expect(res.status).toBe(503);
     }
@@ -409,10 +538,16 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     }) as unknown as typeof fetch;
 
     for (const path of ["portal", "checkout", "cancel"]) {
+      const body =
+        path === "checkout"
+          ? { planId: "pro", intentKey: INTENT }
+          : path === "cancel"
+            ? { atPeriodEnd: true, intentKey: INTENT }
+            : { intentKey: INTENT };
       const res = await call(db, `/ws-acme/api/billing/subscription/${path}`, {
         login: "dana",
         method: "POST",
-        body: path === "checkout" ? { planId: "pro" } : path === "cancel" ? { atPeriodEnd: true } : {},
+        body,
         env: {
           DEPLOYMENT_MODE: "self-hosted",
           BILLING_GATEWAY_URL: GATEWAY_URL,
@@ -425,6 +560,47 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_gateway_commands").get()).toEqual({ n: 0 });
   });
 
+  test("two simultaneous identical submissions send once and answer the same url", async () => {
+    const db = fixture();
+    let sends = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      sends += 1;
+      const commandId = (JSON.parse(String(init?.body)) as { commandId: string }).commandId;
+      // Hold the first send open so both requests are provably in flight.
+      await gate;
+      return new Response(
+        JSON.stringify({ commandId, url: "https://gateway.example.com/session/1" }),
+        { headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const first = post(db, "portal", { intentKey: INTENT });
+    const second = post(db, "portal", { intentKey: INTENT });
+    release();
+    const [a, b] = await Promise.all([first, second]);
+
+    // One claim, one send: the loser answers from the in-flight claim.
+    expect(sends).toBe(1);
+    const bodies = await Promise.all([a.json(), b.json()]);
+    const accepted = [a.status, b.status].filter((status) => status === 200);
+    expect(accepted).toHaveLength(1);
+    expect(bodies.some((body) => (body as { url?: string }).url === "https://gateway.example.com/session/1")).toBe(
+      true,
+    );
+    expect(bodies.some((body) => (body as { error?: string }).error === "billing_command_in_progress")).toBe(true);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_gateway_commands").get()).toEqual({ n: 1 });
+
+    // The loser's retry, after the winner landed, converges on that answer.
+    const after = await post(db, "portal", { intentKey: INTENT });
+    expect(after.status).toBe(200);
+    expect(await after.json()).toMatchObject({ url: "https://gateway.example.com/session/1" });
+    expect(sends).toBe(1);
+  });
+
   test("a gateway failure is reported and leaves the command failed, not sent", async () => {
     const db = fixture();
     globalThis.fetch = (async () =>
@@ -433,18 +609,14 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
         headers: { "content-type": "application/json" },
       })) as unknown as typeof fetch;
 
-    const res = await call(db, "/ws-acme/api/billing/subscription/portal", {
-      login: "dana",
-      method: "POST",
-      body: {},
-      env: { BILLING_GATEWAY_URL: GATEWAY_URL, BILLING_GATEWAY_SECRET: GATEWAY_SECRET },
-    });
+    const res = await post(db, "portal", { intentKey: INTENT });
     expect(res.status).toBe(502);
 
     const stored = db.raw
-      .query("SELECT status, response FROM billing_gateway_commands")
-      .all() as Array<{ status: string; response: string }>;
+      .query("SELECT command_id, status, response FROM billing_gateway_commands")
+      .all() as Array<{ command_id: string; status: string; response: string }>;
     expect(stored).toHaveLength(1);
+    expect(stored[0]!.command_id).toBe(`ws-acme:subscription.portal:${INTENT}`);
     expect(stored[0]!.status).toBe("failed");
     expect(JSON.parse(stored[0]!.response)).toEqual({ code: "unavailable", status: 500 });
   });
