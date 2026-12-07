@@ -6589,6 +6589,54 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(debtRow(db).resolved_ms).not.toBeNull();
   });
 
+  test("a throwing store-fault retry keeps the action debt and never resolves through an active Check", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    // Keep the faithful lane off this row so only the debt lane can touch it.
+    db.raw.prepare("UPDATE review_checks SET next_attempt_ms = ? WHERE id = ?").run(T0 + 10_000_000, attempt.identity.attemptId);
+    seedDebt(db, "comment:9001", {
+      cause: "store-fault",
+      checkAttemptId: attempt.identity.attemptId,
+    });
+    await run(withFailingReads(db, /review_publication_trigger_actions/), {
+      now: () => T0,
+      credentials: maybeCreate(db),
+    });
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.cause).toBe("store-fault");
+    expect(debt.attempts).toBe(1);
+    expect(debt.alert).toContain("retry failed");
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.terminal_ms).toBeNull();
+    expect(rows[0]!.publication_id).toBe("pub-owed");
+  });
+
+  test("a throwing store-fault retry never mints the owed Check", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db, "comment:9001", { cause: "store-fault" });
+    await run(withFailingReads(db, /review_publication_trigger_actions/), {
+      now: () => T0,
+      credentials: maybeCreate(db),
+    });
+    expect(checkRowsForHead(db)).toHaveLength(0);
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.cause).toBe("store-fault");
+    expect(debt.attempts).toBe(1);
+    expect(debt.alert).toContain("retry failed");
+  });
+
   test("an unavailable credential keeps the debt due and never creates a second Check", async () => {
     const db = seededDb();
     seedPublicationWithoutProof(db);
