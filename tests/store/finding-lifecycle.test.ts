@@ -16,12 +16,18 @@ import {
   markPublicationAdoptionCandidate,
   markPublicationFailed,
   markPublicationUnknown,
+  PHASE_PREPARED_DISPATCH_EVIDENCE,
+  PUBLICATION_ABSENCE_MAX_AGE_MS,
+  claimPublicationRepublish,
+  publicationDispatchFact,
   publicationEvidenceOf,
   PUBLICATION_LEASE_MS,
   PUBLICATION_MAX_BYTES,
   readPublication,
   readPublicationProof,
   rearmPublicationFromTrigger,
+  refundRepublishAuthorization,
+  settlePublicationDispatch,
   recordPublicationAbsence,
   recordPublicationActionOutcome,
   recordPublicationProof,
@@ -205,8 +211,10 @@ function publicationRow(db: TestD1, id: string): {
   action_reason: string | null; action_success: string | null; dispatch_state: string; trigger_attempts: number;
   trigger_max_attempts: number | null; trigger_action_armed: number; trigger_current_id: string | null;
   trigger_last_started_ms: number | null; trigger_next_ms: number | null;
+  action_evidence_digest: string | null; action_evidence_ms: number | null;
+  dispatch_evidence_json: string | null;
 } {
-  return db.raw.prepare("SELECT phase, recovery_state, attempts, holder, lease_epoch, proof_json, applied_ms, confirmed_ms, lease_until_ms, next_attempt_ms, last_error, publication_evidence, recovery_action, action_generation, action_reason, action_success, dispatch_state, trigger_attempts, trigger_max_attempts, trigger_action_armed, trigger_current_id, trigger_last_started_ms, trigger_next_ms FROM review_publications WHERE id = ?").get(id) as never;
+  return db.raw.prepare("SELECT phase, recovery_state, attempts, holder, lease_epoch, proof_json, applied_ms, confirmed_ms, lease_until_ms, next_attempt_ms, last_error, publication_evidence, recovery_action, action_generation, action_reason, action_success, dispatch_state, dispatch_evidence_json, action_evidence_digest, action_evidence_ms, trigger_attempts, trigger_max_attempts, trigger_action_armed, trigger_current_id, trigger_last_started_ms, trigger_next_ms FROM review_publications WHERE id = ?").get(id) as never;
 }
 
 describe("stagePublication (spec §7.7 staging)", () => {
@@ -2228,6 +2236,11 @@ async function uncertainPublication(db: TestD1): Promise<void> {
   if (!(await markPublicationUnknown(db, "pub-1", send, 60_000, "timeout", 3000))) {
     throw new Error("test setup: uncertain transition failed");
   }
+  // The sender recorded a COMPLETED exchange (a 502, say): quiescent, which is
+  // the durable precondition an absence certificate must match (§3.2).
+  db.raw
+    .prepare(`UPDATE review_publications SET dispatch_state = 'completed', dispatch_evidence_json = ? WHERE id = 'pub-1'`)
+    .run("502 completed exchange");
 }
 
 function armCompetitorBeforeBatch(db: TestD1, competitor: () => Promise<void>): D1Like {
@@ -2248,7 +2261,15 @@ describe("publication evidence and recovery action fences (recovery architecture
     expect(row.phase).toBe("unknown");
     expect(row.evidence).toBe("unconfirmable");
     expect(row.action).toBe("idle");
-    expect(row.dispatchState).toBe("unknown");
+
+    // A prepared row PROVES zero dispatch (only a claim moves it to sending);
+    // any other phase without a recorded fact proves nothing.
+    expect(publicationDispatchFact({ phase: "prepared", dispatchState: "unknown", dispatchEvidence: null })).toEqual({
+      state: "zero-dispatch",
+      evidence: PHASE_PREPARED_DISPATCH_EVIDENCE,
+    });
+    expect(publicationDispatchFact({ phase: "sending", dispatchState: "unknown", dispatchEvidence: null })).toBeNull();
+    expect(publicationDispatchFact({ phase: "unknown", dispatchState: "possibly-sent", dispatchEvidence: "lost" })).toBeNull();
 
     expect(publicationEvidenceOf({ proof_json: null, publication_evidence: null })).toBe("unconfirmable");
     expect(publicationEvidenceOf({ proof_json: '{"commentId":1}', publication_evidence: "confirmed-absent" })).toBe("published");
@@ -2379,7 +2400,16 @@ describe("publication evidence and recovery action fences (recovery architecture
     const db = createSeededTestD1();
     await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
     const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 2000 }))!;
-    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { observedMs: 2200 }), 2500)).toBe(true);
+    expect(
+      await recordPublicationAbsence(
+        db, "pub-1", claim.lease,
+        boundEvidence(claim, {
+          observedMs: 2200,
+          dispatch: { state: "zero-dispatch", evidence: PHASE_PREPARED_DISPATCH_EVIDENCE },
+        }),
+        2500,
+      ),
+    ).toBe(true);
     expect(publicationRow(db, "pub-1")).toMatchObject({ phase: "prepared", recovery_action: "ready-to-send" });
 
     expect(await authorizePublicationRepublish(db, "pub-1", claim.lease, "d".repeat(64), 3000)).toEqual(claim.lease);
@@ -2388,7 +2418,12 @@ describe("publication evidence and recovery action fences (recovery architecture
       phase: "sending", recovery_action: "sending", action_success: "republished",
     });
     expect(await claimPublication(db, "pub-1", "consumer", 4000, "prepared")).toBeNull();
-    expect(await claimPublication(db, "pub-1", "consumer", claim.lease.untilMs + 1, "sending")).not.toBeNull();
+    // A lapsed authorization is never a plain send either: only the recovery
+    // lane may take it, and it always becomes a fresh discovery (§4.2/§5).
+    expect(await claimPublication(db, "pub-1", "consumer", claim.lease.untilMs + 1, "sending")).toBeNull();
+    expect(
+      await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-2", nowMs: claim.lease.untilMs + 1 }),
+    ).toMatchObject({ action: { state: "discovering" } });
   });
 
   test("a republish authorization is not resumable by the first-send path and lapses into discovery", async () => {
@@ -3023,5 +3058,117 @@ describe("publication evidence and recovery action fences (recovery architecture
         nowMs: 9000, maxAttempts: 2, cooldownMs: 0,
       }),
     ).toEqual({ kind: "refused", reason: "trigger-budget" });
+  });
+});
+
+describe("conditional republish fences (recovery §5 steps 4–5)", () => {
+  test("absence needs the DURABLE dispatch fact, not a caller's claim", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    // Wipe the sender's record: the observation alone proves nothing.
+    db.raw.prepare(`UPDATE review_publications SET dispatch_state = 'unknown', dispatch_evidence_json = NULL WHERE id = 'pub-1'`).run();
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(false);
+    expect(publicationRow(db, "pub-1").recovery_action).toBe("discovering");
+
+    db.raw.prepare(`UPDATE review_publications SET dispatch_state = 'completed', dispatch_evidence_json = ? WHERE id = 'pub-1'`).run("502 completed exchange");
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+  });
+
+  test("a possibly-sent dispatch can never be certified absent", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    db.raw
+      .prepare(`UPDATE review_publications SET dispatch_state = 'possibly-sent', dispatch_evidence_json = 'no response' WHERE id = 'pub-1'`)
+      .run();
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(
+      await recordPublicationAbsence(
+        db, "pub-1", claim.lease,
+        boundEvidence(claim, { dispatch: { state: "possibly-sent", evidence: "no response" } }),
+        4500,
+      ),
+    ).toBe(false);
+    expect(publicationRow(db, "pub-1").action_evidence_digest).toBeNull();
+  });
+
+  test("the republish claim refuses a stale certificate and a moved generation", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+
+    // Fresh: one claim takes the row under a new epoch.
+    const fresh = await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 4600 });
+    expect(fresh).toMatchObject({ holder: "sender", epoch: claim.lease.epoch + 1 });
+    expect(publicationRow(db, "pub-1").recovery_action).toBe("ready-to-send");
+
+    // Stale: past the freshness window nothing is claimed.
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    expect(
+      await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender-2", nowMs: 4500 + PUBLICATION_ABSENCE_MAX_AGE_MS + 1 }),
+    ).toBeNull();
+  });
+
+  test("the send authority is granted only against its own certificate digest", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const digest = publicationRow(db, "pub-1").action_evidence_digest!;
+    const lease = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 4600 }))!;
+
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, "e".repeat(64), 4700)).toBeNull();
+    expect(await authorizePublicationRepublish(db, "pub-1", { ...lease, epoch: lease.epoch + 1 }, digest, 4700)).toBeNull();
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, digest, 4700)).toEqual(lease);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_action: "sending", action_success: "republished", publication_evidence: "unconfirmable",
+    });
+  });
+
+  test("a typed zero-dispatch refund refunds the attempt and keeps the row un-sendable as a first send", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const digest = publicationRow(db, "pub-1").action_evidence_digest!;
+    const lease = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 4600 }))!;
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, digest, 4700)).toEqual(lease);
+    const before = publicationRow(db, "pub-1");
+
+    expect(await refundRepublishAuthorization(db, "pub-1", lease, "claim lost before dispatch", 4800)).toBe(true);
+    const after = publicationRow(db, "pub-1");
+    expect(after).toMatchObject({
+      recovery_action: "ready-to-send", action_success: null,
+      dispatch_state: "zero-dispatch", holder: null, lease_until_ms: null,
+    });
+    expect(after.attempts).toBe(before.attempts - 1);
+    expect(after.phase).toBe(before.phase);
+    expect(after.proof_json).toBeNull();
+    expect(after.last_error).toContain("claim lost before dispatch");
+
+    // The first-send path cannot take it, and the refund is not repeatable.
+    expect(await claimPublication(db, "pub-1", "consumer", 4900, "prepared")).toBeNull();
+    expect(await claimPublication(db, "pub-1", "consumer", 4900, "unknown")).toBeNull();
+    expect(await refundRepublishAuthorization(db, "pub-1", lease, "again", 4900)).toBe(false);
+  });
+
+  test("a confirmable dispatch fact is recorded only under the live claim", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(
+      await settlePublicationDispatch(db, "pub-1", { ...claim.lease, epoch: claim.lease.epoch + 1 }, { state: "completed", evidence: "lost" }, 4500),
+    ).toBe(false);
+    expect(
+      await settlePublicationDispatch(db, "pub-1", claim.lease, { state: "completed", evidence: "HTTP 502" }, 4500),
+    ).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({ dispatch_state: "completed", dispatch_evidence_json: "HTTP 502" });
   });
 });
