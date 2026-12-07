@@ -3,7 +3,6 @@ import { Database } from "bun:sqlite";
 import {
   createTestD1,
   execMigrationScript,
-  splitSqlStatements,
   type TestD1,
 } from "../store/helpers";
 import { FIXTURE_SHAPES, applyMigrations, migrationSql } from "./migration-shapes";
@@ -119,7 +118,7 @@ describe("fixture migrations (fail-fast)", () => {
     }
   });
 
-  test("applyMigrations hands each statement over on its own — fail-fast", () => {
+  test("applyMigrations hands each file over as one script — fail-fast", () => {
     const db = new Database(":memory:");
     const handed: string[] = [];
     const recording = {
@@ -134,26 +133,12 @@ describe("fixture migrations (fail-fast)", () => {
     try {
       applyMigrations(recording, ["0059_install_claims.sql"]);
       // The transactional seam turns foreign-key enforcement on first; the
-      // file's own statements follow, one by one.
-      const statements = handed.filter((statement) => !statement.startsWith("PRAGMA"));
-      expect(handed.length - statements.length).toBe(1);
-      expect(statements).toHaveLength(3);
-      expect(
-        statements.map((statement) =>
-          (statement
-            .split("\n")
-            .map((line) => line.trim())
-            .find((line) => line !== "" && !line.startsWith("--")) ?? ""
-          )
-            .split(/\s+/)
-            .slice(0, 3)
-            .join(" "),
-        ),
-      ).toEqual([
-        "CREATE TABLE install_claims",
-        "CREATE INDEX install_claims_user_open",
-        "CREATE UNIQUE INDEX",
-      ]);
+      // file's own statements follow as ONE script, so a `CREATE TRIGGER`
+      // body keeps the terminators SQLite's grammar requires.
+      const scripts = handed.filter((sql) => !sql.startsWith("PRAGMA"));
+      expect(handed.length - scripts.length).toBe(1);
+      expect(scripts).toHaveLength(1);
+      expect(scripts[0]).toContain("CREATE TABLE install_claims");
       expect(
         db
           .query(

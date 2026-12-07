@@ -63,7 +63,7 @@ export function applyMigration(db: Database, migrations: readonly string[]): voi
   for (const name of migrations) {
     const script = readFileSync(join(MIGRATIONS_DIR, name), "utf8");
     db.transaction(() => {
-      for (const statement of splitSqlStatements(script)) db.run(statement);
+      db.run(script);
     })();
   }
 }
@@ -128,17 +128,22 @@ export function splitSqlStatements(script: string): string[] {
 }
 
 /**
- * Apply one migration script the way D1 does: statement by statement, the
+ * Apply one migration script the way D1 does: the whole script at once, the
  * first failure aborting the migration.
  *
- * `Database.exec` runs the whole string as one script, and before bun 1.4.4 a
- * statement that fails inside a multi-statement string was silently SKIPPED
- * while the rest of the script still ran. A guard that exists to fail a
- * migration would then pass on that runtime and fail everywhere else, and a
+ * The script is executed as one program, not split on `;`. A `CREATE TRIGGER`
+ * body carries its own statement terminators, which a quote/comment-aware `;`
+ * splitter cannot keep in one statement; splitting fed SQLite "incomplete
+ * input" and no trigger-bearing migration could ever apply.
+ *
+ * `Database.run` executes every statement in the string and fails fast since
+ * bun 1.4.4 (this repo pins 1.4.5). Before that a failing statement inside a
+ * multi-statement string was silently SKIPPED while the rest ran, so a guard
+ * meant to fail a migration would pass there and fail everywhere else, and a
  * fixture would silently come up half-migrated.
  */
 export function execMigrationScript(db: Database, script: string): void {
-  for (const statement of splitSqlStatements(script)) db.run(statement);
+  db.run(script);
 }
 
 function counter(db: Database, sql: string): number {
