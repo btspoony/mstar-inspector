@@ -2562,9 +2562,27 @@ describe("publication evidence and recovery action fences (recovery architecture
 
     expect(loser.kind).toBe("coalesced");
     const audit = triggerAudit(db, "pub-1");
-    expect(audit).toHaveLength(1);
-    expect(audit[0]).toMatchObject({ trigger_id: "trigger-a", outcome: "armed" });
+    expect(audit).toHaveLength(2);
+    expect(audit.find((row) => row.trigger_id === "trigger-a")).toMatchObject({ outcome: "armed" });
+    expect(audit.find((row) => row.trigger_id === "trigger-b")).toMatchObject({ outcome: "coalesced", reason: "contended" });
     expect(publicationRow(db, "pub-1").trigger_current_id).toBe("trigger-a");
+
+    // A later redelivery of the losing trigger replays its recorded outcome
+    // even when the row is armable again; it can never turn into `armed`.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked',
+                trigger_action_armed = 0, trigger_next_ms = NULL
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-b", actor: "loser",
+        nowMs: 90_000, maxAttempts: 3, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "coalesced", action: "blocked", generation: 0 });
 
     // The SAME trigger delivered twice concurrently: the loser must replay the
     // winner's saved `armed`, not report `coalesced` and later become armed.
@@ -2639,6 +2657,88 @@ describe("publication evidence and recovery action fences (recovery architecture
       action_reason: "trigger-budget", trigger_action_armed: 0, holder: null,
     });
     expect(await listPublicationRecovery(db, secondClaim.lease.untilMs + 3, 10, 5)).toHaveLength(0);
+  });
+
+  test("a proven exhausted cycle is never parked; trigger and recovery claim still apply", async () => {
+    const db = createSeededTestD1();
+    const published = await stageClaimProve(db, "pub-1", payload(), 1000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET attempts = 5, trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2,
+                recovery_action = 'sending', action_success = 'republished', holder = NULL, lease_until_ms = NULL
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    // Trigger path: apply is owed, so this coalesces instead of parking.
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-proof", actor: "user",
+        nowMs: 200_000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "coalesced", action: "sending", generation: 0 });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "confirmed", recovery_state: "pending", recovery_action: "sending",
+      action_success: "republished", trigger_action_armed: 0,
+    });
+    expect(publicationRow(db, "pub-1").proof_json).not.toBeNull();
+    const triggerApply = (await claimPublication(db, "pub-1", "apply", 200_001, "confirmed"))!;
+    expect(await applyPublishedLifecycle(db, "pub-1", triggerApply, 200_002)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "applied", recovery_action: "republished", recovery_state: "done",
+    });
+
+    // Recovery-claim path: the trigger budget guard does not block a confirmed
+    // publication with proof, so the recovery lane can still apply it.
+    await stageClaimProve(db, "pub-2", payload({ headSha: SHA2 }), 1000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET attempts = 5, trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2,
+                recovery_action = 'sending', action_success = 'republished', holder = NULL, lease_until_ms = NULL
+          WHERE id = 'pub-2'`,
+      )
+      .run();
+    const recovery = await claimPublicationRecovery(db, { publicationId: "pub-2", holder: "recovery", nowMs: 200_000 });
+    expect(recovery).not.toBeNull();
+    expect(publicationRow(db, "pub-2")).toMatchObject({
+      phase: "confirmed", recovery_action: "discovering", recovery_state: "pending",
+    });
+    expect(await applyPublishedLifecycle(db, "pub-2", recovery!.lease, 200_001)).toBe(true);
+    expect(publicationRow(db, "pub-2")).toMatchObject({
+      phase: "applied", recovery_action: "republished", recovery_state: "done",
+    });
+  });
+
+  test("an interrupted park+audit transaction leaves the row un-parked and unaudited", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'pending', recovery_action = 'discovering',
+                trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2, attempts = 5
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    const failing = {
+      prepare: (query: string) => db.prepare(query),
+      async batch(statements: D1StatementLike[]) {
+        return db.batch([...statements, db.prepare("INSERT INTO missing_table (x) VALUES (1)")]);
+      },
+    };
+    await expect(
+      rearmPublicationFromTrigger(failing, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-fail", actor: "user",
+        nowMs: 3000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).rejects.toThrow();
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "pending", recovery_action: "discovering", trigger_action_armed: 1,
+    });
+    expect(triggerAudit(db, "pub-1")).toHaveLength(0);
   });
 
   test("a confirmed publication with proof is selectable for apply at the automatic cap", async () => {
