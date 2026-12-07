@@ -1,4 +1,4 @@
--- 0145_publication_send_authority.sql — the pre-send AUTHORIZATION and the
+-- 0151_publication_send_authority.sql — the pre-send AUTHORIZATION and the
 -- adoption CANDIDATE are independent durable facts (recovery §4/§5).
 --
 -- `action_success` could carry only one of them, so recording an adoption

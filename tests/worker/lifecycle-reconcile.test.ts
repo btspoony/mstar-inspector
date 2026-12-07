@@ -4114,6 +4114,62 @@ describe("an update whose target still shows the verified previous round (L2)", 
     });
   });
 
+  test("a DISPATCHED drift charges the attempt; a zero-dispatch one refunds it (BUG-02)", async () => {
+    // Two identical rows, two drift proofs: the refused update (403/404)
+    // reached GitHub, so only the pre-dispatch drift may return the attempt.
+    async function drift(dispatched: boolean): Promise<Record<string, unknown>> {
+      const db = createMigratedTestD1();
+      seedApp(db, APP);
+      await seedQuiescent(db);
+      db.raw
+        .prepare(
+          `UPDATE review_publications
+              SET attempts = 2, trigger_action_armed = 1, trigger_attempts = 0, trigger_max_attempts = 2
+            WHERE id = 'pub-1'`,
+        )
+        .run();
+      await reconcile(db, {
+        now: () => T0,
+        reviewer: okReviewer({
+          observePublication: async () => ({
+            kind: "absent",
+            evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+          }),
+          postPreparedDegraded: async () => {
+            throw Object.assign(new PublicationDispatchDrift("the certified update was refused", dispatched), {
+              status: 404,
+            });
+          },
+        }),
+      });
+      const row = db.raw
+        .query(
+          `SELECT recovery_action, action_evidence_digest, dispatch_state, attempts, trigger_attempts, proof_json
+             FROM review_publications WHERE id = 'pub-1'`,
+        )
+        .get() as Record<string, unknown>;
+      return row;
+    }
+
+    expect(await drift(true)).toMatchObject({
+      recovery_action: "discovering",
+      action_evidence_digest: null,
+      dispatch_state: "completed",
+      proof_json: null,
+      // 2 seeded + 1 republish claim, never refunded.
+      attempts: 3,
+      trigger_attempts: 1,
+    });
+    expect(await drift(false)).toMatchObject({
+      recovery_action: "discovering",
+      dispatch_state: "zero-dispatch",
+      proof_json: null,
+      // The same claim is returned: nothing left the Worker.
+      attempts: 2,
+      trigger_attempts: 0,
+    });
+  });
+
   test("a certified but NOT YET AUTHORIZED create may not claim a new comment id (QC2-02/A3)", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
@@ -4291,7 +4347,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
       }),
     });
 
-    // The PRE-0144 row shape: the authorization existed only in action_success.
+    // The PRE-0151 row shape: the authorization existed only in action_success.
     db.raw
       .prepare(
         `UPDATE review_publications
@@ -4301,7 +4357,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
       )
       .run(T0 + 1000, T0 + 1000);
     const backfill = readFileSync(
-      new URL("../../migrations/0145_publication_send_authority.sql", import.meta.url),
+      new URL("../../migrations/0151_publication_send_authority.sql", import.meta.url),
       "utf8",
     ).match(/UPDATE[\s\S]*?;/g) ?? [];
     for (const statement of backfill) db.raw.run(statement);
@@ -4605,6 +4661,47 @@ describe("final QC — recovery budgets, lane counts and selection fairness", ()
     expect(row.last_error).toContain("round cap");
     db.raw.close();
   });
+  test("QC3-01 a target-bearing scan is parked when only its missing target read does not fit (BUG-01)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    // 40 pages: walk + stability re-pass + head read is exactly the 81-request
+    // round cap; the update's direct target read makes it 82.
+    await seedPrepared(db, "scan-update", reviewPayload(SCOPE, { round: 2, targetCommentId: 7 }), 120_000);
+    await seedPrepared(db, "scan-create", reviewPayload(SCOPE, { headSha: "f".repeat(40) }), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering'
+          WHERE id IN ('scan-update', 'scan-create')`,
+      )
+      .run();
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run("platform.reconcile.lifecycle.max_requests", "81");
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "incomplete",
+          reason: "budget-spent",
+          evidence: observationEvidence({
+            coverage: "incomplete",
+            finalPageStable: false,
+            pagesRead: 3,
+            declaredPages: 40,
+          }),
+        }),
+      }),
+    });
+    // The update can never certify absence inside the round: operator-visible
+    // debt, not a recurring budget-refused livelock.
+    const update = pubState(db, "scan-update");
+    expect(update.recovery_state).toBe("local-error");
+    expect(update.last_error).toContain("scan needs 82 requests");
+    // The identical create scan fits the same cap, so it stays due instead.
+    expect(pubState(db, "scan-create")).toMatchObject({ attempts: 0, recovery_state: "pending" });
+    db.raw.close();
+  });
 
   test("QC3-02 the user lane settles on its own count and survives automatic exhaustion", async () => {
     const db = createMigratedTestD1();
@@ -4734,7 +4831,7 @@ describe("final QC — recovery budgets, lane counts and selection fairness", ()
     });
     await seedConfirmedCrashed(db, "legacy-proof", payload);
     seedFindingRow(db, "finding-row-1", "legacy-proof", SCOPE, "open");
-    // Exactly the shape migration 0142 leaves for a pre-action row whose local
+    // Exactly the shape migration 0148 leaves for a pre-action row whose local
     // apply ran out after its remote publication was already proven.
     db.raw
       .prepare(

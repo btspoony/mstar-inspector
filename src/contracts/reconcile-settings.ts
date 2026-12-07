@@ -78,12 +78,14 @@ export const RECONCILE_DEFAULTS = Object.fromEntries(RECONCILE_FIELDS.map((field
 
 /**
  * A complete authoritative absence scan re-reads every page twice (the walk
- * and its stability re-pass) plus one direct target read. Discovery must fit
- * this BEFORE it claims the row: a claim spends an attempt, and a scan that
- * cannot finish is a budget refusal, never a failed attempt (§8.1).
+ * and its stability re-pass) plus one head read, plus the direct target read
+ * the observer only issues for a target-bearing (update) publication.
+ * Discovery must fit this BEFORE it claims the row: a claim spends an attempt,
+ * and a scan that cannot finish is a budget refusal, never a failed attempt
+ * (§8.1).
  */
-export function publicationScanReservationRequests(pages: number): number {
-  return Math.max(1, pages) * 2 + 1;
+export function publicationScanReservationRequests(pages: number, readsTarget = false): number {
+  return Math.max(1, pages) * 2 + 1 + (readsTarget ? 1 : 0);
 }
 
 /** The pre-claim reservation for an unknown page count: one page's full walk. */

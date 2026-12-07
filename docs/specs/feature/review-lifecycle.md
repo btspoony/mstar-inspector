@@ -73,7 +73,7 @@ CREATE TABLE review_publications (
   holder TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, lease_until_ms INTEGER,
   attempts INTEGER NOT NULL DEFAULT 0, next_attempt_ms INTEGER,
   recovery_state TEXT NOT NULL DEFAULT 'pending' CHECK(recovery_state IN ('pending','done','local-error','suspended')),
-  -- 0142: the remote-publication fact, the bounded recovery action and its
+  -- 0148: the remote-publication fact, the bounded recovery action and its
   -- fences. Additive only; payload, proof, phase and lease epoch are untouched.
   publication_evidence TEXT CHECK(publication_evidence IS NULL OR publication_evidence IN ('published','confirmed-absent','unconfirmable')),
   recovery_action TEXT NOT NULL DEFAULT 'idle'
@@ -84,7 +84,7 @@ CREATE TABLE review_publications (
   dispatch_state TEXT NOT NULL DEFAULT 'unknown'
     CHECK(dispatch_state IN ('unknown','zero-dispatch','completed','timeout','possibly-sent')),
   dispatch_evidence_json TEXT,
-  -- 0145: two independent facts. `send_authorized_ms` is the pre-send
+  -- 0151: two independent facts. `send_authorized_ms` is the pre-send
   -- authorization granted by `authorizePublicationRepublish` and cleared only
   -- by a refund that proves nothing dispatched or by a fresh certificate;
   -- `adoption_candidate_ms` is a discovery observation whose proof is not yet
@@ -195,7 +195,7 @@ The partial unique index, not merely `(key,generation)` uniqueness, prevents sim
 
 `terminalize_outcome` (migration `0052`) is diagnostic and says which exit the invocation took: `completed` only when the row proves a terminal send landed (`observed = desired AND desired <> 'in_progress'`), `handed-off` when the hook returned without that proof — including a fence-refused freeze and a `completeCheck` that could not confirm, both of which release the attempt to recovery — `budget-exceeded`, `hook-failed`, or `no-handle` (the begin budget expired, so the consumer never held a handle). The reconciler lane writes neither column, so a terminal row carrying no outcome is one recovery closed. `terminalize_elapsed_ms` is the consumer's wait on its hook, distinct from `terminal_ms` and from the `review.check.terminalize_timeout_ms` budget. Neither column is read by any decision.
 
-`migrations/0143_check_recovery_owed.sql` and `migrations/0144_check_lane_rotation.sql` define the Check debt a trigger still owes and the cross-pass lane cursor:
+`migrations/0149_check_recovery_owed.sql` and `migrations/0150_check_lane_rotation.sql` define the Check debt a trigger still owes and the cross-pass lane cursor:
 
 ```sql
 CREATE TABLE check_recovery_owed (
@@ -579,9 +579,9 @@ The republish is the ONLY path that sends twice. It re-reads the row, reads the 
 
 **Certified dispatch is bound to one operation.** `authorizePublicationRepublish` grants a send, and the granted operation is derived from the certificate, never chosen at send time: `targetObservation === 'absent'` → **create**, every other authoritative target shape → **update** the certificate's verified previous target. The stored grant also fixes the App identity, the exact target body digest and previous round, and the head; the sender re-reads the PR head AFTER its candidate scan and immediately before the write, and re-classifies every existing marker. Any drift — a moved head, a vanished or replaced target, a 403/404 on the certified update, a target reappearing under a certified create, a copied publication marker, a newer round, or an exact body at another comment — is `PublicationDispatchDrift`: a `PreparedSendRejected` subclass that reports whether a request was already sent, so the caller records the real dispatch fact instead of a fiction. Drift does **not** re-plan. The recovery lane catches it, refunds the attempt with `rediscover`, drops the certificate, records the real dispatch state and returns the action to `discovering`; the next send must be authorized by a fresh complete observation. Neither a certified update turns into a create nor a certified create into an update.
 
-**A lost-response create may claim the id it left behind.** A create whose request was authorized and whose response was lost leaves a comment the certificate's target prediction did not contain. Discovery therefore treats the "one exact candidate, but not the expected target id" shape as adoptable **only** while the durable pre-send authorization stands (`send_authorized_ms IS NOT NULL`, §7.1/0145) and the certificate's operation is create; every other row keeps that shape as `target-mismatch` and adopts nothing. Adoption still requires the same exact App provenance, publication UUID marker, head, kind, round, byte-equal body and the absence of any conflicting candidate, and uniqueness is enforced before an id is claimed.
+**A lost-response create may claim the id it left behind.** A create whose request was authorized and whose response was lost leaves a comment the certificate's target prediction did not contain. Discovery therefore treats the "one exact candidate, but not the expected target id" shape as adoptable **only** while the durable pre-send authorization stands (`send_authorized_ms IS NOT NULL`, §7.1/0151) and the certificate's operation is create; every other row keeps that shape as `target-mismatch` and adopts nothing. Adoption still requires the same exact App provenance, publication UUID marker, head, kind, round, byte-equal body and the absence of any conflicting candidate, and uniqueness is enforced before an id is claimed.
 
-**The authorization and the adoption candidate are separate facts.** `send_authorized_ms` is written by the ONE authorizing transition and cleared only by a refund that proves nothing dispatched or by a fresh certificate; `adoption_candidate_ms` is written when discovery saw the exact publication but proof is not yet local. The apply completion lands `adopted` from the candidate and `republished` from the send outcome. Before migration `0145` `action_success` carried both, so recording the candidate destroyed the create authorization and a proof write that then failed lost the claim for good.
+**The authorization and the adoption candidate are separate facts.** `send_authorized_ms` is written by the ONE authorizing transition and cleared only by a refund that proves nothing dispatched or by a fresh certificate; `adoption_candidate_ms` is written when discovery saw the exact publication but proof is not yet local. The apply completion lands `adopted` from the candidate and `republished` from the send outcome. Before migration `0151` `action_success` carried both, so recording the candidate destroyed the create authorization and a proof write that then failed lost the claim for good.
 
 **The old writer cannot first-send a recovery row.** `recordPublicationAbsence` and `refundRepublishAuthorization` leave a `prepared` row in a phase the first-send path no longer owns: certification moves it to `unknown` (discovery-only), and a refund does the same before parking the action at `idle`, so a reader that predates the action columns cannot claim and publish it. The proven dispatch quiescence is written in the same statement, so the row remains re-certifiable once a new complete observation arrives.
 
@@ -589,7 +589,7 @@ The republish is the ONLY path that sends twice. It re-reads the row, reads the 
 
 **Visible obligation.** An accepted trigger always ends in a Check, an already-visible publication, or durable operator-visible debt. When no Check adapter is routed, Check creation fails or is uncertain, the store faults, the trigger coalesced or was refused, the delivery records a `check_recovery_owed` row with its cause, create state, attempt link and bounded alert; M7 concludes it from the linked proof when one lands. Publication success is never reported as gate success, and failure text stays public-safe (§7.9).
 
-**Rollout and rollback.** Additive migration first, then read compatibility, observation/adoption, conditional republish, trigger routing, fairness, and finally documentation. The shipped set is additive only and ordered: `0142` (evidence class, recovery action, dispatch fact, trigger budget and the append-only trigger audit), `0143` (owed-Check debt), `0144` (the cross-pass lane cursor) and `0145` (pre-send authorization versus adoption candidate). Every backfill is conservative — a persisted proof reads `published` and nothing else does, an exhausted legacy row starts `blocked/legacy-exhausted`, `send_authorized_ms` is reconstructed only from the states the single-column era PROVES (`action_success='republished'` with no proof and a stored certificate) while an `adopted`-without-proof row gets only `adoption_candidate_ms` and must re-earn a send right from a fresh certificate. Rollback keeps the additive data and disables the new action behavior: no column, proof, action generation or trigger-audit row is cleared, and a possibly-sent republish is never cleared — it is rediscovered and adopted.
+**Rollout and rollback.** Additive migration first, then read compatibility, observation/adoption, conditional republish, trigger routing, fairness, and finally documentation. The shipped set is additive only and ordered: `0148` (evidence class, recovery action, dispatch fact, trigger budget and the append-only trigger audit), `0149` (owed-Check debt), `0150` (the cross-pass lane cursor) and `0151` (pre-send authorization versus adoption candidate). Every backfill is conservative — a persisted proof reads `published` and nothing else does, an exhausted legacy row starts `blocked/legacy-exhausted`, `send_authorized_ms` is reconstructed only from the states the single-column era PROVES (`action_success='republished'` with no proof and a stored certificate) while an `adopted`-without-proof row gets only `adoption_candidate_ms` and must re-earn a send right from a fresh certificate. Rollback keeps the additive data and disables the new action behavior: no column, proof, action generation or trigger-audit row is cleared, and a possibly-sent republish is never cleared — it is rediscovered and adopted.
 
 ### 7.8 Bounded discussion and model execution
 
@@ -915,9 +915,9 @@ Final manifest permissions: contents write, metadata read, pull_requests write, 
 ## Where it lives
 
 - `migrations/0020_finding_lifecycle.sql`, `migrations/0021_review_checks.sql`: complete storage DDL above.
-- `migrations/0142_publication_recovery_action.sql`: the additive publication evidence, recovery-action, dispatch-fact and trigger-budget columns plus the append-only trigger audit table.
-- `migrations/0143_check_recovery_owed.sql`, `migrations/0144_check_lane_rotation.sql`: the owed-Check debt (nullable head/publication, trigger-keyed) and the cross-pass M7 lane cursor.
-- `migrations/0145_publication_send_authority.sql`: `send_authorized_ms` and `adoption_candidate_ms` as independent facts, with the conservative backfill.
+- `migrations/0148_publication_recovery_action.sql`: the additive publication evidence, recovery-action, dispatch-fact and trigger-budget columns plus the append-only trigger audit table.
+- `migrations/0149_check_recovery_owed.sql`, `migrations/0150_check_lane_rotation.sql`: the owed-Check debt (nullable head/publication, trigger-keyed) and the cross-pass M7 lane cursor.
+- `migrations/0151_publication_send_authority.sql`: `send_authorized_ms` and `adoption_candidate_ms` as independent facts, with the conservative backfill.
 - `packages/shared/src/recheck-wire.ts`: recheck types, constants and validation.
 - `packages/runner/src/runtime-omp.ts`: independent read-only recheck execution and budgets.
 - `src/store/finding-lifecycle.ts`, `src/store/review-checks.ts`: durable state, leases, proof and recovery selection.

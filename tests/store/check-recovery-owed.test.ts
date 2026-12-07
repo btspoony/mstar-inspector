@@ -58,7 +58,7 @@ function owedInput(overrides: Record<string, unknown> = {}) {
   };
 }
 
-describe("0143 check_recovery_owed", () => {
+describe("0149 check_recovery_owed", () => {
   test("a redelivered trigger upserts ONE obligation and keeps a known Check", async () => {
     const db = seeded();
     expect(await recordCheckRecoveryOwed(db, owedInput())).toBe(true);

@@ -1,6 +1,6 @@
 import type { D1Like } from "./types";
 
-/** The two lanes a rotating M7 pass can serve first (see 0144). */
+/** The two lanes a rotating M7 pass can serve first (see 0150). */
 export type CheckLane = "ordinary" | "owed";
 
 /**

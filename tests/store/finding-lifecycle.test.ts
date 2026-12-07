@@ -3433,6 +3433,43 @@ describe("conditional republish fences (recovery §5 steps 4–5)", () => {
     expect(await refundRepublishAuthorization(db, "pub-1", lease, "again", 4900)).toBe(false);
   });
 
+  test("a DISPATCHED drift never refunds the attempt: only a zero-dispatch refusal does", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    // The operator's explicit retry armed its own budget before the sender claimed.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET holder = NULL, lease_until_ms = NULL,
+                trigger_action_armed = 1, trigger_attempts = 0, trigger_max_attempts = 2
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    const digest = publicationRow(db, "pub-1").action_evidence_digest!;
+    const lease = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 4600 }))!;
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, digest, 4700)).toEqual(lease);
+    const before = publicationRow(db, "pub-1");
+    expect(before.trigger_attempts).toBe(1);
+
+    expect(await refundRepublishAuthorization(db, "pub-1", lease, "HTTP 404: the target is gone", 4800, {
+      rediscover: true,
+      dispatch: { state: "completed", evidence: "HTTP 404: the target is gone" },
+      refundAttempts: false,
+    })).toBe(true);
+    const after = publicationRow(db, "pub-1");
+    // The certificate is still dropped — the send reached GitHub and changed state.
+    expect(after).toMatchObject({
+      recovery_action: "discovering", action_success: null,
+      dispatch_state: "completed", holder: null, lease_until_ms: null,
+    });
+    expect(after.action_evidence_digest).toBeNull();
+    // But the dispatched work is charged: the retry budget must accrue.
+    expect(after.attempts).toBe(before.attempts);
+    expect(after.trigger_attempts).toBe(before.trigger_attempts);
+  });
+
   test("a confirmable dispatch fact is recorded only under the live claim", async () => {
     const db = createSeededTestD1();
     await uncertainPublication(db);

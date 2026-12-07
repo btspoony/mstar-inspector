@@ -4,7 +4,7 @@ import {
   checkLanesMustRotate,
   checkOwedLaneReserve,
 } from "../../src/contracts/reconcile-settings";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { bumpCheckOwed, clearConcludedCheckOwed } from "../../src/pipeline/review-attempt";
 import {
@@ -7174,7 +7174,16 @@ describe("owed Check reconciliation (§7.2)", () => {
     // timeout must be clamped to that boundary, never the full per-request cap.
     let clock = T0;
     let calls = 0;
-    const aborts: number[] = [];
+    let measuredDeadline: number | undefined;
+    const aborts: boolean[] = [];
+    // The registered abort deadline IS the subject: wall-clock elapsed time
+    // only measures event-loop latency on the runner, never the clamp.
+    const realTimeout = AbortSignal.timeout;
+    const registered: number[] = [];
+    const timeoutSpy = spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) => {
+      registered.push(ms);
+      return realTimeout.call(AbortSignal, ms);
+    }) as typeof AbortSignal.timeout);
     const fetchImpl = (async (_input: unknown, init?: RequestInit) => {
       calls += 1;
       if (calls === 1) {
@@ -7183,28 +7192,34 @@ describe("owed Check reconciliation (§7.2)", () => {
         return new Response("{}", { status: 200 });
       }
       if (calls > 2) throw new Error("request refused after the measured one");
-      const startedAt = Date.now();
+      // buildTransport registers the request's timeout immediately before this
+      // stub runs, so the last recorded value is this request's deadline.
+      measuredDeadline = registered.at(-1);
       const signal = init?.signal;
-      return await new Promise<Response>((_resolve, reject) => {
-        const fail = () => {
-          aborts.push(Date.now() - startedAt);
-          reject(new Error("aborted"));
-        };
-        if (signal == null || signal.aborted) return fail();
-        signal.addEventListener("abort", fail, { once: true });
-      });
+      const { promise, reject } = Promise.withResolvers<Response>();
+      const fail = () => {
+        aborts.push(true);
+        reject(new Error("aborted"));
+      };
+      if (signal == null || signal.aborted) fail();
+      else signal.addEventListener("abort", fail, { once: true });
+      return await promise;
     }) as unknown as typeof fetch;
 
-    await run(db, {
-      now: () => clock,
-      fetchImpl,
-      credentials: scriptedCredentials(db, agreeingScript(db)),
-    });
+    try {
+      await run(db, {
+        now: () => clock,
+        fetchImpl,
+        credentials: scriptedCredentials(db, agreeingScript(db)),
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+    }
     expect(calls).toBeGreaterThanOrEqual(2);
     expect(aborts).toHaveLength(1);
-    expect(aborts[0]!).toBeGreaterThanOrEqual(40);
     // 500ms would mean the ordinary request walked into the owed lane's time.
-    expect(aborts[0]!).toBeLessThan(350);
+    expect(measuredDeadline).toBe(100);
+    expect(registered.every((ms) => ms <= 500)).toBe(true);
   });
   test("QC3-04 the minimum legal round alternates lanes so neither side starves", async () => {
     const db = seededDb();

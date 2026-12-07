@@ -1140,6 +1140,10 @@ export async function claimPublicationRepublish(
  * The certificate is DROPPED and the action returns to `discovering`, because
  * re-using it would authorize the same operation against changed state: the
  * next send must be re-certified by a fresh observation.
+ *
+ * `refundAttempts: false` records that rediscovery WITHOUT returning the
+ * attempt: a refused update (403/404) reached GitHub, so the retry budget must
+ * accrue or it can never bound retrigger pressure.
  */
 export async function refundRepublishAuthorization(
   db: D1Like,
@@ -1147,19 +1151,25 @@ export async function refundRepublishAuthorization(
   lease: Lease,
   reason: string,
   nowMs: number,
-  options: { rediscover?: boolean; dispatch?: { state: PublicationDispatchState; evidence: string } } = {},
+  options: {
+    rediscover?: boolean;
+    dispatch?: { state: PublicationDispatchState; evidence: string };
+    refundAttempts?: boolean;
+  } = {},
 ): Promise<boolean> {
   const rediscover = options.rediscover === true;
   const cleared = rediscover
     ? ", action_evidence_json = NULL, action_evidence_digest = NULL, action_evidence_ms = NULL"
     : "";
+  const refunded = options.refundAttempts === false
+    ? ""
+    : `\n              attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+              trigger_attempts = CASE WHEN trigger_action_armed = 1 AND trigger_attempts > 0
+                                      THEN trigger_attempts - 1 ELSE trigger_attempts END,`;
   const result = await db
     .prepare(
       `UPDATE review_publications
-          SET recovery_action = '${rediscover ? "discovering" : "ready-to-send"}', action_success = NULL${cleared},
-              attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-              trigger_attempts = CASE WHEN trigger_action_armed = 1 AND trigger_attempts > 0
-                                      THEN trigger_attempts - 1 ELSE trigger_attempts END,
+          SET recovery_action = '${rediscover ? "discovering" : "ready-to-send"}', action_success = NULL${cleared},${refunded}
               dispatch_state = ?, dispatch_evidence_json = ?,
               send_authorized_ms = NULL,
               action_reason = ?, action_ms = ?, last_error = ?,

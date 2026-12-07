@@ -1,4 +1,4 @@
--- 0142_publication_recovery_action.sql — durable publication evidence, the
+-- 0148_publication_recovery_action.sql — durable publication evidence, the
 -- bounded recovery action, and its fences (recovery architecture §4, §9.1).
 --
 -- The publication row stays the identity and the source of truth. This

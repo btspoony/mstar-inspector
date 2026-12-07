@@ -25,10 +25,14 @@ describe("operator-controlled recovery bounds (Task 6)", () => {
     expect(publicationTriggerBudgetOf(override)).toEqual({ maxAttempts: 1, cooldownMs: 60_000 });
   });
 
-  test("the complete-scan reservation covers the walk, its stability pass and one target read", () => {
+  test("the complete-scan reservation covers the walk, its stability pass and the direct reads", () => {
     expect(publicationScanReservationRequests(PUBLICATION_SCAN_RESERVED_PAGES)).toBe(3);
     expect(publicationScanReservationRequests(3)).toBe(7);
     expect(publicationScanReservationRequests(0)).toBe(3);
+    // A target-bearing (update) publication also pays for its direct target read.
+    expect(publicationScanReservationRequests(PUBLICATION_SCAN_RESERVED_PAGES, true)).toBe(4);
+    expect(publicationScanReservationRequests(3, true)).toBe(8);
+    expect(publicationScanReservationRequests(0, true)).toBe(4);
     // A reservation alone must never exceed the run allowance the operator set.
     expect(publicationScanReservationRequests(PUBLICATION_SCAN_RESERVED_PAGES)).toBeLessThanOrEqual(
       (RECONCILE_DEFAULTS as ReconcileValues).lifecyclePublicationLaneMaxRequests,

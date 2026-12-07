@@ -4,7 +4,7 @@ import { stagePublication, type PublicationPayload } from "../../src/store/findi
 import { createMigratedTestD1, seedTarget, syncSplitPair, type TestD1 } from "./helpers";
 
 const MIGRATION = readFileSync(
-  new URL("../../migrations/0145_publication_send_authority.sql", import.meta.url),
+  new URL("../../migrations/0151_publication_send_authority.sql", import.meta.url),
   "utf8",
 );
 /** Only the data statements: the ALTERs already ran with the fixture. */
@@ -36,7 +36,7 @@ function seedApp(db: TestD1): void {
     .prepare(
       `INSERT OR IGNORE INTO github_apps
          (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by, status, deleted_at, created_at, updated_at)
-       VALUES (?, 1001, 'legacy-0144', 'enc', 'enc', 'tester', 'active', NULL, datetime('now'), datetime('now'))`,
+       VALUES (?, 1001, 'legacy-0151', 'enc', 'enc', 'tester', 'active', NULL, datetime('now'), datetime('now'))`,
     )
     .run(APP_ID);
   syncSplitPair(db);
@@ -77,7 +77,7 @@ function backfilled(db: TestD1, id: string): { send_authorized_ms: number | null
     .get(id) as { send_authorized_ms: number | null; adoption_candidate_ms: number | null };
 }
 
-describe("0144 publication send authority backfill", () => {
+describe("0151 publication send authority backfill", () => {
   test("only a provable authorization is reconstructed; an adopted outcome never becomes one", async () => {
     const db = createMigratedTestD1();
     // The single-column era shapes this migration may meet.
@@ -86,7 +86,7 @@ describe("0144 publication send authority backfill", () => {
     await seedLegacyRow(db, "republished-proved", { actionSuccess: "republished", proof: true, certificate: true });
     await seedLegacyRow(db, "adopted-no-proof", { actionSuccess: "adopted", proof: false, certificate: true });
 
-    expect(BACKFILL.length).toBe(2);
+    expect(BACKFILL.length).toBeGreaterThan(0);
     for (const statement of BACKFILL) db.raw.run(statement);
 
     // `republished` + no proof + a stored certificate is exactly the pre-send

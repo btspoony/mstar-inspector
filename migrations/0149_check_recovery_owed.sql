@@ -1,4 +1,4 @@
--- 0143_check_recovery_owed.sql — durable obligation for a Check an accepted
+-- 0149_check_recovery_owed.sql — durable obligation for a Check an accepted
 -- user trigger could not create or conclude itself (§7.2).
 --
 -- A publication retrigger must never be acknowledged silently when its Check

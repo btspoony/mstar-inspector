@@ -548,9 +548,14 @@ async function reconcilePublications(
     }
     const scope = row.payload.scope;
     // Reservation, not one request: a discovery claim spends an attempt, so
-    // the whole absence walk plus its stability re-pass must fit first. A row
-    // that does not fit is skipped unclaimed and spends nothing (§8.1).
-    if (!canSpend(budget, now(), publicationScanReservationRequests(PUBLICATION_SCAN_RESERVED_PAGES), true)) continue;
+    // the whole absence walk plus its stability re-pass (and the target read a
+    // target-bearing publication owes) must fit first. A row that does not fit
+    // is skipped unclaimed and spends nothing (§8.1).
+    if (!canSpend(
+      budget, now(),
+      publicationScanReservationRequests(PUBLICATION_SCAN_RESERVED_PAGES, row.payload.targetCommentId !== null),
+      true,
+    )) continue;
     const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
     if (resolved.paused) {
@@ -1161,12 +1166,14 @@ async function discoverUncertainPublication(
   if ((observation.kind === "unavailable" && observation.reason === "budget-refused")
       || (observation.kind === "incomplete" && observation.reason === "budget-spent")) {
     const declaredPages = observation.evidence.declaredPages ?? null;
-    if (declaredPages !== null
-        && publicationScanReservationRequests(declaredPages) > budget.settings.lifecycleMaxRequests) {
+    const needed = declaredPages === null
+      ? null
+      : publicationScanReservationRequests(declaredPages, row.payload.targetCommentId !== null);
+    if (needed !== null && needed > budget.settings.lifecycleMaxRequests) {
       await markPublicationLocalError(
         db, row.id, lease,
         giveUpLine(scope, row.id, row.attempts,
-          `scan needs ${publicationScanReservationRequests(declaredPages)} requests for ${declaredPages} pages, above the ${budget.settings.lifecycleMaxRequests}-request round cap`),
+          `scan needs ${needed} requests for ${declaredPages} pages, above the ${budget.settings.lifecycleMaxRequests}-request round cap`),
         now(),
       );
       summary.errors += 1;
@@ -1430,15 +1437,17 @@ async function republishStoredPayload(
     }
   } catch (error) {
     if (error instanceof PublicationDispatchDrift) {
-      // The certified remote state moved (head, target or operation). Nothing
-      // was written by this send, and the certificate may not authorize a
-      // different operation: drop it and let discovery re-observe.
+      // The certified remote state moved (head, target or operation). The
+      // certificate may not authorize a different operation: drop it and let
+      // discovery re-observe. A refused update (403/404) DID reach GitHub, so
+      // its attempt is charged — only a typed zero-dispatch refusal returns it.
       const fact = error.dispatched
         ? dispatchFactOfSendFailure(error)
         : { state: "zero-dispatch" as const, evidence: error.message };
       await refundRepublishAuthorization(db, current.id, lease, error.message, now(), {
         rediscover: true,
         dispatch: fact,
+        refundAttempts: !error.dispatched,
       });
       summary.errors += 1;
       log.warn(

@@ -13,16 +13,16 @@ import {
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
 const ALL_MIGRATIONS = migrationsAfter(0);
-const RECOVERY_MIGRATION = ALL_MIGRATIONS.find((name) => migrationNumber(name) === 142);
+const RECOVERY_MIGRATION = ALL_MIGRATIONS.find((name) => migrationNumber(name) === 148);
 
 if (RECOVERY_MIGRATION === undefined) {
-  throw new Error("0142 publication-recovery migration is missing");
+  throw new Error("0148 publication-recovery migration is missing");
 }
 
 /** The schema immediately before the recovery action lands. */
 function preActionDb(): TestD1 {
   const db = createTestD1();
-  applyMigration(db.raw, ALL_MIGRATIONS.filter((name) => migrationNumber(name) > 2 && migrationNumber(name) < 142));
+  applyMigration(db.raw, ALL_MIGRATIONS.filter((name) => migrationNumber(name) > 2 && migrationNumber(name) < 148));
   seedBot(db, "app-1", 1001);
   return db;
 }
@@ -70,7 +70,7 @@ function legacyRows(db: TestD1): Array<Record<string, unknown>> {
     .all() as Array<Record<string, unknown>>;
 }
 
-describe("0142 publication recovery action migration", () => {
+describe("0148 publication recovery action migration", () => {
   test("backfills conservatively: proof alone is published, legacy exhaustion is blocked, never absent", () => {
     const db = preActionDb();
     insertLegacyRow(db, { id: "pub-unknown-local", phase: "unknown", recoveryState: "local-error" });
