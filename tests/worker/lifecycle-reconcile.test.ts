@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { RECONCILE_DEFAULTS, RECONCILE_LIMITS, RECONCILE_REQUEST_ESTIMATES } from "../../src/contracts/reconcile-settings";
 import { describe, expect, test } from "bun:test";
 import type { MstarReviewFinding, MstarReviewV1 } from "@mstar-harness/engine";
@@ -5,7 +6,13 @@ import { idemKey } from "../../src/contracts/idem";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import {
   applyPublishedLifecycle,
+  authorizePublicationRepublish,
   claimPublication,
+  claimPublicationRecovery,
+  claimPublicationRepublish,
+  markPublicationAdoptionCandidate,
+  publicationEvidenceOf,
+  recordPublicationAbsence,
   captureLineComments,
   PUBLICATION_LEASE_MS,
   listPublicationRecovery,
@@ -37,7 +44,7 @@ import {
   threadDigestOf,
   type GraphqlOctokit,
 } from "../../src/pipeline/review-threads";
-import { listDiscussionWithOctokit } from "../../src/pipeline/discussion-context";
+import type { PublicationObservation, PublicationObservationEvidence } from "../../src/pipeline/publication-observation";
 import {
   reconcileReviewLifecycle,
   type LifecycleReconcileDeps,
@@ -48,7 +55,12 @@ import {
 import type { UpsertPlan } from "../../src/pipeline/comment";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import type { ScheduledEnv } from "../../src/worker/env";
-import { createReviewCommenter, PreparedSendRejected } from "../../src/pipeline/comment";
+import {
+  createReviewCommenter,
+  PreparedSendRejected,
+  PublicationAuthorityUnavailable,
+  PublicationDispatchDrift,
+} from "../../src/pipeline/comment";
 import { syncSplitPair, createMigratedTestD1, seedTarget, type TestD1, syncReviewBotColumn } from "../store/helpers";
 import { readAttemptHandoff, reserveAttemptHandoff } from "../../src/store/review-route-store";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
@@ -255,7 +267,7 @@ async function seedConfirmedCrashed(db: TestD1, id: string, pay: PublicationPayl
   await stagePublication(db, { id, payload: pay, nowMs });
   const lease = await claimPublication(db, id, "consumer", nowMs + 1, "prepared");
   if (lease === null) throw new Error("test setup: claim failed");
-  const recorded = await recordPublicationProof(db, id, lease, proofOf(id, pay, nowMs + 2));
+  const recorded = await recordPublicationProof(db, id, lease, proofOf(id, pay, nowMs + 2), { atMs: nowMs + 2 });
   if (!recorded) throw new Error("test setup: proof recording failed");
   db.raw.prepare(`UPDATE review_publications SET lease_until_ms = ? WHERE id = ?`).run(nowMs - 1, id);
 }
@@ -371,12 +383,13 @@ function verifiedFor(associationId: string, findingRowId: string): VerifiedResol
 
 function okResolution(
   overrides: Partial<ReconcileReviewer> = {},
-  opts: { paused?: boolean; botLogin?: string } = {},
+  opts: { paused?: boolean; botLogin?: string; githubAppId?: number } = {},
 ): Extract<ReviewerResolution, { kind: "ok" }> {
   return {
     kind: "ok",
     paused: opts.paused ?? false,
     botLogin: opts.botLogin ?? "reconcile-bot[bot]",
+    githubAppId: opts.githubAppId ?? 1001,
     reviewer: {
       planReviewUpsert: async () => {
         throw new Error("planReviewUpsert not expected");
@@ -396,6 +409,9 @@ function okResolution(
       listDiscussion: async () => {
         throw new Error("listDiscussion not expected");
       },
+      observePublication: async () => {
+        throw new Error("observePublication not expected");
+      },
       resolveFindingThread: async () => {
         throw new Error("resolveFindingThread not expected");
       },
@@ -406,7 +422,7 @@ function okResolution(
 
 function okReviewer(
   overrides: Partial<ReconcileReviewer> = {},
-  opts: { paused?: boolean; routed?: string[]; botLogin?: string } = {},
+  opts: { paused?: boolean; routed?: string[]; botLogin?: string; githubAppId?: number } = {},
 ): NonNullable<LifecycleReconcileDeps["reviewer"]> {
   return async ({ appId, installationId }) => {
     opts.routed?.push(`${appId}:${installationId}`);
@@ -2709,198 +2725,567 @@ describe("budget refusal inside a claimed send (spec §7.11.1, P67-QC-018)", () 
   });
 });
 
-function issueOnlyDiscussion(author: string, body: string, ownAuthor = true) {
+/** One observation evidence record for a fake exact observer. */
+function observationEvidence(overrides: Partial<PublicationObservationEvidence> = {}): PublicationObservationEvidence {
   return {
-    listDiscussion: async () => ({
-      items: [
-        {
-          source: "issue" as const,
-          associationId: null,
-          id: "51",
-          author,
-          ownAuthor,
-          createdAt: "2026-01-01T00:00:00Z",
-          updatedAt: "2026-01-01T00:00:00Z",
-          body,
-        },
-      ],
-      issueCoverage: "complete" as const,
-      issueModelCoverage: "complete" as const,
-      issueDigest: "issue-digest",
-      capturedMs: T0,
-      threads: [],
-    }),
+    publicationId: "pub-1",
+    scope: { owner: SCOPE.owner, repo: SCOPE.repo, prNumber: SCOPE.prNumber },
+    observedAtMs: T0,
+    app: { githubAppId: 1001, appLogin: "acme-inspector[bot]" },
+    coverage: "complete",
+    pagesRead: 2,
+    commentsRead: 3,
+    finalPageStable: true,
+    headSha: SHA,
+    target: { commentId: null, state: "not-applicable", bodySha256: null },
+    exactCandidateIds: [],
+    exactCandidateProvenance: null,
+    conflicts: [],
+    bodySha256: "b".repeat(64),
+    ...overrides,
   };
 }
 
-describe("uncertain-publication discovery ownership (spec §7.5/§7.7, P67-QC-011)", () => {
-  test("discovery matches ONLY this App's authenticated authorship, never a generic [bot] suffix", async () => {
+function observingReactor(
+  result: PublicationObservation,
+  opts: { botLogin?: string; githubAppId?: number } = {},
+): Partial<ReconcileReviewer> {
+  return {
+    observePublication: async () => result,
+    ...(opts.botLogin === undefined && opts.githubAppId === undefined ? {} : {}),
+  };
+}
+
+function observing(
+  result: PublicationObservation,
+  opts: { botLogin?: string; githubAppId?: number } = {},
+): NonNullable<LifecycleReconcileDeps["reviewer"]> {
+  return okReviewer(observingReactor(result), opts);
+}
+
+/** An uncertain row: staged, then moved to `sending` by a lost response. */
+async function seedUncertain(db: TestD1, body = "degraded body"): Promise<void> {
+  await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body }), 120_000);
+  db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+}
+
+describe("uncertain-publication exact discovery (recovery §5.3/§6)", () => {
+  test("one exact observation is adopted, proved and applied without any send", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
-    const body = "degraded body";
+    // The fake's send verbs throw, so any publish attempt would fail the test.
     const summary = await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(
+      reviewer: observing(
+        { kind: "found", commentId: 8002, evidence: observationEvidence() },
+        { botLogin: "acme-inspector[bot]" },
+      ),
+    });
+
+    expect(summary.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    const row = db.raw
+      .query(`SELECT proof_json, recovery_action FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string; recovery_action: string };
+    expect((JSON.parse(row.proof_json) as PublicationProof).commentId).toBe(8002);
+    expect(row.recovery_action).toBe("adopted");
+  });
+
+  test("a wrong-App / conflict observation is never adopted and sends nothing", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: observing(
         {
-          listDiscussion: async () => ({
-            items: [
-              {
-                source: "issue",
-                associationId: null,
-                id: "51",
-                author: "other-app[bot]",
-                ownAuthor: false,
-                createdAt: "2026-01-01T00:00:00Z",
-                updatedAt: "2026-01-01T00:00:00Z",
-                body,
-              },
-            ],
-            issueCoverage: "complete",
-            issueModelCoverage: "complete",
-            issueDigest: "issue-digest",
-            capturedMs: T0,
-            threads: [],
+          kind: "conflict",
+          reason: "foreign-app",
+          evidence: observationEvidence({
+            conflicts: [{ commentId: 8002, reason: "foreign-app" }],
           }),
         },
         { botLogin: "acme-inspector[bot]" },
       ),
     });
 
-    expect(pubRow(db, "pub-1").phase).toBe("unknown");
     expect(summary.applied).toBe(0);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
     const unproven = db.raw
       .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
       .get() as { proof_json: string | null };
     expect(unproven.proof_json).toBeNull();
-
-    await reconcile(db, {
-      now: () => T0 + 600_000,
-      reviewer: okReviewer(issueOnlyDiscussion("acme-inspector", body), { botLogin: "acme-inspector[bot]" }),
-    });
-    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
   });
 
-  test("a HUMAN login equal to the App slug never proves authorship, even with the exact body", async () => {
+  test("an ambiguous observation sends nothing and stays unconfirmable", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
-    const body = "degraded body";
     const summary = await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(issueOnlyDiscussion("acme-inspector", body, false), {
-        botLogin: "acme-inspector[bot]",
+      reviewer: observing({
+        kind: "ambiguous",
+        reason: "duplicate-exact",
+        evidence: observationEvidence({ exactCandidateIds: [8001, 8002] }),
       }),
     });
 
-    expect(pubRow(db, "pub-1").phase).toBe("unknown");
-    expect(pubRow(db, "pub-1").attempts).toBe(2);
     expect(summary.applied).toBe(0);
-    expect(summary.unknown).toBe(1);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
     const unproven = db.raw
       .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
       .get() as { proof_json: string | null };
     expect(unproven.proof_json).toBeNull();
   });
 
-  test("the REST-shaped `<slug>[bot]` login is the same identity and still applies", async () => {
+  test("an incomplete observation never certifies absence and sends nothing", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
-    await reconcile(db, {
+    const summary = await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(issueOnlyDiscussion("acme-inspector[bot]", "degraded body"), {
-        botLogin: "acme-inspector[bot]",
+      reviewer: observing({
+        kind: "incomplete",
+        reason: "page-limit",
+        evidence: observationEvidence({ coverage: "incomplete", finalPageStable: false }),
       }),
     });
-    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+
+    expect(summary.applied).toBe(0);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
   });
-});
 
-
-function captureBackedDiscussion(
-  comments: Array<{ commentId: number; body: string; own: boolean }>,
-): NonNullable<Parameters<typeof okReviewer>[0]>["listDiscussion"] {
-  const octokit = {
-    graphql: async () => ({
-      repository: {
-        pullRequest: {
-          headRefOid: SHA,
-          comments: {
-            totalCount: comments.length,
-            pageInfo: { hasPreviousPage: false, startCursor: null },
-            nodes: comments.map((c) => ({
-              id: `i-${c.commentId}`,
-              fullDatabaseId: String(c.commentId),
-              body: c.body,
-              createdAt: "2026-01-01T00:00:00Z",
-              updatedAt: "2026-01-01T00:00:00Z",
-              author: { __typename: c.own ? "Bot" : "User", login: c.own ? "acme-inspector" : "mallory" },
-              viewerDidAuthor: c.own,
-            })),
-          },
-        },
+  test("a failed proof write leaves the row unconfirmed and the next pass adopts it", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+    let proofWrites = 0;
+    const inner = serializedBatches(db);
+    const failingProofDb: D1Like = {
+      prepare(query: string) {
+        if (query.includes("SET phase = 'confirmed'")) {
+          proofWrites += 1;
+          const statement = inner.prepare(query);
+          return {
+            bind: (...binds: unknown[]) =>
+              proofWrites === 1 ? ({ run: async () => ({ results: [], meta: { changes: 0 } }) } as never) : statement.bind(...binds),
+            first: () => statement.first(),
+            all: () => statement.all(),
+            run: () => statement.run(),
+          } as never;
+        }
+        return inner.prepare(query);
       },
-    }),
-  } as unknown as GraphqlOctokit;
-  return (input) => listDiscussionWithOctokit(octokit, input);
-}
+      batch: (statements) => inner.batch(statements),
+    };
 
-describe("uncertain-publication discovery through the real capture", () => {
-  const preparedBody = "<!-- mstar-inspector:review-degraded:v1 round=1 -->\n\na degraded body";
+    const first = await reconcileReviewLifecycle(
+      { ...asEnv(db), DB: failingProofDb as unknown as ScheduledEnv["DB"] },
+      {
+        log: SILENT_LOG,
+        now: () => T0,
+        reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+      },
+    );
 
-  test("an App-authored comment carrying the prepared body proves the publication (no backoff)", async () => {
+    expect(first.applied).toBe(0);
+    expect(proofWrites).toBe(1);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
+    const unproven = db.raw
+      .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string | null };
+    expect(unproven.proof_json).toBeNull();
+
+    const second = await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+    });
+    expect(second.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+  });
+
+  test("a row proven while this pass was planning is applied locally, not observed again", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body: preparedBody }), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
-    const summary = await reconcile(db, {
+    // Interleave: after the observer has been selected but before this pass
+    // claims, another lane proves the row. The claim-then-read fence must see
+    // the proof and apply, instead of observing over a proven publication.
+    let observed = 0;
+    const interleaved: D1Like = {
+      prepare(query: string) {
+        const statement = db.prepare(query);
+        if (query.includes("recovery_action = 'discovering'") && query.includes("RETURNING holder")) {
+          const bound = statement.bind.bind(statement);
+          return {
+            bind: (...binds: unknown[]) => {
+              const outer = bound(...binds);
+              return {
+                run: async () => {
+                  // Another lane proves the row and releases its claim between
+                  // this pass's selection and this claim.
+                  const lease = await claimPublication(db, "pub-1", "other-lane", T0, "sending");
+                  if (lease !== null) {
+                    await recordPublicationProof(db, "pub-1", lease, proofOf("pub-1", degradedPayload(SCOPE), T0), { atMs: T0 });
+                  }
+                  db.raw
+                    .prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`)
+                    .run();
+                  return outer.run();
+                },
+                first: () => outer.first(),
+                all: () => outer.all(),
+              };
+            },
+            first: () => statement.first(),
+            all: () => statement.all(),
+            run: () => statement.run(),
+          } as never;
+        }
+        return statement;
+      },
+      batch: (statements) => db.batch(statements),
+    };
+
+    const summary = await reconcileReviewLifecycle(
+      { ...asEnv(db), DB: interleaved as unknown as ScheduledEnv["DB"] },
+      {
+        log: SILENT_LOG,
+        now: () => T0,
+        reviewer: okReviewer({
+          observePublication: async () => {
+            observed += 1;
+            throw new Error("a proven row is never observed again");
+          },
+        }),
+      },
+    );
+
+    expect(observed).toBe(0);
+    expect(summary.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    expect(pubRow(db, "pub-1").last_error).toBeNull();
+  });
+
+  test("production adoption leaves the proof-liveness clock to SQL, and an expired lease is refused", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+
+    // Capture the exact bind list the production-shape run sends to the proof
+    // write. Production derives `now` from the wall clock, so the reconciler
+    // must NOT pre-sample it: the last bind is the SQL clock override.
+    const env = asEnv(db);
+    const inner = env.DB as unknown as D1Like;
+    let proofBinds: unknown[] | undefined;
+    const recordingDb: D1Like = {
+      prepare(query: string) {
+        const statement = inner.prepare(query);
+        if (!query.includes("SET phase = 'confirmed'")) return statement;
+        const bind = statement.bind.bind(statement);
+        return {
+          bind: (...values: unknown[]) => {
+            proofBinds = values;
+            return bind(...values);
+          },
+          first: () => statement.first(),
+          all: () => statement.all(),
+          run: () => statement.run(),
+        } as never;
+      },
+      batch: (statements) => inner.batch(statements),
+    };
+
+    const summary = await reconcileReviewLifecycle(
+      { ...env, DB: recordingDb as unknown as ScheduledEnv["DB"] },
+      {
+        log: SILENT_LOG,
+        // No `now` injected: this is the production shape.
+        reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+      },
+    );
+
+    expect(summary.applied).toBe(1);
+    // Production passes no clock override, so COALESCE falls through to the
+    // database's own strftime('now') at statement execution.
+    expect(proofBinds).toBeDefined();
+    expect(proofBinds![proofBinds!.length - 1]).toBeNull();
+
+    // The negative half: the very same statement shape refuses a lease that
+    // the database clock sees as already expired.
+    // The SQL clock is second-granular, so "expired" must be unambiguously in
+    // the past, not one millisecond ago.
+    const expiredUntilMs = Date.now() - 120_000;
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+           SET phase = 'sending', proof_json = NULL, recovery_state = 'pending',
+               holder = 'expired-holder', lease_epoch = lease_epoch + 1,
+               lease_until_ms = ?
+         WHERE id = 'pub-1'`,
+      )
+      .run(expiredUntilMs);
+    const expired = {
+      publicationId: "pub-1",
+      scope: SCOPE,
+      headSha: SHA,
+      kind: "degraded" as const,
+      round: 1,
+      commentId: 8003,
+      bodySha256: degradedPayload(SCOPE).bodySha256,
+      confirmedMs: Date.now(),
+    };
+    const lease = { holder: "expired-holder", epoch: 2, untilMs: expiredUntilMs };
+    expect(await recordPublicationProof(db, "pub-1", lease, expired)).toBe(false);
+    const row = db.raw
+      .query(`SELECT phase, proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { phase: string; proof_json: string | null };
+    expect(row.phase).toBe("sending");
+    expect(row.proof_json).toBeNull();
+  });
+
+  test("first adoption whose apply fails at the attempt cap still converges", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    // A REVIEW payload: its apply writes artifact + lifecycle chunks through
+    // `db.batch`, which is where the failure is injected below.
+    await seedPrepared(db, "pub-1", reviewPayload(SCOPE), 120_000);
+    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    // One discovery attempt left: the claim spends it, proof lands, apply fails.
+    db.raw
+      .prepare(`UPDATE review_publications SET attempts = ? WHERE id = 'pub-1'`)
+      .run(RECONCILE_DEFAULTS.lifecycleMaxAttempts - 1);
+
+    const env = asEnv(db);
+    const inner = env.DB as unknown as D1Like;
+    const failingApply: D1Like = {
+      prepare: (query) => inner.prepare(query),
+      batch: async () => {
+        throw new Error("local apply write failed");
+      },
+    };
+
+    const failed = await reconcileReviewLifecycle(
+      { ...env, DB: failingApply as unknown as ScheduledEnv["DB"] },
+      {
+        log: SILENT_LOG,
+        now: () => T0,
+        reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+      },
+    );
+
+    // Proof is durable, so the failure is an APPLY failure: the row must stay
+    // proven and due, never become a discovery local-error.
+    expect(failed.applied).toBe(0);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "confirmed", recovery_state: "pending" });
+    expect(pubRow(db, "pub-1").last_error).toContain("local apply write failed");
+    const proven = db.raw
+      .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string | null };
+    expect(proven.proof_json).not.toBeNull();
+
+    // The very next pass past the backoff applies it with no observation.
+    const converged = await reconcile(db, {
+      now: () => T0 + 2_000_000,
+      reviewer: okReviewer({
+        observePublication: async () => {
+          throw new Error("a proven row needs no observation");
+        },
+      }),
+    });
+    expect(converged.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    const row = db.raw
+      .query(`SELECT recovery_action FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { recovery_action: string };
+    expect(row.recovery_action).toBe("adopted");
+  });
+
+  test("a failed local apply of a proven row defers instead of parking local-error", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedConfirmedCrashed(db, "pub-1", reviewPayload(SCOPE));
+    // The discovery attempt cap is already spent: an apply failure must still
+    // be retried, never converted into a discovery exhaustion.
+    db.raw
+      .prepare(`UPDATE review_publications SET attempts = ? WHERE id = 'pub-1'`)
+      .run(RECONCILE_DEFAULTS.lifecycleMaxAttempts);
+
+    const env = asEnv(db);
+    const inner = env.DB as unknown as D1Like;
+    const failingDb: D1Like = {
+      prepare: (query) => inner.prepare(query),
+      batch: async () => {
+        throw new Error("local write failed");
+      },
+    };
+
+    const failed = await reconcileReviewLifecycle(
+      { ...env, DB: failingDb as unknown as ScheduledEnv["DB"] },
+      { log: SILENT_LOG, now: () => T0 + 1_000, reviewer: okReviewer() },
+    );
+
+    expect(failed.applied).toBe(0);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "confirmed", recovery_state: "pending" });
+    expect(pubRow(db, "pub-1").last_error).toContain("local write failed");
+    expect(pubRow(db, "pub-1").lease_until_ms).toBeNull();
+
+    const recovered = await reconcile(db, { now: () => T0 + 2_000_000, reviewer: okReviewer() });
+    expect(recovered.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+  });
+
+  test("a partial-chunk apply failure keeps the row confirmed and the next pass converges", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedConfirmedCrashed(db, "pub-1", reviewPayload(SCOPE));
+    // A failed APPLY must never be capped away by discovery attempts either.
+    db.raw
+      .prepare(`UPDATE review_publications SET attempts = ? WHERE id = 'pub-1'`)
+      .run(RECONCILE_DEFAULTS.lifecycleMaxAttempts);
+
+    // The artifact chunk lands, then the throw leaves the lifecycle half
+    // unwritten: a genuinely partial apply with its proof intact.
+    const env = asEnv(db);
+    const inner = env.DB as unknown as D1Like;
+    let chunks = 0;
+    const partialDb: D1Like = {
+      prepare: (query) => inner.prepare(query),
+      batch: async (statements) => {
+        chunks += 1;
+        const written = await inner.batch(statements);
+        if (chunks === 1) throw new Error("lifecycle chunk failed after the artifact half");
+        return written;
+      },
+    };
+
+    const failed = await reconcileReviewLifecycle(
+      { ...env, DB: partialDb as unknown as ScheduledEnv["DB"] },
+      { log: SILENT_LOG, now: () => T0 + 1_000, reviewer: okReviewer() },
+    );
+
+    expect(failed.applied).toBe(0);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "confirmed", recovery_state: "pending" });
+    expect(pubRow(db, "pub-1").last_error).not.toBeNull();
+    const artifact = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
+    expect(artifact.n).toBe(1);
+
+    // The retry stays due behind a bounded backoff — never parked — and the
+    // selector still surfaces the proven row past the discovery cap.
+    const converged = await reconcile(db, { now: () => T0 + 2_000_000, reviewer: okReviewer() });
+    expect(converged.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    const reviews = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
+    const findings = db.raw.query("SELECT COUNT(*) AS n FROM review_findings").get() as { n: number };
+    expect(reviews.n).toBe(1);
+    expect(findings.n).toBe(1);
+  });
+
+  test("observation is issued under the claimed action with the stored payload identity", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+    let seen: unknown;
+
+    await reconcile(db, {
       now: () => T0,
       reviewer: okReviewer(
         {
-          listDiscussion: captureBackedDiscussion([
-            { commentId: 8001, body: "a human comment", own: false },
-            { commentId: 8002, body: preparedBody, own: true },
-          ]),
+          observePublication: async (input) => {
+            seen = input;
+            return { kind: "found", commentId: 8002, evidence: observationEvidence() };
+          },
         },
-        { botLogin: "acme-inspector[bot]" },
+        { githubAppId: 1001 },
       ),
     });
 
-    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done", last_error: null });
-    expect(summary.applied).toBe(1);
-    expect(summary.unknown).toBe(0);
+    expect(seen).toMatchObject({
+      publicationId: "pub-1",
+      githubAppId: 1001,
+      headSha: SHA,
+      kind: "degraded",
+      round: 1,
+      targetCommentId: null,
+      body: "degraded body",
+      bodySha256: "c".repeat(64),
+      owner: SCOPE.owner,
+      repo: SCOPE.repo,
+      prNumber: SCOPE.prNumber,
+    });
+    const row = db.raw
+      .query(`SELECT lease_epoch, recovery_action, action_success FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { lease_epoch: number; recovery_action: string; action_success: string | null };
+    // The observation ran under a real recovery claim (a new action generation),
+    // and the terminal action is the adoption the proof justified.
+    expect(row.lease_epoch).toBe(1);
+    expect(row.recovery_action).toBe("adopted");
   });
 
-  test("a HUMAN comment carrying the identical body proves nothing and still settles as a miss", async () => {
+  test("a crash between adoption proof and apply converges on the next pass with no observation", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body: preparedBody }), 120_000);
+    await seedPrepared(db, "pub-1", reviewPayload(SCOPE), 120_000);
     db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
 
-    const summary = await reconcile(db, {
+    const first = await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(
-        { listDiscussion: captureBackedDiscussion([{ commentId: 8003, body: preparedBody, own: false }]) },
-        { botLogin: "acme-inspector[bot]" },
-      ),
+      reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+    });
+    expect(first.applied).toBe(1);
+
+    // Rewind to the post-proof / pre-apply window the crash would leave.
+    db.raw
+      .prepare(
+        `UPDATE review_publications SET phase = 'confirmed', recovery_state = 'pending',
+           applied_ms = NULL, holder = NULL, lease_until_ms = ? WHERE id = 'pub-1'`,
+      )
+      .run(T0 - 1);
+    db.raw.prepare("DELETE FROM reviews").run();
+    db.raw.prepare("DELETE FROM review_findings").run();
+
+    let observed = 0;
+    const second = await reconcile(db, {
+      now: () => T0 + 1_000,
+      reviewer: okReviewer({
+        observePublication: async () => {
+          observed += 1;
+          throw new Error("a confirmed row needs no observation");
+        },
+      }),
     });
 
-    expect(pubRow(db, "pub-1").phase).toBe("unknown");
-    expect(pubRow(db, "pub-1").attempts).toBe(2);
-    expect(summary.applied).toBe(0);
-    expect(summary.unknown).toBe(1);
-    const unproven = db.raw
-      .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
-      .get() as { proof_json: string | null };
-    expect(unproven.proof_json).toBeNull();
+    expect(observed).toBe(0);
+    expect(second.applied).toBe(1);
+    const reviews = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
+    expect(reviews.n).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+  });
+
+  test("adoption writes no review, no finding, no usage and calls no model", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+    });
+
+    const reviews = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
+    const findings = db.raw.query("SELECT COUNT(*) AS n FROM review_findings").get() as { n: number };
+    const usage = db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get() as { n: number };
+    const tokenUsage = db.raw.query("SELECT COUNT(*) AS n FROM review_token_usage").get() as { n: number };
+    expect(reviews.n).toBe(0);
+    expect(findings.n).toBe(0);
+    expect(usage.n).toBe(0);
+    expect(tokenUsage.n).toBe(0);
   });
 });
 
@@ -3027,6 +3412,69 @@ describe("runtime lifecycle selection", () => {
     expect(threadRow(db, "headroom-association").resolution_state).not.toBe("local-error");
   });
 
+  test("a parked row cannot starve a newly due one, and terminal rows are never selected", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    for (let index = 0; index < 3; index += 1) {
+      await seedPrepared(db, `old-${index}`, reviewPayload({ ...SCOPE, prNumber: 300 + index }), 500_000);
+      db.raw.prepare("UPDATE review_publications SET attempts = 2, phase = 'unknown' WHERE id = ?").run(`old-${index}`);
+    }
+    await seedPrepared(db, "fresh-1", reviewPayload({ ...SCOPE, prNumber: 400 }), 100);
+    db.raw
+      .prepare("UPDATE review_publications SET phase = 'superseded', recovery_state = 'done' WHERE id = 'old-0'")
+      .run();
+    db.raw
+      .prepare("UPDATE review_publications SET phase = 'failed' WHERE id = 'old-1'")
+      .run();
+
+    const selected = await listPublicationRecovery(db, T0, 2, 5);
+    const ids = selected.map((row) => row.id);
+    // Reserved slot: one never-attempted row joins the batch even though the
+    // older deferred rows are due first; terminal phases never appear.
+    expect(ids).toContain("fresh-1");
+    expect(ids).not.toContain("old-0");
+    expect(ids).not.toContain("old-1");
+    expect(ids).toEqual(["old-2", "fresh-1"]);
+    db.raw.close();
+  });
+
+  test("a scan reservation that cannot fit leaves the row unclaimed and spends no attempt", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "scan-a", reviewPayload(SCOPE, { round: 1 }), 120_000);
+    await seedPrepared(db, "scan-b", reviewPayload({ ...SCOPE, prNumber: 43 }, { round: 1 }), 120_000);
+    db.raw.prepare("UPDATE review_publications SET phase = 'unknown' WHERE id IN ('scan-a','scan-b')").run();
+    // The lane's minimum allowance cannot also hold the credential probe plus
+    // one complete scan, so discovery must never claim either row.
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('platform.reconcile.lifecycle.publication_lane_max_requests', ?, 'now')")
+      .run(String(RECONCILE_LIMITS.lifecyclePublicationLaneMaxRequests.min));
+
+    let reviewerCalls = 0;
+    let discussions = 0;
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: async (input) => {
+        reviewerCalls += 1;
+        await meterRequests(input.transport!, 4);
+        return okResolution({
+          listDiscussion: async () => {
+            discussions += 1;
+            throw new Error("discovery must not start without scan headroom");
+          },
+        });
+      },
+    });
+
+    expect(discussions).toBe(0);
+    expect(reviewerCalls).toBe(1);
+    expect(summary.examined).toBe(2);
+    for (const id of ["scan-a", "scan-b"]) {
+      expect(pubRow(db, id)).toMatchObject({ phase: "unknown", attempts: 0, lease_until_ms: null, recovery_state: "pending" });
+    }
+    db.raw.close();
+  });
+
   test("configured selection limit and attempt cap bound a pass with one snapshot", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
@@ -3044,7 +3492,9 @@ describe("runtime lifecycle selection", () => {
     const result = await reconcile(db, { now: () => T0 });
     expect(result.examined).toBe(1);
     expect(reads).toBe(1);
-    expect(pubRow(db, "runtime-0").phase).toBe("confirmed");
+    // A confirmed row carrying proof is applyable regardless of the automatic
+    // attempt cap: apply must never be starved (§8.1, Task 2 selection).
+    expect(pubRow(db, "runtime-0").phase).toBe("applied");
     db.raw.close();
   });
 });
@@ -3120,29 +3570,1436 @@ describe("publication reconciliation facts are durable events", () => {
     ]);
   });
 
-  test("a discovered publication is one sent fact on the publication lane", async () => {
+  test("an adopted publication is one adopted fact on the publication lane", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    const preparedBody = "<!-- mstar-inspector:review-degraded:v1 round=1 -->\n\na degraded body";
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body: preparedBody }), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
+    const pending: Promise<unknown>[] = [];
     await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(
-        {
-          listDiscussion: captureBackedDiscussion([
-            { commentId: 8001, body: "a human comment", own: false },
-            { commentId: 8002, body: preparedBody, own: true },
-          ]),
-        },
+      waitUntil: (promise) => void pending.push(promise),
+      reviewer: observing(
+        { kind: "found", commentId: 8002, evidence: observationEvidence() },
         { botLogin: "acme-inspector[bot]" },
       ),
     });
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await Promise.all(pending);
 
     expect(publicationFactsOf(db).map((fact) => [fact.lane, fact.outcome])).toEqual([
-      ["publication", "sent"],
+      ["publication", "discovered"],
+      ["publication", "applied"],
     ]);
+  });
+});
+
+/** An uncertain row whose prior dispatch ended in a COMPLETED exchange (a
+ *  502, say): quiescent, so a later complete absence observation may certify. */
+async function seedQuiescent(db: TestD1, dispatch = "completed", evidence = "HTTP 502: bad gateway"): Promise<void> {
+  await seedUncertain(db);
+  db.raw
+    .prepare(`UPDATE review_publications SET dispatch_state = ?, dispatch_evidence_json = ? WHERE id = 'pub-1'`)
+    .run(dispatch, evidence);
+}
+
+describe("conditional stored-payload republish (recovery §5)", () => {
+  test("complete absence plus quiescent dispatch sends the stored payload exactly once", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    const sends: Array<Record<string, unknown>> = [];
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async (input) => {
+          sends.push({ ...input });
+          return { posted: true, commentId: 9001 };
+        },
+      }),
+    });
+
+    expect(sends).toHaveLength(1);
+    // The send is the IMMUTABLE stored payload: same id, body, target, round.
+    expect(sends[0]).toMatchObject({
+      publicationId: "pub-1",
+      headSha: SHA,
+      round: 1,
+      targetCommentId: null,
+      body: "degraded body",
+    });
+    expect(summary.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    const row = db.raw
+      .query(`SELECT id, recovery_action, proof_json, action_evidence_digest FROM review_publications`)
+      .all() as Array<{ id: string; recovery_action: string; proof_json: string | null; action_evidence_digest: string | null }>;
+    // No second publication row, no round change, proof landed, terminal action.
+    expect(row).toHaveLength(1);
+    expect(row[0]!.recovery_action).toBe("republished");
+    expect((JSON.parse(row[0]!.proof_json!) as PublicationProof).commentId).toBe(9001);
+    expect(row[0]!.action_evidence_digest).not.toBeNull();
+  });
+
+  test("an absence observation without quiescence refuses to certify or send", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+
+    let sends = 0;
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({ kind: "absent", evidence: observationEvidence() }),
+        postPreparedDegraded: async () => {
+          sends += 1;
+          return { posted: true, commentId: 9001 };
+        },
+      }),
+    });
+
+    expect(sends).toBe(0);
+    expect(summary.applied).toBe(0);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
+    const row = db.raw
+      .query(`SELECT action_evidence_digest, proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { action_evidence_digest: string | null; proof_json: string | null };
+    expect(row.action_evidence_digest).toBeNull();
+    expect(row.proof_json).toBeNull();
+  });
+
+  test("a possibly-sent dispatch stays unconfirmable across passes — no blind second send", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+    db.raw
+      .prepare(`UPDATE review_publications SET dispatch_state = 'possibly-sent', dispatch_evidence_json = 'no response observed' WHERE id = 'pub-1'`)
+      .run();
+
+    let sends = 0;
+    const reviewer = okReviewer({
+      observePublication: async () => ({ kind: "absent", evidence: observationEvidence() }),
+      postPreparedDegraded: async () => {
+        sends += 1;
+        return { posted: true, commentId: 9001 };
+      },
+    });
+    await reconcile(db, { now: () => T0, reviewer });
+    await reconcile(db, { now: () => T0 + 600_000, reviewer });
+
+    expect(sends).toBe(0);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
+  });
+
+  test("a 502 is recorded as a completed exchange and never re-sent in the same pass", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
+
+    const badGateway = Object.assign(new Error("Bad Gateway"), { status: 502 });
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        planReviewUpsert: async (): Promise<UpsertPlan> => ({ action: "create", round: 1 }),
+        postPreparedDegraded: async () => {
+          throw badGateway;
+        },
+      }),
+    });
+
+    expect(summary.unknown).toBe(1);
+    const row = db.raw
+      .query(`SELECT phase, dispatch_state, dispatch_evidence_json, publication_evidence, proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as {
+        phase: string; dispatch_state: string; dispatch_evidence_json: string;
+        publication_evidence: string | null; proof_json: string | null;
+      };
+    // Quiescent (a completed exchange), but still no statement about whether
+    // the comment exists: the stored class stays unset and reads unconfirmable.
+    expect(row).toMatchObject({ phase: "unknown", dispatch_state: "completed" });
+    expect(row.dispatch_evidence_json).toContain("502");
+    expect(publicationEvidenceOf(row)).toBe("unconfirmable");
+  });
+
+  test("a first-send 502 row is adopted when the comment exists and republished only from complete absence", async () => {
+    // Exactly the row the consumer's first send leaves behind after a 502:
+    // claimed (`sending`), one attempt, the durable completed exchange, no proof.
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'sending', attempts = 1,
+                dispatch_state = 'completed', dispatch_evidence_json = 'HTTP 502: error code: 502'
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    let sends = 0;
+    const send = async () => {
+      sends += 1;
+      return { posted: true, commentId: 9100 };
+    };
+    // Quiescence alone is not send authority: an incomplete enumeration can
+    // neither certify absence nor dispatch the stored payload.
+    const incomplete = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "incomplete",
+          reason: "page-limit",
+          evidence: observationEvidence({ coverage: "incomplete", finalPageStable: false }),
+        }),
+        postPreparedDegraded: send,
+      }),
+    });
+    expect(sends).toBe(0);
+    expect(incomplete.applied).toBe(0);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
+    expect(
+      (db.raw
+        .prepare(`SELECT action_evidence_digest, proof_json FROM review_publications WHERE id = 'pub-1'`)
+        .get() as { action_evidence_digest: string | null; proof_json: string | null }).action_evidence_digest,
+    ).toBeNull();
+
+    // The comment did land after all: exact discovery adopts it, never a send.
+    const adopted = await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async () => ({ kind: "found", commentId: 9100, evidence: observationEvidence() }),
+        postPreparedDegraded: send,
+      }),
+    });
+    expect(sends).toBe(0);
+    expect(adopted.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+  });
+
+  test("a lost response records possibly-sent and the next pass adopts instead of resending", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
+
+    let sends = 0;
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        planReviewUpsert: async (): Promise<UpsertPlan> => ({ action: "create", round: 1 }),
+        postPreparedDegraded: async () => {
+          sends += 1;
+          throw new Error("socket hang up");
+        },
+      }),
+    });
+    expect(sends).toBe(1);
+    expect(
+      (db.raw.prepare(`SELECT dispatch_state FROM review_publications WHERE id = 'pub-1'`).get() as { dispatch_state: string }).dispatch_state,
+    ).toBe("possibly-sent");
+
+    const applied = await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: observing({ kind: "found", commentId: 9001, evidence: observationEvidence() }),
+    });
+    expect(sends).toBe(1);
+    expect(applied.applied).toBe(1);
+  });
+
+  test("a typed zero-dispatch refusal refunds and returns to a fenced recoverable state", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    let sends = 0;
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({ kind: "absent", evidence: observationEvidence() }),
+        postPreparedDegraded: async () => {
+          sends += 1;
+          throw new PublicationAuthorityUnavailable("the journal claim is no longer held — nothing was sent");
+        },
+      }),
+    });
+
+    expect(sends).toBe(1);
+    expect(summary.applied).toBe(0);
+    const row = db.raw
+      .query(`SELECT phase, recovery_action, action_success, attempts, dispatch_state, proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as {
+        phase: string; recovery_action: string; action_success: string | null;
+        attempts: number; dispatch_state: string; proof_json: string | null;
+      };
+    // The phase is whatever the authorization left (`sending` for a row that
+    // was already possibly-sent); the action is the fenced recoverable state.
+    expect(row).toMatchObject({
+      phase: "sending",
+      recovery_action: "ready-to-send",
+      action_success: null,
+      dispatch_state: "zero-dispatch",
+    });
+    expect(row.proof_json).toBeNull();
+    // Refunded: the discovery claim's attempt survives, the refused send's does not.
+    expect(row.attempts).toBe(1);
+    // Neither the ordinary first-send path nor a blind sender can take it.
+    expect(await claimPublication(db, "pub-1", "consumer", T0 + 1000, "prepared")).toBeNull();
+  });
+
+  test("a certificate older than its freshness window authorizes nothing", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    let sends = 0;
+    const reviewer = okReviewer({
+      observePublication: async () => ({ kind: "absent", evidence: observationEvidence() }),
+      postPreparedDegraded: async () => {
+        sends += 1;
+        return { posted: true, commentId: 9001 };
+      },
+    });
+    // First pass certifies but the send is refused before dispatch.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({ kind: "absent", evidence: observationEvidence() }),
+        postPreparedDegraded: async () => {
+          sends += 1;
+          throw new PublicationAuthorityUnavailable("nothing was sent");
+        },
+      }),
+    });
+    expect(sends).toBe(1);
+    expect(
+      (db.raw.prepare(`SELECT recovery_action FROM review_publications WHERE id = 'pub-1'`).get() as { recovery_action: string }).recovery_action,
+    ).toBe("ready-to-send");
+
+    // Well past the window the certificate is stale: the row falls back to
+    // discovery instead of sending on old evidence.
+    await reconcile(db, { now: () => T0 + 10 * 60_000, reviewer });
+    expect(
+      (db.raw.prepare(`SELECT recovery_action FROM review_publications WHERE id = 'pub-1'`).get() as { recovery_action: string }).recovery_action,
+    ).toBe("discovering");
+  });
+});
+
+describe("dispatch quiescence is never reused across an authorization (L2)", () => {
+  test("authorization flips the prior dispatch fact so a crash cannot certify absence again", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // A send whose fence refuses: zero dispatch, refund, ready-to-send again.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({ kind: "absent", evidence: observationEvidence() }),
+        postPreparedDegraded: async () => {
+          throw new PublicationAuthorityUnavailable("nothing was sent");
+        },
+      }),
+    });
+    const digest = (
+      db.raw.prepare(`SELECT action_evidence_digest FROM review_publications WHERE id = 'pub-1'`).get() as {
+        action_evidence_digest: string | null;
+      }
+    ).action_evidence_digest;
+    expect(digest).not.toBeNull();
+
+    // Authorize under a fresh claim, then simulate a crash before any outcome:
+    // the PREVIOUS completed(502) fact must no longer describe the row.
+    const lease = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: T0 + 1000 }))!;
+    expect(lease).not.toBeNull();
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, digest!, T0 + 1000)).toEqual(lease);
+    const row = db.raw
+      .query(`SELECT dispatch_state, dispatch_evidence_json, recovery_action FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { dispatch_state: string; dispatch_evidence_json: string; recovery_action: string };
+    expect(row).toMatchObject({ dispatch_state: "possibly-sent", recovery_action: "sending" });
+    expect(row.dispatch_evidence_json).toContain("no dispatch outcome recorded");
+
+    // A later complete absence observation cannot certify: the row is no longer
+    // quiescent, so a certificate claiming the old dispatch fact is refused.
+    db.raw
+      .prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL, recovery_action = 'discovering' WHERE id = 'pub-1'`)
+      .run();
+    const again = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: T0 + 2000 }))!;
+    const certificate = {
+      publicationId: "pub-1",
+      scope: SCOPE,
+      headSha: SHA,
+      kind: "degraded" as const,
+      round: 1,
+      targetCommentId: null,
+      bodySha256: "c".repeat(64),
+      observationId: "obs",
+      observedMs: T0 + 2000,
+      claimEpoch: again.lease.epoch,
+      actionGeneration: again.action.generation,
+      appId: APP,
+      provenance: "rest:performed_via_github_app:1001",
+      dispatch: { state: "completed" as const, evidence: "HTTP 502: bad gateway" },
+      coverage: { pages: 2, complete: true, finalCount: 3, stable: true },
+      targetObservation: "absent" as const,
+      targetBodySha256: null,
+      candidates: { exact: 0, samePublicationId: 0, sameTarget: 0, newerRound: 0, foreignApp: 0 },
+      evidenceDigest: "f".repeat(64),
+    };
+    expect(await recordPublicationAbsence(db, "pub-1", again.lease, certificate, T0 + 2001)).toBe(false);
+  });
+
+  test("a plain Error that merely says 'timed out' is possibly-sent, not quiescent", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        planReviewUpsert: async (): Promise<UpsertPlan> => ({ action: "create", round: 1 }),
+        postPreparedDegraded: async () => {
+          throw new Error("request timed out while publishing");
+        },
+      }),
+    });
+    expect(
+      (db.raw.prepare(`SELECT dispatch_state FROM review_publications WHERE id = 'pub-1'`).get() as { dispatch_state: string })
+        .dispatch_state,
+    ).toBe("possibly-sent");
+  });
+
+  test("a named abort/timeout error is still only possibly-sent — no name guessing", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        planReviewUpsert: async (): Promise<UpsertPlan> => ({ action: "create", round: 1 }),
+        postPreparedDegraded: async () => {
+          throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+        },
+      }),
+    });
+    expect(
+      (db.raw.prepare(`SELECT dispatch_state FROM review_publications WHERE id = 'pub-1'`).get() as { dispatch_state: string })
+        .dispatch_state,
+    ).toBe("possibly-sent");
+  });
+});
+
+describe("an update whose target still shows the verified previous round (L2)", () => {
+  async function seedQuiescentUpdate(pay: PublicationPayload): Promise<TestD1> {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", pay, 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications SET phase = 'sending', attempts = 1,
+           dispatch_state = 'completed', dispatch_evidence_json = 'HTTP 502: bad gateway' WHERE id = 'pub-1'`,
+      )
+      .run();
+    return db;
+  }
+
+  test("degraded: a 502 update republishes over the verified previous-round target", async () => {
+    const pay = degradedPayload(SCOPE, { round: 2, targetCommentId: 7, body: "degraded round 2" });
+    const db = await seedQuiescentUpdate(pay);
+    const sends: Array<Record<string, unknown>> = [];
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({
+            target: { commentId: 7, state: "previous-round", bodySha256: "b".repeat(64) },
+          }),
+        }),
+        postPreparedDegraded: async (input) => {
+          sends.push({ ...input });
+          return { posted: true, commentId: 9100 };
+        },
+      }),
+    });
+
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ publicationId: "pub-1", targetCommentId: 7, round: 2, body: "degraded round 2" });
+    // The send is bound to the certified operation, never a fresh choice.
+    expect(sends[0]!.authorizedDispatch).toMatchObject({ operation: "update" });
+    expect(summary.applied).toBe(1);
+    const row = db.raw
+      .query(`SELECT phase, recovery_action, proof_json, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { phase: string; recovery_action: string; proof_json: string; action_evidence_json: string };
+    expect(row).toMatchObject({ phase: "applied", recovery_action: "republished" });
+    expect((JSON.parse(row.proof_json) as PublicationProof).commentId).toBe(9100);
+    expect(JSON.parse(row.action_evidence_json).targetObservation).toBe("expected-previous-target");
+  });
+
+  test("review: a 502 update republishes the stored round over the previous-round target", async () => {
+    const pay = reviewPayload(SCOPE, { round: 2, targetCommentId: 7, body: "review round 2" });
+    const db = await seedQuiescentUpdate(pay);
+    const sends: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({
+            target: { commentId: 7, state: "previous-round", bodySha256: "b".repeat(64) },
+          }),
+        }),
+        postPreparedReview: async (input) => {
+          sends.push({ ...input });
+          return { commentId: 9200 };
+        },
+      }),
+    });
+
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ publicationId: "pub-1", targetCommentId: 7, round: 2, body: "review round 2" });
+    expect(sends[0]!.authorizedDispatch).toMatchObject({ operation: "update" });
+    const row = db.raw
+      .query(`SELECT proof_json, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string | null; action_evidence_json: string };
+    expect((JSON.parse(row.proof_json!) as PublicationProof).commentId).toBe(9200);
+    expect(JSON.parse(row.action_evidence_json).targetObservation).toBe("expected-previous-target");
+  });
+
+  test("a certified dispatch whose state moved drops the certificate and returns to discovery (QC2-01)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    let sent: Record<string, unknown> | undefined;
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async (input) => {
+          sent = { ...input };
+          throw new PublicationDispatchDrift("the PR head moved since the certificate");
+        },
+      }),
+    });
+
+    // The sender was bound to the certified CREATE, never a fresh choice.
+    expect(sent?.authorizedDispatch).toMatchObject({ operation: "create" });
+    expect(summary.applied).toBe(0);
+    const row = db.raw
+      .query(
+        `SELECT recovery_action, action_evidence_digest, action_evidence_json, dispatch_state, proof_json
+           FROM review_publications WHERE id = 'pub-1'`,
+      )
+      .get() as {
+        recovery_action: string;
+        action_evidence_digest: string | null;
+        action_evidence_json: string | null;
+        dispatch_state: string;
+        proof_json: string | null;
+      };
+    // The stale certificate is gone, the dispatch is provably zero-effect, and
+    // the row owes a fresh observation before any new send.
+    expect(row).toMatchObject({
+      recovery_action: "discovering",
+      action_evidence_digest: null,
+      action_evidence_json: null,
+      dispatch_state: "zero-dispatch",
+      proof_json: null,
+    });
+  });
+
+  test("a DISPATCHED drift charges the attempt; a zero-dispatch one refunds it (BUG-02)", async () => {
+    // Two identical rows, two drift proofs: the refused update (403/404)
+    // reached GitHub, so only the pre-dispatch drift may return the attempt.
+    async function drift(refusalStatus?: number): Promise<Record<string, unknown>> {
+      const db = createMigratedTestD1();
+      seedApp(db, APP);
+      await seedQuiescent(db);
+      db.raw
+        .prepare(
+          `UPDATE review_publications
+              SET attempts = 2, trigger_action_armed = 1, trigger_attempts = 0, trigger_max_attempts = 2
+            WHERE id = 'pub-1'`,
+        )
+        .run();
+      await reconcile(db, {
+        now: () => T0,
+        reviewer: okReviewer({
+          observePublication: async () => ({
+            kind: "absent",
+            evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+          }),
+          postPreparedDegraded: async () => {
+            // Exactly what the sender throws: the refusal's own status, never
+            // a hand-attached field that production does not set.
+            throw new PublicationDispatchDrift(
+              refusalStatus === undefined
+                ? "the PR head moved since the certificate"
+                : `certified degraded update of comment 7 was refused (HTTP ${refusalStatus}) — a recovery certificate never falls back to a create`,
+              refusalStatus,
+            );
+          },
+        }),
+      });
+      const row = db.raw
+        .query(
+          `SELECT recovery_action, action_evidence_digest, dispatch_state, attempts, trigger_attempts, proof_json
+             FROM review_publications WHERE id = 'pub-1'`,
+        )
+        .get() as Record<string, unknown>;
+      return row;
+    }
+
+    expect(await drift(404)).toMatchObject({
+      recovery_action: "discovering",
+      action_evidence_digest: null,
+      dispatch_state: "completed",
+      proof_json: null,
+      // 2 seeded + 1 republish claim, never refunded.
+      attempts: 3,
+      trigger_attempts: 1,
+    });
+    expect(await drift()).toMatchObject({
+      recovery_action: "discovering",
+      dispatch_state: "zero-dispatch",
+      proof_json: null,
+      // The same claim is returned: nothing left the Worker.
+      attempts: 2,
+      trigger_attempts: 0,
+    });
+  });
+
+  test("a certified but NOT YET AUTHORIZED create may not claim a new comment id (QC2-02/A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: the absence was certified, but the send was refused BEFORE
+    // dispatch — the certificate is retained and nothing was authorized.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new PreparedSendRejected("refused before dispatch");
+        },
+      }),
+    });
+    const row = db.raw
+      .query(`SELECT recovery_action, action_success, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { recovery_action: string; action_success: string | null; action_evidence_json: string | null };
+    // Certificate retained, send right NOT granted.
+    expect(row).toMatchObject({ recovery_action: "ready-to-send", action_success: null });
+    expect(JSON.parse(row.action_evidence_json!).targetObservation).toBe("absent");
+
+    // Pass 2: the certificate is stale, so discovery runs — without any create
+    // authorization, an exact comment at a NEW id stays a target conflict.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "conflict",
+            reason: "target-mismatch",
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9400],
+            }),
+          };
+        },
+      }),
+    });
+
+    expect(observed[0]?.authorizedCreate).toBeUndefined();
+  });
+
+  test("a failed discovery read keeps the authorized create claim for the next claim (A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: authorized create dispatched, response lost.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    });
+
+    // Pass 2: discovery's own read fails — the row must keep its authorization.
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async () => {
+          throw new Error("network unreachable");
+        },
+      }),
+    });
+    expect(
+      (db.raw
+        .prepare(`SELECT action_success, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+        .get() as { action_success: string | null; action_evidence_json: string | null }).action_success,
+    ).toBe("republished");
+
+    // Pass 3: the next claim still resumes as an AUTHORIZED create.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 1_200_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "found",
+            commentId: 9500,
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9500],
+            }),
+          };
+        },
+      }),
+    });
+    expect(observed[0]?.authorizedCreate).toBe(true);
+  });
+
+  test("an unauthorized certificate with a candidate and no proof cannot claim a new id (A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: absence certified, the send refused BEFORE dispatch — the
+    // certificate remains but no send was authorized (the refund cleared it).
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new PreparedSendRejected("refused before dispatch");
+        },
+      }),
+    });
+    // Discovery wrote the candidate for the comment it found; its proof never
+    // landed (the claim was released by the crash) and the row was migrated.
+    const orphan = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1",
+      holder: "crashed-discovery",
+      nowMs: T0 + 1000,
+    }))!;
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", orphan.lease, T0 + 1100)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const migrated = db.raw
+      .prepare(`SELECT send_authorized_ms, adoption_candidate_ms FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { send_authorized_ms: number | null; adoption_candidate_ms: number | null };
+    expect(migrated).toEqual({ send_authorized_ms: null, adoption_candidate_ms: T0 + 1100 });
+
+    // The next discovery must NOT claim the found id as its own create.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "conflict",
+            reason: "target-mismatch",
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9700],
+            }),
+          };
+        },
+      }),
+    });
+    expect(observed[0]?.authorizedCreate).toBeUndefined();
+  });
+
+  test("a migrated row whose authorization is provable keeps claiming its create (A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: an authorized create whose response was lost.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    });
+
+    // The PRE-0151 row shape: the authorization existed only in action_success.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET send_authorized_ms = NULL, adoption_candidate_ms = NULL,
+                action_success = 'republished', action_ms = ?, updated_ms = ?
+          WHERE id = 'pub-1'`,
+      )
+      .run(T0 + 1000, T0 + 1000);
+    const backfill = readFileSync(
+      new URL("../../migrations/0151_publication_send_authority.sql", import.meta.url),
+      "utf8",
+    ).match(/UPDATE[\s\S]*?;/g) ?? [];
+    for (const statement of backfill) db.raw.run(statement);
+    expect(
+      (db.raw.prepare(`SELECT send_authorized_ms FROM review_publications WHERE id = 'pub-1'`).get() as {
+        send_authorized_ms: number | null;
+      }).send_authorized_ms,
+    ).not.toBeNull();
+
+    // The next discovery still resumes the authorized create.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "found",
+            commentId: 9800,
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9800],
+            }),
+          };
+        },
+      }),
+    });
+    expect(observed[0]?.authorizedCreate).toBe(true);
+  });
+
+  test("a candidate whose proof never landed still lets discovery claim the authorized create (A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: the authorized create was dispatched and its response was lost.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    });
+    // The discovery candidate was persisted through the real store call; its
+    // proof write never landed (the claim was released by the crash).
+    const orphan = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1",
+      holder: "crashed-discovery",
+      nowMs: T0 + 1000,
+    }))!;
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", orphan.lease, T0 + 1100)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+
+    // Pass 2: the next discovery still claims the create and adopts the comment.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "found",
+            commentId: 9600,
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9600],
+            }),
+          };
+        },
+      }),
+    });
+    expect(observed[0]?.authorizedCreate).toBe(true);
+    const row = db.raw
+      .query(`SELECT phase, recovery_action, proof_json, adoption_candidate_ms, send_authorized_ms FROM review_publications WHERE id = 'pub-1'`)
+      .get() as {
+        phase: string;
+        recovery_action: string;
+        proof_json: string | null;
+        adoption_candidate_ms: number | null;
+        send_authorized_ms: number | null;
+      };
+    expect((JSON.parse(row.proof_json!) as PublicationProof).commentId).toBe(9600);
+    // The candidate is the observation's outcome: the terminal action is adopted.
+    expect(row).toMatchObject({ phase: "applied", recovery_action: "adopted" });
+    expect(row.adoption_candidate_ms).not.toBeNull();
+  });
+
+  test("a lost create response leaves discovery allowed to adopt the new comment id (QC2-02)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: absence certified, the create dispatched, its response lost.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    });
+    const certified = db.raw
+      .query(`SELECT recovery_action, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { recovery_action: string; action_evidence_json: string | null };
+    // The certificate survives an uncertain dispatch (the action stays
+    // `sending`): it is what authorizes the bounded adoption of the comment
+    // that create may have left behind.
+    expect(certified.recovery_action).toBe("sending");
+    expect(JSON.parse(certified.action_evidence_json!).targetObservation).toBe("absent");
+
+    // Pass 2: the certificate is stale, so the row is rediscovered — and the
+    // observer is told a CREATE was certified, so the new id is adoptable.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "found",
+            commentId: 9300,
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9300],
+            }),
+          };
+        },
+      }),
+    });
+
+    expect(observed[0]?.authorizedCreate).toBe(true);
+    const proof = db.raw
+      .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string | null };
+    expect((JSON.parse(proof.proof_json!) as PublicationProof).commentId).toBe(9300);
+  });
+
+});
+
+/**
+ * Final QC (Track C): recovery budget refusals, the two independent attempt
+ * lanes, selection fairness for a paused App, and the legacy proof→apply lane.
+ */
+describe("final QC — recovery budgets, lane counts and selection fairness", () => {
+  function pubState(db: TestD1, id: string) {
+    return db.raw
+      .prepare(
+        `SELECT phase, recovery_state, recovery_action, action_reason, attempts, trigger_attempts,
+                next_attempt_ms, lease_until_ms, last_error
+           FROM review_publications WHERE id = ?`,
+      )
+      .get(id) as {
+      phase: string;
+      recovery_state: string;
+      recovery_action: string;
+      action_reason: string | null;
+      attempts: number;
+      trigger_attempts: number;
+      next_attempt_ms: number | null;
+      lease_until_ms: number | null;
+      last_error: string | null;
+    };
+  }
+
+  test("QC3-01 a two-page scan refused mid-walk returns the attempt and finishes next pass", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "scan-multi", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering', dispatch_state = 'possibly-sent'
+          WHERE id = 'scan-multi'`,
+      )
+      .run();
+    // The lane's minimum funds the credential probe and one page's walk, but
+    // not the second page's stability re-pass: the refusal lands AFTER the claim.
+    const laneKey = "platform.reconcile.lifecycle.publication_lane_max_requests";
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run(laneKey, String(RECONCILE_LIMITS.lifecyclePublicationLaneMaxRequests.min));
+
+    let pagesFetched = 0;
+    let headsRead = 0;
+    let refusedPasses = 0;
+    // Mirrors the production observer's two-page walk (walk + stability pass +
+    // head read) over the run transport, including its refusal classification.
+    const reviewer: NonNullable<LifecycleReconcileDeps["reviewer"]> = async ({ transport }) => {
+      await meterRequests(transport!, RECONCILE_REQUEST_ESTIMATES.credentials);
+      return okResolution({
+        observePublication: async () => {
+          const read = async (label: string): Promise<boolean> => {
+            try {
+              await transport!.fetchImpl(`https://api.github.com/repos/acme/widgets/issues/42/comments?${label}`);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          for (const page of [1, 2, 1, 2]) {
+            if (!(await read(`page=${page}`))) {
+              refusedPasses += 1;
+              return {
+                kind: "unavailable" as const,
+                reason: "budget-refused" as const,
+                evidence: observationEvidence({
+                  coverage: "unavailable",
+                  finalPageStable: false,
+                  pagesRead: pagesFetched,
+                  declaredPages: 2,
+                }),
+              };
+            }
+            pagesFetched += 1;
+          }
+          if (!(await read("head"))) {
+            refusedPasses += 1;
+            return {
+              kind: "unavailable" as const,
+              reason: "budget-refused" as const,
+              evidence: observationEvidence({
+                coverage: "unavailable",
+                finalPageStable: false,
+                pagesRead: pagesFetched,
+                declaredPages: 2,
+              }),
+            };
+          }
+          headsRead += 1;
+          return {
+            kind: "absent" as const,
+            evidence: observationEvidence({ declaredPages: 2, observedAtMs: T0 }),
+          };
+        },
+      });
+    };
+
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch;
+    try {
+    await reconcile(db, { now: () => T0, reviewer });
+    expect(refusedPasses).toBe(1);
+    const afterFirst = pubState(db, "scan-multi");
+    expect(afterFirst).toMatchObject({
+      attempts: 0, recovery_state: "pending", recovery_action: "idle", lease_until_ms: null,
+    });
+    expect(pagesFetched).toBe(3);
+    expect(headsRead).toBe(0);
+
+    // Next pass, raised headroom: the same scan completes and normal lane
+    // accounting resumes (one attempt, a deferred unproven absence).
+    db.raw.prepare("UPDATE review_runtime_settings SET value = ? WHERE key = ?")
+      .run(String(RECONCILE_DEFAULTS.lifecyclePublicationLaneMaxRequests), laneKey);
+    await reconcile(db, { now: () => T0 + 1_000, reviewer });
+    expect(pagesFetched).toBe(7);
+    expect(headsRead).toBe(1);
+    expect(pubState(db, "scan-multi")).toMatchObject({ attempts: 1, recovery_state: "pending" });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    db.raw.close();
+  });
+
+  test("QC3-01 a scan wider than the whole round cap is parked with its reason, not retried", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "scan-wide", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering'
+          WHERE id = 'scan-wide'`,
+      )
+      .run();
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "incomplete",
+          reason: "budget-spent",
+          evidence: observationEvidence({
+            coverage: "incomplete",
+            finalPageStable: false,
+            pagesRead: 3,
+            declaredPages: 100,
+          }),
+        }),
+      }),
+    });
+    const row = pubState(db, "scan-wide");
+    expect(row.recovery_state).toBe("local-error");
+    expect(row.last_error).toContain("round cap");
+    db.raw.close();
+  });
+  test("QC3-01 a target-bearing scan is parked when only its missing target read does not fit (BUG-01)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    // 40 pages: walk + stability re-pass + head read is exactly the 81-request
+    // round cap; the update's direct target read makes it 82.
+    await seedPrepared(db, "scan-update", reviewPayload(SCOPE, { round: 2, targetCommentId: 7 }), 120_000);
+    await seedPrepared(db, "scan-create", reviewPayload(SCOPE, { headSha: "f".repeat(40) }), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering'
+          WHERE id IN ('scan-update', 'scan-create')`,
+      )
+      .run();
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run("platform.reconcile.lifecycle.max_requests", "81");
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "incomplete",
+          reason: "budget-spent",
+          evidence: observationEvidence({
+            coverage: "incomplete",
+            finalPageStable: false,
+            pagesRead: 3,
+            declaredPages: 40,
+          }),
+        }),
+      }),
+    });
+    // The update can never certify absence inside the round: operator-visible
+    // debt, not a recurring budget-refused livelock.
+    const update = pubState(db, "scan-update");
+    expect(update.recovery_state).toBe("local-error");
+    expect(update.last_error).toContain("scan needs 82 requests");
+    // The identical create scan fits the same cap, so it stays due instead.
+    expect(pubState(db, "scan-create")).toMatchObject({ attempts: 0, recovery_state: "pending" });
+    db.raw.close();
+  });
+
+  test("QC3-02 the user lane settles on its own count and survives automatic exhaustion", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "user-lane", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering', attempts = 5,
+                trigger_action_armed = 1, trigger_attempts = 0, trigger_max_attempts = 2
+          WHERE id = 'user-lane'`,
+      )
+      .run();
+
+    let observations = 0;
+    const failing: NonNullable<LifecycleReconcileDeps["reviewer"]> = async () =>
+      okResolution({
+        observePublication: async () => {
+          observations += 1;
+          throw new Error("provider read failed");
+        },
+      });
+    await reconcile(db, { now: () => T0, reviewer: failing });
+    const afterFirst = pubState(db, "user-lane");
+    expect(afterFirst).toMatchObject({ recovery_state: "pending", attempts: 6, trigger_attempts: 1 });
+    expect(afterFirst.action_reason).not.toBe("attempt-budget");
+
+    await reconcile(db, {
+      now: () => T0 + 61_000,
+      reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+    });
+    expect(observations).toBe(1);
+    expect(pubState(db, "user-lane")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    db.raw.close();
+  });
+
+  test("QC3-02 a crash after the final automatic claim is parked, never a fake pending", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "auto-crash", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering', attempts = 1, lease_until_ms = ?
+          WHERE id = 'auto-crash'`,
+      )
+      .run(T0 - 1);
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run("platform.reconcile.lifecycle.max_attempts", "1");
+
+    let reviewerCalls = 0;
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: async () => {
+        reviewerCalls += 1;
+        throw new Error("no work is admissible for an exhausted row");
+      },
+    });
+    expect(reviewerCalls).toBe(0);
+    expect(summary.examined).toBe(1);
+    expect(pubState(db, "auto-crash")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked", action_reason: "attempt-budget",
+    });
+    db.raw.close();
+  });
+
+  test("QC3-03 a paused ready row cannot hold the only slot from a healthy App", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    seedApp(db, APP_B, { githubAppId: 1002, installationId: SCOPE_B.installationId });
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run("platform.reconcile.lifecycle.select_limit", "1");
+    await seedPrepared(db, "paused", degradedPayload(SCOPE), 500_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'ready-to-send'
+          WHERE id = 'paused'`,
+      )
+      .run();
+    await seedPrepared(db, "healthy", reviewPayload(SCOPE_B), 120_000);
+
+    let posts = 0;
+    const reviewer: NonNullable<LifecycleReconcileDeps["reviewer"]> = async ({ appId }) =>
+      okResolution(
+        {
+          planReviewUpsert: async () => ({ action: "create", round: 1 }),
+          postPreparedReview: async () => {
+            posts += 1;
+            return { commentId: 777 };
+          },
+        },
+        { paused: appId === APP },
+      );
+
+    await reconcile(db, { now: () => T0, reviewer });
+    expect(pubState(db, "paused")).toMatchObject({
+      attempts: 0, recovery_state: "pending", recovery_action: "idle", next_attempt_ms: T0 + 60_000,
+    });
+    expect(posts).toBe(0);
+
+    await reconcile(db, { now: () => T0 + 30_000, reviewer });
+    expect(posts).toBe(1);
+    expect(pubState(db, "healthy").phase).toBe("applied");
+    expect(pubState(db, "paused").attempts).toBe(0);
+    db.raw.close();
+  });
+
+  test("QC3-07 a legacy confirmed+proof local-error row applies with no GitHub or model call", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    // A real assessment in the payload: applying it proves the whole chain
+    // (claim -> apply chunks -> mark applied), not only the terminal marker.
+    const payload = reviewPayload(SCOPE, {
+      lifecycle: {
+        ...lifecycleRound(["finding-row-1"]),
+        assessments: [{
+          rowId: "finding-row-1",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: null,
+          relatedCurrentFindingIndexes: [],
+        }],
+      },
+    });
+    await seedConfirmedCrashed(db, "legacy-proof", payload);
+    seedFindingRow(db, "finding-row-1", "legacy-proof", SCOPE, "open");
+    // Exactly the shape migration 0148 leaves for a pre-action row whose local
+    // apply ran out after its remote publication was already proven.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET attempts = 5, recovery_state = 'local-error', recovery_action = 'blocked',
+                action_reason = 'legacy-exhausted', publication_evidence = 'published'
+          WHERE id = 'legacy-proof'`,
+      )
+      .run();
+
+    const summary = await reconcile(db, {
+      now: () => T0 + 1_000,
+      reviewer: async () => {
+        throw new Error("a proven local apply needs no GitHub");
+      },
+    });
+    expect(summary.applied).toBe(1);
+    // End to end: the selector exposed it, the ordinary claim took it (one more
+    // attempt), and the apply landed — with the proof still readable.
+    const applied = db.raw
+      .prepare(
+        `SELECT phase, recovery_state, attempts, proof_json, applied_ms, lease_epoch, holder
+           FROM review_publications WHERE id = 'legacy-proof'`,
+      )
+      .get() as {
+      phase: string;
+      recovery_state: string;
+      attempts: number;
+      proof_json: string | null;
+      applied_ms: number | null;
+      lease_epoch: number;
+      holder: string | null;
+    };
+    expect(applied).toMatchObject({ phase: "applied", recovery_state: "done", attempts: 6, holder: null });
+    expect(applied.applied_ms).not.toBeNull();
+    expect(applied.proof_json).not.toBeNull();
+    // The ordinary claim fenced the apply: the epoch advanced under a fresh lease.
+    expect(applied.lease_epoch).toBeGreaterThanOrEqual(2);
+    // The apply body really ran: the lifecycle assessment and its round landed.
+    const finding = db.raw
+      .prepare("SELECT state, last_assessment_json FROM review_findings WHERE id = 'finding-row-1'")
+      .get() as { state: string; last_assessment_json: string | null };
+    expect(finding.state).toBe("addressed");
+    expect(finding.last_assessment_json).not.toBeNull();
+    expect(
+      (db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_finding_rounds WHERE finding_row_id = 'finding-row-1'")
+        .get() as { n: number }).n,
+    ).toBe(1);
+    db.raw.close();
+  });
+
+  test("QC3 review: a paused prepared recovery row resumes through discovery, never a first send", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "prepared-ready", degradedPayload(SCOPE), 120_000);
+    // Recovery-owned prepared row: a certificate exists, the send was never
+    // authorized (exactly the mixed-deployment shape QC3-06 describes).
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_action = 'ready-to-send', action_evidence_ms = ?,
+                action_evidence_digest = 'certificate-digest', action_evidence_json = '{}'
+          WHERE id = 'prepared-ready'`,
+      )
+      .run(T0 - 1_000);
+
+    let plans = 0;
+    let posts = 0;
+    let observations = 0;
+    let paused = true;
+    const reviewer: NonNullable<LifecycleReconcileDeps["reviewer"]> = async () =>
+      okResolution(
+        {
+          planReviewUpsert: async () => {
+            plans += 1;
+            return { action: "create", round: 1 };
+          },
+          postPreparedReview: async () => {
+            posts += 1;
+            return { commentId: 777 };
+          },
+          observePublication: async () => {
+            observations += 1;
+            return { kind: "unavailable", reason: "page-error", evidence: observationEvidence() };
+          },
+        },
+        { paused },
+      );
+
+    await reconcile(db, { now: () => T0, reviewer });
+    expect(pubState(db, "prepared-ready")).toMatchObject({
+      phase: "unknown", recovery_action: "idle", attempts: 0, next_attempt_ms: T0 + 60_000,
+    });
+    expect(plans + posts + observations).toBe(0);
+
+    paused = false;
+    await reconcile(db, { now: () => T0 + 61_000, reviewer });
+    // Unpaused, the row must re-discover and re-certify: the retained
+    // certificate can no longer authorize a send, and the ordinary first-send
+    // path is never taken for a recovery-owned row.
+    expect(observations).toBe(1);
+    expect(plans).toBe(0);
+    expect(posts).toBe(0);
+    expect(pubState(db, "prepared-ready")).toMatchObject({ phase: "unknown", attempts: 1 });
+    db.raw.close();
+  });
+
+  test("QC3 review: a scan budget refund on a prepared row leaves it discovery-only", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "prepared-scan", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'prepared', recovery_action = 'discovering'
+          WHERE id = 'prepared-scan'`,
+      )
+      .run();
+
+    let plans = 0;
+    let posts = 0;
+    let observations = 0;
+    let refuseScan = true;
+    const reviewer: NonNullable<LifecycleReconcileDeps["reviewer"]> = async () =>
+      okResolution({
+        planReviewUpsert: async () => {
+          plans += 1;
+          return { action: "create", round: 1 };
+        },
+        postPreparedReview: async () => {
+          posts += 1;
+          return { commentId: 777 };
+        },
+        observePublication: async () => {
+          observations += 1;
+          if (refuseScan) {
+            return {
+              kind: "unavailable",
+              reason: "budget-refused",
+              evidence: observationEvidence({
+                coverage: "unavailable",
+                finalPageStable: false,
+                pagesRead: 1,
+                declaredPages: 2,
+              }),
+            };
+          }
+          return { kind: "unavailable", reason: "page-error", evidence: observationEvidence() };
+        },
+      });
+
+    await reconcile(db, { now: () => T0, reviewer });
+    expect(pubState(db, "prepared-scan")).toMatchObject({
+      phase: "unknown", recovery_action: "idle", attempts: 0,
+    });
+
+    refuseScan = false;
+    await reconcile(db, { now: () => T0 + 1_000, reviewer });
+    expect(observations).toBe(2);
+    expect(plans).toBe(0);
+    expect(posts).toBe(0);
+    expect(pubState(db, "prepared-scan")).toMatchObject({ phase: "unknown", attempts: 1 });
+    db.raw.close();
   });
 });

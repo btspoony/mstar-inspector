@@ -1,5 +1,10 @@
-import { RECONCILE_DEFAULTS, RECONCILE_LIMITS } from "../../src/contracts/reconcile-settings";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  RECONCILE_DEFAULTS,
+  RECONCILE_LIMITS,
+  checkLanesMustRotate,
+  checkOwedLaneReserve,
+} from "../../src/contracts/reconcile-settings";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { bumpCheckOwed, clearConcludedCheckOwed } from "../../src/pipeline/review-attempt";
 import {
@@ -210,16 +215,22 @@ async function owedCorrectionFixture(
   const proofLease = await claimPublication(db as never, journalId, "proof-lane", confirmedAt, "sending");
   if (proofLease === null) throw new Error("fixture: the proof claim was refused");
   expect(
-    await recordPublicationProof(db as never, journalId, proofLease, {
-      publicationId: journalId,
-      scope: SCOPE,
-      headSha: SHA,
-      kind: "review",
-      round: 3,
-      commentId: 9001,
-      bodySha256: "a".repeat(64),
-      confirmedMs: confirmedAt,
-    }),
+    await recordPublicationProof(
+      db as never,
+      journalId,
+      proofLease,
+      {
+        publicationId: journalId,
+        scope: SCOPE,
+        headSha: SHA,
+        kind: "review",
+        round: 3,
+        commentId: 9001,
+        bodySha256: "a".repeat(64),
+        confirmedMs: confirmedAt,
+      },
+      { atMs: confirmedAt },
+    ),
   ).toBe(true);
   return { attemptId, journalId, confirmedAt };
 }
@@ -1438,7 +1449,7 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         commentId: 9001,
         bodySha256: "a".repeat(64),
         confirmedMs: confirmedAt,
-      }),
+      }, { atMs: confirmedAt }),
     ).toBe(true);
 
     clock = confirmedAt + 1_000;
@@ -1529,7 +1540,7 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         commentId: 9001,
         bodySha256: "a".repeat(64),
         confirmedMs: confirmedAt,
-      }),
+      }, { atMs: confirmedAt }),
     ).toBe(true);
 
     clock = confirmedAt + 1_000;
@@ -2154,7 +2165,7 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         commentId: 9001,
         bodySha256: "a".repeat(64),
         confirmedMs: clock + 90_000,
-      }),
+      }, { atMs: clock + 90_000 }),
     ).toBe(true);
     expect(await reopenTerminalCorrection(db, attemptId, "publication-other", "success", clock + 120_000)).toBe(false);
     expect(await reopenTerminalCorrection(db, attemptId, journalId, "success", clock + 120_000)).toBe(true);
@@ -2447,7 +2458,7 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         commentId: 9001,
         bodySha256: "a".repeat(64),
         confirmedMs: confirmedAt,
-      }),
+      }, { atMs: confirmedAt }),
     ).toBe(true);
     const pushed: CheckConclusion[] = [];
     const fetchStub2 = stubFetch();
@@ -6391,5 +6402,1394 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
 
     expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "row_failed"]);
     expect((await rawRow(db, attempt.identity.attemptId)).terminal_ms).toBeNull();
+  });
+});
+
+describe("owed Check reconciliation (§7.2)", () => {
+  function seedPublicationWithoutProof(db: TestD1): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms, recovery_state, recovery_action)
+         VALUES ('pub-owed', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'unknown', '{}', ?, ?, 'local-error', 'blocked')`,
+      )
+      .run(APP, SHA, T0 - 1_000, T0 - 1_000);
+  }
+
+  function seedDebt(
+    db: TestD1,
+    triggerId = "comment:9001",
+    fields: {
+      cause?: string;
+      checkAttemptId?: string | null;
+      publicationId?: string | null;
+      headSha?: string | null;
+    } = {},
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO check_recovery_owed
+           (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number,
+            head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
+            attempts, next_attempt_ms, created_ms, updated_ms)
+         VALUES (?, ?, ?, ?, 123, 'acme', 'widgets', 42, ?, 'issue_comment', 'opened',
+                 ?, ?, ?, 'no Check could be created', 0, ?, ?, ?)`,
+      )
+      .run(
+        `pub-owed:${triggerId}`,
+        fields.publicationId === undefined ? "pub-owed" : fields.publicationId,
+        triggerId,
+        APP,
+        fields.headSha === undefined ? SHA : fields.headSha,
+        fields.cause ?? "no-adapter",
+        fields.checkAttemptId === undefined || fields.checkAttemptId === null ? "not-sent" : "known",
+        fields.checkAttemptId ?? null,
+        T0 - 1_000,
+        T0 - 1_000,
+        T0 - 1_000,
+      );
+  }
+
+  function seedWatermark(db: TestD1, headSha = SHA): void {
+    db.raw
+      .prepare(
+        `INSERT INTO pull_requests (id, app_id, owner, repo, pr_number, state, head_sha)
+         VALUES ('pr-owed', ?, 'acme', 'widgets', 42, 'open', ?)`,
+      )
+      .run(APP, headSha);
+  }
+
+  function checkRowsForHead(db: TestD1) {
+    return db.raw
+      .query(
+        `SELECT id, attempt_key, generation, terminal_ms, publication_id
+           FROM review_checks WHERE head_sha = ? ORDER BY generation`,
+      )
+      .all(SHA) as Array<{
+      id: string;
+      attempt_key: string;
+      generation: number;
+      terminal_ms: number | null;
+      publication_id: string | null;
+    }>;
+  }
+
+  function debtRow(db: TestD1, triggerId = "comment:9001") {
+    return db.raw
+      .query(
+        `SELECT cause, create_state, check_attempt_id, attempts, alert, resolved_ms
+           FROM check_recovery_owed WHERE trigger_id = ?`,
+      )
+      .get(triggerId) as {
+      cause: string;
+      create_state: string;
+      check_attempt_id: string | null;
+      attempts: number;
+      alert: string;
+      resolved_ms: number | null;
+    };
+  }
+
+  function maybeCreate(db: TestD1) {
+    return scriptedCredentials(db, {
+      begin: async (identity) => ({
+        kind: "ready" as const,
+        remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+      }),
+    });
+  }
+
+  function linkedCheck(db: TestD1) {
+    return db.raw
+      .query(
+        `SELECT id, head_sha, publication_id, holder, lease_until_ms
+           FROM review_checks WHERE publication_id = 'pub-owed'`,
+      )
+      .all() as Array<{ id: string; head_sha: string; publication_id: string; holder: string | null }>;
+  }
+
+  test("creates ONE Check at the owed head, links the publication and resolves the debt", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db);
+    const credentials = scriptedCredentials(db, {
+      begin: async (identity) => ({ kind: "ready" as const, remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
+    });
+    await run(db, { now: () => T0, credentials });
+    const checks = linkedCheck(db);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]!.head_sha).toBe(SHA);
+    expect(checks[0]!.holder).toBeNull();
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(checks[0]!.id);
+
+    await run(db, { now: () => T0 + 1_000, credentials });
+    expect(linkedCheck(db)).toHaveLength(1);
+  });
+
+  test("another trigger's linked Check at the same head does not discharge this debt", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    // A check of the SAME scope/head but a DIFFERENT trigger key (another mention).
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "octocat",
+      action: "review",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    seedDebt(db);
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(2);
+    const foreign = rows.find((row) => row.id === attempt.identity.attemptId)!;
+    const own = rows.find((row) => row.id !== attempt.identity.attemptId)!;
+    expect(foreign.publication_id).toBe("pub-owed");
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(debtRow(db).check_attempt_id).toBe(own.id);
+    expect(debtRow(db).check_attempt_id).not.toBe(attempt.identity.attemptId);
+  });
+
+  test("a Check created for THIS trigger that already concluded answers the debt without a second run", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    seedDebt(db, "comment:9001", { checkAttemptId: attempt.identity.attemptId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.terminal_ms).toBe(T0 + 2);
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(attempt.identity.attemptId);
+  });
+
+  test("a crash after link/release but before debt resolve replays the exact identity", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    await deferCheckRecovery(
+      db,
+      attempt.identity.attemptId,
+      lease,
+      { state: "pending", nextAttemptMs: T0 + 10_000_000, reason: "check created from trigger recovery debt" },
+      T0 + 2,
+    );
+    // The debt row never got its final resolve; the identity is what survived.
+    seedDebt(db, "comment:9001", { checkAttemptId: attempt.identity.attemptId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.id).toBe(attempt.identity.attemptId);
+    expect(rows[0]!.publication_id).toBe("pub-owed");
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(attempt.identity.attemptId);
+  });
+
+  test("a persisted identity with no Check row releases and mints that exact id once", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    // A crash between the identity persist and the claim leaves the id with no row.
+    const crashedId = "11111111-1111-4111-8111-111111111111";
+    seedDebt(db, "comment:9001", { checkAttemptId: crashedId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const checks = linkedCheck(db);
+    expect(checks).toHaveLength(1);
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(checks[0]!.id);
+    expect(checks[0]!.id).toBe(crashedId);
+  });
+
+  test("a head unknown at settlement is never inferred from the later PR watermark", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    // A publication and watermark exist NOW; neither may be adopted as the
+    // trigger's target, because the trigger's own head was never known.
+    seedWatermark(db, SHA);
+    seedDebt(db, "comment:9001", {
+      cause: "head-unresolved",
+      publicationId: null,
+      headSha: null,
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    expect(checkRowsForHead(db)).toHaveLength(0);
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.attempts).toBe(1);
+    expect(debt.alert).toContain("only a reliable re-delivery");
+    expect(
+      db.raw
+        .query("SELECT publication_id, head_sha FROM check_recovery_owed WHERE trigger_id = 'comment:9001'")
+        .get(),
+    ).toEqual({ publication_id: null, head_sha: null });
+  });
+
+  test("a head-known debt re-arms the original trigger before it creates the Check", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db, "comment:9001", {
+      cause: "head-unresolved",
+      publicationId: null,
+      headSha: SHA,
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    expect(
+      db.raw
+        .query(
+          "SELECT outcome, reason FROM review_publication_trigger_actions WHERE publication_id = 'pub-owed'",
+        )
+        .all(),
+    ).toEqual([{ outcome: "armed", reason: "admitted" }]);
+    expect(linkedCheck(db)).toHaveLength(1);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
+
+  test("the head recorded when the trigger settled wins over a moved PR watermark", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const movedHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    seedWatermark(db, movedHead);
+    seedDebt(db, "comment:9001", {
+      cause: "head-unresolved",
+      publicationId: null,
+      headSha: SHA,
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const checks = linkedCheck(db);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]!.head_sha).toBe(SHA);
+    expect(
+      db.raw
+        .query("SELECT publication_id, head_sha FROM check_recovery_owed WHERE trigger_id = 'comment:9001'")
+        .get(),
+    ).toEqual({ publication_id: "pub-owed", head_sha: SHA });
+    expect(checkRowsForHead(db)).toHaveLength(1);
+  });
+
+  test("a terminal unlinked Check at the exact head is repaired and the debt resolves", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    seedDebt(db, "comment:9001", { checkAttemptId: attempt.identity.attemptId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(1);
+    // The repair is provable: same row, same head, no existing publication.
+    expect(rows[0]!.publication_id).toBe("pub-owed");
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(attempt.identity.attemptId);
+  });
+
+  test("a linked terminal Check with an unfinished correction keeps the debt and resumes it", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    const pair = db.raw
+      .prepare("SELECT generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { generation: number };
+    // The crash window: link + terminal correction authorisation landed, the
+    // correction itself did not. The row IS the durable correction-owed state.
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET terminal_ms = ?, desired = 'failure', observed = 'failure',
+                recovery_state = 'remote-unconfirmed', publication_id = 'pub-owed',
+                correction_desired = 'success', correction_generation = ?,
+                correction_dispatched_ms = NULL
+          WHERE id = ?`,
+      )
+      .run(T0 + 2, pair.generation, attempt.identity.attemptId);
+    seedDebt(db, "comment:9001", { checkAttemptId: attempt.identity.attemptId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.alert).toContain("still owes a correction");
+    expect(checkRowsForHead(db)).toHaveLength(1);
+  });
+
+  test("a repair whose late-correction read faults keeps the debt, and the replay sends the contradictory-proof correction", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db, {
+      headSha: SHA,
+      executionDeadlineMs: CLAIM_AT + CHECK_LEASE_MS,
+    });
+    const attemptId = attempt.identity.attemptId;
+    await attachProvenRun(db, attemptId, lease, CLAIM_AT + 1);
+    const journalId = seedJournal(db, SCOPE, SHA, "sending", CLAIM_AT + 500);
+    let clock = CLAIM_AT + 1_000;
+    const lifecycle = terminalizeHarness(db, () => clock, []);
+    await lifecycle.terminalize({
+      handle: { attemptId, scope: SCOPE, githubAppId: NUMERIC_APP, headSha: SHA, lease },
+      publicationId: journalId,
+      outcome: "publication-unknown",
+    });
+    // The publication's own proof CONTRADICTS the frozen failure conclusion.
+    db.raw
+      .prepare(`UPDATE review_publications SET payload_json = ? WHERE id = ?`)
+      .run(JSON.stringify(reviewPayload(SCOPE, SHA, "ship it", 96)), journalId);
+    const confirmedAt = clock + 60_000;
+    const proofLease = await claimPublication(db as never, journalId, "proof-lane", confirmedAt, "sending");
+    if (proofLease === null) throw new Error("fixture: the proof claim was refused");
+    expect(
+      await recordPublicationProof(
+        db as never,
+        journalId,
+        proofLease,
+        {
+          publicationId: journalId,
+          scope: SCOPE,
+          headSha: SHA,
+          kind: "review",
+          round: 3,
+          commentId: 9001,
+          bodySha256: "a".repeat(64),
+          confirmedMs: confirmedAt,
+        },
+        { atMs: confirmedAt },
+      ),
+    ).toBe(true);
+    seedDebt(db, "comment:9001", {
+      cause: "link-failed",
+      checkAttemptId: attemptId,
+      publicationId: journalId,
+    });
+    // The debt was recorded before this fixture's clock; make it due.
+    db.raw
+      .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = 'comment:9001'")
+      .run(CLAIM_AT);
+    clock = confirmedAt + 1_000;
+
+    // First pass: the proof read faults. That is "undetermined", not "nothing
+    // to correct": the debt must stay.
+    await run(withFailingReads(db, /SELECT proof_json FROM review_publications/), {
+      now: () => clock,
+      credentials: maybeCreate(db),
+    });
+    let debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.alert).toContain("could not decide");
+
+    // Replay: the same linked terminal row is resumed and the correction is
+    // actually sent from the proof. The faulted pass moved the due time, so
+    // the replay runs later with the debt due again.
+    const replayAt = clock + 120_000;
+    db.raw
+      .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = 'comment:9001'")
+      .run(clock);
+    // Replay: the same linked terminal row is resumed and the correction is
+    // actually sent from the proof.
+    const pushed: CheckConclusion[] = [];
+    const fetchStub = stubFetch();
+    try {
+      await run(db, {
+        now: () => clock,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async (identity) => ({
+            kind: "ready",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          fetch: async (identity) => ({
+            kind: "found",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          complete: async (identity, _id, conclusion) => {
+            pushed.push(conclusion);
+            return {
+              kind: "completed",
+              remote: remoteFor(identity, { conclusion: conclusion.desired, summary: conclusion.summary }),
+            };
+          },
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]!.desired).toBe("success");
+    debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(checkRowsForHead(db)).toHaveLength(1);
+  });
+
+  test("a contradictory proof with an unavailable App keeps the debt and corrects after recovery", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db, {
+      headSha: SHA,
+      executionDeadlineMs: CLAIM_AT + CHECK_LEASE_MS,
+    });
+    const attemptId = attempt.identity.attemptId;
+    await attachProvenRun(db, attemptId, lease, CLAIM_AT + 1);
+    const journalId = seedJournal(db, SCOPE, SHA, "sending", CLAIM_AT + 500);
+    let clock = CLAIM_AT + 1_000;
+    const lifecycle = terminalizeHarness(db, () => clock, []);
+    await lifecycle.terminalize({
+      handle: { attemptId, scope: SCOPE, githubAppId: NUMERIC_APP, headSha: SHA, lease },
+      publicationId: journalId,
+      outcome: "publication-unknown",
+    });
+    db.raw
+      .prepare(`UPDATE review_publications SET payload_json = ? WHERE id = ?`)
+      .run(JSON.stringify(reviewPayload(SCOPE, SHA, "ship it", 96)), journalId);
+    const confirmedAt = clock + 60_000;
+    const proofLease = await claimPublication(db as never, journalId, "proof-lane", confirmedAt, "sending");
+    if (proofLease === null) throw new Error("fixture: the proof claim was refused");
+    expect(
+      await recordPublicationProof(
+        db as never,
+        journalId,
+        proofLease,
+        {
+          publicationId: journalId,
+          scope: SCOPE,
+          headSha: SHA,
+          kind: "review",
+          round: 3,
+          commentId: 9001,
+          bodySha256: "a".repeat(64),
+          confirmedMs: confirmedAt,
+        },
+        { atMs: confirmedAt },
+      ),
+    ).toBe(true);
+    seedDebt(db, "comment:9001", {
+      cause: "link-failed",
+      checkAttemptId: attemptId,
+      publicationId: journalId,
+    });
+    db.raw
+      .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = 'comment:9001'")
+      .run(CLAIM_AT);
+    // The App cannot act: proof is readable, but no conclusion is decided.
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = ?").run(SCOPE.appId);
+    clock = confirmedAt + 1_000;
+    await run(db, { now: () => clock, credentials: maybeCreate(db) });
+    let debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.alert).toContain("could not decide");
+
+    // Recovery: the App is usable again; the same row corrects from the proof.
+    db.raw.prepare("UPDATE github_apps SET status = 'active' WHERE id = ?").run(SCOPE.appId);
+    const replayAt = clock + 120_000;
+    db.raw
+      .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = 'comment:9001'")
+      .run(clock);
+    const pushed: CheckConclusion[] = [];
+    const fetchStub = stubFetch();
+    try {
+      await run(db, {
+        now: () => replayAt,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async (identity) => ({
+            kind: "ready",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          fetch: async (identity) => ({
+            kind: "found",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          complete: async (identity, _id, conclusion) => {
+            pushed.push(conclusion);
+            return {
+              kind: "completed",
+              remote: remoteFor(identity, { conclusion: conclusion.desired, summary: conclusion.summary }),
+            };
+          },
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]!.desired).toBe("success");
+    debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+  });
+
+  test("a terminal Check whose head cannot be proven keeps the debt visible and blocked", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const otherHead = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const { attempt, lease } = await claim(db, {
+      headSha: otherHead,
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    seedDebt(db, "comment:9001", { checkAttemptId: attempt.identity.attemptId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.alert).toContain("operator action required");
+    expect(debt.attempts).toBe(1);
+    expect(
+      db.raw
+        .query("SELECT publication_id FROM review_checks WHERE id = ?")
+        .get(attempt.identity.attemptId),
+    ).toEqual({ publication_id: null });
+  });
+
+  test("a null-head obligation with no watermark stays due and creates nothing", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db, "comment:9001", {
+      cause: "head-unresolved",
+      publicationId: null,
+      headSha: null,
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    expect(checkRowsForHead(db)).toHaveLength(0);
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.alert).toContain("settled before its head was knowable");
+    expect(debt.attempts).toBe(1);
+  });
+
+  test("a store-fault re-arm is executed even when a terminal Check is linked", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    seedDebt(db, "comment:9001", {
+      cause: "store-fault",
+      checkAttemptId: attempt.identity.attemptId,
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    // The trigger action retry ran first and is persisted by the re-arm audit...
+    expect(
+      db.raw
+        .query("SELECT outcome, reason FROM review_publication_trigger_actions WHERE publication_id = 'pub-owed'")
+        .all(),
+    ).toEqual([{ outcome: "armed", reason: "admitted" }]);
+    // ...and the Check side accepts that exact terminal row as this trigger's answer.
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.terminal_ms).toBe(T0 + 2);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(debtRow(db).check_attempt_id).toBe(attempt.identity.attemptId);
+  });
+
+  test("a throwing store-fault retry keeps the action debt and never resolves through an active Check", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    // Keep the faithful lane off this row so only the debt lane can touch it.
+    db.raw.prepare("UPDATE review_checks SET next_attempt_ms = ? WHERE id = ?").run(T0 + 10_000_000, attempt.identity.attemptId);
+    seedDebt(db, "comment:9001", {
+      cause: "store-fault",
+      checkAttemptId: attempt.identity.attemptId,
+    });
+    await run(withFailingReads(db, /review_publication_trigger_actions/), {
+      now: () => T0,
+      credentials: maybeCreate(db),
+    });
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.cause).toBe("store-fault");
+    expect(debt.attempts).toBe(1);
+    expect(debt.alert).toContain("retry failed");
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.terminal_ms).toBeNull();
+    expect(rows[0]!.publication_id).toBe("pub-owed");
+  });
+
+  test("a throwing store-fault retry never mints the owed Check", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db, "comment:9001", { cause: "store-fault" });
+    await run(withFailingReads(db, /review_publication_trigger_actions/), {
+      now: () => T0,
+      credentials: maybeCreate(db),
+    });
+    expect(checkRowsForHead(db)).toHaveLength(0);
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.cause).toBe("store-fault");
+    expect(debt.attempts).toBe(1);
+    expect(debt.alert).toContain("retry failed");
+  });
+
+  test("an unavailable credential keeps the debt due and never creates a second Check", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db);
+    const credentials = scriptedCredentials(
+      db,
+      {},
+      undefined,
+      { ...SCOPE, appId: "99999999-9999-9999-9999-999999999999" },
+    );
+    await run(db, { now: () => T0, credentials });
+    expect(linkedCheck(db)).toHaveLength(0);
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.attempts).toBe(1);
+    expect(debt.alert).toContain("no Check created yet");
+  });
+  test("QC3-04 a saturated ordinary batch cannot starve the owed debt lane", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    // Ordinary work due first, each row far more expensive than one debt.
+    await claim(db);
+    await claim(db, { headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.row_max_requests", "6"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    const credentials = scriptedCredentials(db, {
+      requestsPerCall: 3,
+      begin: async (identity) => ({
+        kind: "ready" as const,
+        remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+      }),
+      fetch: async (identity) => ({
+        kind: "found" as const,
+        remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+      }),
+    });
+    await run(db, { now: () => T0, credentials });
+    // The ordinary lane may only spend what it can spare above the debt floor,
+    // so the due debt is still minted when ordinary work is busy.
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(linkedCheck(db)).toHaveLength(1);
+  });
+
+  test("QC3-04 an unfunded network debt does not hide a locally settleable debt behind it", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    // 9001 needs GitHub; 9002 already owns a terminal Check and needs no request.
+    seedDebt(db, "comment:9001");
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    seedDebt(db, "comment:9002", { checkAttemptId: attempt.identity.attemptId });
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run("platform.reconcile.check.max_requests", String(RECONCILE_LIMITS.checkMaxRequests.min));
+    // The credential probe spends the round: the first debt's next request is
+    // refused, which must not end the batch.
+    const costly: CheckCredentialFactory = async (input) => {
+      for (let index = 0; index < 5; index += 1) await input.transport.fetchImpl("https://api.github.com/app");
+      return scriptedCredentials(db, agreeingScript(db))(input);
+    };
+    await run(db, { now: () => T0, credentials: costly });
+    const rows = db.raw
+      .prepare("SELECT trigger_id, resolved_ms FROM check_recovery_owed ORDER BY trigger_id")
+      .all() as Array<{ trigger_id: string; resolved_ms: number | null }>;
+    const network = rows.find((row) => row.trigger_id === "comment:9001")!;
+    const local = rows.find((row) => row.trigger_id === "comment:9002")!;
+    expect(network.resolved_ms).toBeNull();
+    expect(local.resolved_ms).not.toBeNull();
+  });
+  test("QC3-04 an ordinary request's timeout is clamped to the owed lane's reserved window", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    await claim(db);
+    const roundMs = 6_000;
+    const settings = {
+      ...RECONCILE_DEFAULTS,
+      checkMaxRequests: 12,
+      checkPerRequestMs: 500,
+      checkRunBudgetMs: roundMs,
+    };
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "6000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    const reserve = checkOwedLaneReserve(settings);
+    expect(reserve).toEqual({ requests: 5, ms: 2_500 });
+
+    // Controlled clock: the first ordinary request ends inside the round but
+    // leaves only 100ms before the owed lane's reserved window. The request
+    // timeout must be clamped to that boundary, never the full per-request cap.
+    let clock = T0;
+    let calls = 0;
+    let measuredDeadline: number | undefined;
+    const aborts: boolean[] = [];
+    // The registered abort deadline IS the subject: wall-clock elapsed time
+    // only measures event-loop latency on the runner, never the clamp.
+    const realTimeout = AbortSignal.timeout;
+    const registered: number[] = [];
+    const timeoutSpy = spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) => {
+      registered.push(ms);
+      return realTimeout.call(AbortSignal, ms);
+    }) as typeof AbortSignal.timeout);
+    const fetchImpl = (async (_input: unknown, init?: RequestInit) => {
+      calls += 1;
+      if (calls === 1) {
+        // Leave only 100ms before the owed lane's reserved window opens.
+        clock = T0 + roundMs - reserve.ms - 100;
+        return new Response("{}", { status: 200 });
+      }
+      if (calls > 2) throw new Error("request refused after the measured one");
+      // buildTransport registers the request's timeout immediately before this
+      // stub runs, so the last recorded value is this request's deadline.
+      measuredDeadline = registered.at(-1);
+      const signal = init?.signal;
+      const { promise, reject } = Promise.withResolvers<Response>();
+      const fail = () => {
+        aborts.push(true);
+        reject(new Error("aborted"));
+      };
+      if (signal == null || signal.aborted) fail();
+      else signal.addEventListener("abort", fail, { once: true });
+      return await promise;
+    }) as unknown as typeof fetch;
+
+    try {
+      await run(db, {
+        now: () => clock,
+        fetchImpl,
+        credentials: scriptedCredentials(db, agreeingScript(db)),
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(aborts).toHaveLength(1);
+    // 500ms would mean the ordinary request walked into the owed lane's time.
+    expect(measuredDeadline).toBe(100);
+    expect(registered.every((ms) => ms <= 500)).toBe(true);
+  });
+  test("QC3-04 the minimum legal round alternates lanes so neither side starves", async () => {
+    const db = seededDb();
+    // A persistent backlog (heads/publications still unknowable, so every owed
+    // pass records attempts and spends no network) plus two pending ordinary
+    // Checks: with a fixed service order one side starves forever. Six debts
+    // keep at least one due across the four passes (per-debt backoff grows).
+    for (let index = 0; index < 8; index += 1) {
+      const triggerId = `comment:90${String(index + 1).padStart(2, "0")}`;
+      seedDebt(db, triggerId, { headSha: null, publicationId: null });
+      // Stagger them so at least one debt is due on EVERY pass: a fixed
+      // service order would then reserve the round for owed forever.
+      db.raw
+        .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = ?")
+        .run(T0 - 1_000 + index * 60_000, triggerId);
+    }
+    await claim(db);
+    await claim(db, { headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", String(RECONCILE_LIMITS.checkMaxRequests.min)],
+      ["platform.reconcile.check.row_max_requests", String(RECONCILE_LIMITS.checkRowMaxRequests.min)],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    // The legal minimum cannot fund a cold row AND a debt in one pass.
+    expect(checkOwedLaneReserve({
+      ...RECONCILE_DEFAULTS, checkMaxRequests: 6, checkRowMaxRequests: 6,
+      checkPerRequestMs: 500, checkRunBudgetMs: 3_000,
+    })).toEqual({ requests: 5, ms: 2_500 });
+    expect(checkLanesMustRotate({ ...RECONCILE_DEFAULTS, checkMaxRequests: 6 })).toBe(true);
+    // A full time share (no ordinary window at all) must rotate too.
+    expect(checkLanesMustRotate({
+      ...RECONCILE_DEFAULTS, checkMaxRequests: 100, checkPerRequestMs: 1_000, checkRunBudgetMs: 3_000,
+    })).toBe(true);
+    expect(checkLanesMustRotate({ ...RECONCILE_DEFAULTS, checkMaxRequests: 12 })).toBe(false);
+
+    const credentials = scriptedCredentials(db, agreeingScript(db));
+    const summaries: CheckReconcileSummary[] = [];
+    for (const at of [T0, T0 + 60_000, T0 + 120_000, T0 + 180_000]) {
+      summaries.push(await run(db, { now: () => at, credentials }));
+    }
+    const completed = summaries.reduce((total, summary) => total + summary.completed, 0);
+    // Ordinary work completed a Check, and owed passes kept recording attempts.
+    expect(completed).toBeGreaterThanOrEqual(1);
+    const owedAttempts = (db.raw
+      .prepare("SELECT SUM(attempts) AS total FROM check_recovery_owed")
+      .get() as { total: number | null }).total ?? 0;
+    expect(owedAttempts).toBeGreaterThanOrEqual(2);
+    expect(debtRow(db, "comment:9001").resolved_ms).toBeNull();
+  });
+
+  test("QC3-04 ordinary local work hands the pass to the debt lane before its window opens", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    // Ordinary work on APP_B; the debt belongs to APP, so the fake clock can
+    // advance for ordinary work only.
+    await claim(db, { scope: SCOPE_B, githubAppId: NUMERIC_APP_B });
+    await claim(db, { scope: SCOPE_B, githubAppId: NUMERIC_APP_B, headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let ordinaryCalls = 0;
+    const credentials: CheckCredentialFactory = async (input) => {
+      if (input.scope.appId === APP_B) {
+        ordinaryCalls += 1;
+        // One ordinary row's local work already crosses the debt's window.
+        clock += 1_600;
+      }
+      return scriptedCredentials(db, agreeingScript(db))(input);
+    };
+    const summary = await run(db, { now: () => clock, credentials });
+    // The row list is cut at the debt's window: the SECOND ordinary row was
+    // never examined, so its local work could not eat the debt's time.
+    expect(ordinaryCalls).toBe(1);
+    expect(summary.examined).toBe(1);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(linkedCheck(db)).toHaveLength(1);
+  });
+  test("QC3-04 a full time share puts owed first, before any ordinary prologue", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    await claim(db);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "100"],
+      ["platform.reconcile.check.per_request_ms", "1000"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    // The debt's time share is the WHOLE run: any ordinary prologue step before
+    // it (cleanup, batch SELECT) would spend the debt's only window. Simulate
+    // that step taking the full round.
+    let clock = T0;
+    let prologueQueries = 0;
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("SELECT * FROM review_checks") && sql.includes("terminal_ms IS NOT NULL")) {
+          prologueQueries += 1;
+          clock += 3_000;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // Owed owned the whole pass: its debt was admitted and NO ordinary
+    // prologue (that would have spent the only window) ever ran.
+    expect(prologueQueries).toBe(0);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(linkedCheck(db)).toHaveLength(1);
+  });
+
+  test("QC3-04 a re-enable that overruns the ordinary window still leaves the debt its share", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    await claim(db);
+    const bad = await claim(db, { scope: SCOPE_B, githubAppId: NUMERIC_APP_B });
+    await suspendCheckRecovery(
+      db,
+      { appId: SCOPE_B.appId, installationId: SCOPE_B.installationId },
+      checkSuspensionReason("decrypt-failed", "credential decrypt failed"),
+      T0,
+    );
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let probeAdvanced = false;
+    // The ordinary prologue's batch SELECT alone would cross the debt window.
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("SELECT * FROM review_checks") && sql.includes("terminal_ms IS NOT NULL")) clock += 3_000;
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+    const credentials: CheckCredentialFactory = async (input) => {
+      if (!probeAdvanced && input.scope.appId === SCOPE_B.appId) {
+        probeAdvanced = true;
+        // The re-enable probe's own work overruns the ordinary window.
+        clock += 2_000;
+      }
+      return scriptedCredentials(db, agreeingScript(db))(input);
+    };
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials },
+    );
+    expect(probeAdvanced).toBe(true);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    // The suspended row is still a Check, not a completed one.
+    expect((db.raw.prepare("SELECT recovery_state FROM review_checks WHERE id = ?").get(bad.attempt.identity.attemptId) as { recovery_state: string }).recovery_state)
+      .not.toBe("done");
+  });
+
+  test("QC3-04 a full time share still rotates whole passes between owed and ordinary", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    // Four creatable debts, staggered one pass apart, keep owed due every pass.
+    for (let index = 0; index < 4; index += 1) {
+      const triggerId = `comment:91${String(index + 1).padStart(2, "0")}`;
+      seedDebt(db, triggerId);
+      db.raw
+        .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = ?")
+        .run(T0 - 1_000 + index * 60_000, triggerId);
+    }
+    await claim(db);
+    await claim(db, { headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "100"],
+      ["platform.reconcile.check.per_request_ms", "1000"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    // The debt's time share is the WHOLE run: each pass belongs to one lane,
+    // and the durable cursor must give ordinary a full pass every other time.
+    expect(checkLanesMustRotate({
+      ...RECONCILE_DEFAULTS, checkMaxRequests: 100, checkPerRequestMs: 1_000, checkRunBudgetMs: 3_000,
+    })).toBe(true);
+    const credentials = scriptedCredentials(db, agreeingScript(db));
+    const summaries: CheckReconcileSummary[] = [];
+    for (const at of [T0, T0 + 60_000, T0 + 120_000, T0 + 180_000]) {
+      summaries.push(await run(db, { now: () => at, credentials }));
+    }
+    const completed = summaries.reduce((total, summary) => total + summary.completed, 0);
+    const resolvedDebts = (db.raw
+      .prepare("SELECT COUNT(*) AS n FROM check_recovery_owed WHERE resolved_ms IS NOT NULL")
+      .get() as { n: number }).n;
+    expect(completed).toBeGreaterThanOrEqual(1);
+    expect(resolvedDebts).toBeGreaterThanOrEqual(2);
+    // Pass 1 owed, pass 2 ordinary, pass 3 owed, pass 4 ordinary.
+    expect(
+      (db.raw.prepare("SELECT last_lane FROM check_lane_rotation WHERE id = 1").get() as { last_lane: string }).last_lane,
+    ).toBe("ordinary");
+  });
+
+  test("QC3-04 the re-enable candidate loop stops at the debt window", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const thirdApp = "dddddddd-1111-2222-3333-444444444444";
+    seedApp(db, thirdApp, 1003, { installationId: 789 });
+    const second = await claim(db, { scope: SCOPE_B, githubAppId: NUMERIC_APP_B });
+    const third = await claim(db, { scope: { ...SCOPE_B, appId: thirdApp, installationId: 789 }, githubAppId: 1003 });
+    for (const pair of [
+      { appId: SCOPE_B.appId, installationId: SCOPE_B.installationId },
+      { appId: thirdApp, installationId: 789 },
+    ]) {
+      await suspendCheckRecovery(db, pair, checkSuspensionReason("decrypt-failed", "credential decrypt failed"), T0);
+    }
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let routingReads = 0;
+    // The candidate loop's per-pair routing read is LOCAL work: the debt window
+    // is the only thing that can stop it, and it must.
+    const dbProxy = {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        if (sql.includes("FROM github_app_installations")) {
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            if (args[0] === SCOPE_B.appId || args[0] === thirdApp) {
+              routingReads += 1;
+              clock += 2_000;
+            }
+            return bind(...args);
+          };
+        }
+        return statement;
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // The first pair's routing read crossed the window; the second was never
+    // read and the debt still got its reserved share.
+    expect(routingReads).toBe(1);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect((db.raw.prepare("SELECT recovery_state FROM review_checks WHERE id = ?").get(second.attempt.identity.attemptId) as { recovery_state: string }).recovery_state)
+      .toBe("suspended");
+    expect((db.raw.prepare("SELECT recovery_state FROM review_checks WHERE id = ?").get(third.attempt.identity.attemptId) as { recovery_state: string }).recovery_state)
+      .toBe("suspended");
+  });
+  test("QC3-04 an ordinary row stops at each stage once the debt window opens", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    // A live-work row (execution window open) released to recovery: the probe
+    // finds the staged publication and the row would defer on it.
+    const runAt = T0 + 120_000;
+    const { attempt, lease } = await claim(db, { executionDeadlineMs: T0 + 900_000 });
+    await releaseCheckClaim(db, attempt.identity.attemptId, lease, T0);
+    // Released live work needs its own due time to re-enter the selector while
+    // its execution window is still open.
+    db.raw.prepare("UPDATE review_checks SET next_attempt_ms = ? WHERE id = ?")
+      .run(T0 + 1, attempt.identity.attemptId);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = runAt;
+    let probes = 0;
+    let proofReads = 0;
+    // Stage 1 (publication probe) crosses the debt window; stage 2 (proof
+    // read) would spend the whole remaining round.
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("has_proof FROM review_publications")) {
+          probes += 1;
+          clock = runAt + 600;
+        }
+        if (sql.includes("SELECT proof_json FROM review_publications")) {
+          proofReads += 1;
+          clock += 3_000;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    const before = await rawRow(db, attempt.identity.attemptId);
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // The probe itself ran, then the ordinary phase yielded BEFORE the proof
+    // read (and before any claim/mutation) so the debt kept its share.
+    expect(probes).toBe(1);
+    expect(proofReads).toBe(0);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    const row = await rawRow(db, attempt.identity.attemptId);
+    // No claim, no attempt and no deferral: the row is exactly as it was.
+    expect(row.attempts).toBe(before.attempts);
+    expect(row.holder).toBe(before.holder);
+    expect(row.next_attempt_ms).toBe(before.next_attempt_ms);
+  });
+  test("QC3-04 the first read after a claim yields instead of reading on", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db, { headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let ownershipReads = 0;
+    let checkReads = 0;
+    let proofReads = 0;
+    // The FIRST read after the claim crosses the debt window: nothing after it
+    // may run, and the claim is left to expire (no deferral, no extension).
+    const dbProxy = {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        if (sql.includes("AND holder = ?") && sql.includes("AND lease_until_ms > ?")) {
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            if (args[0] === attempt.identity.attemptId && ownershipReads === 0) {
+              ownershipReads += 1;
+              clock = T0 + 600;
+            }
+            return bind(...args);
+          };
+        }
+        if (sql.trim() === "SELECT * FROM review_checks WHERE id = ?") {
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            if (args[0] === attempt.identity.attemptId) checkReads += 1;
+            return bind(...args);
+          };
+        }
+        if (sql.includes("SELECT proof_json FROM review_publications")) proofReads += 1;
+        return statement;
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    expect(ownershipReads).toBe(1);
+    expect(checkReads).toBe(0);
+    expect(proofReads).toBe(0);
+    // The claim is not deferred or extended; it simply expires.
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.next_attempt_ms).toBeNull();
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
+  test("QC3-04 stop evidence past the window leaves the intent unfrozen", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    const before = await rawRow(db, attempt.identity.attemptId);
+    let clock = T0;
+    let stopReads = 0;
+    // The stop-evidence read is the last read the ordinary pass may start: it
+    // crosses the debt window, so nothing may freeze after it.
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("AS launches") && sql.includes("AS leaf_type")) {
+          stopReads += 1;
+          clock = T0 + 600;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    expect(stopReads).toBe(1);
+    const row = await rawRow(db, attempt.identity.attemptId);
+    // Nothing was frozen, deferred or rewritten: the intent is still open and
+    // the claim is left to expire for a later pass.
+    expect(row.desired).toBe("in_progress");
+    // The claim's own stamp is the last write; no freeze landed after it.
+    expect(row.updated_ms).toBe(T0);
+    expect(row.next_attempt_ms).toBe(before.next_attempt_ms);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
+  test("QC3-04 a reopened correction past the window starts no further read", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db, { headSha: "b".repeat(40) });
+    const proof = proofFor(attempt.identity);
+    seedPublication(db, attempt.identity.scope, attempt.identity.headSha, proof);
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET terminal_ms = ?, recovery_state = 'remote-unconfirmed',
+                desired = 'failure', observed = 'failure', publication_id = ?
+          WHERE id = ?`,
+      )
+      .run(T0 - 1_000, proof.publicationId, attempt.identity.attemptId);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let checkReads = 0;
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("SET terminal_ms = NULL")) clock = T0 + 600;
+        const statement = db.prepare(sql);
+        if (sql.trim() === "SELECT * FROM review_checks WHERE id = ?") {
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            if (args[0] === attempt.identity.attemptId) checkReads += 1;
+            return bind(...args);
+          };
+        }
+        return statement;
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // The reopen CAS is the last step: its re-read never starts.
+    expect((await rawRow(db, attempt.identity.attemptId)).terminal_ms).toBeNull();
+    expect(checkReads).toBe(0);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
+
+  test("QC3-04 dropping a moved correction past the window does not also release", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db);
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET correction_generation = generation, correction_desired = 'success',
+                correction_dispatched_ms = ?
+          WHERE id = ?`,
+      )
+      .run(T0 - 1_000, attempt.identity.attemptId);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("correction_desired = NULL")) clock = T0 + 600;
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // The drop landed (recoverable), the extra release did not: the claim is
+    // left to expire instead of being written again.
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.correction_desired).toBeNull();
+    expect(row.holder).toBe("check-reconcile");
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
+
+  test("QC3-04 an undetermined replacement past the window does not release", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db);
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET correction_generation = generation, correction_desired = 'success',
+                correction_dispatched_ms = NULL
+          WHERE id = ?`,
+      )
+      .run(attempt.identity.attemptId);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("correction_desired = ?")) {
+          // The CAS loses AND the window opens: the outcome stays undetermined.
+          clock = T0 + 600;
+          const stub = {
+            bind: () => stub,
+            run: async () => ({ meta: { changes: 0 }, results: [] }),
+          };
+          return stub as never;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.correction_desired).toBe("success");
+    expect(row.holder).toBe("check-reconcile");
+    expect(debtRow(db).resolved_ms).not.toBeNull();
   });
 });

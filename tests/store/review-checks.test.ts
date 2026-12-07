@@ -1926,7 +1926,7 @@ async function stageProof(
     bodySha256: "a".repeat(64),
     confirmedMs: T0 + 10,
   };
-  expect(await recordPublicationProof(db, publicationId, lease, proof)).toBe(true);
+  expect(await recordPublicationProof(db, publicationId, lease, proof, { atMs: proof.confirmedMs })).toBe(true);
   return proof;
 }
 

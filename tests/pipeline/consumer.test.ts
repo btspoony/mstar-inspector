@@ -5875,6 +5875,48 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
     expect(terminalizeCalls2).toEqual([{ publicationId: null, outcome: "pre-publication-failure" }]);
   });
+
+  test("a 502 on the FIRST send records the recovery lane's completed dispatch fact", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    h.commenterState.preparedReviewError = Object.assign(new Error("error code: 502"), { status: 502 });
+    const db = await createSeededTestD1();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      checks: {
+        begin: mock(async () => ({
+          attemptId: "attempt-502",
+          scope: { appId: TEST_APP_ID, installationId: 123, owner: "acme", repo: "widgets", prNumber: 42 },
+          githubAppId: 424242,
+          headSha: SHA,
+          lease: { holder: "h", epoch: 1, untilMs: 1 },
+        })),
+        terminalize: mock(async () => {}),
+      },
+    });
+
+    await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow("error code: 502");
+
+    const row = db.raw
+      .query(
+        `SELECT phase, dispatch_state, dispatch_evidence_json, publication_evidence, proof_json FROM review_publications`,
+      )
+      .get() as {
+        phase: string;
+        dispatch_state: string;
+        dispatch_evidence_json: string;
+        publication_evidence: string | null;
+        proof_json: string | null;
+      };
+    // The same durable fact recovery writes: a received 502 is a COMPLETED
+    // exchange, so a later complete absence may be certified — while nothing
+    // here claims the comment exists (no proof, no publication evidence).
+    expect(row.dispatch_state).toBe("completed");
+    expect(row.dispatch_evidence_json).toContain("502");
+    expect(row.publication_evidence).toBeNull();
+    expect(row.proof_json).toBeNull();
+    expect(row.phase).not.toBe("applied");
+    expect(h.commenterCalls.filter((c) => c.op === "post-prepared")).toHaveLength(1);
+  });
 });
 
 describe("inline resolution admission bound (spec §7.11.1, P67-QC-017 / P67-QC-020)", () => {
@@ -6234,9 +6276,11 @@ describe("definitive pre-send rejection in the consumer (spec §7.7, P67-QC-010)
     await consumer(h.makeBatch(makePayload()));
 
     const row = db.raw
-      .query(`SELECT phase, payload_json, proof_json, attempts FROM review_publications`)
-      .get() as { phase: string; payload_json: string; proof_json: string | null; attempts: number };
+      .query(`SELECT phase, payload_json, proof_json, attempts, dispatch_state FROM review_publications`)
+      .get() as { phase: string; payload_json: string; proof_json: string | null; attempts: number; dispatch_state: string };
     expect(row.phase).toBe("failed");
+    // A definitive pre-send rejection proves nothing left the Worker.
+    expect(row.dispatch_state).toBe("zero-dispatch");
     expect(row.proof_json).toBeNull();
     expect(JSON.parse(row.payload_json).body).toContain("mstar-inspector:publication:v1");
     expect(terminalized).toHaveLength(1);
@@ -8872,6 +8916,53 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     expect(h.logLines.some((line) => line.msg.includes("reviewing the live head"))).toBe(false);
   });
 
+  test("check lifecycle: an explicit mention on a reviewed head reaches the exact publication decision", async () => {
+    const db = await createSeededTestD1();
+    await createArtifactStore(db).put({
+      kind: "review",
+      key: idemKey({ installation_id: 123, owner: "acme", repo: "widgets", pr_number: 42, head_sha: SHA }),
+      schema: "mstar.review/v1",
+      payload: GATED_OUTPUT,
+      appId: TEST_APP_ID,
+      targetId: `target-${TEST_APP_ID}`,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, proof_json, created_ms, updated_ms, recovery_state)
+         VALUES ('pub-mention', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'applied', '{}', ?, 1000, 1000, 'done')`,
+      )
+      .run(TEST_APP_ID, SHA, JSON.stringify({ publicationId: "pub-mention" }));
+    await seedPrHead(db, { headSha: SHA, headAt: new Date().toISOString() });
+    const mention = makePayload({ triggered_by: "issue_comment", comment_id: 9001, head_sha: null });
+    db.raw
+      .prepare(
+        `INSERT INTO comment_trigger_claims
+           (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms)
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, 1, 1)`,
+      )
+      .run(
+        mention.installation_id,
+        mention.owner,
+        mention.repo,
+        mention.pr_number,
+        9001,
+        JSON.stringify(mention),
+      );
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      createAppCommenter: () => commenterWithChecks(checksAdapterFor(db)),
+    });
+    await consumer(h.makeBatch(mention));
+    // The idempotency hit is an answer for a NEW review; an explicit mention
+    // must resolve its exact publication first and never ACK early.
+    expect(h.logLines.filter((line) => line.msg === "idempotency hit — ack")).toHaveLength(0);
+    expect(h.sandbox.calls.length).toBeGreaterThan(0);
+    expect(h.logLines.some((line) => line.msg.includes("publication journal hit"))).toBe(true);
+    expect(reviewCount(db)).toBe(1);
+  });
+
   test("check lifecycle: a mention keyed on a stale watermark still reviews the live head", async () => {
     const db = await createSeededTestD1();
     h.sandbox.resolvedSha = SHA2;
@@ -9037,16 +9128,22 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     const journalLease = await claimPublication(db, "journal-prepared", "publisher", linked.next_attempt_ms!, "prepared");
     expect(journalLease).not.toBeNull();
     expect(
-      await recordPublicationProof(db, "journal-prepared", journalLease!, {
-        publicationId: "journal-prepared",
-        scope: CHECK_SCOPE,
-        headSha: SHA,
-        kind: "review",
-        round: 1,
-        commentId: 7,
-        bodySha256: "b".repeat(64),
-        confirmedMs: linked.next_attempt_ms!,
-      }),
+      await recordPublicationProof(
+        db,
+        "journal-prepared",
+        journalLease!,
+        {
+          publicationId: "journal-prepared",
+          scope: CHECK_SCOPE,
+          headSha: SHA,
+          kind: "review",
+          round: 1,
+          commentId: 7,
+          bodySha256: "b".repeat(64),
+          confirmedMs: linked.next_attempt_ms!,
+        },
+        { atMs: linked.next_attempt_ms! },
+      ),
     ).toBe(true);
 
     seedAppInstallation(db);
@@ -10350,6 +10447,100 @@ describe("check_run.rerequested rerun (the rerun id is its own idempotency dimen
     expect(settled).toHaveLength(1);
     expect(settled[0]!.reason).toContain("already reviewed for this head");
     expect(settled[0]!.attachDeliveryId).toBe("delivery-rerun");
+  });
+
+  test("a rerequest with a publication journal reaches the checkout and re-arms instead of acking", async () => {
+    const db = await createSeededTestD1();
+    await createArtifactStore(db).put({
+      kind: "review",
+      key: idemKey({ installation_id: 123, owner: "acme", repo: "widgets", pr_number: 42, head_sha: SHA }),
+      schema: "mstar.review/v1",
+      payload: GATED_OUTPUT,
+      appId: TEST_APP_ID,
+      targetId: `target-${TEST_APP_ID}`,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms, recovery_state, recovery_action)
+         VALUES ('pub-rerun', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'confirmed',
+                 '{}', 1000, 1000, 'local-error', 'blocked')`,
+      )
+      .run(TEST_APP_ID, SHA);
+    await seedPrHead(db, { headSha: SHA, headAt: new Date().toISOString() });
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      createAppCommenter: () => commenterWithChecks(checksAdapterFor(db)),
+    });
+    await consumer(h.makeBatch(rerunPayload()));
+    // The idempotency hit is an answer for a NEW review; a rerequest with a
+    // parked publication must reach the checkout-keyed re-arm instead.
+    expect(h.logLines.filter((line) => line.msg === "idempotency hit — ack")).toHaveLength(0);
+    expect(h.sandbox.calls.length).toBeGreaterThan(0);
+    const armed = db.raw
+      .prepare(
+        `SELECT outcome FROM review_publication_trigger_actions
+          WHERE publication_id = 'pub-rerun' AND trigger_id = ?`,
+      )
+      .get(`rerun:${RERUN_CHECK_RUN_ID}`);
+    expect(armed).toEqual({ outcome: "armed" });
+    expect(
+      db.raw
+        .prepare("SELECT recovery_state, recovery_action FROM review_publications WHERE id = 'pub-rerun'")
+        .get(),
+    ).toEqual({ recovery_state: "pending", recovery_action: "discovering" });
+    expect(reviewCount(db)).toBe(1);
+  });
+
+  test("an unreadable early journal continues a rerequest to the checkout instead of acking", async () => {
+    const db = await createSeededTestD1();
+    await createArtifactStore(db).put({
+      kind: "review",
+      key: idemKey({ installation_id: 123, owner: "acme", repo: "widgets", pr_number: 42, head_sha: SHA }),
+      schema: "mstar.review/v1",
+      payload: GATED_OUTPUT,
+      appId: TEST_APP_ID,
+      targetId: `target-${TEST_APP_ID}`,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms, recovery_state, recovery_action)
+         VALUES ('pub-rerun-fault', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'confirmed',
+                 '{}', 1000, 1000, 'local-error', 'blocked')`,
+      )
+      .run(TEST_APP_ID, SHA);
+    await seedPrHead(db, { headSha: SHA, headAt: new Date().toISOString() });
+    let journalReads = 0;
+    const flaky = {
+      ...db,
+      prepare(sql: string) {
+        // The EARLY lookup faults; the checkout-keyed exact lookup succeeds.
+        if (sql.includes("FROM review_publications") && journalReads++ === 0) {
+          throw new Error("journal read fault");
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: never) => db.batch(statements),
+    };
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: flaky as never }), h.testLog, {
+      ...h.overrides,
+      createAppCommenter: () => commenterWithChecks(checksAdapterFor(db)),
+    });
+    await consumer(h.makeBatch(rerunPayload()));
+    expect(h.logLines.filter((line) => line.msg === "idempotency hit — ack")).toHaveLength(0);
+    expect(h.sandbox.calls.length).toBeGreaterThan(0);
+    expect(
+      db.raw
+        .prepare(
+          `SELECT outcome FROM review_publication_trigger_actions
+            WHERE publication_id = 'pub-rerun-fault' AND trigger_id = ?`,
+        )
+        .get(`rerun:${RERUN_CHECK_RUN_ID}`),
+    ).toEqual({ outcome: "armed" });
+    expect(reviewCount(db)).toBe(1);
   });
 });
 
