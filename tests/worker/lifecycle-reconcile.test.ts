@@ -4301,7 +4301,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
       )
       .run(T0 + 1000, T0 + 1000);
     const backfill = readFileSync(
-      new URL("../../migrations/0144_publication_send_authority.sql", import.meta.url),
+      new URL("../../migrations/0145_publication_send_authority.sql", import.meta.url),
       "utf8",
     ).match(/UPDATE[\s\S]*?;/g) ?? [];
     for (const statement of backfill) db.raw.run(statement);

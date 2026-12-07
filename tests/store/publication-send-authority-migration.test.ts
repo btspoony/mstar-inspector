@@ -4,7 +4,7 @@ import { stagePublication, type PublicationPayload } from "../../src/store/findi
 import { createMigratedTestD1, seedTarget, syncSplitPair, type TestD1 } from "./helpers";
 
 const MIGRATION = readFileSync(
-  new URL("../../migrations/0144_publication_send_authority.sql", import.meta.url),
+  new URL("../../migrations/0145_publication_send_authority.sql", import.meta.url),
   "utf8",
 );
 /** Only the data statements: the ALTERs already ran with the fixture. */
