@@ -417,7 +417,12 @@ export async function reconcileReviewLifecycle(
 
     budget.laneCap = budget.settings.lifecyclePublicationLaneMaxRequests;
     const events = createDiagnosticQueue();
-    await reconcilePublications(env, db, now, budget, reviewerFactory, transport, reviewerCache, log, summary, deps.waitUntil, events);
+    // Production runs on the wall clock, so the proof liveness predicate is
+    // left to SQL (`strftime('now')`) and never pre-sampled here. A run that
+    // injected its own clock (replay, frozen-clock tests) must hand that same
+    // clock to the write instead.
+    const proofClock = deps.now === undefined ? undefined : now;
+    await reconcilePublications(env, db, now, budget, reviewerFactory, transport, reviewerCache, log, summary, deps.waitUntil, events, proofClock);
 
     await reconcileLineBatches(db, now, budget, reviewerFactory, env, transport, reviewerCache, log, summary, deps.waitUntil, events);
 
@@ -507,6 +512,7 @@ async function reconcilePublications(
   summary: LifecycleReconcileSummary,
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,
   queue: DiagnosticQueue,
+  proofClock: (() => number) | undefined,
 ): Promise<void> {
   const rows = await listPublicationRecovery(db, now(), budget.settings.lifecycleSelectLimit, budget.settings.lifecycleMaxAttempts);
   for (const row of rows) {
@@ -524,9 +530,9 @@ async function reconcilePublications(
     const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
     if (row.phase === "prepared") {
-      await sendPreparedPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue);
+      await sendPreparedPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue, proofClock);
     } else {
-      await discoverUncertainPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue);
+      await discoverUncertainPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue, proofClock);
     }
   }
 }
@@ -816,6 +822,7 @@ async function sendPreparedPublication(
   summary: LifecycleReconcileSummary,
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,
   queue: DiagnosticQueue,
+  proofClock: (() => number) | undefined,
 ): Promise<void> {
   const scope = row.payload.scope;
   if (resolved.paused) return;
@@ -918,7 +925,7 @@ async function sendPreparedPublication(
         bodySha256: row.payload.bodySha256,
         confirmedMs: confirmedAt,
       },
-      { atMs: now },
+      { ...(proofClock === undefined ? {} : { atMs: proofClock }) },
     );
     if (!recorded) {
       await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "proof persistence rejected the confirmation", summary, true);
@@ -1008,6 +1015,7 @@ async function discoverUncertainPublication(
   summary: LifecycleReconcileSummary,
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,
   queue: DiagnosticQueue,
+  proofClock: (() => number) | undefined,
 ): Promise<void> {
   const scope = row.payload.scope;
   if (!canSpend(budget, now(), DISCOVERY_REQUESTS, true)) return;
@@ -1091,7 +1099,7 @@ async function discoverUncertainPublication(
       bodySha256: row.payload.bodySha256,
       confirmedMs: confirmedAt,
     },
-    { atMs: now },
+    { ...(proofClock === undefined ? {} : { atMs: proofClock }) },
   );
   if (!recorded) {
     // Remote fact is found, local proof is not: rediscover next pass, never resend.
