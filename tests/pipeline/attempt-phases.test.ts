@@ -8279,6 +8279,51 @@ describe("the review-attempt log · classifications and publish paths", () => {
       });
     });
 
+    test("a re-arm and a link fault are persisted as separate debts, action first", async () => {
+      const { db } = await runTrigger({}, seedPublication, (deps) => {
+        const base = deps.env.DB;
+        deps.env.DB = {
+          prepare(sql: string) {
+            if (sql.includes("review_publication_trigger_actions")) throw new Error("audit store down");
+            if (sql.includes("UPDATE review_checks") && sql.includes("publication_id = COALESCE")) {
+              throw new Error("link store down");
+            }
+            return base.prepare(sql);
+          },
+          batch: (statements: never) => base.batch(statements),
+        } as never;
+        deps.checks = {
+          begin: async () => HANDLE,
+          terminalize: async () => {},
+          abandonTerminalize: async () => true,
+        };
+      });
+      const debts = db.raw
+        .prepare(
+          `SELECT trigger_id, cause, create_state, check_attempt_id, publication_id, head_sha
+             FROM check_recovery_owed ORDER BY trigger_id`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      expect(debts).toEqual([
+        {
+          trigger_id: "comment:9001",
+          cause: "store-fault",
+          create_state: "known",
+          check_attempt_id: ATTEMPT_ID,
+          publication_id: "pub-trigger",
+          head_sha: SHA,
+        },
+        {
+          trigger_id: "comment:9001:link",
+          cause: "link-failed",
+          create_state: "known",
+          check_attempt_id: ATTEMPT_ID,
+          publication_id: "pub-trigger",
+          head_sha: SHA,
+        },
+      ]);
+    });
+
     test("a re-arm store fault leaves durable debt instead of a silent ACK (no handle)", async () => {
       const { db, rows } = await runTrigger({}, seedPublication, (deps) => {
         const base = deps.env.DB;
@@ -8422,6 +8467,39 @@ describe("the review-attempt log · classifications and publish paths", () => {
       });
       expect(debt.alert).toContain("resolved no head");
       expect(db.raw.prepare("SELECT COUNT(*) AS c FROM review_checks").get()).toEqual({ c: 0 });
+    });
+
+    test("a failed unresolved-head debt write is not marked settled", async () => {
+      const { deps, db } = await makeDeps();
+      const base = deps.env.DB;
+      deps.env.DB = {
+        prepare(sql: string) {
+          if (sql.includes("INSERT INTO check_recovery_owed")) throw new Error("owed store down");
+          return base.prepare(sql);
+        },
+        batch: (statements: never) => base.batch(statements),
+      } as never;
+      const payload = makePayload({
+        triggered_by: "issue_comment",
+        comment_id: 9101,
+        head_sha: null,
+      });
+      await expect(
+        settleAttemptFailure(
+          deps,
+          makeRef(payload),
+          {
+            class: "config-unresolved",
+            phase: "prepare",
+            stage: "pipeline",
+            headSha: null,
+            runnerReturned: false,
+            message: "per-App config incomplete",
+          },
+          null,
+        ),
+      ).rejects.toThrow("owed store down");
+      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
     });
 
     test("a redelivered trigger replays its stored armed outcome once", async () => {

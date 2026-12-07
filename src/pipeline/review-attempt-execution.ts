@@ -1154,22 +1154,14 @@ async function settlePublicationHandoff(input: {
     });
   }
 
-  const debtCause: CheckRecoveryOwedCause | null =
-    linkFault !== null ? "link-failed" : linkRefused ? "store-fault" : cause;
-  if (explicit && debtCause !== null) {
-    const alert =
-      debtCause === "link-failed"
-        ? `trigger ${triggerId} on publication ${publication.id}: the Check handoff write faulted (${linkFault}); the Check ${check.handle?.attemptId ?? "attempt"} is recorded for recovery and no duplicate is created`
-        : debtCause === "store-fault"
-        ? `trigger ${triggerId} on publication ${publication.id}: the recovery re-arm or Check link did not commit (${triggerFault ?? "link refused"}); no new review was started, and another mention may retry the same stored publication`
-        : debtCause === "refused"
-          ? `trigger ${triggerId} on publication ${publication.id}: publication recovery refused (${refused?.reason ?? "unknown"}); no new review was run`
-          : debtCause === "coalesced"
-            ? `trigger ${triggerId} on publication ${publication.id}: recovery already owns this publication (${trigger?.kind === "coalesced" ? trigger.action : "active"}); the Check is concluded from its proof when it lands`
-            : `trigger ${triggerId} on publication ${publication.id}: no Check could be created for ${headSha.slice(0, 7)} (${debtCause}); publication recovery still ran and no new review was started`;
+  const recordDebt = async (
+    debtTriggerId: string,
+    debtCause: CheckRecoveryOwedCause,
+    alert: string,
+  ): Promise<void> => {
     await recordCheckRecoveryOwed(deps.env.DB, {
       publicationId: publication.id,
-      triggerId,
+      triggerId: debtTriggerId,
       appId: scope.appId,
       installationId: scope.installationId,
       owner: scope.owner,
@@ -1187,8 +1179,39 @@ async function settlePublicationHandoff(input: {
     });
     deps.log.warn(
       fields,
-      `owed Check recorded for ${triggerId} (${debtCause}) — M7 creates/adopts it later; the user request is not silently dropped`,
+      `owed Check recorded for ${debtTriggerId} (${debtCause}) — M7 creates/adopts it later; the user request is not silently dropped`,
     );
+  };
+  if (explicit && triggerFault !== null && linkFault !== null) {
+    // TWO distinct faults: the action debt keeps its own row (priority) and
+    // the link fault is persisted separately, so one can never overwrite the
+    // other's cause or retry path.
+    await recordDebt(
+      triggerId,
+      "store-fault",
+      `trigger ${triggerId} on publication ${publication.id}: the recovery re-arm did not commit (${triggerFault}); no new review was started, and another mention may retry the same stored publication`,
+    );
+    await recordDebt(
+      `${triggerId}:link`,
+      "link-failed",
+      `trigger ${triggerId} on publication ${publication.id}: the Check handoff write also faulted (${linkFault}); Check ${check.handle?.attemptId ?? "attempt"} is recorded for a safe link and no duplicate is created`,
+    );
+  } else if (explicit) {
+    const debtCause: CheckRecoveryOwedCause | null =
+      linkFault !== null ? "link-failed" : linkRefused ? "store-fault" : cause;
+    if (debtCause !== null) {
+      const alert =
+        debtCause === "link-failed"
+          ? `trigger ${triggerId} on publication ${publication.id}: the Check handoff write faulted (${linkFault}); the Check ${check.handle?.attemptId ?? "attempt"} is recorded for recovery and no duplicate is created`
+          : debtCause === "store-fault"
+          ? `trigger ${triggerId} on publication ${publication.id}: the recovery re-arm or Check link did not commit (${triggerFault ?? "link refused"}); no new review was started, and another mention may retry the same stored publication`
+          : debtCause === "refused"
+            ? `trigger ${triggerId} on publication ${publication.id}: publication recovery refused (${refused?.reason ?? "unknown"}); no new review was run`
+            : debtCause === "coalesced"
+              ? `trigger ${triggerId} on publication ${publication.id}: recovery already owns this publication (${trigger?.kind === "coalesced" ? trigger.action : "active"}); the Check is concluded from its proof when it lands`
+              : `trigger ${triggerId} on publication ${publication.id}: no Check could be created for ${headSha.slice(0, 7)} (${debtCause}); publication recovery still ran and no new review was started`;
+      await recordDebt(triggerId, debtCause, alert);
+    }
   }
 }
 
@@ -6213,40 +6236,51 @@ async function recordUnresolvedHeadDebt(
   if (scope === undefined) return;
   const triggerId = triggerIdentityOf(ref.payload);
   const nowMs = Date.now();
+  // Capture the head known when this trigger settles, so the later owed pass
+  // binds the exact head instead of a watermark that moved since. Best-effort:
+  // an unreadable watermark stays null and the lane resolves it from the PR.
+  let triggerHeadSha: string | null = null;
   try {
-    await recordCheckRecoveryOwed(deps.env.DB, {
-      publicationId: null,
-      triggerId,
-      appId: scope.appId,
-      installationId: scope.installationId,
-      owner: scope.owner,
-      repo: scope.repo,
-      prNumber: scope.prNumber,
-      headSha: null,
-      triggeredBy: ref.payload.triggered_by,
-      action: ref.payload.action,
-      cause: "head-unresolved",
-      createState: "not-sent",
-      checkAttemptId: null,
-      alert:
-        `trigger ${triggerId} on app ${scope.appId} ${scope.owner}/${scope.repo}#${scope.prNumber}: ` +
-        `the review resolved no head (${failure.class}/${failure.stage}: ${failure.message.slice(0, 200)}); ` +
-        "no Check exists yet and the recovery lane creates it once the PR head and its publication are knowable",
-      nowMs,
-      nextAttemptMs: nowMs + CHECK_BACKOFF_MS[0]!,
-    });
-    deps.log.warn(
-      { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId },
-      `owed Check recorded for ${triggerId}: the accepted trigger resolved no head — the obligation stays operator-visible`,
-    );
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    deps.log.warn(
-      { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId },
-      `owed Check record failed (the settlement continues): ${detail}`,
-    );
-    emitStoreFault(deps, ref.attemptId, "check_recovery_owed", "write", detail);
+    const row = await deps.env.DB.prepare(
+      `SELECT head_sha FROM pull_requests
+        WHERE app_id = ? AND owner = ? AND repo = ? AND pr_number = ?
+          AND head_sha IS NOT NULL AND head_sha <> ''
+        LIMIT 1`,
+    )
+      .bind(scope.appId, scope.owner, scope.repo, scope.prNumber)
+      .first<{ head_sha: string }>();
+    triggerHeadSha = row?.head_sha ?? null;
+  } catch {
+    triggerHeadSha = null;
   }
+  // A failed write MUST leave the settlement unmarked and propagate: the step
+  // retries, while a swallowed fault would drop the only operator-visible debt
+  // for an accepted trigger.
+  await recordCheckRecoveryOwed(deps.env.DB, {
+    publicationId: null,
+    triggerId,
+    appId: scope.appId,
+    installationId: scope.installationId,
+    owner: scope.owner,
+    repo: scope.repo,
+    prNumber: scope.prNumber,
+    headSha: triggerHeadSha,
+    triggeredBy: ref.payload.triggered_by,
+    action: ref.payload.action,
+    cause: "head-unresolved",
+    createState: "not-sent",
+    checkAttemptId: null,
+    alert:
+      `trigger ${triggerId} on app ${scope.appId} ${scope.owner}/${scope.repo}#${scope.prNumber}: ` +
+      `the review resolved no head (${failure.class}/${failure.stage}: ${failure.message.slice(0, 200)}); ` +
+      "no Check exists yet and the recovery lane creates it once the PR head and its publication are knowable",
+    nowMs,
+    nextAttemptMs: nowMs + CHECK_BACKOFF_MS[0]!,
+  });
+  deps.log.warn(
+    { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId },
+    `owed Check recorded for ${triggerId}: the accepted trigger resolved no head — the obligation stays operator-visible`,
+  );
 }
 
 export async function settleAttemptFailure(

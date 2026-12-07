@@ -475,7 +475,19 @@ function emptySummary(): CheckReconcileSummary {
 async function resolveOwedCheckTarget(
   db: D1Like,
   scope: Scope,
+  preferredHeadSha: string | null,
 ): Promise<{ publicationId: string; headSha: string } | null> {
+  if (preferredHeadSha !== null) {
+    const journalAtHead = await findPublicationJournal(db, {
+      scope,
+      headSha: preferredHeadSha,
+      phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
+      order: "newest",
+    });
+    return journalAtHead === null
+      ? null
+      : { publicationId: journalAtHead.id, headSha: preferredHeadSha };
+  }
   const watermark = await db
     .prepare(
       `SELECT head_sha FROM pull_requests
@@ -517,54 +529,6 @@ async function reconcileRecoveryDebt(
     try {
       const nowMs = now();
       const retryAt = (): number => now() + backoffFor(debt.attempts + 1);
-      // A failed trigger re-arm is EXECUTED first: an active or terminal Check
-      // must never let M7 skip the action the user actually requested. The
-      // re-arm's own audit makes the retry idempotent.
-      if (debt.cause === "store-fault" && debt.publicationId !== null) {
-        const triggerBudget = publicationTriggerBudgetOf(budget.settings);
-        try {
-          const retried = await rearmPublicationFromTrigger(db, {
-            publicationId: debt.publicationId,
-            scope: {
-              appId: debt.appId,
-              installationId: debt.installationId,
-              owner: debt.owner,
-              repo: debt.repo,
-              prNumber: debt.prNumber,
-            },
-            triggerId: debt.triggerId,
-            actor: null,
-            nowMs: now(),
-            maxAttempts: triggerBudget.maxAttempts,
-            cooldownMs: triggerBudget.cooldownMs,
-          });
-          await recordCheckRecoveryOwedRetry(db, debt.id, {
-            cause: retried.kind === "refused" ? "refused" : "coalesced",
-            alert:
-              retried.kind === "refused"
-                ? `check recovery owed: trigger re-arm retry refused (${retried.reason}); no new review was run`
-                : retried.kind === "deferred"
-                  ? `check recovery owed: trigger re-arm retry cools down until ${retried.nextMs}`
-                  : `check recovery owed: trigger re-arm retry ${retried.kind}; the Check is still owed`,
-            nextAttemptMs: retried.kind === "deferred" ? retried.nextMs : retryAt(),
-            nowMs: now(),
-          });
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          await recordCheckRecoveryOwedRetry(db, debt.id, {
-            cause: "store-fault",
-            alert: `check recovery owed: trigger re-arm retry failed (${detail}) — it will be retried`,
-            nextAttemptMs: retryAt(),
-            nowMs: now(),
-          }).catch(() => false);
-          // The ACTION debt survives: a pass without a persisted retry outcome
-          // must never fall through to a Check resolution or mint.
-          continue;
-        }
-        // Fall through only after the retry outcome is durably recorded: this
-        // pass still owes the user a Check when the retry coalesced with an
-        // existing action.
-      }
 
       // §7.2: a debt recorded before its head/publication was knowable advances
       // only from durable facts — the PR watermark names the head, and the exact
@@ -578,7 +542,7 @@ async function reconcileRecoveryDebt(
           owner: debt.owner,
           repo: debt.repo,
           prNumber: debt.prNumber,
-        });
+        }, headSha);
         if (exact === null) {
           await markCheckRecoveryOwedAttempt(db, debt.id, {
             createState: "not-sent",
@@ -595,6 +559,63 @@ async function reconcileRecoveryDebt(
         await upgradeCheckRecoveryOwedTarget(db, debt.id, { publicationId, headSha, nowMs: now() });
       }
 
+      // §7.2: the action the user requested is re-executed FIRST, idempotently
+      // through its own audit, before any Check work. A link fault has no
+      // action debt of its own (a double fault is stored as a sibling row).
+      if (debt.cause !== "link-failed" && publicationId !== null) {
+        const triggerBudget = publicationTriggerBudgetOf(budget.settings);
+        try {
+          const retried = await rearmPublicationFromTrigger(db, {
+            publicationId,
+            scope: {
+              appId: debt.appId,
+              installationId: debt.installationId,
+              owner: debt.owner,
+              repo: debt.repo,
+              prNumber: debt.prNumber,
+            },
+            triggerId: debt.triggerId,
+            actor: null,
+            nowMs: now(),
+            maxAttempts: triggerBudget.maxAttempts,
+            cooldownMs: triggerBudget.cooldownMs,
+          });
+          if (debt.cause === "store-fault") {
+            await recordCheckRecoveryOwedRetry(db, debt.id, {
+              cause: retried.kind === "refused" ? "refused" : "coalesced",
+              alert:
+                retried.kind === "refused"
+                  ? `check recovery owed: trigger re-arm retry refused (${retried.reason}); no new review was run`
+                  : retried.kind === "deferred"
+                    ? `check recovery owed: trigger re-arm retry cools down until ${retried.nextMs}`
+                    : `check recovery owed: trigger re-arm retry ${retried.kind}; the Check is still owed`,
+              nextAttemptMs: retried.kind === "deferred" ? retried.nextMs : retryAt(),
+              nowMs: now(),
+            });
+          }
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (debt.cause === "store-fault") {
+            await recordCheckRecoveryOwedRetry(db, debt.id, {
+              cause: "store-fault",
+              alert: `check recovery owed: trigger re-arm retry failed (${detail}) — it will be retried`,
+              nextAttemptMs: retryAt(),
+              nowMs: now(),
+            }).catch(() => false);
+          } else {
+            await markCheckRecoveryOwedAttempt(db, debt.id, {
+              createState: "not-sent",
+              alert: `check recovery owed: trigger re-arm retry failed (${detail}) — the action debt is retried before any Check`,
+              nextAttemptMs: retryAt(),
+              nowMs: now(),
+            }).catch(() => false);
+          }
+          // The ACTION debt survives: a pass without a persisted retry outcome
+          // must never fall through to a Check resolution or mint.
+          continue;
+        }
+      }
+
       // Discharge is proven by THIS debt's own Check identity, never by "some
       // Check is linked to the publication": another trigger's Check cannot
       // answer this trigger.
@@ -604,15 +625,21 @@ async function reconcileRecoveryDebt(
         // is still claimable, and the create below reuses it unchanged.
         if (own === null) {
           // fall through to the claim with the exact persisted identity
-        } else if (own.terminalMs !== null) {
-          // Created for THIS trigger and already concluded (M7 may have run
-          // between the crash and this pass): that is the answer, no duplicate.
+        } else if (own.publicationId === publicationId && own.identity.headSha === headSha) {
+          // Created, linked (and possibly already concluded) for THIS trigger:
+          // that is the answer, and the Check lane owns its conclusion.
           if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
           continue;
-        } else if (own.publicationId === publicationId && own.identity.headSha === headSha) {
-          // Created, linked and released before the crash: the Check lane owns
-          // its conclusion; the obligation itself is discharged.
-          if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
+        } else if (own.terminalMs !== null) {
+          // Ended without the exact publication link: it cannot answer this
+          // trigger's publication, but the visible run must not be replaced by
+          // a second one. Keep the debt open for a safe link.
+          await markCheckRecoveryOwedAttempt(db, debt.id, {
+            createState: "known",
+            alert: `check recovery owed: recorded Check ${own.identity.attemptId} ended without the exact publication link (publication ${own.publicationId ?? "none"}, head ${own.identity.headSha.slice(0, 7)}) — the debt stays open for a safe link`,
+            nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+            nowMs: now(),
+          });
           continue;
         }
         // Still unlinked and live: adopt it below by its exact identity.

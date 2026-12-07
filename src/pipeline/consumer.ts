@@ -2101,9 +2101,11 @@ async function processMessage(
         }
         let movedHeadSha: string | null = null;
         let earlyJournal: { id: string; phase: PublicationRow["phase"] } | null = null;
+        let earlyJournalFault = false;
         try {
           earlyJournal = await journalHandoffRow(deps.env.DB, lifecycleScope, earlyHeadSha);
         } catch (err) {
+          earlyJournalFault = true;
           const detail = err instanceof Error ? err.message : String(err);
           deps.log.warn(
             earlyFields,
@@ -2123,9 +2125,12 @@ async function processMessage(
           // rerequest continues only when a publication journal is found at
           // this head. Otherwise the commit is genuinely already reviewed and
           // the new Check settles skipped without paying for a checkout.
+          // An unreadable journal is NOT "no journal": an explicit rerequest
+          // must continue to the checkout, where the exact lookup runs again
+          // (and a fault there retries) instead of acking the request away.
           const publicationOwed =
             isExplicitTrigger(payload) &&
-            (payload.triggered_by === "issue_comment" || earlyJournal !== null);
+            (payload.triggered_by === "issue_comment" || earlyJournal !== null || earlyJournalFault);
           if ((live === null || live === earlyHeadSha) && !publicationOwed) {
             deps.log.info(earlyFields, earlyDone ? "KV idempotency hit — ack" : "idempotency hit — ack");
             await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
