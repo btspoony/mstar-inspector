@@ -1151,6 +1151,30 @@ export async function linkCheckPublication(
 }
 
 /**
+ * Repair a hand-off link a faulted/crashed pass never committed. Safe by
+ * construction: only a row with NO publication yet and the EXACT expected head
+ * may be filled, so an existing (or different) association is never rewritten.
+ * A terminal row has no lease, which is why this is not `linkCheckPublication`.
+ */
+export async function repairCheckPublicationLink(
+  db: D1Like,
+  id: string,
+  publicationId: string,
+  expectedHeadSha: string,
+  nowMs: number,
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_checks
+          SET publication_id = ?, updated_ms = ?
+        WHERE id = ? AND publication_id IS NULL AND head_sha = ?`,
+    )
+    .bind(publicationId, nowMs, id, expectedHeadSha)
+    .run();
+  return written.meta.changes === 1;
+}
+
+/**
  * The newest Check row linked to one exact publication, if any. The owed-Check
  * lane uses it to answer "did this retrigger already get its Check?" from the
  * durable link rather than from the debt row's own claim, so a crash between

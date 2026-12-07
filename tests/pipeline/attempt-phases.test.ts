@@ -8434,7 +8434,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
           stage: "pipeline",
           headSha: null,
           runnerReturned: false,
-          message: "per-App config incomplete",
+          message: "per-App config incomplete: sent with sk-live-credential-123",
         },
         null,
       );
@@ -8466,6 +8466,9 @@ describe("the review-attempt log · classifications and publish paths", () => {
         cause: "head-unresolved",
       });
       expect(debt.alert).toContain("resolved no head");
+      // Credential regression: the alert carries fixed wording, never the raw
+      // failure message (which may embed a secret).
+      expect(debt.alert).not.toContain("sk-live-credential-123");
       expect(db.raw.prepare("SELECT COUNT(*) AS c FROM review_checks").get()).toEqual({ c: 0 });
     });
 

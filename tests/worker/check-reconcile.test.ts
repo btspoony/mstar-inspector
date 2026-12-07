@@ -6615,38 +6615,38 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(checks[0]!.id).toBe(crashedId);
   });
 
-  test("a null-head obligation upgrades to the watermark head and its exact publication", async () => {
+  test("a head unknown at settlement is never inferred from the later PR watermark", async () => {
     const db = seededDb();
     seedPublicationWithoutProof(db);
-    seedWatermark(db);
+    // A publication and watermark exist NOW; neither may be adopted as the
+    // trigger's target, because the trigger's own head was never known.
+    seedWatermark(db, SHA);
     seedDebt(db, "comment:9001", {
       cause: "head-unresolved",
       publicationId: null,
       headSha: null,
     });
     await run(db, { now: () => T0, credentials: maybeCreate(db) });
-    const checks = linkedCheck(db);
-    expect(checks).toHaveLength(1);
-    expect(checks[0]!.head_sha).toBe(SHA);
+    expect(checkRowsForHead(db)).toHaveLength(0);
     const debt = debtRow(db);
-    expect(debt.resolved_ms).not.toBeNull();
-    expect(debt.check_attempt_id).toBe(checks[0]!.id);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.attempts).toBe(1);
+    expect(debt.alert).toContain("only a reliable re-delivery");
     expect(
       db.raw
         .query("SELECT publication_id, head_sha FROM check_recovery_owed WHERE trigger_id = 'comment:9001'")
         .get(),
-    ).toEqual({ publication_id: "pub-owed", head_sha: SHA });
-    expect(checkRowsForHead(db)).toHaveLength(1);
+    ).toEqual({ publication_id: null, head_sha: null });
   });
 
-  test("a head-resolved debt re-arms the original trigger before it creates the Check", async () => {
+  test("a head-known debt re-arms the original trigger before it creates the Check", async () => {
     const db = seededDb();
     seedPublicationWithoutProof(db);
     seedWatermark(db);
     seedDebt(db, "comment:9001", {
       cause: "head-unresolved",
       publicationId: null,
-      headSha: null,
+      headSha: SHA,
     });
     await run(db, { now: () => T0, credentials: maybeCreate(db) });
     expect(
@@ -6682,7 +6682,7 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(checkRowsForHead(db)).toHaveLength(1);
   });
 
-  test("a terminal Check with no exact publication link keeps the debt open", async () => {
+  test("a terminal unlinked Check at the exact head is repaired and the debt resolves", async () => {
     const db = seededDb();
     seedPublicationWithoutProof(db);
     const { attempt, lease } = await claim(db, {
@@ -6697,10 +6697,37 @@ describe("owed Check reconciliation (§7.2)", () => {
     await run(db, { now: () => T0, credentials: maybeCreate(db) });
     const rows = checkRowsForHead(db);
     expect(rows).toHaveLength(1);
+    // The repair is provable: same row, same head, no existing publication.
+    expect(rows[0]!.publication_id).toBe("pub-owed");
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(attempt.identity.attemptId);
+  });
+
+  test("a terminal Check whose head cannot be proven keeps the debt visible and blocked", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const otherHead = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const { attempt, lease } = await claim(db, {
+      headSha: otherHead,
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    seedDebt(db, "comment:9001", { checkAttemptId: attempt.identity.attemptId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
     const debt = debtRow(db);
     expect(debt.resolved_ms).toBeNull();
-    expect(debt.alert).toContain("without the exact publication link");
+    expect(debt.alert).toContain("operator action required");
     expect(debt.attempts).toBe(1);
+    expect(
+      db.raw
+        .query("SELECT publication_id FROM review_checks WHERE id = ?")
+        .get(attempt.identity.attemptId),
+    ).toEqual({ publication_id: null });
   });
 
   test("a null-head obligation with no watermark stays due and creates nothing", async () => {
@@ -6715,7 +6742,7 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(checkRowsForHead(db)).toHaveLength(0);
     const debt = debtRow(db);
     expect(debt.resolved_ms).toBeNull();
-    expect(debt.alert).toContain("still unresolved");
+    expect(debt.alert).toContain("settled before its head was knowable");
     expect(debt.attempts).toBe(1);
   });
 
