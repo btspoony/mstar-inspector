@@ -1460,6 +1460,12 @@ export type CheckLifecycle = {
      * other caller keeps the ordinary rerun behavior.
      */
     noTerminal?: boolean;
+    /**
+     * A caller that persisted the intended Check identity BEFORE this call
+     * (the owed-Check lane) claims exactly that id, so a crash replays it
+     * instead of minting a second run.
+     */
+    attemptId?: string;
   }): Promise<CheckLifecycleHandle | null>;
   /**
    * The post-deadline claim (spec §7.9): the execution lease is capped at the
@@ -1802,6 +1808,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         executionDeadlineMs: input.executionDeadlineMs,
         ...(input.expect === undefined ? {} : { expect: input.expect }),
         ...(input.noTerminal === true ? { noTerminal: true } : {}),
+        ...(input.attemptId === undefined ? {} : { attemptId: input.attemptId }),
       });
       if (input.expect !== undefined && claim.kind !== "absent") {
         const ownsFrozenPair =

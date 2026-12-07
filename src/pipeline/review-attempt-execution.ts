@@ -192,6 +192,7 @@ import {
 } from "../contracts/reconcile-settings";
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
 import {
+  checkRecoveryOwedId,
   recordCheckRecoveryOwed,
   resolveCheckRecoveryOwed,
   type CheckRecoveryOwedCause,
@@ -912,9 +913,24 @@ export async function journalHandoffRow(
   return findPublicationJournal(db, { scope, headSha, phases: PUBLICATION_HANDOFF_PHASES });
 }
 
-/** An explicit user mention (§7.1) — the only delivery that may re-arm a parked row. */
+/**
+ * An explicit user retrigger (§7.1): the mention, or a GitHub Check rerequest
+ * (which keeps its own Check generation rule). Both may re-arm a parked row.
+ */
 export function isExplicitTrigger(payload: ReviewJobPayload): boolean {
-  return payload.triggered_by === "issue_comment" && payload.comment_id !== undefined;
+  if (payload.triggered_by === "issue_comment") return payload.comment_id !== undefined;
+  return payload.triggered_by === "check_run" && payload.rerun_check_run_id !== undefined;
+}
+
+/**
+ * The stable identity of one explicit trigger. A rerequest is identified by the
+ * run the user asked to rerun: a redelivery of the same event is the same
+ * trigger, while the next concluded generation is a new one.
+ */
+function triggerIdentityOf(payload: ReviewJobPayload): string {
+  return payload.triggered_by === "check_run"
+    ? `rerun:${payload.rerun_check_run_id}`
+    : `comment:${payload.comment_id}`;
 }
 
 /**
@@ -952,7 +968,7 @@ export async function rearmPublicationForTrigger(
   return await rearmPublicationFromTrigger(deps.env.DB, {
     publicationId,
     scope,
-    triggerId: `comment:${payload.comment_id}`,
+    triggerId: triggerIdentityOf(payload),
     actor: null,
     nowMs: Date.now(),
     maxAttempts: budget.maxAttempts,
@@ -995,7 +1011,7 @@ async function settlePublicationHandoff(input: {
   });
 
   const explicit = isExplicitTrigger(payload);
-  const triggerId = explicit ? `comment:${payload.comment_id}` : `delivery:${attemptId}`;
+  const triggerId = explicit ? triggerIdentityOf(payload) : `delivery:${attemptId}`;
   let trigger: PublicationTriggerRearmResult | null = null;
   let triggerFault: string | null = null;
   if (explicit && publication.phase !== "applied") {
@@ -1065,6 +1081,10 @@ async function settlePublicationHandoff(input: {
               : null;
 
   let linkRefused = false;
+  // A THROW from the link/handoff write is not a refusal: the assignment never
+  // ran, so the debt below must carry this exact trigger, head, publication and
+  // Check attempt for the recovery lane to replay.
+  let linkFault: string | null = null;
   if (check.handle !== null) {
     const handoffFields = {
       ...fields,
@@ -1114,16 +1134,17 @@ async function settlePublicationHandoff(input: {
         // the recovery lane owns it, so this trigger's obligation is discharged.
         await resolveCheckRecoveryOwed(
           deps.env.DB,
-          `${publication.id}:${triggerId}`,
+          checkRecoveryOwedId(scope.appId, triggerId),
           check.handle.attemptId,
           nowMs,
         ).catch(() => false);
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      linkFault = detail;
       deps.log.warn(
         { ...handoffFields, event: "check_abandon_failed" },
-        `publication journal handoff faulted (the Check row is left to the recovery lane): ${detail}`,
+        `publication journal handoff faulted (the exact obligation is recorded for the recovery lane): ${detail}`,
       );
       emitCheckUpdate(deps, attemptId, "abandon", "failed", detail);
     }
@@ -1133,10 +1154,13 @@ async function settlePublicationHandoff(input: {
     });
   }
 
-  const debtCause: CheckRecoveryOwedCause | null = linkRefused ? "store-fault" : cause;
+  const debtCause: CheckRecoveryOwedCause | null =
+    linkFault !== null ? "link-failed" : linkRefused ? "store-fault" : cause;
   if (explicit && debtCause !== null) {
     const alert =
-      debtCause === "store-fault"
+      debtCause === "link-failed"
+        ? `trigger ${triggerId} on publication ${publication.id}: the Check handoff write faulted (${linkFault}); the Check ${check.handle?.attemptId ?? "attempt"} is recorded for recovery and no duplicate is created`
+        : debtCause === "store-fault"
         ? `trigger ${triggerId} on publication ${publication.id}: the recovery re-arm or Check link did not commit (${triggerFault ?? "link refused"}); no new review was started, and another mention may retry the same stored publication`
         : debtCause === "refused"
           ? `trigger ${triggerId} on publication ${publication.id}: publication recovery refused (${refused?.reason ?? "unknown"}); no new review was run`
@@ -3865,7 +3889,7 @@ async function preparePhase(
     });
     return { kind: "settled", outcome: { kind: "ok" } };
   }
-  if (supersededClaimReleased) {
+  if (supersededClaimReleased && check.handle === null) {
     await check.begin(lifecycleScope, githubAppId, headSha);
   }
 
@@ -6169,6 +6193,62 @@ export function failureCodeOf(failure: PhaseFailure): FailureCode {
  * `prepare` checkpoint when one exists: it carries the facts the record no
  * longer repeats (`runnerEffectiveMs`, `changedLines`).
  */
+/**
+ * §7.2: an accepted explicit trigger whose checkout never resolved a head still
+ * owes its operator a visible Check. Record that obligation with the head and
+ * publication left unknown; the owed-Check lane upgrades it to the exact
+ * publication once the PR watermark names both — it never guesses a commit.
+ */
+async function recordUnresolvedHeadDebt(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  failure: PhaseFailure,
+): Promise<void> {
+  if (!isExplicitTrigger(ref.payload)) return;
+  if (failure.class === "unknown" || failure.class === "moved-head") return;
+  if (failure.headSha !== null) return;
+  if (ref.checkClaimSha !== null) return;
+  if (maybeSettlement(deps, ref.attemptId)?.handle != null) return;
+  const scope = scopeOf(ref.payload);
+  if (scope === undefined) return;
+  const triggerId = triggerIdentityOf(ref.payload);
+  const nowMs = Date.now();
+  try {
+    await recordCheckRecoveryOwed(deps.env.DB, {
+      publicationId: null,
+      triggerId,
+      appId: scope.appId,
+      installationId: scope.installationId,
+      owner: scope.owner,
+      repo: scope.repo,
+      prNumber: scope.prNumber,
+      headSha: null,
+      triggeredBy: ref.payload.triggered_by,
+      action: ref.payload.action,
+      cause: "head-unresolved",
+      createState: "not-sent",
+      checkAttemptId: null,
+      alert:
+        `trigger ${triggerId} on app ${scope.appId} ${scope.owner}/${scope.repo}#${scope.prNumber}: ` +
+        `the review resolved no head (${failure.class}/${failure.stage}: ${failure.message.slice(0, 200)}); ` +
+        "no Check exists yet and the recovery lane creates it once the PR head and its publication are knowable",
+      nowMs,
+      nextAttemptMs: nowMs + CHECK_BACKOFF_MS[0]!,
+    });
+    deps.log.warn(
+      { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId },
+      `owed Check recorded for ${triggerId}: the accepted trigger resolved no head — the obligation stays operator-visible`,
+    );
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    deps.log.warn(
+      { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId },
+      `owed Check record failed (the settlement continues): ${detail}`,
+    );
+    emitStoreFault(deps, ref.attemptId, "check_recovery_owed", "write", detail);
+  }
+}
+
 export async function settleAttemptFailure(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -6526,6 +6606,7 @@ export async function settleAttemptFailure(
       });
       return { kind: "unknown" };
     }
+    await recordUnresolvedHeadDebt(deps, ref, failure);
     if (paidStateObserved) await releaseLaunch();
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
     await markSettled(["failure-row"]);
@@ -6633,6 +6714,7 @@ export async function settleAttemptFailure(
     });
     return { kind: "unknown" };
   }
+  await recordUnresolvedHeadDebt(deps, ref, failure);
   if (paidStateObserved && durableOutcome) {
     await releaseLaunch();
   }

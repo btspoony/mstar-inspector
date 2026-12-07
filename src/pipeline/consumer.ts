@@ -2100,18 +2100,6 @@ async function processMessage(
           }
         }
         let movedHeadSha: string | null = null;
-        if (earlyReviewed) {
-          const live = await liveHead();
-          // §7.1: an explicit mention still continues to the checkout so its
-          // exact publication/proof/apply decision runs first. An idempotency
-          // hit is an answer for a NEW review, not for a retried publication.
-          if ((live === null || live === earlyHeadSha) && !isExplicitTrigger(payload)) {
-            deps.log.info(earlyFields, earlyDone ? "KV idempotency hit — ack" : "idempotency hit — ack");
-            await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
-            return finish({ kind: "ok" }, "already_reviewed");
-          }
-          if (live !== null && live !== earlyHeadSha) movedHeadSha = live;
-        }
         let earlyJournal: { id: string; phase: PublicationRow["phase"] } | null = null;
         try {
           earlyJournal = await journalHandoffRow(deps.env.DB, lifecycleScope, earlyHeadSha);
@@ -2126,6 +2114,24 @@ async function processMessage(
             op: "read",
             detail,
           });
+        }
+        if (earlyReviewed) {
+          const live = await liveHead();
+          // §7.1: an explicit request continues to the checkout so its exact
+          // publication/proof/apply decision runs first. That continuation is
+          // only useful for a publication: a mention may retry one, and a
+          // rerequest continues only when a publication journal is found at
+          // this head. Otherwise the commit is genuinely already reviewed and
+          // the new Check settles skipped without paying for a checkout.
+          const publicationOwed =
+            isExplicitTrigger(payload) &&
+            (payload.triggered_by === "issue_comment" || earlyJournal !== null);
+          if ((live === null || live === earlyHeadSha) && !publicationOwed) {
+            deps.log.info(earlyFields, earlyDone ? "KV idempotency hit — ack" : "idempotency hit — ack");
+            await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
+            return finish({ kind: "ok" }, "already_reviewed");
+          }
+          if (live !== null && live !== earlyHeadSha) movedHeadSha = live;
         }
         if (earlyJournal !== null) {
           const live = await liveHead();

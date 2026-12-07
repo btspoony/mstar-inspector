@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1 } from "./helpers";
 import {
+  bindCheckRecoveryOwedCheckAttempt,
+  checkRecoveryOwedId,
   listCheckRecoveryOwed,
   markCheckRecoveryOwedAttempt,
   readCheckRecoveryOwed,
   recordCheckRecoveryOwed,
   resolveCheckRecoveryOwed,
+  upgradeCheckRecoveryOwedTarget,
 } from "../../src/store/check-recovery-owed";
 
 const APP = "11111111-2222-3333-4444-555555555555";
@@ -77,8 +80,8 @@ describe("0143 check_recovery_owed", () => {
     await recordCheckRecoveryOwed(db, owedInput());
     await recordCheckRecoveryOwed(db, owedInput({ triggerId: "comment:9002", nextAttemptMs: T0 + 10_000_000 }));
     expect((await listCheckRecoveryOwed(db, T0 + 60_000, 10)).map((row) => row.triggerId)).toEqual(["comment:9001"]);
-    expect(await resolveCheckRecoveryOwed(db, "pub-1:comment:9001", "check-9", T0 + 61_000)).toBe(true);
-    expect(await resolveCheckRecoveryOwed(db, "pub-1:comment:9001", null, T0 + 62_000)).toBe(false);
+    expect(await resolveCheckRecoveryOwed(db, checkRecoveryOwedId(APP, "comment:9001"), "check-9", T0 + 61_000)).toBe(true);
+    expect(await resolveCheckRecoveryOwed(db, checkRecoveryOwedId(APP, "comment:9001"), null, T0 + 62_000)).toBe(false);
     expect(await listCheckRecoveryOwed(db, T0 + 60_000, 10)).toEqual([]);
   });
 
@@ -86,7 +89,7 @@ describe("0143 check_recovery_owed", () => {
     const db = seeded();
     await recordCheckRecoveryOwed(db, owedInput({ createState: "known", checkAttemptId: "check-2" }));
     expect(
-      await markCheckRecoveryOwedAttempt(db, "pub-1:comment:9001", {
+      await markCheckRecoveryOwedAttempt(db, checkRecoveryOwedId(APP, "comment:9001"), {
         createState: "unknown",
         alert: "attempt faulted",
         nextAttemptMs: T0 + 120_000,
@@ -101,4 +104,46 @@ describe("0143 check_recovery_owed", () => {
     });
   });
 
+  test("a null-head obligation upgrades its exact target and keeps its Check identity", async () => {
+    const db = seeded();
+    expect(
+      await recordCheckRecoveryOwed(
+        db,
+        owedInput({ publicationId: null, headSha: null, cause: "head-unresolved" }),
+      ),
+    ).toBe(true);
+    expect(await readCheckRecoveryOwed(db, null, "comment:9001")).toMatchObject({
+      publicationId: null,
+      headSha: null,
+      cause: "head-unresolved",
+      createState: "not-sent",
+    });
+    expect(
+      await upgradeCheckRecoveryOwedTarget(db, checkRecoveryOwedId(APP, "comment:9001"), {
+        publicationId: "pub-1",
+        headSha: SHA,
+        nowMs: T0 + 1,
+      }),
+    ).toBe(true);
+    expect(
+      await bindCheckRecoveryOwedCheckAttempt(db, checkRecoveryOwedId(APP, "comment:9001"), {
+        checkAttemptId: "check-7",
+        nowMs: T0 + 2,
+      }),
+    ).toBe(true);
+    expect(await readCheckRecoveryOwed(db, "pub-1", "comment:9001")).toMatchObject({
+      checkAttemptId: "check-7",
+      createState: "sending",
+      headSha: SHA,
+    });
+    // A redelivered null-target report never erases the exact target.
+    await recordCheckRecoveryOwed(
+      db,
+      owedInput({ publicationId: null, headSha: null, cause: "head-unresolved" }),
+    );
+    expect(await readCheckRecoveryOwed(db, "pub-1", "comment:9001")).toMatchObject({
+      publicationId: "pub-1",
+      headSha: SHA,
+    });
+  });
 });

@@ -18,7 +18,6 @@ import {
   claimCheckRecovery,
   deferCheckRecovery,
   dropCheckCorrection,
-  findCheckLinkedToPublication,
   linkCheckPublication,
   type CheckAttempt,
   type CheckConclusion,
@@ -69,6 +68,7 @@ import {
 } from "../pipeline/review-attempt-execution";
 import {
   findPublicationJournal,
+  PUBLICATION_HANDOFF_PHASES,
   PUBLICATION_PROOF_WAIT_PHASES,
   rearmPublicationFromTrigger,
 } from "../store/finding-lifecycle";
@@ -95,11 +95,12 @@ import { getCheckBudgets } from "../dashboard/runtime-config-store";
 import { sha256Hex } from "../pipeline/review-threads";
 import type { ReconcileTransport } from "./lifecycle-reconcile";
 import {
+  bindCheckRecoveryOwedCheckAttempt,
   listCheckRecoveryOwed,
   markCheckRecoveryOwedAttempt,
   recordCheckRecoveryOwedRetry,
-  releaseCheckRecoveryOwedAttempt,
   resolveCheckRecoveryOwed,
+  upgradeCheckRecoveryOwedTarget,
 } from "../store/check-recovery-owed";
 
 
@@ -465,6 +466,35 @@ function emptySummary(): CheckReconcileSummary {
  * publication resolves the row outright, and a known attempt id resolves it
  * too, so the mint happens at most once per obligation.
  */
+/**
+ * The exact target of a debt recorded before it was knowable: the PR watermark
+ * names the head and the publication journal at that head names the row. A
+ * missing head or journal is `null` — the lane keeps the debt due and never
+ * creates a Check on a guessed commit.
+ */
+async function resolveOwedCheckTarget(
+  db: D1Like,
+  scope: Scope,
+): Promise<{ publicationId: string; headSha: string } | null> {
+  const watermark = await db
+    .prepare(
+      `SELECT head_sha FROM pull_requests
+        WHERE app_id = ? AND owner = ? AND repo = ? AND pr_number = ?
+          AND head_sha IS NOT NULL AND head_sha <> ''
+        LIMIT 1`,
+    )
+    .bind(scope.appId, scope.owner, scope.repo, scope.prNumber)
+    .first<{ head_sha: string }>();
+  if (watermark === null) return null;
+  const journal = await findPublicationJournal(db, {
+    scope,
+    headSha: watermark.head_sha,
+    phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
+    order: "newest",
+  });
+  return journal === null ? null : { publicationId: journal.id, headSha: watermark.head_sha };
+}
+
 async function reconcileRecoveryDebt(
   env: ScheduledEnv,
   db: D1Like,
@@ -490,7 +520,7 @@ async function reconcileRecoveryDebt(
       // A failed trigger re-arm is EXECUTED first: an active or terminal Check
       // must never let M7 skip the action the user actually requested. The
       // re-arm's own audit makes the retry idempotent.
-      if (debt.cause === "store-fault") {
+      if (debt.cause === "store-fault" && debt.publicationId !== null) {
         const triggerBudget = publicationTriggerBudgetOf(budget.settings);
         try {
           const retried = await rearmPublicationFromTrigger(db, {
@@ -536,35 +566,56 @@ async function reconcileRecoveryDebt(
         // existing action.
       }
 
-      // Discharge is proven by THIS debt's own Check, never by "some Check is
-      // linked to the publication": another trigger's Check is not an answer.
-      const linked = await findCheckLinkedToPublication(db, debt.publicationId);
-      if (debt.checkAttemptId !== null) {
-        const own =
-          linked !== null &&
-          linked.id === debt.checkAttemptId &&
-          linked.headSha === debt.headSha &&
-          linked.terminalMs === null;
-        if (own) {
-          if (await resolveCheckRecoveryOwed(db, debt.id, debt.checkAttemptId, nowMs)) out.resolved += 1;
+      // §7.2: a debt recorded before its head/publication was knowable advances
+      // only from durable facts — the PR watermark names the head, and the exact
+      // publication journal at that head names the target.
+      let publicationId = debt.publicationId;
+      let headSha = debt.headSha;
+      if (publicationId === null || headSha === null) {
+        const exact = await resolveOwedCheckTarget(db, {
+          appId: debt.appId,
+          installationId: debt.installationId,
+          owner: debt.owner,
+          repo: debt.repo,
+          prNumber: debt.prNumber,
+        });
+        if (exact === null) {
+          await markCheckRecoveryOwedAttempt(db, debt.id, {
+            createState: "not-sent",
+            alert:
+              `check recovery owed: the PR head or its publication is still unresolved for ` +
+              `${debt.owner}/${debt.repo}#${debt.prNumber} (trigger ${debt.triggerId}) — no Check is created on a guessed commit`,
+            nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+            nowMs: now(),
+          });
           continue;
         }
-        // The recorded association is stale (terminal, displaced by a newer
-        // generation, or gone). Clear it and mint/adopt a fresh generation in
-        // THIS pass — a terminal old link must never loop forever.
-        await releaseCheckRecoveryOwedAttempt(db, debt.id, {
-          alert: `check recovery owed: recorded Check ${debt.checkAttemptId} is ${
-            linked === null
-              ? "no longer linked"
-              : linked.id !== debt.checkAttemptId
-                ? `superseded by ${linked.id}`
-                : linked.terminalMs !== null
-                  ? "terminal"
-                  : "for another head"
-          } — a fresh generation is owed`,
-          nextAttemptMs: nowMs,
-          nowMs,
-        });
+        publicationId = exact.publicationId;
+        headSha = exact.headSha;
+        await upgradeCheckRecoveryOwedTarget(db, debt.id, { publicationId, headSha, nowMs: now() });
+      }
+
+      // Discharge is proven by THIS debt's own Check identity, never by "some
+      // Check is linked to the publication": another trigger's Check cannot
+      // answer this trigger.
+      if (debt.checkAttemptId !== null) {
+        const own = await getCheckAttempt(db, debt.checkAttemptId);
+        // No row yet means the crash landed before the claim: the persisted id
+        // is still claimable, and the create below reuses it unchanged.
+        if (own === null) {
+          // fall through to the claim with the exact persisted identity
+        } else if (own.terminalMs !== null) {
+          // Created for THIS trigger and already concluded (M7 may have run
+          // between the crash and this pass): that is the answer, no duplicate.
+          if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
+          continue;
+        } else if (own.publicationId === publicationId && own.identity.headSha === headSha) {
+          // Created, linked and released before the crash: the Check lane owns
+          // its conclusion; the obligation itself is discharged.
+          if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
+          continue;
+        }
+        // Still unlinked and live: adopt it below by its exact identity.
       }
 
       if (!canSpend(budget, now(), CREDENTIAL_REQUESTS + 2, true)) return out;
@@ -608,14 +659,26 @@ async function reconcileRecoveryDebt(
         // Creation needs no gate; the Check lane's own next pass reads it.
         getCheckGate: async () => null,
       });
+      // Persist the identity BEFORE the remote create: a crash after the run is
+      // created (and possibly linked/released) replays this exact row.
+      const plannedAttemptId = debt.checkAttemptId ?? crypto.randomUUID();
+      if (debt.checkAttemptId === null) {
+        await bindCheckRecoveryOwedCheckAttempt(db, debt.id, {
+          checkAttemptId: plannedAttemptId,
+          publicationId,
+          headSha,
+          nowMs: now(),
+        });
+      }
       let handle: { attemptId: string; lease: Lease } | null = null;
       try {
         handle = await lifecycle.begin({
           scope,
           githubAppId: routing.github_app_id,
-          headSha: debt.headSha,
+          headSha,
           triggeredBy: debt.triggeredBy,
           action: debt.action,
+          attemptId: plannedAttemptId,
           executionDeadlineMs: now() + CHECK_RECOVERY_LEASE_MS,
         });
       } catch (error) {
@@ -630,15 +693,18 @@ async function reconcileRecoveryDebt(
       }
       if (handle === null) {
         await markCheckRecoveryOwedAttempt(db, debt.id, {
-          createState: "not-sent",
-          alert: "check recovery owed: the Check lane refused the mint (no claim) — retrying on its backoff",
+          createState: debt.checkAttemptId === null ? "not-sent" : "sending",
+          alert:
+            debt.checkAttemptId === null
+              ? "check recovery owed: the Check lane refused the mint (no claim) — retrying on its backoff"
+              : `check recovery owed: recorded Check ${plannedAttemptId} is not adoptable yet — the Check lane concludes it`,
           nextAttemptMs: now() + backoffFor(debt.attempts + 1),
           nowMs: now(),
         });
         continue;
       }
       const mintedAt = now();
-      if (!(await linkCheckPublication(db, handle.attemptId, handle.lease, debt.publicationId, mintedAt))) {
+      if (!(await linkCheckPublication(db, handle.attemptId, handle.lease, publicationId, mintedAt))) {
         await markCheckRecoveryOwedAttempt(db, debt.id, {
           createState: "known",
           checkAttemptId: handle.attemptId,

@@ -10448,6 +10448,50 @@ describe("check_run.rerequested rerun (the rerun id is its own idempotency dimen
     expect(settled[0]!.reason).toContain("already reviewed for this head");
     expect(settled[0]!.attachDeliveryId).toBe("delivery-rerun");
   });
+
+  test("a rerequest with a publication journal reaches the checkout and re-arms instead of acking", async () => {
+    const db = await createSeededTestD1();
+    await createArtifactStore(db).put({
+      kind: "review",
+      key: idemKey({ installation_id: 123, owner: "acme", repo: "widgets", pr_number: 42, head_sha: SHA }),
+      schema: "mstar.review/v1",
+      payload: GATED_OUTPUT,
+      appId: TEST_APP_ID,
+      targetId: `target-${TEST_APP_ID}`,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms, recovery_state, recovery_action)
+         VALUES ('pub-rerun', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'confirmed',
+                 '{}', 1000, 1000, 'local-error', 'blocked')`,
+      )
+      .run(TEST_APP_ID, SHA);
+    await seedPrHead(db, { headSha: SHA, headAt: new Date().toISOString() });
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      createAppCommenter: () => commenterWithChecks(checksAdapterFor(db)),
+    });
+    await consumer(h.makeBatch(rerunPayload()));
+    // The idempotency hit is an answer for a NEW review; a rerequest with a
+    // parked publication must reach the checkout-keyed re-arm instead.
+    expect(h.logLines.filter((line) => line.msg === "idempotency hit — ack")).toHaveLength(0);
+    expect(h.sandbox.calls.length).toBeGreaterThan(0);
+    const armed = db.raw
+      .prepare(
+        `SELECT outcome FROM review_publication_trigger_actions
+          WHERE publication_id = 'pub-rerun' AND trigger_id = ?`,
+      )
+      .get(`rerun:${RERUN_CHECK_RUN_ID}`);
+    expect(armed).toEqual({ outcome: "armed" });
+    expect(
+      db.raw
+        .prepare("SELECT recovery_state, recovery_action FROM review_publications WHERE id = 'pub-rerun'")
+        .get(),
+    ).toEqual({ recovery_state: "pending", recovery_action: "discovering" });
+    expect(reviewCount(db)).toBe(1);
+  });
 });
 
 describe("partial seat coverage — a delivered review passes and says what it covered", () => {

@@ -8156,6 +8156,129 @@ describe("the review-attempt log · classifications and publish paths", () => {
       expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
     });
 
+    test("a Check rerequest re-arms the same publication under its stable run identity", async () => {
+      const { createCheckLifecycle, createChecksAdapter } = await import("../../src/pipeline/checks");
+      const created: Array<{ head_sha: string; external_id: string }> = [];
+      const { db, rows } = await runTrigger(
+        {
+          triggered_by: "check_run",
+          action: "rerequested",
+          comment_id: undefined,
+          rerun_check_run_id: 7001,
+          head_sha: null,
+        },
+        seedPublication,
+        (deps, target) => {
+          const octokit = {
+            rest: {
+              checks: {
+                create: async (params: { name: string; head_sha: string; external_id: string }) => {
+                  created.push({ head_sha: params.head_sha, external_id: params.external_id });
+                  return {
+                    data: {
+                      id: 7002,
+                      name: params.name,
+                      head_sha: params.head_sha,
+                      external_id: params.external_id,
+                      status: "queued",
+                      conclusion: null,
+                      app: { id: 424242 },
+                    },
+                  };
+                },
+                update: async () => ({ data: { id: 7002 } }),
+                get: async () => ({ data: { id: 7002 } }),
+                listForRef: async () => ({ data: { total_count: 0, check_runs: [] } }),
+              },
+            },
+          };
+          const adapter = createChecksAdapter({
+            db: target as never,
+            nowMs: () => Date.now(),
+            getOctokit: async () => octokit as never,
+          });
+          deps.checks = createCheckLifecycle({
+            db: target as never,
+            nowMs: () => Date.now(),
+            getAdapter: () => adapter,
+            getCheckGate: async () => null,
+          });
+        },
+      );
+      // The rerequested run is the trigger identity: redelivery arms once.
+      expect(auditRow(db, "rerun:7001")).toMatchObject({ outcome: "armed", prior_action: "blocked" });
+      expect(publicationState(db)).toMatchObject({
+        recovery_state: "pending",
+        recovery_action: "discovering",
+        trigger_action_armed: 1,
+      });
+      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM reviews").get()).toEqual({ c: 0 });
+      expect(family(rows, "workflow_usage_applied")).toEqual([]);
+      expect(family(rows, "workflow_review_classified")).toContainEqual(
+        expect.objectContaining({ class: "trigger_rearmed" }),
+      );
+      // The rerequest keeps its own Check generation rule: one NEW run, keyed
+      // by the rerequested run id, linked to the exact publication.
+      expect(created).toHaveLength(1);
+      const check = db.raw
+        .prepare(
+          `SELECT action, attempt_key, publication_id FROM review_checks
+            ORDER BY created_ms DESC, id DESC LIMIT 1`,
+        )
+        .get() as { action: string; attempt_key: string; publication_id: string | null };
+      expect(check.action).toBe("rerequested");
+      expect(check.attempt_key).toContain("#rerun:7001");
+      expect(check.publication_id).toBe("pub-trigger");
+      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
+    });
+
+    test("a throwing Check link leaves the exact trigger debt instead of a log line", async () => {
+      const { db } = await runTrigger({}, seedPublication, (deps) => {
+        const base = deps.env.DB;
+        deps.env.DB = {
+          prepare(sql: string) {
+            if (sql.includes("UPDATE review_checks") && sql.includes("publication_id = COALESCE")) {
+              throw new Error("link store down");
+            }
+            return base.prepare(sql);
+          },
+          batch: (statements: never) => base.batch(statements),
+        } as never;
+        deps.checks = {
+          begin: async () => HANDLE,
+          terminalize: async () => {},
+          abandonTerminalize: async () => true,
+        };
+      });
+      const debt = db.raw
+        .prepare(
+          `SELECT cause, create_state, check_attempt_id, publication_id, head_sha, alert
+             FROM check_recovery_owed WHERE trigger_id = 'comment:9001'`,
+        )
+        .get() as {
+        cause: string;
+        create_state: string;
+        check_attempt_id: string | null;
+        publication_id: string | null;
+        head_sha: string | null;
+        alert: string;
+      };
+      expect(debt).toMatchObject({
+        cause: "link-failed",
+        create_state: "known",
+        check_attempt_id: ATTEMPT_ID,
+        publication_id: "pub-trigger",
+        head_sha: SHA,
+      });
+      expect(debt.alert).toContain("handoff write faulted");
+      // The re-arm still committed; only the Check link needs replay.
+      expect(publicationState(db)).toMatchObject({
+        recovery_state: "pending",
+        recovery_action: "discovering",
+        trigger_action_armed: 1,
+      });
+    });
+
     test("a re-arm store fault leaves durable debt instead of a silent ACK (no handle)", async () => {
       const { db, rows } = await runTrigger({}, seedPublication, (deps) => {
         const base = deps.env.DB;
@@ -8248,6 +8371,57 @@ describe("the review-attempt log · classifications and publish paths", () => {
       expect(family(rows, "workflow_review_classified")).toEqual([
         expect.objectContaining({ class: "publication_exists" }),
       ]);
+    });
+
+    test("an explicit trigger that never resolves a head settles with open operator-visible debt", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload({
+        triggered_by: "issue_comment",
+        comment_id: 9100,
+        head_sha: null,
+      });
+      const outcome = await settleAttemptFailure(
+        deps,
+        makeRef(payload),
+        {
+          class: "config-unresolved",
+          phase: "prepare",
+          stage: "pipeline",
+          headSha: null,
+          runnerReturned: false,
+          message: "per-App config incomplete",
+        },
+        null,
+      );
+      expect(outcome.kind).toBe("ok");
+      const debt = db.raw
+        .prepare(
+          `SELECT publication_id, head_sha, app_id, owner, repo, pr_number, trigger_id, cause, alert
+             FROM check_recovery_owed`,
+        )
+        .get() as {
+        publication_id: string | null;
+        head_sha: string | null;
+        app_id: string;
+        owner: string;
+        repo: string;
+        pr_number: number;
+        trigger_id: string;
+        cause: string;
+        alert: string;
+      };
+      expect(debt).toMatchObject({
+        publication_id: null,
+        head_sha: null,
+        app_id: TEST_APP_ID,
+        owner: TEST_OWNER,
+        repo: TEST_REPO,
+        pr_number: TEST_PR_NUMBER,
+        trigger_id: "comment:9100",
+        cause: "head-unresolved",
+      });
+      expect(debt.alert).toContain("resolved no head");
+      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM review_checks").get()).toEqual({ c: 0 });
     });
 
     test("a redelivered trigger replays its stored armed outcome once", async () => {
