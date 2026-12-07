@@ -20,6 +20,7 @@ import {
   claimPublicationRecovery,
   claimPublicationRepublish,
   deferPublicationRecovery,
+  deferPausedPublication,
   deferResolutionRecovery,
   getPublicationCreatedMs,
   getResolutionRecoveryRow,
@@ -33,6 +34,7 @@ import {
   markPublicationLocalError,
   markPublicationUnknown,
   markResolutionLocalError,
+  parkExhaustedPublicationAction,
   PREPARED_SEND_MIN_AGE_MS,
   readLineBatchState,
   recordLineDiscoveryFailure,
@@ -41,6 +43,8 @@ import {
   publicationDispatchFact,
   readPublication,
   readPublicationAbsence,
+  recordPublicationActionOutcome,
+  refundPublicationRecoveryClaim,
   recordPublicationAbsence,
   recordPublicationProof,
   refundRepublishAuthorization,
@@ -533,6 +537,15 @@ async function reconcilePublications(
       await applyConfirmedPublication(db, now, budget, row, summary, waitUntil, queue);
       continue;
     }
+    // A budget a crash spent on the final claim leaves nothing the lanes can
+    // admit: park it explicitly (inspectable) instead of a fake `pending` the
+    // selector would surface forever.
+    if (row.triggerArmed === false && row.attempts >= budget.settings.lifecycleMaxAttempts
+        && row.proof === null
+        && await parkExhaustedPublicationAction(db, row.id, budget.settings.lifecycleMaxAttempts, now())) {
+      summary.errors += 1;
+      continue;
+    }
     const scope = row.payload.scope;
     // Reservation, not one request: a discovery claim spends an attempt, so
     // the whole absence walk plus its stability re-pass must fit first. A row
@@ -540,6 +553,17 @@ async function reconcilePublications(
     if (!canSpend(budget, now(), publicationScanReservationRequests(PUBLICATION_SCAN_RESERVED_PAGES), true)) continue;
     const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
+    if (resolved.paused) {
+      // Paused App: no claim, no attempt, no mutation. Leaving the row due made
+      // an old paused row take this pass's only slot forever (select_limit 1).
+      await deferPausedPublication(db, {
+        publicationId: row.id,
+        nextAttemptMs: now() + LIFECYCLE_BACKOFF_MS[0]!,
+        reason: "app paused — recovery deferred without an attempt",
+        nowMs: now(),
+      });
+      continue;
+    }
     if (row.action === "ready-to-send") {
       await republishStoredPayload(db, now, budget, resolved, row, log, summary, waitUntil, queue, proofClock);
     } else if (row.phase === "prepared" && row.action === "idle") {
@@ -943,7 +967,7 @@ async function sendPreparedPublication(
       { ...(proofClock === undefined ? {} : { atMs: proofClock }) },
     );
     if (!recorded) {
-      await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "proof persistence rejected the confirmation", summary, true);
+      await settleFailedPublicationAttempt(db, now, budget.settings, row, lease, "proof persistence rejected the confirmation", summary, true);
       return;
     }
     emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "sent");
@@ -954,7 +978,7 @@ async function sendPreparedPublication(
       summary.applied += 1;
       return;
     }
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "post-proof apply did not complete", summary, false);
+    await settleFailedPublicationAttempt(db, now, budget.settings, row, lease, "post-proof apply did not complete", summary, false);
   } catch (error) {
     if (error instanceof PublicationAuthorityUnavailable) {
       const restored = await releaseUnspentPublicationClaim(db, row.id, lease, now());
@@ -1008,12 +1032,34 @@ async function sendPreparedPublication(
     // completed exchange (a 502 included) is quiescent, a lost response is
     // possibly-sent, and only the durable fact may later certify absence.
     await recordDispatchFact(db, row, lease, dispatchFactOfSendFailure(error), now());
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, error instanceof Error ? error.message : String(error), summary, true);
+    await settleFailedPublicationAttempt(db, now, budget.settings, row, lease, error instanceof Error ? error.message : String(error), summary, true);
   } finally {
     if (degradedTarget !== null && degradedTargetLease !== null) {
       await releaseDegradedTarget(db, { ...degradedTarget, lease: degradedTargetLease, nowMs: now(), keep: false });
     }
   }
+}
+
+/**
+ * Return the claim of a scan the run budget refused (§8.1): no request was
+ * dispatched by the refused call, so neither the automatic attempt nor the
+ * user trigger unit may be spent, and the row stays due for the next pass.
+ */
+async function refundRefusedPublicationScan(
+  db: D1Like,
+  row: PublicationRow,
+  lease: Lease,
+  reason: string,
+  summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
+  nowMs: number,
+): Promise<void> {
+  const refunded = await refundPublicationRecoveryClaim(db, {
+    publicationId: row.id, lease, reason, nowMs,
+  });
+  if (refunded) summary.errors += 1;
+  emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "budget_refused");
 }
 
 /**
@@ -1078,12 +1124,37 @@ async function discoverUncertainPublication(
       ...(absence === null || authorizedDispatchOperation(absence) !== "create" ? {} : { authorizedCreate: true }),
     });
   } catch (error) {
+    if (isBudgetRefusal(error)) {
+      await refundRefusedPublicationScan(db, row, lease, "observation refused by the run budget", summary, waitUntil, queue, now());
+      return;
+    }
     // A read failure proves nothing about the remote effect: stay unconfirmed.
     await settleFailedPublicationAttempt(
-      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      db, now, budget.settings, row, lease,
       `observation failed: ${error instanceof Error ? error.message : String(error)}`,
       summary, true,
     );
+    return;
+  }
+  // A budget refusal is an admission outcome, never a failed attempt (§8.1):
+  // the whole scan (walk + stability re-pass + target/head reads) may not fit
+  // this pass even when one page's reservation did. Return the unit and stay
+  // due. A row that can never fit the ROUND cap is parked with its reason.
+  if ((observation.kind === "unavailable" && observation.reason === "budget-refused")
+      || (observation.kind === "incomplete" && observation.reason === "budget-spent")) {
+    const declaredPages = observation.evidence.declaredPages ?? null;
+    if (declaredPages !== null
+        && publicationScanReservationRequests(declaredPages) > budget.settings.lifecycleMaxRequests) {
+      await markPublicationLocalError(
+        db, row.id, lease,
+        giveUpLine(scope, row.id, row.attempts,
+          `scan needs ${publicationScanReservationRequests(declaredPages)} requests for ${declaredPages} pages, above the ${budget.settings.lifecycleMaxRequests}-request round cap`),
+        now(),
+      );
+      summary.errors += 1;
+      return;
+    }
+    await refundRefusedPublicationScan(db, row, lease, "scan budget refused before completion", summary, waitUntil, queue, now());
     return;
   }
   // Absence is a DECISION, not a failure (§3.2/§5 step 4): it needs a complete
@@ -1098,7 +1169,7 @@ async function discoverUncertainPublication(
       );
       emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovery_deferred", "dispatch-unproven");
       await settleFailedPublicationAttempt(
-        db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+        db, now, budget.settings, row, lease,
         "exact discovery observed no publication but the prior dispatch is not proven quiescent",
         summary, true,
       );
@@ -1130,7 +1201,7 @@ async function discoverUncertainPublication(
     );
     emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovery_deferred", detail);
     await settleFailedPublicationAttempt(
-      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      db, now, budget.settings, row, lease,
       `exact discovery found no adoptable publication (${detail})`,
       summary, true,
     );
@@ -1164,7 +1235,7 @@ async function discoverUncertainPublication(
   if (!recorded) {
     // Remote fact is found, local proof is not: rediscover next pass, never resend.
     await settleFailedPublicationAttempt(
-      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      db, now, budget.settings, row, lease,
       "proof persistence rejected the discovered publication",
       summary, true,
     );
@@ -1383,7 +1454,7 @@ async function republishStoredPayload(
     const fact = dispatchFactOfSendFailure(error);
     await settlePublicationDispatch(db, current.id, lease, fact, now());
     await settleFailedPublicationAttempt(
-      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      db, now, budget.settings, row, lease,
       `republish response uncertain (${fact.state}): ${error instanceof Error ? error.message : String(error)}`,
       summary, true,
     );
@@ -1395,7 +1466,7 @@ async function republishStoredPayload(
     const fact = { state: "completed" as const, evidence: "response carried no usable comment id" };
     await settlePublicationDispatch(db, current.id, lease, fact, now());
     await settleFailedPublicationAttempt(
-      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      db, now, budget.settings, row, lease,
       "republish returned no usable comment id — proof not recorded, rediscovery required",
       summary, true,
     );
@@ -1422,7 +1493,7 @@ async function republishStoredPayload(
     // The remote effect exists but proof is not local: stay unconfirmed and
     // rediscover. Never send again inside this action.
     await settleFailedPublicationAttempt(
-      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      db, now, budget.settings, row, lease,
       "republish proof persistence rejected the confirmed publication",
       summary, true,
     );
@@ -1452,23 +1523,43 @@ async function recordDispatchFact(
 async function settleFailedPublicationAttempt(
   db: D1Like,
   now: () => number,
-  maxAttempts: number,
+  settings: ReconcileValues,
   row: PublicationRow,
   lease: Lease,
   reason: string,
   summary: LifecycleReconcileSummary,
   uncertain: boolean,
 ): Promise<void> {
-  const attemptsAfter = row.attempts + 1;
+  // The claim already counted this attempt in the row. Re-read it and settle
+  // against the lane's OWN persisted count: a snapshot plus one would charge
+  // two units and compare the user lane against the automatic cap, closing a
+  // retriggered row after its first failure (§8.1/§8.3).
+  const current = await readPublication(db, row.id);
+  if (current === null) {
+    summary.errors += 1;
+    return;
+  }
+  const triggered = current.triggerArmed;
+  const attemptsAfter = triggered ? current.triggerAttempts : current.attempts;
+  const maxAttempts = triggered
+    ? current.triggerMaxAttempts ?? settings.lifecycleTriggerMaxAttempts
+    : settings.lifecycleMaxAttempts;
   if (attemptsAfter >= maxAttempts) {
-    await markPublicationLocalError(db, row.id, lease, giveUpLine(row.payload.scope, row.id, attemptsAfter, reason), now());
+    const giveUp = giveUpLine(current.payload.scope, current.id, attemptsAfter, reason);
+    if (triggered) {
+      // The user lane parks as `blocked`: inspectable, and a new accepted
+      // trigger may re-arm it with its own fresh budget.
+      await recordPublicationActionOutcome(db, current.id, lease, "blocked", giveUp, now());
+    } else {
+      await markPublicationLocalError(db, current.id, lease, giveUp, now());
+    }
     summary.errors += 1;
     return;
   }
   const nextAttemptMs = now() + backoffFor(attemptsAfter);
   const deferred = uncertain
-    ? await markPublicationUnknown(db, row.id, lease, nextAttemptMs, reason, now())
-    : await deferPublicationRecovery(db, row.id, lease, nextAttemptMs, reason, now());
+    ? await markPublicationUnknown(db, current.id, lease, nextAttemptMs, reason, now())
+    : await deferPublicationRecovery(db, current.id, lease, nextAttemptMs, reason, now());
   if (deferred && uncertain) summary.unknown += 1;
   summary.errors += 1;
 }

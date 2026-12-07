@@ -100,6 +100,11 @@ export type PublicationRow = {
   dispatchState: PublicationDispatchState;
   dispatchEvidence: string | null;
   actionEvidenceMs: number | null;
+  /** The explicit-user lane's own persisted count and bound (null = the
+   *  operator default). A lane settles against its OWN count, never the other's. */
+  triggerAttempts: number;
+  triggerMaxAttempts: number | null;
+  triggerArmed: boolean;
 };
 
 
@@ -153,6 +158,9 @@ function publicationRowOf(row: ReviewPublicationRow): PublicationRow {
     dispatchState: row.dispatch_state as PublicationDispatchState,
     dispatchEvidence: row.dispatch_evidence_json,
     actionEvidenceMs: row.action_evidence_ms,
+    triggerAttempts: row.trigger_attempts,
+    triggerMaxAttempts: row.trigger_max_attempts,
+    triggerArmed: row.trigger_action_armed === 1,
   };
 }
 
@@ -557,17 +565,18 @@ function absenceEvidenceMatchesRow(evidence: PublicationAbsenceEvidence, row: Re
 }
 
 /**
- * Park an armed trigger cycle whose persisted budget is spent (each armed
- * claim consumes one unit). A crash after the final claim leaves a due
- * `pending`/`discovering` row that neither the automatic cap nor a coalesced
- * trigger may consume again; this transition makes that state explicit and
- * consistent for the selector (it selects the row once to park it), the claim
- * (it parks and yields null) and the trigger (it refuses `trigger-budget`).
- * Only a free/expired lease is parked; live work is never yanked.
+ * Park an action whose persisted budget is spent (each claim of a lane consumes
+ * one unit) under the automatic cap or the explicit-user cap. A crash after the
+ * final claim leaves a due `pending`/`discovering` row that the selector can no
+ * longer admit as work; this transition makes that state explicit and
+ * inspectable instead of leaving a fake `pending`. The selector surfaces such a
+ * row once, the claim parks it and yields null. Only a free/expired lease is
+ * parked; live work is never yanked.
  */
-function parkExhaustedTriggerStatement(
+function parkExhaustedActionStatement(
   db: D1Like,
   publicationId: string,
+  maxAttempts: number | null,
   nowMs: number,
   triggerId?: string,
 ): D1StatementLike {
@@ -580,26 +589,46 @@ function parkExhaustedTriggerStatement(
             SELECT 1 FROM review_publication_trigger_actions AS existing
              WHERE existing.publication_id = ? AND existing.trigger_id = ?
           )`;
-  const binds = triggerId === undefined ? [nowMs, nowMs, publicationId, nowMs] : [nowMs, nowMs, publicationId, nowMs, publicationId, triggerId];
+  const binds = triggerId === undefined
+    ? [nowMs, nowMs, publicationId, maxAttempts, maxAttempts, nowMs]
+    : [nowMs, nowMs, publicationId, maxAttempts, maxAttempts, nowMs, publicationId, triggerId];
   return db
     .prepare(
       `UPDATE review_publications
           SET recovery_state = 'local-error', recovery_action = 'blocked',
-              trigger_action_armed = 0, action_reason = 'trigger-budget', action_ms = ?,
-              updated_ms = ?, holder = NULL, lease_until_ms = NULL
+              trigger_action_armed = 0,
+              action_reason = CASE WHEN trigger_action_armed = 1
+                                   THEN 'trigger-budget' ELSE 'attempt-budget' END,
+              action_ms = ?, updated_ms = ?, holder = NULL, lease_until_ms = NULL
         WHERE id = ? AND recovery_state = 'pending'
-          AND trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
-          AND trigger_attempts >= trigger_max_attempts
           AND recovery_action IN ('discovering','ready-to-send','sending')
           AND phase IN ('prepared','sending','unknown') AND proof_json IS NULL
+          AND ((trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
+                AND trigger_attempts >= trigger_max_attempts)
+               OR (trigger_action_armed = 0 AND ? IS NOT NULL AND attempts >= ?))
           AND (lease_until_ms IS NULL OR lease_until_ms <= ?)${auditGuard}`,
     )
     .bind(...binds);
 }
 
-async function parkExhaustedTriggerAction(db: D1Like, publicationId: string, nowMs: number): Promise<boolean> {
-  const result = await parkExhaustedTriggerStatement(db, publicationId, nowMs).run();
+async function parkExhaustedAction(db: D1Like, publicationId: string, maxAttempts: number | null, nowMs: number): Promise<boolean> {
+  const result = await parkExhaustedActionStatement(db, publicationId, maxAttempts, nowMs).run();
   return result.meta.changes === 1;
+}
+
+/**
+ * Settle a recovery action whose automatic attempt budget is spent, as the
+ * selector surfaces it: the crashed final claim has no proof and no trigger
+ * lane, so nothing would ever select it again. Parking it makes the exhaustion
+ * explicit and inspectable instead of leaving a fake `pending` (§8.1).
+ */
+export async function parkExhaustedPublicationAction(
+  db: D1Like,
+  publicationId: string,
+  maxAttempts: number,
+  nowMs: number,
+): Promise<boolean> {
+  return await parkExhaustedAction(db, publicationId, maxAttempts, nowMs);
 }
 
 /** The action states whose claim is still legitimate. Terminal outcomes are
@@ -640,7 +669,10 @@ export async function claimPublicationRecovery(
   // A spent trigger cycle left by a crash is parked here rather than selected
   // forever: the selector surfaces it once, the claim settles it and yields
   // null (no work to do).
-  if (await parkExhaustedTriggerAction(db, input.publicationId, input.nowMs)) return null;
+  // `null` leaves the automatic-cap branch off here: only the recovery selector
+  // (M8) knows the operator cap, and it parks such a row through
+  // `parkExhaustedPublicationAction` before dispatching it.
+  if (await parkExhaustedAction(db, input.publicationId, null, input.nowMs)) return null;
   const epochGuard = input.expectedActionEpoch === undefined ? "" : " AND action_generation = ?";
   const binds: unknown[] = [
     input.holder,
@@ -1106,6 +1138,8 @@ export async function refundRepublishAuthorization(
       `UPDATE review_publications
           SET recovery_action = '${rediscover ? "discovering" : "ready-to-send"}', action_success = NULL${cleared},
               attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+              trigger_attempts = CASE WHEN trigger_action_armed = 1 AND trigger_attempts > 0
+                                      THEN trigger_attempts - 1 ELSE trigger_attempts END,
               dispatch_state = ?, dispatch_evidence_json = ?,
               action_reason = ?, action_ms = ?, last_error = ?,
               next_attempt_ms = ?, holder = NULL, lease_until_ms = NULL, updated_ms = ?
@@ -1649,29 +1683,35 @@ function lifecycleApplyBatch(
  * — the reconciler decides per phase (prepared → send, sending/unknown →
  * read-only discovery, confirmed → apply).
  *
- * Past the automatic attempt cap only two independent conditions remain:
- * a trigger-armed action still inside its own persisted budget (each claim
- * consumes a unit; re-arm never resets the automatic history), and a
- * confirmed publication with proof, whose apply must not be starved by the
- * recovery cap. A plain automatic action stops at the cap; `blocked`/terminal
- * outcomes and an unarmed row are never selected by the override.
+ * Past the automatic attempt cap three independent conditions remain: a
+ * trigger-armed action (its own persisted lane, each claim consumes a unit;
+ * re-arm never resets the automatic history, and an exhausted one is surfaced
+ * once so the claim can park it), a confirmed publication with proof, whose
+ * apply must not be starved by the recovery cap, and an expired-lease action
+ * whose automatic budget a crash just spent (surfaced once so M8 parks it
+ * instead of leaving a fake `pending`).
+ *
+ * A proof-carrying CONFIRMED row is also selected from `local-error`: a legacy
+ * recovery exhausted the local apply after the remote publication was proven,
+ * and a local apply needs no GitHub or model access, so it must keep running.
  */
 export async function listPublicationRecovery(db: D1Like, nowMs: number, limit: number, maxAttempts: number): Promise<PublicationRow[]> {
   const statement = (freshOnly: boolean) =>
     db
       .prepare(
         `SELECT * FROM review_publications
-         WHERE recovery_state = 'pending'
+         WHERE (recovery_state = 'pending'
+                OR (phase = 'confirmed' AND proof_json IS NOT NULL AND recovery_state = 'local-error'))
            -- Terminal outcomes are never recovered by the primary batch: a
            -- reset recovery_state must not resurrect them (§8.4).
            AND phase NOT IN ('failed','superseded','applied')
            AND line_unresolvable_ms IS NULL
            AND (attempts < ?
-                OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
-                    AND trigger_attempts < trigger_max_attempts)
-                OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
-                    AND trigger_attempts >= trigger_max_attempts)
-                OR (phase = 'confirmed' AND proof_json IS NOT NULL))
+                OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL)
+                OR (phase = 'confirmed' AND proof_json IS NOT NULL)
+                OR (trigger_action_armed = 0 AND attempts >= ?
+                    AND recovery_action IN ('discovering','ready-to-send','sending')
+                    AND phase IN ('prepared','sending','unknown') AND proof_json IS NULL))
            AND (next_attempt_ms IS NULL OR next_attempt_ms <= ?)
            AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
            ${freshOnly ? "AND attempts = 0" : ""}
@@ -1681,7 +1721,7 @@ export async function listPublicationRecovery(db: D1Like, nowMs: number, limit: 
                   COALESCE(next_attempt_ms, created_ms), id
          LIMIT ?`,
       )
-      .bind(maxAttempts, nowMs, nowMs, freshOnly ? 1 : limit)
+      .bind(maxAttempts, maxAttempts, nowMs, nowMs, freshOnly ? 1 : limit)
       .all<ReviewPublicationRow>();
   const selected = (await statement(false)).results.map(publicationRowOf);
   if (limit < 2) return selected;
@@ -2044,7 +2084,7 @@ export async function rearmPublicationFromTrigger(
         input.nowMs, input.publicationId, input.nowMs,
       );
     await db.batch([
-      parkExhaustedTriggerStatement(db, input.publicationId, input.nowMs, input.triggerId),
+      parkExhaustedActionStatement(db, input.publicationId, input.maxAttempts, input.nowMs, input.triggerId),
       parkAudit,
     ]);
     const stored = await readAudit();
@@ -2327,6 +2367,66 @@ export async function deferPublicationRecovery(
     .bind(nextAttemptMs, recoveryReason(reason), nowMs, id, lease.holder, lease.epoch)
     .run();
   return result.meta.changes > 0;
+}
+
+/**
+ * Return an attempt the recovery claim consumed when the run budget refused the
+ * work BEFORE any request left the Worker (§8.1: exhaustion is an admission
+ * outcome, not a failed attempt). Both lane counters are returned because the
+ * claim charged both; the row goes back to `idle` (a fenced, recoverable state
+ * for every phase) and stays due, so the next pass retries with a fresh
+ * allowance. `action_reason` retains why it was returned.
+ */
+export async function refundPublicationRecoveryClaim(
+  db: D1Like,
+  input: { publicationId: string; lease: Lease; reason: string; nowMs: number },
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+              trigger_attempts = CASE WHEN trigger_action_armed = 1 AND trigger_attempts > 0
+                                      THEN trigger_attempts - 1 ELSE trigger_attempts END,
+              recovery_action = 'idle', action_reason = ?, last_error = ?,
+              next_attempt_ms = ?, holder = NULL, lease_until_ms = NULL, updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ?
+          AND recovery_state = 'pending' AND proof_json IS NULL
+          AND recovery_action = 'discovering'
+          AND phase IN ('prepared','sending','unknown')
+          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+    )
+    .bind(
+      recoveryReason(input.reason), recoveryReason(input.reason), input.nowMs, input.nowMs,
+      input.publicationId, input.lease.holder, input.lease.epoch, input.nowMs,
+    )
+    .run();
+  return result.meta.changes === 1;
+}
+
+/**
+ * Take a due row out of this pass when its App is paused (the kill switch) or
+ * its credentials cannot be used: the pause is not a failed attempt, and the
+ * same row must not keep taking this pass's only slot from healthy Apps. The
+ * action loses its priority tier (the certificate, if any, is kept but is only
+ * usable after rediscovery) so an older paused row sorts behind healthy work.
+ */
+export async function deferPausedPublication(
+  db: D1Like,
+  input: { publicationId: string; nextAttemptMs: number; reason: string; nowMs: number },
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET next_attempt_ms = ?, last_error = ?, updated_ms = ?,
+              recovery_action = 'idle'
+        WHERE id = ? AND recovery_state = 'pending' AND proof_json IS NULL
+          AND recovery_action IN ('idle','discovering','ready-to-send','sending')
+          AND phase IN ('prepared','sending','unknown')
+          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)`,
+    )
+    .bind(input.nextAttemptMs, recoveryReason(input.reason), input.nowMs, input.publicationId, input.nowMs)
+    .run();
+  return result.meta.changes === 1;
 }
 
 /**

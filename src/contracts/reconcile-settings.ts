@@ -99,6 +99,19 @@ export function publicationTriggerBudgetOf(values: ReconcileValues): Publication
   };
 }
 
+/**
+ * The owed-Check lane's guaranteed share of one M7 pass (§8.1): the ordinary
+ * Check batch runs first and could otherwise spend the whole round, leaving a
+ * due debt unprocessed every pass. The share is a floor, never a cap — once
+ * the debt lane has run, the rest of the allowance goes back to ordinary work.
+ * It is carved only from what the ordinary lane can spare above one cold row.
+ */
+export function checkOwedLaneReserve(values: ReconcileValues): { requests: number; ms: number } {
+  const requests = Math.min(CHECK_ROW_MIN_REQUESTS, Math.max(0, values.checkMaxRequests - CHECK_ROW_MIN_REQUESTS));
+  const ms = Math.min(requests * values.checkPerRequestMs, Math.floor(values.checkRunBudgetMs / 2));
+  return { requests, ms };
+}
+
 export function invalidReconcileRelations(values: ReconcileValues): ReconcileField[] {
   const invalid: ReconcileField[] = [];
   if (values.lifecyclePerRequestMs > values.lifecycleRunBudgetMs) invalid.push("lifecyclePerRequestMs", "lifecycleRunBudgetMs");

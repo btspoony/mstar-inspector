@@ -6751,4 +6751,70 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(debt.attempts).toBe(1);
     expect(debt.alert).toContain("no Check created yet");
   });
+  test("QC3-04 a saturated ordinary batch cannot starve the owed debt lane", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    // Ordinary work due first, each row far more expensive than one debt.
+    await claim(db);
+    await claim(db, { headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.row_max_requests", "6"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    const credentials = scriptedCredentials(db, {
+      requestsPerCall: 3,
+      begin: async (identity) => ({
+        kind: "ready" as const,
+        remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+      }),
+      fetch: async (identity) => ({
+        kind: "found" as const,
+        remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+      }),
+    });
+    await run(db, { now: () => T0, credentials });
+    // The ordinary lane may only spend what it can spare above the debt floor,
+    // so the due debt is still minted when ordinary work is busy.
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(linkedCheck(db)).toHaveLength(1);
+  });
+
+  test("QC3-04 an unfunded network debt does not hide a locally settleable debt behind it", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    // 9001 needs GitHub; 9002 already owns a terminal Check and needs no request.
+    seedDebt(db, "comment:9001");
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    seedDebt(db, "comment:9002", { checkAttemptId: attempt.identity.attemptId });
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run("platform.reconcile.check.max_requests", String(RECONCILE_LIMITS.checkMaxRequests.min));
+    // The credential probe spends the round: the first debt's next request is
+    // refused, which must not end the batch.
+    const costly: CheckCredentialFactory = async (input) => {
+      for (let index = 0; index < 5; index += 1) await input.transport.fetchImpl("https://api.github.com/app");
+      return scriptedCredentials(db, agreeingScript(db))(input);
+    };
+    await run(db, { now: () => T0, credentials: costly });
+    const rows = db.raw
+      .prepare("SELECT trigger_id, resolved_ms FROM check_recovery_owed ORDER BY trigger_id")
+      .all() as Array<{ trigger_id: string; resolved_ms: number | null }>;
+    const network = rows.find((row) => row.trigger_id === "comment:9001")!;
+    const local = rows.find((row) => row.trigger_id === "comment:9002")!;
+    expect(network.resolved_ms).toBeNull();
+    expect(local.resolved_ms).not.toBeNull();
+  });
 });

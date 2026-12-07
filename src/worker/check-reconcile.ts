@@ -1,6 +1,7 @@
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
 import {
   RECONCILE_REQUEST_ESTIMATES,
+  checkOwedLaneReserve,
   publicationTriggerBudgetOf,
   type ReconcileValues,
 } from "../contracts/reconcile-settings";
@@ -409,11 +410,14 @@ type RunBudget = {
   rowSpent: number;
   rowActive: boolean;
   refused: boolean;
+  /** Requests/time held for the owed lane while ordinary lanes run. */
+  reservedRequests: number;
+  reservedMs: number;
 };
 
 function canSpend(budget: RunBudget, nowMs: number, cost: number, rowScoped: boolean): boolean {
-  if (budget.spent + cost > budget.settings.checkMaxRequests) return false;
-  if (nowMs >= budget.deadline) return false;
+  if (budget.spent + cost > budget.settings.checkMaxRequests - budget.reservedRequests) return false;
+  if (nowMs + budget.reservedMs >= budget.deadline) return false;
   if (rowScoped && budget.rowActive && budget.rowSpent + cost > budget.settings.checkRowMaxRequests) return false;
   return true;
 }
@@ -618,7 +622,8 @@ async function reconcileRecoveryDebt(
         // Still unlinked and live: adopt it below by its exact identity.
       }
 
-      if (!canSpend(budget, now(), CREDENTIAL_REQUESTS + 2, true)) return out;
+      // Keep going: later debts may be dischargeable from local facts alone.
+      if (!canSpend(budget, now(), CREDENTIAL_REQUESTS + 2, true)) continue;
       const scope: Scope = {
         appId: debt.appId,
         installationId: debt.installationId,
@@ -648,7 +653,7 @@ async function reconcileRecoveryDebt(
         });
         continue;
       }
-      if (!canSpend(budget, now(), 2, true)) return out;
+      if (!canSpend(budget, now(), 2, true)) continue;
       const lifecycle = createCheckLifecycle({
         db,
         nowMs: now,
@@ -763,6 +768,8 @@ export async function reconcileCheckRecoveryOwed(
     rowSpent: 0,
     rowActive: false,
     refused: false,
+    reservedRequests: 0,
+    reservedMs: 0,
   };
   const transport = buildTransport(budget, now, deps.fetchImpl);
   const cache = new Map<string, Promise<CheckCredentialResolution>>();
@@ -814,11 +821,22 @@ export async function reconcileReviewChecks(
       rowSpent: 0,
       rowActive: false,
       refused: false,
+      reservedRequests: 0,
+      reservedMs: 0,
     };
     const transport = buildTransport(budget, now, deps.fetchImpl);
     const credentials = deps.credentials ?? productionCheckCredentials;
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
+
+    // Carve the owed lane's floor out before any ordinary work runs: a busy
+    // ordinary batch must never leave a due debt unprocessed every pass. No due
+    // debt means no share is held back, so ordinary work keeps the whole round.
+    if ((await listCheckRecoveryOwed(db, now(), 1)).length > 0) {
+      const owedReserve = checkOwedLaneReserve(settings.values);
+      budget.reservedRequests = owedReserve.requests;
+      budget.reservedMs = owedReserve.ms;
+    }
 
     await reenableHealthyAppChecks(env, db, now, budget, credentials, transport, log, checkBudgets.updateMs);
 
@@ -847,6 +865,9 @@ export async function reconcileReviewChecks(
       }
     }
 
+    // The owed lane now owns the allowance the ordinary lanes left alone.
+    budget.reservedRequests = 0;
+    budget.reservedMs = 0;
     try {
       await reconcileRecoveryDebt(
         env, db, now, budget, transport, credentials, credentialCache, log,

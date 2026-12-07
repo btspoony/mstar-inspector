@@ -20,6 +20,7 @@ import {
   PUBLICATION_ABSENCE_MAX_AGE_MS,
   claimPublicationRepublish,
   publicationDispatchFact,
+  parkExhaustedPublicationAction,
   publicationEvidenceOf,
   PUBLICATION_LEASE_MS,
   PUBLICATION_MAX_BYTES,
@@ -2853,9 +2854,15 @@ describe("publication evidence and recovery action fences (recovery architecture
       .run();
     expect(await listPublicationRecovery(db, 2000, 10, 5)).toHaveLength(0);
 
-    // An ordinary automatic action at the cap stays stopped even with a live action state.
+    // An automatic action at the cap whose final claim crashed is surfaced ONCE
+    // so M8 can park it explicitly; it never becomes ordinary work again.
     db.raw.prepare("UPDATE review_publications SET recovery_state = 'pending', recovery_action = 'discovering' WHERE id = 'pub-1'").run();
-    expect(await listPublicationRecovery(db, 2500, 10, 5)).toHaveLength(0);
+    expect(await listPublicationRecovery(db, 2500, 10, 5)).toHaveLength(1);
+    expect(await parkExhaustedPublicationAction(db, "pub-1", 5, 2500)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked", action_reason: "attempt-budget",
+    });
+    expect(await listPublicationRecovery(db, 2600, 10, 5)).toHaveLength(0);
 
     db.raw.prepare("UPDATE review_publications SET recovery_state = 'local-error', recovery_action = 'blocked' WHERE id = 'pub-1'").run();
     expect(
