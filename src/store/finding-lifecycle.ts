@@ -511,7 +511,22 @@ function absenceEvidenceMatchesRow(evidence: PublicationAbsenceEvidence, row: Re
  * (it parks and yields null) and the trigger (it refuses `trigger-budget`).
  * Only a free/expired lease is parked; live work is never yanked.
  */
-function parkExhaustedTriggerStatement(db: D1Like, publicationId: string, nowMs: number): D1StatementLike {
+function parkExhaustedTriggerStatement(
+  db: D1Like,
+  publicationId: string,
+  nowMs: number,
+  triggerId?: string,
+): D1StatementLike {
+  // A trigger-scoped park must not change the row when this trigger already
+  // has an audit: the decision is already recorded and must be replayed.
+  const auditGuard =
+    triggerId === undefined
+      ? ""
+      : ` AND NOT EXISTS (
+            SELECT 1 FROM review_publication_trigger_actions AS existing
+             WHERE existing.publication_id = ? AND existing.trigger_id = ?
+          )`;
+  const binds = triggerId === undefined ? [nowMs, nowMs, publicationId, nowMs] : [nowMs, nowMs, publicationId, nowMs, publicationId, triggerId];
   return db
     .prepare(
       `UPDATE review_publications
@@ -523,9 +538,9 @@ function parkExhaustedTriggerStatement(db: D1Like, publicationId: string, nowMs:
           AND trigger_attempts >= trigger_max_attempts
           AND recovery_action IN ('discovering','ready-to-send','sending')
           AND phase IN ('prepared','sending','unknown') AND proof_json IS NULL
-          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)`,
+          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)${auditGuard}`,
     )
-    .bind(nowMs, nowMs, publicationId, nowMs);
+    .bind(...binds);
 }
 
 async function parkExhaustedTriggerAction(db: D1Like, publicationId: string, nowMs: number): Promise<boolean> {
@@ -1625,9 +1640,13 @@ export async function rearmPublicationFromTrigger(
         .prepare(
           `UPDATE review_publications
               SET trigger_action_armed = 0, updated_ms = ?
-            WHERE id = ? AND trigger_action_armed = 1 AND recovery_state = 'pending'`,
+            WHERE id = ? AND trigger_action_armed = 1 AND recovery_state = 'pending'
+              AND NOT EXISTS (
+                SELECT 1 FROM review_publication_trigger_actions AS existing
+                 WHERE existing.publication_id = ? AND existing.trigger_id = ?
+              )`,
         )
-        .bind(input.nowMs, input.publicationId);
+        .bind(input.nowMs, input.publicationId, input.publicationId, input.triggerId);
       await db.batch([clearArmed, auditStatement("coalesced", "apply-owned", row.action_generation)]);
       return await replayAudit();
     }
@@ -1652,7 +1671,10 @@ export async function rearmPublicationFromTrigger(
         publicationEvidenceOf(row), row.recovery_state, row.recovery_action, row.action_reason,
         input.nowMs, input.publicationId, input.nowMs,
       );
-    await db.batch([parkExhaustedTriggerStatement(db, input.publicationId, input.nowMs), parkAudit]);
+    await db.batch([
+      parkExhaustedTriggerStatement(db, input.publicationId, input.nowMs, input.triggerId),
+      parkAudit,
+    ]);
     const stored = await readAudit();
     if (stored !== null) return replayTriggerOutcome(stored);
 
@@ -1674,9 +1696,13 @@ export async function rearmPublicationFromTrigger(
         .prepare(
           `UPDATE review_publications
               SET trigger_action_armed = 0, updated_ms = ?
-            WHERE id = ? AND trigger_action_armed = 1 AND recovery_state = 'pending'`,
+            WHERE id = ? AND trigger_action_armed = 1 AND recovery_state = 'pending'
+              AND NOT EXISTS (
+                SELECT 1 FROM review_publication_trigger_actions AS existing
+                 WHERE existing.publication_id = ? AND existing.trigger_id = ?
+              )`,
         )
-        .bind(input.nowMs, input.publicationId);
+        .bind(input.nowMs, input.publicationId, input.publicationId, input.triggerId);
       await db.batch([clearArmed, auditStatement("coalesced", "apply-owned", current.action_generation)]);
       return await replayAudit();
     }
