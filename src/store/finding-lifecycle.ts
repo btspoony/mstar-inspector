@@ -98,6 +98,8 @@ export type PublicationRow = {
   evidence: PublicationEvidence; action: PublicationActionState;
   actionGeneration: number; actionReason: string | null;
   dispatchState: PublicationDispatchState;
+  dispatchEvidence: string | null;
+  actionEvidenceMs: number | null;
 };
 
 
@@ -149,6 +151,8 @@ function publicationRowOf(row: ReviewPublicationRow): PublicationRow {
     actionGeneration: row.action_generation,
     actionReason: row.action_reason,
     dispatchState: row.dispatch_state as PublicationDispatchState,
+    dispatchEvidence: row.dispatch_evidence_json,
+    actionEvidenceMs: row.action_evidence_ms,
   };
 }
 
@@ -403,6 +407,11 @@ export async function claimPublication(
        WHERE id = ? AND phase = ?
          AND phase IN ('prepared','sending','unknown','confirmed')
          AND (phase <> 'prepared' OR recovery_action = 'idle')
+         -- An authorized republish is owned by its recovery sender: neither the
+         -- first-send path nor any other lane may take it as a plain send. A
+         -- confirmed row is the exception: its proof is durable, so the apply
+         -- lane may always claim it.
+         AND (phase = 'confirmed' OR recovery_action NOT IN ('sending','ready-to-send'))
          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
        RETURNING holder, lease_epoch, lease_until_ms`,
     )
@@ -463,6 +472,23 @@ export type PublicationAbsenceEvidence = {
  * zero exact or conflicting candidates. An incomplete walk, an error, an
  * ambiguous match or a `local-error` history can never satisfy it.
  */
+/** The prior-dispatch states that prove nothing was still in flight (§3.2):
+ *  a proven zero dispatch, a COMPLETED exchange (a 502 included — quiescent,
+ *  but still no statement about whether the comment exists), or a transport
+ *  timeout/abort. Lease expiry is not one of them. */
+/** How long a stored absence certificate may still authorize a send. A
+ *  certificate older than this is stale: the remote state was observed too
+ *  long ago to dispatch on, so the action re-enters discovery instead. */
+export const PUBLICATION_ABSENCE_MAX_AGE_MS = 60_000;
+
+export const QUIESCENT_DISPATCH_STATES: readonly PublicationDispatchState[] = [
+  "zero-dispatch", "completed", "timeout",
+];
+
+export function dispatchIsQuiescent(state: PublicationDispatchState): boolean {
+  return QUIESCENT_DISPATCH_STATES.includes(state);
+}
+
 export function absenceEvidenceIsAuthoritative(evidence: PublicationAbsenceEvidence): boolean {
   const { candidates, dispatch, coverage } = evidence;
   return evidence.publicationId.length > 0
@@ -477,7 +503,7 @@ export function absenceEvidenceIsAuthoritative(evidence: PublicationAbsenceEvide
     && evidence.bodySha256.length > 0
     && coverage.complete && coverage.stable
     && evidence.targetObservation === "absent"
-    && (dispatch.state === "zero-dispatch" || dispatch.state === "completed" || dispatch.state === "timeout")
+    && dispatchIsQuiescent(dispatch.state)
     && dispatch.evidence.length > 0
     && candidates.exact === 0
     && candidates.samePublicationId === 0
@@ -485,6 +511,26 @@ export function absenceEvidenceIsAuthoritative(evidence: PublicationAbsenceEvide
     && candidates.newerRound === 0
     && candidates.foreignApp === 0;
 }
+
+/** The row's DURABLE prior-dispatch fact (§3.2), or null when the row cannot
+ *  prove quiescence. A `prepared` phase is itself proof that no dispatch was
+ *  ever authorized for this row (only a claim may move it to `sending`), so it
+ *  supplies zero-dispatch without a caller assertion. */
+export function publicationDispatchFact(
+  row: Pick<PublicationRow, "phase" | "dispatchState" | "dispatchEvidence">,
+): { state: PublicationDispatchState; evidence: string } | null {
+  const stored = row.dispatchState ?? "unknown";
+  if (dispatchIsQuiescent(stored)) {
+    return { state: stored, evidence: row.dispatchEvidence ?? "" };
+  }
+  if (row.phase === "prepared") {
+    return { state: "zero-dispatch", evidence: PHASE_PREPARED_DISPATCH_EVIDENCE };
+  }
+  return null;
+}
+
+/** The durable evidence text of "this row never dispatched". */
+export const PHASE_PREPARED_DISPATCH_EVIDENCE = "phase=prepared: no dispatch was ever authorized for this publication";
 
 function absenceEvidenceMatchesRow(evidence: PublicationAbsenceEvidence, row: ReviewPublicationRow): boolean {
   const payload = JSON.parse(row.payload_json) as PublicationPayload;
@@ -803,6 +849,17 @@ export async function recordPublicationAbsence(
   if (evidence.actionGeneration !== row.action_generation) return false;
   if (evidence.observedMs < (row.action_ms ?? 0) || evidence.observedMs > nowMs) return false;
   if (!absenceEvidenceMatchesRow(evidence, row)) return false;
+  // Quiescence is a durable fact recorded by the sender, never a caller's
+  // assertion at certification time (§3.2/§5 step 4). A row whose prior
+  // dispatch is unknown/possibly-sent can never be certified absent.
+  const durable = publicationDispatchFact({
+    phase: row.phase as PublicationRow["phase"],
+    dispatchState: row.dispatch_state as PublicationDispatchState,
+    dispatchEvidence: row.dispatch_evidence_json,
+  });
+  if (durable === null) return false;
+  if (evidence.dispatch.state !== durable.state) return false;
+  if (evidence.dispatch.evidence !== durable.evidence) return false;
 
   const result = await db
     .prepare(
@@ -860,12 +917,130 @@ export async function authorizePublicationRepublish(
         WHERE id = ? AND holder = ? AND lease_epoch = ?
           AND recovery_action = 'ready-to-send'
           AND action_evidence_digest = ? AND proof_json IS NULL
+          AND action_evidence_ms IS NOT NULL AND action_evidence_ms >= ?
+          AND (phase = 'prepared' OR dispatch_state IN ('zero-dispatch','completed','timeout'))
           AND phase IN ('prepared','sending','unknown')
           AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
     )
-    .bind(nowMs, publicationId, lease.holder, lease.epoch, absenceEvidenceDigest, nowMs)
+    .bind(
+      nowMs, publicationId, lease.holder, lease.epoch, absenceEvidenceDigest,
+      nowMs - PUBLICATION_ABSENCE_MAX_AGE_MS, nowMs,
+    )
     .run();
   return result.meta.changes === 1 ? lease : null;
+}
+
+/**
+ * Record what the dispatch of ONE send durably proved (§3.2): a typed
+ * zero-dispatch refusal, a completed HTTP exchange (a 502 is completed), a
+ * transport timeout/abort, or a possibly-sent failure. This is the ONLY writer
+ * of the quiescence fact — an absence certificate cannot assert it, it must
+ * match this stored value. Fenced on the live claim and a proofless,
+ * non-terminal phase; zero rows means another holder moved the row.
+ */
+export async function settlePublicationDispatch(
+  db: D1Like,
+  publicationId: string,
+  lease: Lease,
+  outcome: { state: PublicationDispatchState; evidence: string },
+  nowMs: number,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET dispatch_state = ?, dispatch_evidence_json = ?, updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ?
+          AND phase IN ('prepared','sending','unknown') AND proof_json IS NULL
+          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+    )
+    .bind(outcome.state, recoveryReason(outcome.evidence), nowMs, publicationId, lease.holder, lease.epoch, nowMs)
+    .run();
+  return result.meta.changes === 1;
+}
+
+/**
+ * Claim a row that already holds a durable absence certificate and may be
+ * authorized to send (§5 crash table: "after absence write, before send
+ * authorization"). Unlike `claimPublicationRecovery` this KEEPS
+ * `ready-to-send` and the action generation, because the certificate is pinned
+ * to the generation that produced it; the fresh lease epoch is the fence under
+ * which `authorizePublicationRepublish` may grant the single send. Nothing here
+ * grants send authority, and a row without a stored certificate is refused.
+ */
+export async function claimPublicationRepublish(
+  db: D1Like,
+  input: { publicationId: string; holder: string; nowMs: number },
+): Promise<Lease | null> {
+  if (input.holder.length === 0) {
+    throw new Error("finding-lifecycle: republish claim requires a nonblank holder identity");
+  }
+  const claim = await db
+    .prepare(
+      `UPDATE review_publications
+          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?, updated_ms = ?,
+              attempts = attempts + 1,
+              trigger_attempts = CASE WHEN trigger_action_armed = 1
+                                      THEN trigger_attempts + 1 ELSE trigger_attempts END
+        WHERE id = ? AND recovery_action = 'ready-to-send'
+          AND action_evidence_digest IS NOT NULL
+          AND action_evidence_ms IS NOT NULL AND action_evidence_ms >= ?
+          AND (phase = 'prepared' OR dispatch_state IN ('zero-dispatch','completed','timeout'))
+          AND recovery_state = 'pending'
+          AND phase IN ('prepared','sending','unknown') AND proof_json IS NULL
+          AND (trigger_action_armed = 0
+               OR (trigger_max_attempts IS NOT NULL AND trigger_attempts < trigger_max_attempts))
+          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
+        RETURNING holder, lease_epoch, lease_until_ms`,
+    )
+    .bind(
+      input.holder, input.nowMs + PUBLICATION_LEASE_MS, input.nowMs,
+      input.publicationId, input.nowMs - PUBLICATION_ABSENCE_MAX_AGE_MS, input.nowMs,
+    )
+    .run<{ holder: string; lease_epoch: number; lease_until_ms: number | null }>();
+  const written = claim.results[0];
+  if (written === undefined || written.holder !== input.holder || written.lease_until_ms !== input.nowMs + PUBLICATION_LEASE_MS) {
+    return null;
+  }
+  return { holder: input.holder, epoch: written.lease_epoch, untilMs: written.lease_until_ms };
+}
+
+/**
+ * Refund an authorized-but-never-dispatched republish (§5 step 5): a typed
+ * zero-dispatch refusal proves the send never left the Worker, so the attempt
+ * is returned, the terminal candidate cleared, the row made due again, and the
+ * action returns to `ready-to-send` — a FENCED recoverable state that neither
+ * the first-send path (`claimPublication` refuses any non-idle action) nor a
+ * blind sender can take. `dispatch_state='zero-dispatch'` is recorded here so
+ * the certificate's quiescence requirement stays truthful; the phase is left
+ * exactly as authorization left it (`sending`/`unknown`/`prepared`), which the
+ * ordinary first-send reader never sends.
+ */
+export async function refundRepublishAuthorization(
+  db: D1Like,
+  publicationId: string,
+  lease: Lease,
+  reason: string,
+  nowMs: number,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET recovery_action = 'ready-to-send', action_success = NULL,
+              attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+              dispatch_state = 'zero-dispatch', dispatch_evidence_json = ?,
+              action_reason = ?, action_ms = ?, last_error = ?,
+              next_attempt_ms = ?, holder = NULL, lease_until_ms = NULL, updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ?
+          AND recovery_action = 'sending' AND proof_json IS NULL
+          AND phase IN ('prepared','sending','unknown')
+          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+    )
+    .bind(
+      recoveryReason(reason), recoveryReason(reason), nowMs, recoveryReason(reason),
+      nowMs, nowMs, publicationId, lease.holder, lease.epoch, nowMs,
+    )
+    .run();
+  return result.meta.changes === 1;
 }
 
 /**
