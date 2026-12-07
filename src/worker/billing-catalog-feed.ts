@@ -19,27 +19,51 @@ export type BillingCatalogFeedEnv = {
   BILLING_GATEWAY_SECRET?: string;
 };
 
+/** Every feed answer, success or refusal, is a no-store response. */
+const NO_STORE = { "cache-control": "no-store" };
+
+/**
+ * Whether the request carries body bytes. The feed defines a zero-byte body,
+ * and the HMAC input covers neither method nor path, so a captured canonical
+ * event body must not be replayable as a GET body: the contract is checked
+ * before verification. Only the content length or one body chunk is read, so
+ * an oversized body is never buffered.
+ */
+async function hasRequestBody(request: Request): Promise<boolean> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null && Number(contentLength) > 0) return true;
+  if (request.body === null) return false;
+  const reader = request.body.getReader();
+  try {
+    const chunk = await reader.read();
+    return chunk.done !== true && (chunk.value?.byteLength ?? 0) > 0;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 export const billingCatalogFeedApp = new Hono<{ Bindings: BillingCatalogFeedEnv }>();
 
 billingCatalogFeedApp.get("/api/billing/gateway/catalog", async (c) => {
   // Self-hosted has no billing face; refuse before any config, signature or DB work.
-  if (c.env.DEPLOYMENT_MODE !== "saas") return c.notFound();
+  if (c.env.DEPLOYMENT_MODE !== "saas") return c.body(null, 404, NO_STORE);
 
   const config = billingGatewayConfig(c.env);
-  if (config === null) return c.json({ error: "billing_gateway_unconfigured" }, 503);
+  if (config === null) return c.json({ error: "billing_gateway_unconfigured" }, 503, NO_STORE);
   const db = c.env.DB;
-  if (db === undefined) return c.json({ error: "billing_gateway_unconfigured" }, 503);
+  if (db === undefined) return c.json({ error: "billing_gateway_unconfigured" }, 503, NO_STORE);
 
-  // A defined feed request has no body, so this is empty; taking the received
-  // bytes keeps the gate honest if a caller ever sends one.
-  const rawBody = new Uint8Array(await c.req.arrayBuffer());
+  if (await hasRequestBody(c.req.raw)) {
+    return c.json({ error: "invalid_contract" }, 400, NO_STORE);
+  }
+
   const check = await verifyBillingRequest({
     secret: config.secret,
     timestamp: c.req.header("x-billing-timestamp"),
     signature: c.req.header("x-billing-signature"),
-    rawBody,
+    rawBody: new Uint8Array(0),
   });
-  if (check !== "ok") return c.json({ error: "invalid_signature" }, 401);
+  if (check !== "ok") return c.json({ error: "invalid_signature" }, 401, NO_STORE);
 
   const now = new Date();
   let plans;
@@ -48,7 +72,7 @@ billingCatalogFeedApp.get("/api/billing/gateway/catalog", async (c) => {
   } catch {
     // A configuration or store fault is the operator's to fix; the sender gets
     // no internal detail, and the whole feed fails closed rather than partial.
-    return c.json({ error: "billing_catalog_unavailable" }, 503);
+    return c.json({ error: "billing_catalog_unavailable" }, 503, NO_STORE);
   }
 
   return c.json(
@@ -59,6 +83,6 @@ billingCatalogFeedApp.get("/api/billing/gateway/catalog", async (c) => {
       plans,
     },
     200,
-    { "cache-control": "no-store" },
+    NO_STORE,
   );
 });

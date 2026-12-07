@@ -107,6 +107,8 @@ type GetOptions = {
   signature?: string | null;
   omitSignature?: boolean;
   env?: Env;
+  body?: string;
+  headers?: Record<string, string>;
 };
 
 async function signedGet(options: GetOptions = {}): Promise<Response> {
@@ -115,9 +117,11 @@ async function signedGet(options: GetOptions = {}): Promise<Response> {
     options.signature === undefined
       ? await signBillingRequest(SECRET, timestamp, new Uint8Array())
       : options.signature;
-  const headers: Record<string, string> = { [BILLING_TIMESTAMP_HEADER]: timestamp };
+  const headers: Record<string, string> = { ...options.headers, [BILLING_TIMESTAMP_HEADER]: timestamp };
   if (!options.omitSignature && signature !== null) headers[BILLING_SIGNATURE_HEADER] = signature;
-  return worker.fetch(new Request(`https://worker.local${PATH}`, { headers }), options.env!);
+  const init: RequestInit = { headers };
+  if (options.body !== undefined) init.body = options.body;
+  return worker.fetch(new Request(`https://worker.local${PATH}`, init), options.env!);
 }
 
 function countCatalog(db: TestD1): number {
@@ -143,6 +147,7 @@ describe("self-hosted and unconfigured deployments", () => {
       saasEnv(spyDb, { DEPLOYMENT_MODE: "self-hosted" }),
     );
     expect(response.status).toBe(404);
+    expect(response.headers.get("cache-control")).toBe("no-store");
     expect(touched).toBe(0);
   });
 
@@ -164,6 +169,7 @@ describe("self-hosted and unconfigured deployments", () => {
     for (const extra of variants) {
       const response = await signedGet({ env: saasEnv(feedDb(), extra) });
       expect(response.status, JSON.stringify(extra)).toBe(503);
+      expect(response.headers.get("cache-control")).toBe("no-store");
       expect(await response.json()).toEqual({ error: "billing_gateway_unconfigured" });
     }
   });
@@ -202,6 +208,7 @@ describe("the signature gate", () => {
     for (const options of cases) {
       const response = await signedGet({ ...options, env: saasEnv(database) });
       expect(response.status, JSON.stringify(options)).toBe(401);
+      expect(response.headers.get("cache-control")).toBe("no-store");
       expect(await response.json()).toEqual({ error: "invalid_signature" });
     }
   });
@@ -246,6 +253,45 @@ describe("the signature gate", () => {
       signature: `${signature.slice(0, 63)} ${signature.slice(63)}`,
     });
     expect(spaced.status).toBe(401);
+  });
+});
+
+describe("the zero-byte body contract", () => {
+  test("a GET body is refused as invalid_contract before verification", async () => {
+    const database = feedDb();
+    insertSnapshot(database, { planId: "free", effectiveFrom: past(1), priceCents: 0 });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      version: 1,
+      source: "gateway",
+      sourceEventId: "evt-replayed",
+      sequence: 1,
+      type: "subscription.started",
+    });
+    // HMAC covers neither method nor path, so a signature valid for the
+    // canonical event intake must not authenticate this body on a GET.
+    const bodySignature = await signBillingRequest(SECRET, String(timestamp), body);
+
+    for (const options of [
+      { signature: bodySignature },
+      { omitSignature: true },
+      { signature: "0".repeat(64) },
+    ]) {
+      const response = await signedGet({ ...options, env: saasEnv(database), timestamp, body });
+      expect(response.status, JSON.stringify(options)).toBe(400);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({ error: "invalid_contract" });
+    }
+  });
+
+  test("a declared non-zero content length is refused without reading the body", async () => {
+    const response = await signedGet({
+      env: saasEnv(feedDb()),
+      headers: { "content-length": "16" },
+    });
+    expect(response.status).toBe(400);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ error: "invalid_contract" });
   });
 });
 
@@ -385,6 +431,7 @@ describe("the catalog feed", () => {
 
     const response = await signedGet({ env: saasEnv(broken) });
     expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("no-store");
     const text = await response.text();
     expect(JSON.parse(text)).toEqual({ error: "billing_catalog_unavailable" });
     expect(text).not.toContain("D1_ERROR");
@@ -408,5 +455,6 @@ describe("route mounting", () => {
       selfHosted,
     );
     expect(mounted.status).toBe(404);
+    expect(mounted.headers.get("cache-control")).toBe("no-store");
   });
 });

@@ -82,7 +82,8 @@ An accepted `subscription.started` or `subscription.renewed` whose `periodStart`
 - A sellable plan is one with non-null `included_members` and `monthly_price_cents`, the same predicate the tenant catalog quotes. Unpriced, operator-only and otherwise non-sellable plans are omitted without a snapshot lookup.
 - Every entry carries `currency: "USD"` and the envelope declares `supportedCurrencies: ["USD"]`; only two-decimal currencies may enter the commercial boundary, and the feed never converts or advertises another one. No provider id, tenant id, secret or provider payload appears in the feed.
 - A sellable plan with no covering snapshot, or whose covering snapshot has a null price, fails the whole feed closed with `503 billing_catalog_unavailable`; it is never padded with a fabricated or partial catalog.
-- Responses carry `cache-control: no-store`. Self-hosted answers `404` before any configuration, signature or database work; a missing gateway configuration or DB answers `503 billing_gateway_unconfigured`.
+- A request carrying any body byte is refused `400 invalid_contract` before verification. The HMAC input covers neither method nor path, so a captured canonical event body must not be replayable as a GET body; the gate inspects only the declared content length or one body chunk, never buffering an unbounded body.
+- Responses carry `cache-control: no-store`, refusals included. Self-hosted answers `404` before any configuration, signature or database work; a missing gateway configuration or DB answers `503 billing_gateway_unconfigured`.
 
 ### Subscription and refund state machine
 
@@ -201,6 +202,7 @@ The tenant SPA card reads only `GET /api/billing`, parses it strictly (rejecting
 | Event intake | canonical event the store cannot apply | 500 with `{ outcome: "refused" }`; the same warn carries `failure_class: "store_refused"` |
 | Catalog feed | self-hosted | 404 before any config, signature or DB work |
 | Catalog feed | unconfigured SaaS gateway or missing DB | 503 `billing_gateway_unconfigured` |
+| Catalog feed | non-zero request body | 400 `invalid_contract` before signature verification |
 | Catalog feed | invalid signature | 401 `invalid_signature` |
 | Catalog feed | unreadable store, sellable plan without a covering snapshot, or an unpriced covering snapshot | 503 `billing_catalog_unavailable`; the whole feed is refused with no internal detail |
 | Sweep | lot expiry, hold release or deferred-event reconciliation fails | logged; sibling lanes continue and the next tick retries |
