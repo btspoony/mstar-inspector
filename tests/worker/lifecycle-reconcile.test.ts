@@ -4603,7 +4603,22 @@ describe("final QC — recovery budgets, lane counts and selection fairness", ()
   test("QC3-07 a legacy confirmed+proof local-error row applies with no GitHub or model call", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedConfirmedCrashed(db, "legacy-proof", reviewPayload(SCOPE));
+    // A real assessment in the payload: applying it proves the whole chain
+    // (claim -> apply chunks -> mark applied), not only the terminal marker.
+    const payload = reviewPayload(SCOPE, {
+      lifecycle: {
+        ...lifecycleRound(["finding-row-1"]),
+        assessments: [{
+          rowId: "finding-row-1",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: null,
+          relatedCurrentFindingIndexes: [],
+        }],
+      },
+    });
+    await seedConfirmedCrashed(db, "legacy-proof", payload);
+    seedFindingRow(db, "finding-row-1", "legacy-proof", SCOPE, "open");
     // Exactly the shape migration 0142 leaves for a pre-action row whose local
     // apply ran out after its remote publication was already proven.
     db.raw
@@ -4624,12 +4639,36 @@ describe("final QC — recovery budgets, lane counts and selection fairness", ()
     expect(summary.applied).toBe(1);
     // End to end: the selector exposed it, the ordinary claim took it (one more
     // attempt), and the apply landed — with the proof still readable.
-    expect(pubState(db, "legacy-proof")).toMatchObject({ phase: "applied", recovery_state: "done" });
-    expect(pubState(db, "legacy-proof").attempts).toBe(6);
-    const proof = db.raw
-      .prepare("SELECT proof_json, recovery_state FROM review_publications WHERE id = 'legacy-proof'")
-      .get() as { proof_json: string | null };
-    expect(proof.proof_json).not.toBeNull();
+    const applied = db.raw
+      .prepare(
+        `SELECT phase, recovery_state, attempts, proof_json, applied_ms, lease_epoch, holder
+           FROM review_publications WHERE id = 'legacy-proof'`,
+      )
+      .get() as {
+      phase: string;
+      recovery_state: string;
+      attempts: number;
+      proof_json: string | null;
+      applied_ms: number | null;
+      lease_epoch: number;
+      holder: string | null;
+    };
+    expect(applied).toMatchObject({ phase: "applied", recovery_state: "done", attempts: 6, holder: null });
+    expect(applied.applied_ms).not.toBeNull();
+    expect(applied.proof_json).not.toBeNull();
+    // The ordinary claim fenced the apply: the epoch advanced under a fresh lease.
+    expect(applied.lease_epoch).toBeGreaterThanOrEqual(2);
+    // The apply body really ran: the lifecycle assessment and its round landed.
+    const finding = db.raw
+      .prepare("SELECT state, last_assessment_json FROM review_findings WHERE id = 'finding-row-1'")
+      .get() as { state: string; last_assessment_json: string | null };
+    expect(finding.state).toBe("addressed");
+    expect(finding.last_assessment_json).not.toBeNull();
+    expect(
+      (db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_finding_rounds WHERE finding_row_id = 'finding-row-1'")
+        .get() as { n: number }).n,
+    ).toBe(1);
     db.raw.close();
   });
 
