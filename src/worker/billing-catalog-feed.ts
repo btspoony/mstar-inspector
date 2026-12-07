@@ -23,11 +23,19 @@ export type BillingCatalogFeedEnv = {
 const NO_STORE = { "cache-control": "no-store" };
 
 /**
+ * How many body reads can prove a body empty. A stream may emit empty chunks
+ * before (or instead of) real bytes, so an empty chunk is not EOF; a body that
+ * neither ends nor shows bytes within this bound fails closed instead of being
+ * read without limit.
+ */
+const BODY_PROBE_LIMIT = 16;
+
+/**
  * Whether the request carries body bytes. The feed defines a zero-byte body,
  * and the HMAC input covers neither method nor path, so a captured canonical
  * event body must not be replayable as a GET body: the contract is checked
- * before verification. Only the content length or one body chunk is read, so
- * an oversized body is never buffered.
+ * before verification. Only the content length or a bounded number of body
+ * chunks is inspected, so an oversized body is never buffered.
  */
 async function hasRequestBody(request: Request): Promise<boolean> {
   const contentLength = request.headers.get("content-length");
@@ -35,8 +43,13 @@ async function hasRequestBody(request: Request): Promise<boolean> {
   if (request.body === null) return false;
   const reader = request.body.getReader();
   try {
-    const chunk = await reader.read();
-    return chunk.done !== true && (chunk.value?.byteLength ?? 0) > 0;
+    for (let probe = 0; probe < BODY_PROBE_LIMIT; probe++) {
+      const chunk = await reader.read();
+      if (chunk.done === true) return false;
+      if ((chunk.value?.byteLength ?? 0) > 0) return true;
+    }
+    // Neither ended nor showed bytes: an unprovable body fails closed.
+    return true;
   } finally {
     await reader.cancel().catch(() => {});
   }

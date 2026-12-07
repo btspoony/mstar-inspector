@@ -107,7 +107,7 @@ type GetOptions = {
   signature?: string | null;
   omitSignature?: boolean;
   env?: Env;
-  body?: string;
+  body?: string | ReadableStream<Uint8Array>;
   headers?: Record<string, string>;
 };
 
@@ -127,6 +127,16 @@ async function signedGet(options: GetOptions = {}): Promise<Response> {
 function countCatalog(db: TestD1): number {
   const row = db.raw.prepare("SELECT COUNT(*) AS n FROM billing_catalog_versions").get() as { n: number };
   return row.n;
+}
+
+/** One request body stream, used to split an empty body into empty chunks. */
+function bodyStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
 }
 
 describe("self-hosted and unconfigured deployments", () => {
@@ -289,6 +299,41 @@ describe("the zero-byte body contract", () => {
       env: saasEnv(feedDb()),
       headers: { "content-length": "16" },
     });
+    expect(response.status).toBe(400);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ error: "invalid_contract" });
+  });
+
+  test("an empty chunk is not EOF: a later body chunk is still refused", async () => {
+    const database = feedDb();
+    insertSnapshot(database, { planId: "free", effectiveFrom: past(1), priceCents: 0 });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const body = bodyStream([new Uint8Array(0), new TextEncoder().encode('{"captured":true}')]);
+
+    const response = await signedGet({ env: saasEnv(database), timestamp, body });
+    expect(response.status).toBe(400);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ error: "invalid_contract" });
+  });
+
+  test("an empty body split into empty chunks still serves the feed", async () => {
+    const database = feedDb();
+    insertSnapshot(database, { planId: "free", effectiveFrom: past(1), priceCents: 0 });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const body = bodyStream([new Uint8Array(0), new Uint8Array(0)]);
+
+    const response = await signedGet({ env: saasEnv(database), timestamp, body });
+    expect(response.status).toBe(200);
+  });
+
+  test("a body that is not provably empty within the probe bound fails closed", async () => {
+    const database = feedDb();
+    insertSnapshot(database, { planId: "free", effectiveFrom: past(1), priceCents: 0 });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const empties = Array.from({ length: 17 }, () => new Uint8Array(0));
+    const body = bodyStream([...empties, new TextEncoder().encode("{}")]);
+
+    const response = await signedGet({ env: saasEnv(database), timestamp, body });
     expect(response.status).toBe(400);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toEqual({ error: "invalid_contract" });
