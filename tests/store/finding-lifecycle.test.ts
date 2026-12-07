@@ -545,6 +545,29 @@ describe("claimPublication / recordPublicationProof (spec §7.7 step 8)", () => 
     expect(publicationRow(db, "pub-1").proof_json).toBeNull();
   });
 
+  test("a lease expiring inside the current second is refused (SUB-SECOND boundary)", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const lease =
+      (await claimPublication(db, "pub-1", "consumer", 2000, "prepared")) ?? (() => { throw new Error("setup"); })();
+
+    // Pin the lease to a moment inside the CURRENT second. strftime('%s')
+    // truncates to that second's start, so a naive comparison would treat this
+    // as still-live; the conservative predicate must refuse it.
+    const secondStartMs = Math.floor(Date.now() / 1000) * 1000;
+    const expiresInSecondMs = secondStartMs + 900;
+    db.raw
+      .prepare(`UPDATE review_publications SET lease_until_ms = ? WHERE id = 'pub-1'`)
+      .run(expiresInSecondMs);
+
+    // No `atMs`: the database clock branch decides, exactly as production does.
+    expect(
+      await recordPublicationProof(db, "pub-1", { ...lease, untilMs: expiresInSecondMs }, proof("pub-1", payload(), Date.now())),
+    ).toBe(false);
+    expect(publicationRow(db, "pub-1").proof_json).toBeNull();
+    expect(publicationRow(db, "pub-1").phase).toBe("sending");
+  });
+
   test("the liveness clock is read when the write runs, not when the proof was built", async () => {
     const db = createSeededTestD1();
     await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
