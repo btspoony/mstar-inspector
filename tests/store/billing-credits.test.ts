@@ -8,15 +8,25 @@ import {
   releaseExpiredCreditHolds,
   type CreditDebitInput,
 } from "../../src/store/billing-credits";
+import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
 
 // Fixed instants: migration 0121 seeds a quota version from the database clock,
 // so the fixture removes it and the profile in force is 0063's seed (free
 // 2000 RP at 20 RP per Credit = 100 Credits).
+//
+// Consumption is checked by the 0142 trigger against the SQL clock, so every
+// lot a consumption may touch is either non-expiring or expires in 2999 —
+// never at a wall-clock date this suite would outlive.
 const AT = "2026-12-05T00:00:00.000Z";
 const NOW = new Date(AT);
 const JANUARY = "2027-01-01T00:00:00.000Z";
 const WORKSPACE = "default";
 const FREE_MICROS = 100_000_000;
+const NEVER = null;
+const LONG_LIVED = "2999-01-01T00:00:00.000Z";
+const EARLIER = "2999-01-10T00:00:00.000Z";
+const LATER = "2999-01-20T00:00:00.000Z";
+const LONG_EXPIRED = "2000-01-01T00:00:00.000Z";
 
 function db(): TestD1 {
   const database = createMigratedTestD1();
@@ -61,6 +71,16 @@ function seedLot(
     );
 }
 
+/** The `grant` entry a raw-seeded lot needs to keep the ledger reconciling. */
+function seedGrantEntry(database: TestD1, lotId: string, micros: number): void {
+  database.raw
+    .prepare(
+      `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+       VALUES (?, ?, ?, 'grant', ?, ?)`,
+    )
+    .run(`grant:${lotId}`, WORKSPACE, lotId, micros, AT);
+}
+
 /** One usage fact: a consumption entry's `(review_id, seq)` foreign key. */
 function seedUsage(database: TestD1, reviewId: string, seq: number, executionToken: string): void {
   database.raw
@@ -71,10 +91,7 @@ function seedUsage(database: TestD1, reviewId: string, seq: number, executionTok
     .run(reviewId, seq, executionToken, WORKSPACE, AT);
 }
 
-function seedHold(
-  database: TestD1,
-  input: { executionToken: string; amountMicros: number; expiresAt: string; status?: string },
-): void {
+function seedCatalog(database: TestD1): void {
   database.raw
     .prepare(
       `INSERT INTO billing_catalog_versions (
@@ -85,6 +102,13 @@ function seedHold(
        ON CONFLICT DO NOTHING`,
     )
     .run(AT, AT);
+}
+
+function seedHold(
+  database: TestD1,
+  input: { executionToken: string; amountMicros: number; expiresAt: string; status?: string },
+): void {
+  seedCatalog(database);
   const status = input.status ?? "active";
   database.raw
     .prepare(
@@ -146,6 +170,16 @@ describe("Free monthly grants", () => {
     expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries WHERE kind = 'grant'")).toBe(1);
   });
 
+  test("the grant refreshes the projection in the same batch", async () => {
+    const database = db();
+    await ensureFreeCreditGrant(database, WORKSPACE, NOW);
+
+    const projection = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(projection?.balanceMicros).toBe(FREE_MICROS);
+    expect(projection?.includedRemainingMicros).toBe(FREE_MICROS);
+    expect(projection?.updatedAt).toBe(AT);
+  });
+
   test("a UTC month rollover opens January's lot and December's stops being spendable", async () => {
     const database = db();
 
@@ -179,9 +213,9 @@ describe("Free monthly grants", () => {
 describe("FEFO allocation", () => {
   test("the earliest expiry spends first and non-expiring lots sort last", async () => {
     const database = db();
-    seedLot(database, { id: "lot-late", micros: 60, expiresAt: "2026-12-20T00:00:00.000Z", sequence: 1 });
-    seedLot(database, { id: "lot-early", micros: 60, expiresAt: "2026-12-10T00:00:00.000Z", sequence: 9 });
-    seedLot(database, { id: "lot-never", micros: 60, sequence: 1 });
+    seedLot(database, { id: "lot-late", micros: 60, expiresAt: LATER, sequence: 1 });
+    seedLot(database, { id: "lot-early", micros: 60, expiresAt: EARLIER, sequence: 9 });
+    seedLot(database, { id: "lot-never", micros: 60, expiresAt: NEVER, sequence: 1 });
     seedUsage(database, "review-1", 1, "exec-1");
 
     await runDebit(database, debitInput({ amountMicros: 100 }));
@@ -193,8 +227,8 @@ describe("FEFO allocation", () => {
 
   test("equal expiry instants spend in stable sequence order", async () => {
     const database = db();
-    seedLot(database, { id: "lot-second", micros: 100, expiresAt: "2026-12-20T00:00:00.000Z", sequence: 2 });
-    seedLot(database, { id: "lot-first", micros: 100, expiresAt: "2026-12-20T00:00:00.000Z", sequence: 1 });
+    seedLot(database, { id: "lot-second", micros: 100, expiresAt: LATER, sequence: 2 });
+    seedLot(database, { id: "lot-first", micros: 100, expiresAt: LATER, sequence: 1 });
     seedUsage(database, "review-1", 1, "exec-1");
 
     await runDebit(database, debitInput({ amountMicros: 50 }));
@@ -205,7 +239,7 @@ describe("FEFO allocation", () => {
 
   test("an expired lot is never allocated, and a debit it alone could cover aborts", async () => {
     const database = db();
-    seedLot(database, { id: "lot-expired", micros: 500, expiresAt: "2026-12-04T00:00:00.000Z", sequence: 1 });
+    seedLot(database, { id: "lot-expired", micros: 500, expiresAt: LONG_EXPIRED, sequence: 1 });
     seedUsage(database, "review-1", 1, "exec-1");
 
     const prepared = await creditDebitStatements(database, debitInput({ amountMicros: 100 }));
@@ -218,9 +252,38 @@ describe("FEFO allocation", () => {
     expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(0);
   });
 
+  test("a lot that expires between preparation and commit is refused at commit", async () => {
+    const database = db();
+    seedLot(database, { id: "lot-1", micros: 500, expiresAt: LONG_LIVED, sequence: 1 });
+    seedUsage(database, "review-1", 1, "exec-1");
+
+    const prepared = await creditDebitStatements(database, debitInput({ amountMicros: 100 }));
+    database.raw
+      .prepare("UPDATE billing_credit_lots SET expires_at = ? WHERE id = 'lot-1'")
+      .run(LONG_EXPIRED);
+
+    await expect(database.batch(prepared.statements)).rejects.toThrow(/expired Credit lot/);
+    expect(remaining(database, "lot-1")).toBe(500);
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(0);
+  });
+
+  test("a lot granted with an earlier expiry after preparation forces a FEFO abort", async () => {
+    const database = db();
+    seedLot(database, { id: "lot-late", micros: 500, expiresAt: LATER, sequence: 1 });
+    seedUsage(database, "review-1", 1, "exec-1");
+
+    const prepared = await creditDebitStatements(database, debitInput({ amountMicros: 100 }));
+    seedLot(database, { id: "lot-earlier", micros: 500, expiresAt: EARLIER, sequence: 2 });
+
+    await expect(database.batch(prepared.statements)).rejects.toThrow(/earlier FEFO/);
+    expect(remaining(database, "lot-late")).toBe(500);
+    expect(remaining(database, "lot-earlier")).toBe(500);
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(0);
+  });
+
   test("a lot that moved after the read aborts the batch instead of charging partially", async () => {
     const database = db();
-    seedLot(database, { id: "lot-1", micros: 100, sequence: 1 });
+    seedLot(database, { id: "lot-1", micros: 100, expiresAt: NEVER, sequence: 1 });
     seedUsage(database, "review-1", 1, "exec-1");
 
     const prepared = await creditDebitStatements(database, debitInput({ amountMicros: 100 }));
@@ -230,13 +293,26 @@ describe("FEFO allocation", () => {
     expect(remaining(database, "lot-1")).toBe(30);
     expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(0);
   });
+
+  test("two prepared batches for one token debit exactly once", async () => {
+    const database = db();
+    seedLot(database, { id: "lot-1", micros: 100, expiresAt: NEVER, sequence: 1 });
+    seedUsage(database, "review-1", 1, "exec-1");
+
+    const first = await creditDebitStatements(database, debitInput({ amountMicros: 60 }));
+    const second = await creditDebitStatements(database, debitInput({ amountMicros: 60 }));
+    await database.batch(first.statements);
+    await database.batch(second.statements);
+
+    expect(remaining(database, "lot-1")).toBe(40);
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries WHERE kind = 'consume'")).toBe(1);
+  });
 });
 
 describe("zero-rate consumption", () => {
   test("a zero charge records its identity once and never touches a lot", async () => {
     const database = db();
-    seedLot(database, { id: "lot-1", micros: 100, sequence: 1 });
-    seedUsage(database, "review-1", 1, "exec-1");
+    seedLot(database, { id: "lot-1", micros: 100, expiresAt: NEVER, sequence: 1 });
     database.raw
       .prepare(
         `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp)
@@ -276,36 +352,32 @@ describe("zero-rate consumption", () => {
 describe("the append-only ledger reconciles to the lots", () => {
   test("every lot's entries sum to its remaining balance after grant, spend and expiry", async () => {
     const database = db();
-    await ensureFreeCreditGrant(database, WORKSPACE, NOW);
+    seedLot(database, { id: "lot-open", micros: 80_000_000, expiresAt: NEVER, sequence: 1 });
+    seedGrantEntry(database, "lot-open", 80_000_000);
     seedUsage(database, "review-1", 1, "exec-1");
     await runDebit(database, debitInput({ amountMicros: 40_000_000 }));
 
     // A second, already closed lot exercises the expiry entry.
-    seedLot(database, { id: "lot-closed", micros: 25, expiresAt: "2026-12-04T00:00:00.000Z", sequence: 99 });
-    database.raw
-      .prepare(
-        `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
-         VALUES ('grant:lot-closed', ?, 'lot-closed', 'grant', 25, ?)`,
-      )
-      .run(WORKSPACE, AT);
+    seedLot(database, { id: "lot-closed", micros: 25, expiresAt: LONG_EXPIRED, sequence: 99 });
+    seedGrantEntry(database, "lot-closed", 25);
     expect(await expireCreditLots(database, NOW)).toBe(1);
 
     const rows = await database.raw
       .query(
-        `SELECT l.id AS id, l.granted_micros AS granted, l.remaining_micros AS remaining,
+        `SELECT l.id AS id, l.remaining_micros AS remaining,
                 COALESCE(SUM(e.amount_micros), 0) AS entries
            FROM billing_credit_lots l
            LEFT JOIN billing_credit_entries e ON e.lot_id = l.id
           GROUP BY l.id ORDER BY l.id`,
       )
-      .all() as Array<{ id: string; granted: number; remaining: number; entries: number }>;
+      .all() as Array<{ id: string; remaining: number; entries: number }>;
     expect(rows.length).toBe(2);
     for (const row of rows) expect(row.entries).toBe(row.remaining);
   });
 
   test("ledger and lot rows cannot be rewritten", async () => {
     const database = db();
-    seedLot(database, { id: "lot-1", micros: 100, sequence: 1 });
+    seedLot(database, { id: "lot-1", micros: 100, expiresAt: NEVER, sequence: 1 });
     await ensureFreeCreditGrant(database, WORKSPACE, NOW);
 
     expect(() =>
@@ -318,9 +390,9 @@ describe("the append-only ledger reconciles to the lots", () => {
 describe("balance, reservations, expiry and holds", () => {
   test("available is unexpired remainder minus active holds", async () => {
     const database = db();
-    seedLot(database, { id: "lot-open", micros: 100, sequence: 1 });
-    seedLot(database, { id: "lot-expired", micros: 900, expiresAt: "2026-12-04T00:00:00.000Z", sequence: 2 });
-    seedHold(database, { executionToken: "hold-1", amountMicros: 30, expiresAt: "2026-12-06T00:00:00.000Z" });
+    seedLot(database, { id: "lot-open", micros: 100, expiresAt: NEVER, sequence: 1 });
+    seedLot(database, { id: "lot-expired", micros: 900, expiresAt: LONG_EXPIRED, sequence: 2 });
+    seedHold(database, { executionToken: "hold-1", amountMicros: 30, expiresAt: "2999-01-01T00:00:00.000Z" });
 
     expect(await readCreditBalance(database, WORKSPACE, NOW)).toEqual({
       availableMicros: 70,
@@ -328,7 +400,15 @@ describe("balance, reservations, expiry and holds", () => {
     });
   });
 
-  test("the expiry sweep is bounded, idempotent, and appends one entry per lot", async () => {
+  test("a balance past the safe-integer domain is refused, never rounded", async () => {
+    const database = db();
+    seedLot(database, { id: "lot-a", micros: 9_000_000_000_000_000, expiresAt: NEVER, sequence: 1 });
+    seedLot(database, { id: "lot-b", micros: 9_000_000_000_000_000, expiresAt: NEVER, sequence: 2 });
+
+    await expect(readCreditBalance(database, WORKSPACE, NOW)).rejects.toThrow(/safe integer/);
+  });
+
+  test("the expiry sweep is bounded, idempotent, appends one entry per lot, and refreshes the projection", async () => {
     const database = db();
     seedLot(database, { id: "lot-old-1", micros: 10, expiresAt: "2026-12-01T00:00:00.000Z", sequence: 1 });
     seedLot(database, { id: "lot-old-2", micros: 20, expiresAt: "2026-12-02T00:00:00.000Z", sequence: 2 });
@@ -339,11 +419,16 @@ describe("balance, reservations, expiry and holds", () => {
     expect(remaining(database, "lot-old-2")).toBe(0);
     expect(remaining(database, "lot-live")).toBe(30);
     expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries WHERE kind = 'expire'")).toBe(2);
+
+    const projection = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(projection?.balanceMicros).toBe(30);
+    expect(projection?.updatedAt).toBe(AT);
+
     expect(await expireCreditLots(database, NOW)).toBe(0);
     expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(2);
   });
 
-  test("stale holds are released once and live or resolved holds are left alone", async () => {
+  test("stale holds are released once, live or resolved holds are left alone, and the projection follows", async () => {
     const database = db();
     seedHold(database, { executionToken: "hold-stale", amountMicros: 30, expiresAt: "2026-12-04T00:00:00.000Z" });
     seedHold(database, { executionToken: "hold-live", amountMicros: 30, expiresAt: "2026-12-06T00:00:00.000Z" });
@@ -363,6 +448,11 @@ describe("balance, reservations, expiry and holds", () => {
       { execution_token: "hold-live", status: "active", resolved_at: null },
       { execution_token: "hold-stale", status: "released", resolved_at: AT },
     ]);
+
+    const projection = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(projection?.reservedMicros).toBe(30);
+    expect(projection?.updatedAt).toBe(AT);
+
     expect(await releaseExpiredCreditHolds(database, NOW)).toBe(0);
   });
 });

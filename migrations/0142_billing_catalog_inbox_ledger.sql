@@ -216,6 +216,56 @@ BEGIN
   SELECT RAISE(ABORT, 'billing_credit_entries is append-only');
 END;
 
+-- A consumption is the one ledger insert that must move a lot balance, so the
+-- move lives here instead of in a writer: an `INSERT OR IGNORE` that hits the
+-- deterministic id or a partial unique index inserts nothing and therefore
+-- never fires this trigger, which is what makes a replayed consumption debit
+-- exactly once. The entry's `created_at` is minted by the inserting statement's
+-- own SQL clock, so the expiry comparison is the instant the row actually
+-- commits — never the caller's preparation-time read. FEFO is re-checked
+-- against the authoritative lot rows: a concurrent grant that sorts before the
+-- debited lot aborts the batch instead of being silently skipped. The column
+-- CHECKs (`remaining_micros >= 0` and `<= granted_micros`) are the overdraw and
+-- over-credit guards on the decrement itself.
+CREATE TRIGGER billing_credit_entries_consume
+AFTER INSERT ON billing_credit_entries
+-- A missing lot is the foreign key's refusal, not this trigger's: skipping the
+-- body lets the FK abort with its own diagnostic.
+WHEN NEW.kind = 'consume' AND NEW.lot_id IS NOT NULL
+ AND EXISTS (SELECT 1 FROM billing_credit_lots WHERE id = NEW.lot_id)
+BEGIN
+  SELECT RAISE(ABORT, 'billing consumption targets an expired Credit lot')
+   WHERE NOT EXISTS (
+     SELECT 1 FROM billing_credit_lots l
+      WHERE l.id = NEW.lot_id AND l.workspace_id = NEW.workspace_id
+        AND (l.expires_at IS NULL OR l.expires_at > NEW.created_at));
+
+  SELECT RAISE(ABORT, 'billing consumption skips an earlier FEFO Credit lot')
+   WHERE EXISTS (
+     SELECT 1
+       FROM billing_credit_lots l, billing_credit_lots cur
+      WHERE cur.id = NEW.lot_id
+        AND l.workspace_id = NEW.workspace_id
+        AND cur.workspace_id = NEW.workspace_id
+        AND l.id <> cur.id
+        AND l.remaining_micros > 0
+        AND (l.expires_at IS NULL OR l.expires_at > NEW.created_at)
+        AND (
+          (l.expires_at IS NULL) < (cur.expires_at IS NULL)
+          OR ((l.expires_at IS NULL) = 0 AND (cur.expires_at IS NULL) = 0
+              AND (l.expires_at < cur.expires_at
+                   OR (l.expires_at = cur.expires_at
+                       AND (l.sequence < cur.sequence
+                            OR (l.sequence = cur.sequence AND l.id < cur.id)))))
+          OR ((l.expires_at IS NULL) = 1 AND (cur.expires_at IS NULL) = 1
+              AND (l.sequence < cur.sequence
+                   OR (l.sequence = cur.sequence AND l.id < cur.id)))));
+
+  UPDATE billing_credit_lots
+     SET remaining_micros = remaining_micros + NEW.amount_micros
+   WHERE id = NEW.lot_id AND workspace_id = NEW.workspace_id;
+END;
+
 -- The only pre-start reservation: one review-execution authorization keyed by
 -- the durable `execution_token`, which is why the token is the primary key
 -- and a replay cannot open a second hold. `active` means unresolved and only

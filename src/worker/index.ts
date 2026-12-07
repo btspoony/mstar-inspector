@@ -1273,7 +1273,11 @@ export default {
       }
     }
     try {
-      await runSweep(db, { alertUrl: env.ALERT_WEBHOOK_URL, queue: env.REVIEW_QUEUE });
+      await runSweep(db, {
+        alertUrl: env.ALERT_WEBHOOK_URL,
+        queue: env.REVIEW_QUEUE,
+        mode: (env as Env).DEPLOYMENT_MODE === "saas" ? "saas" : "self-hosted",
+      });
     } catch (error) {
       defaultSweepLog.warn(
         {

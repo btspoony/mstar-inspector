@@ -2,25 +2,36 @@
  * Credit grants, the append-only ledger and FEFO allocation.
  *
  * The ledger and the lots are the authority; the projection is a read model.
- * Every amount is integer micro-Credits (1 Credit = 1_000_000) and every
- * mutation either appends entries or moves `billing_credit_lots.remaining_micros`
- * inside a statement whose guard is the balance it explains — never a
- * read-then-write with the decision taken outside SQL.
+ * Every amount is integer micro-Credits (1 Credit = 1_000_000). Ledger rows are
+ * append-only: a consumption moves its lot balance through the schema's AFTER
+ * INSERT trigger, never through a writer-side UPDATE, so a duplicate insert
+ * cannot debit twice and no balance changes without its entry.
  *
  * Spend order is FEFO: earliest non-NULL `expires_at` first, non-expiring lots
  * last, and the stable lot `sequence` breaks ties. A lot is spendable only when
- * it has not expired at `now` and still has a positive remainder, so an expired
- * lot can never be allocated even if its row still carries a balance.
+ * it has not expired at the instant the entry commits and still has a positive
+ * remainder, so an expired lot can never be allocated even if its row still
+ * carries a balance.
  */
 import type { CreditLot } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FREE_PLAN_ID } from "../dashboard/entitlement";
 import { ensureBillingCatalogSnapshot } from "./billing-catalog";
+import { billingProjectionStatement } from "./billing-projection";
 import { quotaMonth } from "./quota-store";
 import type { D1Like, D1StatementLike } from "./types";
 
 const LOT_COLUMNS = `id, workspace_id, source, granted_micros, remaining_micros,
   expires_at, sequence, catalog_version_id, source_ref, created_at`;
+
+/**
+ * The commit instant of a ledger row, minted by SQLite rather than bound by a
+ * caller: the consumption trigger compares expiry against exactly this value,
+ * so a stale preparation instant cannot outlive the time it was read at.
+ */
+const SQL_NOW = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
+
+const MAX_SAFE_MICROS = BigInt(Number.MAX_SAFE_INTEGER);
 
 type LotRow = {
   id: string;
@@ -48,6 +59,24 @@ function creditLot(row: LotRow): CreditLot {
     sourceRef: row.source_ref,
     createdAt: row.created_at,
   };
+}
+
+/**
+ * A stored aggregate as an exact integer. The SQL side casts SUM to TEXT, so a
+ * sum past 2^53 never arrives as a rounded `number` — it either parses exactly
+ * in BigInt or is refused by name.
+ */
+function exactMicros(value: string, label: string): number {
+  let micros: bigint;
+  try {
+    micros = BigInt(value);
+  } catch {
+    throw new Error(`credit balance ${label} '${value}' is not an exact integer`);
+  }
+  if (micros < 0n || micros > MAX_SAFE_MICROS) {
+    throw new Error(`credit balance ${label} ${value} is outside the safe integer micro-Credit domain`);
+  }
+  return Number(micros);
 }
 
 function stmt(db: Pick<D1Like, "prepare">, sql: string, ...binds: unknown[]): D1StatementLike {
@@ -90,7 +119,8 @@ function grantEntryStatement(
  * half-open end bound, so a replay returns the stored lot and appends no second
  * grant. Minting is refused for a workspace holding an active paid
  * subscription: paid allowance is the subscription period's grant, never also
- * a calendar-month Free lot.
+ * a calendar-month Free lot. The batch refreshes the projection, so the new
+ * balance is displayed without waiting for an unrelated event.
  */
 export async function ensureFreeCreditGrant(
   db: D1Like,
@@ -135,6 +165,7 @@ export async function ensureFreeCreditGrant(
       FREE_PLAN_ID,
     ),
     grantEntryStatement(db, lotId, workspaceId, at),
+    billingProjectionStatement(db, workspaceId, at),
   ]);
 
   const stored = await readLot(db, lotId);
@@ -152,7 +183,9 @@ export async function ensureFreeCreditGrant(
  * Spendable is the remainder of every lot not expired at `now`; reserved is the
  * sum of `active` holds — the only pre-start reservations. `availableMicros` is
  * the difference (never negative), which is what an authorization compares a
- * price against. One statement, so both halves answer from the same snapshot.
+ * price against. One statement, so both halves answer from the same snapshot;
+ * both are read as text and parsed exactly, so a sum past the safe-integer
+ * domain is refused instead of being returned rounded.
  */
 export async function readCreditBalance(
   db: D1Like,
@@ -163,16 +196,16 @@ export async function readCreditBalance(
   const row = await db
     .prepare(
       `SELECT
-         (SELECT COALESCE(SUM(remaining_micros), 0) FROM billing_credit_lots
+         (SELECT CAST(COALESCE(SUM(remaining_micros), 0) AS TEXT) FROM billing_credit_lots
            WHERE workspace_id = ?1 AND remaining_micros > 0
              AND (expires_at IS NULL OR expires_at > ?2)) AS spendable,
-         (SELECT COALESCE(SUM(amount_micros), 0) FROM billing_credit_holds
+         (SELECT CAST(COALESCE(SUM(amount_micros), 0) AS TEXT) FROM billing_credit_holds
            WHERE workspace_id = ?1 AND status = 'active') AS reserved`,
     )
     .bind(workspaceId, at)
-    .first<{ spendable: number; reserved: number }>();
-  const spendable = Number(row?.spendable ?? 0);
-  const reserved = Number(row?.reserved ?? 0);
+    .first<{ spendable: string; reserved: string }>();
+  const spendable = exactMicros(row?.spendable ?? "0", "spendable");
+  const reserved = exactMicros(row?.reserved ?? "0", "reserved");
   return { availableMicros: Math.max(0, spendable - reserved), reservedMicros: reserved };
 }
 
@@ -184,7 +217,7 @@ export type CreditDebitInput = {
   reviewId: string;
   seq: number;
   amountMicros: number;
-  /** RFC3339 instant the expiry comparison uses. */
+  /** RFC3339 instant the FEFO candidate read uses; commit time is the SQL clock. */
   now: string;
   catalogVersionId?: string | null;
 };
@@ -194,9 +227,8 @@ export type CreditDebitInput = {
  * can place them in the same `db.batch()` as its `usage_events` insert.
  *
  * `shortfallMicros` is what FEFO could not cover from the current read; the
- * final statement aborts the whole batch when the entries actually written do
- * not add up to the requested amount, which is the guard against a concurrent
- * spend moving a lot between the read and the batch.
+ * final statement aborts the whole batch when the entries actually inserted do
+ * not add up to the requested amount.
  */
 export type PreparedCreditDebit = {
   statements: D1StatementLike[];
@@ -223,12 +255,13 @@ async function fefoLots(db: D1Like, workspaceId: string, at: string): Promise<Fe
 /**
  * Compose the FEFO consumption for one execution.
  *
- * Per lot the pair is entry-then-balance: the entry is written only while the
- * lot still holds the remainder the FEFO read saw, and the balance moves only
- * while that same entry exists with the same amount. A concurrent spend moves
- * the remainder and both writes go inert; the trailing guard then aborts the
- * batch instead of charging a partial amount. A token that already has its
- * consumption entries composes nothing — that is the replay.
+ * One append-only `INSERT OR IGNORE` per lot, guarded on the remainder the FEFO
+ * read saw: the balance move and both authoritative checks (commit-time expiry,
+ * FEFO position among the live lots) belong to the schema trigger, which only
+ * runs when a row was actually inserted. A duplicate entry is ignored and
+ * therefore never debits, and a lot that changed after the read matches no row
+ * so the trailing guard aborts the batch instead of charging a partial amount.
+ * A token that already has its consumption entries composes nothing — replay.
  *
  * A zero amount allocates nothing and records one lot-less `consume` entry, so
  * a zero-rate BYOK review still has its ledger identity.
@@ -252,8 +285,8 @@ export async function creditDebitStatements(
     throw new Error(`credit debit needs a positive usage seq, got '${input.seq}'`);
   }
 
-  // A replay must not re-derive an allocation: the lots have already moved, so
-  // a second FEFO read would plan a second debit. The ledger is the evidence.
+  // The ledger is the replay evidence: a token that already consumed composes
+  // nothing, so a second preparation cannot plan a second debit.
   const charged = await db
     .prepare(
       `SELECT COALESCE(-SUM(amount_micros), 0) AS allocated FROM billing_credit_entries
@@ -273,21 +306,16 @@ export async function creditDebitStatements(
     statements.push(
       stmt(
         db,
-        `INSERT INTO billing_credit_entries (
+        `INSERT OR IGNORE INTO billing_credit_entries (
            id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
            execution_token, catalog_version_id, created_at
-         )
-         SELECT ?1, ?2, NULL, 'consume', 0, ?3, ?4, ?5, ?6, ?7
-          WHERE NOT EXISTS (
-            SELECT 1 FROM billing_credit_entries
-             WHERE workspace_id = ?2 AND execution_token = ?5 AND lot_id IS NULL)`,
+         ) VALUES (?1, ?2, NULL, 'consume', 0, ?3, ?4, ?5, ?6, ${SQL_NOW})`,
         `consume:${input.executionToken}`,
         input.workspaceId,
         input.reviewId,
         input.seq,
         input.executionToken,
         input.catalogVersionId ?? null,
-        at,
       ),
     );
   } else {
@@ -295,21 +323,18 @@ export async function creditDebitStatements(
     for (const lot of await fefoLots(db, input.workspaceId, at)) {
       if (remaining === 0) break;
       const take = Math.min(lot.remaining_micros, remaining);
-      const entryId = `consume:${input.executionToken}:${lot.id}`;
       statements.push(
         stmt(
           db,
-          `INSERT INTO billing_credit_entries (
+          `INSERT OR IGNORE INTO billing_credit_entries (
              id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
              execution_token, catalog_version_id, created_at
            )
-           SELECT ?1, ?2, ?3, 'consume', ?4, ?5, ?6, ?7, ?8, ?9
+           SELECT ?1, ?2, ?3, 'consume', ?4, ?5, ?6, ?7, ?8, ${SQL_NOW}
             WHERE EXISTS (
               SELECT 1 FROM billing_credit_lots
-               WHERE id = ?3 AND workspace_id = ?2 AND remaining_micros = ?10
-                 AND (expires_at IS NULL OR expires_at > ?9))
-              AND NOT EXISTS (SELECT 1 FROM billing_credit_entries WHERE id = ?1)`,
-          entryId,
+               WHERE id = ?3 AND workspace_id = ?2 AND remaining_micros = ?9)`,
+          `consume:${input.executionToken}:${lot.id}`,
           input.workspaceId,
           lot.id,
           -take,
@@ -317,24 +342,7 @@ export async function creditDebitStatements(
           input.seq,
           input.executionToken,
           input.catalogVersionId ?? null,
-          at,
           lot.remaining_micros,
-        ),
-        stmt(
-          db,
-          `UPDATE billing_credit_lots SET remaining_micros = ?2
-            WHERE id = ?1 AND workspace_id = ?3 AND remaining_micros = ?4
-              AND (expires_at IS NULL OR expires_at > ?5)
-              AND EXISTS (
-                SELECT 1 FROM billing_credit_entries
-                 WHERE id = ?6 AND amount_micros = ?7 AND kind = 'consume')`,
-          lot.id,
-          lot.remaining_micros - take,
-          input.workspaceId,
-          lot.remaining_micros,
-          at,
-          entryId,
-          -take,
         ),
       );
       allocated += take;
@@ -353,8 +361,8 @@ export async function creditDebitStatements(
          id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
          execution_token, created_at
        )
-       SELECT ?1, ?2, NULL, 'consume', NULL, ?3, ?4, ?5, ?6
-        WHERE ?7 <> (
+       SELECT ?1, ?2, NULL, 'consume', NULL, ?3, ?4, ?5, ${SQL_NOW}
+        WHERE ?6 <> (
           SELECT COALESCE(-SUM(amount_micros), 0) FROM billing_credit_entries
            WHERE workspace_id = ?2 AND execution_token = ?5 AND kind = 'consume')`,
       `consume-guard:${input.executionToken}`,
@@ -362,7 +370,6 @@ export async function creditDebitStatements(
       input.reviewId,
       input.seq,
       input.executionToken,
-      at,
       amount,
     ),
   );
@@ -416,7 +423,8 @@ function expireLotStatements(
  * Each lot gets an `expire` entry for exactly the remainder it held and a
  * balance write guarded on that same remainder, so a second run appends
  * nothing. `now` is the caller's instant (`toISOString`, UTC) — never local
- * time; a lot expires at the month or period it was granted for.
+ * time. Every affected workspace's projection is refreshed in the same batch,
+ * so the shrunk balance is displayed without waiting for an event.
  */
 export async function expireCreditLots(
   db: D1Like,
@@ -439,13 +447,18 @@ export async function expireCreditLots(
   if (rows.results.length === 0) return 0;
 
   const statements: D1StatementLike[] = [];
+  const workspaces = new Set<string>();
   for (const lot of rows.results) {
     statements.push(...expireLotStatements(db, lot.workspace_id, lot, at));
+    workspaces.add(lot.workspace_id);
+  }
+  for (const workspaceId of workspaces) {
+    statements.push(billingProjectionStatement(db, workspaceId, at));
   }
   const results = await db.batch(statements);
   let expired = 0;
-  for (let index = 1; index < results.length; index += 2) {
-    expired += results[index]!.meta.changes;
+  for (let index = 1; index < rows.results.length * 2; index += 2) {
+    expired += results[index]?.meta.changes ?? 0;
   }
   return expired;
 }
@@ -453,7 +466,8 @@ export async function expireCreditLots(
 /**
  * Release up to `limit` stale `active` holds whose `expires_at` has passed and
  * return how many were released. Releasing is a status flip (no ledger row), so
- * the reservation simply stops subtracting and a replay changes nothing.
+ * the reservation simply stops subtracting and a replay changes nothing. The
+ * affected projections are refreshed in the same batch.
  */
 export async function releaseExpiredCreditHolds(
   db: D1Like,
@@ -461,16 +475,32 @@ export async function releaseExpiredCreditHolds(
   limit = 100,
 ): Promise<number> {
   const at = now.toISOString();
-  const result = await db
+  const rows = await db
     .prepare(
-      `UPDATE billing_credit_holds SET status = 'released', resolved_at = ?1
-        WHERE execution_token IN (
-          SELECT execution_token FROM billing_credit_holds
-           WHERE status = 'active' AND expires_at <= ?1
-           ORDER BY expires_at, execution_token
-           LIMIT ?2)`,
+      `SELECT execution_token, workspace_id FROM billing_credit_holds
+        WHERE status = 'active' AND expires_at <= ?1
+        ORDER BY expires_at, execution_token
+        LIMIT ?2`,
     )
     .bind(at, limit)
-    .run();
-  return result.meta.changes;
+    .all<{ execution_token: string; workspace_id: string }>();
+  if (rows.results.length === 0) return 0;
+
+  const statements: D1StatementLike[] = [
+    db
+      .prepare(
+        `UPDATE billing_credit_holds SET status = 'released', resolved_at = ?1
+          WHERE status = 'active' AND expires_at <= ?1 AND execution_token IN (
+            SELECT execution_token FROM billing_credit_holds
+             WHERE status = 'active' AND expires_at <= ?1
+             ORDER BY expires_at, execution_token
+             LIMIT ?2)`,
+      )
+      .bind(at, limit),
+  ];
+  for (const workspaceId of new Set(rows.results.map((row) => row.workspace_id))) {
+    statements.push(billingProjectionStatement(db, workspaceId, at));
+  }
+  const results = await db.batch(statements);
+  return results[0]?.meta.changes ?? 0;
 }
