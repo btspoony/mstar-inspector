@@ -402,7 +402,7 @@ export const enAdmin = {
       fieldByokRate: "BYOK rate",
       byokRateHint:
         "A decimal from 0 to 0.15 with at most four decimal places — the share of a level weight a review on the workspace's own key is priced at.",
-      byokRatePrecision: "At most four decimal places: 0.0001 is the smallest rate a version can store.",
+      byokRatePrecision: "At most four decimal places: 0.0001 is the smallest positive rate a version can store.",
       byokRateDomain: "Enter a decimal from 0 to 0.15.",
       fieldMonthlyRp: "Monthly RP · {plan}",
       monthlyRpHint: "Leave blank for no monthly limit.",

@@ -291,14 +291,22 @@ describe("console quota versions page", () => {
     const surface = await mount((request) =>
       request.url.endsWith("/quota-versions/preview") ? previewEcho(request) : json(DATA),
     );
-    for (const typed of ["0.05000", ".05"]) {
+    // A distinct expected rate per iteration: re-reading the first request
+    // would then fail, so this loop cannot pass on a stale match.
+    for (const [typed, bps] of [
+      ["0.05000", 500],
+      [".05", 500],
+      ["0.10000", 1000],
+    ] as const) {
       await surface.type("#quota-byok-rate", typed);
       expect(rateError(surface)).toBeNull();
       await surface.click(previewButton(surface));
-      const preview = surface.sent.find((request) =>
-        request.url.endsWith("/quota-versions/preview"),
-      );
-      expect(preview?.body).toMatchObject({ byokRateBps: 500 });
+      // The newest preview request, not the first one sent: each iteration must
+      // read the request it just sent.
+      const preview = surface.sent
+        .filter((request) => request.url.endsWith("/quota-versions/preview"))
+        .at(-1);
+      expect(preview?.body).toMatchObject({ byokRateBps: bps });
     }
     await surface.close();
   });

@@ -388,7 +388,7 @@ export const zhCNAdmin: AdminDictionary = {
       fieldByokRate: "BYOK 费率",
       byokRateHint:
         "0 到 0.15 之间的小数，最多四位——工作区自有密钥上的审查按级别权重乘以该比例计价。",
-      byokRatePrecision: "最多四位小数：0.0001 是版本能存储的最小费率。",
+      byokRatePrecision: "最多四位小数：0.0001 是版本能存储的最小正费率。",
       byokRateDomain: "请输入 0 到 0.15 之间的小数。",
       fieldMonthlyRp: "每月 RP · {plan}",
       monthlyRpHint: "留空表示不设月度上限。",
