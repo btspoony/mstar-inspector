@@ -106,6 +106,8 @@ export const enAdmin = {
         lifecyclePublicationLaneMaxRequests: "Lifecycle publication lane requests",
         lifecycleSelectLimit: "Lifecycle rows per selection",
         lifecycleMaxAttempts: "Lifecycle maximum attempts",
+        lifecycleTriggerMaxAttempts: "Explicit-retry attempts per publication",
+        lifecycleTriggerCooldownMs: "Explicit-retry cooldown (ms)",
         checkMaxRequests: "Check requests per run",
         checkRunBudgetMs: "Check run budget (ms)",
         checkPerRequestMs: "Check request timeout (ms)",

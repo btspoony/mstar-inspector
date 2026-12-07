@@ -992,6 +992,31 @@ describe("reconciler settings snapshot", () => {
     db.raw.close();
   });
 
+  test("explicit-retry bounds round-trip, degrade on stored out-of-range rows, and default when absent", async () => {
+    const db = createMigratedTestD1();
+    expect(await getReconcileSettings(db)).toMatchObject({
+      values: { lifecycleTriggerMaxAttempts: 2, lifecycleTriggerCooldownMs: 300_000 },
+      issue: null,
+    });
+    const values = { ...RECONCILE_DEFAULTS, lifecycleTriggerMaxAttempts: 1, lifecycleTriggerCooldownMs: 60_000 };
+    await setReconcileSettings(db, values, "operator");
+    expect(await getReconcileSettings(db)).toEqual({ values, issue: null });
+    for (const [field, invalid] of [
+      ["lifecycleTriggerMaxAttempts", 0],
+      ["lifecycleTriggerCooldownMs", 59_999],
+    ] as const) {
+      await expect(setReconcileSettings(db, { ...values, [field]: invalid }, "operator"))
+        .rejects.toMatchObject({ reason: "invalid_value" });
+    }
+    for (const [field, stored] of [["lifecycleTriggerMaxAttempts", "11"], ["lifecycleTriggerCooldownMs", "1"]] as const) {
+      const key = RECONCILE_RULES[field].key;
+      db.raw.prepare("UPDATE review_runtime_settings SET value=? WHERE key=?").run(stored, key);
+      expect(await getReconcileSettings(db)).toMatchObject({ values: RECONCILE_DEFAULTS, issue: { kind: "invalid_rows", keys: [key] } });
+      db.raw.prepare("UPDATE review_runtime_settings SET value=? WHERE key=?").run(String(values[field]), key);
+    }
+    db.raw.close();
+  });
+
   test("absent rows use unchanged defaults and valid overrides round-trip", async () => {
     const db = createMigratedTestD1();
     expect(await getReconcileSettings(db)).toEqual({ values: RECONCILE_DEFAULTS, issue: null });

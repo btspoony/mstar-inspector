@@ -1374,24 +1374,39 @@ function lifecycleApplyBatch(
  * outcomes and an unarmed row are never selected by the override.
  */
 export async function listPublicationRecovery(db: D1Like, nowMs: number, limit: number, maxAttempts: number): Promise<PublicationRow[]> {
-  const rows = await db
-    .prepare(
-      `SELECT * FROM review_publications
-       WHERE recovery_state = 'pending'
-         AND (attempts < ?
-              OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
-                  AND trigger_attempts < trigger_max_attempts)
-              OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
-                  AND trigger_attempts >= trigger_max_attempts)
-              OR (phase = 'confirmed' AND proof_json IS NOT NULL))
-         AND (next_attempt_ms IS NULL OR next_attempt_ms <= ?)
-         AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
-       ORDER BY COALESCE(next_attempt_ms, created_ms), id
-       LIMIT ?`,
-    )
-    .bind(maxAttempts, nowMs, nowMs, limit)
-    .all<ReviewPublicationRow>();
-  return rows.results.map(publicationRowOf);
+  const statement = (freshOnly: boolean) =>
+    db
+      .prepare(
+        `SELECT * FROM review_publications
+         WHERE recovery_state = 'pending'
+           -- Terminal outcomes are never recovered by the primary batch: a
+           -- reset recovery_state must not resurrect them (§8.4).
+           AND phase NOT IN ('failed','superseded','applied')
+           AND line_unresolvable_ms IS NULL
+           AND (attempts < ?
+                OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
+                    AND trigger_attempts < trigger_max_attempts)
+                OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
+                    AND trigger_attempts >= trigger_max_attempts)
+                OR (phase = 'confirmed' AND proof_json IS NOT NULL))
+           AND (next_attempt_ms IS NULL OR next_attempt_ms <= ?)
+           AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
+           ${freshOnly ? "AND attempts = 0" : ""}
+         ORDER BY CASE WHEN phase = 'confirmed' AND proof_json IS NOT NULL THEN 0
+                       WHEN recovery_action IN ('discovering','ready-to-send','sending','applying') THEN 1
+                       ELSE 2 END,
+                  COALESCE(next_attempt_ms, created_ms), id
+         LIMIT ?`,
+      )
+      .bind(maxAttempts, nowMs, nowMs, freshOnly ? 1 : limit)
+      .all<ReviewPublicationRow>();
+  const selected = (await statement(false)).results.map(publicationRowOf);
+  if (limit < 2) return selected;
+  // Reserve one slot for never-attempted due work when the batch is larger
+  // than one, so a set of old deferred rows cannot refill every pass.
+  const fresh = (await statement(true)).results[0];
+  if (fresh === undefined || selected.some((row) => row.id === fresh.id)) return selected;
+  return [...selected.slice(0, limit - 1), publicationRowOf(fresh)];
 }
 
 /**

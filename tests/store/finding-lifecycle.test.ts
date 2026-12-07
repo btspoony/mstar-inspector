@@ -1481,7 +1481,8 @@ describe("definitive pre-send failure is a durable phase (spec §7.7, P67-QC-010
     expect(row.recovery_state).toBe("pending");
 
     const selected = await listPublicationRecovery(db, 10_000, 10, RECONCILE_DEFAULTS.lifecycleMaxAttempts);
-    expect(selected.map((r) => r.phase)).toEqual(["failed"]);
+    // A terminal phase is never primary-batch work, even with recovery_state reset.
+    expect(selected).toEqual([]);
   });
 
   test("a post-attempt unknown is NOT marked failed — the two states stay distinct", async () => {

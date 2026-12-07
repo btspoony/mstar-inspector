@@ -1,5 +1,10 @@
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
-import { RECONCILE_REQUEST_ESTIMATES, type ReconcileValues } from "../contracts/reconcile-settings";
+import {
+  PUBLICATION_SCAN_RESERVED_PAGES,
+  RECONCILE_REQUEST_ESTIMATES,
+  publicationScanReservationRequests,
+  type ReconcileValues,
+} from "../contracts/reconcile-settings";
 import type { ScheduledEnv } from "./env";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import type { D1Like, D1StatementLike } from "../store/types";
@@ -496,7 +501,10 @@ async function reconcilePublications(
       continue;
     }
     const scope = row.payload.scope;
-    if (!canSpend(budget, now(), 1, true)) continue;
+    // Reservation, not one request: a discovery claim spends an attempt, so
+    // the whole absence walk plus its stability re-pass must fit first. A row
+    // that does not fit is skipped unclaimed and spends nothing (§8.1).
+    if (!canSpend(budget, now(), publicationScanReservationRequests(PUBLICATION_SCAN_RESERVED_PAGES), true)) continue;
     const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
     if (row.phase === "prepared") {
