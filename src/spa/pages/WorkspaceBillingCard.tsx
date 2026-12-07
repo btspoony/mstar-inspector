@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button, FlowSection, StatusBadge, type StatusTone } from "@design-system";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { fetchJson, postJson } from "../api";
+import { ErrorState } from "../components/state/ErrorState";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { apiBase } from "../workspace-base";
 import {
@@ -13,7 +14,7 @@ import {
   type BillingLotRow,
   type BillingRead,
 } from "./data";
-import { LoadFailedNotice, LoadingNotice, NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
+import { LoadingNotice, NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
 
 /** The two commands the card can send; each keeps one intent key across retries. */
 type BillingAction = "portal" | "cancel";
@@ -76,6 +77,9 @@ export function WorkspaceBillingCard({
     // Self-hosted deployments have no billing surface, so this card starts no read.
     if (deploymentMode === "self-hosted") return;
     let live = true;
+    // A retry starts a fresh read: drop the previous failure so the card shows
+    // the loading face instead of keeping the stale error until it resolves.
+    setFailed(false);
     fetchJson(`${apiBase()}/api/billing`).then(
       (data) => {
         if (!live) return;
@@ -206,7 +210,13 @@ export function WorkspaceBillingCard({
   return (
     <FlowSection title={t(locale, "workspace.billingHeading")} subtitle={read?.plan.name}>
       {failed ? (
-        <LoadFailedNotice locale={locale} />
+        <div className="flex flex-col gap-4">
+          {/* The command outcome survives a read fault: the notice states what
+              the server accepted, which this failed read neither changed nor
+              disproved. Retrying re-reads only — never resends that command. */}
+          <NoticeRegion notice={notice} />
+          <ErrorState locale={locale} onRetry={() => setAttempt((previous) => previous + 1)} />
+        </div>
       ) : read === null || subscription === null ? (
         <LoadingNotice locale={locale} />
       ) : (

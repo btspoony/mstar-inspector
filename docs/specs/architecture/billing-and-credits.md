@@ -87,7 +87,9 @@ The paid tenant has one `workspace_subscriptions` row. Canonical events are its 
 - **Full refund.** Requires the live `subscriptionRef` and `current_period_start`. It sets terminal `status = 'refunded'` immediately and expires every unused subscription lot with an `expire` entry per lot; consumed entries remain historical. A refund for another subscription or another period changes nothing.
 - **Partial refund.** Uses the incoming cumulative amount as the state: `deltaCents = cumulativeAmountCents - refunded_cents`. A delta at or below zero is `ignored_stale`, so an earlier cumulative arriving late does not revoke twice. Otherwise it revokes `ceil(unusedSubscriptionMicros × deltaCents ÷ (periodPriceCents - refundedBeforeCents))`, capped at the current unused subscription Credits, records the new cumulative amount and appends `revoke` entries keyed by the delivery (`revoke:<len(source)>:<source>:<len(sourceEventId)>:<sourceEventId>:<lotId>`), so a later delivery of the same business refund id writes its own row instead of reusing an earlier one. Both components are length-framed because a canonical source event id may itself contain `:`; the id and the ownership recount are built from one helper, so no delivery's rows can be counted for another. The allocation is computed from the preparation read but fenced at the write. A first fence re-asserts the subscription reference, the exact period and the cumulative predecessor the arithmetic was derived from, so a renewal (including one a scheduled activation lands) or an earlier refund that commits in between aborts the batch instead of applying the money to a successor period. A closing fence proves this delivery's OWN revocation rows total exactly the prepared amount (their ids carry the transport identity) and that the cumulative reached the event's value, so a concurrent debit, expiry or competing refund — even one that leaves the balance at the anticipated value — cannot stand in for the revocation this batch had to write and aborts it. Either way the refund is never recorded as applied without the corresponding revocation and stays retryable. The pinned period price is required; a missing price refuses the event. Partial refunds touch only `subscription` lots, never `comp` or `top_up` lots.
 
-Every transition, its derived grant or revocation entries and the inbox row commit in one `db.batch()`; an operator event's audit row joins the same batch. The projection refresh joins that batch. A configuration fault that cannot build the batch writes nothing.
+Every paid transition, its derived grant or revocation entries and the inbox row commit in one `db.batch()`; an operator event's audit row joins the same batch. The projection refresh joins that batch. A configuration fault that cannot build the batch writes nothing.
+
+Not every financial write is a canonical event, and the inbox is not their universal receipt. These writers carry the canonical `billing_events` receipt: `subscription.started`, `subscription.renewed`, `subscription.canceled`, `subscription.past_due`, `subscription.recovered`, `subscription.expired`, `subscription.refunded`, `credit.comp_granted` and `operator.plan_override`, plus the `subscription.expired` event workspace retirement writes. These carry local ledger/usage evidence only, because no event type models them: the UTC-month Free grant (a `billing_credit_lots` row plus its `grant` entry, minted once per workspace-month), the review debit (its `consume` entry, its `usage_events` row and its hold finalization in one batch), and the sweep's lot expiry and stale-hold release (one `expire` entry per lot or a `status` flip). Their replay safety comes from the lot id, the deterministic entry id, the partial unique indexes and the guarded zeroing rather than from a transport identity.
 
 ### Pricing
 
@@ -119,7 +121,7 @@ The final charge places the hold finalization, the FEFO ledger consumption and t
 
 - Order is FEFO: earliest non-null `expires_at`, then stable lot `sequence`, then `id`; non-expiring lots sort last.
 - A consumption is one multi-row INSERT with deterministic ids `consume:<executionToken>:<lotId>`. The lot plan travels as one JSON parameter expanded by `json_each`, so a valid debit is not limited by D1's bind-variable count.
-- An `AFTER INSERT` trigger on `billing_credit_entries` owns the balance mutation, the commit-time expiry check, the authoritative FEFO check, and the projection refresh. Only an inserted row causes an effect, so a duplicate insert cannot debit twice, and no balance moves without its entry.
+- An `AFTER INSERT` trigger on `billing_credit_entries` owns the balance mutation, the expiry check, the authoritative FEFO check, and the projection refresh. Both checks compare against the inserted row's own SQL `created_at` — the statement's insertion instant, never a caller's preparation-time read and never the batch's commit instant. Only an inserted row causes an effect, so a duplicate insert cannot debit twice, and no balance moves without its entry.
 - A zero-amount consumption records one lot-less `consume` entry with `lot_id = NULL`; it still carries the execution identity. Partial unique indexes make one grant, one expiry and one consumption per execution replay-safe.
 - The trailing total-allocation guard aborts the batch when the inserted rows do not add up to the requested amount. No writer updates a lot for a consumption.
 - The sweep expires up to 100 unused lots per run with an `expire` entry per lot and a guarded zeroing, and releases up to 50 stale `active` holds by status flip. The entry and the zeroing require the same current-deadline and balance facts, so a period-end correction that wins the race leaves neither behind; a correction after a completed expiry changes only the date and never restores expired Credits. Re-running either is a no-op; both are SaaS-only.
@@ -166,7 +168,8 @@ The tenant SPA card reads only `GET /api/billing`, parses it strictly (rejecting
 |---|---|---|
 | Preflight | insufficient Credits | terminal `quota` failure before the sandbox; no container starts |
 | Preflight | entitlement, unconfigured billing period, unpriceable terms, unreadable billing state | terminal `entitlement` failure before the sandbox |
-| Final SaaS settlement | refused or unproven debit | terminal `entitlement` failure; the hold is surrendered unless it was consumed |
+| Final SaaS settlement | refused debit: insufficient Credits | terminal `quota` failure; the hold is surrendered unless it was consumed |
+| Final SaaS settlement | refused debit: entitlement, unprovable price, unreadable billing state or unproven write | terminal `entitlement` failure; the hold is surrendered unless it was consumed |
 | Prepare retry | retryable transient prepare fault | the hold is retained so the same-token retry reuses it |
 | Non-credit charge (self-hosted, operator `unlimited`) | metering fault | logged; the review continues and one `usage` failure row records the lost charge |
 | Tenant read / command | self-hosted | 404 before any billing read |
@@ -178,9 +181,11 @@ The tenant SPA card reads only `GET /api/billing`, parses it strictly (rejecting
 | Event intake | body over `BILLING_EVENT_BODY_LIMIT` | 413 |
 | Event intake | malformed JSON or rejected envelope | 400 `invalid_body` / `rejected` with `code` and `field` |
 | Event intake | conflicting duplicate | 409 `conflict` |
-| Event intake | storage fault | 500 `billing_unavailable` |
-| Event intake | canonical event the store cannot apply | 500 with `{ outcome: "refused" }` |
+| Event intake | storage fault | 500 `billing_unavailable`; one `ops_billing_event_intake_failed` warn carries `failure_class: "storage_fault"`, the delivery's source and source event id, and a redacted bounded detail |
+| Event intake | canonical event the store cannot apply | 500 with `{ outcome: "refused" }`; the same warn carries `failure_class: "store_refused"` with no store reason (it can name the tenant) |
 | Sweep | lot expiry, hold release or deferred-event reconciliation fails | logged; sibling lanes continue and the next tick retries |
+
+No intake answer, and no intake log line, carries the request body, the request signature, a payload field or a secret. The generic HTTP answer is the sender's contract; the warn is the operator's correlation. Scheduled reconciliation and the sweep keep their own `ops_billing_*` events.
 
 The financial split is structural: `InsufficientCreditsError` and `BillingAuthorizationError` map to the `quota` and `entitlement` stages, and the non-blocking `usage` catch is reachable only on a call that carries no Credit authorization. A financial refusal is never degraded to "review continues".
 

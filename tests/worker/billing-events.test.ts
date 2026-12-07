@@ -284,6 +284,56 @@ describe("replay, conflict and stale semantics match the store", () => {
     expect(response.status).toBe(500);
     expect(await response.json()).toEqual({ outcome: "refused" });
   });
+
+  test("a refused delivery emits one sanitized diagnostic and no payload", async () => {
+    const lines: Array<Record<string, unknown>> = [];
+    const original = console.warn;
+    console.warn = (record: unknown) => void lines.push(record as Record<string, unknown>);
+    try {
+      const response = await signedPost(JSON.stringify(event({ workspaceId: "no-such-workspace" })), {
+        env: saasEnv(db()),
+      });
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ outcome: "refused" });
+    } finally {
+      console.warn = original;
+    }
+
+    const intake = lines.filter((line) => line.event === "ops_billing_event_intake_failed");
+    expect(intake).toHaveLength(1);
+    const [line] = intake;
+    expect(line!.failure_class).toBe("store_refused");
+    expect(line!.source).toBe("gateway");
+    expect(line!.source_event_id).toBe("evt-1");
+    // The refusal's own reason names the tenant; the log carries the class.
+    expect("detail" in line!).toBe(false);
+    expect(JSON.stringify(line)).not.toContain("no-such-workspace");
+  });
+
+  test("a storage fault logs the class and no internal detail", async () => {
+    const broken = {
+      prepare: () => {
+        throw new Error("D1_ERROR: no such table: billing_events");
+      },
+      batch: async () => {
+        throw new Error("D1_ERROR: no such table: billing_events");
+      },
+    } as unknown as TestD1;
+    const lines: Array<Record<string, unknown>> = [];
+    const original = console.warn;
+    console.warn = (record: unknown) => void lines.push(record as Record<string, unknown>);
+    let response: Response;
+    try {
+      response = await signedPost(JSON.stringify(event()), { env: saasEnv(broken) });
+    } finally {
+      console.warn = original;
+    }
+    expect(response!.status).toBe(500);
+    expect(await response!.json()).toEqual({ error: "billing_unavailable" });
+    const [line] = lines.filter((entry) => entry.event === "ops_billing_event_intake_failed");
+    expect(line!.failure_class).toBe("storage_fault");
+    expect(line!.detail).toBe("D1_ERROR: no such table: billing_events");
+  });
 });
 
 describe("route mounting", () => {

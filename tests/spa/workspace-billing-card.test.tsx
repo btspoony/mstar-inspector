@@ -184,6 +184,53 @@ describe("workspace billing card", () => {
     }
   });
 
+  test("a failed first read retries in place without leaving the card", async () => {
+    let attempt = 0;
+    const card = await mountCard({
+      respond: () => {
+        attempt += 1;
+        return attempt === 1 ? json({ error: "boom" }, 500) : json(BILLING);
+      },
+      deploymentMode: "saas",
+    });
+    try {
+      expect(card.text()).toContain(t("en", "common.loadFailed"));
+      expect(card.button(t("en", "common.retry"))).toBeDefined();
+      await card.click(t("en", "common.retry"));
+      expect(card.text()).toContain(t("en", "workspace.billingHeading"));
+      expect(card.text()).toContain("12.50 Credits");
+      expect(card.calls.filter((call) => call.method === "POST")).toHaveLength(0);
+    } finally {
+      await card.close();
+    }
+  });
+
+  test("a read failure after an accepted command keeps its notice and retries only the read", async () => {
+    let reads = 0;
+    const card = await mountCard({
+      respond: (call) => {
+        if (call.method === "POST") return json({ commandId: "cmd" });
+        reads += 1;
+        // The command's re-read fails; the retry is the next GET.
+        return reads === 2 ? json({ error: "boom" }, 500) : json(BILLING);
+      },
+      deploymentMode: "saas",
+    });
+    try {
+      await card.click(t("en", "workspace.billingCancel"));
+      expect(card.text()).toContain(t("en", "common.loadFailed"));
+      // The server accepted the command, so that answer survives the fault.
+      expect(card.text()).toContain(t("en", "workspace.billingCommandSent"));
+      await card.click(t("en", "common.retry"));
+      expect(card.text()).not.toContain(t("en", "common.loadFailed"));
+      expect(card.text()).toContain(t("en", "workspace.billingStatusActive"));
+      // One command only: the retry re-read the state, it did not resend.
+      expect(card.calls.filter((call) => call.method === "POST")).toHaveLength(1);
+    } finally {
+      await card.close();
+    }
+  });
+
   test("an empty workspace reads as zero Credits with explicit empty lists", async () => {
     const card = await mountCard({
       respond: () =>

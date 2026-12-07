@@ -11,6 +11,8 @@
 import { Hono } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
 import { applyBillingEvent, type BillingEventOutcome } from "../store/billing-events";
+import { writeWorkerLog } from "../observability/workers-log";
+import { redactSecrets } from "../pipeline/redact";
 import { billingGatewayConfig, verifyBillingRequest } from "./billing-gateway";
 
 /** Body cap for one canonical event; larger deliveries are refused unread. */
@@ -62,6 +64,34 @@ function bodyOf(outcome: BillingEventOutcome): Record<string, unknown> {
     case "refused":
       return { outcome: "refused" };
   }
+}
+
+/**
+ * The sanitized diagnostic for one refused delivery: a closed failure class,
+ * the delivery's identity for correlation, and a redacted bounded reason. The
+ * request body, the signature and any payload field never reach this line, and
+ * the HTTP answer stays generic.
+ */
+function intakeFailure(
+  failureClass: "storage_fault" | "store_refused",
+  event: unknown,
+  detail?: string,
+): void {
+  const fields: Record<string, unknown> = {
+    event: "ops_billing_event_intake_failed",
+    failure_class: failureClass,
+  };
+  if (typeof event === "object" && event !== null) {
+    const envelope = event as Record<string, unknown>;
+    if (typeof envelope.source === "string" && envelope.source !== "") {
+      fields.source = envelope.source.slice(0, 32);
+    }
+    if (typeof envelope.sourceEventId === "string" && envelope.sourceEventId !== "") {
+      fields.source_event_id = redactSecrets(envelope.sourceEventId).slice(0, 120);
+    }
+  }
+  if (detail !== undefined) fields.detail = redactSecrets(detail).slice(0, 240);
+  writeWorkerLog("warn", fields, "billing event intake refused the delivery");
 }
 
 /** Read the body without buffering past the cap; null means "too large". */
@@ -132,9 +162,16 @@ billingApp.post("/api/billing/events", async (c) => {
     // the caller a choice of internal source. `system` and `operator` have
     // their own writers and their own authority.
     outcome = await applyBillingEvent(db, { event, allowedSource: "gateway" });
-  } catch {
+  } catch (err) {
     // A storage fault is retryable by the sender; no internal detail escapes.
+    intakeFailure("storage_fault", event, err instanceof Error ? err.message : String(err));
     return c.json({ error: "billing_unavailable" }, 500);
+  }
+  if (outcome.kind === "refused") {
+    // The store named a configuration or tenant fault. Its reason can name the
+    // workspace, so only the class and the delivery identity are logged; the
+    // HTTP answer stays the generic refusal.
+    intakeFailure("store_refused", event);
   }
   return c.json(bodyOf(outcome), statusOf(outcome));
 });
