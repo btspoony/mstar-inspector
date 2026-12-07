@@ -36,13 +36,19 @@ function wholeNumber(raw: string): number | null {
 /**
  * The rate the operator types is a decimal fraction of the level weight; the
  * wire carries basis points. The digits convert without floating point, so
- * `0.05` is exactly 500, and a fifth decimal is refused rather than rounded.
+ * `0.05`, `.05` and `0.05000` are exactly 500 — a trailing zero is the same
+ * rate. A fifth SIGNIFICANT decimal cannot be stored, so it is reported as
+ * such instead of being rounded away, and `domain` covers everything else.
  */
-function basisPoints(raw: string): number | null {
-  const match = /^(\d+)(?:\.(\d{1,4}))?$/.exec(raw.trim().replace(/^\./, "0."));
-  if (match === null) return null;
-  const bps = Number(match[1]) * 10_000 + Number((match[2] ?? "").padEnd(4, "0"));
-  return isByokRateBps(bps) ? bps : null;
+function parseRate(raw: string): { bps: number } | { problem: "precision" | "domain" } {
+  const text = raw.trim();
+  const match = /^(\d*)(?:\.(\d*))?$/.exec(text.startsWith(".") ? `0${text}` : text);
+  const fraction = (match?.[2] ?? "").replace(/0+$/, "");
+  if (match === null || !/\d/.test(text) || fraction.length > 4) {
+    return { problem: fraction.length > 4 ? "precision" : "domain" };
+  }
+  const bps = Number(match[1] || 0) * 10_000 + Number(fraction.padEnd(4, "0"));
+  return isByokRateBps(bps) ? { bps } : { problem: "domain" };
 }
 
 /** Basis points back to the decimal the operator reads and types. */
@@ -88,8 +94,8 @@ function candidateOf(drafts: Drafts, data: QuotaVersionsData): QuotaCandidate | 
   const rpPerCredit = wholeNumber(drafts.rpPerCredit);
   if (quick === null || standard === null || deep === null) return null;
   if (rpPerCredit === null) return null;
-  const byokRateBps = basisPoints(drafts.byokRate);
-  if (byokRateBps === null) return null;
+  const rate = parseRate(drafts.byokRate);
+  if (!("bps" in rate)) return null;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(drafts.effectiveFrom)) return null;
   const monthlyRp: Record<string, number | null> = {};
   for (const plan of data.plans) {
@@ -106,7 +112,7 @@ function candidateOf(drafts: Drafts, data: QuotaVersionsData): QuotaCandidate | 
     effectiveFrom: drafts.effectiveFrom,
     base: { quick, default: standard, deep },
     rpPerCredit,
-    byokRateBps,
+    byokRateBps: rate.bps,
     monthlyRp,
   };
 }
@@ -280,6 +286,18 @@ function CreateQuotaVersionForm({
 
   const patch = (change: Partial<Drafts>) => setDrafts((previous) => ({ ...previous, ...change }));
   const candidate = candidateOf(drafts, data);
+  const rate = parseRate(drafts.byokRate);
+  // A blank field is incomplete, not wrong: only a value the operator actually
+  // typed gets a rejection sentence.
+  const rateError =
+    drafts.byokRate.trim().length === 0 || "bps" in rate
+      ? null
+      : t(
+          locale,
+          rate.problem === "precision"
+            ? "admin.quotaVersions.byokRatePrecision"
+            : "admin.quotaVersions.byokRateDomain",
+        );
   const fingerprint = candidate === null ? null : JSON.stringify(candidate);
   const fresh = preview !== null && fingerprint !== null && preview.fingerprint === fingerprint;
 
@@ -339,26 +357,51 @@ function CreateQuotaVersionForm({
     label: string,
     value: string,
     onChange: (next: string) => void,
-    extra?: { hint?: string; inputMode?: "numeric"; required?: boolean },
-  ) => (
-    <div className="flex flex-col gap-1.5" key={id}>
-      <label className="text-sm font-medium" htmlFor={id}>
-        {label}
-      </label>
-      <Input
-        id={id}
-        className="w-32"
-        autoComplete="off"
-        required={extra?.required ?? true}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        {...(extra?.inputMode === "numeric" ? { type: "number", min: 1, step: 1 } : {})}
-      />
-      {extra?.hint === undefined ? null : (
-        <p className="text-xs text-muted-foreground">{extra.hint}</p>
-      )}
-    </div>
-  );
+    extra?: {
+      hint?: string;
+      error?: string | null;
+      inputMode?: "numeric";
+      required?: boolean;
+    },
+  ) => {
+    // The same association the runtime form uses: the hint and a rejection are
+    // described-by that input, and a rejection marks it invalid.
+    const describedBy =
+      [
+        extra?.hint === undefined ? null : `${id}-hint`,
+        extra?.error === undefined || extra.error === null ? null : `${id}-error`,
+      ]
+        .filter((part): part is string => part !== null)
+        .join(" ") || undefined;
+    return (
+      <div className="flex flex-col gap-1.5" key={id}>
+        <label className="text-sm font-medium" htmlFor={id}>
+          {label}
+        </label>
+        <Input
+          id={id}
+          className="w-32"
+          autoComplete="off"
+          required={extra?.required ?? true}
+          value={value}
+          aria-invalid={extra?.error ? true : undefined}
+          aria-describedby={describedBy}
+          onChange={(event) => onChange(event.target.value)}
+          {...(extra?.inputMode === "numeric" ? { type: "number", min: 1, step: 1 } : {})}
+        />
+        {extra?.hint === undefined ? null : (
+          <p className="text-xs text-muted-foreground" id={`${id}-hint`}>
+            {extra.hint}
+          </p>
+        )}
+        {extra?.error === undefined || extra.error === null ? null : (
+          <p className="text-xs text-destructive" id={`${id}-error`}>
+            {extra.error}
+          </p>
+        )}
+      </div>
+    );
+  };
 
   return (
     <SectionCard tier="secondary">
@@ -416,7 +459,7 @@ function CreateQuotaVersionForm({
             {field("quota-base-standard", t(locale, "admin.quotaVersions.fieldBaseStandard"), drafts.standard, (next) => patch({ standard: next }), { inputMode: "numeric" })}
             {field("quota-base-deep", t(locale, "admin.quotaVersions.fieldBaseDeep"), drafts.deep, (next) => patch({ deep: next }), { inputMode: "numeric" })}
             {field("quota-rp-per-credit", t(locale, "admin.quotaVersions.fieldRpPerCredit"), drafts.rpPerCredit, (next) => patch({ rpPerCredit: next }), { inputMode: "numeric" })}
-            {field("quota-byok-rate", t(locale, "admin.quotaVersions.fieldByokRate"), drafts.byokRate, (next) => patch({ byokRate: next }), { hint: t(locale, "admin.quotaVersions.byokRateHint") })}
+            {field("quota-byok-rate", t(locale, "admin.quotaVersions.fieldByokRate"), drafts.byokRate, (next) => patch({ byokRate: next }), { hint: t(locale, "admin.quotaVersions.byokRateHint"), error: rateError })}
           </div>
           <div className="flex flex-wrap items-end gap-3">
             {data.plans.map((plan) =>

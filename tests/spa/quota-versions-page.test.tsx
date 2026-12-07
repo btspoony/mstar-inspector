@@ -100,8 +100,24 @@ const IMPACT = { count: 2, total: 12, startsOn: "2026-12-01", byokRateBps: 500 }
 const publishButton = (surface: Surface): DomElement | null =>
   surface.container.querySelector('button[type="submit"]');
 
-const rateValue = (surface: Surface): string | undefined =>
-  (surface.container.querySelector("#quota-byok-rate") as unknown as { value: string } | null)?.value;
+const rateValue = (surface: Surface): string | null => {
+  const input = surface.container.querySelector("#quota-byok-rate");
+  return input instanceof surface.win.HTMLInputElement ? input.value : null;
+};
+
+const rateError = (surface: Surface): string | null =>
+  surface.container.querySelector("#quota-byok-rate-error")?.textContent ?? null;
+
+// The preview answers with the rate it was asked about. A fixed echo would let a
+// console that dropped or converted the rate publish numbers computed for
+// another rate, which the server then refuses — the mock must expose that.
+const previewEcho = (request: Sent) => {
+  const body = request.body;
+  if (body === null || typeof body !== "object" || !("byokRateBps" in body)) {
+    throw new Error("the console previewed without a byokRateBps");
+  }
+  return json({ ...IMPACT, byokRateBps: body.byokRateBps });
+};
 
 // The preview action is the only button reading "Check impact"; the version
 // rows' expand toggles are `<button type="button">` too, so a bare type
@@ -235,25 +251,89 @@ describe("console quota versions page", () => {
     await surface.close();
   });
 
-  test("the rate travels as basis points: 0 and 0.15 are the two ends of the domain", async () => {
+  test("the boundary rates publish, each echoed at the rate it was previewed with", async () => {
     for (const [typed, bps] of [
+      ["0.05", 500],
       ["0", 0],
-      [".05", 500],
       ["0.15", 1500],
     ] as const) {
-      const surface = await mount((request) =>
-        request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
-      );
+      const surface = await mount((request) => {
+        if (request.url.endsWith("/quota-versions/preview")) return previewEcho(request);
+        if (request.method === "POST" && request.url.endsWith("/quota-versions")) {
+          return json({ version: 2, startsOn: "2026-12-01" }, 201);
+        }
+        return json(DATA);
+      });
       await surface.type("#quota-byok-rate", typed);
+      expect(rateError(surface)).toBeNull();
       await surface.click(previewButton(surface));
 
       const preview = surface.sent.find((request) =>
         request.url.endsWith("/quota-versions/preview"),
       );
       expect(preview?.body).toMatchObject({ byokRateBps: bps });
-      expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
+
+      await surface.click(publishButton(surface));
+
+      const publish = surface.sent.find(
+        (request) => request.method === "POST" && request.url.endsWith("/quota-versions"),
+      );
+      expect(publish?.body).toMatchObject({
+        byokRateBps: bps,
+        impact: { ...IMPACT, byokRateBps: bps },
+      });
+      expect(surface.text()).toContain(t("en", "admin.quotaVersions.published", { version: 2 }));
       await surface.close();
     }
+  });
+
+  test("a trailing zero is the same rate", async () => {
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? previewEcho(request) : json(DATA),
+    );
+    for (const typed of ["0.05000", ".05"]) {
+      await surface.type("#quota-byok-rate", typed);
+      expect(rateError(surface)).toBeNull();
+      await surface.click(previewButton(surface));
+      const preview = surface.sent.find((request) =>
+        request.url.endsWith("/quota-versions/preview"),
+      );
+      expect(preview?.body).toMatchObject({ byokRateBps: 500 });
+    }
+    await surface.close();
+  });
+
+  test("a fifth significant decimal is refused in words, not only by a disabled button", async () => {
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? previewEcho(request) : json(DATA),
+    );
+    const input = surface.container.querySelector("#quota-byok-rate");
+
+    // The hint is described-by the input before anything is typed.
+    expect(input?.getAttribute("aria-describedby")).toBe("quota-byok-rate-hint");
+    expect(input?.getAttribute("aria-invalid")).toBeNull();
+    expect(surface.container.querySelector("#quota-byok-rate-hint")?.textContent).toBe(
+      t("en", "admin.quotaVersions.byokRateHint"),
+    );
+
+    await surface.type("#quota-byok-rate", "0.00015");
+
+    expect(rateError(surface)).toBe(t("en", "admin.quotaVersions.byokRatePrecision"));
+    expect(input?.getAttribute("aria-invalid")).toBe("true");
+    expect(input?.getAttribute("aria-describedby")).toBe(
+      "quota-byok-rate-hint quota-byok-rate-error",
+    );
+    expect(previewButton(surface)?.hasAttribute("disabled")).toBe(true);
+    await surface.close();
+  });
+
+  test("a rate past 0.15 says which range it missed", async () => {
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? previewEcho(request) : json(DATA),
+    );
+    await surface.type("#quota-byok-rate", "0.151");
+    expect(rateError(surface)).toBe(t("en", "admin.quotaVersions.byokRateDomain"));
+    await surface.close();
   });
 
   test("a rate above 0.15 cannot be previewed or published", async () => {

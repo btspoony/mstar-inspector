@@ -541,6 +541,8 @@ describe("admin quota BYOK rate copy", () => {
       expect(t(locale, "admin.quotaVersions.detailsByokRate", { rate: "0.05" })).toContain("0.05");
       const hint = t(locale, "admin.quotaVersions.byokRateHint");
       expect(hint).toContain("0.15");
+      // The smallest storable rate is the precision the console promises.
+      expect(t(locale, "admin.quotaVersions.byokRatePrecision")).toContain("0.0001");
     }
   });
 });
