@@ -14,6 +14,7 @@ import {
   captureLineComments,
   claimDegradedTarget,
   claimPublication,
+  claimPublicationRecovery,
   deferPublicationRecovery,
   deferResolutionRecovery,
   getPublicationCreatedMs,
@@ -23,6 +24,7 @@ import {
   listResolutionRecovery,
   listSuspendedLifecycleApps,
   LIFECYCLE_BACKOFF_MS,
+  markPublicationAdoptionCandidate,
   markPublicationFailed,
   markPublicationLocalError,
   markPublicationUnknown,
@@ -44,6 +46,7 @@ import {
   type Lease,
   type PublicationRow,
 } from "../store/finding-lifecycle";
+import type { PublicationObservation } from "../pipeline/publication-observation";
 import { createSecretbox } from "../dashboard/secretbox";
 import { createReviewCommenter, PreparedSendRejected, PublicationAuthorityUnavailable, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
 import { sha256Hex } from "../pipeline/review-threads";
@@ -82,8 +85,15 @@ const HOLDER = "lifecycle-reconcile";
  */
 export type ReconcileReviewer = Pick<
   ReviewCommenter,
-  "planReviewUpsert" | "postPreparedReview" | "postPreparedDegraded" | "postLineComments" | "recoverLineComments" | "listDiscussion"
+  | "planReviewUpsert"
+  | "postPreparedReview"
+  | "postPreparedDegraded"
+  | "postLineComments"
+  | "recoverLineComments"
+  | "listDiscussion"
 > & {
+  /** Exact observation is the ONLY discovery authority (recovery §5.3). */
+  observePublication: NonNullable<ReviewCommenter["observePublication"]>;
   resolveFindingThread: NonNullable<ReviewCommenter["resolveFindingThread"]>;
 };
 
@@ -96,6 +106,9 @@ export type ReviewerResolution =
       reviewer: ReconcileReviewer;
       paused: boolean;
       botLogin: string;
+      /** Numeric App id proven by the live identity probe; the observer's
+       *  exact-provenance predicate needs it. */
+      githubAppId: number;
     }
   | {
       kind: "unavailable";
@@ -197,6 +210,7 @@ export const productionReviewerFactory: ReviewerFactory = async ({ db, env, appI
       kind: "ok",
       paused: row.review_enabled === 0,
       botLogin: `${identity.slug}[bot]`,
+      githubAppId: identity.githubAppId,
       reviewer: {
         planReviewUpsert: (input) => commenter.planReviewUpsert(input),
         postPreparedReview: (input) => commenter.postPreparedReview(input),
@@ -204,6 +218,7 @@ export const productionReviewerFactory: ReviewerFactory = async ({ db, env, appI
         postLineComments: (input) => commenter.postLineComments(input),
         recoverLineComments: (input) => commenter.recoverLineComments(input),
         listDiscussion: (input) => commenter.listDiscussion(input),
+        observePublication: (input) => commenter.observePublication!(input),
         resolveFindingThread,
       },
     };
@@ -510,7 +525,7 @@ async function reconcilePublications(
     if (row.phase === "prepared") {
       await sendPreparedPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue);
     } else {
-      await discoverUncertainPublication(db, now, budget, resolved, row, summary, waitUntil, queue);
+      await discoverUncertainPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue);
     }
   }
 }
@@ -921,67 +936,111 @@ async function sendPreparedPublication(
   }
 }
 
+/**
+ * Exact discovery for an uncertain publication (recovery architecture §5
+ * step 3 / §6). The action is claimed through the recovery fence, then the
+ * durable payload identity is observed in full. Only one exact hit is
+ * adoptable: it records the adoption candidate and the proof, then reuses the
+ * existing idempotent apply. Anything else defers and sends nothing — this
+ * slice never authorizes a republish.
+ */
 async function discoverUncertainPublication(
   db: D1Like,
   now: () => number,
   budget: RunBudget,
   resolved: Extract<ReviewerResolution, { kind: "ok" }>,
   row: PublicationRow,
+  log: ReconcileLog,
   summary: LifecycleReconcileSummary,
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,
   queue: DiagnosticQueue,
 ): Promise<void> {
   const scope = row.payload.scope;
   if (!canSpend(budget, now(), DISCOVERY_REQUESTS, true)) return;
-  const lease = await claimPublication(db, row.id, HOLDER, now(), row.phase);
-  if (lease === null) return;
+  const claim = await claimPublicationRecovery(db, { publicationId: row.id, holder: HOLDER, nowMs: now() });
+  if (claim === null) return;
+  const lease = claim.lease;
+  let observation: PublicationObservation;
   try {
-    const discussion = await resolved.reviewer.listDiscussion({
+    observation = await resolved.reviewer.observePublication({
       installationId: scope.installationId,
       owner: scope.owner,
       repo: scope.repo,
       prNumber: scope.prNumber,
-      threads: [],
-      includeOwnPublications: true,
-    });
-    const hit = discussion.items.find(
-      (item) => item.source === "issue" && item.ownAuthor === true && item.body === row.payload.body,
-    );
-    if (hit === undefined) {
-      await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "read-only discovery found no exact publication match", summary, true);
-      return;
-    }
-    const commentId = Number(hit.id);
-    if (!Number.isSafeInteger(commentId) || commentId <= 0) {
-      await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "discovered publication carries an unusable comment id", summary, true);
-      return;
-    }
-    const recorded = await recordPublicationProof(db, row.id, lease, {
+      githubAppId: resolved.githubAppId,
       publicationId: row.id,
-      scope,
       headSha: row.payload.headSha,
       kind: row.payload.kind,
       round: row.payload.round,
-      commentId,
+      targetCommentId: row.payload.targetCommentId,
+      body: row.payload.body,
       bodySha256: row.payload.bodySha256,
-      confirmedMs: now(),
+      deadlineMs: budget.deadline,
     });
-    if (!recorded) {
-      await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "proof persistence rejected the discovered publication", summary, true);
-      return;
-    }
-    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "sent");
-    const at = now();
-    const tail = await settlementTailStatements(db, row, at);
-    const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
-    if (applied) {
-      summary.applied += 1;
-      return;
-    }
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "post-proof apply did not complete", summary, false);
   } catch (error) {
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, error instanceof Error ? error.message : String(error), summary, true);
+    // A read failure proves nothing about the remote effect: stay unconfirmed.
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      `observation failed: ${error instanceof Error ? error.message : String(error)}`,
+      summary, true,
+    );
+    return;
   }
+  if (observation.kind !== "found") {
+    const detail =
+      observation.kind === "absent" ? "absent" : `${observation.kind}:${observation.reason}`;
+    log.info(
+      { event: "ops_lifecycle_publication_unconfirmed", detail: `publication=${row.id} observation=${detail}` },
+      "exact discovery did not find this publication — no send, row stays unconfirmable",
+    );
+    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovery_deferred", detail);
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      `exact discovery found no adoptable publication (${detail})`,
+      summary, true,
+    );
+    return;
+  }
+  const candidate = await markPublicationAdoptionCandidate(db, row.id, lease, now());
+  if (!candidate) {
+    // The lease/action moved after the observation: that result is stale and
+    // must not be converted into proof by this holder.
+    summary.errors += 1;
+    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "claim_moved");
+    return;
+  }
+  const recorded = await recordPublicationProof(db, row.id, lease, {
+    publicationId: row.id,
+    scope,
+    headSha: row.payload.headSha,
+    kind: row.payload.kind,
+    round: row.payload.round,
+    commentId: observation.commentId,
+    bodySha256: row.payload.bodySha256,
+    confirmedMs: now(),
+  });
+  if (!recorded) {
+    // Remote fact is found, local proof is not: rediscover next pass, never resend.
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings.lifecycleMaxAttempts, row, lease,
+      "proof persistence rejected the discovered publication",
+      summary, true,
+    );
+    return;
+  }
+  log.info(
+    { event: "ops_lifecycle_publication_adopted", detail: `publication=${row.id} comment=${observation.commentId}` },
+    "exact publication adopted without mutation",
+  );
+  emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovered");
+  const at = now();
+  const tail = await settlementTailStatements(db, row, at);
+  const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
+  if (applied) {
+    summary.applied += 1;
+    return;
+  }
+  await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "post-proof apply did not complete", summary, false);
 }
 
 async function settleFailedPublicationAttempt(

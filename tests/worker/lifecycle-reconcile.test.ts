@@ -37,7 +37,7 @@ import {
   threadDigestOf,
   type GraphqlOctokit,
 } from "../../src/pipeline/review-threads";
-import { listDiscussionWithOctokit } from "../../src/pipeline/discussion-context";
+import type { PublicationObservation, PublicationObservationEvidence } from "../../src/pipeline/publication-observation";
 import {
   reconcileReviewLifecycle,
   type LifecycleReconcileDeps,
@@ -371,12 +371,13 @@ function verifiedFor(associationId: string, findingRowId: string): VerifiedResol
 
 function okResolution(
   overrides: Partial<ReconcileReviewer> = {},
-  opts: { paused?: boolean; botLogin?: string } = {},
+  opts: { paused?: boolean; botLogin?: string; githubAppId?: number } = {},
 ): Extract<ReviewerResolution, { kind: "ok" }> {
   return {
     kind: "ok",
     paused: opts.paused ?? false,
     botLogin: opts.botLogin ?? "reconcile-bot[bot]",
+    githubAppId: opts.githubAppId ?? 1001,
     reviewer: {
       planReviewUpsert: async () => {
         throw new Error("planReviewUpsert not expected");
@@ -396,6 +397,9 @@ function okResolution(
       listDiscussion: async () => {
         throw new Error("listDiscussion not expected");
       },
+      observePublication: async () => {
+        throw new Error("observePublication not expected");
+      },
       resolveFindingThread: async () => {
         throw new Error("resolveFindingThread not expected");
       },
@@ -406,7 +410,7 @@ function okResolution(
 
 function okReviewer(
   overrides: Partial<ReconcileReviewer> = {},
-  opts: { paused?: boolean; routed?: string[]; botLogin?: string } = {},
+  opts: { paused?: boolean; routed?: string[]; botLogin?: string; githubAppId?: number } = {},
 ): NonNullable<LifecycleReconcileDeps["reviewer"]> {
   return async ({ appId, installationId }) => {
     opts.routed?.push(`${appId}:${installationId}`);
@@ -2709,198 +2713,289 @@ describe("budget refusal inside a claimed send (spec §7.11.1, P67-QC-018)", () 
   });
 });
 
-function issueOnlyDiscussion(author: string, body: string, ownAuthor = true) {
+/** One observation evidence record for a fake exact observer. */
+function observationEvidence(overrides: Partial<PublicationObservationEvidence> = {}): PublicationObservationEvidence {
   return {
-    listDiscussion: async () => ({
-      items: [
-        {
-          source: "issue" as const,
-          associationId: null,
-          id: "51",
-          author,
-          ownAuthor,
-          createdAt: "2026-01-01T00:00:00Z",
-          updatedAt: "2026-01-01T00:00:00Z",
-          body,
-        },
-      ],
-      issueCoverage: "complete" as const,
-      issueModelCoverage: "complete" as const,
-      issueDigest: "issue-digest",
-      capturedMs: T0,
-      threads: [],
-    }),
+    publicationId: "pub-1",
+    scope: { owner: SCOPE.owner, repo: SCOPE.repo, prNumber: SCOPE.prNumber },
+    observedAtMs: T0,
+    app: { githubAppId: 1001, appLogin: "acme-inspector[bot]" },
+    coverage: "complete",
+    pagesRead: 2,
+    commentsRead: 3,
+    finalPageStable: true,
+    headSha: SHA,
+    target: { commentId: null, state: "not-applicable" },
+    exactCandidateIds: [],
+    exactCandidateProvenance: null,
+    conflicts: [],
+    bodySha256: "b".repeat(64),
+    ...overrides,
   };
 }
 
-describe("uncertain-publication discovery ownership (spec §7.5/§7.7, P67-QC-011)", () => {
-  test("discovery matches ONLY this App's authenticated authorship, never a generic [bot] suffix", async () => {
+function observingReactor(
+  result: PublicationObservation,
+  opts: { botLogin?: string; githubAppId?: number } = {},
+): Partial<ReconcileReviewer> {
+  return {
+    observePublication: async () => result,
+    ...(opts.botLogin === undefined && opts.githubAppId === undefined ? {} : {}),
+  };
+}
+
+function observing(
+  result: PublicationObservation,
+  opts: { botLogin?: string; githubAppId?: number } = {},
+): NonNullable<LifecycleReconcileDeps["reviewer"]> {
+  return okReviewer(observingReactor(result), opts);
+}
+
+/** An uncertain row: staged, then moved to `sending` by a lost response. */
+async function seedUncertain(db: TestD1, body = "degraded body"): Promise<void> {
+  await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body }), 120_000);
+  db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+}
+
+describe("uncertain-publication exact discovery (recovery §5.3/§6)", () => {
+  test("one exact observation is adopted, proved and applied without any send", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
-    const body = "degraded body";
+    // The fake's send verbs throw, so any publish attempt would fail the test.
     const summary = await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(
+      reviewer: observing(
+        { kind: "found", commentId: 8002, evidence: observationEvidence() },
+        { botLogin: "acme-inspector[bot]" },
+      ),
+    });
+
+    expect(summary.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    const row = db.raw
+      .query(`SELECT proof_json, recovery_action FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string; recovery_action: string };
+    expect((JSON.parse(row.proof_json) as PublicationProof).commentId).toBe(8002);
+    expect(row.recovery_action).toBe("adopted");
+  });
+
+  test("a wrong-App / conflict observation is never adopted and sends nothing", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: observing(
         {
-          listDiscussion: async () => ({
-            items: [
-              {
-                source: "issue",
-                associationId: null,
-                id: "51",
-                author: "other-app[bot]",
-                ownAuthor: false,
-                createdAt: "2026-01-01T00:00:00Z",
-                updatedAt: "2026-01-01T00:00:00Z",
-                body,
-              },
-            ],
-            issueCoverage: "complete",
-            issueModelCoverage: "complete",
-            issueDigest: "issue-digest",
-            capturedMs: T0,
-            threads: [],
+          kind: "conflict",
+          reason: "foreign-app",
+          evidence: observationEvidence({
+            conflicts: [{ commentId: 8002, reason: "foreign-app" }],
           }),
         },
         { botLogin: "acme-inspector[bot]" },
       ),
     });
 
-    expect(pubRow(db, "pub-1").phase).toBe("unknown");
     expect(summary.applied).toBe(0);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
     const unproven = db.raw
       .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
       .get() as { proof_json: string | null };
     expect(unproven.proof_json).toBeNull();
-
-    await reconcile(db, {
-      now: () => T0 + 600_000,
-      reviewer: okReviewer(issueOnlyDiscussion("acme-inspector", body), { botLogin: "acme-inspector[bot]" }),
-    });
-    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
   });
 
-  test("a HUMAN login equal to the App slug never proves authorship, even with the exact body", async () => {
+  test("an ambiguous observation sends nothing and stays unconfirmable", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
-    const body = "degraded body";
     const summary = await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(issueOnlyDiscussion("acme-inspector", body, false), {
-        botLogin: "acme-inspector[bot]",
+      reviewer: observing({
+        kind: "ambiguous",
+        reason: "duplicate-exact",
+        evidence: observationEvidence({ exactCandidateIds: [8001, 8002] }),
       }),
     });
 
-    expect(pubRow(db, "pub-1").phase).toBe("unknown");
-    expect(pubRow(db, "pub-1").attempts).toBe(2);
     expect(summary.applied).toBe(0);
-    expect(summary.unknown).toBe(1);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
     const unproven = db.raw
       .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
       .get() as { proof_json: string | null };
     expect(unproven.proof_json).toBeNull();
   });
 
-  test("the REST-shaped `<slug>[bot]` login is the same identity and still applies", async () => {
+  test("an incomplete observation never certifies absence and sends nothing", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
-    await reconcile(db, {
+    const summary = await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(issueOnlyDiscussion("acme-inspector[bot]", "degraded body"), {
-        botLogin: "acme-inspector[bot]",
+      reviewer: observing({
+        kind: "incomplete",
+        reason: "page-limit",
+        evidence: observationEvidence({ coverage: "incomplete", finalPageStable: false }),
       }),
     });
-    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+
+    expect(summary.applied).toBe(0);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
   });
-});
 
-
-function captureBackedDiscussion(
-  comments: Array<{ commentId: number; body: string; own: boolean }>,
-): NonNullable<Parameters<typeof okReviewer>[0]>["listDiscussion"] {
-  const octokit = {
-    graphql: async () => ({
-      repository: {
-        pullRequest: {
-          headRefOid: SHA,
-          comments: {
-            totalCount: comments.length,
-            pageInfo: { hasPreviousPage: false, startCursor: null },
-            nodes: comments.map((c) => ({
-              id: `i-${c.commentId}`,
-              fullDatabaseId: String(c.commentId),
-              body: c.body,
-              createdAt: "2026-01-01T00:00:00Z",
-              updatedAt: "2026-01-01T00:00:00Z",
-              author: { __typename: c.own ? "Bot" : "User", login: c.own ? "acme-inspector" : "mallory" },
-              viewerDidAuthor: c.own,
-            })),
-          },
-        },
+  test("a failed proof write leaves the row unconfirmed and the next pass adopts it", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+    let proofWrites = 0;
+    const inner = serializedBatches(db);
+    const failingProofDb: D1Like = {
+      prepare(query: string) {
+        if (query.includes("SET phase = 'confirmed'")) {
+          proofWrites += 1;
+          const statement = inner.prepare(query);
+          return {
+            bind: (...binds: unknown[]) =>
+              proofWrites === 1 ? ({ run: async () => ({ results: [], meta: { changes: 0 } }) } as never) : statement.bind(...binds),
+            first: () => statement.first(),
+            all: () => statement.all(),
+            run: () => statement.run(),
+          } as never;
+        }
+        return inner.prepare(query);
       },
-    }),
-  } as unknown as GraphqlOctokit;
-  return (input) => listDiscussionWithOctokit(octokit, input);
-}
+      batch: (statements) => inner.batch(statements),
+    };
 
-describe("uncertain-publication discovery through the real capture", () => {
-  const preparedBody = "<!-- mstar-inspector:review-degraded:v1 round=1 -->\n\na degraded body";
+    const first = await reconcileReviewLifecycle(
+      { ...asEnv(db), DB: failingProofDb as unknown as ScheduledEnv["DB"] },
+      {
+        log: SILENT_LOG,
+        now: () => T0,
+        reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+      },
+    );
 
-  test("an App-authored comment carrying the prepared body proves the publication (no backoff)", async () => {
+    expect(first.applied).toBe(0);
+    expect(proofWrites).toBe(1);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
+    const unproven = db.raw
+      .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string | null };
+    expect(unproven.proof_json).toBeNull();
+
+    const second = await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+    });
+    expect(second.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+  });
+
+  test("observation is issued under the claimed action with the stored payload identity", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body: preparedBody }), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
+    let seen: unknown;
 
-    const summary = await reconcile(db, {
+    await reconcile(db, {
       now: () => T0,
       reviewer: okReviewer(
         {
-          listDiscussion: captureBackedDiscussion([
-            { commentId: 8001, body: "a human comment", own: false },
-            { commentId: 8002, body: preparedBody, own: true },
-          ]),
+          observePublication: async (input) => {
+            seen = input;
+            return { kind: "found", commentId: 8002, evidence: observationEvidence() };
+          },
         },
-        { botLogin: "acme-inspector[bot]" },
+        { githubAppId: 1001 },
       ),
     });
 
-    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done", last_error: null });
-    expect(summary.applied).toBe(1);
-    expect(summary.unknown).toBe(0);
+    expect(seen).toMatchObject({
+      publicationId: "pub-1",
+      githubAppId: 1001,
+      headSha: SHA,
+      kind: "degraded",
+      round: 1,
+      targetCommentId: null,
+      body: "degraded body",
+      bodySha256: "c".repeat(64),
+      owner: SCOPE.owner,
+      repo: SCOPE.repo,
+      prNumber: SCOPE.prNumber,
+    });
+    const row = db.raw
+      .query(`SELECT lease_epoch, recovery_action, action_success FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { lease_epoch: number; recovery_action: string; action_success: string | null };
+    // The observation ran under a real recovery claim (a new action generation),
+    // and the terminal action is the adoption the proof justified.
+    expect(row.lease_epoch).toBe(1);
+    expect(row.recovery_action).toBe("adopted");
   });
 
-  test("a HUMAN comment carrying the identical body proves nothing and still settles as a miss", async () => {
+  test("a crash between adoption proof and apply converges on the next pass with no observation", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body: preparedBody }), 120_000);
+    await seedPrepared(db, "pub-1", reviewPayload(SCOPE), 120_000);
     db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
 
-    const summary = await reconcile(db, {
+    const first = await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(
-        { listDiscussion: captureBackedDiscussion([{ commentId: 8003, body: preparedBody, own: false }]) },
-        { botLogin: "acme-inspector[bot]" },
-      ),
+      reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+    });
+    expect(first.applied).toBe(1);
+
+    // Rewind to the post-proof / pre-apply window the crash would leave.
+    db.raw
+      .prepare(
+        `UPDATE review_publications SET phase = 'confirmed', recovery_state = 'pending',
+           applied_ms = NULL, holder = NULL, lease_until_ms = ? WHERE id = 'pub-1'`,
+      )
+      .run(T0 - 1);
+    db.raw.prepare("DELETE FROM reviews").run();
+    db.raw.prepare("DELETE FROM review_findings").run();
+
+    let observed = 0;
+    const second = await reconcile(db, {
+      now: () => T0 + 1_000,
+      reviewer: okReviewer({
+        observePublication: async () => {
+          observed += 1;
+          throw new Error("a confirmed row needs no observation");
+        },
+      }),
     });
 
-    expect(pubRow(db, "pub-1").phase).toBe("unknown");
-    expect(pubRow(db, "pub-1").attempts).toBe(2);
-    expect(summary.applied).toBe(0);
-    expect(summary.unknown).toBe(1);
-    const unproven = db.raw
-      .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
-      .get() as { proof_json: string | null };
-    expect(unproven.proof_json).toBeNull();
+    expect(observed).toBe(0);
+    expect(second.applied).toBe(1);
+    const reviews = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
+    expect(reviews.n).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+  });
+
+  test("adoption writes no review, no finding, no usage and calls no model", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+    });
+
+    const reviews = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
+    const findings = db.raw.query("SELECT COUNT(*) AS n FROM review_findings").get() as { n: number };
+    const usage = db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get() as { n: number };
+    const tokenUsage = db.raw.query("SELECT COUNT(*) AS n FROM review_token_usage").get() as { n: number };
+    expect(reviews.n).toBe(0);
+    expect(findings.n).toBe(0);
+    expect(usage.n).toBe(0);
+    expect(tokenUsage.n).toBe(0);
   });
 });
 
@@ -3107,7 +3202,9 @@ describe("runtime lifecycle selection", () => {
     const result = await reconcile(db, { now: () => T0 });
     expect(result.examined).toBe(1);
     expect(reads).toBe(1);
-    expect(pubRow(db, "runtime-0").phase).toBe("confirmed");
+    // A confirmed row carrying proof is applyable regardless of the automatic
+    // attempt cap: apply must never be starved (§8.1, Task 2 selection).
+    expect(pubRow(db, "runtime-0").phase).toBe("applied");
     db.raw.close();
   });
 });
@@ -3183,29 +3280,24 @@ describe("publication reconciliation facts are durable events", () => {
     ]);
   });
 
-  test("a discovered publication is one sent fact on the publication lane", async () => {
+  test("an adopted publication is one adopted fact on the publication lane", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
-    const preparedBody = "<!-- mstar-inspector:review-degraded:v1 round=1 -->\n\na degraded body";
-    await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body: preparedBody }), 120_000);
-    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    await seedUncertain(db);
 
+    const pending: Promise<unknown>[] = [];
     await reconcile(db, {
       now: () => T0,
-      reviewer: okReviewer(
-        {
-          listDiscussion: captureBackedDiscussion([
-            { commentId: 8001, body: "a human comment", own: false },
-            { commentId: 8002, body: preparedBody, own: true },
-          ]),
-        },
+      waitUntil: (promise) => void pending.push(promise),
+      reviewer: observing(
+        { kind: "found", commentId: 8002, evidence: observationEvidence() },
         { botLogin: "acme-inspector[bot]" },
       ),
     });
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await Promise.all(pending);
 
     expect(publicationFactsOf(db).map((fact) => [fact.lane, fact.outcome])).toEqual([
-      ["publication", "sent"],
+      ["publication", "discovered"],
     ]);
   });
 });

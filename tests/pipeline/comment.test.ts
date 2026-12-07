@@ -36,6 +36,7 @@ import {
 } from "../../src/pipeline/comment";
 import { FINDING_BODY_MAX, type ReviewFinding, type ReviewOutput } from "../../src/review/schema";
 import { testAppPem } from "../helpers/rsa-key";
+import { sha256Hex } from "../../src/pipeline/review-threads";
 
 function finding(mergeClass: ReviewFinding["mergeClass"], title: string): ReviewFinding {
   return {
@@ -2221,6 +2222,85 @@ describe("createReviewCommenter — bounded transport seam + live App identity (
     );
 
     expect(await commenter.getAppIdentity!()).toBeNull();
+  });
+
+  test("observePublication walks the complete REST comments and re-reads the PR head", async () => {
+    const head = "0123456789abcdef0123456789abcdef01234567";
+    const body = [
+      "<!-- mstar-inspector:review:v1 round=2 -->",
+      "",
+      "Review body.",
+      "",
+      buildPublicationMarker({ publicationId: "pub-1", headSha: head, kind: "review" }),
+    ].join("\n");
+    const urls: string[] = [];
+    const impl: CommenterFetch = async (input) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.endsWith("/app")) {
+        return new Response(JSON.stringify({ id: 1001, slug: "acme-inspector" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/access_tokens")) {
+        return new Response(
+          JSON.stringify({
+            token: "ghs_test",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+            repositories: [{ id: 1, name: "widgets" }],
+            permissions: { contents: "write", metadata: "read", pull_requests: "write", issues: "write" },
+            repository_selection: "selected",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/issues/42/comments")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 77,
+              body,
+              user: { login: "acme-inspector[bot]", type: "Bot" },
+              performed_via_github_app: { id: 1001 },
+            },
+          ]),
+          // One page, no Link header: the provider says the walk ended here.
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/pulls/42")) {
+        return new Response(JSON.stringify({ head: { sha: head } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected request ${url}`);
+    };
+    severGlobalFetch();
+    const commenter = createReviewCommenter({ ...ENV, PRIVATE_KEY: await testAppPem() }, { fetchImpl: impl });
+
+    const observation = await commenter.observePublication!({
+      installationId: 123,
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 42,
+      githubAppId: 1001,
+      publicationId: "pub-1",
+      headSha: head,
+      kind: "review",
+      round: 2,
+      targetCommentId: null,
+      body,
+      bodySha256: await sha256Hex(body),
+    });
+
+    expect(observation.kind).toBe("found");
+    if (observation.kind !== "found") throw new Error(`expected an exact hit, got ${observation.kind}`);
+    expect(observation.commentId).toBe(77);
+    expect(observation.evidence.exactCandidateProvenance).toBe("app-id");
+    expect(observation.evidence.headSha).toBe(head);
+    expect(urls.some((url) => url.includes("/pulls/42"))).toBe(true);
   });
 
   test("without the seam the instance still uses the runtime global fetch (consumer default unchanged)", async () => {
