@@ -15,7 +15,7 @@ import { ASSESSMENT_TARGET_CAP } from "../../packages/shared/src/recheck-wire";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import { partialSeatCoverageLine, type ReviewCoverage } from "../../packages/shared/src/coverage-wire";
 import { normalizePrivateKey } from "../../packages/shared/src/private-key";
-import { claimDegradedTarget, hasUnprovenDegradedPublication, releaseDegradedTarget, type Lease, type LineIntent, type VerifiedResolution } from "../store/finding-lifecycle";
+import { claimDegradedTarget, hasUnprovenDegradedPublication, releaseDegradedTarget, type Lease, type LineIntent, type PublicationDispatchState, type VerifiedResolution } from "../store/finding-lifecycle";
 import type { D1Like } from "../store/types";
 import { listDiscussionWithOctokit, type ListDiscussionInput } from "./discussion-context";
 import {
@@ -1124,6 +1124,37 @@ export type PublicationSendGuard =
  * the send to another lane must not commit its own outcome.
  */
 export class PublicationAuthorityUnavailable extends PreparedSendRejected {}
+
+/**
+ * The dispatch fact one send attempt durably proved (recovery architecture
+ * §3.2). Only a response the Worker RECEIVED (any status, a 502 included)
+ * proves a completed exchange: quiescent, but still no statement about whether
+ * the comment exists. Every other failure is `possibly-sent`. An error NAME is
+ * not an explicit per-request termination proof, so no failed send is
+ * classified `timeout` (that state is reserved for a future transport-level
+ * proof bound to the request); guessing here would re-open blind resends.
+ */
+export function dispatchFactOfSendFailure(
+  error: unknown,
+): { state: PublicationDispatchState; evidence: string } {
+  const message = error instanceof Error ? error.message : String(error);
+  let status: number | null = null;
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && status === null; depth += 1) {
+    if (typeof current !== "object" || current === null) break;
+    for (const holder of [current, "response" in current ? current.response : undefined]) {
+      if (typeof holder !== "object" || holder === null || !("status" in holder)) continue;
+      const value: unknown = holder.status;
+      if (typeof value === "number") {
+        status = value;
+        break;
+      }
+    }
+    current = "cause" in current ? current.cause : undefined;
+  }
+  if (status !== null) return { state: "completed", evidence: `HTTP ${status}: ${message}` };
+  return { state: "possibly-sent", evidence: `no completed exchange observed: ${message}` };
+}
 
 /**
  * Build a send's authority from what the caller presents (spec §7.9/§7.7).

@@ -60,6 +60,8 @@ Use three creation states:
 
 Only a typed pre-dispatch refusal may report zero requests and roll `sending` back to `not-sent`. Any ordinary fetch rejection remains possibly sent. Recovery adopts by the durable external marker before considering creation.
 
+**The original sender owes the fact, or recovery can only adopt.** A lane that records quiescence only for its own retries leaves the FIRST failure permanently unprovable: the row's dispatch state stays `unknown`, a later complete absence observation cannot certify anything, and every pass is read-only forever. Record the same fact at the first send too, before any phase transition, through one shared classifier — a received 5xx is a completed exchange, a typed pre-dispatch refusal is zero-dispatch, and everything else is possibly-sent. Quiescence and absence then stay two independent facts: the enumeration proves the comment is not there, the stored fact proves nothing of ours can still be travelling, and only both together authorize one republish of the stored payload.
+
 A bounded adoption walk must be complete and unique. With two pages maximum, a saturated second page is incomplete even when only one candidate has been observed; duplicate candidates are ambiguous. Neither case authorizes update or re-create.
 
 ### Make inline cancellation invocation-owned

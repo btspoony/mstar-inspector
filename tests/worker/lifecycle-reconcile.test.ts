@@ -3717,6 +3717,61 @@ describe("conditional stored-payload republish (recovery §5)", () => {
     expect(publicationEvidenceOf(row)).toBe("unconfirmable");
   });
 
+  test("a first-send 502 row is adopted when the comment exists and republished only from complete absence", async () => {
+    // Exactly the row the consumer's first send leaves behind after a 502:
+    // claimed (`sending`), one attempt, the durable completed exchange, no proof.
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'sending', attempts = 1,
+                dispatch_state = 'completed', dispatch_evidence_json = 'HTTP 502: error code: 502'
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    let sends = 0;
+    const send = async () => {
+      sends += 1;
+      return { posted: true, commentId: 9100 };
+    };
+    // Quiescence alone is not send authority: an incomplete enumeration can
+    // neither certify absence nor dispatch the stored payload.
+    const incomplete = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "incomplete",
+          reason: "page-limit",
+          evidence: observationEvidence({ coverage: "incomplete", finalPageStable: false }),
+        }),
+        postPreparedDegraded: send,
+      }),
+    });
+    expect(sends).toBe(0);
+    expect(incomplete.applied).toBe(0);
+    expect(pubRow(db, "pub-1").phase).toBe("unknown");
+    expect(
+      (db.raw
+        .prepare(`SELECT action_evidence_digest, proof_json FROM review_publications WHERE id = 'pub-1'`)
+        .get() as { action_evidence_digest: string | null; proof_json: string | null }).action_evidence_digest,
+    ).toBeNull();
+
+    // The comment did land after all: exact discovery adopts it, never a send.
+    const adopted = await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async () => ({ kind: "found", commentId: 9100, evidence: observationEvidence() }),
+        postPreparedDegraded: send,
+      }),
+    });
+    expect(sends).toBe(0);
+    expect(adopted.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+  });
+
   test("a lost response records possibly-sent and the next pass adopts instead of resending", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);

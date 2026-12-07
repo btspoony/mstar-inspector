@@ -5875,6 +5875,48 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
     expect(terminalizeCalls2).toEqual([{ publicationId: null, outcome: "pre-publication-failure" }]);
   });
+
+  test("a 502 on the FIRST send records the recovery lane's completed dispatch fact", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    h.commenterState.preparedReviewError = Object.assign(new Error("error code: 502"), { status: 502 });
+    const db = await createSeededTestD1();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      checks: {
+        begin: mock(async () => ({
+          attemptId: "attempt-502",
+          scope: { appId: TEST_APP_ID, installationId: 123, owner: "acme", repo: "widgets", prNumber: 42 },
+          githubAppId: 424242,
+          headSha: SHA,
+          lease: { holder: "h", epoch: 1, untilMs: 1 },
+        })),
+        terminalize: mock(async () => {}),
+      },
+    });
+
+    await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow("error code: 502");
+
+    const row = db.raw
+      .query(
+        `SELECT phase, dispatch_state, dispatch_evidence_json, publication_evidence, proof_json FROM review_publications`,
+      )
+      .get() as {
+        phase: string;
+        dispatch_state: string;
+        dispatch_evidence_json: string;
+        publication_evidence: string | null;
+        proof_json: string | null;
+      };
+    // The same durable fact recovery writes: a received 502 is a COMPLETED
+    // exchange, so a later complete absence may be certified — while nothing
+    // here claims the comment exists (no proof, no publication evidence).
+    expect(row.dispatch_state).toBe("completed");
+    expect(row.dispatch_evidence_json).toContain("502");
+    expect(row.publication_evidence).toBeNull();
+    expect(row.proof_json).toBeNull();
+    expect(row.phase).not.toBe("applied");
+    expect(h.commenterCalls.filter((c) => c.op === "post-prepared")).toHaveLength(1);
+  });
 });
 
 describe("inline resolution admission bound (spec §7.11.1, P67-QC-017 / P67-QC-020)", () => {
@@ -6234,9 +6276,11 @@ describe("definitive pre-send rejection in the consumer (spec §7.7, P67-QC-010)
     await consumer(h.makeBatch(makePayload()));
 
     const row = db.raw
-      .query(`SELECT phase, payload_json, proof_json, attempts FROM review_publications`)
-      .get() as { phase: string; payload_json: string; proof_json: string | null; attempts: number };
+      .query(`SELECT phase, payload_json, proof_json, attempts, dispatch_state FROM review_publications`)
+      .get() as { phase: string; payload_json: string; proof_json: string | null; attempts: number; dispatch_state: string };
     expect(row.phase).toBe("failed");
+    // A definitive pre-send rejection proves nothing left the Worker.
+    expect(row.dispatch_state).toBe("zero-dispatch");
     expect(row.proof_json).toBeNull();
     expect(JSON.parse(row.payload_json).body).toContain("mstar-inspector:publication:v1");
     expect(terminalized).toHaveLength(1);

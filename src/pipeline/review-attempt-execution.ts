@@ -92,12 +92,14 @@ import {
   releaseLineDispatch,
   releaseUnspentPublicationClaim,
   readPublication,
+  settlePublicationDispatch,
   type PublicationTriggerRearmResult,
   selectAssessmentTargets,
   stagePublication,
   type Lease,
   type LineIntent,
   type LifecycleRound,
+  type PublicationDispatchState,
   type PublicationPayload,
   type PublicationRow,
   type VerifiedResolution,
@@ -209,6 +211,7 @@ import {
   buildPublicationMarker,
   buildRevalidatedSection,
   filterLineCommentFindings,
+  dispatchFactOfSendFailure,
   PreparedSendRejected,
   PublicationAuthorityUnavailable,
   PublicationDeadlineSpent,
@@ -1863,6 +1866,27 @@ function refusePublicationPastDeadline(deadlineMs: number): void {
   );
 }
 
+/**
+ * Persist what one publication send durably proved (§7.7 step 8 /
+ * recovery §3.2) — the same facts the recovery lane records, so the first
+ * send's row can later be certified absent instead of staying unprovable. The
+ * fact never changes this caller's own outcome: a store fault is swallowed on
+ * purpose, because no fact only means absence can never be certified for this
+ * row (fail closed, adopt-only).
+ */
+async function recordPublicationDispatch(
+  db: PipelineEnv["DB"],
+  publicationId: string,
+  lease: Lease,
+  fact: { state: PublicationDispatchState; evidence: string },
+): Promise<void> {
+  try {
+    await settlePublicationDispatch(db, publicationId, lease, fact, Date.now());
+  } catch {
+    // No durable fact: recovery stays observation-only for this row.
+  }
+}
+
 async function publishDegradedPublication(input: {
   db: PipelineEnv["DB"];
   commenter: ReviewCommenter;
@@ -1965,10 +1989,20 @@ async function publishDegradedPublication(input: {
         ...(input.checkAttemptId === undefined ? {} : { attemptId: input.checkAttemptId }),
       });
     } catch (err) {
+      // Record what the dispatch proved BEFORE any row transition: a typed
+      // pre-send stop is zero-dispatch, a received response (any status, a 502
+      // included) is completed, and everything else may already have landed.
+      const refusal = (message: string) =>
+        recordPublicationDispatch(input.db, staged.id, lease, {
+          state: "zero-dispatch",
+          evidence: `zero dispatch observed: ${message}`,
+        });
       if (err instanceof PublicationDeadlineSpent) {
+        await refusal(err.message);
         throw new RoundBudgetSpent(`round budget spent: ${err.message}`, "runner");
       }
       if (err instanceof PublicationAuthorityUnavailable) {
+        await refusal(err.message);
         try {
           await releaseUnspentPublicationClaim(input.db, staged.id, lease, Date.now());
         } catch {
@@ -1976,6 +2010,7 @@ async function publishDegradedPublication(input: {
         return { phase: "unknown", publicationId: staged.id };
       }
       if (err instanceof PreparedSendRejected) {
+        await refusal(err.message);
         let publicationClosed = false;
         try {
           publicationClosed = await markPublicationFailed(input.db, staged.id, lease, err.message, Date.now());
@@ -1984,8 +2019,13 @@ async function publishDegradedPublication(input: {
         }
         return { phase: "failed", reason: err.message, publicationClosed };
       }
+      await recordPublicationDispatch(input.db, staged.id, lease, dispatchFactOfSendFailure(err));
       return { phase: "unknown", publicationId: staged.id };
     }
+    await recordPublicationDispatch(input.db, staged.id, lease, {
+      state: "completed",
+      evidence: `HTTP response received (comment ${sent.commentId ?? "none"})`,
+    });
     const proof = {
       publicationId: staged.id,
       scope: input.scope,
@@ -5581,10 +5621,21 @@ async function publishPhase(
       ...(checkAttemptId === undefined ? {} : { attemptId: checkAttemptId }),
     });
   } catch (err) {
+    // Record what the dispatch proved BEFORE any row transition (§7.7 step 8):
+    // a typed pre-send stop is zero-dispatch, a received response is completed,
+    // and everything else may already have landed. A later absence certificate
+    // can only be built from this durable fact.
+    const refusal = (message: string) =>
+      recordPublicationDispatch(deps.env.DB, stagedId, lease, {
+        state: "zero-dispatch",
+        evidence: `zero dispatch observed: ${message}`,
+      });
     if (err instanceof PublicationDeadlineSpent) {
+      await refusal(err.message);
       throw new RoundBudgetSpent(`round budget spent: ${err.message}`, "runner");
     }
     if (err instanceof PublicationAuthorityUnavailable) {
+      await refusal(err.message);
       try {
         await releaseUnspentPublicationClaim(deps.env.DB, stagedId, lease, Date.now());
       } catch (releaseErr) {
@@ -5604,6 +5655,7 @@ async function publishPhase(
       return { kind: "ok" };
     }
     if (err instanceof PreparedSendRejected) {
+      await refusal(err.message);
       let publicationClosed = false;
       try {
         publicationClosed = await markPublicationFailed(deps.env.DB, stagedId, lease, err.message, Date.now());
@@ -5623,8 +5675,13 @@ async function publishPhase(
       );
       return { kind: "ok" };
     }
+    await recordPublicationDispatch(deps.env.DB, stagedId, lease, dispatchFactOfSendFailure(err));
     throw err;
   }
+  await recordPublicationDispatch(deps.env.DB, stagedId, lease, {
+    state: "completed",
+    evidence: `HTTP response received (comment ${sent.commentId})`,
+  });
   const proof = {
     publicationId: stagedId,
     scope: lifecycleScope,
