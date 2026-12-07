@@ -41,6 +41,7 @@ function started(
     sequence?: number;
     type?: "subscription.started" | "subscription.renewed";
     subscriptionRef?: string;
+    workspaceId?: string;
     planId?: string;
     periodStart?: string;
     periodEnd?: string;
@@ -50,7 +51,7 @@ function started(
     version: 1,
     source: "gateway",
     sourceEventId: overrides.sourceEventId ?? "evt-1",
-    workspaceId: WORKSPACE,
+    workspaceId: overrides.workspaceId ?? WORKSPACE,
     sequence: overrides.sequence ?? 1,
     type: overrides.type ?? "subscription.started",
     occurredAt: AT,
@@ -2964,6 +2965,31 @@ describe("a retirement committed before the write is terminal", () => {
     ).toEqual({ n: 0 });
     expect(facts.subscription()).toMatchObject({ status: "expired", current_period_start: AT });
   });
+
+  test("a first delivery that loses to retirement leaves no snapshot and no frozen plan", async () => {
+    const database = db();
+    // The very first delivery is a future first period, so its catalog
+    // authority would be created for the first time.
+    const outcome = await applyOn(
+      retireBeforeBatch(database),
+      started({ periodStart: new Date(NOW.getTime() + 3 * 60_000).toISOString() }),
+    );
+
+    expect(outcome.kind).toBe("refused");
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions").get(),
+    ).toEqual({ n: 0 });
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_deferred_events").get(),
+    ).toEqual({ n: 0 });
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_events WHERE source = 'gateway'").get(),
+    ).toEqual({ n: 0 });
+    // The failed delivery never froze the underlying plan row.
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run(),
+    ).not.toThrow();
+  });
 });
 
 describe("an accepted deferral keeps its admission pricing", () => {
@@ -3031,31 +3057,99 @@ describe("an accepted deferral keeps its admission pricing", () => {
   });
 });
 
-describe("a future first period does not block the current catalogue", () => {
-  test("another current quote still resolves after a future first sale is accepted", async () => {
-    const database = db();
-    const start = new Date(NOW.getTime() + 3 * 60_000).toISOString();
+describe("a future first period does not block the near-current catalogue", () => {
+  const authorityFrom = new Date(NOW.getTime() - 5 * 60_000).toISOString();
+
+  /** A priced plan's first sale, deferred to a period three minutes out. */
+  async function bootstrap(database: TestD1): Promise<string> {
     // Pro ships unpriced; price it before the first snapshot freezes the row.
     database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run();
-
+    const start = new Date(NOW.getTime() + 3 * 60_000).toISOString();
     expect(await applyOn(database, started({ periodStart: start }))).toMatchObject({
       kind: "deferred",
       dueAt: start,
     });
+    return start;
+  }
 
-    // The write clock has its own authority, so a current checkout quote for
-    // any tenant still resolves to the present terms.
-    const quote = await quoteBillingPlan(database, "pro", NOW.toISOString(), NOW);
+  function seedWorkspace(database: TestD1, workspaceId: string): void {
+    database.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?, ?, ?, ?)")
+      .run(workspaceId, workspaceId, workspaceId, AT);
+  }
+
+  test("a quote fixed before another tenant's future bootstrap still resolves", async () => {
+    const database = db();
+    const start = await bootstrap(database);
+
+    // The in-flight quote fixed its instant a minute before the bootstrap's
+    // write clock; the current authority covers the whole first-sale allowance.
+    const quote = await quoteBillingPlan(database, "pro", new Date(NOW.getTime() - 60_000).toISOString(), NOW);
     expect(quote).not.toBeNull();
-    expect(quote?.effectiveFrom).toBe(NOW.toISOString());
+    expect(quote?.effectiveFrom).toBe(authorityFrom);
     expect(quote?.rpPerCredit).toBe(20);
 
-    // The accepted future period keeps the exact row admission pinned.
+    // Both the current authority and the accepted future period are stored.
+    for (const effectiveFrom of [authorityFrom, start]) {
+      expect(
+        database.raw
+          .query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro' AND effective_from = ?")
+          .get(effectiveFrom),
+        effectiveFrom,
+      ).toEqual({ n: 1 });
+    }
+  });
+
+  test("a first period that began within the allowance before the bootstrap is admitted", async () => {
+    const database = db();
+    await bootstrap(database);
+    seedWorkspace(database, "ws-near");
+    const start = new Date(NOW.getTime() - 60_000).toISOString();
+
+    expect(
+      await applyOn(
+        database,
+        started({
+          workspaceId: "ws-near",
+          sourceEventId: "evt-near",
+          periodStart: start,
+          periodEnd: PERIOD_END,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 1, type: "subscription.started" });
     expect(
       database.raw
-        .query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro' AND effective_from = ?")
-        .get(start),
-    ).toEqual({ n: 1 });
+        .query("SELECT current_period_start FROM workspace_subscriptions WHERE workspace_id = 'ws-near'")
+        .get(),
+    ).toEqual({ current_period_start: start });
+  });
+
+  test("a first period before the allowance is still a refused backfill", async () => {
+    const database = db();
+    await bootstrap(database);
+    seedWorkspace(database, "ws-old");
+
+    const outcome = await applyOn(
+      database,
+      started({
+        workspaceId: "ws-old",
+        sourceEventId: "evt-old",
+        periodStart: new Date(NOW.getTime() - 10 * 60_000).toISOString(),
+      }),
+    );
+
+    expect(outcome.kind).toBe("refused");
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_events WHERE workspace_id = 'ws-old'").get(),
+    ).toEqual({ n: 0 });
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM workspace_subscriptions WHERE workspace_id = 'ws-old'")
+        .get(),
+    ).toEqual({ n: 0 });
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_lots WHERE workspace_id = 'ws-old'").get(),
+    ).toEqual({ n: 0 });
   });
 });
 

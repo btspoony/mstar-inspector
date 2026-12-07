@@ -413,6 +413,24 @@ describe("scheduled due-event reconciliation", () => {
   test("a row-local write failure keeps the row pending without starving the rest of the batch", async () => {
     const now = new Date();
     const db = createMigratedTestD1();
+    // Give the plan a covering snapshot first: this test is about row-local
+    // write isolation, not the catalog cold start.
+    await deliver(
+      db,
+      {
+        sourceEventId: "evt-cover",
+        sequence: 1,
+        type: "subscription.started",
+        effectiveAt: now.toISOString(),
+        payload: {
+          subscriptionRef: "sub-cover",
+          planId: "pro",
+          periodStart: now.toISOString(),
+          periodEnd: new Date(now.getTime() + 30 * DAY_MS).toISOString(),
+        },
+      },
+      now,
+    );
     // Two tenants, each with a deferral that is due when the scan runs. Their
     // periods are distinct, so neither row can supersede the other.
     const deliveredAt = new Date(now.getTime() - 3_600_000);

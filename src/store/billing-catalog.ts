@@ -26,7 +26,7 @@ import { CREDIT_MICROS_PER_CREDIT } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FREE_PLAN_ID } from "../dashboard/entitlement";
 import { planMonthlyRp, resolveQuotaProfile } from "./quota-store";
-import type { D1Like } from "./types";
+import type { D1Like, D1StatementLike } from "./types";
 
 /**
  * How far before the write clock a FIRST snapshot may reach back into `plans`.
@@ -222,15 +222,20 @@ async function hasAnySnapshot(db: D1Like, planId: string): Promise<boolean> {
   return row !== null;
 }
 
-/** Append one immutable row at `instant`; a concurrent twin leaves the first. */
-async function insertSnapshot(
+/** The deterministic id of the snapshot for one plan at one instant. */
+function snapshotId(planId: string, instant: string): string {
+  return `${planId}:${instant}`;
+}
+
+/** The insert for one immutable row; a concurrent twin leaves the first. */
+function snapshotInsertStatement(
   db: D1Like,
   planId: string,
   instant: string,
   terms: CatalogTerms,
   nowIso: string,
-): Promise<BillingCatalogVersion> {
-  await db
+): D1StatementLike {
+  return db
     .prepare(
       `INSERT INTO billing_catalog_versions (
          id, plan_id, effective_from, price_cents, included_members,
@@ -240,7 +245,7 @@ async function insertSnapshot(
        ON CONFLICT (plan_id, effective_from) DO NOTHING`,
     )
     .bind(
-      `${planId}:${instant}`,
+      snapshotId(planId, instant),
       planId,
       instant,
       terms.priceCents,
@@ -252,20 +257,44 @@ async function insertSnapshot(
       terms.rpPerCredit,
       terms.byokRateBps,
       nowIso,
-    )
-    .run();
+    );
+}
 
-  const frozen = await db
+/** The in-memory row an insert at this instant will freeze. */
+function plannedVersion(
+  planId: string,
+  instant: string,
+  terms: CatalogTerms,
+  nowIso: string,
+): BillingCatalogVersion {
+  return {
+    id: snapshotId(planId, instant),
+    planId,
+    effectiveFrom: instant,
+    priceCents: terms.priceCents,
+    includedMembers: terms.includedMembers,
+    appsPerWorkspace: terms.appsPerWorkspace,
+    sharedBotAllowed: terms.sharedBotAllowed,
+    includedCreditMicros: terms.includedCreditMicros,
+    creditsUnlimited: terms.creditsUnlimited,
+    rpPerCredit: terms.rpPerCredit,
+    byokRateBps: terms.byokRateBps,
+    createdAt: nowIso,
+  };
+}
+
+async function readSnapshot(
+  db: D1Like,
+  planId: string,
+  instant: string,
+): Promise<CatalogRow | null> {
+  return db
     .prepare(
       `SELECT ${CATALOG_COLUMNS} FROM billing_catalog_versions
         WHERE plan_id = ?1 AND effective_from = ?2`,
     )
     .bind(planId, instant)
     .first<CatalogRow>();
-  if (frozen === null) {
-    throw new Error(`billing catalog snapshot for '${planId}' at ${instant} was not stored`);
-  }
-  return catalogVersion(frozen);
 }
 
 function frozenPlanTerms(row: CatalogRow): PlanTerms {
@@ -278,11 +307,21 @@ function frozenPlanTerms(row: CatalogRow): PlanTerms {
 }
 
 /**
- * The immutable snapshot for `planId` at `at`.
+ * One snapshot resolution WITHOUT writing: the version a caller must use and
+ * the immutable-insert statements that make it exist.
+ *
+ * The event path runs these statements inside its own receipt/liveness batch,
+ * so a delivery that loses to retirement leaves no global catalog version and
+ * no frozen `plans` row. Quote paths run them immediately via
+ * {@link ensureBillingCatalogSnapshot}.
  *
  * - No snapshot exists yet: `at` may create the initial one from `plans` and
  *   the quota profile, but only within {@link INITIAL_SNAPSHOT_CLOCK_SKEW_MS}
  *   of `now`. Anything older is a backfill and fails closed.
+ * - A future first period also freezes the CURRENT authority first, dated to
+ *   the start of that same allowance: a quote timestamp or a first period that
+ *   began seconds before this bootstrap is still admissible, while anything
+ *   older remains history and fails closed.
  * - A snapshot exists and `at` is now, or earlier within
  *   INITIAL_SNAPSHOT_CLOCK_SKEW_MS (5 minutes): it is the CURRENT period — a
  *   renewal whose `periodStart` was minted seconds ago still lands here. The
@@ -298,12 +337,12 @@ function frozenPlanTerms(row: CatalogRow): PlanTerms {
  * `now` is the write clock: it bounds the initial derivation and is recorded as
  * `created_at`, so a reproduction can make both exact.
  */
-export async function ensureBillingCatalogSnapshot(
+export async function planBillingCatalogSnapshot(
   db: D1Like,
   planId: string,
   at: string,
   now: Date = new Date(),
-): Promise<BillingCatalogVersion> {
+): Promise<{ version: BillingCatalogVersion; statements: D1StatementLike[] }> {
   const instant = normalizeRfc3339(at);
   if (instant === undefined) {
     throw new Error(`billing catalog needs an RFC3339 instant, got '${at}'`);
@@ -318,27 +357,30 @@ export async function ensureBillingCatalogSnapshot(
       );
     }
     const planTerms = await derivePlanTerms(db, planId);
+    const statements: D1StatementLike[] = [];
     if (Date.parse(instant) > now.getTime()) {
       // A first snapshot pinned to a FUTURE period would leave the plan with
-      // no snapshot covering the write clock, so every current quote would
-      // fail until that period begins. Freeze the current authority first;
+      // no snapshot covering the admissible near-current interval, so an
+      // in-flight quote or first start that fixed an instant seconds earlier
+      // would fail. Freeze the current authority across that whole allowance;
       // the future period keeps its own row under the quota terms in force at
       // its start. Both derive from the same not-yet-frozen plans row.
-      await insertSnapshot(
-        db,
-        planId,
-        nowIso,
-        { ...planTerms, ...(await deriveQuotaTerms(db, planId, nowIso)) },
-        nowIso,
+      const authorityFrom = new Date(
+        now.getTime() - INITIAL_SNAPSHOT_CLOCK_SKEW_MS,
+      ).toISOString();
+      statements.push(
+        snapshotInsertStatement(
+          db,
+          planId,
+          authorityFrom,
+          { ...planTerms, ...(await deriveQuotaTerms(db, planId, nowIso)) },
+          nowIso,
+        ),
       );
     }
-    return insertSnapshot(
-      db,
-      planId,
-      instant,
-      { ...planTerms, ...(await deriveQuotaTerms(db, planId, instant)) },
-      nowIso,
-    );
+    const terms = { ...planTerms, ...(await deriveQuotaTerms(db, planId, instant)) };
+    statements.push(snapshotInsertStatement(db, planId, instant, terms, nowIso));
+    return { version: plannedVersion(planId, instant, terms, nowIso), statements };
   }
 
   const covering = await coveringSnapshot(db, planId, instant);
@@ -353,7 +395,7 @@ export async function ensureBillingCatalogSnapshot(
         `billing catalog has no snapshot covering plan '${planId}' at ${instant}; mutable plans are not a historical price source, so this period needs an explicit catalogVersionId`,
       );
     }
-    return catalogVersion(covering);
+    return { version: catalogVersion(covering), statements: [] };
   }
 
   // A snapshot exists, so none older than the authority can be priced.
@@ -364,8 +406,40 @@ export async function ensureBillingCatalogSnapshot(
   }
 
   const quota = await deriveQuotaTerms(db, planId, instant);
-  if (sameQuotaTerms(covering, quota)) return catalogVersion(covering);
-  return insertSnapshot(db, planId, instant, { ...frozenPlanTerms(covering), ...quota }, nowIso);
+  if (sameQuotaTerms(covering, quota)) {
+    return { version: catalogVersion(covering), statements: [] };
+  }
+  const terms = { ...frozenPlanTerms(covering), ...quota };
+  return {
+    version: plannedVersion(planId, instant, terms, nowIso),
+    statements: [snapshotInsertStatement(db, planId, instant, terms, nowIso)],
+  };
+}
+
+/**
+ * Resolve and publish the immutable snapshot for `planId` at `at`.
+ *
+ * The quote and Free-grant paths need the row to exist immediately, so they run
+ * the plan's statements here and re-read the frozen row. Event paths use
+ * {@link planBillingCatalogSnapshot} and run its statements inside their own
+ * fenced batch instead.
+ */
+export async function ensureBillingCatalogSnapshot(
+  db: D1Like,
+  planId: string,
+  at: string,
+  now: Date = new Date(),
+): Promise<BillingCatalogVersion> {
+  const planned = await planBillingCatalogSnapshot(db, planId, at, now);
+  for (const statement of planned.statements) await statement.run();
+  if (planned.statements.length === 0) return planned.version;
+  const frozen = await readSnapshot(db, planId, planned.version.effectiveFrom);
+  if (frozen === null) {
+    throw new Error(
+      `billing catalog snapshot for '${planId}' at ${planned.version.effectiveFrom} was not stored`,
+    );
+  }
+  return catalogVersion(frozen);
 }
 
 /** One plan as the tenant catalog quotes it: its name plus its frozen terms. */

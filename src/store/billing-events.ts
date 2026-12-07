@@ -24,7 +24,7 @@ import {
 } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { resolveWorkspacePlan } from "../dashboard/entitlement";
-import { ensureBillingCatalogSnapshot } from "./billing-catalog";
+import { planBillingCatalogSnapshot } from "./billing-catalog";
 import { billingProjectionStatement } from "./billing-projection";
 import type { D1Like, D1StatementLike } from "./types";
 
@@ -157,12 +157,15 @@ function includedGrantMicros(snapshot: BillingCatalogVersion): number | null {
  * with a deferral) or the event's own explicit id must belong to the plan and
  * cover the period start, and is returned verbatim; otherwise the server
  * resolves the immutable snapshot at that instant, which never reads mutable
- * plan terms.
+ * plan terms. A resolution that needs a new snapshot appends its inserts to
+ * `catalogStatements`; the caller runs them inside its own fenced batch, so a
+ * delivery that loses its receipt leaves no global catalog version behind.
  */
 async function resolveCatalogVersion(
   db: D1Like,
   event: BillingEventEnvelope & { type: "subscription.started" | "subscription.renewed" },
   now: Date,
+  catalogStatements: D1StatementLike[],
   pinnedCatalogVersionId?: string | null,
 ): Promise<BillingCatalogVersion> {
   const { planId, periodStart } = event.payload;
@@ -211,7 +214,9 @@ async function resolveCatalogVersion(
       createdAt: row.created_at,
     };
   }
-  return ensureBillingCatalogSnapshot(db, planId, periodStart, now);
+  const planned = await planBillingCatalogSnapshot(db, planId, periodStart, now);
+  catalogStatements.push(...planned.statements);
+  return planned.version;
 }
 
 /** The pinned period price, or null when the snapshot never configured one. */
@@ -708,6 +713,7 @@ async function subscriptionTransitionStatements(
   input: { actorLogin?: string; carryPaymentAtWrite?: boolean; catalogVersionId?: string | null },
   now: Date,
   nowIso: string,
+  catalogStatements: D1StatementLike[],
 ): Promise<D1StatementLike[] | DeferredPeriod | "ignored_stale"> {
   const statements: D1StatementLike[] = [];
   const subscription = await readSubscription(db, event.workspaceId);
@@ -744,7 +750,7 @@ async function subscriptionTransitionStatements(
         // refused instead of being acknowledged as an unpriceable deferral.
         // The resolved id travels with the deferral so activation uses exactly
         // these terms, whatever later quota publication or scan timing brings.
-        const snapshot = await resolveCatalogVersion(db, event, now);
+        const snapshot = await resolveCatalogVersion(db, event, now, catalogStatements);
         return { kind: "deferred", catalogVersionId: snapshot.id };
       }
 
@@ -785,7 +791,7 @@ async function subscriptionTransitionStatements(
 
       let snapshot: BillingCatalogVersion;
       try {
-        snapshot = await resolveCatalogVersion(db, event, now, input.catalogVersionId);
+        snapshot = await resolveCatalogVersion(db, event, now, catalogStatements, input.catalogVersionId);
       } catch (err) {
         throw new Error(err instanceof Error ? err.message : "billing catalog refused the period");
       }
@@ -1206,8 +1212,16 @@ export async function applyBillingEvent(
     inboxGuardStatement(db, event),
   ];
   let transition: D1StatementLike[] | DeferredPeriod | "ignored_stale";
+  const catalogStatements: D1StatementLike[] = [];
   try {
-    transition = await subscriptionTransitionStatements(db, event, input, now, nowIso);
+    transition = await subscriptionTransitionStatements(
+      db,
+      event,
+      input,
+      now,
+      nowIso,
+      catalogStatements,
+    );
   } catch (err) {
     return { kind: "refused", reason: err instanceof Error ? err.message : "the event could not be applied" };
   }
@@ -1218,7 +1232,10 @@ export async function applyBillingEvent(
       ? event.payload.periodStart
       : nowIso;
     statements[0] = inboxStatement(db, event, parsed.payloadHash, "deferred", nowIso, { ordered: true });
-    statements.push(deferStatement(db, event, dueAt, transition.catalogVersionId));
+    statements.push(
+      ...catalogStatements,
+      deferStatement(db, event, dueAt, transition.catalogVersionId),
+    );
     try {
       await db.batch(statements);
     } catch (err) {
@@ -1238,6 +1255,7 @@ export async function applyBillingEvent(
     return { kind: "ignored_stale", sequence: event.sequence };
   }
 
+  statements.push(...catalogStatements);
   statements.push(...transition);
   statements.push(billingProjectionStatement(db, event.workspaceId, nowIso));
 
@@ -1551,6 +1569,7 @@ export async function applyDueBillingEvents(
     // after this scan's reads can neither be reverted nor reinstated by a
     // renewal prepared from stale evidence.
     let transition: D1StatementLike[] | DeferredPeriod | "ignored_stale";
+    const catalogStatements: D1StatementLike[] = [];
     try {
       transition = await subscriptionTransitionStatements(
         db,
@@ -1558,6 +1577,7 @@ export async function applyDueBillingEvents(
         { carryPaymentAtWrite: true, catalogVersionId: row.catalog_version_id },
         now,
         nowIso,
+        catalogStatements,
       );
     } catch (err) {
       // The event is due but its configuration is broken: leave it due so a
@@ -1595,6 +1615,7 @@ export async function applyDueBillingEvents(
     // effect is written.
     const statements: D1StatementLike[] = [
       deferredFenceStatement(db, row, nowIso),
+      ...catalogStatements,
       ...transition,
       billingProjectionStatement(db, event.workspaceId, nowIso),
       stmt(
