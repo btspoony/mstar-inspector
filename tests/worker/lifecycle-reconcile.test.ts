@@ -4117,7 +4117,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
   test("a DISPATCHED drift charges the attempt; a zero-dispatch one refunds it (BUG-02)", async () => {
     // Two identical rows, two drift proofs: the refused update (403/404)
     // reached GitHub, so only the pre-dispatch drift may return the attempt.
-    async function drift(dispatched: boolean): Promise<Record<string, unknown>> {
+    async function drift(refusalStatus?: number): Promise<Record<string, unknown>> {
       const db = createMigratedTestD1();
       seedApp(db, APP);
       await seedQuiescent(db);
@@ -4136,9 +4136,14 @@ describe("an update whose target still shows the verified previous round (L2)", 
             evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
           }),
           postPreparedDegraded: async () => {
-            throw Object.assign(new PublicationDispatchDrift("the certified update was refused", dispatched), {
-              status: 404,
-            });
+            // Exactly what the sender throws: the refusal's own status, never
+            // a hand-attached field that production does not set.
+            throw new PublicationDispatchDrift(
+              refusalStatus === undefined
+                ? "the PR head moved since the certificate"
+                : `certified degraded update of comment 7 was refused (HTTP ${refusalStatus}) — a recovery certificate never falls back to a create`,
+              refusalStatus,
+            );
           },
         }),
       });
@@ -4151,7 +4156,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
       return row;
     }
 
-    expect(await drift(true)).toMatchObject({
+    expect(await drift(404)).toMatchObject({
       recovery_action: "discovering",
       action_evidence_digest: null,
       dispatch_state: "completed",
@@ -4160,7 +4165,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
       attempts: 3,
       trigger_attempts: 1,
     });
-    expect(await drift(false)).toMatchObject({
+    expect(await drift()).toMatchObject({
       recovery_action: "discovering",
       dispatch_state: "zero-dispatch",
       proof_json: null,

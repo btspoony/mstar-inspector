@@ -1172,10 +1172,18 @@ export class PublicationDispatchDrift extends PreparedSendRejected {
    */
   readonly dispatched: boolean;
 
-  constructor(message: string, dispatched = false) {
+  /**
+   * The HTTP status that refused the dispatch, or undefined for a drift proven
+   * before any request left the Worker. Carried so the generic dispatch-fact
+   * classifier reads the completed exchange off the error itself.
+   */
+  readonly status: number | undefined;
+
+  constructor(message: string, status?: number) {
     super(message);
     this.name = "PublicationDispatchDrift";
-    this.dispatched = dispatched;
+    this.status = status;
+    this.dispatched = status !== undefined;
   }
 }
 
@@ -1579,7 +1587,7 @@ async function publishPreparedReview(
         if (authorized?.operation === "update") {
           throw new PublicationDispatchDrift(
             `certified update of comment ${target.id} was refused (HTTP ${status}) — a recovery certificate never falls back to a create (publication ${input.publicationId}); nothing was written`,
-            true,
+            status,
           );
         }
         return createPreparedComment(issues, input);
@@ -1749,7 +1757,7 @@ async function publishPreparedDegraded(
         if (authorized?.operation === "update") {
           throw new PublicationDispatchDrift(
             `certified degraded update of comment ${target.id} was refused (HTTP ${status}) — a recovery certificate never falls back to a create (publication ${input.publicationId}); nothing was written`,
-            true,
+            status,
           );
         }
         return createPreparedDegraded();

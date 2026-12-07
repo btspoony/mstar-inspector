@@ -12,6 +12,7 @@ import {
   CLOSURE_MAX_ROWS,
   createReviewCommenter,
   DEGRADED_EXCERPT_LIMIT,
+  dispatchFactOfSendFailure,
   findDegradedComment,
   findDegradedComments,
   findReviewComment,
@@ -1978,9 +1979,21 @@ describe("certified recovery dispatch (QC2-01/QC2-02: one certified operation)",
       expect(failure).toBeInstanceOf(PublicationDispatchDrift);
       // The request DID reach the provider and was refused: a completed exchange.
       expect((failure as PublicationDispatchDrift).dispatched).toBe(true);
+      // The refusal is self-describing, so the generic classifier proves the
+      // exchange completed instead of recording a possibly-sent fiction.
+      expect(dispatchFactOfSendFailure(failure)).toMatchObject({ state: "completed" });
       expect(calls.update).toMatchObject({ comment_id: 7 });
       expect(calls.create).toBeUndefined();
     }
+  });
+
+  test("a certified update proved undispatchable is not a completed exchange", async () => {
+    const { octokit } = certifiedOctok({ comments: [] });
+    const failure = await refusal(
+      postPreparedReviewWithOctokit(octokit, { ...sendInput, authorizedDispatch: updateCertificate }),
+    );
+    expect((failure as PublicationDispatchDrift).status).toBeUndefined();
+    expect(dispatchFactOfSendFailure(failure)).toMatchObject({ state: "possibly-sent" });
   });
 
   test("a certified send re-reads the head and refuses on a moved or unreadable head", async () => {
