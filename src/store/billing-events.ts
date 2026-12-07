@@ -224,6 +224,15 @@ async function pastDueGraceHours(db: D1Like): Promise<number> {
   return parsed;
 }
 
+/**
+ * The ledger id of one revocation this delivery writes. The transport identity
+ * makes the row attributable to exactly one application: the same business
+ * `refundId` delivered again is a different row, never a reused one.
+ */
+function refundRevocationEntryId(event: BillingEventEnvelope, lotId: string): string {
+  return `revoke:${event.source}:${event.sourceEventId}:${lotId}`;
+}
+
 /** `ceil(unused × amount ÷ remainingValue)`, capped at the unused balance. */
 function proportionalRevoke(
   unusedMicros: number,
@@ -568,6 +577,12 @@ const SUBSCRIPTION_REANNOUNCE_SQL = `
  * keeps that status and its pinned grace deadline, because a period boundary
  * does not settle a payment problem — and a payment event committed after the
  * scan's preparation must not be reverted by this upsert.
+ *
+ * The carried fact must belong to THIS sale: the live row has to be `active`
+ * and name the incoming `subscriptionRef`. A replacement (or a row for another
+ * subscription) starts `current` with no inherited grace; a historical
+ * `past_due` of the same reference is not evidence of an unrecovered payment
+ * problem on a different live subscription.
  */
 const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
   INSERT INTO workspace_subscriptions (
@@ -582,6 +597,8 @@ const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
     FROM (
       SELECT CASE
                WHEN ?8 = 0 THEN 0
+               WHEN s.status <> 'active' THEN 0
+               WHEN s.subscription_ref IS NULL OR s.subscription_ref <> ?4 THEN 0
                WHEN s.payment_status <> 'past_due' OR s.grace_until IS NULL THEN 0
                WHEN (SELECT e.type FROM billing_events e
                       WHERE e.workspace_id = ?1 AND e.outcome = 'applied'
@@ -934,6 +951,9 @@ async function subscriptionTransitionStatements(
         const after = lot.remaining_micros - take;
         // Entry first, guarded on the balance it explains, so a concurrent
         // consumption that already moved the lot leaves both writes inert.
+        // The entry is keyed by THIS delivery, not by the business refund id:
+        // a later delivery of the same refund must journal its own revocation
+        // rather than silently reuse (and be excused by) an earlier one.
         statements.push(
           stmt(
             db,
@@ -941,10 +961,10 @@ async function subscriptionTransitionStatements(
              SELECT ?1, ?2, ?3, 'revoke', ?4, ?5
               WHERE EXISTS (
                 SELECT 1 FROM billing_credit_lots
-                 WHERE id = ?3 AND remaining_micros = ?6)
+                 WHERE id = ?3 AND workspace_id = ?2 AND remaining_micros = ?6)
                 AND NOT EXISTS (
                   SELECT 1 FROM billing_credit_entries WHERE id = ?1)`,
-            `revoke:${refundId}:${lot.id}`,
+            refundRevocationEntryId(event, lot.id),
             event.workspaceId,
             lot.id,
             -take,
@@ -972,24 +992,25 @@ async function subscriptionTransitionStatements(
           nowIso,
           activeRef,
         ),
-        // The cumulative and its revocation are ONE write-time fact. The
-        // balances the allocation was computed from are re-read here, so a
-        // review debit or an expiry that moved a chosen lot after the read
-        // aborts the batch and the refund stays retryable. Comparing balances
-        // (not ledger rows) also keeps a historical revocation from standing in
-        // for this application's own write.
+        // The cumulative and its revocation are ONE write-time fact, and the
+        // proof is this delivery's OWN ledger rows: their ids carry the
+        // transport identity, so no historical revocation and no coincidental
+        // balance change can stand in for the revocation this batch had to
+        // write. A debit that moved a chosen lot after the read (even by
+        // exactly the prepared amount) leaves those inserts inert, the total
+        // short of the expectation, and the whole refund retryable.
         ledgerFence(db, {
           id: `refund-fence:${refundId}`,
           workspaceId: event.workspaceId,
           nowIso,
           conditionSql: `(SELECT refunded_cents FROM workspace_subscriptions WHERE workspace_id = ?1) <> ?2
-            OR ?3 <> (SELECT COALESCE(SUM(remaining_micros), 0) FROM billing_credit_lots
-                       WHERE workspace_id = ?1 AND source = 'subscription' AND source_ref = ?4)`,
+            OR ?3 <> (SELECT COALESCE(-SUM(amount_micros), 0) FROM billing_credit_entries
+                       WHERE workspace_id = ?1 AND kind = 'revoke' AND instr(id, ?4) = 1)`,
           binds: [
             event.workspaceId,
             cumulativeAmountCents,
-            unusedMicros - expectedRevoke,
-            activeRef,
+            expectedRevoke,
+            `revoke:${event.source}:${event.sourceEventId}:`,
           ],
         }),
       );

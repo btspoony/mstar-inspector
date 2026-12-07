@@ -2000,7 +2000,7 @@ describe("financial effects are decided at the write clock", () => {
     expect(lot?.remaining_micros).toBe(499_999_995);
     expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([
       {
-        id: `revoke:ref-1:subscription:${WORKSPACE}:sub-1:${AT}`,
+        id: `revoke:gateway:evt-refund-1:subscription:${WORKSPACE}:sub-1:${AT}`,
         lot_id: `subscription:${WORKSPACE}:sub-1:${AT}`,
         kind: "revoke",
         amount_micros: -499_999_995,
@@ -2460,5 +2460,175 @@ describe("an expiry sweep shares one current-deadline fact", () => {
     ]);
     expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(0);
     expect(await expireCreditLots(database, new Date(NEXT_END))).toBe(0);
+  });
+});
+
+describe("a refund proves its own revocation, not a coincidental balance", () => {
+  test("a debit equal to the prepared revocation aborts the refund and retries correctly", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+
+    // 1 000 000 000 unused, 50 % refund: the prepared revocation is 500 000 000.
+    // The racing debit spends EXACTLY that, so the final balance would match the
+    // prepared expectation even though this refund wrote no revocation.
+    const racing = raceBeforeBatch(database, () => consume(database, 500_000_000));
+    const partial = refund({ kind: "partial", amountCents: 1000, cumulativeAmountCents: 1000 });
+    await expect(applyOn(racing, partial)).rejects.toThrow(
+      /NOT NULL constraint failed: billing_credit_entries\.amount_micros/,
+    );
+
+    // No receipt, no cumulative, no revocation: only the debit happened.
+    expect(facts.inbox().map((row) => row.source_event_id)).toEqual(["evt-1"]);
+    expect(facts.subscription()?.refunded_cents).toBe(0);
+    expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([]);
+
+    // The retry revokes half of what is actually left.
+    expect(await applyOn(database, partial)).toEqual({
+      kind: "applied",
+      sequence: 3,
+      type: "subscription.refunded",
+    });
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    expect(
+      facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${AT}`)?.remaining_micros,
+    ).toBe(250_000_000);
+  });
+
+  test("a later delivery of the same refund id journals its own revocation", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    const lotId = `subscription:${WORKSPACE}:sub-1:${AT}`;
+
+    expect(
+      await applyOn(
+        database,
+        refund({ sourceEventId: "evt-r1", sequence: 2, kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 2, type: "subscription.refunded" });
+    expect(facts.subscription()?.refunded_cents).toBe(500);
+    expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(750_000_000);
+
+    // A different transport identity carrying the same business refund id and
+    // a higher cumulative is a further refund state, and it must leave its own
+    // ledger evidence instead of reusing the first delivery's row.
+    expect(
+      await applyOn(
+        database,
+        refund({ sourceEventId: "evt-r2", sequence: 3, kind: "partial", amountCents: 500, cumulativeAmountCents: 1000 }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 3, type: "subscription.refunded" });
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(500_000_000);
+    expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([
+      {
+        id: `revoke:gateway:evt-r1:${lotId}`,
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -250_000_000,
+      },
+      {
+        id: `revoke:gateway:evt-r2:${lotId}`,
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -250_000_000,
+      },
+    ]);
+
+    // The same business id delivered again with the same cumulative changes
+    // nothing: the delta is already accounted for.
+    expect(
+      await applyOn(
+        database,
+        refund({ sourceEventId: "evt-r3", sequence: 4, kind: "partial", amountCents: 500, cumulativeAmountCents: 1000 }),
+      ),
+    ).toEqual({ kind: "ignored_stale", sequence: 4 });
+    expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(500_000_000);
+  });
+});
+
+describe("a deferred replacement never borrows another subscription's grace", () => {
+  test("an active past-due successor does not lend its grace to the replaced reference", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+
+    // A goes past due, then B replaces it at the period boundary and goes past
+    // due with its own (later) grace deadline.
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd-a", sequence: 2 }));
+    expect(facts.subscription()).toMatchObject({
+      subscription_ref: "sub-1",
+      payment_status: "past_due",
+      grace_until: "2026-12-08T00:00:00.000Z",
+    });
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-b",
+        sequence: 3,
+        subscriptionRef: "sub-2",
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+      { now: new Date(PERIOD_END) },
+    );
+    await applyOn(
+      database,
+      {
+        version: 1,
+        source: "gateway",
+        sourceEventId: "evt-pd-b",
+        workspaceId: WORKSPACE,
+        sequence: 4,
+        type: "subscription.past_due",
+        occurredAt: PERIOD_END,
+        effectiveAt: PERIOD_END,
+        payload: { subscriptionRef: "sub-2" },
+      },
+      { now: new Date(PERIOD_END) },
+    );
+    expect(facts.subscription()).toMatchObject({
+      subscription_ref: "sub-2",
+      payment_status: "past_due",
+      grace_until: "2027-01-08T00:00:00.000Z",
+    });
+
+    // A returns for a NEW period, announced early and therefore deferred. Its
+    // historical past_due and B's live grace are both irrelevant to it.
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-a-next",
+          sequence: 5,
+          subscriptionRef: "sub-1",
+          periodStart: NEXT_END,
+          periodEnd: "2027-03-05T00:00:00.000Z",
+        }),
+        { now: new Date(PERIOD_END) },
+      ),
+    ).toEqual({ kind: "deferred", sequence: 5, dueAt: NEXT_END });
+
+    expect(await applyDueBillingEvents(database, new Date(NEXT_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+
+    // The replacement starts current with no inherited grace.
+    expect(facts.subscription()).toMatchObject({
+      subscription_ref: "sub-1",
+      current_period_start: NEXT_END,
+      status: "active",
+      payment_status: "current",
+      grace_until: null,
+    });
+    expect(
+      facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${NEXT_END}`)?.remaining_micros,
+    ).toBe(INCLUDED_MICROS);
   });
 });
