@@ -10,6 +10,8 @@ import {
 } from "../dashboard/apps-store";
 import { listAllActiveSupportGrants } from "../dashboard/operator-store";
 import {
+  BILLING_PAST_DUE_GRACE_MAX,
+  BILLING_PAST_DUE_GRACE_MIN,
   CHECK_TERMINALIZE_MAX,
   CHECK_TERMINALIZE_MIN,
   CHECK_UPDATE_MAX,
@@ -40,6 +42,7 @@ import {
   UnknownWorkspaceError,
   getMaintenanceMode,
   isConcurrencyValue,
+  parseBillingPastDueGrace,
   parseCheckBudgets,
   parseCommentClaimSettings,
   parseDefaultReviewLevel,
@@ -56,6 +59,7 @@ import {
   parseSystemConcurrency,
   resolveReviewRunState,
   runtimeSettingsStatement,
+  setBillingPastDueGrace,
   setCheckBudgets,
   setCommentClaimSettings,
   setDefaultReviewLevel,
@@ -333,6 +337,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const settings = snapshot.settings;
   const system = parseSystemConcurrency(settings);
   const proLimit = parseProAppLimit(settings);
+  const billingGrace = parseBillingPastDueGrace(settings);
   const budgets = parseCheckBudgets(settings);
   const claim = parseCommentClaimSettings(settings);
   const sweep = parseSweepSettings(settings);
@@ -359,6 +364,12 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       min: PRO_APP_LIMIT_MIN,
       max: PRO_APP_LIMIT_MAX,
       degraded: proLimit.degraded,
+    },
+    billingPastDueGraceHours: {
+      hours: billingGrace.hours,
+      min: BILLING_PAST_DUE_GRACE_MIN,
+      max: BILLING_PAST_DUE_GRACE_MAX,
+      degraded: billingGrace.degraded,
     },
     checkBudgets: {
       terminalizeMs: budgets.terminalizeMs,
@@ -506,6 +517,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawRouteWorkflow: unknown;
   let rawSeatSettings: unknown;
   let rawProAppLimit: unknown;
+  let rawBillingGrace: unknown;
   try {
     const body = (await c.req.json()) as {
       concurrency?: unknown;
@@ -521,6 +533,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       routeWorkflow?: unknown;
       seatSettings?: unknown;
       proAppLimit?: unknown;
+      billingPastDueGraceHours?: unknown;
     };
     concurrency = body.concurrency;
     rawBudgets = body.checkBudgets;
@@ -535,6 +548,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawRouteWorkflow = body.routeWorkflow;
     rawSeatSettings = body.seatSettings;
     rawProAppLimit = body.proAppLimit;
+    rawBillingGrace = body.billingPastDueGraceHours;
   } catch {
   }
   if (rawRouteWorkflow !== undefined) {
@@ -560,12 +574,13 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawMaintenance,
       rawSeatSettings,
       rawProAppLimit,
+      rawBillingGrace,
     ].filter((value) => value !== undefined).length > 1
   ) {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | checkBudgets | commentClaim | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | maintenance | seatSettings | proAppLimit",
+          "body must carry exactly one of concurrency | checkBudgets | commentClaim | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
       },
       400,
     );
@@ -718,6 +733,24 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     }
     try {
       return c.json({ proAppLimit: await setProAppLimit(db, rawProAppLimit, login) });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawBillingGrace !== undefined) {
+    if (typeof rawBillingGrace !== "number") {
+      return c.json(
+        {
+          error: `body must be { billingPastDueGraceHours: <integer in ${BILLING_PAST_DUE_GRACE_MIN}..${BILLING_PAST_DUE_GRACE_MAX}> }`,
+        },
+        400,
+      );
+    }
+    try {
+      return c.json({
+        billingPastDueGraceHours: await setBillingPastDueGrace(db, rawBillingGrace, login),
+      });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
       throw error;

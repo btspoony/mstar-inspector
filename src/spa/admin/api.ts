@@ -140,6 +140,16 @@ export type AttemptCapConfig = {
   degraded: boolean;
 };
 /**
+ * The past-due grace window as the operator API reports it: how long a tenant
+ * that went past due keeps access before the subscription expires.
+ */
+export type BillingPastDueGraceConfig = {
+  hours: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
+/**
  * The lost-reply observation window as the operator API reports it: how long a
  * launched row may stay outcome-less before the recovery pass settles it.
  */
@@ -235,6 +245,7 @@ export type RuntimeConfig = {
   max: number;
   degraded: boolean;
   proAppLimit: ProAppLimitConfig | null;
+  billingPastDueGraceHours: BillingPastDueGraceConfig | null;
   checkBudgets: CheckBudgetConfig | null;
   commentClaim: CommentClaimConfig | null;
   sweep: SweepConfig | null;
@@ -363,6 +374,17 @@ function parseAttemptCap(row: Json): AttemptCapConfig | null {
     degraded: bool(cap, "degraded"),
   };
 }
+function parseBillingPastDueGrace(row: Json): BillingPastDueGraceConfig | null {
+  const raw = row.billingPastDueGraceHours;
+  if (raw === undefined) return null;
+  const grace = map(raw, "runtime billingPastDueGraceHours");
+  return {
+    hours: num(grace, "hours"),
+    min: num(grace, "min"),
+    max: num(grace, "max"),
+    degraded: bool(grace, "degraded"),
+  };
+}
 function parseLostReplySettle(row: Json): LostReplySettleConfig | null {
   const raw = row.lostReplySettle;
   if (raw === undefined) return null;
@@ -484,6 +506,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     recheckAssignment: parseRecheckAssignment(body),
     attemptCap: parseAttemptCap(body),
     seatSettings: parseSeatSettings(body),
+    billingPastDueGraceHours: parseBillingPastDueGrace(body),
     lostReplySettle: parseLostReplySettle(body),
     routeWorkflow: parseRouteWorkflow(body),
     reviewsRunning: parseReviewsRunning(body),
@@ -728,6 +751,18 @@ export async function setAttemptCap(capMs: number, stored: AttemptCapConfig): Pr
  * stored. Same rule as `setAttemptCap`: the echo is the stored number, and a
  * 2xx with an unreadable body still landed, so the request value stands in.
  */
+/**
+ * Save the past-due grace window, answering the value the server stored. A 2xx
+ * whose body is unreadable still landed the write, so the accepted request
+ * value stands in for the missing echo — the same rule as `setProAppLimit`.
+ */
+export async function setBillingPastDueGrace(hours: number): Promise<number> {
+  const answer = await write("PATCH", "/runtime", { billingPastDueGraceHours: hours });
+  if (typeof answer === "object" && answer !== null && "billingPastDueGraceHours" in answer) {
+    return typeof answer.billingPastDueGraceHours === "number" ? answer.billingPastDueGraceHours : hours;
+  }
+  return hours;
+}
 export async function setLostReplySettleMs(
   settleMs: number,
   stored: LostReplySettleConfig,

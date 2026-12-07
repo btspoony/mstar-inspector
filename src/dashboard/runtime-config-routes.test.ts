@@ -234,6 +234,7 @@ const DEFAULT_LOST_REPLY_SETTLE = {
 };
 
 const DEFAULT_PRO_APP_LIMIT = { value: 5, min: 1, max: 100, degraded: false };
+const DEFAULT_BILLING_GRACE = { hours: 72, min: 1, max: 720, degraded: false };
 
 const DEFAULT_ADMISSION_DROPS = {
   "pr-held": 0,
@@ -467,6 +468,7 @@ describe("PUT /dashboard/<ref>/api/settings/concurrency", () => {
       degraded: true,
       officialWorkspaceId: null,
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
+      billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
       sweep: DEFAULT_SWEEP,
@@ -570,6 +572,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       degraded: false,
       officialWorkspaceId: null,
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
+      billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
       sweep: DEFAULT_SWEEP,
@@ -594,6 +597,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       degraded: false,
       officialWorkspaceId: null,
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
+      billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
       sweep: DEFAULT_SWEEP,

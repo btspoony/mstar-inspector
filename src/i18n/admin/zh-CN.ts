@@ -68,6 +68,17 @@ export const zhCNAdmin: AdminDictionary = {
       proAppLimitCurrent: "对新 App 生效的上限：{value}。",
       proAppLimitUnreadable:
         "无法读取已存储的 Pro 套餐 App 上限，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      billingGraceTitle: "逾期宽限期",
+      billingGraceDescription:
+        "付款失败的租户在订阅到期之前可继续使用的时长。宽限截止时间在付款失败时确定，因此修改只对之后的失败生效。",
+      billingGraceLabel: "宽限期（小时）",
+      billingGraceRange: "允许范围：{min}–{max} 小时。超出范围的值会被拒绝。",
+      billingGraceSave: "保存",
+      billingGraceSaved: "已保存。",
+      billingGraceFailed: "修改逾期宽限期失败。",
+      billingGraceCurrent: "下一次逾期事件生效值：{hours} 小时。",
+      billingGraceUnreadable:
+        "无法读取已存储的逾期宽限期，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       checkTitle: "检查预算",
       checkDescription:
         "审查等待其 GitHub Check 的时长：terminalize hook 与唯一一次终态 update。审查不会被这两个上限阻塞。",

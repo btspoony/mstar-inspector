@@ -113,6 +113,8 @@ export type SweepWarnFields = Omit<WebhookStageWarnLog, "event" | "reason"> & {
     | "ops_lifecycle_reconcile_failed"
     | "ops_check_reconcile_failed"
     | "ops_route_reconcile_failed"
+    | "ops_billing_due_reconcile_failed"
+    | "ops_billing_due_reconcile_capped"
     | "maintenance_skip";
 };
 

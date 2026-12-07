@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import {
+  BILLING_PAST_DUE_GRACE_DEFAULT,
+  BILLING_PAST_DUE_GRACE_KEY,
+  BILLING_PAST_DUE_GRACE_MAX,
+  BILLING_PAST_DUE_GRACE_MIN,
   CHECK_TERMINALIZE_KEY,
   CHECK_UPDATE_KEY,
   COMMENT_CLAIM_ATTEMPTS_KEY,
@@ -16,10 +20,13 @@ import {
   RUNTIME_SETTING_DOMAINS,
   SYSTEM_CONCURRENCY_KEY,
   UnknownWorkspaceError,
+  getBillingPastDueGrace,
   getMaintenanceMode,
   isRuntimeSettingKey,
   readOfficialWorkspaceId,
   reviewRunState,
+  parseBillingPastDueGrace,
+  setBillingPastDueGrace,
   setMaintenanceMode,
   setOfficialWorkspace,
 } from "../../src/dashboard/runtime-config-store";
@@ -607,6 +614,7 @@ describe("key domain registry (contract § 7.2.5)", () => {
     MAINTENANCE_ENABLED_KEY,
     MAINTENANCE_REASON_KEY,
     MAINTENANCE_SINCE_KEY,
+    BILLING_PAST_DUE_GRACE_KEY,
   ];
 
   test("every registered domain is a prefix of at least one accepted key", () => {
@@ -627,6 +635,7 @@ describe("key domain registry (contract § 7.2.5)", () => {
       MAINTENANCE_ENABLED_KEY,
       MAINTENANCE_REASON_KEY,
       MAINTENANCE_SINCE_KEY,
+      BILLING_PAST_DUE_GRACE_KEY,
     ]);
     expect(isRuntimeSettingKey(OFFICIAL_WORKSPACE_KEY)).toBe(true);
   });
@@ -704,5 +713,100 @@ describe("reviewRunState's lazy maintenance read", () => {
 
     expect(await reviewRunState(spy.db)).toMatchObject({ state: "paused-maintenance" });
     expect(spy.reads()).toBe(1);
+  });
+});
+
+describe("past-due grace setting", () => {
+  function seedGrace(db: TestD1, value: string | null): void {
+    db.raw
+      .prepare("DELETE FROM review_runtime_settings WHERE key = ?")
+      .run(BILLING_PAST_DUE_GRACE_KEY);
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, NULL)",
+      )
+      .run(BILLING_PAST_DUE_GRACE_KEY, value, NOW);
+  }
+
+  test("an absent row reads the documented 72-hour default", async () => {
+    const db = createMigratedTestD1();
+    expect(await getBillingPastDueGrace(db)).toEqual({ hours: 72, degraded: false });
+    expect(parseBillingPastDueGrace(new Map())).toEqual({ hours: 72, degraded: false });
+  });
+
+  test("both bounds are stored and read back", async () => {
+    const db = createMigratedTestD1();
+    expect(await setBillingPastDueGrace(db, 1, "operator")).toBe(1);
+    expect(await getBillingPastDueGrace(db)).toEqual({ hours: 1, degraded: false });
+    expect(await setBillingPastDueGrace(db, 720, "operator")).toBe(720);
+    expect(await getBillingPastDueGrace(db)).toEqual({ hours: 720, degraded: false });
+  });
+
+  test("a value outside the range writes neither a row nor an audit entry", async () => {
+    const db = createMigratedTestD1();
+    const before = audits(db).length;
+    for (const value of [0, 721, 7.5, Number.NaN]) {
+      await expect(setBillingPastDueGrace(db, value, "operator")).rejects.toThrow();
+    }
+    expect(
+      db.raw
+        .query("SELECT COUNT(*) AS n FROM review_runtime_settings WHERE key = ?")
+        .get(BILLING_PAST_DUE_GRACE_KEY),
+    ).toEqual({ n: 0 });
+    expect(audits(db)).toHaveLength(before);
+  });
+
+  test("an accepted write audits the before/after pair with the actor", async () => {
+    const db = createMigratedTestD1();
+    seedGrace(db, "48");
+    await setBillingPastDueGrace(db, 24, "Support-Bot");
+    expect(audits(db).at(-1)).toEqual({
+      action: "runtime.billing_past_due_grace.set",
+      target_type: "runtime",
+      target_id: BILLING_PAST_DUE_GRACE_KEY,
+      detail: { before: 48, after: 24 },
+    });
+  });
+
+  test("an untrusted stored value answers the default with a degraded reason", async () => {
+    const db = createMigratedTestD1();
+    for (const value of ["0", "721", "7.5", ""]) {
+      seedGrace(db, value);
+      expect(await getBillingPastDueGrace(db), value).toEqual({
+        hours: BILLING_PAST_DUE_GRACE_DEFAULT,
+        degraded: true,
+        reason: "untrusted",
+      });
+    }
+    // An aggregate read that selected the key but answered no value.
+    expect(
+      parseBillingPastDueGrace(new Map([[BILLING_PAST_DUE_GRACE_KEY, undefined]])),
+    ).toEqual({ hours: BILLING_PAST_DUE_GRACE_DEFAULT, degraded: true, reason: "malformed" });
+  });
+
+  test("a failed read answers the default rather than throwing", async () => {
+    const db = createMigratedTestD1();
+    const broken = {
+      prepare: () => {
+        throw new Error("d1 down");
+      },
+    } as unknown as Parameters<typeof getBillingPastDueGrace>[0];
+    expect(await getBillingPastDueGrace(broken)).toEqual({
+      hours: 72,
+      degraded: true,
+      reason: "read-failed",
+    });
+  });
+
+  test("the key is the one the canonical past-due event already reads", () => {
+    expect(BILLING_PAST_DUE_GRACE_KEY).toBe("billing.past_due_grace_hours");
+  });
+
+  test("the bounds are the brief's 1..720", () => {
+    expect([
+      BILLING_PAST_DUE_GRACE_MIN,
+      BILLING_PAST_DUE_GRACE_MAX,
+      BILLING_PAST_DUE_GRACE_DEFAULT,
+    ]).toEqual([1, 720, 72]);
   });
 });

@@ -5,6 +5,7 @@ import { defaultSweepLog, runSweep } from "./sweep";
 import { reconcileReviewLifecycle } from "./lifecycle-reconcile";
 import { reconcileReviewChecks } from "./check-reconcile";
 import { reconcileReviewRoute } from "../pipeline/route-reconcile";
+import { applyDueBillingEvents } from "../store/billing-events";
 import { redactSecrets } from "../pipeline/redact";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import { IDEMPOTENCY_SECONDS } from "../contracts/idem";
@@ -1080,6 +1081,37 @@ const saasApp = new Hono<{ Bindings: Env }>()
  */
 export const CHECK_RECOVERY_CRON = "* * * * *";
 
+/**
+ * Passes one billing reconciliation gives each cron tick. Each pass applies
+ * everything currently due, so a capped run drains a backlog over a few ticks
+ * instead of holding the invocation past its budget.
+ */
+const BILLING_DUE_MAX_PASSES = 5;
+
+/**
+ * Apply the deferred billing events that have come due. SaaS only: a
+ * self-hosted deployment has no billing inbox, and the free workspace never
+ * needs one. A failure is logged and swallowed — the deferred rows keep their
+ * `applied_at` unset, so the next tick retries them.
+ */
+async function reconcileDueBillingEvents(db: D1Database): Promise<void> {
+  for (let pass = 0; pass < BILLING_DUE_MAX_PASSES; pass++) {
+    const result = await applyDueBillingEvents(db);
+    if (result.examined === 0) return;
+    defaultSweepLog.info?.(
+      { event: "ops_billing_due_reconcile", ...result },
+      "deferred billing events reconciled",
+    );
+  }
+  defaultSweepLog.warn(
+    {
+      event: "ops_billing_due_reconcile_capped",
+      detail: `pass cap ${BILLING_DUE_MAX_PASSES} reached — the next tick continues`,
+    },
+    "deferred billing events remain due past the pass cap",
+  );
+}
+
 async function runCheckReconcileStage(
   env: ScheduledEnv,
   waitUntil?: (promise: Promise<unknown>) => void,
@@ -1229,6 +1261,19 @@ export default {
         "ops sweep skipped",
       );
       return;
+    }
+    if ((env as Env).DEPLOYMENT_MODE === "saas") {
+      try {
+        await reconcileDueBillingEvents(db);
+      } catch (error) {
+        defaultSweepLog.warn(
+          {
+            event: "ops_billing_due_reconcile_failed",
+            detail: redactSecrets(error instanceof Error ? error.message : String(error)),
+          },
+          "deferred billing reconciliation failed",
+        );
+      }
     }
     try {
       await runSweep(db, { alertUrl: env.ALERT_WEBHOOK_URL, queue: env.REVIEW_QUEUE });
