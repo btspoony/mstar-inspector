@@ -520,6 +520,77 @@ describe("the subscription state machine derives grants and revocations", () => 
       expect(facts.subscription()).toMatchObject({ payment_status: "current", grace_until: null });
     });
 
+    test("a later repaired notice about an older period wins by sequence", async () => {
+      const database = withGrace(db());
+      const facts = factsOf(database);
+      await applyOn(database, started());
+
+      // B is dunned at day 10.
+      await applyOn(
+        database,
+        gatewayEvent({
+          sourceEventId: "evt-past-due-b-day10",
+          sequence: 2,
+          type: "subscription.past_due",
+          occurredAt: "2027-01-10T00:00:00.000Z",
+          effectiveAt: "2027-01-10T00:00:00.000Z",
+          payload: { subscriptionRef: "sub-1" },
+        }),
+      );
+      expect(facts.subscription()).toMatchObject({ grace_until: "2027-01-12T00:00:00.000Z" });
+
+      // A repaired notice about the older period A lands at a LATER sequence but
+      // carries day 5. The consumer applies in sequence order, so this is the
+      // dunning it now holds.
+      await applyOn(
+        database,
+        gatewayEvent({
+          sourceEventId: "evt-past-due-a-repaired",
+          sequence: 3,
+          type: "subscription.past_due",
+          occurredAt: "2027-01-11T00:00:00.000Z",
+          effectiveAt: "2027-01-05T00:00:00.000Z",
+          payload: { subscriptionRef: "sub-1" },
+        }),
+        { now: new Date("2027-01-11T00:00:00.000Z") },
+      );
+      expect(facts.subscription()).toMatchObject({ grace_until: "2027-01-07T00:00:00.000Z" });
+
+      // C pays, then the gateway's correction re-asserts the dunning. It must
+      // repeat day 5 — the sequence-latest notice — and must not jump back to
+      // B's day 10.
+      await applyOn(
+        database,
+        gatewayEvent({
+          sourceEventId: "evt-renewed-c-2",
+          sequence: 4,
+          type: "subscription.renewed",
+          occurredAt: "2027-02-07T00:00:00.000Z",
+          effectiveAt: C_START,
+          payload: { subscriptionRef: "sub-1", planId: "pro", periodStart: C_START, periodEnd: C_END },
+        }),
+        { now: new Date(C_PAID_AT) },
+      );
+      expect(facts.subscription()).toMatchObject({ payment_status: "current", grace_until: null });
+
+      await applyOn(
+        database,
+        gatewayEvent({
+          sourceEventId: "evt-correction-a-instant",
+          sequence: 5,
+          type: "subscription.past_due",
+          occurredAt: "2027-02-07T00:00:00.000Z",
+          effectiveAt: "2027-01-05T00:00:00.000Z",
+          payload: { subscriptionRef: "sub-1" },
+        }),
+        { now: new Date(C_PAID_AT) },
+      );
+      expect(facts.subscription()).toMatchObject({
+        payment_status: "past_due",
+        grace_until: "2027-01-07T00:00:00.000Z",
+      });
+    });
+
     test("a dunning for another subscription reference is ignored", async () => {
       const database = withGrace(db());
       const facts = factsOf(database);
