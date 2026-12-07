@@ -306,4 +306,3 @@ export async function recordCheckRecoveryOwedRetry(
     .run();
   return written.meta.changes === 1;
 }
-
