@@ -2,6 +2,13 @@ import { Hono, type Context, type Handler } from "hono";
 import { getCookie } from "hono/cookie";
 import { orderedReads } from "./ordered-reads";
 import { providerCatalog } from "./provider-catalog";
+import {
+  billingCancelRoute,
+  billingCatalogRoute,
+  billingCheckoutRoute,
+  billingPortalRoute,
+  billingReadRoute,
+} from "./billing-routes";
 import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine";
 import { deploymentModeOf, type DeploymentMode, type Env } from "../worker/env";
 import {
@@ -360,7 +367,7 @@ export type DashboardVariables = {
   primarySession?: D1SessionResult<DashboardDb>;
 };
 
-type DashboardContext = Context<{ Bindings: Env; Variables: DashboardVariables }>;
+export type DashboardContext = Context<{ Bindings: Env; Variables: DashboardVariables }>;
 
 type WorkspaceScope = { workspaceId: string; role: WorkspaceRole };
 
@@ -759,7 +766,7 @@ function classifyDashboardPath(pathname: string): { kind: "workspace"; ref: stri
   return { kind: "other" };
 }
 
-async function tenantNotFound(c: DashboardContext): Promise<Response> {
+export async function tenantNotFound(c: DashboardContext): Promise<Response> {
   return wantsHtml(c.req.header("Accept") ?? null)
     ? c.html(notFoundPage(requestLocale(c)), 404)
     : await c.notFound();
@@ -2438,7 +2445,7 @@ export async function requireMember(c: DashboardContext): Promise<
   return { ok: true, session, db, user, scope };
 }
 
-function canManageRole(role: WorkspaceRole | null): boolean {
+export function canManageRole(role: WorkspaceRole | null): boolean {
   return role === "owner" || role === "admin";
 }
 
@@ -8796,6 +8803,26 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number/reviews", handler: (c) => pullRequestRecordsRoute(c, () => requireWorkspaceManagerJson(c), "reviews"), access: "write" },
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number/failures", handler: (c) => pullRequestRecordsRoute(c, () => requireWorkspaceManagerJson(c), "failures"), access: "write" },
   { method: "get", path: "/api/members", handler: memberListRoute, access: "read" },
+  { method: "get", path: "/api/billing", handler: billingReadRoute, access: "read" },
+  { method: "get", path: "/api/billing/catalog", handler: billingCatalogRoute, access: "read" },
+  {
+    method: "post",
+    path: "/api/billing/subscription/checkout",
+    handler: billingCheckoutRoute,
+    access: "write",
+  },
+  {
+    method: "post",
+    path: "/api/billing/subscription/portal",
+    handler: billingPortalRoute,
+    access: "write",
+  },
+  {
+    method: "post",
+    path: "/api/billing/subscription/cancel",
+    handler: billingCancelRoute,
+    access: "write",
+  },
   { method: "get", path: "/api/members/invites", handler: inviteListRoute, access: "write" },
   { method: "post", path: "/api/members/invites", handler: inviteCreateRoute, access: "write" },
   { method: "post", path: "/api/members/invites/:id/revoke", handler: inviteRevokeRoute, access: "write" },
