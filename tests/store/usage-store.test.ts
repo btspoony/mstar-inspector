@@ -3,8 +3,10 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, createTestD1, execMigrationScript, type TestD1 } from "./helpers";
 import { readBotMultiplier, rpFor } from "../../src/store/quota-store";
+import { authorizeReviewExecution, releaseCreditAuthorization } from "../../src/store/review-credits";
 import { BOT_MULTIPLIER_MAX } from "../../src/contracts/rp-limits";
 import { REVIEW_LEVELS } from "../../packages/shared/src/runtime";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 import {
   chargeUsage,
   hasUsageEventForExecutionToken,
@@ -794,5 +796,257 @@ describe("D15 — the owner's own reviews are ×1, a consumer pays the stored fa
       { execution_token: "consumer-run", rp: 400 },
       { execution_token: "owner-run", rp: 100 },
     ]);
+  });
+});
+
+describe("chargeUsage — the SaaS Credit debit rides the same batch", () => {
+  /** A paid workspace: no Free lot is minted, so the fixture's lots are the only balance. */
+  function creditDb(): TestD1 {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_catalog_versions (
+           id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+           shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+           byok_rate_bps, created_at
+         ) VALUES ('cat-pro', 'pro', ?, 0, 5, 0, 0, 100000000, 0, 20, 500, ?)`,
+      )
+      .run(AT, AT);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at,
+           catalog_version_id, current_period_start, current_period_end
+         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2026-11-15T00:00:00.000Z')`,
+      )
+      .run(AT, AT, "2026-10-15T00:00:00.000Z");
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('lot-comp', 'default', 'comp', 500000, 500000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(AT);
+    return db;
+  }
+
+  async function authorize(db: TestD1, executionToken: string) {
+    const result = await authorizeReviewExecution(db, {
+      mode: "saas",
+      workspaceId: USAGE.workspaceId,
+      reviewId: USAGE.reviewId,
+      executionToken,
+      level: USAGE.level,
+      source: USAGE.source,
+      multiplier: USAGE.multiplier,
+      now: new Date(AT),
+    });
+    if (result.kind !== "authorized") throw new Error(`preflight refused with ${result.kind}`);
+    return result;
+  }
+
+  const ENTRY_COUNT = "SELECT COUNT(*) AS n FROM billing_credit_entries";
+
+  test("the RP fact and the FEFO debit commit together, and the hold is consumed", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    // 6 RP (deep, ×1) at 20 RP per Credit = 0.3 Credits.
+    expect(authorization.amountMicros).toBe(300_000);
+
+    const outcome = await chargeUsage(db, {
+      ...USAGE,
+      executionToken: "token-credit",
+      creditAuthorization: authorization,
+    });
+
+    expect(outcome).toEqual({ charged: true });
+    expect(
+      db.raw.query("SELECT review_id, seq, rp, source FROM usage_events").all(),
+    ).toEqual([{ review_id: "review-a", seq: 1, rp: 6, source: "shared" }]);
+    expect(
+      db.raw
+        .query(
+          `SELECT lot_id, kind, amount_micros, review_id, seq, execution_token
+             FROM billing_credit_entries`,
+        )
+        .all(),
+    ).toEqual([
+      {
+        lot_id: "lot-comp",
+        kind: "consume",
+        amount_micros: -300_000,
+        review_id: "review-a",
+        seq: 1,
+        execution_token: "token-credit",
+      },
+    ]);
+    expect(db.raw.query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-comp'").get())
+      .toEqual({ remaining_micros: 200_000 });
+    expect(
+      db.raw.query("SELECT status, resolved_at FROM billing_credit_holds WHERE execution_token = 'token-credit'").get(),
+    ).toMatchObject({ status: "consumed" });
+  });
+
+  test("a replay is already-charged and appends no second consumption", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    const input = { ...USAGE, executionToken: "token-credit", creditAuthorization: authorization };
+
+    expect(await chargeUsage(db, input)).toEqual({ charged: true });
+    expect(await chargeUsage(db, input)).toEqual({ charged: false });
+
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 1 });
+    expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 1 });
+    expect(db.raw.query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-comp'").get())
+      .toEqual({ remaining_micros: 200_000 });
+  });
+
+  test("a hold that no longer admits the amount refuses without writing the RP fact", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    db.raw.prepare("UPDATE billing_credit_lots SET remaining_micros = 1 WHERE id = 'lot-comp'").run();
+
+    const outcome = await chargeUsage(db, {
+      ...USAGE,
+      executionToken: "token-credit",
+      creditAuthorization: authorization,
+    });
+
+    expect(outcome).toEqual({ charged: false, refused: "insufficient-credits" });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+    expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 0 });
+  });
+
+  test("a FEFO lot that moves after preparation aborts usage and ledger together", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    // The documented race: the batch is composed, then a newly granted
+    // earlier-expiry lot makes the prepared allocation skip it.
+    const racing: D1Like = {
+      prepare: (query: string) => db.prepare(query),
+      batch: async (statements: D1StatementLike[]) => {
+        db.raw
+          .prepare(
+            `INSERT INTO billing_credit_lots (
+               id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+               sequence, catalog_version_id, source_ref, created_at
+             ) VALUES ('lot-early', 'default', 'comp', 500000, 500000, '2999-01-10T00:00:00.000Z', 2, NULL, NULL, ?)`,
+          )
+          .run(AT);
+        return db.batch(statements);
+      },
+    };
+
+    await expect(
+      chargeUsage(racing, {
+        ...USAGE,
+        executionToken: "token-credit",
+        creditAuthorization: authorization,
+      }),
+    ).rejects.toThrow(/earlier FEFO Credit lot/);
+
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+    expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 0 });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM workspace_quota_binding").get()).toEqual({ n: 0 });
+    expect(
+      db.raw.query("SELECT status FROM billing_credit_holds WHERE execution_token = 'token-credit'").get(),
+    ).toEqual({ status: "active" });
+  });
+
+  test("a surrendered reservation cannot be consumed", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    await releaseCreditAuthorization(db, "token-credit", new Date(AT));
+
+    await expect(
+      chargeUsage(db, { ...USAGE, executionToken: "token-credit", creditAuthorization: authorization }),
+    ).rejects.toThrow(/no active Credit hold/);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+    expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 0 });
+  });
+
+  test("a consumed reservation with no usage row is a conflict", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    db.raw
+      .prepare(
+        `UPDATE billing_credit_holds SET status = 'consumed', resolved_at = ? WHERE execution_token = 'token-credit'`,
+      )
+      .run(AT);
+
+    await expect(
+      chargeUsage(db, { ...USAGE, executionToken: "token-credit", creditAuthorization: authorization }),
+    ).rejects.toThrow(/consumed Credit hold but no usage row/);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+  });
+
+  test("an authorization pinned for another charge is refused before any write", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+
+    await expect(
+      chargeUsage(db, {
+        ...USAGE,
+        executionToken: "token-credit",
+        reviewId: "review-other",
+        creditAuthorization: authorization,
+      }),
+    ).rejects.toThrow(/does not match the charge/);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("chargeUsage — a zero-rate own-key review still has its ledger identity", () => {
+  test("a zero-rate charge appends one lot-less consumption and its replay appends none", async () => {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_catalog_versions (
+           id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+           shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+           byok_rate_bps, created_at
+         ) VALUES ('cat-pro', 'pro', ?, 0, 5, 0, 0, 100000000, 0, 20, 500, ?)`,
+      )
+      .run(AT, AT);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at,
+           catalog_version_id, current_period_start, current_period_end
+         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2026-11-15T00:00:00.000Z')`,
+      )
+      .run(AT, AT, "2026-10-15T00:00:00.000Z");
+    // A zero rate is a real free own-key review: the profile in force prices at 0.
+    db.raw.prepare("UPDATE quota_profiles SET byok_rate_bps = 0 WHERE id = 'quota-v1'").run();
+
+    const authorization = await authorizeReviewExecution(db, {
+      mode: "saas",
+      workspaceId: USAGE.workspaceId,
+      reviewId: USAGE.reviewId,
+      executionToken: "token-zero",
+      level: "deep",
+      source: "byok",
+      multiplier: 1,
+      now: new Date(AT),
+    });
+    if (authorization.kind !== "authorized") throw new Error("expected a zero-rate authorization");
+    expect(authorization.amountMicros).toBe(0);
+
+    const input = {
+      ...USAGE,
+      executionToken: "token-zero",
+      source: "byok" as const,
+      creditAuthorization: authorization,
+    };
+    expect(await chargeUsage(db, input)).toEqual({ charged: true });
+    expect(await chargeUsage(db, input)).toEqual({ charged: false });
+
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 1 });
+    expect(
+      db.raw.query(`SELECT lot_id, kind, amount_micros FROM billing_credit_entries`).all(),
+    ).toEqual([{ lot_id: null, kind: "consume", amount_micros: 0 }]);
   });
 });

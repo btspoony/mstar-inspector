@@ -1,0 +1,311 @@
+import { describe, expect, test } from "bun:test";
+import { createMigratedTestD1, type TestD1 } from "./helpers";
+import { readCreditBalance } from "../../src/store/billing-credits";
+import {
+  authorizeReviewExecution,
+  releaseCreditAuthorization,
+  type AuthorizeReviewExecutionInput,
+} from "../../src/store/review-credits";
+import type { D1Like } from "../../src/store/types";
+
+// Fixed instants: migration 0121 schedules its large-base profile for the first
+// day of the NEXT month at fixture time, so the profile in force here is the
+// one seeded by `db()` below (2026-11-01) — base 10/20/60, 1 Credit = 20 RP.
+// At the default BYOK rate (500 bps) that is exactly 0.025 / 0.05 / 0.15
+// Credits for Quick / Standard / Deep.
+const AT = "2026-12-05T00:00:00.000Z";
+const NOW = new Date(AT);
+const WORKSPACE = "default";
+const PROFILE_EFFECTIVE = "2026-11-01T00:00:00.000Z";
+const PERIOD_START = "2026-11-15T00:00:00.000Z";
+const PERIOD_END = "2026-12-15T00:00:00.000Z";
+
+/** The production-shaped schema plus the large-base profile this suite prices under. */
+function db(byokRateBps = 500): TestD1 {
+  const database = createMigratedTestD1();
+  database.raw
+    .prepare(
+      `INSERT INTO quota_profiles (
+         id, version, effective_from, base_quick, base_standard, base_deep,
+         rp_per_credit, byok_rate_bps, notes, created_at, created_by
+       ) VALUES (
+         'quota-large-base', (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+         ?, 10, 20, 60, 20, ?, 'fixture', ?, 'migration')`,
+    )
+    .run(PROFILE_EFFECTIVE, byokRateBps, AT);
+  database.raw
+    .prepare(
+      `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+         ('quota-large-base', 'free', 2000), ('quota-large-base', 'pro', 20000)`,
+    )
+    .run();
+  return database;
+}
+
+function authInput(overrides: Partial<AuthorizeReviewExecutionInput> = {}): AuthorizeReviewExecutionInput {
+  return {
+    mode: "saas",
+    workspaceId: WORKSPACE,
+    reviewId: "review-1",
+    executionToken: "exec-1",
+    level: "quick",
+    source: "shared",
+    multiplier: 1,
+    now: NOW,
+    ...overrides,
+  };
+}
+
+function seedCatalog(database: TestD1, id: string, planId: string): void {
+  database.raw
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES (?, ?, ?, 0, 5, 0, 0, 100000000, 0, 20, 500, ?)`,
+    )
+    .run(id, planId, PERIOD_START, PERIOD_START);
+  database.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (
+         workspace_id, plan_id, status, created_at, updated_at,
+         catalog_version_id, current_period_start, current_period_end
+       ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?)`,
+    )
+    .run(WORKSPACE, planId, AT, AT, id, PERIOD_START, PERIOD_END);
+}
+
+function seedLot(database: TestD1, id: string, micros: number): void {
+  database.raw
+    .prepare(
+      `INSERT INTO billing_credit_lots (
+         id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+         sequence, catalog_version_id, source_ref, created_at
+       ) VALUES (?, ?, 'comp', ?, ?, NULL, 1, NULL, NULL, ?)`,
+    )
+    .run(id, WORKSPACE, micros, micros, AT);
+}
+
+function holdOf(database: TestD1, executionToken: string): Record<string, unknown> | null {
+  return database.raw
+    .query(
+      `SELECT execution_token, workspace_id, amount_micros, status, catalog_version_id, review_id,
+              expires_at, resolved_at
+         FROM billing_credit_holds WHERE execution_token = ?`,
+    )
+    .get(executionToken) as Record<string, unknown> | null;
+}
+
+describe("authorizeReviewExecution — pinned, fail-closed preflight", () => {
+  test("a shared review reserves its RP price converted to Credits", async () => {
+    const database = db();
+    const result = await authorizeReviewExecution(database, authInput());
+
+    expect(result.kind).toBe("authorized");
+    if (result.kind !== "authorized") throw new Error("expected an authorization");
+    // ceil(10 × 1) = 10 RP at 20 RP per Credit = 0.5 Credits.
+    expect(result.amountMicros).toBe(500_000);
+    expect(result.quotaProfileId).toBe("quota-large-base");
+
+    expect(holdOf(database, "exec-1")).toMatchObject({
+      workspace_id: WORKSPACE,
+      amount_micros: 500_000,
+      status: "active",
+      review_id: "review-1",
+    });
+    expect(holdOf(database, "exec-1")!.catalog_version_id).toBeString();
+    const balance = await readCreditBalance(database, WORKSPACE, NOW);
+    expect(balance.reservedMicros).toBe(500_000);
+  });
+
+  test("own-key prices scale with the actual level at the default rate", async () => {
+    const database = db();
+    const expected = { quick: 25_000, default: 50_000, deep: 150_000 };
+    for (const level of ["quick", "default", "deep"] as const) {
+      const result = await authorizeReviewExecution(
+        database,
+        authInput({ level, source: "byok", executionToken: `exec-${level}`, reviewId: `review-${level}` }),
+      );
+      if (result.kind !== "authorized") throw new Error(`expected ${level} to authorize`);
+      // 0.025 / 0.05 / 0.15 Credits — base × 1e6 × 500 ÷ (10_000 × 20).
+      expect(result.amountMicros).toBe(expected[level]);
+    }
+  });
+
+  test("the pinned rate is the profile's: 0 and 0.15 both price, and the multiplier is 1", async () => {
+    const free = db(0);
+    const zero = await authorizeReviewExecution(
+      free,
+      authInput({ source: "byok", multiplier: 4 }),
+    );
+    if (zero.kind !== "authorized") throw new Error("expected a zero-rate authorization");
+    expect(zero.amountMicros).toBe(0);
+    expect(holdOf(free, "exec-1")).toMatchObject({ amount_micros: 0, status: "active" });
+
+    const premium = db(1500);
+    const priced = await authorizeReviewExecution(premium, authInput({ source: "byok", multiplier: 4 }));
+    if (priced.kind !== "authorized") throw new Error("expected a priced authorization");
+    // The owner multiplier never scales an own-key charge: 10 × 1e6 × 1500 ÷ 2e5.
+    expect(priced.amountMicros).toBe(75_000);
+  });
+
+  test("an amount past the available balance is refused and writes no hold", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-small", 100);
+
+    const result = await authorizeReviewExecution(database, authInput({ source: "byok" }));
+
+    expect(result).toEqual({ kind: "refused", refusal: "insufficient-credits" });
+    expect(holdOf(database, "exec-1")).toBeNull();
+  });
+
+  test("concurrent authorizations cannot reserve the same Credits twice", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-exact", 500_000);
+
+    const [first, second] = await Promise.all([
+      authorizeReviewExecution(database, authInput()),
+      authorizeReviewExecution(database, authInput({ executionToken: "exec-2" })),
+    ]);
+
+    const kinds = [first.kind, second.kind].sort();
+    expect(kinds).toEqual(["authorized", "refused"]);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get(),
+    ).toEqual({ n: 1 });
+  });
+
+  test("self-hosted returns before any billing read", async () => {
+    const guarded = {
+      prepare() {
+        throw new Error("self-hosted performed a billing read");
+      },
+      batch() {
+        throw new Error("self-hosted performed a billing write");
+      },
+    } as unknown as D1Like;
+
+    const result = await authorizeReviewExecution(guarded, authInput({ mode: "self-hosted" }));
+
+    expect(result).toEqual({ kind: "self-hosted" });
+  });
+
+  test("a multi-Credit price outside the RP domain is refused without a billing read", async () => {
+    const guarded = {
+      prepare() {
+        throw new Error("an unpriceable review read billing state");
+      },
+      batch() {
+        throw new Error("an unpriceable review wrote billing state");
+      },
+    } as unknown as D1Like;
+
+    const result = await authorizeReviewExecution(guarded, authInput({ multiplier: 0 }));
+
+    expect(result).toEqual({ kind: "refused", refusal: "price-out-of-domain" });
+  });
+
+  test("a paid period without its pinned snapshot is refused", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    database.raw
+      .prepare(`UPDATE workspace_subscriptions SET catalog_version_id = NULL WHERE workspace_id = ?`)
+      .run(WORKSPACE);
+    seedLot(database, "lot-1", 500_000);
+
+    const result = await authorizeReviewExecution(database, authInput());
+
+    expect(result).toEqual({ kind: "refused", refusal: "billing-period-unconfigured" });
+    expect(holdOf(database, "exec-1")).toBeNull();
+  });
+
+  test("a past-due period is refused once its grace deadline has passed, and admitted before it", async () => {
+    const late = db();
+    seedCatalog(late, "cat-pro", "pro");
+    seedLot(late, "lot-1", 500_000);
+    late.raw
+      .prepare(
+        `UPDATE workspace_subscriptions
+            SET payment_status = 'past_due', grace_until = '2026-12-01T00:00:00.000Z'
+          WHERE workspace_id = ?`,
+      )
+      .run(WORKSPACE);
+
+    expect(await authorizeReviewExecution(late, authInput())).toEqual({
+      kind: "refused",
+      refusal: "not-entitled",
+    });
+    expect(holdOf(late, "exec-1")).toBeNull();
+
+    const graceful = db();
+    seedCatalog(graceful, "cat-pro", "pro");
+    seedLot(graceful, "lot-1", 500_000);
+    graceful.raw
+      .prepare(
+        `UPDATE workspace_subscriptions
+            SET payment_status = 'past_due', grace_until = '2026-12-06T00:00:00.000Z'
+          WHERE workspace_id = ?`,
+      )
+      .run(WORKSPACE);
+
+    expect((await authorizeReviewExecution(graceful, authInput())).kind).toBe("authorized");
+  });
+
+  test("a replayed preflight keeps its first reservation and reserved amount", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-1", 500_000);
+
+    const first = await authorizeReviewExecution(database, authInput());
+    const replay = await authorizeReviewExecution(database, authInput());
+
+    if (first.kind !== "authorized" || replay.kind !== "authorized") {
+      throw new Error("expected both preflights to authorize");
+    }
+    expect(replay.amountMicros).toBe(first.amountMicros);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get(),
+    ).toEqual({ n: 1 });
+    expect((await readCreditBalance(database, WORKSPACE, NOW)).reservedMicros).toBe(500_000);
+  });
+
+  test("release surrenders the reservation once and refreshes the available balance", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-1", 500_000);
+    await authorizeReviewExecution(database, authInput());
+    expect((await readCreditBalance(database, WORKSPACE, NOW)).availableMicros).toBe(0);
+
+    await releaseCreditAuthorization(database, "exec-1", NOW);
+    const released = holdOf(database, "exec-1")!;
+    expect(released.status).toBe("released");
+    expect(released.resolved_at).toBe(AT);
+    expect((await readCreditBalance(database, WORKSPACE, NOW)).availableMicros).toBe(500_000);
+
+    // A second release is a no-op: nothing is re-stamped.
+    await releaseCreditAuthorization(database, "exec-1", new Date("2026-12-06T00:00:00.000Z"));
+    expect(holdOf(database, "exec-1")).toEqual(released);
+
+    const projection = database.raw
+      .query(`SELECT reserved_micros, updated_at FROM workspace_billing_projection WHERE workspace_id = ?`)
+      .get(WORKSPACE) as { reserved_micros: number; updated_at: string };
+    expect(projection).toEqual({ reserved_micros: 0, updated_at: AT });
+  });
+
+  test("release never touches a consumed reservation", async () => {
+    const database = db();
+    await authorizeReviewExecution(database, authInput());
+    database.raw
+      .prepare(
+        `UPDATE billing_credit_holds SET status = 'consumed', resolved_at = ? WHERE execution_token = 'exec-1'`,
+      )
+      .run(AT);
+
+    await releaseCreditAuthorization(database, "exec-1", NOW);
+
+    expect(holdOf(database, "exec-1")).toMatchObject({ status: "consumed", resolved_at: AT });
+  });
+});
