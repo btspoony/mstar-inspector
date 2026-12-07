@@ -6823,21 +6823,22 @@ describe("owed Check reconciliation (§7.2)", () => {
     seedWatermark(db);
     seedDebt(db);
     await claim(db);
+    const roundMs = 6_000;
     const settings = {
       ...RECONCILE_DEFAULTS,
       checkMaxRequests: 12,
       checkPerRequestMs: 500,
-      checkRunBudgetMs: 3_000,
+      checkRunBudgetMs: roundMs,
     };
     for (const [key, value] of [
       ["platform.reconcile.check.max_requests", "12"],
       ["platform.reconcile.check.per_request_ms", "500"],
-      ["platform.reconcile.check.run_budget_ms", "3000"],
+      ["platform.reconcile.check.run_budget_ms", "6000"],
     ] as const) {
       db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
     }
     const reserve = checkOwedLaneReserve(settings);
-    expect(reserve).toEqual({ requests: 6, ms: 1_500 });
+    expect(reserve).toEqual({ requests: 5, ms: 2_500 });
 
     // Controlled clock: the first ordinary request ends inside the round but
     // leaves only 100ms before the owed lane's reserved window. The request
@@ -6848,7 +6849,8 @@ describe("owed Check reconciliation (§7.2)", () => {
     const fetchImpl = (async (_input: unknown, init?: RequestInit) => {
       calls += 1;
       if (calls === 1) {
-        clock = T0 + reserve.ms - 100;
+        // Leave only 100ms before the owed lane's reserved window opens.
+        clock = T0 + roundMs - reserve.ms - 100;
         return new Response("{}", { status: 200 });
       }
       if (calls > 2) throw new Error("request refused after the measured one");
@@ -6874,5 +6876,40 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(aborts[0]!).toBeGreaterThanOrEqual(40);
     // 500ms would mean the ordinary request walked into the owed lane's time.
     expect(aborts[0]!).toBeLessThan(350);
+  });
+  test("QC3-04 the minimum legal round still admits a due debt before ordinary work", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    await claim(db);
+    await claim(db, { headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", String(RECONCILE_LIMITS.checkMaxRequests.min)],
+      ["platform.reconcile.check.row_max_requests", String(RECONCILE_LIMITS.checkRowMaxRequests.min)],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    // The legal minimum cannot fund a cold row AND a debt in one pass; the
+    // debt must not be the one that starves every pass.
+    expect(checkOwedLaneReserve({
+      ...RECONCILE_DEFAULTS, checkMaxRequests: 6, checkRowMaxRequests: 6,
+      checkPerRequestMs: 500, checkRunBudgetMs: 3_000,
+    })).toEqual({ requests: 5, ms: 2_500 });
+
+    const credentials = scriptedCredentials(db, {
+      begin: async (identity) => ({
+        kind: "ready" as const,
+        remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+      }),
+    });
+    const first = await run(db, { now: () => T0, credentials });
+    expect(first.completed).toBe(0);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(linkedCheck(db)).toHaveLength(1);
+
+    // The debt is answered; ordinary work now owns the whole round.
+    const second = await run(db, { now: () => T0 + 300_000, credentials: scriptedCredentials(db, agreeingScript(db)) });
+    expect(second.completed).toBeGreaterThanOrEqual(1);
   });
 });

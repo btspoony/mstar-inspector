@@ -99,16 +99,23 @@ export function publicationTriggerBudgetOf(values: ReconcileValues): Publication
   };
 }
 
+/** What one owed-Check debt needs to reach GitHub: the credential probe, its
+ *  two admission reservations and the create request itself. */
+const CHECK_OWED_LANE_MIN_REQUESTS = credentials + discovery + 1;
+
 /**
  * The owed-Check lane's guaranteed share of one M7 pass (§8.1): the ordinary
  * Check batch runs first and could otherwise spend the whole round, leaving a
  * due debt unprocessed every pass. The share is a floor, never a cap — once
  * the debt lane has run, the rest of the allowance goes back to ordinary work.
- * It is carved only from what the ordinary lane can spare above one cold row.
+ * It is NEVER zero while a debt is due, not even at the legal minimum round:
+ * a debt that cannot be admitted this pass would be starved every pass. When
+ * the round cannot fund a cold row AND a debt, the debt wins and ordinary work
+ * simply defers to its next due time.
  */
 export function checkOwedLaneReserve(values: ReconcileValues): { requests: number; ms: number } {
-  const requests = Math.min(CHECK_ROW_MIN_REQUESTS, Math.max(0, values.checkMaxRequests - CHECK_ROW_MIN_REQUESTS));
-  const ms = Math.min(requests * values.checkPerRequestMs, Math.floor(values.checkRunBudgetMs / 2));
+  const requests = Math.min(CHECK_OWED_LANE_MIN_REQUESTS, values.checkMaxRequests);
+  const ms = Math.min(requests * values.checkPerRequestMs, values.checkRunBudgetMs);
   return { requests, ms };
 }
 
