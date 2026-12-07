@@ -401,14 +401,7 @@ function settledAuthorization(
       `review credit authorization: execution '${input.executionToken}' already belongs to another workspace`,
     );
   }
-  if (
-    hold.review_id !== input.reviewId ||
-    hold.level !== input.level ||
-    hold.source !== input.source ||
-    // A caller that could not read the current price factor names no different
-    // identity: the reservation's own pin stands, exactly as for a price.
-    (input.multiplier !== null && hold.multiplier !== input.multiplier)
-  ) {
+  if (hold.review_id !== input.reviewId || hold.level !== input.level || hold.source !== input.source) {
     throw new Error(
       `review credit authorization: execution '${input.executionToken}' replays with a different review identity`,
     );

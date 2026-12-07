@@ -18,6 +18,7 @@ import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
 import {
+  cleanupAttempt,
   failureCodeOf,
   prepareAttempt,
   settleAttemptFailure,
@@ -25,6 +26,10 @@ import {
   type AttemptRef,
   type ProcessDeps,
 } from "../../src/pipeline/review-attempt-execution";
+// Dynamic on purpose: the workflow imports `cloudflare:workers`, which only
+// resolves after the module mock above is registered (the suite's own seam).
+const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
+import { inlineWorkflowStep } from "../helpers/workflow-route";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
@@ -130,6 +135,24 @@ function failingBatches(db: TestD1, fragment: string, message: string): D1Like {
       }
       return db.batch(statements);
     },
+  };
+}
+
+/** The database, with every `review_bots` read failing like a lost read. */
+function failingBotReads(db: TestD1, message: string): D1Like {
+  return {
+    prepare: (sql) => {
+      if (!/FROM review_bots/.test(sql)) return db.prepare(sql);
+      const rejected = <T>() => Promise.reject(new Error(message)) as Promise<T>;
+      const statement: D1StatementLike = {
+        bind: () => statement,
+        first: rejected,
+        all: () => Promise.reject(new Error(message)),
+        run: () => Promise.reject(new Error(message)),
+      };
+      return statement;
+    },
+    batch: (statements) => db.batch(statements),
   };
 }
 
@@ -374,6 +397,137 @@ describe("prepareAttempt — a retry keeps the reservation", () => {
       status: "consumed",
     });
     expect(usageRows(db)).toHaveLength(1);
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — a retry reuses the pinned factor", () => {
+  test("a changed current multiplier does not invalidate the retained authorization", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    const ref = makeRef(payload);
+
+    h.sandbox.provisionOutcome = "unavailable";
+    await expect(prepareAttempt(deps, ref)).rejects.toBeInstanceOf(PhaseTransientError);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({
+      amount_micros: 50_000,
+      status: "active",
+    });
+
+    // The operator reprices the bot while the attempt waits for its retry: it is
+    // now a SHARED bot of another workspace, so `readBotMultiplier` reads 4
+    // instead of the own-bot 1.
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at)
+         VALUES ('other', 'other', 'Other', NULL, ?, NULL)`,
+      )
+      .run(at);
+    db.raw
+      .prepare("UPDATE review_bots SET workspace_id = 'other', multiplier = 4 WHERE id = ?")
+      .run(TEST_APP_ID);
+
+    h.sandbox.provisionOutcome = "provisioned";
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const step = await prepareAttempt(deps, ref);
+
+    expect(step.kind).toBe("prepared");
+    // The pinned 50 000 micro-Credits settle; the new factor never re-prices it.
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({
+      amount_micros: 50_000,
+      status: "consumed",
+    });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 1 });
+    expect(usageRows(db)).toHaveLength(1);
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — terminal cleanup releases the retained hold", () => {
+  test("a retry that exits at ensureRunnerConfig releases it", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    const ref = makeRef(payload);
+
+    h.sandbox.provisionOutcome = "unavailable";
+    await expect(prepareAttempt(deps, ref)).rejects.toBeInstanceOf(PhaseTransientError);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "active" });
+
+    // The next invocation cannot assemble the runner config, so it settles
+    // terminally without ever reaching `prepareAttempt` again.
+    deps.runnerConfigs.clear();
+    db.raw.prepare("DELETE FROM bot_model_chains WHERE bot_id = ?").run(TEST_APP_ID);
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+
+    const rows = failureRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ error_code: "review.config.unresolved" });
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "released" });
+    db.raw.close();
+  });
+
+  test("cleanup leaves a consumed hold and another attempt's hold untouched", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const step = await prepareAttempt(deps, makeRef(payload));
+    expect(step.kind).toBe("prepared");
+
+    const own = db.raw
+      .query(
+        `SELECT catalog_version_id, quota_profile_id FROM billing_credit_holds
+          WHERE execution_token = ?`,
+      )
+      .get(`usage-attempt:${ATTEMPT_ID}`) as {
+      catalog_version_id: string;
+      quota_profile_id: string;
+    };
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_holds (
+           execution_token, workspace_id, amount_micros, status, catalog_version_id,
+           review_id, quota_profile_id, level, source, multiplier, created_at, expires_at
+         ) VALUES ('usage-attempt:other', ?, 1000, 'active', ?, 'review-other', ?, 'default', 'byok', 1, ?, ?)`,
+      )
+      .run(WORKSPACE, own.catalog_version_id, own.quota_profile_id, at, at);
+
+    await cleanupAttempt(deps, makeRef(payload));
+
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "consumed" });
+    expect(holdOf(db, "usage-attempt:other")).toMatchObject({ status: "active" });
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — unlimited metering survives a multiplier read fault", () => {
+  test("a failed multiplier read stays an RP-only metering fault", async () => {
+    const db = await newDatabase();
+    seedUnlimitedWorkspace(db);
+    const deps = await buildDeps(db, {
+      d1: failingBotReads(db, "the bot multiplier read was lost"),
+      deploymentMode: "saas",
+    });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    expect(usageRows(db)).toHaveLength(0);
+    // The non-blocking metering gate reports the same fault, exactly as before.
+    expect(h.logLines.some((line) => line.msg.includes("review continues"))).toBe(true);
+    const rows = failureRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ stage: "usage", error_code: "review.metering.unrecorded" });
     db.raw.close();
   });
 });

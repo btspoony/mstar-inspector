@@ -390,11 +390,12 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     const first = await authorizeReviewExecution(database, authInput());
     if (first.kind !== "authorized") throw new Error(`expected an authorization, got ${first.kind}`);
 
-    // A bot row that can no longer be read names no different identity: the
-    // reservation's own factor stands.
-    const replay = await authorizeReviewExecution(database, authInput({ multiplier: null }));
-
-    expect(replay).toEqual(first);
+    // An unreadable factor, or one an operator changed meanwhile, names no
+    // different identity: the reservation's own pin stands.
+    for (const multiplier of [null, 4]) {
+      expect(await authorizeReviewExecution(database, authInput({ multiplier }))).toEqual(first);
+    }
+    expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 1 });
   });
 
   test("a Free replay across months only requires the workspace to still be Free", async () => {

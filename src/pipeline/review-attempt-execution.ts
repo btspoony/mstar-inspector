@@ -3417,9 +3417,17 @@ async function preflightPrepareCredit(
   const { payload, level, usageWorkspaceId, usageSource } = ref;
   // The pinned price factor: read once here so the authorization and the final
   // charge settle the same multiplier even if the bot's row changes meanwhile.
-  // A missing row is NOT refused here: the store classifies the execution
-  // first, and only a commercial plan needs a factor.
-  const multiplier = await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId);
+  // A missing row or a read fault is NOT refused here: the store classifies the
+  // execution first, and only a commercial plan needs a factor — the
+  // non-commercial tiers must keep the RP-only path, whose own metering gate
+  // treats the same fault as the non-blocking `review.metering.unrecorded`.
+  let multiplier: number | null = null;
+  let readFault: unknown = null;
+  try {
+    multiplier = await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId);
+  } catch (err) {
+    readFault = err;
+  }
   credit.multiplier = multiplier;
   let decision: CreditAuthorization;
   try {
@@ -3451,6 +3459,9 @@ async function preflightPrepareCredit(
     if (decision.refusal === "insufficient-credits") {
       throw new InsufficientCreditsError(`the workspace has no Credits left for this ${level} review`);
     }
+    // A price refusal caused by a READ fault is not "unpriceable": retry it
+    // transiently instead of turning a store fault into a terminal refusal.
+    if (decision.refusal === "price-out-of-domain" && readFault !== null) throw readFault;
     throw new BillingAuthorizationError(
       `the workspace's commercial state does not authorize this ${level} review (${decision.refusal})`,
       "review.config.unresolved",
@@ -6647,6 +6658,20 @@ export async function cleanupAttempt(
   const sandboxId = attemptSandboxId(attemptId);
   const fields = attemptFields(payload, ref.level, attemptId, input.headSha ?? null);
   const baseFields: ConsumerLogFields | undefined = undefined;
+  // Financial terminal cleanup: a retry whose policy is exhausted, or one that
+  // exits before `prepareAttempt` runs, must not leave this attempt's Credits
+  // reserved until the sweep's TTL. Only THIS attempt's token is named, and
+  // `releaseCreditAuthorization` flips only an `active` hold — so a consumed
+  // reservation, or another attempt's, is never touched. A failure here never
+  // changes the cleanup outcome: the sweep is the fallback.
+  try {
+    await releaseCreditAuthorization(deps.env.DB, `usage-attempt:${attemptId}`);
+  } catch (err) {
+    deps.log.warn(
+      { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
+      `Credit hold release failed (the sweep surrenders it at its TTL): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   let claimed = false;
   try {
     claimed = await abandonReviewLaunch(deps.env.DB, attemptId, Date.now());
