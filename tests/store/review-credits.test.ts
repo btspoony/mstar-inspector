@@ -194,19 +194,33 @@ describe("authorizeReviewExecution — pinned, fail-closed preflight", () => {
     expect(result).toEqual({ kind: "self-hosted" });
   });
 
-  test("a multi-Credit price outside the RP domain is refused without a billing read", async () => {
-    const guarded = {
-      prepare() {
-        throw new Error("an unpriceable review read billing state");
-      },
-      batch() {
-        throw new Error("an unpriceable review wrote billing state");
-      },
-    } as unknown as D1Like;
+  test("a price factor outside the RP domain is refused before any reservation", async () => {
+    const database = db();
+    database.raw
+      .prepare(
+        `INSERT INTO billing_catalog_versions (
+           id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+           shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+           byok_rate_bps, created_at
+         ) VALUES ('cat-pro', 'pro', ?, 0, 5, 0, 0, 1, 0, 20, 500, ?)`,
+      )
+      .run(PERIOD_START, AT);
+    database.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at,
+           catalog_version_id, current_period_start, current_period_end
+         ) VALUES (?, 'pro', 'active', ?, ?, 'cat-pro', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT, PERIOD_START, PERIOD_END);
 
-    const result = await authorizeReviewExecution(guarded, authInput({ multiplier: 0 }));
-
-    expect(result).toEqual({ kind: "refused", refusal: "price-out-of-domain" });
+    for (const multiplier of [0, null]) {
+      expect(await authorizeReviewExecution(database, authInput({ multiplier }))).toEqual({
+        kind: "refused",
+        refusal: "price-out-of-domain",
+      });
+      expect(holdOf(database, "exec-1")).toBeNull();
+    }
   });
 
   test("a paid period without its pinned snapshot is refused", async () => {
@@ -371,6 +385,18 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 1 });
   });
 
+  test("a replay answers without the caller's current price factor, returning the pinned one", async () => {
+    const database = db();
+    const first = await authorizeReviewExecution(database, authInput());
+    if (first.kind !== "authorized") throw new Error(`expected an authorization, got ${first.kind}`);
+
+    // A bot row that can no longer be read names no different identity: the
+    // reservation's own factor stands.
+    const replay = await authorizeReviewExecution(database, authInput({ multiplier: null }));
+
+    expect(replay).toEqual(first);
+  });
+
   test("a Free replay across months only requires the workspace to still be Free", async () => {
     const database = db();
     const first = await authorizeReviewExecution(database, authInput());
@@ -418,6 +444,23 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 0 });
     expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_entries").get()).toEqual({ n: 0 });
     expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_lots").get()).toEqual({ n: 0 });
+  });
+
+  test("the unlimited tier answers before any price factor is required", async () => {
+    const database = db();
+    database.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?, 'unlimited', 'active', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    // The operator tier is non-commercial: an unreadable bot row cannot turn
+    // it into a refusal.
+    expect(await authorizeReviewExecution(database, authInput({ multiplier: null }))).toEqual({
+      kind: "unlimited",
+    });
+    expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 0 });
   });
 
   test("the reservation refreshes the billing projection in the same batch", async () => {

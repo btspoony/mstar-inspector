@@ -3417,13 +3417,9 @@ async function preflightPrepareCredit(
   const { payload, level, usageWorkspaceId, usageSource } = ref;
   // The pinned price factor: read once here so the authorization and the final
   // charge settle the same multiplier even if the bot's row changes meanwhile.
+  // A missing row is NOT refused here: the store classifies the execution
+  // first, and only a commercial plan needs a factor.
   const multiplier = await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId);
-  if (multiplier === null) {
-    throw new BillingAuthorizationError(
-      `no live review bot '${payload.botRef.botId}' prices this execution`,
-      "review.config.unresolved",
-    );
-  }
   credit.multiplier = multiplier;
   let decision: CreditAuthorization;
   try {
@@ -3445,6 +3441,9 @@ async function preflightPrepareCredit(
     );
   }
   if (decision.kind === "authorized") {
+    // The reservation is authoritative: a replay (including one whose bot row
+    // can no longer be read) settles the factor it pinned.
+    credit.multiplier = decision.multiplier;
     credit.authorization = decision;
     return;
   }
@@ -3512,6 +3511,7 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
     authorization: null,
     consumed: false,
   };
+  let retryable = false;
   try {
     await preflightPrepareCredit(deps, ref, credit);
     return await preparePhase(deps, ref, progress, observed, credit);
@@ -3539,6 +3539,9 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
       err,
     );
     if (failure === null) {
+      // A retryable step failure: the same-token retry must reuse the
+      // reservation this attempt already won, so it is NOT surrendered here.
+      retryable = true;
       throw new PhaseTransientError(
         {
           stage: progress.failureStage,
@@ -3553,7 +3556,11 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
     }
     return { kind: "failed", failure };
   } finally {
-    await releaseUnconsumedCredit(deps, ref, credit);
+    // Terminal outcomes (a classified failure, a cancel/skip, a consumed
+    // charge) release; a retry keeps the hold so the next same-token prepare
+    // replays the authorization it already won. The sweep's TTL surrenders a
+    // reservation whose attempt never comes back.
+    if (!retryable) await releaseUnconsumedCredit(deps, ref, credit);
   }
 }
 

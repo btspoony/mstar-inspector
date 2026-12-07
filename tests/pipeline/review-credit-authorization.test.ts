@@ -21,6 +21,7 @@ import {
   failureCodeOf,
   prepareAttempt,
   settleAttemptFailure,
+  PhaseTransientError,
   type AttemptRef,
   type ProcessDeps,
 } from "../../src/pipeline/review-attempt-execution";
@@ -106,6 +107,17 @@ function taggedStatement(statement: D1StatementLike, sql: string): TaggedStateme
     run: <T = Record<string, unknown>>() => statement.run<T>(),
     sqlText: sql,
   };
+}
+
+/** The operator's non-commercial tier: RP only, no reservation, no debit. */
+function seedUnlimitedWorkspace(db: TestD1): void {
+  const at = new Date().toISOString();
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+       VALUES (?, 'unlimited', 'active', ?, ?)`,
+    )
+    .run(WORKSPACE, at, at);
 }
 
 /** The database, with every batch containing `fragment` failing like a lost write. */
@@ -326,6 +338,65 @@ describe("prepareAttempt — self-hosted keeps the RP-only path", () => {
 
     expect(step.kind).toBe("prepared");
     expect(usageRows(db)).toHaveLength(0);
+    expect(h.logLines.some((line) => line.msg.includes("review continues"))).toBe(true);
+    const rows = failureRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ stage: "usage", error_code: "review.metering.unrecorded" });
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — a retry keeps the reservation", () => {
+  test("a retryable prepare failure keeps the hold and the same-token retry reuses it", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    const ref = makeRef(payload);
+
+    h.sandbox.provisionOutcome = "unavailable";
+    await expect(prepareAttempt(deps, ref)).rejects.toBeInstanceOf(PhaseTransientError);
+    // Nothing was charged, but the step will be retried: the reservation stands.
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({
+      amount_micros: 50_000,
+      status: "active",
+    });
+
+    h.sandbox.provisionOutcome = "provisioned";
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const step = await prepareAttempt(deps, ref);
+
+    expect(step.kind).toBe("prepared");
+    // The retry replayed the reservation it already won: one hold, one charge.
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 1 });
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({
+      amount_micros: 50_000,
+      status: "consumed",
+    });
+    expect(usageRows(db)).toHaveLength(1);
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — the operator tier needs no price factor", () => {
+  test("unlimited keeps RP-only metering when the bot's multiplier cannot be read", async () => {
+    const db = await newDatabase();
+    seedUnlimitedWorkspace(db);
+    // The bot row is gone: the factor cannot be read, but the tier answers first.
+    db.raw
+      .prepare("UPDATE review_bots SET deleted_at = datetime('now') WHERE id = ?")
+      .run(TEST_APP_ID);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    expect(usageRows(db)).toHaveLength(0);
+    // The RP row cannot be priced, so it degrades exactly like self-hosted.
     expect(h.logLines.some((line) => line.msg.includes("review continues"))).toBe(true);
     const rows = failureRows(db);
     expect(rows).toHaveLength(1);

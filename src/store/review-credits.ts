@@ -20,6 +20,9 @@
  * the commercial system, not a licence question. The operator-assigned
  * `unlimited` tier stays a non-commercial compatibility answer: no reservation,
  * no debit, and the RP fact is still recorded by the unchanged RP-only path.
+ * Both non-commercial answers are decided BEFORE the executing bot's price
+ * factor is required (the tier answers first; only a commercial plan needs a
+ * price), and an existing reservation always replays its own pinned factor.
  */
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { CREDIT_MICROS_PER_CREDIT } from "../contracts/billing";
@@ -64,7 +67,12 @@ export type AuthorizeReviewExecutionInput = {
   executionToken: string;
   level: ReviewLevel;
   source: UsageSource;
-  multiplier: number;
+  /**
+   * The executing bot's price factor, or `null` when its row cannot be read.
+   * Only a commercial execution needs it: the non-commercial answers are
+   * decided without one, and an existing reservation replays its own pin.
+   */
+  multiplier: number | null;
   now?: Date;
 };
 
@@ -275,8 +283,6 @@ export async function authorizeReviewExecution(
   // Self-hosted performs no billing read at all — not even the plan resolver.
   if (input.mode === "self-hosted") return { kind: "self-hosted" };
 
-  if (!isStoredBotMultiplier(input.multiplier)) return { kind: "refused", refusal: "price-out-of-domain" };
-
   const now = input.now ?? new Date();
   const at = now.toISOString();
 
@@ -288,8 +294,17 @@ export async function authorizeReviewExecution(
   if (existing !== null) return replayAuthorization(db, input, existing, at);
 
   const plan = await resolveWorkspacePlan(db, input.workspaceId, input.mode, { includeAppCaps: false });
-  // The operator tier is non-commercial: it never reserves or debits Credits.
+  // The operator tier is non-commercial: it never reserves or debits Credits,
+  // and it answers before any price factor is required, so an unreadable bot
+  // row can never turn an operator-tier review into a refusal.
   if (plan.id === UNLIMITED_PLAN_ID) return { kind: "unlimited" };
+
+  // A commercial execution must be priced: a missing or out-of-domain factor
+  // refuses before any lot, hold or ledger row is written.
+  const multiplier = input.multiplier;
+  if (multiplier === null || !isStoredBotMultiplier(multiplier)) {
+    return { kind: "refused", refusal: "price-out-of-domain" };
+  }
 
   const subscription = await readActiveSubscription(db, input.workspaceId);
   if (!entitled(subscription, at)) return { kind: "refused", refusal: "not-entitled" };
@@ -321,7 +336,7 @@ export async function authorizeReviewExecution(
   if (terms === null) return { kind: "refused", refusal: "billing-period-unconfigured" };
 
   const profile = await resolveWorkspaceQuotaProfile(db, input.workspaceId, quotaMonth(now).month, at);
-  const amountMicros = creditPriceMicros(input.source, input.level, input.multiplier, profile, terms);
+  const amountMicros = creditPriceMicros(input.source, input.level, multiplier, profile, terms);
   if (amountMicros === null) return { kind: "refused", refusal: "price-out-of-domain" };
 
   const pins: HoldPins = {
@@ -330,7 +345,7 @@ export async function authorizeReviewExecution(
     reviewId: input.reviewId,
     level: input.level,
     source: input.source,
-    multiplier: input.multiplier,
+    multiplier,
     catalogVersionId,
     quotaProfileId: profile.id,
     periodStart,
@@ -390,7 +405,9 @@ function settledAuthorization(
     hold.review_id !== input.reviewId ||
     hold.level !== input.level ||
     hold.source !== input.source ||
-    hold.multiplier !== input.multiplier
+    // A caller that could not read the current price factor names no different
+    // identity: the reservation's own pin stands, exactly as for a price.
+    (input.multiplier !== null && hold.multiplier !== input.multiplier)
   ) {
     throw new Error(
       `review credit authorization: execution '${input.executionToken}' replays with a different review identity`,
@@ -404,7 +421,9 @@ function settledAuthorization(
     reviewId: input.reviewId,
     level: input.level,
     source: input.source,
-    multiplier: input.multiplier,
+    // The reservation is authoritative: a replay returns the factor it pinned,
+    // never one the caller happened to read now.
+    multiplier: hold.multiplier,
     amountMicros: hold.amount_micros,
     catalogVersionId: hold.catalog_version_id,
     quotaProfileId: hold.quota_profile_id,
