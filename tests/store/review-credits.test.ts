@@ -472,6 +472,25 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     });
   });
 
+  test("a past-due grace deadline admits after the period end, while the grace holds", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-comp", 500_000);
+    // PERIOD_END is beyond AT; move the recorded end before AT and keep the
+    // pinned grace after it. The grace deadline, not the period end, governs.
+    database.raw
+      .prepare(
+        `UPDATE workspace_subscriptions
+            SET payment_status = 'past_due',
+                current_period_end = '2026-12-01T00:00:00.000Z',
+                grace_until = '2026-12-08T00:00:00.000Z'
+          WHERE workspace_id = ?`,
+      )
+      .run(WORKSPACE);
+
+    expect((await authorizeReviewExecution(database, authInput())).kind).toBe("authorized");
+  });
+
   test("a replay after a refund refuses even though a comp lot would cover it", async () => {
     const database = db();
     seedCatalog(database, "cat-pro", "pro");

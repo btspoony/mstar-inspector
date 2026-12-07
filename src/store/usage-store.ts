@@ -1,7 +1,12 @@
 
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
+import { FREE_PLAN_ID } from "../dashboard/entitlement";
 import { isRpPrice, isStoredBotMultiplier, isStoredQuotaBase, RP_CEILING_MAX } from "../contracts/rp-limits";
-import { creditEntitlementRefusal, readActiveSubscription } from "./billing-entitlement";
+import {
+  creditEntitlementRefusal,
+  creditEntitlementSql,
+  readActiveSubscription,
+} from "./billing-entitlement";
 import { creditDebitStatements } from "./billing-credits";
 import { BILLING_SQL_NOW } from "./billing-projection";
 import type { D1BatchResult, D1Like, D1StatementLike } from "./types";
@@ -263,8 +268,18 @@ export async function chargeUsage(
     if (settlement.kind === "replay") return { charged: false };
     if (settlement.kind === "refused") return { charged: false, refused: settlement.refusal };
     try {
-      return interpretCharge(await db.batch(settlement.statements), 0);
+      // Statement 0 is the entitlement fence; the usage INSERT is next.
+      return interpretCharge(await db.batch(settlement.statements), 1);
     } catch (error) {
+      // The settlement fence refused at the write clock: the hold is no longer
+      // an active, unexpired reservation for a live entitlement. Nothing of the
+      // batch committed, so answer the refusal instead of retrying.
+      if (
+        error instanceof Error &&
+        /NOT NULL constraint failed: billing_credit_holds\.status/.test(error.message)
+      ) {
+        return { charged: false, refused: await settlementEntitlementRefusal(db, input) };
+      }
       // A concurrent valid settlement may have moved a lot under the prepared
       // allocation. Every attempt is one atomic batch, so re-preparing against
       // the committed state is safe; past the bound the fault is real.
@@ -429,11 +444,101 @@ function isFefoConflict(error: unknown): boolean {
   );
 }
 
+/**
+ * Name why the fence refused, from the state that survived the aborted batch.
+ * The hold row — not the preflight object — is the write-time authority.
+ */
+async function settlementEntitlementRefusal(
+  db: D1Like,
+  input: ChargeUsageInput,
+): Promise<ChargeRefusal> {
+  const at = new Date().toISOString();
+  const hold = await db
+    .prepare(
+      `SELECT status, expires_at, period_start, subscription_ref, catalog_version_id
+         FROM billing_credit_holds WHERE execution_token = ?1`,
+    )
+    .bind(input.executionToken)
+    .first<{
+      status: string;
+      expires_at: string;
+      period_start: string | null;
+      subscription_ref: string | null;
+      catalog_version_id: string;
+    }>();
+  if (hold === null || hold.status !== "active" || hold.expires_at <= at) {
+    return "insufficient-credits";
+  }
+  const refusal = creditEntitlementRefusal(
+    await readActiveSubscription(db, input.workspaceId),
+    {
+      periodStart: hold.period_start,
+      subscriptionRef: hold.subscription_ref,
+      catalogVersionId: hold.catalog_version_id,
+    },
+    at,
+  );
+  return refusal ?? "billing-period-unconfigured";
+}
+
 /** What one settlement attempt composed, or why it will not be attempted. */
 type Settlement =
   | { kind: "replay" }
   | { kind: "refused"; refusal: ChargeRefusal }
   | { kind: "settled"; statements: D1StatementLike[] };
+
+/**
+ * The write-time entitlement fence. It judges the STORED hold against the
+ * CURRENT subscription at the database statement clock, inside the settlement
+ * batch: a refund, revocation, or elapsed period/grace/hold that commits after
+ * the advisory read aborts the whole batch (the guard row's `status` is NULL,
+ * a NOT NULL refusal) instead of committing a partial settlement. A concurrent
+ * settlement that already wrote its usage row is a no-op, never a failure.
+ */
+function entitlementFenceStatement(
+  db: D1Like,
+  input: ChargeUsageInput,
+  credit: AuthorizedCredit,
+): D1StatementLike {
+  return db
+    .prepare(
+      `INSERT INTO billing_credit_holds (
+         execution_token, workspace_id, amount_micros, status, catalog_version_id,
+         review_id, quota_profile_id, level, source, multiplier, period_start,
+         subscription_ref, created_at, expires_at
+       )
+       SELECT 'entitlement-guard:' || ?1, ?2, 0, NULL, ?3, ?4, ?5, ?6, ?7, ?8,
+              ?9, ?10, ${BILLING_SQL_NOW}, ?11
+        WHERE NOT EXISTS (SELECT 1 FROM usage_events WHERE execution_token = ?1)
+          AND NOT EXISTS (
+            SELECT 1 FROM billing_credit_holds h
+             WHERE h.execution_token = ?1 AND h.workspace_id = ?2
+               AND h.status = 'active'
+               AND h.expires_at > ${BILLING_SQL_NOW}
+               AND ${creditEntitlementSql({
+                 workspace: "?2",
+                 at: BILLING_SQL_NOW,
+                 freePlan: "?12",
+                 periodStart: "h.period_start",
+                 subscriptionRef: "h.subscription_ref",
+                 catalogVersionId: "h.catalog_version_id",
+               })})`,
+    )
+    .bind(
+      input.executionToken,
+      input.workspaceId,
+      credit.catalogVersionId,
+      input.reviewId,
+      credit.quotaProfileId,
+      input.level,
+      input.source,
+      input.multiplier,
+      credit.periodStart,
+      credit.subscriptionRef,
+      credit.expiresAt,
+      FREE_PLAN_ID,
+    );
+}
 
 /**
  * Compose one fresh attempt from committed state: the attempt's seq, its FEFO
@@ -465,9 +570,10 @@ async function prepareCreditSettlement(
   if (state?.holdStatus !== "active") {
     throw new Error(`chargeUsage: execution '${input.executionToken}' has no active Credit hold`);
   }
-  // The reservation's tier must still hold NOW: a refund, revocation or expired
-  // paid period committed after authorization refuses even when leftover comp
-  // Credits or a zero debit would settle the amount.
+  // A fast, ADVISORY read: it lets an already-visible revocation refuse before
+  // composing a debit. It is not the fence — `entitlementFenceStatement` judges
+  // the stored hold and the live subscription inside the write batch at the
+  // database clock, so a revocation that lands after this read still aborts.
   const entitlementRefusal = creditEntitlementRefusal(
     await readActiveSubscription(db, input.workspaceId),
     {
@@ -475,7 +581,7 @@ async function prepareCreditSettlement(
       subscriptionRef: credit.subscriptionRef,
       catalogVersionId: credit.catalogVersionId,
     },
-    input.occurredAt,
+    new Date().toISOString(),
   );
   if (entitlementRefusal !== null) return { kind: "refused", refusal: entitlementRefusal };
   const seq = Number(state.nextSeq);
@@ -497,6 +603,9 @@ async function prepareCreditSettlement(
   return {
     kind: "settled",
     statements: [
+      // The fence runs FIRST: if it refuses, the whole batch aborts before any
+      // usage, consumption or consumed-hold effect can be observed.
+      entitlementFenceStatement(db, input, credit),
       ...creditedStatements(db, input, baseColumn, seq, credit.quotaProfileId),
       // Finalize the reservation in this batch: the projection the ledger
       // trigger refreshes then counts the Credits as spent, not reserved.

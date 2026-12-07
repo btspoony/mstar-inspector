@@ -10,11 +10,17 @@
  *   row whose plan is not Free is.
  * - A Free reservation authorizes on the Free tier while no paid row has taken
  *   the workspace over.
- * - A paid reservation must name the same paid period it was pinned for, still
- *   inside its recorded `current_period_end`, and — when the payment is past
- *   due — inside its pinned grace deadline. A refund, expiry or period-end
- *   committed after authorization therefore refuses instead of being covered
- *   by leftover comp Credits or a zero debit.
+ * - A paid reservation must name the same paid period it was pinned for. Its
+ *   effective deadline is the period end for a `current`/canceled-through-period
+ *   row, and the PINNED grace deadline for a still-active `past_due` row — the
+ *   period end it already passed does not cut that grace short.
+ * - A terminal status (refunded, expired, canceled row) leaves no active row,
+ *   so a paid reservation refuses instead of being covered by leftover comp
+ *   Credits or a zero debit.
+ *
+ * `creditEntitlementRefusal` judges a row read by a caller; `creditEntitlementSql`
+ * spells the SAME rule for a write batch, where the database statement clock is
+ * the only trustworthy instant.
  */
 import { isFreeTierPlan } from "../dashboard/entitlement";
 import type { D1Like } from "./types";
@@ -66,11 +72,10 @@ export function creditEntitlementRefusal(
   period: CreditPeriod,
   at: string,
 ): EntitlementRefusal | null {
-  if (
-    subscription !== null &&
-    subscription.payment_status === "past_due" &&
-    (subscription.grace_until === null || subscription.grace_until <= at)
-  ) {
+  const pastDue = subscription !== null && subscription.payment_status === "past_due";
+  // A still-active past-due row is bounded by its pinned grace deadline; the
+  // period end it already crossed must not shorten that advertised grace.
+  if (pastDue && (subscription.grace_until === null || subscription.grace_until <= at)) {
     return "not-entitled";
   }
 
@@ -84,7 +89,10 @@ export function creditEntitlementRefusal(
   if (subscription === null || isFreeTierPlan(subscription.plan_id)) {
     return "billing-period-unconfigured";
   }
-  if (subscription.current_period_end === null || subscription.current_period_end <= at) {
+  if (
+    !pastDue &&
+    (subscription.current_period_end === null || subscription.current_period_end <= at)
+  ) {
     return "not-entitled";
   }
   if (
@@ -95,4 +103,56 @@ export function creditEntitlementRefusal(
     return "billing-period-unconfigured";
   }
   return null;
+}
+
+/**
+ * The same rule as a SQL boolean, for a guarded write that must judge the
+ * state at the database statement clock.
+ *
+ * Every argument is a SQL expression (a bound parameter like `?2`, a column
+ * reference, or `BILLING_SQL_NOW`), so one rule serves both the reservation
+ * INSERT (its candidate pins) and the settlement fence (the stored hold row).
+ */
+export type EntitlementSqlParams = {
+  /** The workspace id expression. */
+  workspace: string;
+  /** The instant expression the row is judged at. */
+  at: string;
+  /** The bound Free plan id. */
+  freePlan: string;
+  /** The reservation's pinned period start (NULL for Free). */
+  periodStart: string;
+  subscriptionRef: string;
+  catalogVersionId: string;
+};
+
+export function creditEntitlementSql(params: EntitlementSqlParams): string {
+  const { workspace, at, freePlan, periodStart, subscriptionRef, catalogVersionId } = params;
+  return `(
+    NOT EXISTS (
+      SELECT 1 FROM workspace_subscriptions p
+       WHERE p.workspace_id = ${workspace} AND p.status = 'active'
+         AND p.payment_status = 'past_due'
+         AND (p.grace_until IS NULL OR p.grace_until <= ${at}))
+    AND (
+      (${periodStart} IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM workspace_subscriptions t
+          WHERE t.workspace_id = ${workspace} AND t.status = 'active'
+            AND t.plan_id <> ${freePlan}))
+      OR (${periodStart} IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM workspace_subscriptions m
+             WHERE m.workspace_id = ${workspace} AND m.status = 'active'
+               AND m.plan_id <> ${freePlan}
+               AND m.current_period_start = ${periodStart}
+               AND m.catalog_version_id = ${catalogVersionId}
+               AND m.subscription_ref IS ${subscriptionRef}
+               AND (
+                 (m.payment_status = 'past_due' AND m.grace_until > ${at})
+                 OR (m.payment_status <> 'past_due'
+                     AND m.current_period_end IS NOT NULL
+                     AND m.current_period_end > ${at}))))
+    )
+  )`;
 }

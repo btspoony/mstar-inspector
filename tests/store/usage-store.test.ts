@@ -818,7 +818,7 @@ describe("chargeUsage — the SaaS Credit debit rides the same batch", () => {
         `INSERT INTO workspace_subscriptions (
            workspace_id, plan_id, status, created_at, updated_at,
            catalog_version_id, current_period_start, current_period_end
-         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2026-11-15T00:00:00.000Z')`,
+         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2999-01-01T00:00:00.000Z')`,
       )
       .run(AT, AT, "2026-10-15T00:00:00.000Z");
     db.raw
@@ -841,7 +841,7 @@ describe("chargeUsage — the SaaS Credit debit rides the same batch", () => {
       level: USAGE.level,
       source: USAGE.source,
       multiplier: USAGE.multiplier,
-      now: new Date(AT),
+      now: new Date(),
     });
     if (result.kind !== "authorized") throw new Error(`preflight refused with ${result.kind}`);
     return result;
@@ -959,6 +959,69 @@ describe("chargeUsage — the SaaS Credit debit rides the same batch", () => {
     expect(outcome).toEqual({ charged: false, refused: "not-entitled" });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
     expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 0 });
+  });
+
+  test("a past-due grace deadline keeps settlement open after the period end", async () => {
+    const db = creditDb();
+    // The period already ended, but the pinned grace deadline still admits.
+    db.raw
+      .prepare(
+        `UPDATE workspace_subscriptions
+            SET payment_status = 'past_due',
+                current_period_end = '2000-01-01T00:00:00.000Z',
+                grace_until = '2999-01-01T00:00:00.000Z'
+          WHERE workspace_id = 'default'`,
+      )
+      .run();
+    const authorization = await authorize(db, "token-credit");
+
+    const outcome = await chargeUsage(db, {
+      ...USAGE,
+      executionToken: "token-credit",
+      creditAuthorization: authorization,
+    });
+
+    expect(outcome).toEqual({ charged: true });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 1 });
+    expect(
+      db.raw.query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-comp'").get(),
+    ).toEqual({ remaining_micros: 200_000 });
+  });
+
+  test("a full refund committed between the settlement read and its batch aborts settlement", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    // The ordinary overlap: the advisory entitlement read already passed, and
+    // the refund lands before the financial batch runs.
+    const racing: D1Like = {
+      prepare: (query: string) => db.prepare(query),
+      batch: async (statements: D1StatementLike[]) => {
+        db.raw
+          .prepare(`UPDATE workspace_subscriptions SET status = 'refunded' WHERE workspace_id = 'default'`)
+          .run();
+        return db.batch(statements);
+      },
+    };
+
+    const outcome = await chargeUsage(racing, {
+      ...USAGE,
+      executionToken: "token-credit",
+      creditAuthorization: authorization,
+    });
+
+    expect(outcome).toEqual({ charged: false, refused: "billing-period-unconfigured" });
+    // The whole settlement batch aborted: no RP fact, no consumption, no
+    // consumed hold, and the comp lot is untouched.
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+    expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 0 });
+    expect(
+      db.raw.query("SELECT status FROM billing_credit_holds WHERE execution_token = 'token-credit'").get(),
+    ).toEqual({ status: "active" });
+    expect(db.raw.query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-comp'").get())
+      .toEqual({ remaining_micros: 500_000 });
+    expect(
+      db.raw.query("SELECT status FROM workspace_subscriptions WHERE workspace_id = 'default'").get(),
+    ).toEqual({ status: "refunded" });
   });
 
   test("a FEFO lot that never settles aborts usage and ledger together", async () => {
@@ -1100,7 +1163,7 @@ describe("chargeUsage — a zero-rate own-key review still has its ledger identi
       level: "deep",
       source: "byok",
       multiplier: 1,
-      now: new Date(AT),
+      now: new Date(),
     });
     if (authorization.kind !== "authorized") throw new Error("expected a zero-rate authorization");
     expect(authorization.amountMicros).toBe(0);
@@ -1141,7 +1204,7 @@ describe("chargeUsage — the pinned profile outlives its UTC month", () => {
         `INSERT INTO workspace_subscriptions (
            workspace_id, plan_id, status, created_at, updated_at,
            catalog_version_id, current_period_start, current_period_end
-         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2026-11-15T00:00:00.000Z')`,
+         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2999-01-01T00:00:00.000Z')`,
       )
       .run(AT, AT, "2026-10-15T00:00:00.000Z");
     db.raw
@@ -1164,7 +1227,7 @@ describe("chargeUsage — the pinned profile outlives its UTC month", () => {
       level: USAGE.level,
       source: USAGE.source,
       multiplier: USAGE.multiplier,
-      now: new Date(AT),
+      now: new Date(),
     });
     if (authorization.kind !== "authorized") throw new Error(`preflight refused with ${authorization.kind}`);
     return authorization;
@@ -1240,7 +1303,6 @@ describe("chargeUsage — the pinned profile outlives its UTC month", () => {
 
 describe("chargeUsage — concurrent valid settlements both land", () => {
   const SETTLEMENT_AT = "2026-10-26T00:00:00.000Z";
-  const SETTLEMENT_NOW = new Date(SETTLEMENT_AT);
 
   /** 0.75 Credits per review: deep 15 RP at 20 RP per Credit. */
   function twoReviewDb(): TestD1 {
@@ -1260,7 +1322,7 @@ describe("chargeUsage — concurrent valid settlements both land", () => {
         `INSERT INTO workspace_subscriptions (
            workspace_id, plan_id, status, created_at, updated_at,
            catalog_version_id, current_period_start, current_period_end
-         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2026-11-15T00:00:00.000Z')`,
+         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2999-01-01T00:00:00.000Z')`,
       )
       .run(AT, AT, "2026-10-15T00:00:00.000Z");
     db.raw
@@ -1297,7 +1359,7 @@ describe("chargeUsage — concurrent valid settlements both land", () => {
         level: "deep",
         source: "shared",
         multiplier: 1,
-        now: SETTLEMENT_NOW,
+        now: new Date(),
       });
       if (result.kind !== "authorized") throw new Error(`preflight refused with ${result.kind}`);
       expect(result.amountMicros).toBe(750_000);

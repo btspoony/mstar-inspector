@@ -35,7 +35,7 @@ import {
 import { FREE_PLAN_ID, isFreeTierPlan, resolveWorkspacePlan, UNLIMITED_PLAN_ID } from "../dashboard/entitlement";
 import type { DeploymentMode } from "../worker/env";
 import { ensureBillingCatalogSnapshot } from "./billing-catalog";
-import { creditEntitlementRefusal, readActiveSubscription } from "./billing-entitlement";
+import { creditEntitlementRefusal, creditEntitlementSql, readActiveSubscription } from "./billing-entitlement";
 import { ensureFreeCreditGrant } from "./billing-credits";
 import { billingProjectionStatement } from "./billing-projection";
 import { quotaMonth, resolveWorkspaceQuotaProfile, rpFor, type QuotaProfile } from "./quota-store";
@@ -202,27 +202,14 @@ function holdStatement(
                 AND (l.expires_at IS NULL OR l.expires_at > ?12))
             - (SELECT COALESCE(SUM(h.amount_micros), 0) FROM billing_credit_holds h
                 WHERE h.workspace_id = ?2 AND h.status = 'active'))
-          AND NOT EXISTS (
-            SELECT 1 FROM workspace_subscriptions s
-             WHERE s.workspace_id = ?2 AND s.status = 'active'
-               AND s.payment_status = 'past_due'
-               AND (s.grace_until IS NULL OR s.grace_until <= ?12))
-          AND (
-            ?10 IS NOT NULL
-            OR NOT EXISTS (
-              SELECT 1 FROM workspace_subscriptions s
-               WHERE s.workspace_id = ?2 AND s.status = 'active' AND s.plan_id <> ?14))
-          AND (
-            ?10 IS NULL
-            OR EXISTS (
-              SELECT 1 FROM workspace_subscriptions s
-               WHERE s.workspace_id = ?2 AND s.status = 'active'
-                 AND s.plan_id <> ?14
-                 AND s.current_period_start = ?10
-                 AND s.current_period_end IS NOT NULL
-                 AND s.current_period_end > ?12
-                 AND s.catalog_version_id = ?4
-                 AND s.subscription_ref IS ?11))`,
+          AND ${creditEntitlementSql({
+            workspace: "?2",
+            at: "?12",
+            freePlan: "?14",
+            periodStart: "?10",
+            subscriptionRef: "?11",
+            catalogVersionId: "?4",
+          })}`,
     )
     .bind(
       pins.executionToken,
