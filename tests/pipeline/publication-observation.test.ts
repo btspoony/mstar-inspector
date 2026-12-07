@@ -284,6 +284,25 @@ describe("observePublication", () => {
     expect(result.reason).toBe("target-mismatch");
   });
 
+  test("a certified create adopts the new comment id when its certified target is gone (QC2-02)", async () => {
+    const id = await identity({ targetCommentId: 55, authorizedCreate: true });
+    const result = await observe(id, [page([comment(91, id.body)])], { target: { kind: "not-found" } });
+
+    expect(result.kind).toBe("found");
+    if (result.kind !== "found") throw new Error("expected found");
+    expect(result.commentId).toBe(91);
+    expect(result.evidence.target.state).toBe("missing");
+  });
+
+  test("without a certified create the same new id stays a target mismatch", async () => {
+    const id = await identity({ targetCommentId: 55 });
+    const result = await observe(id, [page([comment(91, id.body)])], { target: { kind: "not-found" } });
+
+    expect(result.kind).toBe("conflict");
+    if (result.kind !== "conflict") throw new Error("expected conflict");
+    expect(result.reason).toBe("target-mismatch");
+  });
+
   test("a staged target holding an unexpected body is a conflict", async () => {
     const id = await identity({ targetCommentId: 55 });
     const result = await observe(id, [page([comment(55, "someone replaced the review")])], {

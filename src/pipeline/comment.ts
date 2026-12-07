@@ -877,6 +877,17 @@ export type CommenterTargetInput = {
 };
 
 /**
+ * The recovery send's certificate binding (§5 steps 4–6): the head, target
+ * shape and the ONE operation this send may perform. Absent on an ordinary
+ * first send, whose pre-send rules are unchanged.
+ */
+export type AuthorizedDispatch = {
+  operation: "create" | "update";
+  /** The certificate's evidence digest; the send's fence re-checks it. */
+  evidenceDigest: string;
+};
+
+/**
  * Prepared-publication send input (§7.7 step 8): the EXACT body was
  * durably staged before this call; `targetCommentId`/`round` come from the
  * pre-staging plan. The send validates the target's expected previous version
@@ -895,6 +906,8 @@ export type PostPreparedReviewInput = CommenterTargetInput & {
   /** Exact App identity of the sender, for verifying a no-mutation adoption. */
   githubAppId?: number;
   appLogin?: string;
+  /** Recovery sends bind the certified operation and re-verify head/target. */
+  authorizedDispatch?: AuthorizedDispatch;
 };
 
 export type PostPreparedDegradedInput = CommenterTargetInput & {
@@ -910,6 +923,8 @@ export type PostPreparedDegradedInput = CommenterTargetInput & {
   /** Exact App identity of the sender, for verifying a no-mutation adoption. */
   githubAppId?: number;
   appLogin?: string;
+  /** Recovery sends bind the certified operation and re-verify head/target. */
+  authorizedDispatch?: AuthorizedDispatch;
 };
 
 /**
@@ -927,6 +942,11 @@ export type ObservePublicationInput = CommenterTargetInput & {
   body: string;
   bodySha256: string;
   deadlineMs?: number;
+  /**
+   * A certificate authorized a CREATE for this publication: its unique exact
+   * body at a NEW comment id is the authorized publication, not a conflict.
+   */
+  authorizedCreate?: boolean;
 };
 
 export type ReviewCommenter = {
@@ -1114,7 +1134,15 @@ function guardMutations<T extends { createComment: unknown; updateComment: unkno
  */
 export type PublicationSendGuard =
   | { kind: "lease"; db: D1Like; nowMs: () => number; attemptId: string }
-  | { kind: "journal"; db: D1Like; nowMs: () => number; publicationId: string; claim: Lease };
+  | {
+      kind: "journal";
+      db: D1Like;
+      nowMs: () => number;
+      publicationId: string;
+      claim: Lease;
+      /** Recovery sends: the certificate whose live authorization this fence re-checks. */
+      evidenceDigest?: string;
+    };
 
 /**
  * NO authority was available for this send: another holder owns the action, or
@@ -1124,6 +1152,29 @@ export type PublicationSendGuard =
  * the send to another lane must not commit its own outcome.
  */
 export class PublicationAuthorityUnavailable extends PreparedSendRejected {}
+
+/**
+ * The authorized recovery send found state its certificate no longer
+ * describes: the PR head moved, the target appeared or vanished since
+ * certification, or the update was refused 403/404. The operation is never
+ * swapped under the same certificate (no create fallback for a certified
+ * update), so the caller returns the row to discovery, which re-observes
+ * before any new send is authorized.
+ */
+export class PublicationDispatchDrift extends PreparedSendRejected {
+  /**
+   * Whether a request reached GitHub before the drift was proven. A refused
+   * update (403/404) did; a head/target/operation check did not, so its
+   * dispatch fact is `zero-dispatch`, never `possibly-sent`.
+   */
+  readonly dispatched: boolean;
+
+  constructor(message: string, dispatched = false) {
+    super(message);
+    this.name = "PublicationDispatchDrift";
+    this.dispatched = dispatched;
+  }
+}
 
 /**
  * The dispatch fact one send attempt durably proved (recovery architecture
@@ -1173,7 +1224,12 @@ function adoptionUnverifiable(publicationId: string): PublicationAuthorityUnavai
 export function publicationSendGuard(
   db: D1Like | undefined,
   nowMs: () => number,
-  input: { publicationId: string; attemptId?: string; journalClaim?: Lease },
+  input: {
+    publicationId: string;
+    attemptId?: string;
+    journalClaim?: Lease;
+    authorizedDispatch?: AuthorizedDispatch;
+  },
 ): PublicationSendGuard {
   if (db === undefined) {
     throw new PreparedSendRejected(
@@ -1184,7 +1240,15 @@ export function publicationSendGuard(
     return { kind: "lease", db, nowMs, attemptId: input.attemptId };
   }
   if (input.journalClaim !== undefined) {
-    return { kind: "journal", db, nowMs, publicationId: input.publicationId, claim: input.journalClaim };
+    const evidenceDigest = input.authorizedDispatch?.evidenceDigest;
+    return {
+      kind: "journal",
+      db,
+      nowMs,
+      publicationId: input.publicationId,
+      claim: input.journalClaim,
+      ...(evidenceDigest === undefined ? {} : { evidenceDigest }),
+    };
   }
   throw new PreparedSendRejected(
     `no publication authority for ${input.publicationId}: neither a Check attempt nor a journal claim was supplied — nothing was sent`,
@@ -1200,15 +1264,29 @@ function journalClaimFence(
     async verify() {
       try {
         const row = await guard.db
-          .prepare(`SELECT holder, lease_epoch, lease_until_ms FROM review_publications WHERE id = ?`)
+          .prepare(
+            `SELECT holder, lease_epoch, lease_until_ms, recovery_action, action_evidence_digest
+               FROM review_publications WHERE id = ?`,
+          )
           .bind(guard.publicationId)
-          .first<{ holder: string | null; lease_epoch: number; lease_until_ms: number | null }>();
+          .first<{
+            holder: string | null;
+            lease_epoch: number;
+            lease_until_ms: number | null;
+            recovery_action: string;
+            action_evidence_digest: string | null;
+          }>();
         return (
           row !== null &&
           row.holder === guard.claim.holder &&
           row.lease_epoch === guard.claim.epoch &&
           row.lease_until_ms === guard.claim.untilMs &&
-          guard.nowMs() < guard.claim.untilMs
+          guard.nowMs() < guard.claim.untilMs &&
+          // A recovery send is authorized by its certificate, not by the lease
+          // alone: a refund, a drift rediscovery or a rollback that moved the
+          // action must stop the dispatch here.
+          (guard.evidenceDigest === undefined ||
+            (row.recovery_action === "sending" && row.action_evidence_digest === guard.evidenceDigest))
         );
       } catch {
         return false;
@@ -1313,6 +1391,32 @@ export async function postPreparedReviewWithOctokit(
   );
 }
 
+/**
+ * Re-read the PR head immediately before an AUTHORIZED recovery dispatch
+ * (§5 step 6). A send certified for one head must never land on another: a
+ * moved head is drift, and an unreadable head cannot prove agreement.
+ */
+async function verifyAuthorizedHead(
+  octokit: PostOctokit,
+  input: { owner: string; repo: string; prNumber: number; headSha: string; publicationId: string },
+): Promise<void> {
+  const read = octokit.rest?.pulls?.get;
+  const unverifiable = `the PR head of ${input.owner}/${input.repo}#${input.prNumber} cannot be re-read — a recovery send is never dispatched without it (publication ${input.publicationId}); nothing was sent`;
+  if (read === undefined) throw new PublicationDispatchDrift(unverifiable);
+  let head: unknown;
+  try {
+    const { data } = await read({ owner: input.owner, repo: input.repo, pull_number: input.prNumber });
+    head = data?.head?.sha;
+  } catch {
+    throw new PublicationDispatchDrift(unverifiable);
+  }
+  if (head !== input.headSha) {
+    throw new PublicationDispatchDrift(
+      `the PR head moved since publication ${input.publicationId} was certified (${typeof head === "string" ? head : "unreadable"} != ${input.headSha}) — nothing was sent; rediscovery is required`,
+    );
+  }
+}
+
 async function publishPreparedReview(
   octokit: PostOctokit,
   input: PostPreparedReviewInput,
@@ -1324,19 +1428,48 @@ async function publishPreparedReview(
       "octokit is missing rest.issues comment methods / paginate — cannot publish the prepared review; check the injected auth surface",
     );
   }
+  const authorized = input.authorizedDispatch;
+  if (authorized !== undefined) await verifyAuthorizedHead(octokit, input);
   const comments = await scanCommentsWithOctokit(octokit, input, "review");
   const issues = guardMutations(surface, input.notAfterMs, fence);
   const parsedRound = (body: string | null | undefined): number | null =>
     body ? parseReviewRound(body) : null;
+  // One create path for both shapes: a plan with no target, and a certified
+  // create (the target was proven absent). A marker that appeared meanwhile is
+  // adopted only when it already carries the exact body; any other marker is a
+  // definitive refusal, so a duplicate publication is never created.
+  const createOrAdopt = async (): Promise<{ commentId: number }> => {
+    const markerComments = comments.filter((c) => c.user?.type === "Bot" && parsedRound(c.body) !== null);
+    for (const marker of markerComments) {
+      if (marker.body === input.body) {
+        if (!adoptionIsVerifiable(marker, { ...input, kind: "review", targetCommentId: null })) throw adoptionUnverifiable(input.publicationId);
+        return { commentId: marker.id };
+      }
+      throw new PreparedSendRejected(
+        `a bot review marker (comment ${marker.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
+      );
+    }
+    return createPreparedComment(issues, input);
+  };
 
   if (input.targetCommentId !== null) {
     const target = comments.find((c) => c.id === input.targetCommentId);
     if (target === undefined) {
-      return createPreparedComment(issues, input);
+      if (authorized?.operation === "update") {
+        throw new PublicationDispatchDrift(
+          `certified update target ${input.targetCommentId} is gone from the PR — the certificate authorized an update, never a create (publication ${input.publicationId}); nothing was sent`,
+        );
+      }
+      return createOrAdopt();
     }
     if (target.body === input.body) {
       if (!adoptionIsVerifiable(target, { ...input, kind: "review" })) throw adoptionUnverifiable(input.publicationId);
       return { commentId: target.id };
+    }
+    if (authorized?.operation === "create") {
+      throw new PublicationDispatchDrift(
+        `certified create found comment ${target.id} at the target since certification (publication ${input.publicationId}) — the certified state moved; nothing was sent`,
+      );
     }
     if (target.user?.type !== "Bot" || parsedRound(target.body) !== input.round - 1) {
       throw new PreparedSendRejected(
@@ -1355,23 +1488,21 @@ async function publishPreparedReview(
       if (classifyGithubRateLimit(err) !== null) throw err;
       const status = typeof err === "object" && err !== null ? (err as { status?: unknown }).status : undefined;
       if (status === 404 || status === 403) {
+        // A certified update may never become a create: the refusal proves the
+        // target changed or left our control after certification.
+        if (authorized?.operation === "update") {
+          throw new PublicationDispatchDrift(
+            `certified update of comment ${target.id} was refused (HTTP ${status}) — a recovery certificate never falls back to a create (publication ${input.publicationId}); nothing was written`,
+            true,
+          );
+        }
         return createPreparedComment(issues, input);
       }
       throw err;
     }
   }
 
-  const markerComments = comments.filter((c) => c.user?.type === "Bot" && parsedRound(c.body) !== null);
-  for (const marker of markerComments) {
-    if (marker.body === input.body) {
-      if (!adoptionIsVerifiable(marker, { ...input, kind: "review", targetCommentId: null })) throw adoptionUnverifiable(input.publicationId);
-      return { commentId: marker.id };
-    }
-    throw new PreparedSendRejected(
-      `a bot review marker (comment ${marker.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
-    );
-  }
-  return createPreparedComment(issues, input);
+  return createOrAdopt();
 }
 
 async function createPreparedComment(
@@ -1420,28 +1551,56 @@ async function publishPreparedDegraded(
       "octokit is missing rest.issues comment methods / paginate — cannot publish the prepared degraded comment; check the injected auth surface",
     );
   }
+  const authorized = input.authorizedDispatch;
+  if (authorized !== undefined) await verifyAuthorizedHead(octokit, input);
   const comments = await scanCommentsWithOctokit(octokit, input, "degraded");
   const issues = guardMutations(surface, input.notAfterMs, fence);
   const degradedRoundOf = (body: string | null | undefined): number | null => {
     if (!body || !body.startsWith(DEGRADED_MARKER_PREFIX)) return null;
     return parseDegradedRound(body);
   };
+  const createPreparedDegraded = async (): Promise<{ posted: boolean; commentId: number | null }> => {
+    const created = (await issues.createComment({
+      owner: input.owner,
+      repo: input.repo,
+      issue_number: input.prNumber,
+      body: input.body,
+    })) as { data?: { id?: unknown } } | undefined;
+    const id = created?.data?.id;
+    return { posted: true, commentId: typeof id === "number" ? id : null };
+  };
+  const createOrAdopt = async (): Promise<{ posted: boolean; commentId: number | null }> => {
+    for (const marker of comments.filter((c) => c.user?.type === "Bot" && degradedRoundOf(c.body) !== null)) {
+      if (marker.body === input.body) {
+        if (!adoptionIsVerifiable(marker, { ...input, kind: "degraded", targetCommentId: null })) throw adoptionUnverifiable(input.publicationId);
+        return { posted: true, commentId: marker.id };
+      }
+      throw new PreparedSendRejected(
+        `a bot degraded marker (comment ${marker.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
+      );
+    }
+    return createPreparedDegraded();
+  };
 
   if (input.targetCommentId !== null) {
     const target = comments.find((c) => c.id === input.targetCommentId);
     if (target === undefined) {
-      const created = (await issues.createComment({
-        owner: input.owner,
-        repo: input.repo,
-        issue_number: input.prNumber,
-        body: input.body,
-      })) as { data?: { id?: unknown } } | undefined;
-      const id = created?.data?.id;
-      return { posted: true, commentId: typeof id === "number" ? id : null };
+      // A certified update never degrades into a create (recovery §5 step 6).
+      if (authorized?.operation === "update") {
+        throw new PublicationDispatchDrift(
+          `certified degraded update target ${input.targetCommentId} is gone from the PR — the certificate authorized an update, never a create (publication ${input.publicationId}); nothing was sent`,
+        );
+      }
+      return createOrAdopt();
     }
     if (target.body === input.body) {
       if (!adoptionIsVerifiable(target, { ...input, kind: "degraded" })) throw adoptionUnverifiable(input.publicationId);
       return { posted: true, commentId: target.id };
+    }
+    if (authorized?.operation === "create") {
+      throw new PublicationDispatchDrift(
+        `certified degraded create found comment ${target.id} at the target since certification (publication ${input.publicationId}) — the certified state moved; nothing was sent`,
+      );
     }
     if (target.user?.type !== "Bot" || degradedRoundOf(target.body) !== input.round - 1) {
       throw new PreparedSendRejected(
@@ -1460,36 +1619,19 @@ async function publishPreparedDegraded(
       if (classifyGithubRateLimit(err) !== null) throw err;
       const status = typeof err === "object" && err !== null ? (err as { status?: unknown }).status : undefined;
       if (status === 404 || status === 403) {
-        const created = (await issues.createComment({
-          owner: input.owner,
-          repo: input.repo,
-          issue_number: input.prNumber,
-          body: input.body,
-        })) as { data?: { id?: unknown } } | undefined;
-        const id = created?.data?.id;
-        return { posted: true, commentId: typeof id === "number" ? id : null };
+        if (authorized?.operation === "update") {
+          throw new PublicationDispatchDrift(
+            `certified degraded update of comment ${target.id} was refused (HTTP ${status}) — a recovery certificate never falls back to a create (publication ${input.publicationId}); nothing was written`,
+            true,
+          );
+        }
+        return createPreparedDegraded();
       }
       throw err;
     }
   }
 
-  for (const marker of comments.filter((c) => c.user?.type === "Bot" && degradedRoundOf(c.body) !== null)) {
-    if (marker.body === input.body) {
-      if (!adoptionIsVerifiable(marker, { ...input, kind: "degraded", targetCommentId: null })) throw adoptionUnverifiable(input.publicationId);
-      return { posted: true, commentId: marker.id };
-    }
-    throw new PreparedSendRejected(
-      `a bot degraded marker (comment ${marker.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
-    );
-  }
-  const created = (await issues.createComment({
-    owner: input.owner,
-    repo: input.repo,
-    issue_number: input.prNumber,
-    body: input.body,
-  })) as { data?: { id?: unknown } } | undefined;
-  const id = created?.data?.id;
-  return { posted: true, commentId: typeof id === "number" ? id : null };
+  return createOrAdopt();
 }
 
 export type PostDegradedInput = {
@@ -2348,6 +2490,7 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
           targetCommentId: input.targetCommentId,
           body: input.body,
           bodySha256: input.bodySha256,
+          ...(input.authorizedCreate === undefined ? {} : { authorizedCreate: input.authorizedCreate }),
         },
         {
           fetchPage: octokitPublicationPageFetcher(surface),
