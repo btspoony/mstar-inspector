@@ -1039,11 +1039,12 @@ async function discoverUncertainPublication(
   const scope = row.payload.scope;
   if (!canSpend(budget, now(), DISCOVERY_REQUESTS, true)) return;
   // A3: a new comment id may only be claimed as a create when THIS certificate
-  // already authorized a send. The durable fact is `action_success='republished'`
-  // (written by `authorizePublicationRepublish`, cleared by a refund or by a
-  // fresh certificate) plus the stored create certificate; unlike
-  // `recovery_action` it survives every discovery claim and retry. The claim is
-  // fenced on the selected action generation, so a moved action is not resumed.
+  // already authorized a send. `send_authorized_ms` is that durable fact
+  // (written by `authorizePublicationRepublish`, cleared only by a refund that
+  // proves nothing was dispatched or by a fresh certificate); it is INDEPENDENT
+  // of the adoption candidate and of `recovery_action`, so it survives the
+  // candidate write, a failed proof write, a crash and every discovery retry.
+  // The claim is fenced on the selected action generation.
   const claim = await claimPublicationRecovery(db, {
     publicationId: row.id,
     holder: HOLDER,
@@ -1073,7 +1074,7 @@ async function discoverUncertainPublication(
   // durable mark authorization leaves, and a refund clears both.
   const absence = await readPublicationAbsence(db, row.id);
   const createAuthorized =
-    row.actionSuccess === "republished" &&
+    row.sendAuthorizedMs !== null &&
     absence !== null &&
     authorizedDispatchOperation(absence) === "create";
   let observation: PublicationObservation;

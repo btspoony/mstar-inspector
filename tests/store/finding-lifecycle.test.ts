@@ -213,8 +213,9 @@ function publicationRow(db: TestD1, id: string): {
   trigger_last_started_ms: number | null; trigger_next_ms: number | null;
   action_evidence_digest: string | null; action_evidence_ms: number | null;
   dispatch_evidence_json: string | null;
+  send_authorized_ms: number | null; adoption_candidate_ms: number | null;
 } {
-  return db.raw.prepare("SELECT phase, recovery_state, attempts, holder, lease_epoch, proof_json, applied_ms, confirmed_ms, lease_until_ms, next_attempt_ms, last_error, publication_evidence, recovery_action, action_generation, action_reason, action_success, dispatch_state, dispatch_evidence_json, action_evidence_digest, action_evidence_ms, trigger_attempts, trigger_max_attempts, trigger_action_armed, trigger_current_id, trigger_last_started_ms, trigger_next_ms FROM review_publications WHERE id = ?").get(id) as never;
+  return db.raw.prepare("SELECT phase, recovery_state, attempts, holder, lease_epoch, proof_json, applied_ms, confirmed_ms, lease_until_ms, next_attempt_ms, last_error, publication_evidence, recovery_action, action_generation, action_reason, action_success, send_authorized_ms, adoption_candidate_ms, dispatch_state, dispatch_evidence_json, action_evidence_digest, action_evidence_ms, trigger_attempts, trigger_max_attempts, trigger_action_armed, trigger_current_id, trigger_last_started_ms, trigger_next_ms FROM review_publications WHERE id = ?").get(id) as never;
 }
 
 describe("stagePublication (spec §7.7 staging)", () => {
@@ -2634,7 +2635,8 @@ describe("publication evidence and recovery action fences (recovery architecture
 
     expect(await markPublicationAdoptionCandidate(db, "pub-1", claim.lease, 4500)).toBe(true);
     expect(publicationRow(db, "pub-1")).toMatchObject({
-      phase: "unknown", recovery_action: "discovering", action_success: "adopted", proof_json: null,
+      phase: "unknown", recovery_action: "discovering", action_success: null, proof_json: null,
+      adoption_candidate_ms: 4500,
     });
 
     // Crash right after proof: no action-outcome call happens.
@@ -2649,7 +2651,7 @@ describe("publication evidence and recovery action fences (recovery architecture
     });
   });
 
-  test("an adoption candidate survives a crash re-claim and can replace a republished candidate", async () => {
+  test("an adoption candidate survives a crash re-claim beside the send outcome", async () => {
     const db = createSeededTestD1();
     await uncertainPublication(db);
     const first = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
@@ -2659,16 +2661,65 @@ describe("publication evidence and recovery action fences (recovery architecture
     const second = (await claimPublicationRecovery(db, {
       publicationId: "pub-1", holder: "recovery-2", nowMs: first.lease.untilMs + 1,
     }))!;
-    expect(publicationRow(db, "pub-1")).toMatchObject({ recovery_action: "discovering", action_success: "adopted" });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_action: "discovering", action_success: null, adoption_candidate_ms: 4500,
+    });
 
-    // A republished candidate is rewritten by a rediscovered exact publication.
-    db.raw.prepare("UPDATE review_publications SET action_success = 'republished' WHERE id = 'pub-1'").run();
+    // The pre-send authorization and its pending outcome are NOT overwritten:
+    // the candidate is a second, independent fact (the apply lane prefers it).
+    db.raw
+      .prepare("UPDATE review_publications SET action_success = 'republished', send_authorized_ms = 4000 WHERE id = 'pub-1'")
+      .run();
     expect(await markPublicationAdoptionCandidate(db, "pub-1", second.lease, second.lease.untilMs - 1)).toBe(true);
-    expect(publicationRow(db, "pub-1").action_success).toBe("adopted");
+    const after = publicationRow(db, "pub-1");
+    expect(after).toMatchObject({
+      action_success: "republished",
+      send_authorized_ms: 4000,
+      adoption_candidate_ms: second.lease.untilMs - 1,
+    });
 
     // Idempotent re-validation under the same claim.
     expect(await markPublicationAdoptionCandidate(db, "pub-1", second.lease, second.lease.untilMs - 1)).toBe(true);
-    expect(publicationRow(db, "pub-1").action_success).toBe("adopted");
+    expect(publicationRow(db, "pub-1").adoption_candidate_ms).toBe(second.lease.untilMs - 1);
+  });
+
+  test("an authorized create keeps its claim after a candidate write and a failed proof (A3)", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const discovery = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", discovery.lease, boundEvidence(discovery), 4500)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const sender = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 5000 }))!;
+    expect(await authorizePublicationRepublish(db, "pub-1", sender, "d".repeat(64), 5500)).toEqual(sender);
+
+    // After the send, discovery claims the row again (action -> discovering)
+    // and finds the comment the create left behind; the proof write then fails
+    // (its own lease window closed).
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const rediscovery = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1", holder: "recovery-next", nowMs: sender.untilMs + 1,
+    }))!;
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", rediscovery.lease, 5600)).toBe(true);
+    expect(
+      await recordPublicationProof(db, "pub-1", rediscovery.lease, proof("pub-1", payload(), 5700), {
+        atMs: rediscovery.lease.untilMs + 1,
+      }),
+    ).toBe(false);
+
+    const row = publicationRow(db, "pub-1");
+    expect(row).toMatchObject({
+      action_success: "republished",
+      send_authorized_ms: 5500,
+      adoption_candidate_ms: 5600,
+      proof_json: null,
+    });
+    // The next discovery claim still sees the authorized create.
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const next = await claimPublicationRecovery(db, {
+      publicationId: "pub-1", holder: "recovery-later", nowMs: rediscovery.lease.untilMs + 1,
+    });
+    expect(next).not.toBeNull();
+    expect(await readPublication(db, "pub-1")).toMatchObject({ sendAuthorizedMs: 5500, adoptionCandidateMs: 5600 });
   });
 
   test("an exhausted trigger cycle left by a crash is parked by a trigger and refuses", async () => {

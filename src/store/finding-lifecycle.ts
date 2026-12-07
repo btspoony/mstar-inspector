@@ -97,9 +97,14 @@ export type PublicationRow = {
   recoveryState: 'pending' | 'done' | 'local-error' | 'suspended';
   evidence: PublicationEvidence; action: PublicationActionState;
   actionGeneration: number; actionReason: string | null;
-  /** The pending terminal candidate. `republished` is written by the send
-   *  AUTHORIZATION, so it is the durable mark of "a send was authorized". */
+  /** The pending terminal candidate (`republished` from the authorization,
+   *  `adopted` from an observation). */
   actionSuccess: "adopted" | "republished" | null;
+  /** When THIS certificate granted a send right. Independent of the adoption
+   *  candidate, so a failed proof write or crash cannot erase it. */
+  sendAuthorizedMs: number | null;
+  /** When discovery observed the exact publication (proof not yet local). */
+  adoptionCandidateMs: number | null;
   dispatchState: PublicationDispatchState;
   dispatchEvidence: string | null;
   actionEvidenceMs: number | null;
@@ -154,6 +159,8 @@ function publicationRowOf(row: ReviewPublicationRow): PublicationRow {
     actionGeneration: row.action_generation,
     actionReason: row.action_reason,
     actionSuccess: (row.action_success ?? null) as PublicationRow["actionSuccess"],
+    sendAuthorizedMs: row.send_authorized_ms ?? null,
+    adoptionCandidateMs: row.adoption_candidate_ms ?? null,
     dispatchState: row.dispatch_state as PublicationDispatchState,
     dispatchEvidence: row.dispatch_evidence_json,
     actionEvidenceMs: row.action_evidence_ms,
@@ -897,7 +904,7 @@ export async function recordPublicationAbsence(
           SET recovery_action = 'ready-to-send', publication_evidence = 'confirmed-absent',
               phase = CASE WHEN phase = 'prepared' THEN 'unknown' ELSE phase END,
               action_evidence_json = ?, action_evidence_digest = ?, action_evidence_ms = ?,
-              action_success = NULL,
+              action_success = NULL, send_authorized_ms = NULL, adoption_candidate_ms = NULL,
               dispatch_state = ?, dispatch_evidence_json = ?, action_reason = NULL, updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ?
           AND recovery_action = 'discovering' AND action_generation = ?
@@ -990,6 +997,7 @@ export async function authorizePublicationRepublish(
               -- never let the old completed/zero-dispatch fact certify absence.
               -- Only a sender that records the real outcome may restore it.
               dispatch_state = 'possibly-sent', dispatch_evidence_json = ?,
+              send_authorized_ms = ?,
               updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ?
           AND recovery_action = 'ready-to-send'
@@ -1002,7 +1010,7 @@ export async function authorizePublicationRepublish(
     )
     .bind(
       `${AUTHORIZED_DISPATCH_EVIDENCE} at ${nowMs}`,
-      nowMs, publicationId, lease.holder, lease.epoch, absenceEvidenceDigest,
+      nowMs, nowMs, publicationId, lease.holder, lease.epoch, absenceEvidenceDigest,
       nowMs - PUBLICATION_ABSENCE_MAX_AGE_MS, nowMs,
     )
     .run();
@@ -1119,6 +1127,7 @@ export async function refundRepublishAuthorization(
           SET recovery_action = '${rediscover ? "discovering" : "ready-to-send"}', action_success = NULL${cleared},
               attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
               dispatch_state = ?, dispatch_evidence_json = ?,
+              send_authorized_ms = NULL,
               action_reason = ?, action_ms = ?, last_error = ?,
               next_attempt_ms = ?, holder = NULL, lease_until_ms = NULL, updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ?
@@ -1139,12 +1148,13 @@ export async function refundRepublishAuthorization(
 /**
  * Persist the adoption candidate BEFORE `recordPublicationProof` (§6.2): an
  * exact remote publication was observed, but proof is not yet local. The
- * action stays `discovering`; only `action_success='adopted'` is recorded, so
- * a crash after proof still lets the apply lane's `markPublicationApplied`
- * land the terminal action. Requires the live claim and no proof yet. It is
- * idempotent and may REPLACE a `republished` candidate: a rediscovered exact
- * publication is the truth, and a republish candidate must never block
- * adoption. The candidate survives a recovery re-claim; an absence
+ * action stays `discovering` and the candidate live in its OWN column, so it
+ * never overwrites the pre-send authorization (`send_authorized_ms`) or the
+ * pending send outcome (`action_success`): a failed proof write or a crash
+ * after this write still leaves a claimed create adoptable on the next
+ * discovery. `markPublicationApplied` lands `adopted` from this column,
+ * `republished` from the send outcome. Requires the live claim and no proof
+ * yet; idempotent, and it survives a recovery re-claim. A fresh absence
  * certificate clears it.
  */
 export async function markPublicationAdoptionCandidate(
@@ -1156,14 +1166,13 @@ export async function markPublicationAdoptionCandidate(
   const result = await db
     .prepare(
       `UPDATE review_publications
-          SET action_success = 'adopted', updated_ms = ?
+          SET adoption_candidate_ms = ?, updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ?
           AND proof_json IS NULL
-          AND (action_success IS NULL OR action_success IN ('adopted','republished'))
           AND recovery_action IN ('discovering','ready-to-send')
           AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
     )
-    .bind(nowMs, publicationId, lease.holder, lease.epoch, nowMs)
+    .bind(nowMs, nowMs, publicationId, lease.holder, lease.epoch, nowMs)
     .run();
   return result.meta.changes === 1;
 }
@@ -1184,9 +1193,11 @@ export async function clearPublicationActionSuccess(
   const result = await db
     .prepare(
       `UPDATE review_publications
-          SET action_success = NULL, action_reason = ?, action_ms = ?, updated_ms = ?
+          SET action_success = NULL, send_authorized_ms = NULL, adoption_candidate_ms = NULL,
+              action_reason = ?, action_ms = ?, updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ?
-          AND action_success IS NOT NULL
+          AND (action_success IS NOT NULL OR send_authorized_ms IS NOT NULL
+               OR adoption_candidate_ms IS NOT NULL)
           AND recovery_action IN ('discovering','ready-to-send','sending','applying')
           AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
     )
@@ -1502,6 +1513,7 @@ function markPublicationApplied(db: D1Like, id: string, lease: Lease, nowMs: num
        SET phase = 'applied', applied_ms = ?, updated_ms = ?, recovery_state = 'done',
            trigger_action_armed = 0,
            recovery_action = CASE
+             WHEN adoption_candidate_ms IS NOT NULL THEN 'adopted'
              WHEN action_success IS NOT NULL THEN action_success
              WHEN recovery_action = 'applying' THEN 'idle'
              ELSE recovery_action END,
