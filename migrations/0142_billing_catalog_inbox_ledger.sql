@@ -224,6 +224,14 @@ END;
 -- preflight still opens a hold with amount 0 so the execution identity and
 -- refusal path are the same as a priced one, so zero is valid and a negative
 -- reservation is not.
+--
+-- The row also PINS everything the price was derived from — the frozen catalog
+-- snapshot, the quota profile whose level weight priced the review, the review
+-- level, key source and executing bot's multiplier, the review and subscription
+-- identity, and the paid period — because the settlement must charge exactly
+-- what was authorized: a replay whose identity or terms differ is refused, and
+-- the final debit uses these terms instead of re-resolving them. `period_start`
+-- and `subscription_ref` are NULL for the Free tier, which has no paid period.
 CREATE TABLE billing_credit_holds (
   execution_token    TEXT    PRIMARY KEY,
   workspace_id       TEXT    NOT NULL REFERENCES workspaces(id),
@@ -231,6 +239,12 @@ CREATE TABLE billing_credit_holds (
   status             TEXT    NOT NULL CHECK (status IN ('active', 'consumed', 'released')),
   catalog_version_id TEXT    NOT NULL REFERENCES billing_catalog_versions(id),
   review_id          TEXT,
+  quota_profile_id   TEXT    NOT NULL REFERENCES quota_profiles(id),
+  level              TEXT    NOT NULL CHECK (level IN ('quick', 'default', 'deep')),
+  source             TEXT    NOT NULL CHECK (source IN ('byok', 'shared')),
+  multiplier         REAL    NOT NULL CHECK (multiplier > 0),
+  period_start       TEXT,
+  subscription_ref   TEXT,
   created_at         TEXT    NOT NULL,
   expires_at         TEXT    NOT NULL,
   resolved_at        TEXT,

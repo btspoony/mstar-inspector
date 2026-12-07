@@ -63,8 +63,8 @@ function seedHold(database: TestD1, token: string, expiresAt: string): void {
     .prepare(
       `INSERT INTO billing_credit_holds (
          execution_token, workspace_id, amount_micros, status, catalog_version_id,
-         review_id, created_at, expires_at, resolved_at
-       ) VALUES (?, ?, 40, 'active', 'cat-sweep', NULL, ?, ?, NULL)`,
+         review_id, quota_profile_id, level, source, multiplier, created_at, expires_at, resolved_at
+       ) VALUES (?, ?, 40, 'active', 'cat-sweep', NULL, 'quota-v1', 'default', 'shared', 1, ?, ?, NULL)`,
     )
     .run(token, WORKSPACE, AT, expiresAt);
 }

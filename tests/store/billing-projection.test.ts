@@ -38,8 +38,8 @@ async function seedHold(db: TestD1, workspaceId: string, token: string, amount: 
     .prepare(
       `INSERT INTO billing_credit_holds (
          execution_token, workspace_id, amount_micros, status, catalog_version_id,
-         review_id, created_at, expires_at, resolved_at
-       ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+         review_id, quota_profile_id, level, source, multiplier, created_at, expires_at, resolved_at
+       ) VALUES (?, ?, ?, ?, ?, NULL, 'quota-v1', 'default', 'shared', 1, ?, ?, ?)`,
     )
     .run(
       token,
@@ -179,8 +179,8 @@ describe("rebuildWorkspaceBillingProjection derives the read model from owned ro
       .prepare(
         `INSERT INTO billing_credit_holds (
            execution_token, workspace_id, amount_micros, status, catalog_version_id,
-           review_id, created_at, expires_at, resolved_at
-         ) VALUES ('tok-theirs', 'ws-other', 500000, 'active', ?, NULL, ?, ?, NULL)`,
+           review_id, quota_profile_id, level, source, multiplier, created_at, expires_at, resolved_at
+         ) VALUES ('tok-theirs', 'ws-other', 500000, 'active', ?, NULL, 'quota-v1', 'default', 'shared', 1, ?, ?, NULL)`,
       )
       .run(otherCatalog, AT, "2026-12-05T00:05:00.000Z");
 

@@ -2,20 +2,24 @@
  * Review-execution Credit authorization: the pre-start reservation a SaaS
  * review must win before its sandbox is provisioned.
  *
- * The authorization is financial and fail-closed. Pricing is derived here from
- * pinned server state — the workspace-month quota profile (level weights, RP
- * per Credit, BYOK rate) and the subscription's frozen catalog snapshot — never
- * from a caller-supplied price or rate. The reservation is ONE guarded INSERT:
- * it pins the amount and opens an `active` hold only while the entitlement and
- * the available balance (unexpired lots minus active holds) admit it, so two
- * concurrent preflights cannot reserve the same Credits twice.
+ * The authorization is financial and fail-closed. Every term is read from
+ * server-pinned state, never from a caller-supplied price: the RP→Credit
+ * conversion and BYOK rate come from the FROZEN catalog snapshot in force for
+ * the period (a later quota profile cannot move them), and the level weight
+ * comes from the workspace-month quota profile, which `chargeUsage` then binds
+ * for the RP fact. All of it is pinned on the hold.
+ *
+ * The reservation is ONE guarded INSERT in the same batch as the projection
+ * refresh: it opens an `active` hold only while the entitlement, the reviewed
+ * subscription period/catalog and the available balance (unexpired lots minus
+ * active holds) still admit it, so two concurrent preflights cannot reserve the
+ * same Credits twice and a refund or revocation between the reads and the write
+ * refuses instead of charging the workspace's remaining lots.
  *
  * Self-hosted is decided before ANY billing read: the mode is the absence of
- * the commercial system, not a licence question.
- *
- * The hold is settled by `chargeUsage` in the same D1 batch as the RP fact
- * (see `./usage-store`), and surrendered by {@link releaseCreditAuthorization}
- * when the execution never reaches its charge.
+ * the commercial system, not a licence question. The operator-assigned
+ * `unlimited` tier stays a non-commercial compatibility answer: no reservation,
+ * no debit, and the RP fact is still recorded by the unchanged RP-only path.
  */
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { CREDIT_MICROS_PER_CREDIT } from "../contracts/billing";
@@ -25,7 +29,7 @@ import {
   isStoredQuotaBase,
   isStoredRpPerCredit,
 } from "../contracts/rp-limits";
-import { FREE_PLAN_ID, resolveWorkspacePlan } from "../dashboard/entitlement";
+import { FREE_PLAN_ID, resolveWorkspacePlan, UNLIMITED_PLAN_ID } from "../dashboard/entitlement";
 import type { DeploymentMode } from "../worker/env";
 import { ensureBillingCatalogSnapshot } from "./billing-catalog";
 import { ensureFreeCreditGrant } from "./billing-credits";
@@ -47,6 +51,8 @@ export type CreditAuthorizationRefusal = ChargeRefusal | "not-entitled";
 /** The preflight's answer. Only `authorized` may reach `chargeUsage`. */
 export type CreditAuthorization =
   | { kind: "self-hosted" }
+  /** The operator's non-commercial tier: RP only, no reservation, no debit. */
+  | { kind: "unlimited" }
   | ({ kind: "authorized" } & AuthorizedCredit)
   | { kind: "refused"; refusal: CreditAuthorizationRefusal };
 
@@ -68,6 +74,7 @@ type SubscriptionRow = {
   grace_until: string | null;
   current_period_start: string | null;
   catalog_version_id: string | null;
+  subscription_ref: string | null;
 };
 
 type HoldRow = {
@@ -76,8 +83,18 @@ type HoldRow = {
   amount_micros: number;
   status: string;
   catalog_version_id: string;
+  review_id: string | null;
+  quota_profile_id: string;
+  level: string;
+  source: string;
+  multiplier: number;
+  period_start: string | null;
+  subscription_ref: string | null;
   expires_at: string;
 };
+
+/** The frozen commercial terms a Credit price is converted with. */
+type CatalogTerms = { rpPerCredit: number; byokRateBps: number };
 
 /**
  * A past-due period keeps its access until the pinned grace deadline; anything
@@ -106,29 +123,35 @@ function roundHalfUp(numerator: bigint, denominator: bigint): bigint {
  * Shared: `roundHalfUp(rp × 1e6 ÷ rpPerCredit)` where `rp` is the same
  * `ceil(base(level) × multiplier)` the RP ledger will record. Own-key:
  * `roundHalfUp(base(level) × 1e6 × byokRateBps ÷ (10_000 × rpPerCredit))` — the
- * owner multiplier stays 1, and a zero rate is a real free spend.
+ * owner multiplier stays 1, and a zero rate is a real free spend. The level
+ * weight is the pinned quota profile's; the conversion and rate are the frozen
+ * snapshot's.
  */
 function creditPriceMicros(
-  input: Pick<AuthorizeReviewExecutionInput, "level" | "source" | "multiplier">,
-  profile: Pick<QuotaProfile, "base" | "rpPerCredit" | "byokRateBps">,
+  source: UsageSource,
+  level: ReviewLevel,
+  multiplier: number,
+  profile: Pick<QuotaProfile, "base">,
+  terms: CatalogTerms,
 ): number | null {
-  if (!isStoredRpPerCredit(profile.rpPerCredit)) return null;
+  if (!isStoredRpPerCredit(terms.rpPerCredit) || !isByokRateBps(terms.byokRateBps)) return null;
   const micros = BigInt(CREDIT_MICROS_PER_CREDIT);
-  if (input.source === "shared") {
-    const rp = rpFor(input.level, input.multiplier, profile);
+  if (source === "shared") {
+    const rp = rpFor(level, multiplier, profile);
     if (rp === null) return null;
-    return microsOf(roundHalfUp(BigInt(rp) * micros, BigInt(profile.rpPerCredit)));
+    return microsOf(roundHalfUp(BigInt(rp) * micros, BigInt(terms.rpPerCredit)));
   }
-  const base = profile.base[input.level];
-  if (!isStoredQuotaBase(base) || !isByokRateBps(profile.byokRateBps)) return null;
-  const numerator = BigInt(base) * micros * BigInt(profile.byokRateBps);
-  return microsOf(roundHalfUp(numerator, 10_000n * BigInt(profile.rpPerCredit)));
+  const base = profile.base[level];
+  if (!isStoredQuotaBase(base)) return null;
+  const numerator = BigInt(base) * micros * BigInt(terms.byokRateBps);
+  return microsOf(roundHalfUp(numerator, 10_000n * BigInt(terms.rpPerCredit)));
 }
 
 async function readActiveSubscription(db: D1Like, workspaceId: string): Promise<SubscriptionRow | null> {
   return db
     .prepare(
-      `SELECT status, payment_status, grace_until, current_period_start, catalog_version_id
+      `SELECT status, payment_status, grace_until, current_period_start,
+              catalog_version_id, subscription_ref
          FROM workspace_subscriptions
         WHERE workspace_id = ?1 AND status = 'active'`,
     )
@@ -136,57 +159,98 @@ async function readActiveSubscription(db: D1Like, workspaceId: string): Promise<
     .first<SubscriptionRow>();
 }
 
+/** The frozen conversion terms of one catalog snapshot, or `null` when absent. */
+async function readCatalogTerms(db: D1Like, catalogVersionId: string): Promise<CatalogTerms | null> {
+  return db
+    .prepare(`SELECT rp_per_credit AS rpPerCredit, byok_rate_bps AS byokRateBps
+                FROM billing_catalog_versions WHERE id = ?1`)
+    .bind(catalogVersionId)
+    .first<CatalogTerms>();
+}
+
 async function readHold(db: D1Like, executionToken: string): Promise<HoldRow | null> {
   return db
     .prepare(
-      `SELECT execution_token, workspace_id, amount_micros, status, catalog_version_id, expires_at
+      `SELECT execution_token, workspace_id, amount_micros, status, catalog_version_id,
+              review_id, quota_profile_id, level, source, multiplier, period_start,
+              subscription_ref, expires_at
          FROM billing_credit_holds WHERE execution_token = ?1`,
     )
     .bind(executionToken)
     .first<HoldRow>();
 }
 
+/** Everything the preflight pinned; a replay must reproduce all of it. */
+type HoldPins = {
+  executionToken: string;
+  workspaceId: string;
+  reviewId: string;
+  level: ReviewLevel;
+  source: UsageSource;
+  multiplier: number;
+  catalogVersionId: string;
+  quotaProfileId: string;
+  periodStart: string | null;
+  subscriptionRef: string | null;
+};
+
 /**
- * The one guarded write: open the reservation only while the entitlement holds
- * and the amount is inside the available balance.
+ * The one guarded write: open the reservation only while the same entitlement,
+ * subscription period and catalog the price was read under still hold, and the
+ * amount is inside the available balance.
  *
  * The balance is computed by the INSERT itself — unexpired lot remainder minus
  * the `active` holds — so two concurrent preflights are serialized by the
- * database, not by a read the other one cannot see. A replay of the same
+ * database, not by a read the other one cannot see. The period guard is what
+ * keeps a refund or revocation that landed after the entitlement read from
+ * being covered by the workspace's remaining (comp) lots. A replay of the same
  * execution token inserts nothing and keeps the reservation it already holds.
  */
-function holdStatement(db: D1Like, input: AuthorizeReviewExecutionInput, pins: {
-  amountMicros: number;
-  catalogVersionId: string;
-  at: string;
-  expiresAt: string;
-}): D1StatementLike {
+function holdStatement(
+  db: D1Like,
+  pins: HoldPins & { at: string; expiresAt: string; amountMicros: number },
+): D1StatementLike {
   return db
     .prepare(
       `INSERT INTO billing_credit_holds (
          execution_token, workspace_id, amount_micros, status, catalog_version_id,
-         review_id, created_at, expires_at, resolved_at
+         review_id, quota_profile_id, level, source, multiplier, period_start,
+         subscription_ref, created_at, expires_at, resolved_at
        )
-       SELECT ?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, NULL
+       SELECT ?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL
         WHERE NOT EXISTS (SELECT 1 FROM billing_credit_holds h WHERE h.execution_token = ?1)
           AND ?3 <= (
             (SELECT COALESCE(SUM(l.remaining_micros), 0) FROM billing_credit_lots l
               WHERE l.workspace_id = ?2 AND l.remaining_micros > 0
-                AND (l.expires_at IS NULL OR l.expires_at > ?6))
+                AND (l.expires_at IS NULL OR l.expires_at > ?12))
             - (SELECT COALESCE(SUM(h.amount_micros), 0) FROM billing_credit_holds h
                 WHERE h.workspace_id = ?2 AND h.status = 'active'))
           AND NOT EXISTS (
             SELECT 1 FROM workspace_subscriptions s
              WHERE s.workspace_id = ?2 AND s.status = 'active'
                AND s.payment_status = 'past_due'
-               AND (s.grace_until IS NULL OR s.grace_until <= ?6))`,
+               AND (s.grace_until IS NULL OR s.grace_until <= ?12))
+          AND (
+            ?10 IS NULL
+            OR EXISTS (
+              SELECT 1 FROM workspace_subscriptions s
+               WHERE s.workspace_id = ?2 AND s.status = 'active'
+                 AND s.current_period_start = ?10
+                 AND s.catalog_version_id = ?4
+                 AND s.subscription_ref IS ?11))`,
     )
     .bind(
-      input.executionToken,
-      input.workspaceId,
+      pins.executionToken,
+      pins.workspaceId,
       pins.amountMicros,
       pins.catalogVersionId,
-      input.reviewId,
+      pins.reviewId,
+      pins.quotaProfileId,
+      pins.level,
+      pins.source,
+      pins.multiplier,
+      pins.periodStart,
+      pins.subscriptionRef,
       pins.at,
       pins.expiresAt,
     );
@@ -196,9 +260,10 @@ function holdStatement(db: D1Like, input: AuthorizeReviewExecutionInput, pins: {
  * Reserve this execution's Credit price, or refuse before the sandbox exists.
  *
  * Refusals: `not-entitled` (a past-due period past its grace deadline),
- * `billing-period-unconfigured` (a paid period that cannot pin its snapshot),
- * `price-out-of-domain` (stored terms that price no representable amount), and
- * `insufficient-credits` (the guarded insert admitted nothing).
+ * `billing-period-unconfigured` (a paid period that cannot pin its snapshot, or
+ * one that was revoked before the hold landed), `price-out-of-domain` (stored
+ * terms that price no representable amount), and `insufficient-credits` (the
+ * guarded insert admitted nothing).
  *
  * A configuration fault that cannot even derive a snapshot throws instead of
  * being reported as a policy refusal; the caller maps it to a refused review.
@@ -215,6 +280,9 @@ export async function authorizeReviewExecution(
   const now = input.now ?? new Date();
   const at = now.toISOString();
   const plan = await resolveWorkspacePlan(db, input.workspaceId, input.mode, { includeAppCaps: false });
+  // The operator tier is non-commercial: it never reserves or debits Credits.
+  if (plan.id === UNLIMITED_PLAN_ID) return { kind: "unlimited" };
+
   const subscription = await readActiveSubscription(db, input.workspaceId);
   if (!entitled(subscription, at)) return { kind: "refused", refusal: "not-entitled" };
 
@@ -228,33 +296,85 @@ export async function authorizeReviewExecution(
     return { kind: "refused", refusal: "billing-period-unconfigured" };
   }
 
-  const profile = await resolveWorkspaceQuotaProfile(db, input.workspaceId, quotaMonth(now).month, at);
-  const amountMicros = creditPriceMicros(input, profile);
-  if (amountMicros === null) return { kind: "refused", refusal: "price-out-of-domain" };
-
-  // The Free tier's monthly lot is minted by the grant writer, so a new
-  // workspace has Credits before its first review; a paid period already holds
-  // its frozen snapshot.
+  // The frozen terms: the paid period's pinned snapshot, or the Free month's.
   let catalogVersionId: string;
+  let periodStart: string | null = null;
+  let subscriptionRef: string | null = null;
   if (paid) {
     catalogVersionId = subscription!.catalog_version_id!;
+    periodStart = subscription!.current_period_start;
+    subscriptionRef = subscription!.subscription_ref;
   } else {
     const lot = await ensureFreeCreditGrant(db, input.workspaceId, now);
     catalogVersionId =
       lot.catalogVersionId ?? (await ensureBillingCatalogSnapshot(db, FREE_PLAN_ID, at, now)).id;
   }
+  const terms = await readCatalogTerms(db, catalogVersionId);
+  if (terms === null) return { kind: "refused", refusal: "billing-period-unconfigured" };
 
+  const profile = await resolveWorkspaceQuotaProfile(db, input.workspaceId, quotaMonth(now).month, at);
+  const amountMicros = creditPriceMicros(input.source, input.level, input.multiplier, profile, terms);
+  if (amountMicros === null) return { kind: "refused", refusal: "price-out-of-domain" };
+
+  const pins: HoldPins = {
+    executionToken: input.executionToken,
+    workspaceId: input.workspaceId,
+    reviewId: input.reviewId,
+    level: input.level,
+    source: input.source,
+    multiplier: input.multiplier,
+    catalogVersionId,
+    quotaProfileId: profile.id,
+    periodStart,
+    subscriptionRef,
+  };
   const expiresAt = new Date(now.getTime() + AUTHORIZATION_TTL_MS).toISOString();
-  await holdStatement(db, input, { amountMicros, catalogVersionId, at, expiresAt }).run();
+  // The reservation and the read model commit together, so the displayed
+  // reserved amount moves with the hold instead of waiting for another event.
+  await db.batch([
+    holdStatement(db, { ...pins, amountMicros, at, expiresAt }),
+    billingProjectionStatement(db, input.workspaceId, at),
+  ]);
 
   const hold = await readHold(db, input.executionToken);
-  if (hold === null) return { kind: "refused", refusal: "insufficient-credits" };
+  if (hold === null) {
+    // Name WHY the guarded insert admitted nothing: a revoked period is not a
+    // balance problem, and the caller maps the two to different failures.
+    const current = await readActiveSubscription(db, input.workspaceId);
+    if (!entitled(current, at)) return { kind: "refused", refusal: "not-entitled" };
+    if (
+      paid &&
+      (current === null ||
+        current.current_period_start !== periodStart ||
+        current.catalog_version_id !== catalogVersionId ||
+        current.subscription_ref !== subscriptionRef)
+    ) {
+      return { kind: "refused", refusal: "billing-period-unconfigured" };
+    }
+    return { kind: "refused", refusal: "insufficient-credits" };
+  }
   if (hold.workspace_id !== input.workspaceId) {
     throw new Error(
       `review credit authorization: execution '${input.executionToken}' already belongs to another workspace`,
     );
   }
-  // The reservation that stands is the answer — a replay keeps its first pin.
+  // A replay may only re-state the SAME reservation: the stored amount settles
+  // the stored terms, so a changed level, source, multiplier, profile, period or
+  // catalog is a conflict, never a second price.
+  if (
+    hold.review_id !== pins.reviewId ||
+    hold.quota_profile_id !== pins.quotaProfileId ||
+    hold.level !== pins.level ||
+    hold.source !== pins.source ||
+    hold.multiplier !== pins.multiplier ||
+    hold.catalog_version_id !== pins.catalogVersionId ||
+    hold.period_start !== pins.periodStart ||
+    hold.subscription_ref !== pins.subscriptionRef
+  ) {
+    throw new Error(
+      `review credit authorization: execution '${input.executionToken}' replays with a different identity or terms`,
+    );
+  }
   if (hold.status === "released") return { kind: "refused", refusal: "insufficient-credits" };
 
   return {
@@ -267,7 +387,9 @@ export async function authorizeReviewExecution(
     multiplier: input.multiplier,
     amountMicros: hold.amount_micros,
     catalogVersionId: hold.catalog_version_id,
-    quotaProfileId: profile.id,
+    quotaProfileId: hold.quota_profile_id,
+    periodStart: hold.period_start,
+    subscriptionRef: hold.subscription_ref,
     expiresAt: hold.expires_at,
   };
 }

@@ -144,6 +144,12 @@ describe("0142 table shape", () => {
       "status",
       "catalog_version_id",
       "review_id",
+      "quota_profile_id",
+      "level",
+      "source",
+      "multiplier",
+      "period_start",
+      "subscription_ref",
       "created_at",
       "expires_at",
       "resolved_at",
@@ -514,8 +520,8 @@ describe("0142 credit ledger references", () => {
     const insert = database.raw.prepare(
       `INSERT INTO billing_credit_holds (
          execution_token, workspace_id, amount_micros, status, catalog_version_id,
-         created_at, expires_at, resolved_at
-       ) VALUES (?, ?, ?, ?, 'cat-free-1', ?, ?, ?)`,
+         quota_profile_id, level, source, multiplier, created_at, expires_at, resolved_at
+       ) VALUES (?, ?, ?, ?, 'cat-free-1', 'quota-v1', 'default', 'shared', 1, ?, ?, ?)`,
     );
 
     expect(() => insert.run("token-1", WORKSPACE, 500, "active", AT, AT, AT)).toThrow(/CHECK/);
@@ -530,8 +536,8 @@ describe("0142 credit ledger references", () => {
     const insert = database.raw.prepare(
       `INSERT INTO billing_credit_holds (
          execution_token, workspace_id, amount_micros, status, catalog_version_id,
-         created_at, expires_at, resolved_at
-       ) VALUES (?, ?, ?, ?, 'cat-free-1', ?, ?, ?)`,
+         quota_profile_id, level, source, multiplier, created_at, expires_at, resolved_at
+       ) VALUES (?, ?, ?, ?, 'cat-free-1', 'quota-v1', 'default', 'shared', 1, ?, ?, ?)`,
     );
     const resolve = database.raw.prepare(
       "UPDATE billing_credit_holds SET status = 'consumed', resolved_at = ? WHERE execution_token = ?",

@@ -3,7 +3,7 @@ import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { isRpPrice, isStoredBotMultiplier, isStoredQuotaBase, RP_CEILING_MAX } from "../contracts/rp-limits";
 import { creditDebitStatements } from "./billing-credits";
 import { BILLING_SQL_NOW } from "./billing-projection";
-import type { D1Like, D1StatementLike } from "./types";
+import type { D1BatchResult, D1Like, D1StatementLike } from "./types";
 
 /**
  * note: Which key source paid for a started execution. The same vocabulary as
@@ -28,6 +28,9 @@ export type AuthorizedCredit = {
   amountMicros: number;
   catalogVersionId: string;
   quotaProfileId: string;
+  /** The paid period the price was authorized under; NULL on the Free tier. */
+  periodStart: string | null;
+  subscriptionRef: string | null;
   expiresAt: string;
 };
 
@@ -179,6 +182,14 @@ function priceOf(baseExpr: string, multiplierParam: string): string {
 export type ChargeRefusal = "price-out-of-domain" | "insufficient-credits" | "billing-period-unconfigured";
 
 /**
+ * How many times a SaaS settlement may re-prepare its FEFO allocation when a
+ * concurrent valid settlement moved a lot under it. Each attempt is one atomic
+ * batch, so a retry never leaves a partial commit; past the bound the fault is
+ * real and the caller blocks the review.
+ */
+const MAX_SETTLEMENT_ATTEMPTS = 3;
+
+/**
  * One metering call: bind the month's version, price the review and append the
  * usage row — ALL in one batch, so the three can never disagree.
  *
@@ -221,68 +232,103 @@ export async function chargeUsage(
   }
 
   const credit = input.creditAuthorization;
+  if (credit === undefined) {
+    return interpretCharge(await db.batch(chargeStatements(db, input, baseColumn, null, null)));
+  }
   if (
-    credit !== undefined &&
-    (credit.executionToken !== input.executionToken ||
-      credit.workspaceId !== input.workspaceId ||
-      credit.reviewId !== input.reviewId ||
-      credit.level !== input.level ||
-      credit.source !== input.source ||
-      credit.multiplier !== input.multiplier)
+    credit.executionToken !== input.executionToken ||
+    credit.workspaceId !== input.workspaceId ||
+    credit.reviewId !== input.reviewId ||
+    credit.level !== input.level ||
+    credit.source !== input.source ||
+    credit.multiplier !== input.multiplier
   ) {
     throw new Error("chargeUsage: the Credit authorization does not match the charge it is settling");
   }
 
-  const statements: D1StatementLike[] = [
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO workspace_quota_binding (workspace_id, month, profile_id)
-         SELECT ?1, ?2, chosen.id
-           FROM (SELECT p.id AS id, p.${baseColumn} AS base
-                   FROM quota_profiles p
-                  WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)
-                  ORDER BY CASE WHEN p.effective_from <= ?3 THEN 0 ELSE 1 END,
-                           CASE WHEN p.effective_from <= ?3 THEN p.effective_from END DESC,
-                           p.effective_from ASC
-                  LIMIT 1) chosen
-          -- A whole, positive RP weight (the column is DECLARED INTEGER but the
-          -- engine's affinity does not reject a REAL, so 1.5 would otherwise
-          -- bind) whose price this review's multiplier can represent.
-          WHERE chosen.base > 0
-            AND chosen.base = CAST(chosen.base AS INTEGER)
-            AND ${priceOf("chosen.base", "?5")} <= ${RP_CEILING_MAX}`,
-      )
-      .bind(input.workspaceId, input.month, input.occurredAt, input.executionToken, input.multiplier),
-  ];
-
-  // The seq the ledger entry will reference: minted here only when a Credit
-  // debit shares the batch, so the RP-only path keeps its own in-statement one.
-  let creditSeq: number | null = null;
-  if (credit !== undefined) {
-    const state = await db
-      .prepare(
-        `SELECT
-           (SELECT status FROM billing_credit_holds WHERE execution_token = ?1) AS holdStatus,
-           (SELECT COUNT(*) FROM usage_events WHERE execution_token = ?1) AS charged,
-           (SELECT COALESCE(MAX(seq), 0) + 1 FROM usage_events WHERE review_id = ?2) AS nextSeq`,
-      )
-      .bind(input.executionToken, input.reviewId)
-      .first<{ holdStatus: string | null; charged: number; nextSeq: number }>();
-    // The usage fact already holds its (and therefore its ledger's) identity.
-    if (Number(state?.charged ?? 0) > 0) return { charged: false };
-    if (state?.holdStatus === "consumed") {
-      throw new Error(
-        `chargeUsage: execution '${input.executionToken}' has a consumed Credit hold but no usage row`,
-      );
-    }
-    if (state?.holdStatus !== "active") {
-      throw new Error(`chargeUsage: execution '${input.executionToken}' has no active Credit hold`);
-    }
-    creditSeq = Number(state.nextSeq);
-    if (!Number.isSafeInteger(creditSeq) || creditSeq <= 0) {
-      throw new Error(`chargeUsage: cannot mint the ledger seq for '${input.reviewId}'`);
+  for (let attempt = 1; ; attempt += 1) {
+    const settlement = await prepareCreditSettlement(db, input, baseColumn, credit);
+    if (settlement.kind === "replay") return { charged: false };
+    if (settlement.kind === "refused") return { charged: false, refused: settlement.refusal };
+    try {
+      return interpretCharge(await db.batch(settlement.statements));
+    } catch (error) {
+      // A concurrent valid settlement may have moved a lot under the prepared
+      // allocation. Every attempt is one atomic batch, so re-preparing against
+      // the committed state is safe; past the bound the fault is real.
+      if (attempt >= MAX_SETTLEMENT_ATTEMPTS || !isFefoConflict(error)) throw error;
     }
   }
+}
+
+/** The charge batch's outcome, read from the usage insert and its read-back. */
+function interpretCharge(results: D1BatchResult[]): { charged: boolean; refused?: ChargeRefusal } {
+  if ((results[1]?.meta.changes ?? 0) > 0) return { charged: true };
+  const [observed] = (results[2]?.results ?? []) as Array<{ base: number; rp: number }>;
+  if (observed !== undefined && (!isRpPrice(observed.rp) || !isStoredQuotaBase(observed.base))) {
+    return { charged: false, refused: "price-out-of-domain" };
+  }
+  return { charged: false };
+}
+
+/**
+ * The binding, usage and read-back statements — the whole charge when no Credit
+ * reservation is supplied.
+ *
+ * `seq` pins the attempt ordinal the ledger entry references (a SaaS settlement
+ * needs it before the batch); without one the statement mints it itself.
+ * `profileId` binds the month to the AUTHORIZATION's pinned profile instead of
+ * re-resolving whichever version is effective now, so a charge that crosses a
+ * UTC month boundary prices the RP fact with the terms it was authorized under.
+ */
+function chargeStatements(
+  db: D1Like,
+  input: ChargeUsageInput,
+  baseColumn: string,
+  seq: number | null,
+  profileId: string | null,
+): D1StatementLike[] {
+  const binding =
+    profileId === null
+      ? db
+          .prepare(
+            `INSERT OR IGNORE INTO workspace_quota_binding (workspace_id, month, profile_id)
+             SELECT ?1, ?2, chosen.id
+               FROM (SELECT p.id AS id, p.${baseColumn} AS base
+                       FROM quota_profiles p
+                      WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)
+                      ORDER BY CASE WHEN p.effective_from <= ?3 THEN 0 ELSE 1 END,
+                               CASE WHEN p.effective_from <= ?3 THEN p.effective_from END DESC,
+                               p.effective_from ASC
+                      LIMIT 1) chosen
+              -- A whole, positive RP weight (the column is DECLARED INTEGER but
+              -- the engine's affinity does not reject a REAL, so 1.5 would
+              -- otherwise bind) whose price this review's multiplier can
+              -- represent.
+              WHERE chosen.base > 0
+                AND chosen.base = CAST(chosen.base AS INTEGER)
+                AND ${priceOf("chosen.base", "?5")} <= ${RP_CEILING_MAX}`,
+          )
+          .bind(input.workspaceId, input.month, input.occurredAt, input.executionToken, input.multiplier)
+      : db
+          .prepare(
+            `INSERT OR IGNORE INTO workspace_quota_binding (workspace_id, month, profile_id)
+             SELECT ?1, ?2, p.id
+               FROM quota_profiles p
+              WHERE p.id = ?6
+                AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)
+                AND p.${baseColumn} > 0
+                AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)
+                AND ${priceOf(`p.${baseColumn}`, "?5")} <= ${RP_CEILING_MAX}`,
+          )
+          .bind(
+            input.workspaceId,
+            input.month,
+            input.occurredAt,
+            input.executionToken,
+            input.multiplier,
+            profileId,
+          );
 
   const usageBinds: unknown[] = [
     input.workspaceId,
@@ -295,14 +341,16 @@ export async function chargeUsage(
     input.source,
     input.botId,
   ];
-  if (creditSeq !== null) usageBinds.push(creditSeq);
-  statements.push(
+  if (seq !== null) usageBinds.push(seq);
+
+  return [
+    binding,
     db
       .prepare(
         `INSERT INTO usage_events
            (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
          SELECT ?5,
-                ${creditSeq === null ? `(SELECT COALESCE(MAX(seq), 0) + 1 FROM usage_events WHERE review_id = ?5)` : "?10"},
+                ${seq === null ? `(SELECT COALESCE(MAX(seq), 0) + 1 FROM usage_events WHERE review_id = ?5)` : "?10"},
                 ?4, ?1, ?6,
                 ${priceOf(`p.${baseColumn}`, "?7")},
                 ?8, ?9
@@ -331,23 +379,75 @@ export async function chargeUsage(
             AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)`,
       )
       .bind(input.workspaceId, input.month, input.multiplier, input.executionToken, input.occurredAt),
+  ];
+}
+
+/** The concurrency aborts a fresh FEFO preparation can resolve. */
+function isFefoConflict(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    /billing consumption skips an earlier FEFO Credit lot/.test(error.message) ||
+    /CHECK constraint failed: remaining_micros/.test(error.message) ||
+    /NOT NULL constraint failed: billing_credit_entries\.amount_micros/.test(error.message)
   );
+}
 
-  if (credit !== undefined && creditSeq !== null) {
-    // The FEFO composition reads the lots first; a shortfall refuses BEFORE the
-    // batch, so a refused charge writes neither the RP fact nor a partial debit.
-    const debit = await creditDebitStatements(db, {
-      workspaceId: input.workspaceId,
-      executionToken: input.executionToken,
-      reviewId: input.reviewId,
-      seq: creditSeq,
-      amountMicros: credit.amountMicros,
-      now: input.occurredAt,
-      catalogVersionId: credit.catalogVersionId,
-    });
-    if (debit.shortfallMicros > 0) return { charged: false, refused: "insufficient-credits" };
+/** What one settlement attempt composed, or why it will not be attempted. */
+type Settlement =
+  | { kind: "replay" }
+  | { kind: "refused"; refusal: ChargeRefusal }
+  | { kind: "settled"; statements: D1StatementLike[] };
 
-    statements.push(
+/**
+ * Compose one fresh attempt from committed state: the attempt's seq, its FEFO
+ * allocation and the hold finalization. A shortfall refuses here, BEFORE the
+ * batch, so a refused charge writes neither the RP fact nor a partial debit.
+ */
+async function prepareCreditSettlement(
+  db: D1Like,
+  input: ChargeUsageInput,
+  baseColumn: string,
+  credit: AuthorizedCredit,
+): Promise<Settlement> {
+  const state = await db
+    .prepare(
+      `SELECT
+         (SELECT status FROM billing_credit_holds WHERE execution_token = ?1) AS holdStatus,
+         (SELECT COUNT(*) FROM usage_events WHERE execution_token = ?1) AS charged,
+         (SELECT COALESCE(MAX(seq), 0) + 1 FROM usage_events WHERE review_id = ?2) AS nextSeq`,
+    )
+    .bind(input.executionToken, input.reviewId)
+    .first<{ holdStatus: string | null; charged: number; nextSeq: number }>();
+  // The usage fact already holds its (and therefore its ledger's) identity.
+  if (Number(state?.charged ?? 0) > 0) return { kind: "replay" };
+  if (state?.holdStatus === "consumed") {
+    throw new Error(
+      `chargeUsage: execution '${input.executionToken}' has a consumed Credit hold but no usage row`,
+    );
+  }
+  if (state?.holdStatus !== "active") {
+    throw new Error(`chargeUsage: execution '${input.executionToken}' has no active Credit hold`);
+  }
+  const seq = Number(state.nextSeq);
+  if (!Number.isSafeInteger(seq) || seq <= 0) {
+    throw new Error(`chargeUsage: cannot mint the ledger seq for '${input.reviewId}'`);
+  }
+
+  const debit = await creditDebitStatements(db, {
+    workspaceId: input.workspaceId,
+    executionToken: input.executionToken,
+    reviewId: input.reviewId,
+    seq,
+    amountMicros: credit.amountMicros,
+    now: input.occurredAt,
+    catalogVersionId: credit.catalogVersionId,
+  });
+  if (debit.shortfallMicros > 0) return { kind: "refused", refusal: "insufficient-credits" };
+
+  return {
+    kind: "settled",
+    statements: [
+      ...chargeStatements(db, input, baseColumn, seq, credit.quotaProfileId),
       // Finalize the reservation in this batch: the projection the ledger
       // trigger refreshes then counts the Credits as spent, not reserved.
       db
@@ -358,36 +458,38 @@ export async function chargeUsage(
         .bind(input.executionToken),
       // A NULL amount is a NOT NULL refusal, so a hold that was surrendered (or
       // never existed) aborts the batch instead of debit-charging unreserved.
+      // The row echoes the pinned identity so the only missing value is the one
+      // that must abort.
       db
         .prepare(
           `INSERT INTO billing_credit_holds (
              execution_token, workspace_id, amount_micros, status, catalog_version_id,
-             created_at, expires_at
+             review_id, quota_profile_id, level, source, multiplier, period_start,
+             subscription_ref, created_at, expires_at
            )
-           SELECT ?1, ?2, NULL, 'active', ?3, ?4, ?5
+           SELECT ?1, ?2, NULL, 'active', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
             WHERE NOT EXISTS (
               SELECT 1 FROM billing_credit_holds
-               WHERE execution_token = ?6 AND status = 'consumed')`,
+               WHERE execution_token = ?13 AND status = 'consumed')`,
         )
         .bind(
           `consume-guard:${input.executionToken}`,
           input.workspaceId,
           credit.catalogVersionId,
+          input.reviewId,
+          credit.quotaProfileId,
+          credit.level,
+          credit.source,
+          credit.multiplier,
+          credit.periodStart,
+          credit.subscriptionRef,
           input.occurredAt,
           credit.expiresAt,
           input.executionToken,
         ),
       ...debit.statements,
-    );
-  }
-
-  const results = await db.batch(statements);
-  if ((results[1]?.meta.changes ?? 0) > 0) return { charged: true };
-  const [observed] = (results[2]?.results ?? []) as Array<{ base: number; rp: number }>;
-  if (observed !== undefined && (!isRpPrice(observed.rp) || !isStoredQuotaBase(observed.base))) {
-    return { charged: false, refused: "price-out-of-domain" };
-  }
-  return { charged: false };
+    ],
+  };
 }
 
 /**

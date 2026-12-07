@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import { readCreditBalance } from "../../src/store/billing-credits";
+import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
 import {
   authorizeReviewExecution,
   releaseCreditAuthorization,
   type AuthorizeReviewExecutionInput,
 } from "../../src/store/review-credits";
-import type { D1Like } from "../../src/store/types";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 
 // Fixed instants: migration 0121 schedules its large-base profile for the first
 // day of the NEXT month at fixture time, so the profile in force here is the
@@ -309,3 +310,105 @@ describe("authorizeReviewExecution — pinned, fail-closed preflight", () => {
     expect(holdOf(database, "exec-1")).toMatchObject({ status: "consumed", resolved_at: AT });
   });
 });
+
+describe("authorizeReviewExecution — pinned terms and identities", () => {
+  test("the frozen snapshot's conversion and BYOK rate price the review, not a newer profile", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-1", 1_000_000);
+    // A newer profile lands before the preflight with a much higher own-key
+    // rate; the paid period's frozen snapshot keeps 500 bps.
+    database.raw
+      .prepare(
+        `INSERT INTO quota_profiles (
+           id, version, effective_from, base_quick, base_standard, base_deep,
+           rp_per_credit, byok_rate_bps, notes, created_at, created_by
+         ) VALUES ('quota-rate-change', (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+                   '2026-12-04T00:00:00.000Z', 10, 20, 60, 2, 1500, 'fixture', ?, 'migration')`,
+      )
+      .run(AT);
+
+    const result = await authorizeReviewExecution(database, authInput({ level: "deep", source: "byok" }));
+
+    if (result.kind !== "authorized") throw new Error(`expected an authorization, got ${result.kind}`);
+    // 60 × 1e6 × 500 ÷ (10_000 × 20) from the SNAPSHOT; the profile's 1500 bps
+    // and its own 2 RP-per-Credit never enter the conversion.
+    expect(result.amountMicros).toBe(150_000);
+    expect(holdOf(database, "exec-1")!.catalog_version_id).toBe("cat-pro");
+  });
+
+  test("a replay that changes the level or the source is refused", async () => {
+    const database = db();
+    const first = await authorizeReviewExecution(database, authInput());
+    expect(first.kind).toBe("authorized");
+
+    await expect(authorizeReviewExecution(database, authInput({ level: "deep" }))).rejects.toThrow(
+      /different identity or terms/,
+    );
+    await expect(authorizeReviewExecution(database, authInput({ source: "byok" }))).rejects.toThrow(
+      /different identity or terms/,
+    );
+  });
+
+  test("the operator's unlimited tier authorizes with no hold and no ledger entry", async () => {
+    const database = db();
+    database.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?, 'unlimited', 'active', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    expect(await authorizeReviewExecution(database, authInput())).toEqual({ kind: "unlimited" });
+    expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 0 });
+    expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_entries").get()).toEqual({ n: 0 });
+    expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_lots").get()).toEqual({ n: 0 });
+  });
+
+  test("the reservation refreshes the billing projection in the same batch", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-1", 500_000);
+
+    await authorizeReviewExecution(database, authInput());
+
+    const projection = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(projection?.balanceMicros).toBe(500_000);
+    expect(projection?.reservedMicros).toBe(500_000);
+    expect(projection?.updatedAt).toBe(AT);
+  });
+
+  test("a refund landing between the entitlement read and the hold insert refuses", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-comp", 500_000);
+    // The remaining comp lot would cover the charge, so only the period guard
+    // can refuse this authorization.
+    const result = await authorizeReviewExecution(refundOnHoldInsert(database), authInput());
+
+    expect(result).toEqual({ kind: "refused", refusal: "billing-period-unconfigured" });
+    expect(holdOf(database, "exec-1")).toBeNull();
+  });
+});
+
+/** A D1 face whose hold INSERT first refunds the workspace's subscription. */
+function refundOnHoldInsert(database: TestD1): D1Like {
+  const wrap = (statement: D1StatementLike): D1StatementLike => ({
+    bind: (...values: unknown[]) => wrap(statement.bind(...values)),
+    first: <T,>() => statement.first<T>(),
+    all: <T,>() => statement.all<T>(),
+    run: async <T,>() => {
+      database.raw
+        .prepare(`UPDATE workspace_subscriptions SET status = 'refunded' WHERE workspace_id = ?`)
+        .run(WORKSPACE);
+      return statement.run<T>();
+    },
+  });
+  return {
+    prepare: (query: string) =>
+      query.includes("INSERT INTO billing_credit_holds")
+        ? wrap(database.prepare(query))
+        : database.prepare(query),
+    batch: (statements: D1StatementLike[]) => database.batch(statements),
+  };
+}
