@@ -555,6 +555,8 @@ export async function claimAttempt(
      * rerun behavior — a fresh attempt may supersede a concluded one.
      */
     noTerminal?: boolean;
+    /** Preallocated identity: claim THIS id, or report it busy when it exists. */
+    attemptId?: string;
   },
 ): Promise<ClaimAttemptResult> {
   if (input.holder.length === 0) {
@@ -582,7 +584,13 @@ export async function claimAttempt(
       .first<ReviewCheckRow>();
     return active === null ? { kind: "absent" } : { kind: "busy", attempt: attemptOf(active) };
   }
-  const attemptId = crypto.randomUUID();
+  const attemptId = input.attemptId ?? crypto.randomUUID();
+  // An identity the caller persisted before its remote create is never minted a
+  // second time: report the existing row so the caller adopts it (or waits).
+  if (input.attemptId !== undefined) {
+    const existing = await getCheckAttempt(db, input.attemptId);
+    if (existing !== null) return { kind: "busy", attempt: existing };
+  }
 
   const provenPublication = `(
     SELECT COUNT(*) FROM review_checks
