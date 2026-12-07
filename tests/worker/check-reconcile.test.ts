@@ -6399,3 +6399,92 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
     expect((await rawRow(db, attempt.identity.attemptId)).terminal_ms).toBeNull();
   });
 });
+
+describe("owed Check reconciliation (§7.2)", () => {
+  function seedPublicationWithoutProof(db: TestD1): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms, recovery_state, recovery_action)
+         VALUES ('pub-owed', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'unknown', '{}', ?, ?, 'local-error', 'blocked')`,
+      )
+      .run(APP, SHA, T0 - 1_000, T0 - 1_000);
+  }
+
+  function seedDebt(db: TestD1, triggerId = "comment:9001"): void {
+    db.raw
+      .prepare(
+        `INSERT INTO check_recovery_owed
+           (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number,
+            head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
+            attempts, next_attempt_ms, created_ms, updated_ms)
+         VALUES (?, 'pub-owed', ?, ?, 123, 'acme', 'widgets', 42, ?, 'issue_comment', 'opened',
+                 'no-adapter', 'not-sent', NULL, 'no Check could be created', 0, ?, ?, ?)`,
+      )
+      .run(`pub-owed:${triggerId}`, triggerId, APP, SHA, T0 - 1_000, T0 - 1_000, T0 - 1_000);
+  }
+
+  function debtRow(db: TestD1, triggerId = "comment:9001") {
+    return db.raw
+      .query(
+        `SELECT cause, create_state, check_attempt_id, attempts, alert, resolved_ms
+           FROM check_recovery_owed WHERE publication_id = 'pub-owed' AND trigger_id = ?`,
+      )
+      .get(triggerId) as {
+      cause: string;
+      create_state: string;
+      check_attempt_id: string | null;
+      attempts: number;
+      alert: string;
+      resolved_ms: number | null;
+    };
+  }
+
+  function linkedCheck(db: TestD1) {
+    return db.raw
+      .query(
+        `SELECT id, head_sha, publication_id, holder, lease_until_ms
+           FROM review_checks WHERE publication_id = 'pub-owed'`,
+      )
+      .all() as Array<{ id: string; head_sha: string; publication_id: string; holder: string | null }>;
+  }
+
+  test("creates ONE Check at the owed head, links the publication and resolves the debt", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db);
+    const credentials = scriptedCredentials(db, {
+      begin: async (identity) => ({ kind: "ready" as const, remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
+    });
+    await run(db, { now: () => T0, credentials });
+    const checks = linkedCheck(db);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]!.head_sha).toBe(SHA);
+    expect(checks[0]!.holder).toBeNull();
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(checks[0]!.id);
+
+    await run(db, { now: () => T0 + 1_000, credentials });
+    expect(linkedCheck(db)).toHaveLength(1);
+  });
+
+  test("an unavailable credential keeps the debt due and never creates a second Check", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db);
+    const credentials = scriptedCredentials(
+      db,
+      {},
+      undefined,
+      { ...SCOPE, appId: "99999999-9999-9999-9999-999999999999" },
+    );
+    await run(db, { now: () => T0, credentials });
+    expect(linkedCheck(db)).toHaveLength(0);
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.attempts).toBe(1);
+    expect(debt.alert).toContain("no Check created yet");
+  });
+});

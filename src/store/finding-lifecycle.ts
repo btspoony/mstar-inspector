@@ -1757,14 +1757,14 @@ export async function rearmPublicationFromTrigger(
     }
     return await audit("coalesced", "contended", current.action_generation);
   }
-  // Cooldown is reported before "active work" so a trigger inside an admitted
-  // cycle learns when the same publication can be retried, not just that it
-  // was coalesced.
-  if (row.trigger_next_ms !== null && row.trigger_next_ms > input.nowMs) {
-    return await audit("deferred", "cooldown", row.action_generation, row.trigger_next_ms);
-  }
+  // Active ownership outranks the trigger cooldown: a second mention inside a
+  // live cycle must join that cycle (coalesced), not be told to wait, or a
+  // parked row would look retryable while the first action is still running.
   if (TRIGGER_ACTIVE_ACTIONS.includes(action) || liveLease) {
     return await audit("coalesced", action, row.action_generation);
+  }
+  if (row.trigger_next_ms !== null && row.trigger_next_ms > input.nowMs) {
+    return await audit("deferred", "cooldown", row.action_generation, row.trigger_next_ms);
   }
   if (row.recovery_state !== "local-error" && action !== "blocked") {
     // The automatic lane already owns this due/pending row; do not spend a

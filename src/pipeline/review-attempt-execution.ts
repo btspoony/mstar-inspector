@@ -190,6 +190,12 @@ import {
 } from "../contracts/reconcile-settings";
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
 import {
+  recordCheckRecoveryOwed,
+  resolveCheckRecoveryOwedForPublication,
+  type CheckRecoveryOwedCause,
+  type CheckRecoveryOwedCreateState,
+} from "../store/check-recovery-owed";
+import {
   type AttemptEventInput,
   type AttemptEventName,
   type AttemptEventOutcome,
@@ -949,6 +955,206 @@ export async function rearmPublicationForTrigger(
     maxAttempts: budget.maxAttempts,
     cooldownMs: budget.cooldownMs,
   });
+}
+
+/**
+ * §7.1/§7.2: the ONE handoff both trigger kinds share. It links the Check to
+ * the exact publication, routes an explicit mention into the bounded re-arm,
+ * concludes visibly on refusal, and records the durable owed-Check obligation
+ * whenever this delivery cannot itself give the user a truthful Check. An
+ * automatic delivery keeps its old behavior: link + defer, no trigger budget.
+ */
+async function settlePublicationHandoff(input: {
+  deps: ProcessDeps;
+  ref: AttemptRef;
+  payload: ReviewJobPayload;
+  fields: ConsumerLogFields;
+  scope: Scope;
+  sandboxId: string;
+  headSha: string;
+  check: CheckSettlement;
+  publication: { id: string; phase: PublicationRow["phase"]; hasProof?: boolean };
+  checkCreate: { state: CheckRecoveryOwedCreateState; fault: string | null };
+}): Promise<void> {
+  const { deps, ref, payload, fields, scope, sandboxId, headSha, check, publication } = input;
+  const attemptId = ref.attemptId;
+  const nowMs = Date.now();
+  deps.log.info(
+    fields,
+    `publication journal hit (phase ${publication.phase}, id ${publication.id}) — handing off to recovery, ack without a second paid review`,
+  );
+  emitReviewClassified(deps, attemptId, "prepare", {
+    class: "publication_exists",
+    assignment_max_bytes: null,
+    required_bytes: null,
+    claimed_head_sha: payload.head_sha,
+    checked_out_head_sha: headSha,
+  });
+
+  const explicit = isExplicitTrigger(payload);
+  const triggerId = explicit ? `comment:${payload.comment_id}` : `delivery:${attemptId}`;
+  let trigger: PublicationTriggerRearmResult | null = null;
+  let triggerFault: string | null = null;
+  if (explicit && publication.phase !== "applied") {
+    try {
+      trigger = await rearmPublicationForTrigger(deps, payload, scope, publication.id);
+    } catch (err) {
+      triggerFault = err instanceof Error ? err.message : String(err);
+    }
+    const triggerClass =
+      triggerFault !== null
+        ? "trigger_refused"
+        : trigger!.kind === "armed"
+          ? "trigger_rearmed"
+          : trigger!.kind === "coalesced"
+            ? "trigger_coalesced"
+            : trigger!.kind === "deferred"
+              ? "trigger_deferred"
+              : "trigger_refused";
+    emitReviewClassified(deps, attemptId, "prepare", {
+      class: triggerClass,
+      assignment_max_bytes: null,
+      required_bytes: null,
+      claimed_head_sha: payload.head_sha,
+      checked_out_head_sha: headSha,
+    });
+    if (triggerFault !== null) {
+      deps.log.warn(
+        fields,
+        `publication retrigger re-arm faulted (${triggerFault}) — the obligation is recorded against this trigger, no second review`,
+      );
+    } else {
+      deps.log.info(
+        fields,
+        trigger!.kind === "armed"
+          ? "publication retrigger re-armed one bounded recovery action; no paid review, a send still needs absence evidence"
+          : `publication retrigger ${trigger!.kind}; no paid review started`,
+      );
+    }
+  }
+  if (publication.phase === "applied") {
+    await resolveCheckRecoveryOwedForPublication(deps.env.DB, publication.id, nowMs).catch(() => 0);
+  }
+
+  const refused = trigger?.kind === "refused" ? trigger : null;
+  const handoffReason =
+    publication.phase === "applied"
+      ? "publication already applied"
+      : refused !== null
+        ? `publication recovery refused (${refused.reason}); no new review was run`
+        : triggerFault !== null
+          ? "publication retrigger could not be armed; no new review was run"
+          : trigger?.kind === "armed"
+            ? "publication retrigger armed"
+            : "publication journal handoff";
+  const nextAttemptMs = trigger?.kind === "deferred" ? trigger.nextMs : nowMs + CHECK_BACKOFF_MS[0]!;
+  const cause: CheckRecoveryOwedCause | null =
+    !explicit || publication.phase === "applied"
+      ? null
+      : triggerFault !== null
+        ? "store-fault"
+        : refused !== null
+          ? "refused"
+          : trigger?.kind === "coalesced"
+            ? "coalesced"
+            : check.handle === null
+              ? input.checkCreate.state === "unknown"
+                ? "create-uncertain"
+                : "create-failed"
+              : null;
+
+  let linkRefused = false;
+  if (check.handle !== null) {
+    const handoffFields = {
+      ...fields,
+      sandbox_id: sandboxId,
+      attempt_id: check.handle.attemptId,
+      check_reason: handoffReason,
+    };
+    try {
+      linkRefused = !(await linkCheckPublication(
+        deps.env.DB,
+        check.handle.attemptId,
+        check.handle.lease,
+        publication.id,
+        nowMs,
+      ));
+      if (linkRefused) {
+        deps.log.warn(
+          { ...handoffFields, event: "check_abandon_not_owned" },
+          "publication link refused by the check lease fence — the obligation is recorded and the recovery lane adopts the row",
+        );
+        emitCheckUpdate(deps, attemptId, "abandon", "failed", "publication link refused by the check lease fence");
+      }
+      if (refused !== null) {
+        // A refused retrigger is a visible outcome, never a silent ACK. The
+        // row keeps its publication link, so late proof can still correct it.
+        await check.abandon(check.handle, handoffReason, {
+          outcome: "local-error",
+          failureDetail: handoffReason,
+        });
+      } else if (
+        !(await deferCheckRecovery(
+          deps.env.DB,
+          check.handle.attemptId,
+          check.handle.lease,
+          { state: "remote-unconfirmed", nextAttemptMs, reason: handoffReason },
+          nowMs,
+        ))
+      ) {
+        deps.log.warn(
+          { ...handoffFields, event: "check_abandon_not_owned" },
+          "claim release refused by the check lease fence — the row keeps its lease and the deadline path concludes it",
+        );
+        emitCheckUpdate(deps, attemptId, "abandon", "failed", "claim release refused by the check lease fence");
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(
+        { ...handoffFields, event: "check_abandon_failed" },
+        `publication journal handoff faulted (the Check row is left to the recovery lane): ${detail}`,
+      );
+      emitCheckUpdate(deps, attemptId, "abandon", "failed", detail);
+    }
+  } else {
+    await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists", {
+      attemptId,
+    });
+  }
+
+  const debtCause: CheckRecoveryOwedCause | null = linkRefused ? "store-fault" : cause;
+  if (explicit && debtCause !== null) {
+    const alert =
+      debtCause === "store-fault"
+        ? `trigger ${triggerId} on publication ${publication.id}: the recovery re-arm or Check link did not commit (${triggerFault ?? "link refused"}); no new review was started, and another mention may retry the same stored publication`
+        : debtCause === "refused"
+          ? `trigger ${triggerId} on publication ${publication.id}: publication recovery refused (${refused?.reason ?? "unknown"}); no new review was run`
+          : debtCause === "coalesced"
+            ? `trigger ${triggerId} on publication ${publication.id}: recovery already owns this publication (${trigger?.kind === "coalesced" ? trigger.action : "active"}); the Check is concluded from its proof when it lands`
+            : `trigger ${triggerId} on publication ${publication.id}: no Check could be created for ${headSha.slice(0, 7)} (${debtCause}); publication recovery still ran and no new review was started`;
+    await recordCheckRecoveryOwed(deps.env.DB, {
+      publicationId: publication.id,
+      triggerId,
+      appId: scope.appId,
+      installationId: scope.installationId,
+      owner: scope.owner,
+      repo: scope.repo,
+      prNumber: scope.prNumber,
+      headSha,
+      triggeredBy: payload.triggered_by,
+      action: payload.action,
+      cause: debtCause,
+      createState: check.handle !== null ? "known" : input.checkCreate.state,
+      checkAttemptId: check.handle?.attemptId ?? null,
+      alert,
+      nowMs,
+      nextAttemptMs,
+    });
+    deps.log.warn(
+      fields,
+      `owed Check recorded for ${triggerId} (${debtCause}) — M7 creates/adopts it later; the user request is not silently dropped`,
+    );
+  }
 }
 
 async function applyPendingLifecycleJournals(
@@ -3539,6 +3745,39 @@ async function preparePhase(
       );
     }
   }
+  // §7.1: an explicit mention resolves its exact publication (and gets its
+  // Check at the checked-out head) BEFORE generic review idempotency — the
+  // stored publication is what the user is retrying, not a new review.
+  let checkCreate: { state: CheckRecoveryOwedCreateState; fault: string | null } = {
+    state: check.handle === null ? "not-sent" : "known",
+    fault: null,
+  };
+  if (isExplicitTrigger(payload) && check.handle === null) {
+    try {
+      const begun = await check.begin(lifecycleScope, githubAppId, headSha);
+      checkCreate = { state: begun === null ? "not-sent" : "known", fault: null };
+    } catch (err) {
+      // A throwing begin may have created a remote run: the Check lane must
+      // adopt before creating, so the obligation records uncertainty.
+      checkCreate = { state: "unknown", fault: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  if (isExplicitTrigger(payload)) {
+    const exact = await findPublicationJournal(deps.env.DB, {
+      scope: lifecycleScope,
+      headSha,
+      phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
+      order: "newest",
+    });
+    const publication = exact !== null && exact.phase === "applied" && !exact.hasProof ? null : exact;
+    if (publication !== null) {
+      await settlePublicationHandoff({
+        deps, ref, payload, fields, scope: lifecycleScope, sandboxId, headSha, check,
+        publication, checkCreate,
+      });
+      return { kind: "settled", outcome: { kind: "ok" } };
+    }
+  }
   const done = await kvDoneHit(deps.env.IDEMPOTENCY_KV, kvClaimKey(payload, headSha), fields, deps.log, (detail) =>
     emitStoreFault(deps, attemptId, "idempotency_kv", "read", detail),
   );
@@ -3571,130 +3810,11 @@ async function preparePhase(
   }
   const journalRow = await journalHandoffRow(deps.env.DB, lifecycleScope, headSha);
   if (journalRow !== null) {
-    deps.log.info(
-      fields,
-      `publication journal hit (phase ${journalRow.phase}, id ${journalRow.id}) — handing off to recovery, ack without a second paid review`,
-    );
-    emitReviewClassified(deps, attemptId, "prepare", {
-      class: "publication_exists",
-      assignment_max_bytes: null,
-      required_bytes: null,
-      claimed_head_sha: payload.head_sha,
-      checked_out_head_sha: headSha,
+    await settlePublicationHandoff({
+      deps, ref, payload, fields, scope: lifecycleScope, sandboxId, headSha, check,
+      publication: journalRow,
+      checkCreate,
     });
-    // §7.1: an explicit mention is the operator's ONE bounded retry for this
-    // exact publication; automatic deliveries never spend the trigger budget.
-    let trigger: PublicationTriggerRearmResult | null = null;
-    let triggerFault: string | null = null;
-    try {
-      trigger = await rearmPublicationForTrigger(deps, payload, lifecycleScope, journalRow.id);
-    } catch (err) {
-      triggerFault = err instanceof Error ? err.message : String(err);
-    }
-    if (trigger !== null || triggerFault !== null) {
-      const triggerClass =
-        triggerFault !== null
-          ? "trigger_refused"
-          : trigger!.kind === "armed"
-            ? "trigger_rearmed"
-            : trigger!.kind === "coalesced"
-              ? "trigger_coalesced"
-              : trigger!.kind === "deferred"
-                ? "trigger_deferred"
-                : "trigger_refused";
-      emitReviewClassified(deps, attemptId, "prepare", {
-        class: triggerClass,
-        assignment_max_bytes: null,
-        required_bytes: null,
-        claimed_head_sha: payload.head_sha,
-        checked_out_head_sha: headSha,
-      });
-      deps.log.info(
-        fields,
-        triggerFault !== null
-          ? `publication retrigger re-arm faulted (${triggerFault}) — the parked publication stays operator-visible, no second review`
-          : trigger!.kind === "armed"
-            ? "publication retrigger re-armed one bounded recovery action; no paid review, a send still needs absence evidence"
-            : `publication retrigger ${trigger!.kind}; no paid review started`,
-      );
-    }
-    if (check.handle !== null) {
-      const nowMs = Date.now();
-      const refused = trigger?.kind === "refused" ? trigger : null;
-      const handoffReason = refused
-        ? `publication recovery refused (${refused.reason}); no new review was run`
-        : trigger?.kind === "armed"
-          ? "publication retrigger armed"
-          : "publication journal handoff";
-      const nextAttemptMs =
-        trigger?.kind === "deferred" ? trigger.nextMs : nowMs + CHECK_BACKOFF_MS[0]!;
-      const handoffFields = {
-        ...fields,
-        sandbox_id: sandboxId,
-        attempt_id: check.handle.attemptId,
-        check_reason: handoffReason,
-      };
-      try {
-        if (
-          !(await linkCheckPublication(
-            deps.env.DB,
-            check.handle.attemptId,
-            check.handle.lease,
-            journalRow.id,
-            nowMs,
-          ))
-        ) {
-          deps.log.warn(
-            { ...handoffFields, event: "check_abandon_not_owned" },
-            "publication link refused by the check lease fence — the row keeps its owner and the deadline path concludes it (publication journal handoff)",
-          );
-          emitCheckUpdate(deps, attemptId, "abandon", "failed", "publication link refused by the check lease fence");
-        }
-        if (refused) {
-          // A refused retrigger is a visible outcome, never a silent ACK. The
-          // row keeps its publication link, so late proof can still correct it.
-          await check.abandon(check.handle, handoffReason, {
-            outcome: "local-error",
-            failureDetail: handoffReason,
-          });
-        } else if (
-          !(await deferCheckRecovery(
-            deps.env.DB,
-            check.handle.attemptId,
-            check.handle.lease,
-            {
-              state: "remote-unconfirmed",
-              nextAttemptMs,
-              reason: handoffReason,
-            },
-            nowMs,
-          ))
-        ) {
-          deps.log.warn(
-            { ...handoffFields, event: "check_abandon_not_owned" },
-            "claim release refused by the check lease fence — the row keeps its lease and the deadline path concludes it (publication journal handoff)",
-          );
-          emitCheckUpdate(deps, attemptId, "abandon", "failed", "claim release refused by the check lease fence");
-        }
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        deps.log.warn(
-          { ...handoffFields, event: "check_abandon_failed" },
-          `publication journal handoff faulted (the Check row is left to the recovery lane): ${detail}`,
-        );
-        emitCheckUpdate(deps, attemptId, "abandon", "failed", detail);
-      }
-    } else {
-      await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists", {
-        attemptId,
-      });
-      if (trigger?.kind === "armed" || trigger?.kind === "deferred") {
-        // No Check row to conclude here: stamp the attempt's owed settlement so
-        // the Check lane still retries it. The trigger audit row written by the
-        // re-arm stays the durable, operator-visible record of this request.
-        await noteOwedCheck(deps, ref, headSha);
-      }
-    }
     return { kind: "settled", outcome: { kind: "ok" } };
   }
   if (supersededClaimReleased) {
