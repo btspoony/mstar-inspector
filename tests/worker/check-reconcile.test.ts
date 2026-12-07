@@ -1,4 +1,4 @@
-import { RECONCILE_DEFAULTS, RECONCILE_LIMITS } from "../../src/contracts/reconcile-settings";
+import { RECONCILE_DEFAULTS, RECONCILE_LIMITS, checkOwedLaneReserve } from "../../src/contracts/reconcile-settings";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { bumpCheckOwed, clearConcludedCheckOwed } from "../../src/pipeline/review-attempt";
@@ -6816,5 +6816,63 @@ describe("owed Check reconciliation (§7.2)", () => {
     const local = rows.find((row) => row.trigger_id === "comment:9002")!;
     expect(network.resolved_ms).toBeNull();
     expect(local.resolved_ms).not.toBeNull();
+  });
+  test("QC3-04 an ordinary request's timeout is clamped to the owed lane's reserved window", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    await claim(db);
+    const settings = {
+      ...RECONCILE_DEFAULTS,
+      checkMaxRequests: 12,
+      checkPerRequestMs: 500,
+      checkRunBudgetMs: 3_000,
+    };
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    const reserve = checkOwedLaneReserve(settings);
+    expect(reserve).toEqual({ requests: 6, ms: 1_500 });
+
+    // Controlled clock: the first ordinary request ends inside the round but
+    // leaves only 100ms before the owed lane's reserved window. The request
+    // timeout must be clamped to that boundary, never the full per-request cap.
+    let clock = T0;
+    let calls = 0;
+    const aborts: number[] = [];
+    const fetchImpl = (async (_input: unknown, init?: RequestInit) => {
+      calls += 1;
+      if (calls === 1) {
+        clock = T0 + reserve.ms - 100;
+        return new Response("{}", { status: 200 });
+      }
+      if (calls > 2) throw new Error("request refused after the measured one");
+      const startedAt = Date.now();
+      const signal = init?.signal;
+      return await new Promise<Response>((_resolve, reject) => {
+        const fail = () => {
+          aborts.push(Date.now() - startedAt);
+          reject(new Error("aborted"));
+        };
+        if (signal == null || signal.aborted) return fail();
+        signal.addEventListener("abort", fail, { once: true });
+      });
+    }) as unknown as typeof fetch;
+
+    await run(db, {
+      now: () => clock,
+      fetchImpl,
+      credentials: scriptedCredentials(db, agreeingScript(db)),
+    });
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(aborts).toHaveLength(1);
+    expect(aborts[0]!).toBeGreaterThanOrEqual(40);
+    // 500ms would mean the ordinary request walked into the owed lane's time.
+    expect(aborts[0]!).toBeLessThan(350);
   });
 });

@@ -2387,6 +2387,11 @@ export async function refundPublicationRecoveryClaim(
           SET attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
               trigger_attempts = CASE WHEN trigger_action_armed = 1 AND trigger_attempts > 0
                                       THEN trigger_attempts - 1 ELSE trigger_attempts END,
+              -- A refunded scan is still recovery-owned: never hand a
+              -- prepared row back to the ordinary first-send path as
+              -- idle/prepared. unknown is discovery-only, so the next pass
+              -- re-observes and re-certifies before any send.
+              phase = CASE WHEN phase = 'prepared' THEN 'unknown' ELSE phase END,
               recovery_action = 'idle', action_reason = ?, last_error = ?,
               next_attempt_ms = ?, holder = NULL, lease_until_ms = NULL, updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ?
@@ -2418,6 +2423,11 @@ export async function deferPausedPublication(
     .prepare(
       `UPDATE review_publications
           SET next_attempt_ms = ?, last_error = ?, updated_ms = ?,
+              -- Recovery-owned authority is never handed to the ordinary send
+              -- path by a defer: a claimed/discovered/prepared row becomes
+              -- discovery-only, and its certificate must be re-earned.
+              phase = CASE WHEN recovery_action <> 'idle' AND phase = 'prepared'
+                           THEN 'unknown' ELSE phase END,
               recovery_action = 'idle'
         WHERE id = ? AND recovery_state = 'pending' AND proof_json IS NULL
           AND recovery_action IN ('idle','discovering','ready-to-send','sending')

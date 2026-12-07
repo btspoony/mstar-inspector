@@ -4450,7 +4450,128 @@ describe("final QC — recovery budgets, lane counts and selection fairness", ()
       },
     });
     expect(summary.applied).toBe(1);
+    // End to end: the selector exposed it, the ordinary claim took it (one more
+    // attempt), and the apply landed — with the proof still readable.
     expect(pubState(db, "legacy-proof")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    expect(pubState(db, "legacy-proof").attempts).toBe(6);
+    const proof = db.raw
+      .prepare("SELECT proof_json, recovery_state FROM review_publications WHERE id = 'legacy-proof'")
+      .get() as { proof_json: string | null };
+    expect(proof.proof_json).not.toBeNull();
+    db.raw.close();
+  });
+
+  test("QC3 review: a paused prepared recovery row resumes through discovery, never a first send", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "prepared-ready", degradedPayload(SCOPE), 120_000);
+    // Recovery-owned prepared row: a certificate exists, the send was never
+    // authorized (exactly the mixed-deployment shape QC3-06 describes).
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_action = 'ready-to-send', action_evidence_ms = ?,
+                action_evidence_digest = 'certificate-digest', action_evidence_json = '{}'
+          WHERE id = 'prepared-ready'`,
+      )
+      .run(T0 - 1_000);
+
+    let plans = 0;
+    let posts = 0;
+    let observations = 0;
+    let paused = true;
+    const reviewer: NonNullable<LifecycleReconcileDeps["reviewer"]> = async () =>
+      okResolution(
+        {
+          planReviewUpsert: async () => {
+            plans += 1;
+            return { action: "create", round: 1 };
+          },
+          postPreparedReview: async () => {
+            posts += 1;
+            return { commentId: 777 };
+          },
+          observePublication: async () => {
+            observations += 1;
+            return { kind: "unavailable", reason: "page-error", evidence: observationEvidence() };
+          },
+        },
+        { paused },
+      );
+
+    await reconcile(db, { now: () => T0, reviewer });
+    expect(pubState(db, "prepared-ready")).toMatchObject({
+      phase: "unknown", recovery_action: "idle", attempts: 0, next_attempt_ms: T0 + 60_000,
+    });
+    expect(plans + posts + observations).toBe(0);
+
+    paused = false;
+    await reconcile(db, { now: () => T0 + 61_000, reviewer });
+    // Unpaused, the row must re-discover and re-certify: the retained
+    // certificate can no longer authorize a send, and the ordinary first-send
+    // path is never taken for a recovery-owned row.
+    expect(observations).toBe(1);
+    expect(plans).toBe(0);
+    expect(posts).toBe(0);
+    expect(pubState(db, "prepared-ready")).toMatchObject({ phase: "unknown", attempts: 1 });
+    db.raw.close();
+  });
+
+  test("QC3 review: a scan budget refund on a prepared row leaves it discovery-only", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "prepared-scan", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'prepared', recovery_action = 'discovering'
+          WHERE id = 'prepared-scan'`,
+      )
+      .run();
+
+    let plans = 0;
+    let posts = 0;
+    let observations = 0;
+    let refuseScan = true;
+    const reviewer: NonNullable<LifecycleReconcileDeps["reviewer"]> = async () =>
+      okResolution({
+        planReviewUpsert: async () => {
+          plans += 1;
+          return { action: "create", round: 1 };
+        },
+        postPreparedReview: async () => {
+          posts += 1;
+          return { commentId: 777 };
+        },
+        observePublication: async () => {
+          observations += 1;
+          if (refuseScan) {
+            return {
+              kind: "unavailable",
+              reason: "budget-refused",
+              evidence: observationEvidence({
+                coverage: "unavailable",
+                finalPageStable: false,
+                pagesRead: 1,
+                declaredPages: 2,
+              }),
+            };
+          }
+          return { kind: "unavailable", reason: "page-error", evidence: observationEvidence() };
+        },
+      });
+
+    await reconcile(db, { now: () => T0, reviewer });
+    expect(pubState(db, "prepared-scan")).toMatchObject({
+      phase: "unknown", recovery_action: "idle", attempts: 0,
+    });
+
+    refuseScan = false;
+    await reconcile(db, { now: () => T0 + 1_000, reviewer });
+    expect(observations).toBe(2);
+    expect(plans).toBe(0);
+    expect(posts).toBe(0);
+    expect(pubState(db, "prepared-scan")).toMatchObject({ phase: "unknown", attempts: 1 });
     db.raw.close();
   });
 });

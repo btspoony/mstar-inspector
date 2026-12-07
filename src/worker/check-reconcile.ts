@@ -428,7 +428,11 @@ function reserve(budget: RunBudget, cost: number): void {
 }
 
 function buildTransport(budget: RunBudget, now: () => number, fetchImpl: typeof fetch = fetch): CheckTransport {
-  const boundMs = (): number => Math.max(1, Math.min(budget.settings.checkPerRequestMs, budget.deadline - now()));
+  // A request started by an ordinary lane must also FINISH before the owed
+  // lane's reserved window: the timeout is clamped to that boundary, not only
+  // to the round deadline.
+  const usableDeadline = (): number => budget.deadline - budget.reservedMs;
+  const boundMs = (): number => Math.max(1, Math.min(budget.settings.checkPerRequestMs, usableDeadline() - now()));
   return {
     boundMs,
     fetchImpl: (input, init) => {
