@@ -911,6 +911,8 @@ async function sendPreparedPublication(
       body: row.payload.body,
       publicationId: row.id,
       journalClaim: lease,
+      githubAppId: resolved.githubAppId,
+      appLogin: resolved.botLogin,
       ...(admitted.kind === "check" ? { attemptId: admitted.attemptId } : {}),
     };
     let commentId: number;
@@ -1215,12 +1217,15 @@ async function absenceCertificateOf(
       stable: evidence.finalPageStable,
     },
     // A create publication has no target to update, so a complete walk
-    // satisfies absence; an update must prove its target gone.
+    // satisfies absence. An update accepts exactly two authoritative target
+    // shapes: the target gone, or the target still holding the VERIFIED
+    // previous round (the observer only reports `previous-round` when its
+    // provenance is our App and its round is this round minus one).
     targetObservation:
-      row.payload.targetCommentId === null
+      row.payload.targetCommentId === null || evidence.target.state === "missing"
         ? "absent"
-        : evidence.target.state === "missing"
-          ? "absent"
+        : evidence.target.state === "previous-round"
+          ? "expected-previous-target"
           : "present-other",
     candidates: {
       exact: evidence.exactCandidateIds.length,
@@ -1256,8 +1261,11 @@ function dispatchFactOfSendFailure(error: unknown): { state: PublicationDispatch
     current = "cause" in current ? current.cause : undefined;
   }
   if (status !== null) return { state: "completed", evidence: `HTTP ${status}: ${message}` };
-  if (name === "AbortError" || name === "TimeoutError" || /abort|timed? out/i.test(message)) {
-    return { state: "timeout", evidence: `transport abort/timeout: ${message}` };
+  // Only the transport's OWN termination proof (the abort/timeout error type)
+  // is quiescent. Message text is not a proof: a plain Error that merely says
+  // "timed out" leaves the request possibly in flight.
+  if (name === "AbortError" || name === "TimeoutError") {
+    return { state: "timeout", evidence: `transport abort/timeout (${name}): ${message}` };
   }
   return { state: "possibly-sent", evidence: `no response observed: ${message}` };
 }
@@ -1331,6 +1339,8 @@ async function republishStoredPayload(
     body: current.payload.body,
     publicationId: current.id,
     journalClaim: lease,
+    githubAppId: resolved.githubAppId,
+    appLogin: resolved.botLogin,
   };
   let commentId: number;
   try {

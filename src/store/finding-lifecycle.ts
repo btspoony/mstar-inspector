@@ -454,7 +454,10 @@ export type PublicationAbsenceEvidence = {
   provenance: string;
   dispatch: { state: PublicationDispatchState; evidence: string };
   coverage: { pages: number; complete: boolean; finalCount: number; stable: boolean };
-  targetObservation: "absent" | "present-other" | "inaccessible";
+  /** `expected-previous-target`: the update's target still shows the VERIFIED
+   *  previous round, i.e. this publication is absent and the target is the
+   *  normal pre-update base. */
+  targetObservation: "absent" | "expected-previous-target" | "present-other" | "inaccessible";
   candidates: {
     exact: number;
     samePublicationId: number;
@@ -476,6 +479,10 @@ export type PublicationAbsenceEvidence = {
  *  a proven zero dispatch, a COMPLETED exchange (a 502 included — quiescent,
  *  but still no statement about whether the comment exists), or a transport
  *  timeout/abort. Lease expiry is not one of them. */
+/** The dispatch fact an authorization writes: send authority exists, no
+ *  outcome has been recorded yet, so the row is explicitly NOT quiescent. */
+export const AUTHORIZED_DISPATCH_EVIDENCE = "send authorized; no dispatch outcome recorded";
+
 /** How long a stored absence certificate may still authorize a send. A
  *  certificate older than this is stale: the remote state was observed too
  *  long ago to dispatch on, so the action re-enters discovery instead. */
@@ -502,7 +509,8 @@ export function absenceEvidenceIsAuthoritative(evidence: PublicationAbsenceEvide
     && evidence.headSha.length > 0
     && evidence.bodySha256.length > 0
     && coverage.complete && coverage.stable
-    && evidence.targetObservation === "absent"
+    && (evidence.targetObservation === "absent"
+        || (evidence.targetObservation === "expected-previous-target" && evidence.targetCommentId !== null))
     && dispatchIsQuiescent(dispatch.state)
     && dispatch.evidence.length > 0
     && candidates.exact === 0
@@ -913,16 +921,24 @@ export async function authorizePublicationRepublish(
       `UPDATE review_publications
           SET phase = CASE WHEN phase = 'prepared' THEN 'sending' ELSE phase END,
               recovery_action = 'sending', action_success = 'republished',
-              publication_evidence = 'unconfirmable', updated_ms = ?
+              publication_evidence = 'unconfirmable',
+              -- The moment send authority is granted, the PRIOR dispatch fact
+              -- stops describing the row: a crash or an in-flight request must
+              -- never let the old completed/zero-dispatch fact certify absence.
+              -- Only a sender that records the real outcome may restore it.
+              dispatch_state = 'possibly-sent', dispatch_evidence_json = ?,
+              updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ?
           AND recovery_action = 'ready-to-send'
           AND action_evidence_digest = ? AND proof_json IS NULL
           AND action_evidence_ms IS NOT NULL AND action_evidence_ms >= ?
-          AND (phase = 'prepared' OR dispatch_state IN ('zero-dispatch','completed','timeout'))
+          AND ((phase = 'prepared' AND dispatch_state IN ('unknown','zero-dispatch'))
+               OR dispatch_state IN ('zero-dispatch','completed','timeout'))
           AND phase IN ('prepared','sending','unknown')
           AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
     )
     .bind(
+      `${AUTHORIZED_DISPATCH_EVIDENCE} at ${nowMs}`,
       nowMs, publicationId, lease.holder, lease.epoch, absenceEvidenceDigest,
       nowMs - PUBLICATION_ABSENCE_MAX_AGE_MS, nowMs,
     )
@@ -984,7 +1000,8 @@ export async function claimPublicationRepublish(
         WHERE id = ? AND recovery_action = 'ready-to-send'
           AND action_evidence_digest IS NOT NULL
           AND action_evidence_ms IS NOT NULL AND action_evidence_ms >= ?
-          AND (phase = 'prepared' OR dispatch_state IN ('zero-dispatch','completed','timeout'))
+          AND ((phase = 'prepared' AND dispatch_state IN ('unknown','zero-dispatch'))
+               OR dispatch_state IN ('zero-dispatch','completed','timeout'))
           AND recovery_state = 'pending'
           AND phase IN ('prepared','sending','unknown') AND proof_json IS NULL
           AND (trigger_action_armed = 0

@@ -3076,6 +3076,16 @@ describe("conditional republish fences (recovery §5 steps 4–5)", () => {
     expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
   });
 
+  test("expected-previous-target is authoritative only for an update's verified target", () => {
+    const update = absenceEvidence({ targetObservation: "expected-previous-target", targetCommentId: 7 });
+    expect(absenceEvidenceIsAuthoritative(update)).toBe(true);
+    // A create publication has no target version to verify.
+    expect(absenceEvidenceIsAuthoritative({ ...update, targetCommentId: null })).toBe(false);
+    // Anything else at the target still refuses.
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ targetObservation: "present-other" }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ targetObservation: "inaccessible" }))).toBe(false);
+  });
+
   test("a possibly-sent dispatch can never be certified absent", async () => {
     const db = createSeededTestD1();
     await uncertainPublication(db);
