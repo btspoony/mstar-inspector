@@ -361,14 +361,11 @@ export async function authorizeReviewExecution(
     }
     return { kind: "refused", refusal: "insufficient-credits" };
   }
-  if (hold.workspace_id !== input.workspaceId) {
-    throw new Error(
-      `review credit authorization: execution '${input.executionToken}' already belongs to another workspace`,
-    );
-  }
-  // A concurrent twin's row is the reservation that stands: the stored pins
-  // answer, and only the review identity the request names is compared.
-  return settledAuthorization(input, hold);
+  // A concurrent twin's row is the reservation that stands — guarded exactly
+  // like a replay: the same workspace and review identity, and an entitlement
+  // that still holds. A twin whose period was revoked while it inserted must
+  // not be handed back as an authorization.
+  return replayAuthorization(db, input, hold, at);
 }
 
 /** The stored reservation's pins, checked against the identity the request names. */
@@ -376,6 +373,11 @@ function settledAuthorization(
   input: AuthorizeReviewExecutionInput,
   hold: HoldRow,
 ): CreditAuthorization {
+  if (hold.workspace_id !== input.workspaceId) {
+    throw new Error(
+      `review credit authorization: execution '${input.executionToken}' already belongs to another workspace`,
+    );
+  }
   if (
     hold.review_id !== input.reviewId ||
     hold.level !== input.level ||

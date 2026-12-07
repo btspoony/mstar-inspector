@@ -433,29 +433,97 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     expect(projection?.updatedAt).toBe(AT);
   });
 
+  test("a hold that belongs to another workspace is refused before any identity check", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    database.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at)
+         VALUES ('other', 'other', 'Other', NULL, ?, NULL)`,
+      )
+      .run(AT);
+    seedHoldFor(database, { token: "exec-1", workspaceId: "other", catalogId: "cat-pro" });
+
+    await expect(authorizeReviewExecution(database, authInput())).rejects.toThrow(/another workspace/);
+  });
+
+  test("a losing concurrent twin from another workspace is refused after the insert", async () => {
+    const database = db();
+    database.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at)
+         VALUES ('other', 'other', 'Other', NULL, ?, NULL)`,
+      )
+      .run(AT);
+    database.raw
+      .prepare(
+        `INSERT INTO billing_catalog_versions (
+           id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+           shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+           byok_rate_bps, created_at
+         ) VALUES ('cat-other', 'free', ?, 0, 5, 0, 0, 100000000, 0, 20, 500, ?)`,
+      )
+      .run(AT, AT);
+    // The early read sees nothing; the other writer's row lands before the
+    // guarded insert runs and is what the read-back finds.
+    const racing = holdInsertRace(database, () => {
+      seedHoldFor(database, { token: "exec-1", workspaceId: "other", catalogId: "cat-other" });
+    });
+
+    await expect(authorizeReviewExecution(racing, authInput())).rejects.toThrow(/another workspace/);
+  });
+
+  test("a losing concurrent twin whose period was revoked is refused, not authorized", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-comp", 500_000);
+    const racing = holdInsertRace(database, () => {
+      seedHoldFor(database, {
+        token: "exec-1",
+        workspaceId: WORKSPACE,
+        catalogId: "cat-pro",
+        periodStart: PERIOD_START,
+      });
+      database.raw
+        .prepare(`UPDATE workspace_subscriptions SET status = 'refunded' WHERE workspace_id = ?`)
+        .run(WORKSPACE);
+    });
+
+    expect(await authorizeReviewExecution(racing, authInput())).toEqual({
+      kind: "refused",
+      refusal: "billing-period-unconfigured",
+    });
+  });
+
   test("a refund landing between the entitlement read and the hold insert refuses", async () => {
     const database = db();
     seedCatalog(database, "cat-pro", "pro");
     seedLot(database, "lot-comp", 500_000);
     // The remaining comp lot would cover the charge, so only the period guard
     // can refuse this authorization.
-    const result = await authorizeReviewExecution(refundOnHoldInsert(database), authInput());
+    const refunded = holdInsertRace(database, () => {
+      database.raw
+        .prepare(`UPDATE workspace_subscriptions SET status = 'refunded' WHERE workspace_id = ?`)
+        .run(WORKSPACE);
+    });
+    const result = await authorizeReviewExecution(refunded, authInput());
 
     expect(result).toEqual({ kind: "refused", refusal: "billing-period-unconfigured" });
     expect(holdOf(database, "exec-1")).toBeNull();
   });
 });
 
-/** A D1 face whose hold INSERT first refunds the workspace's subscription. */
-function refundOnHoldInsert(database: TestD1): D1Like {
+/**
+ * A D1 face whose hold INSERT first runs `before` — the concurrent writer or
+ * revocation that lands between the preflight's reads and its guarded write.
+ */
+function holdInsertRace(database: TestD1, before: () => void): D1Like {
   const wrap = (statement: D1StatementLike): D1StatementLike => ({
     bind: (...values: unknown[]) => wrap(statement.bind(...values)),
     first: <T,>() => statement.first<T>(),
     all: <T,>() => statement.all<T>(),
     run: async <T,>() => {
-      database.raw
-        .prepare(`UPDATE workspace_subscriptions SET status = 'refunded' WHERE workspace_id = ?`)
-        .run(WORKSPACE);
+      before();
       return statement.run<T>();
     },
   });
@@ -466,4 +534,27 @@ function refundOnHoldInsert(database: TestD1): D1Like {
         : database.prepare(query),
     batch: (statements: D1StatementLike[]) => database.batch(statements),
   };
+}
+
+/** One reservation row for `token`, written the way another execution's preflight would. */
+function seedHoldFor(
+  database: TestD1,
+  input: { token: string; workspaceId: string; catalogId: string; periodStart?: string },
+): void {
+  database.raw
+    .prepare(
+      `INSERT INTO billing_credit_holds (
+         execution_token, workspace_id, amount_micros, status, catalog_version_id,
+         review_id, quota_profile_id, level, source, multiplier, period_start,
+         subscription_ref, created_at, expires_at, resolved_at
+       ) VALUES (?, ?, 300000, 'active', ?, 'review-1', 'quota-v1', 'quick', 'shared', 1, ?, NULL, ?, ?, NULL)`,
+    )
+    .run(
+      input.token,
+      input.workspaceId,
+      input.catalogId,
+      input.periodStart ?? null,
+      AT,
+      "2026-12-06T00:00:00.000Z",
+    );
 }
