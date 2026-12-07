@@ -3,6 +3,7 @@ import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   applyBillingEvent,
   applyOperatorCreditGrant,
+  applyDueBillingEvents,
   applyOperatorPlanOverride,
   type BillingEventOutcome,
 } from "../../src/store/billing-events";
@@ -627,7 +628,7 @@ describe("only an accepted period transition mints or expires Credits", () => {
     expect(await liveBalance(database)).toEqual(before.balance);
   });
 
-  test("an early future renewal leaves the current paid allowance spendable", async () => {
+  test("an early future renewal is deferred and leaves the current allowance spendable", async () => {
     const database = db();
     const facts = factsOf(database);
     await applyOn(database, started());
@@ -652,7 +653,7 @@ describe("only an accepted period transition mints or expires Credits", () => {
           periodEnd: NEXT_END,
         }),
       ),
-    ).toEqual({ kind: "ignored_stale", sequence: 2 });
+    ).toEqual({ kind: "deferred", sequence: 2, dueAt: PERIOD_END });
 
     expect(facts.subscription()).toEqual(before.subscription);
     expect(facts.lots()).toEqual(before.lots);
@@ -742,6 +743,124 @@ describe("only an accepted period transition mints or expires Credits", () => {
     // unchanged in total and still includes the surviving lot.
     expect(after.balanceMicros).toBe(INCLUDED_MICROS + 100_000_000);
     expect(after.includedRemainingMicros).toBe(INCLUDED_MICROS + 100_000_000);
+  });
+});
+
+describe("a future renewal is deferred, not dropped", () => {
+  test("early delivery, unchanged balance, one application when due, then nothing", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    const before = {
+      subscription: facts.subscription(),
+      lots: facts.lots(),
+      entries: facts.entries(),
+      balance: await liveBalance(database),
+    };
+
+    const early = started({
+      sourceEventId: "evt-early",
+      type: "subscription.renewed",
+      sequence: 2,
+      periodStart: PERIOD_END,
+      periodEnd: NEXT_END,
+    });
+    expect(await applyOn(database, early)).toEqual({ kind: "deferred", sequence: 2, dueAt: PERIOD_END });
+
+    // The delivery is durable evidence, not a loss.
+    expect(facts.inbox()).toEqual([
+      { source_event_id: "evt-1", sequence: 1, outcome: "applied" },
+      { source_event_id: "evt-early", sequence: 2, outcome: "deferred" },
+    ]);
+    expect(
+      database.raw
+        .query<{ due_at: string; applied_at: string | null }, []>(
+          "SELECT due_at, applied_at FROM billing_deferred_events",
+        )
+        .all(),
+    ).toEqual([{ due_at: PERIOD_END, applied_at: null }]);
+
+    // A repeated early delivery is still the same no-op it was.
+    expect(await applyOn(database, early)).toEqual({ kind: "duplicate" });
+    expect(await liveBalance(database)).toEqual(before.balance);
+
+    // Before its due instant the scan does nothing.
+    expect(await applyDueBillingEvents(database, NOW)).toEqual({
+      examined: 0,
+      applied: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toEqual(before.subscription);
+    expect(await liveBalance(database)).toEqual(before.balance);
+
+    // At its due instant it applies ONCE, producing the normal renewal effects.
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toMatchObject({
+      subscription_ref: "sub-1",
+      current_period_start: PERIOD_END,
+      current_period_end: NEXT_END,
+    });
+    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+      INCLUDED_MICROS,
+    );
+    const afterApply = await liveBalance(database);
+    expect(afterApply.balanceMicros).toBe(INCLUDED_MICROS);
+    expect(
+      facts.inbox().filter((row) => row.source_event_id === "evt-early" && row.outcome === "applied"),
+    ).toEqual([]);
+    expect(
+      database.raw
+        .query<{ applied_at: string | null }, []>("SELECT applied_at FROM billing_deferred_events")
+        .all(),
+    ).toEqual([{ applied_at: PERIOD_END }]);
+
+    // A second scan finds nothing due and changes nothing.
+    expect(await applyDueBillingEvents(database, new Date(NEXT_END))).toEqual({
+      examined: 0,
+      applied: 0,
+      stillDeferred: 0,
+    });
+    expect(await liveBalance(database)).toEqual(afterApply);
+    expect(facts.lots()).toEqual(
+      facts.lots().map((lot) =>
+        lot.id === `subscription:sub-1:${PERIOD_END}` ? { ...lot, remaining_micros: INCLUDED_MICROS } : lot,
+      ),
+    );
+  });
+
+  test("the deferred renewal is applied once even if the scan runs twice at the same instant", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    await applyDueBillingEvents(database, new Date(PERIOD_END));
+    const afterFirst = await liveBalance(database);
+    const lotsAfterFirst = facts.lots();
+    expect(afterFirst.balanceMicros).toBe(INCLUDED_MICROS);
+
+    // The row is applied, so the second scan examines nothing — the grant is
+    // deterministic by lot id, so even a re-run could not mint a second one.
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 0,
+      applied: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.lots()).toEqual(lotsAfterFirst);
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(2);
   });
 });
 

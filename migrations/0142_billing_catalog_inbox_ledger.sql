@@ -84,7 +84,10 @@ END;
 -- conflicting one (refused). `(workspace_id, sequence)` orders one source's
 -- events per tenant: a lower sequence is recorded once as `ignored_stale` and
 -- moves no entitlement, so the unique key also keeps a stale replay from
--- landing twice. `payload` holds the validated canonical JSON.
+-- landing twice. `deferred` is a real delivery whose effect is not due yet: the
+-- event is evidence in the inbox and its application is scheduled in
+-- `billing_deferred_events` (below), so no future period has to be delivered
+-- twice. `payload` holds the validated canonical JSON.
 CREATE TABLE billing_events (
   source          TEXT    NOT NULL CHECK (source IN ('gateway', 'operator', 'system')),
   source_event_id TEXT    NOT NULL,
@@ -95,7 +98,7 @@ CREATE TABLE billing_events (
   effective_at    TEXT    NOT NULL,
   payload         TEXT    NOT NULL,
   payload_hash    TEXT    NOT NULL,
-  outcome         TEXT    NOT NULL CHECK (outcome IN ('applied', 'ignored_stale')),
+  outcome         TEXT    NOT NULL CHECK (outcome IN ('applied', 'ignored_stale', 'deferred')),
   received_at     TEXT    NOT NULL,
   PRIMARY KEY (source, source_event_id),
   UNIQUE (workspace_id, sequence)
@@ -112,6 +115,27 @@ BEFORE DELETE ON billing_events
 BEGIN
   SELECT RAISE(ABORT, 'billing_events is append-only');
 END;
+
+-- The durable deferral of an accepted-but-not-yet-due event. A renewal whose
+-- `periodStart` is still in the future is recorded in the inbox as `deferred`
+-- and scheduled here, so it is applied once its period actually starts instead
+-- of being dropped as stale. The primary key is the inbox identity (the event
+-- itself), which makes a repeated early delivery schedule nothing new, and a
+-- single row can be applied once: `applied_at` moves from NULL to an instant
+-- and is never cleared. `due_at` is the period start the event named.
+CREATE TABLE billing_deferred_events (
+  source          TEXT    NOT NULL,
+  source_event_id TEXT    NOT NULL,
+  workspace_id    TEXT    NOT NULL REFERENCES workspaces(id),
+  due_at          TEXT    NOT NULL,
+  applied_at      TEXT,
+  PRIMARY KEY (source, source_event_id),
+  FOREIGN KEY (source, source_event_id) REFERENCES billing_events(source, source_event_id)
+);
+
+-- The due scan reads due rows only, oldest first.
+CREATE INDEX billing_deferred_events_due
+  ON billing_deferred_events(due_at) WHERE applied_at IS NULL;
 
 -- One grant is one spendable lot. `id` is the deterministic grant identity
 -- (free:<workspace>:<YYYY-MM>, subscription:<ref>:<period>, comp:<grantId>) so

@@ -54,6 +54,7 @@ const RETIREABLE_SQL = (ref: string) => `EXISTS (
  */
 export type BillingEventOutcome =
   | { kind: "applied"; sequence: number; type: BillingEventType }
+  | { kind: "deferred"; sequence: number; dueAt: string }
   | { kind: "duplicate" }
   | { kind: "ignored_stale"; sequence: number }
   | { kind: "conflict" }
@@ -335,7 +336,7 @@ function inboxStatement(
   db: D1Like,
   event: BillingEventEnvelope,
   payloadHash: string,
-  outcome: "applied" | "ignored_stale",
+  outcome: "applied" | "ignored_stale" | "deferred",
   nowIso: string,
 ): D1StatementLike {
   return stmt(
@@ -481,66 +482,25 @@ const AUDIT_INSERT_SQL = `
   VALUES (?1, ?2, ?3, 'workspace', ?4, ?5, ?6)`;
 
 /**
- * Apply one canonical event.
+ * The statements an ACCEPTED event contributes beyond its inbox row: the
+ * validated subscription transition, its derived grant/revocation entries and
+ * the operator audit row. Returns `"deferred"` when the event names a period
+ * that has not started yet, and `"ignored_stale"` when it names a subscription
+ * or period that is no longer live — neither contributes a statement.
  *
- * Validation, duplicate/conflict detection and stale ordering are pure reads
- * before the write; the accepted event then commits its inbox row, the
- * subscription transition, its derived ledger statements, its audit row and the
- * projection refresh in ONE batch — so a refresh that the schema refuses takes
- * the whole event with it instead of leaving facts unexplained by the read
- * model. A duplicate replay runs the same refresh (a stale projection is
- * repaired) without repeating any financial effect.
+ * Split out of {@link applyBillingEvent} so an intake event and a deferred
+ * event applied by {@link applyDueBillingEvents} run exactly the same rules.
+ * Configuration faults throw, because a batch that cannot be built must not be
+ * written at all.
  */
-export async function applyBillingEvent(
+async function subscriptionTransitionStatements(
   db: D1Like,
-  input: ApplyBillingEventInput,
-  now: Date = new Date(),
-): Promise<BillingEventOutcome> {
-  const parsed = await parseBillingEvent(input.event);
-  if (!parsed.ok) return { kind: "rejected", code: parsed.code, field: parsed.field };
-  const event = parsed.event;
-  const nowIso = now.toISOString();
-
-  const existing = await db
-    .prepare(
-      `SELECT payload_hash FROM billing_events WHERE source = ?1 AND source_event_id = ?2`,
-    )
-    .bind(event.source, event.sourceEventId)
-    .first<{ payload_hash: string }>();
-  if (existing !== null) {
-    if (existing.payload_hash !== parsed.payloadHash) return { kind: "conflict" };
-    await billingProjectionStatement(db, event.workspaceId, nowIso).run();
-    return { kind: "duplicate" };
-  }
-
-  if (!(await workspaceExists(db, event.workspaceId))) {
-    return { kind: "refused", reason: `unknown workspace '${event.workspaceId}'` };
-  }
-
-  const order = await db
-    .prepare(
-      `SELECT COALESCE(MAX(sequence), 0) AS max_seq,
-              (SELECT 1 FROM billing_events WHERE workspace_id = ?1 AND sequence = ?2) AS occupied
-         FROM billing_events WHERE workspace_id = ?1`,
-    )
-    .bind(event.workspaceId, event.sequence)
-    .first<{ max_seq: number; occupied: number | null }>();
-  if (event.sequence <= (order?.max_seq ?? 0)) {
-    // Recorded once as stale when its slot is free; a replayed slot is already
-    // evidence of another event, so this application writes nothing at all.
-    if (!order?.occupied) {
-      await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
-    }
-    return { kind: "ignored_stale", sequence: event.sequence };
-  }
-
-  /** Record it once as stale: seen, but it moved no entitlement or ledger row. */
-  const stale = async (): Promise<BillingEventOutcome> => {
-    await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
-    return { kind: "ignored_stale", sequence: event.sequence };
-  };
-
-  const statements: D1StatementLike[] = [inboxStatement(db, event, parsed.payloadHash, "applied", nowIso)];
+  event: BillingEventEnvelope,
+  input: { actorLogin?: string },
+  now: Date,
+  nowIso: string,
+): Promise<D1StatementLike[] | "deferred" | "ignored_stale"> {
+  const statements: D1StatementLike[] = [];
   const subscription = await readSubscription(db, event.workspaceId);
   // The canonical period currently in force. A lifecycle event that names any
   // other `subscriptionRef` belongs to a subscription this tenant has already
@@ -561,14 +521,12 @@ export async function applyBillingEvent(
       // subscription state and has no financial effect, even at a higher
       // sequence: a late delivery must not rewind the live period.
       const olderPeriod = storedStartMs !== null && startMs < storedStartMs;
-      // A period that has not started yet is recorded and applied later by its
-      // own renewal. Acting now would revoke the paid allowance the tenant is
-      // still using, so today's balance is left exactly as it is.
-      const futurePeriod = startMs > now.getTime();
-      if (olderPeriod || futurePeriod) {
-        await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
-        return { kind: "ignored_stale", sequence: event.sequence };
-      }
+      // A period the tenant has already moved past changes nothing.
+      if (olderPeriod) return "ignored_stale";
+      // A period that has not started yet is DEFERRED, not dropped: acting now
+      // would revoke the paid allowance the tenant is still using. The caller
+      // schedules it and applies it once the period actually begins.
+      if (startMs > now.getTime()) return "deferred";
 
       const lotId = `subscription:${subscriptionRef}:${periodStart}`;
       const grantApplied =
@@ -595,10 +553,7 @@ export async function applyBillingEvent(
       try {
         snapshot = await resolveCatalogVersion(db, event, now);
       } catch (err) {
-        return {
-          kind: "refused",
-          reason: err instanceof Error ? err.message : "billing catalog refused the period",
-        };
+        throw new Error(err instanceof Error ? err.message : "billing catalog refused the period");
       }
 
       const replacement =
@@ -649,7 +604,7 @@ export async function applyBillingEvent(
     }
 
     case "subscription.canceled": {
-      if (event.payload.subscriptionRef !== activeRef) return stale();
+      if (event.payload.subscriptionRef !== activeRef) return "ignored_stale";
       statements.push(
         stmt(
           db,
@@ -664,7 +619,7 @@ export async function applyBillingEvent(
     }
 
     case "subscription.past_due": {
-      if (event.payload.subscriptionRef !== activeRef) return stale();
+      if (event.payload.subscriptionRef !== activeRef) return "ignored_stale";
       const graceMs = (await pastDueGraceHours(db)) * 3_600_000;
       const graceUntil = new Date(Date.parse(event.effectiveAt) + graceMs).toISOString();
       statements.push(
@@ -683,7 +638,7 @@ export async function applyBillingEvent(
     }
 
     case "subscription.recovered": {
-      if (event.payload.subscriptionRef !== activeRef) return stale();
+      if (event.payload.subscriptionRef !== activeRef) return "ignored_stale";
       statements.push(
         stmt(
           db,
@@ -699,7 +654,7 @@ export async function applyBillingEvent(
     }
 
     case "subscription.expired": {
-      if (event.payload.subscriptionRef !== activeRef) return stale();
+      if (event.payload.subscriptionRef !== activeRef) return "ignored_stale";
       statements.push(
         stmt(
           db,
@@ -722,17 +677,17 @@ export async function applyBillingEvent(
       // same subscription after a renewal — describes money that no longer
       // belongs to the live period, so it changes nothing.
       if (subscriptionRef !== activeRef || periodStart !== subscription?.current_period_start) {
-        return stale();
+        return "ignored_stale";
       }
       if (activeRef === null) {
-        return { kind: "refused", reason: "refund targets no canonical subscription" };
+        return "ignored_stale";
       }
       const refundedBefore = subscription?.refunded_cents ?? 0;
       // The cumulative amount is the state, so an earlier cumulative that
       // arrives after a later one is already accounted for: no second
       // revocation, and no refusal of a legitimate out-of-order delivery.
       const deltaCents = cumulativeAmountCents - refundedBefore;
-      if (kind === "partial" && deltaCents <= 0) return stale();
+      if (kind === "partial" && deltaCents <= 0) return "ignored_stale";
 
       if (kind === "full") {
         statements.push(
@@ -755,14 +710,11 @@ export async function applyBillingEvent(
 
       const priceCents = await periodPriceCents(db, subscription?.catalog_version_id ?? null);
       if (priceCents === null) {
-        return {
-          kind: "refused",
-          reason: "partial refund needs the pinned period price and the catalog has none",
-        };
+        throw new Error("partial refund needs the pinned period price and the catalog has none");
       }
       const remainingValueCents = priceCents - refundedBefore;
       if (remainingValueCents <= 0) {
-        return { kind: "refused", reason: "partial refund has no remaining subscription value" };
+        throw new Error("partial refund has no remaining subscription value");
       }
       const lots = await unusedSubscriptionLots(db, event.workspaceId, activeRef);
       const unusedMicros = lots.reduce((total, lot) => total + lot.remaining_micros, 0);
@@ -818,7 +770,7 @@ export async function applyBillingEvent(
 
     case "credit.comp_granted": {
       if (input.actorLogin === undefined) {
-        return { kind: "refused", reason: "an operator comp grant needs its operator for audit" };
+        throw new Error("an operator comp grant needs its operator for audit");
       }
       const { grantId, amountMicros, expiresAt, reason } = event.payload;
       const lotId = `comp:${grantId}`;
@@ -850,14 +802,14 @@ export async function applyBillingEvent(
 
     case "operator.plan_override": {
       if (input.actorLogin === undefined) {
-        return { kind: "refused", reason: "an operator plan override needs its operator for audit" };
+        throw new Error("an operator plan override needs its operator for audit");
       }
       const exists = await db
         .prepare(`SELECT 1 AS found FROM plans WHERE id = ?1`)
         .bind(event.payload.planId)
         .first<{ found: number }>();
       if (exists === null) {
-        return { kind: "refused", reason: `unknown plan '${event.payload.planId}'` };
+        throw new Error(`unknown plan '${event.payload.planId}'`);
       }
       const before = (await resolveWorkspacePlan(db, event.workspaceId, "saas")).id;
       // The override opens a fresh operator period: provider state, refund and
@@ -884,6 +836,87 @@ export async function applyBillingEvent(
     }
   }
 
+  return statements;
+}
+
+/**
+ * Apply one canonical event.
+ *
+ * Validation, duplicate/conflict detection and stale ordering are pure reads
+ * before the write; the accepted event then commits its inbox row, the
+ * subscription transition, its derived ledger statements, its audit row and the
+ * projection refresh in ONE batch — so a refresh that the schema refuses takes
+ * the whole event with it instead of leaving facts unexplained by the read
+ * model. A duplicate replay runs the same refresh (a stale projection is
+ * repaired) without repeating any financial effect.
+ */
+export async function applyBillingEvent(
+  db: D1Like,
+  input: ApplyBillingEventInput,
+  now: Date = new Date(),
+): Promise<BillingEventOutcome> {
+  const parsed = await parseBillingEvent(input.event);
+  if (!parsed.ok) return { kind: "rejected", code: parsed.code, field: parsed.field };
+  const event = parsed.event;
+  const nowIso = now.toISOString();
+
+  const existing = await db
+    .prepare(
+      `SELECT payload_hash FROM billing_events WHERE source = ?1 AND source_event_id = ?2`,
+    )
+    .bind(event.source, event.sourceEventId)
+    .first<{ payload_hash: string }>();
+  if (existing !== null) {
+    if (existing.payload_hash !== parsed.payloadHash) return { kind: "conflict" };
+    await billingProjectionStatement(db, event.workspaceId, nowIso).run();
+    return { kind: "duplicate" };
+  }
+
+  if (!(await workspaceExists(db, event.workspaceId))) {
+    return { kind: "refused", reason: `unknown workspace '${event.workspaceId}'` };
+  }
+
+  const order = await db
+    .prepare(
+      `SELECT COALESCE(MAX(sequence), 0) AS max_seq,
+              (SELECT 1 FROM billing_events WHERE workspace_id = ?1 AND sequence = ?2) AS occupied
+         FROM billing_events WHERE workspace_id = ?1`,
+    )
+    .bind(event.workspaceId, event.sequence)
+    .first<{ max_seq: number; occupied: number | null }>();
+  if (event.sequence <= (order?.max_seq ?? 0)) {
+    // Recorded once as stale when its slot is free; a replayed slot is already
+    // evidence of another event, so this application writes nothing at all.
+    if (!order?.occupied) {
+      await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
+    }
+    return { kind: "ignored_stale", sequence: event.sequence };
+  }
+
+  const statements: D1StatementLike[] = [inboxStatement(db, event, parsed.payloadHash, "applied", nowIso)];
+  let transition: D1StatementLike[] | "deferred" | "ignored_stale";
+  try {
+    transition = await subscriptionTransitionStatements(db, event, input, now, nowIso);
+  } catch (err) {
+    return { kind: "refused", reason: err instanceof Error ? err.message : "the event could not be applied" };
+  }
+  if (transition === "deferred") {
+    // The accepted period's start is the only deferral reason, and the payload
+    // carries it.
+    const dueAt = event.type === "subscription.started" || event.type === "subscription.renewed"
+      ? event.payload.periodStart
+      : nowIso;
+    statements[0] = inboxStatement(db, event, parsed.payloadHash, "deferred", nowIso);
+    statements.push(deferStatement(db, event, dueAt));
+    await db.batch(statements);
+    return { kind: "deferred", sequence: event.sequence, dueAt };
+  }
+  if (transition === "ignored_stale") {
+    await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
+    return { kind: "ignored_stale", sequence: event.sequence };
+  }
+
+  statements.push(...transition);
   statements.push(billingProjectionStatement(db, event.workspaceId, nowIso));
 
   try {
@@ -898,6 +931,159 @@ export async function applyBillingEvent(
   }
 
   return { kind: "applied", sequence: event.sequence, type: event.type };
+}
+
+/**
+ * Schedule an accepted-but-not-yet-due event. The primary key is the inbox
+ * identity, so a repeated early delivery (which is itself a duplicate before it
+ * reaches here) can never schedule a second row, and the row cannot exist
+ * without its inbox evidence.
+ */
+function deferStatement(db: D1Like, event: BillingEventEnvelope, dueAt: string): D1StatementLike {
+  return stmt(
+    db,
+    `INSERT INTO billing_deferred_events (source, source_event_id, workspace_id, due_at, applied_at)
+     SELECT ?1, ?2, ?3, ?4, NULL
+      WHERE EXISTS (
+        SELECT 1 FROM billing_events WHERE source = ?1 AND source_event_id = ?2)
+     ON CONFLICT (source, source_event_id) DO NOTHING`,
+    event.source,
+    event.sourceEventId,
+    event.workspaceId,
+    dueAt,
+  );
+}
+
+export type ApplyDueBillingEventsResult = {
+  /** Deferred events the scan examined. */
+  examined: number;
+  /** Events applied by this call, in due order. */
+  applied: number;
+  /** Events examined whose deferred application was itself deferred again. */
+  stillDeferred: number;
+};
+
+/**
+ * Apply the deferred events whose period has started.
+ *
+ * Each event is re-validated and re-applied through the SAME transition builder
+ * as an intake event, so a deferred renewal produces exactly the grant and
+ * expiry effects a live delivery would. The inbox row is the evidence and is
+ * never rewritten; only `applied_at` moves, and only after the application
+ * batch commits — so a crash between them leaves the event due, and a repeated
+ * scan re-runs the same transition, whose deterministic lot id makes the second
+ * application a no-op. `now` is the clock the scan and every application use.
+ */
+export async function applyDueBillingEvents(
+  db: D1Like,
+  now: Date = new Date(),
+): Promise<ApplyDueBillingEventsResult> {
+  const nowIso = now.toISOString();
+  const due = await db
+    .prepare(
+      `SELECT d.source, d.source_event_id, e.payload
+         FROM billing_deferred_events d
+         JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
+        WHERE d.applied_at IS NULL AND d.due_at <= ?1
+        ORDER BY d.due_at, d.source, d.source_event_id`,
+    )
+    .bind(nowIso)
+    .all<{ source: string; source_event_id: string; payload: string }>();
+
+  let applied = 0;
+  let stillDeferred = 0;
+  for (const row of due.results) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(row.payload);
+    } catch {
+      throw new Error(`deferred event '${row.source}/${row.source_event_id}' has an unreadable payload`);
+    }
+    const stored = await db
+      .prepare(
+        `SELECT workspace_id, sequence, occurred_at, effective_at, type
+           FROM billing_events WHERE source = ?1 AND source_event_id = ?2`,
+      )
+      .bind(row.source, row.source_event_id)
+      .first<{
+        workspace_id: string;
+        sequence: number;
+        occurred_at: string;
+        effective_at: string;
+        type: string;
+      }>();
+    if (stored === null) continue;
+
+    const parsed = await parseBillingEvent({
+      version: 1,
+      source: row.source,
+      sourceEventId: row.source_event_id,
+      workspaceId: stored.workspace_id,
+      sequence: stored.sequence,
+      type: stored.type,
+      occurredAt: stored.occurred_at,
+      effectiveAt: stored.effective_at,
+      payload: raw,
+    });
+    if (!parsed.ok) {
+      throw new Error(
+        `deferred event '${row.source}/${row.source_event_id}' is no longer canonical: ${parsed.code}/${parsed.field}`,
+      );
+    }
+
+    const event = parsed.event;
+    let transition: D1StatementLike[] | "deferred" | "ignored_stale";
+    try {
+      transition = await subscriptionTransitionStatements(db, event, {}, now, nowIso);
+    } catch (err) {
+      // The event is due but its configuration is broken: leave it due so a
+      // fixed configuration can apply it, instead of dropping it.
+      console.error(
+        JSON.stringify({
+          event: "billing_deferred_apply_failed",
+          source_event_id: row.source_event_id,
+          detail: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      stillDeferred += 1;
+      continue;
+    }
+    if (transition === "deferred") {
+      stillDeferred += 1;
+      continue;
+    }
+
+    const statements: D1StatementLike[] = [];
+    if (transition === "ignored_stale") {
+      // Nothing to write: the transition belongs to a period that has moved on.
+    } else {
+      statements.push(...transition);
+    }
+    statements.push(billingProjectionStatement(db, event.workspaceId, nowIso));
+    statements.push(
+      stmt(
+        db,
+        `UPDATE billing_deferred_events SET applied_at = ?3
+          WHERE source = ?1 AND source_event_id = ?2 AND applied_at IS NULL`,
+        event.source,
+        event.sourceEventId,
+        nowIso,
+      ),
+    );
+
+    try {
+      await db.batch(statements);
+    } catch (err) {
+      if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+        // A concurrent scan applied it first; that run owns the effect.
+        continue;
+      }
+      throw err;
+    }
+    if (transition !== "ignored_stale") applied += 1;
+  }
+
+  return { examined: due.results.length, applied, stillDeferred };
 }
 
 /**
