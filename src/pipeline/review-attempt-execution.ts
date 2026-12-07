@@ -193,8 +193,10 @@ import {
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
 import {
   checkRecoveryOwedId,
+  readCheckRecoveryOwedById,
   recordCheckRecoveryOwed,
   resolveCheckRecoveryOwed,
+  upgradeCheckRecoveryOwedTarget,
   type CheckRecoveryOwedCause,
   type CheckRecoveryOwedCreateState,
 } from "../store/check-recovery-owed";
@@ -1132,9 +1134,12 @@ async function settlePublicationHandoff(input: {
       } else if (!linkRefused) {
         // The Check is now precisely linked to this trigger's publication and
         // the recovery lane owns it, so this trigger's obligation is discharged.
-        await resolveCheckRecoveryOwed(
-          deps.env.DB,
+        await resolveCompatibleOwedCheck(
+          deps,
+          fields,
           checkRecoveryOwedId(scope.appId, triggerId),
+          publication.id,
+          headSha,
           check.handle.attemptId,
           nowMs,
         ).catch(() => false);
@@ -6236,23 +6241,11 @@ async function recordUnresolvedHeadDebt(
   if (scope === undefined) return;
   const triggerId = triggerIdentityOf(ref.payload);
   const nowMs = Date.now();
-  // Capture the head known when this trigger settles, so the later owed pass
-  // binds the exact head instead of a watermark that moved since. Best-effort:
-  // an unreadable watermark stays null and the lane resolves it from the PR.
-  let triggerHeadSha: string | null = null;
-  try {
-    const row = await deps.env.DB.prepare(
-      `SELECT head_sha FROM pull_requests
-        WHERE app_id = ? AND owner = ? AND repo = ? AND pr_number = ?
-          AND head_sha IS NOT NULL AND head_sha <> ''
-        LIMIT 1`,
-    )
-      .bind(scope.appId, scope.owner, scope.repo, scope.prNumber)
-      .first<{ head_sha: string }>();
-    triggerHeadSha = row?.head_sha ?? null;
-  } catch {
-    triggerHeadSha = null;
-  }
+  // Only a head the TRIGGER EVENT itself carried is an identity. The PR
+  // watermark read at settlement time may already be another commit, so it is
+  // never persisted here: an unknown head stays null until a reliable
+  // re-delivery of this exact trigger supplies one.
+  const triggerHeadSha: string | null = ref.payload.head_sha ?? null;
   // A failed write MUST leave the settlement unmarked and propagate: the step
   // retries, while a swallowed fault would drop the only operator-visible debt
   // for an accepted trigger.
@@ -6283,6 +6276,42 @@ async function recordUnresolvedHeadDebt(
     { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId },
     `owed Check recorded for ${triggerId}: the accepted trigger resolved no head — the obligation stays operator-visible`,
   );
+}
+
+/**
+ * Resolve an owed row only when the handoff's exact target agrees with what the
+ * debt already records. A null side is filled from this reliable delivery;
+ * a mismatch is never "repaired" by overwriting it.
+ */
+async function resolveCompatibleOwedCheck(
+  deps: ProcessDeps,
+  fields: ConsumerLogFields,
+  debtId: string,
+  publicationId: string,
+  headSha: string,
+  checkAttemptId: string,
+  nowMs: number,
+): Promise<boolean> {
+  const debt = await readCheckRecoveryOwedById(deps.env.DB, debtId);
+  if (debt === null) return false;
+  if (debt.publicationId !== null && debt.publicationId !== publicationId) {
+    deps.log.warn(
+      fields,
+      `owed Check ${debtId} records publication ${debt.publicationId}, not ${publicationId} — the debt is not resolved`,
+    );
+    return false;
+  }
+  if (debt.headSha !== null && debt.headSha !== headSha) {
+    deps.log.warn(
+      fields,
+      `owed Check ${debtId} records head ${debt.headSha.slice(0, 7)}, not ${headSha.slice(0, 7)} — the debt is not resolved`,
+    );
+    return false;
+  }
+  if (debt.publicationId === null || debt.headSha === null) {
+    await upgradeCheckRecoveryOwedTarget(deps.env.DB, debtId, { publicationId, headSha, nowMs });
+  }
+  return await resolveCheckRecoveryOwed(deps.env.DB, debtId, checkAttemptId, nowMs);
 }
 
 export async function settleAttemptFailure(

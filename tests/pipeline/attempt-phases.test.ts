@@ -7925,6 +7925,40 @@ describe("the review-attempt log · classifications and publish paths", () => {
         );
     }
 
+    function wireRealChecks(deps: ProcessDeps, target: Seeded): void {
+      const octokit = {
+        rest: {
+          checks: {
+            create: async (params: { name: string; head_sha: string; external_id: string }) => ({
+              data: {
+                id: 7200,
+                name: params.name,
+                head_sha: params.head_sha,
+                external_id: params.external_id,
+                status: "queued",
+                conclusion: null,
+                app: { id: 424242 },
+              },
+            }),
+            update: async () => ({ data: { id: 7200 } }),
+            get: async () => ({ data: { id: 7200 } }),
+            listForRef: async () => ({ data: { total_count: 0, check_runs: [] } }),
+          },
+        },
+      };
+      const adapter = createChecksAdapter({
+        db: target as never,
+        nowMs: () => Date.now(),
+        getOctokit: async () => octokit as never,
+      });
+      deps.checks = createCheckLifecycle({
+        db: target as never,
+        nowMs: () => Date.now(),
+        getAdapter: () => adapter,
+        getCheckGate: async () => null,
+      });
+    }
+
     function publicationState(db: Seeded): {
       recovery_state: string;
       recovery_action: string;
@@ -8420,6 +8454,13 @@ describe("the review-attempt log · classifications and publish paths", () => {
 
     test("an explicit trigger that never resolves a head settles with open operator-visible debt", async () => {
       const { deps, db } = await makeDeps();
+      // A watermark exists at settlement time; it is NOT the trigger's identity.
+      db.raw
+        .prepare(
+          `INSERT INTO pull_requests (id, app_id, owner, repo, pr_number, state, head_sha)
+           VALUES ('pr-9100', ?, ?, ?, ?, 'open', ?)`,
+        )
+        .run(TEST_APP_ID, TEST_OWNER, TEST_REPO, TEST_PR_NUMBER, SHA);
       const payload = makePayload({
         triggered_by: "issue_comment",
         comment_id: 9100,
@@ -8455,9 +8496,9 @@ describe("the review-attempt log · classifications and publish paths", () => {
         cause: string;
         alert: string;
       };
+      expect(debt.head_sha).toBeNull();
       expect(debt).toMatchObject({
         publication_id: null,
-        head_sha: null,
         app_id: TEST_APP_ID,
         owner: TEST_OWNER,
         repo: TEST_REPO,
@@ -8503,6 +8544,70 @@ describe("the review-attempt log · classifications and publish paths", () => {
         ),
       ).rejects.toThrow("owed store down");
       expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
+    });
+
+    test("an unknown-head debt is upgraded only by a reliable re-delivery at its exact publication", async () => {
+      const { db } = await runTrigger(
+        {},
+        (target) => {
+          seedPublication(target);
+          target.raw
+            .prepare(
+              `INSERT INTO check_recovery_owed
+                 (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number,
+                  head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
+                  attempts, next_attempt_ms, created_ms, updated_ms)
+               VALUES (?, NULL, 'comment:9001', ?, 123, 'acme', 'widgets', 42, NULL,
+                       'issue_comment', 'opened', 'head-unresolved', 'not-sent', NULL, 'no head', 0, 1, 1, 1)`,
+            )
+            .run(`${TEST_APP_ID}:comment:9001`, TEST_APP_ID);
+          // A watermark moved after the trigger is never used as the target.
+          target.raw
+            .prepare(
+              `INSERT INTO pull_requests (id, app_id, owner, repo, pr_number, state, head_sha)
+               VALUES ('pr-moved', ?, 'acme', 'widgets', 42, 'open', ?)`,
+            )
+            .run(TEST_APP_ID, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        },
+        (deps, target) => wireRealChecks(deps, target),
+      );
+      expect(
+        db.raw
+          .prepare(
+            `SELECT publication_id, head_sha, resolved_ms FROM check_recovery_owed
+              WHERE trigger_id = 'comment:9001'`,
+          )
+          .get(),
+      ).toEqual({ publication_id: "pub-trigger", head_sha: SHA, resolved_ms: expect.any(Number) });
+    });
+
+    test("a re-delivery whose head disagrees with the recorded debt never resolves it", async () => {
+      const otherHead = "cccccccccccccccccccccccccccccccccccccccc";
+      const { db } = await runTrigger(
+        {},
+        (target) => {
+          seedPublication(target);
+          target.raw
+            .prepare(
+              `INSERT INTO check_recovery_owed
+                 (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number,
+                  head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
+                  attempts, next_attempt_ms, created_ms, updated_ms)
+               VALUES (?, NULL, 'comment:9001', ?, 123, 'acme', 'widgets', 42, ?,
+                       'issue_comment', 'opened', 'head-unresolved', 'not-sent', NULL, 'no head', 0, 1, 1, 1)`,
+            )
+            .run(`${TEST_APP_ID}:comment:9001`, TEST_APP_ID, otherHead);
+        },
+        (deps, target) => wireRealChecks(deps, target),
+      );
+      expect(
+        db.raw
+          .prepare(
+            `SELECT publication_id, head_sha, resolved_ms FROM check_recovery_owed
+              WHERE trigger_id = 'comment:9001'`,
+          )
+          .get(),
+      ).toEqual({ publication_id: null, head_sha: otherHead, resolved_ms: null });
     });
 
     test("a redelivered trigger replays its stored armed outcome once", async () => {
