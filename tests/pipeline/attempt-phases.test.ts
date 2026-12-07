@@ -8546,6 +8546,39 @@ describe("the review-attempt log · classifications and publish paths", () => {
       expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
     });
 
+    test("a debt read fault before re-arm is retried, never a silent handoff", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload({
+        triggered_by: "issue_comment",
+        comment_id: 9400,
+        head_sha: null,
+      });
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, created_ms, updated_ms, recovery_state, recovery_action)
+           VALUES ('pub-readfault', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'confirmed',
+                   '{}', 1000, 1000, 'local-error', 'blocked')`,
+        )
+        .run(TEST_APP_ID, SHA);
+      const base = deps.env.DB;
+      deps.env.DB = {
+        prepare(sql: string) {
+          if (sql.includes("FROM check_recovery_owed")) throw new Error("owed read down");
+          return base.prepare(sql);
+        },
+        batch: (statements: never) => base.batch(statements),
+      } as never;
+      await expect(prepareAttempt(deps, makeRef(payload))).rejects.toThrow("owed read down");
+      expect(
+        db.raw.prepare("SELECT COUNT(*) AS c FROM review_publication_trigger_actions").get(),
+      ).toEqual({ c: 0 });
+      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
+    });
+
     test("an unknown-head debt is upgraded only by a reliable re-delivery at its exact publication", async () => {
       const { db } = await runTrigger(
         { head_sha: SHA },
