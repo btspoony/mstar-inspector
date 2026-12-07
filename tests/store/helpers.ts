@@ -210,7 +210,8 @@ function wrapStatement(
   };
 }
 
-function wrapDb(db: Database): TestD1 {
+/** Wrap a bare handle so a fixture can build a partial schema (an upgrade case). */
+export function wrapDb(db: Database): TestD1 {
   const boundValueCounts: number[] = [];
   let batchQueue: Promise<void> = Promise.resolve();
   const handle: TestD1 = {

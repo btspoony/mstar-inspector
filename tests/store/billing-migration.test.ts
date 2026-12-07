@@ -1,9 +1,12 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
+  applyMigration,
   createMigratedTestD1,
   execMigrationScript,
   migrationNumber,
   migrationsAfter,
+  wrapDb,
   type TestD1,
 } from "./helpers";
 
@@ -597,8 +600,18 @@ describe("0142 billing projection invariants", () => {
 });
 
 describe("0145 upgrades an existing command journal without touching its rows", () => {
-  test("a pre-existing row stays readable and gains a NULL intent identity", () => {
-    const database = db();
+  /** The schema as it stood BEFORE 0145, built from the real files. */
+  function preUpgrade(): TestD1 {
+    const database = new Database(":memory:");
+    const through0144 = migrationsAfter(0).filter(
+      (name) => migrationNumber(name) <= migrationNumber("0144_billing_deferred_last_attempt.sql"),
+    );
+    applyMigration(database, through0144);
+    return wrapDb(database);
+  }
+
+  test("a populated pre-0145 row survives the upgrade with NULL identity columns", () => {
+    const database = preUpgrade();
     // A journal row written by a release that predates the intent columns: the
     // server minted a random UUID and no lease existed.
     database.raw
@@ -610,6 +623,15 @@ describe("0145 upgrades an existing command journal without touching its rows", 
       )
       .run(WORKSPACE, AT, AT);
 
+    // The schema really is the pre-upgrade one: no intent columns yet.
+    expect(columns(database, "billing_gateway_commands")).not.toContain("request_hash");
+
+    // Apply ONLY the upgrade.
+    applyMigration(database.raw, ["0145_billing_command_intent.sql"]);
+
+    expect(columns(database, "billing_gateway_commands")).toEqual(
+      expect.arrayContaining(["request_hash", "lease_token", "lease_until"]),
+    );
     const row = database.raw
       .query(
         `SELECT command_id, request, status, response, request_hash, lease_token, lease_until
@@ -628,10 +650,5 @@ describe("0145 upgrades an existing command journal without touching its rows", 
       lease_token: null,
       lease_until: null,
     });
-
-    // A derived claim never collides with such an id, so both coexist.
-    expect(columns(database, "billing_gateway_commands")).toEqual(
-      expect.arrayContaining(["request_hash", "lease_token", "lease_until"]),
-    );
   });
 });

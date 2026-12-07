@@ -229,6 +229,19 @@ function recordedAnswer(claim: ClaimRow): Response {
  * itself a compare-and-set over the exact state it read, so two recoverers
  * cannot both win it.
  *
+ * The deadline is minted AT the claim, never earlier: a catalog quote can take
+ * several queries, so a lease computed before it could already be expired when
+ * the row lands and a concurrent retry would legitimately take over a live
+ * sender. Every takeover likewise mints its own fresh deadline.
+ *
+ * Immediately before the send the lease is renewed in a single statement fenced
+ * on `(command_id, lease_token, status = 'pending', unexpired)`. Zero changed
+ * rows means this attempt no longer owns the claim, so it does not send at all.
+ * That, plus the same `command_id` on every attempt, is what keeps the overlap
+ * window to a gateway that is idempotent by that id — nothing here can prevent
+ * two requests from reaching it, so the fence exists to make the second one
+ * refuse rather than race.
+ *
  * Nothing here writes to the subscription: the gateway's canonical events own
  * that state.
  */
@@ -247,9 +260,15 @@ async function dispatchCommand(
   const requestHash = await digestOf(JSON.stringify(intentPayload));
   const commandId = commandIdOf(workspaceId, kind, intentKey);
   const leaseToken = crypto.randomUUID();
-  const now = Date.now();
-  const nowIso = new Date(now).toISOString();
-  const leaseUntil = new Date(now + CLAIM_LEASE_MS).toISOString();
+
+  /** A deadline that starts now: the lease covers the send, never the work before it. */
+  const freshLease = () => {
+    const now = Date.now();
+    return {
+      nowIso: new Date(now).toISOString(),
+      leaseUntil: new Date(now + CLAIM_LEASE_MS).toISOString(),
+    };
+  };
 
   const readClaim = () =>
     db
@@ -260,12 +279,16 @@ async function dispatchCommand(
       .bind(commandId)
       .first<ClaimRow>();
 
+  const inProgress = () => c.json({ error: "billing_command_in_progress", commandId }, 409);
+
   let claim = await readClaim();
   if (claim !== null) {
     if (claim.request_hash !== requestHash) {
       return c.json({ error: "billing_intent_conflict", commandId }, 409);
     }
     if (claim.status === "sent") return recordedAnswer(claim);
+    // The deadline is minted here, at the reclaim itself.
+    const { nowIso, leaseUntil } = freshLease();
     const reclaimed =
       claim.status === "failed"
         ? await db
@@ -285,14 +308,14 @@ async function dispatchCommand(
             .bind(commandId, leaseToken, leaseUntil, nowIso)
             .run();
     // A live `pending` lease is another sender; a losing reclaim raced one.
-    if (reclaimed.meta.changes === 0) {
-      return c.json({ error: "billing_command_in_progress", commandId }, 409);
-    }
+    if (reclaimed.meta.changes === 0) return inProgress();
   } else {
     // A retry resends what the journal already pinned: only a NEW claim
     // quotes, so a retry never depends on today's price.
     const quoted = await quote();
     if (quoted === null) return c.json({ error: "billing_plan_not_sellable" }, 409);
+    // The quote can take several queries, so the deadline is minted AFTER it.
+    const { nowIso, leaseUntil } = freshLease();
     const inserted = await db
       .prepare(
         `INSERT INTO billing_gateway_commands
@@ -310,11 +333,22 @@ async function dispatchCommand(
       if (claim.request_hash !== requestHash) {
         return c.json({ error: "billing_intent_conflict", commandId }, 409);
       }
-      return claim.status === "sent"
-        ? recordedAnswer(claim)
-        : c.json({ error: "billing_command_in_progress", commandId }, 409);
+      return claim.status === "sent" ? recordedAnswer(claim) : inProgress();
     }
   }
+
+  // Confirm ownership and extend the lease in ONE statement immediately before
+  // the send. Zero changed rows means this attempt was taken over meanwhile.
+  const { nowIso: sendIso, leaseUntil: sendLease } = freshLease();
+  const owned = await db
+    .prepare(
+      `UPDATE billing_gateway_commands
+          SET lease_until = ?2, updated_at = ?3
+        WHERE command_id = ?1 AND lease_token = ?4 AND status = 'pending' AND lease_until >= ?3`,
+    )
+    .bind(commandId, sendLease, sendIso, leaseToken)
+    .run();
+  if (owned.meta.changes === 0) return inProgress();
 
   // The ORIGINAL persisted command is what every send uses, so a retry after a
   // quota or catalog change cannot move the pinned terms under the same id.
