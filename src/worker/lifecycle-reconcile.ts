@@ -1038,6 +1038,12 @@ async function discoverUncertainPublication(
 ): Promise<void> {
   const scope = row.payload.scope;
   if (!canSpend(budget, now(), DISCOVERY_REQUESTS, true)) return;
+  // A3: only a send that was ALREADY AUTHORIZED may claim a new comment id as
+  // its own create. `action='sending'` + `action_success='republished'` is the
+  // durable mark `authorizePublicationRepublish` leaves (a refund clears both);
+  // a merely certified/expired row has neither. Read from the selector
+  // snapshot: the claim below legitimately moves the action to `discovering`.
+  const sendWasAuthorized = row.action === "sending" && row.actionSuccess === "republished";
   const claim = await claimPublicationRecovery(db, { publicationId: row.id, holder: HOLDER, nowMs: now() });
   if (claim === null) return;
   const lease = claim.lease;
@@ -1054,11 +1060,15 @@ async function discoverUncertainPublication(
     return;
   }
   row = current;
-  // A certificate that authorized a CREATE lets discovery adopt the comment
-  // that create left behind when its response was lost (the certified-absent
-  // target was replaced by a new comment id). Without such a certificate a
-  // different id stays a target mismatch.
+  // A certificate that ALREADY AUTHORIZED a create lets discovery adopt the
+  // comment that create left behind when its response was lost (the
+  // certified-absent target was replaced by a new comment id). A merely
+  // certified (`ready-to-send`), expired or never-authorized row may not claim
+  // a new id: `action='sending'` + `action_success='republished'` is the
+  // durable mark authorization leaves, and a refund clears both.
   const absence = await readPublicationAbsence(db, row.id);
+  const createAuthorized =
+    sendWasAuthorized && absence !== null && authorizedDispatchOperation(absence) === "create";
   let observation: PublicationObservation;
   try {
     observation = await resolved.reviewer.observePublication({
@@ -1075,7 +1085,7 @@ async function discoverUncertainPublication(
       body: row.payload.body,
       bodySha256: row.payload.bodySha256,
       deadlineMs: budget.deadline,
-      ...(absence === null || authorizedDispatchOperation(absence) !== "create" ? {} : { authorizedCreate: true }),
+      ...(createAuthorized ? { authorizedCreate: true } : {}),
     });
   } catch (error) {
     // A read failure proves nothing about the remote effect: stay unconfirmed.
@@ -1200,6 +1210,7 @@ async function absenceCertificateOf(
       row.id, evidence.scope.owner, evidence.scope.repo, evidence.scope.prNumber,
       evidence.observedAtMs, evidence.pagesRead, evidence.commentsRead,
       evidence.headSha, evidence.bodySha256, dispatch.state,
+      evidence.target.state, evidence.target.bodySha256,
       evidence.exactCandidateIds, evidence.conflicts,
     ]),
   );
@@ -1235,6 +1246,9 @@ async function absenceCertificateOf(
         : evidence.target.state === "previous-round"
           ? "expected-previous-target"
           : "present-other",
+    // The certified target CONTENT: the dispatch re-verifies it, so a
+    // same-round in-place rewrite cannot be overwritten by this certificate.
+    targetBodySha256: evidence.target.bodySha256 ?? null,
     candidates: {
       exact: evidence.exactCandidateIds.length,
       samePublicationId: conflictCount(["same-publication-id"]),
@@ -1323,6 +1337,7 @@ async function republishStoredPayload(
     authorizedDispatch: {
       operation: authorizedDispatchOperation(certificate),
       evidenceDigest: certificate.evidenceDigest,
+      targetBodySha256: certificate.targetBodySha256,
     },
   };
   let commentId: number;

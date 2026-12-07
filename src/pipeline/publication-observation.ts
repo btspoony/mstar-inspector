@@ -104,6 +104,10 @@ export type PublicationConflictReason =
 export type PublicationTargetEvidence = {
   commentId: number | null;
   state: "exact" | "previous-round" | "missing" | "changed" | "not-applicable" | "unobserved";
+  /** SHA-256 of the target body as OBSERVED (null when unread/absent). The
+   *  certificate binds it, so a dispatch can prove the target did not change
+   *  in place between certification and send. */
+  bodySha256: string | null;
 };
 
 export type PublicationObservationEvidence = {
@@ -307,6 +311,7 @@ export async function observePublication(
     target: {
       commentId: identity.targetCommentId,
       state: identity.targetCommentId === null ? "not-applicable" : "unobserved",
+      bodySha256: null,
     },
     exactCandidateIds: [],
     exactCandidateProvenance: null,
@@ -449,9 +454,11 @@ export async function observePublication(
 
   const targetId = identity.targetCommentId;
   let targetDrift = false;
+  let targetComment: ObservedIssueComment | undefined;
   if (targetId !== null) {
     const seenTarget = comments.find((comment) => usableCommentId(comment.id) === targetId);
     if (seenTarget !== undefined) {
+      targetComment = seenTarget;
       if (unreadableComment(seenTarget, identity.kind)) {
         unreadable = true;
       } else {
@@ -488,6 +495,7 @@ export async function observePublication(
         } else if (unreadableComment(read.comment, identity.kind)) {
           unreadable = true;
         } else {
+          targetComment = read.comment;
           const facts = candidateFacts(read.comment, identity);
           if (facts.exact) {
             evidence.target.state = "exact";
@@ -512,6 +520,11 @@ export async function observePublication(
       // a certificate authorized a CREATE for it (the certified-absent target
       // was replaced by the new comment). Otherwise the target moved: conflict.
       evidence.conflicts.push({ commentId: [...exactIds][0]!, reason: "target-mismatch" });
+    }
+    // Bind the target's CONTENT as observed: a same-round in-place rewrite
+    // between certification and dispatch must break the certificate's equality.
+    if (targetComment !== undefined && typeof targetComment.body === "string") {
+      evidence.target.bodySha256 = await publicationBodySha256(targetComment.body);
     }
   }
 
