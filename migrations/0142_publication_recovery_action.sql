@@ -48,6 +48,11 @@ ALTER TABLE review_publications
 ALTER TABLE review_publications
   ADD COLUMN action_evidence_ms INTEGER NULL;
 
+-- The pending terminal success that the apply completion lands atomically.
+ALTER TABLE review_publications
+  ADD COLUMN action_success TEXT NULL
+  CHECK (action_success IS NULL OR action_success IN ('adopted','republished'));
+
 ALTER TABLE review_publications
   ADD COLUMN dispatch_state TEXT NOT NULL DEFAULT 'unknown'
   CHECK (dispatch_state IN ('unknown','zero-dispatch','completed','timeout','possibly-sent'));
@@ -80,8 +85,9 @@ CREATE TABLE review_publication_trigger_actions (
   publication_id TEXT NOT NULL REFERENCES review_publications(id),
   trigger_id TEXT NOT NULL, actor TEXT,
   prior_evidence TEXT, prior_recovery_state TEXT NOT NULL, prior_action TEXT NOT NULL,
+  prior_reason TEXT,
   action_generation INTEGER NOT NULL,
   outcome TEXT NOT NULL CHECK(outcome IN ('armed','coalesced','deferred','refused')),
-  reason TEXT, created_ms INTEGER NOT NULL,
+  reason TEXT, next_ms INTEGER, created_ms INTEGER NOT NULL,
   UNIQUE(publication_id,trigger_id)
 );

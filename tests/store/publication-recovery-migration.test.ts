@@ -139,8 +139,8 @@ describe("0142 publication recovery action migration", () => {
     expect(
       db.raw
         .prepare(
-          `SELECT publication_evidence, recovery_action, action_generation, dispatch_state,
-                  trigger_attempts, trigger_last_started_ms, trigger_next_ms
+          `SELECT publication_evidence, recovery_action, action_generation, action_success,
+                  dispatch_state, trigger_attempts, trigger_last_started_ms, trigger_next_ms
              FROM review_publications WHERE id = 'pub-new'`,
         )
         .get(),
@@ -148,6 +148,7 @@ describe("0142 publication recovery action migration", () => {
       publication_evidence: null,
       recovery_action: "idle",
       action_generation: 0,
+      action_success: null,
       dispatch_state: "unknown",
       trigger_attempts: 0,
       trigger_last_started_ms: null,
@@ -162,6 +163,9 @@ describe("0142 publication recovery action migration", () => {
     ).toThrow();
     expect(() =>
       db.raw.prepare("UPDATE review_publications SET dispatch_state = 'maybe' WHERE id = 'pub-new'").run(),
+    ).toThrow();
+    expect(() =>
+      db.raw.prepare("UPDATE review_publications SET action_success = 'failed' WHERE id = 'pub-new'").run(),
     ).toThrow();
   });
 
@@ -181,8 +185,9 @@ describe("0142 publication recovery action migration", () => {
     const insert = db.raw.prepare(
       `INSERT INTO review_publication_trigger_actions
          (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
-          prior_action, action_generation, outcome, reason, created_ms)
-       VALUES (?, 'pub-new', ?, 'user-1', 'unconfirmable', 'local-error', 'blocked', 3, ?, 'cooldown', 5000)`,
+          prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+       VALUES (?, 'pub-new', ?, 'user-1', 'unconfirmable', 'local-error', 'blocked',
+               'ambiguous evidence', 3, ?, 'cooldown', 65000, 5000)`,
     );
     insert.run("audit-1", "trigger-1", "armed");
     expect(() => insert.run("audit-2", "trigger-1", "coalesced")).toThrow();
@@ -211,7 +216,7 @@ describe("0142 publication recovery action migration", () => {
       db.raw
         .prepare(
           `SELECT publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
-                  prior_action, action_generation, outcome, reason, created_ms
+                  prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms
              FROM review_publication_trigger_actions`,
         )
         .all(),
@@ -223,9 +228,11 @@ describe("0142 publication recovery action migration", () => {
         prior_evidence: "unconfirmable",
         prior_recovery_state: "local-error",
         prior_action: "blocked",
+        prior_reason: "ambiguous evidence",
         action_generation: 3,
         outcome: "armed",
         reason: "cooldown",
+        next_ms: 65000,
         created_ms: 5000,
       },
     ]);

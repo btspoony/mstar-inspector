@@ -80,6 +80,7 @@ export type ReviewPublicationRow = {
   action_evidence_json: string | null;
   action_evidence_digest: string | null;
   action_evidence_ms: number | null;
+  action_success: string | null;
   dispatch_state: string;
   dispatch_evidence_json: string | null;
   trigger_attempts: number;
