@@ -12,6 +12,7 @@ import { RecoveryBudgetRefused, isBudgetRefusal } from "../contracts/recovery-bu
 import {
   applyPublishedLifecycle,
   authorizePublicationRepublish,
+  authorizedDispatchOperation,
   PHASE_PREPARED_DISPATCH_EVIDENCE,
   captureLineComments,
   claimDegradedTarget,
@@ -39,6 +40,7 @@ import {
   resetLineDiscoveryFailures,
   publicationDispatchFact,
   readPublication,
+  readPublicationAbsence,
   recordPublicationAbsence,
   recordPublicationProof,
   refundRepublishAuthorization,
@@ -58,7 +60,7 @@ import {
 } from "../store/finding-lifecycle";
 import type { PublicationObservation, PublicationObservationEvidence } from "../pipeline/publication-observation";
 import { createSecretbox } from "../dashboard/secretbox";
-import { createReviewCommenter, dispatchFactOfSendFailure, PreparedSendRejected, PublicationAuthorityUnavailable, PublicationDeadlineSpent, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
+import { createReviewCommenter, dispatchFactOfSendFailure, PreparedSendRejected, PublicationAuthorityUnavailable, PublicationDeadlineSpent, PublicationDispatchDrift, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
 import { sha256Hex } from "../pipeline/review-threads";
 import { settlementStatementIfDischarged } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
@@ -1052,6 +1054,11 @@ async function discoverUncertainPublication(
     return;
   }
   row = current;
+  // A certificate that authorized a CREATE lets discovery adopt the comment
+  // that create left behind when its response was lost (the certified-absent
+  // target was replaced by a new comment id). Without such a certificate a
+  // different id stays a target mismatch.
+  const absence = await readPublicationAbsence(db, row.id);
   let observation: PublicationObservation;
   try {
     observation = await resolved.reviewer.observePublication({
@@ -1068,6 +1075,7 @@ async function discoverUncertainPublication(
       body: row.payload.body,
       bodySha256: row.payload.bodySha256,
       deadlineMs: budget.deadline,
+      ...(absence === null || authorizedDispatchOperation(absence) !== "create" ? {} : { authorizedCreate: true }),
     });
   } catch (error) {
     // A read failure proves nothing about the remote effect: stay unconfirmed.
@@ -1266,11 +1274,12 @@ async function republishStoredPayload(
 ): Promise<void> {
   if (resolved.paused) return;
   if (!canSpend(budget, now(), SEND_REQUESTS, true)) return;
-  // The certificate digest is the authorization token; without one there is
-  // nothing to authorize.
+  // The certificate is the authorization token AND the operation binding:
+  // without one there is nothing to authorize, and with one the send may only
+  // perform the create/update it certified (recovery §5 step 6).
   const current = await readPublication(db, row.id);
   if (current === null || current.action !== "ready-to-send") return;
-  const certificate = await readAbsenceDigest(db, current.id);
+  const certificate = await readPublicationAbsence(db, current.id);
   if (certificate === null) return;
   // Either this holder still owns the discovery claim that produced the
   // certificate, or a later pass takes the row under a fresh epoch. The
@@ -1287,7 +1296,7 @@ async function republishStoredPayload(
     }
     return;
   }
-  const authorized = await authorizePublicationRepublish(db, current.id, lease, certificate, now());
+  const authorized = await authorizePublicationRepublish(db, current.id, lease, certificate.evidenceDigest, now());
   if (authorized === null) {
     // Evidence, generation or lease moved: refuse, never send.
     summary.errors += 1;
@@ -1309,6 +1318,12 @@ async function republishStoredPayload(
     journalClaim: lease,
     githubAppId: resolved.githubAppId,
     appLogin: resolved.botLogin,
+    // The ONE operation this certificate authorizes; the sender re-verifies
+    // the head and target shape at dispatch and refuses to swap it.
+    authorizedDispatch: {
+      operation: authorizedDispatchOperation(certificate),
+      evidenceDigest: certificate.evidenceDigest,
+    },
   };
   let commentId: number;
   try {
@@ -1320,6 +1335,25 @@ async function republishStoredPayload(
       commentId = sent.commentId;
     }
   } catch (error) {
+    if (error instanceof PublicationDispatchDrift) {
+      // The certified remote state moved (head, target or operation). Nothing
+      // was written by this send, and the certificate may not authorize a
+      // different operation: drop it and let discovery re-observe.
+      const fact = error.dispatched
+        ? dispatchFactOfSendFailure(error)
+        : { state: "zero-dispatch" as const, evidence: error.message };
+      await refundRepublishAuthorization(db, current.id, lease, error.message, now(), {
+        rediscover: true,
+        dispatch: fact,
+      });
+      summary.errors += 1;
+      log.warn(
+        { event: "ops_lifecycle_republish_drift", detail: `publication=${current.id}: ${error.message}` },
+        "certified dispatch state moved — certificate dropped, rediscovery required",
+      );
+      emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "discovery_deferred", "certificate-drift");
+      return;
+    }
     if (error instanceof PublicationDeadlineSpent || error instanceof PublicationAuthorityUnavailable) {
       // A typed zero-dispatch stop: no request left the Worker. Refund and
       // return to a fenced recoverable state, never `unknown`.
@@ -1413,15 +1447,6 @@ async function recordDispatchFact(
   nowMs: number,
 ): Promise<void> {
   await settlePublicationDispatch(db, row.id, lease, fact, nowMs);
-}
-
-/** The stored certificate digest, or null when this row carries none. */
-async function readAbsenceDigest(db: D1Like, publicationId: string): Promise<string | null> {
-  const row = await db
-    .prepare(`SELECT action_evidence_digest FROM review_publications WHERE id = ?`)
-    .bind(publicationId)
-    .first<{ action_evidence_digest: string | null }>();
-  return row?.action_evidence_digest ?? null;
 }
 
 async function settleFailedPublicationAttempt(

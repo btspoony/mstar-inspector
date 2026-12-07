@@ -25,6 +25,7 @@ import {
   postPreparedReviewWithOctokit,
   PublicationAuthorityUnavailable,
   PublicationDeadlineSpent,
+  PublicationDispatchDrift,
   deleteDegradedCommentWithOctokit,
   REVIEW_BODY_LIMIT,
   SUMMARY_MD_LIMIT,
@@ -36,6 +37,7 @@ import {
   type PostOctokit,
 } from "../../src/pipeline/comment";
 import { FINDING_BODY_MAX, type ReviewFinding, type ReviewOutput } from "../../src/review/schema";
+import type { D1Like } from "../../src/store/types";
 import { testAppPem } from "../helpers/rsa-key";
 import { sha256Hex } from "../../src/pipeline/review-threads";
 
@@ -1835,6 +1837,221 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
     expect(createReview).not.toHaveBeenCalled();
     expect(calls.createParams).toBeDefined();
     expect(String(calls.createParams!.body)).toContain("Deep three-stage parent-session review.");
+  });
+});
+
+describe("certified recovery dispatch (QC2-01/QC2-02: one certified operation)", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const publicationId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const marker = buildPublicationMarker({ publicationId, headSha: sha, kind: "review" });
+  const body = buildPreparedReviewBody({
+    output: {
+      schema: "mstar.review/v1",
+      verdict: "blocked",
+      summary_md: "One must-fix blocks the merge.",
+      findings: [],
+    },
+    omittedFindings: 0,
+    round: 3,
+    headSha: sha,
+    publicationMarker: marker,
+  });
+  const previousRound = {
+    id: 7,
+    body: "<!-- mstar-inspector:review:v1 round=2 -->\nRound 2",
+    user: { type: "Bot", login: "acme-inspector[bot]" },
+  };
+  const sendInput = {
+    installationId: 1,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 42,
+    headSha: sha,
+    round: 3,
+    targetCommentId: 7,
+    body,
+    publicationId,
+    githubAppId: 1001,
+    appLogin: "acme-inspector[bot]",
+  };
+  const updateCertificate = { operation: "update" as const, evidenceDigest: "d".repeat(64) };
+  const createCertificate = { operation: "create" as const, evidenceDigest: "e".repeat(64) };
+
+  type MockComment = {
+    id: number;
+    body?: string | null;
+    user?: { type?: string; login?: string } | null;
+    performed_via_github_app?: { id?: number } | null;
+  };
+
+  function certifiedOctok(options: {
+    comments: MockComment[];
+    updateError?: unknown;
+    head?: string | null;
+    withHead?: boolean;
+  }) {
+    const calls: {
+      update?: Record<string, unknown>;
+      create?: Record<string, unknown>;
+      headReads: number;
+    } = { headReads: 0 };
+    const octokit: PostOctokit = {
+      paginate: mock(async () => options.comments),
+      rest: {
+        issues: {
+          listComments: mock(async () => {
+            throw new Error("unexpected: listComments is driven through paginate");
+          }),
+          updateComment: mock(async (params: Record<string, unknown>) => {
+            calls.update = params;
+            if (options.updateError !== undefined) throw options.updateError;
+            return {};
+          }),
+          createComment: mock(async (params: Record<string, unknown>) => {
+            calls.create = params;
+            return { data: { id: 501 } };
+          }),
+        },
+        ...(options.withHead === false
+          ? {}
+          : {
+              pulls: {
+                get: mock(async () => {
+                  calls.headReads += 1;
+                  return { data: { head: { sha: options.head === undefined ? sha : options.head } } };
+                }),
+              },
+            }),
+      },
+    };
+    return { calls, octokit };
+  }
+
+  async function refusal(promise: Promise<unknown>): Promise<unknown> {
+    return promise.then(
+      (value) => value,
+      (error: unknown) => error,
+    );
+  }
+
+  test("a certified update whose target vanished refuses — never a create", async () => {
+    const { calls, octokit } = certifiedOctok({ comments: [] });
+    const failure = await refusal(
+      postPreparedReviewWithOctokit(octokit, { ...sendInput, authorizedDispatch: updateCertificate }),
+    );
+    expect(failure).toBeInstanceOf(PublicationDispatchDrift);
+    expect((failure as PublicationDispatchDrift).dispatched).toBe(false);
+    expect(calls.update).toBeUndefined();
+    expect(calls.create).toBeUndefined();
+  });
+
+  test("a certified update refused 403/404 refuses — never a create fallback", async () => {
+    for (const status of [404, 403]) {
+      const { calls, octokit } = certifiedOctok({
+        comments: [previousRound],
+        updateError: Object.assign(new Error("refused"), { status }),
+      });
+      const failure = await refusal(
+        postPreparedReviewWithOctokit(octokit, { ...sendInput, authorizedDispatch: updateCertificate }),
+      );
+      expect(failure).toBeInstanceOf(PublicationDispatchDrift);
+      // The request DID reach the provider and was refused: a completed exchange.
+      expect((failure as PublicationDispatchDrift).dispatched).toBe(true);
+      expect(calls.update).toMatchObject({ comment_id: 7 });
+      expect(calls.create).toBeUndefined();
+    }
+  });
+
+  test("a certified send re-reads the head and refuses on a moved or unreadable head", async () => {
+    const moved = certifiedOctok({ comments: [previousRound], head: "f".repeat(40) });
+    const failure = await refusal(
+      postPreparedReviewWithOctokit(moved.octokit, { ...sendInput, authorizedDispatch: updateCertificate }),
+    );
+    expect(failure).toBeInstanceOf(PublicationDispatchDrift);
+    expect(moved.calls.headReads).toBe(1);
+    expect(moved.calls.update).toBeUndefined();
+    expect(moved.calls.create).toBeUndefined();
+
+    const unreadable = certifiedOctok({ comments: [previousRound], withHead: false });
+    const unreadableFailure = await refusal(
+      postPreparedReviewWithOctokit(unreadable.octokit, { ...sendInput, authorizedDispatch: updateCertificate }),
+    );
+    expect(unreadableFailure).toBeInstanceOf(PublicationDispatchDrift);
+    expect(unreadable.calls.update).toBeUndefined();
+    expect(unreadable.calls.create).toBeUndefined();
+  });
+
+  test("a certified create whose target reappeared refuses — never an update", async () => {
+    const { calls, octokit } = certifiedOctok({ comments: [previousRound] });
+    const failure = await refusal(
+      postPreparedReviewWithOctokit(octokit, { ...sendInput, authorizedDispatch: createCertificate }),
+    );
+    expect(failure).toBeInstanceOf(PublicationDispatchDrift);
+    expect(calls.update).toBeUndefined();
+    expect(calls.create).toBeUndefined();
+  });
+
+  test("a certified create adopts the exact body found at the target instead of writing", async () => {
+    const { calls, octokit } = certifiedOctok({
+      comments: [{ id: 7, body, user: { type: "Bot", login: "acme-inspector[bot]" } }],
+    });
+    await expect(
+      postPreparedReviewWithOctokit(octokit, { ...sendInput, authorizedDispatch: createCertificate }),
+    ).resolves.toEqual({ commentId: 7 });
+    expect(calls.update).toBeUndefined();
+    expect(calls.create).toBeUndefined();
+  });
+
+  test("degraded: a certified update never creates when its target is gone", async () => {
+    const { calls, octokit } = certifiedOctok({ comments: [] });
+    const failure = await refusal(
+      postPreparedDegradedWithOctokit(octokit, {
+        appId: "11111111-2222-3333-4444-555555555555",
+        installationId: 1,
+        owner: "acme",
+        repo: "widgets",
+        prNumber: 42,
+        headSha: sha,
+        round: 2,
+        targetCommentId: 7,
+        body: "<!-- mstar-inspector:review-degraded:v1 round=2 -->\nDegraded",
+        publicationId: "pub-degraded",
+        authorizedDispatch: updateCertificate,
+      }),
+    );
+    expect(failure).toBeInstanceOf(PublicationDispatchDrift);
+    expect(calls.create).toBeUndefined();
+    expect(calls.update).toBeUndefined();
+  });
+
+  test("the dispatch fence re-checks the live certificate, not only the lease", async () => {
+    const claim = { holder: "recovery", epoch: 3, untilMs: 10_000 };
+    const guardRow = {
+      holder: "recovery",
+      lease_epoch: 3,
+      lease_until_ms: 10_000,
+      // A refund/drift moved the action after authorization: the certificate no
+      // longer authorizes this send even though the lease is still live.
+      recovery_action: "ready-to-send",
+      action_evidence_digest: updateCertificate.evidenceDigest,
+    };
+    const db = {
+      prepare: () => ({ bind: () => ({ first: async () => guardRow }) }),
+    } as unknown as D1Like;
+    const { calls, octokit } = certifiedOctok({ comments: [previousRound] });
+    const failure = await refusal(
+      postPreparedReviewWithOctokit(octokit, { ...sendInput, authorizedDispatch: updateCertificate }, {
+        kind: "journal",
+        db,
+        nowMs: () => 1_000,
+        publicationId,
+        claim,
+        evidenceDigest: updateCertificate.evidenceDigest,
+      }),
+    );
+    expect(failure).toBeInstanceOf(PublicationAuthorityUnavailable);
+    expect(calls.update).toBeUndefined();
+    expect(calls.create).toBeUndefined();
   });
 });
 

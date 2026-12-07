@@ -69,6 +69,12 @@ export type PublicationObservationIdentity = {
   body: string;
   /** SHA-256 of `body`, as staged. */
   bodySha256: string;
+  /**
+   * A certificate authorized a CREATE for this publication (its target was
+   * proven absent). Its unique exact body at a NEW comment id is then the
+   * authorized publication, not a target mismatch — the lost-response case.
+   */
+  authorizedCreate?: boolean;
 };
 
 export type PublicationObservationOptions = {
@@ -501,7 +507,10 @@ export async function observePublication(
       // may be called missing; without one, absence is unproven.
       evidence.target.state = "unobserved";
     }
-    if (exactIds.size === 1 && !exactIds.has(targetId)) {
+    if (exactIds.size === 1 && !exactIds.has(targetId) && identity.authorizedCreate !== true) {
+      // A different id carrying this exact publication is only adoptable when
+      // a certificate authorized a CREATE for it (the certified-absent target
+      // was replaced by the new comment). Otherwise the target moved: conflict.
       evidence.conflicts.push({ commentId: [...exactIds][0]!, reason: "target-mismatch" });
     }
   }

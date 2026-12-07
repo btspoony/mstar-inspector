@@ -831,11 +831,21 @@ export async function recordPublicationProof(
 /**
  * Record an authoritative absence certificate on the DISCOVERED generation
  * (§4.2, §5 step 4). This moves the action to `ready-to-send` and persists the
- * evidence digest/observation; it does NOT grant a send right, and it never
- * changes the phase. Refused for an unquiescent/incomplete/ambiguous
- * certificate, a row whose payload identity differs, a stale holder/epoch, a
- * non-`discovering` action, or a row that already carries proof (proof is
- * never undone by an observation).
+ * evidence digest/observation; it does NOT grant a send right.
+ *
+ * A `prepared` row moves to `unknown` in the same write, and the durable
+ * dispatch fact that proved its quiescence is persisted alongside. That is the
+ * rollback gate: a binary that predates the action columns sends every
+ * `prepared` row as a first send and ignores `recovery_action`, while
+ * `unknown` is discovery-only there — so a certificate written before a
+ * restart, rollback or mixed deployment can never be first-sent by the old
+ * writer. `unknown` is not a lie about this row: the certificate itself says
+ * the prior dispatch was proven quiescent.
+ *
+ * Refused for an unquiescent/incomplete/ambiguous certificate, a row whose
+ * payload identity differs, a stale holder/epoch, a non-`discovering` action,
+ * or a row that already carries proof (proof is never undone by an
+ * observation).
  */
 export async function recordPublicationAbsence(
   db: D1Like,
@@ -873,6 +883,7 @@ export async function recordPublicationAbsence(
     .prepare(
       `UPDATE review_publications
           SET recovery_action = 'ready-to-send', publication_evidence = 'confirmed-absent',
+              phase = CASE WHEN phase = 'prepared' THEN 'unknown' ELSE phase END,
               action_evidence_json = ?, action_evidence_digest = ?, action_evidence_ms = ?,
               action_success = NULL,
               dispatch_state = ?, dispatch_evidence_json = ?, action_reason = NULL, updated_ms = ?
@@ -891,6 +902,46 @@ export async function recordPublicationAbsence(
     )
     .run();
   return result.meta.changes === 1;
+}
+
+/**
+ * The row's stored absence certificate, or null when it carries none. The
+ * certificate is the recovery send's authority: it binds the head, target and
+ * the ONE remote operation (`authorizedDispatchOperation`) that may follow, and
+ * its digest is what `authorizePublicationRepublish` grants the send from.
+ */
+export async function readPublicationAbsence(
+  db: D1Like,
+  publicationId: string,
+): Promise<PublicationAbsenceEvidence | null> {
+  const row = await db
+    .prepare(`SELECT action_evidence_json FROM review_publications WHERE id = ?`)
+    .bind(publicationId)
+    .first<{ action_evidence_json: string | null }>();
+  const raw = row?.action_evidence_json;
+  if (raw === null || raw === undefined) return null;
+  try {
+    const parsed = JSON.parse(raw) as PublicationAbsenceEvidence;
+    if (typeof parsed !== "object" || parsed === null) return null;
+    if (parsed.publicationId !== publicationId) return null;
+    if (typeof parsed.evidenceDigest !== "string" || parsed.evidenceDigest.length === 0) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The ONE remote operation a certificate authorizes (§5 step 4). A create is
+ * authorized only when the certificate proved the target absent; every other
+ * authoritative target shape is the update's verified previous round. The
+ * recovery sender may never change this operation — a dispatch that finds
+ * different state belongs back in discovery.
+ */
+export function authorizedDispatchOperation(
+  evidence: Pick<PublicationAbsenceEvidence, "targetObservation">,
+): "create" | "update" {
+  return evidence.targetObservation === "absent" ? "create" : "update";
 }
 
 /**
@@ -1022,7 +1073,7 @@ export async function claimPublicationRepublish(
 }
 
 /**
- * Refund an authorized-but-never-dispatched republish (§5 step 5): a typed
+ * Refund an authorized-but-never-successful republish (§5 step 5). A typed
  * zero-dispatch refusal proves the send never left the Worker, so the attempt
  * is returned, the terminal candidate cleared, the row made due again, and the
  * action returns to `ready-to-send` — a FENCED recoverable state that neither
@@ -1031,6 +1082,12 @@ export async function claimPublicationRepublish(
  * the certificate's quiescence requirement stays truthful; the phase is left
  * exactly as authorization left it (`sending`/`unknown`/`prepared`), which the
  * ordinary first-send reader never sends.
+ *
+ * `rediscover` refunds a send that found state the certificate no longer
+ * describes (head moved, target appeared/vanished, 403/404 on the update).
+ * The certificate is DROPPED and the action returns to `discovering`, because
+ * re-using it would authorize the same operation against changed state: the
+ * next send must be re-certified by a fresh observation.
  */
 export async function refundRepublishAuthorization(
   db: D1Like,
@@ -1038,13 +1095,18 @@ export async function refundRepublishAuthorization(
   lease: Lease,
   reason: string,
   nowMs: number,
+  options: { rediscover?: boolean; dispatch?: { state: PublicationDispatchState; evidence: string } } = {},
 ): Promise<boolean> {
+  const rediscover = options.rediscover === true;
+  const cleared = rediscover
+    ? ", action_evidence_json = NULL, action_evidence_digest = NULL, action_evidence_ms = NULL"
+    : "";
   const result = await db
     .prepare(
       `UPDATE review_publications
-          SET recovery_action = 'ready-to-send', action_success = NULL,
+          SET recovery_action = '${rediscover ? "discovering" : "ready-to-send"}', action_success = NULL${cleared},
               attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-              dispatch_state = 'zero-dispatch', dispatch_evidence_json = ?,
+              dispatch_state = ?, dispatch_evidence_json = ?,
               action_reason = ?, action_ms = ?, last_error = ?,
               next_attempt_ms = ?, holder = NULL, lease_until_ms = NULL, updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ?
@@ -1053,7 +1115,9 @@ export async function refundRepublishAuthorization(
           AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
     )
     .bind(
-      recoveryReason(reason), recoveryReason(reason), nowMs, recoveryReason(reason),
+      options.dispatch?.state ?? "zero-dispatch",
+      options.dispatch?.evidence ?? recoveryReason(reason),
+      recoveryReason(reason), nowMs, recoveryReason(reason),
       nowMs, nowMs, publicationId, lease.holder, lease.epoch, nowMs,
     )
     .run();
@@ -1660,14 +1724,28 @@ export async function listResolutionRecovery(
  * Operator-only, row-scoped retry (spec §7.11.1): exactly ONE work ID with
  * the matching complete scope and no live lease; resets attempts/due/error
  * state while retaining payload, proof, remote IDs, the verified snapshot
- * and the lease epochs. Publication phase is retained (a definitively
- * failed send is not re-sent by recovery); a needs-recheck / abandoned /
- * resolved association is NOT resurrectable — that would waive the
- * ownership/HEAD/conversation gates.
+ * and the lease epochs. A definitively failed send is not re-sent by
+ * recovery; a needs-recheck / abandoned / resolved association is NOT
+ * resurrectable — that would waive the ownership/HEAD/conversation gates.
+ *
+ * A publication retry is an AUDITED reactivation: it is refused without an
+ * operator actor and reason, and only a parked (`blocked`) or never-started
+ * (`idle`) action moves — back to `discovering`, under a new action
+ * generation, with the trigger budget released so the restored row is
+ * selectable and claimable again. Terminal phases, a suspended pair and a
+ * live lease are refused. Phase is retained: a prepared row is a legitimate
+ * first send, a possibly-sent row is rediscovered, never resent.
  */
 export async function retryLifecycleWork(
   db: D1Like,
-  input: { scope: Scope; publicationId?: string; associationId?: string; nowMs: number },
+  input: {
+    scope: Scope;
+    publicationId?: string;
+    associationId?: string;
+    nowMs: number;
+    /** Required for a publication retry: the operator and the written reason. */
+    operator?: { actor: string; reason: string };
+  },
 ): Promise<boolean> {
   const hasPublication = input.publicationId !== undefined;
   const hasAssociation = input.associationId !== undefined;
@@ -1678,15 +1756,75 @@ export async function retryLifecycleWork(
   const freeLease = "(lease_until_ms IS NULL OR lease_until_ms <= ?)";
 
   if (hasPublication) {
-    const result = await db
+    const actor = input.operator?.actor.trim() ?? "";
+    const reason = input.operator?.reason.trim() ?? "";
+    // No actor/reason, no reactivation: an unaudited operator reset would be
+    // indistinguishable from an automatic recovery claim.
+    if (actor.length === 0 || reason.length === 0) return false;
+    const publicationId = input.publicationId!;
+    const current = await db
+      .prepare(
+        `SELECT recovery_state, recovery_action, action_reason, action_generation,
+                publication_evidence, proof_json
+           FROM review_publications
+          WHERE id = ? AND ${scopeGuard} AND ${freeLease}
+            AND phase IN ('prepared','sending','unknown','confirmed')`,
+      )
+      .bind(publicationId, ...scopeBinds, input.nowMs)
+      .first<{
+        recovery_state: string;
+        recovery_action: string;
+        action_reason: string | null;
+        action_generation: number;
+        publication_evidence: string | null;
+        proof_json: string | null;
+      }>();
+    // A missing, terminal, suspended or live-leased row has nothing to resume.
+    if (current === null || current.recovery_state === "suspended") return false;
+    if (current.recovery_action !== "blocked" && current.recovery_action !== "idle") return false;
+    const expectedGeneration = current.action_generation + 1;
+    const auditId = crypto.randomUUID();
+    const update = db
       .prepare(
         `UPDATE review_publications
-         SET attempts = 0, next_attempt_ms = NULL, last_error = NULL, recovery_state = 'pending', updated_ms = ?
-         WHERE id = ? AND ${scopeGuard} AND ${freeLease}`,
+            SET attempts = 0, next_attempt_ms = NULL, last_error = NULL,
+                recovery_state = 'pending',
+                recovery_action = CASE WHEN recovery_action = 'blocked' THEN 'discovering' ELSE recovery_action END,
+                action_success = CASE WHEN recovery_action = 'blocked' THEN NULL ELSE action_success END,
+                action_generation = action_generation + 1,
+                action_reason = ?, action_ms = ?,
+                trigger_action_armed = 0,
+                updated_ms = ?
+          WHERE id = ? AND ${scopeGuard} AND ${freeLease}
+            AND phase IN ('prepared','sending','unknown','confirmed')
+            AND recovery_state IN ('pending','local-error')
+            AND recovery_action IN ('blocked','idle')
+            AND action_generation = ?
+          RETURNING action_generation`,
       )
-      .bind(input.nowMs, input.publicationId!, ...scopeBinds, input.nowMs)
-      .run();
-    return result.meta.changes > 0;
+      .bind(reason, input.nowMs, input.nowMs, publicationId, ...scopeBinds, input.nowMs, current.action_generation);
+    // The audit is append-only and conditioned on THIS transition's stamp, so
+    // a concurrent claim writes neither the state nor a false audit row.
+    const audit = db
+      .prepare(
+        `INSERT INTO review_publication_trigger_actions
+           (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+            prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, action_generation, 'armed', ?, NULL, ?
+           FROM review_publications
+          WHERE id = ? AND recovery_state = 'pending' AND action_generation = ?
+            AND action_reason = ? AND updated_ms = ?
+         ON CONFLICT(publication_id, trigger_id) DO NOTHING`,
+      )
+      .bind(
+        auditId, publicationId, `operator-retry:${actor}:${input.nowMs}`, actor,
+        publicationEvidenceOf(current), current.recovery_state, current.recovery_action,
+        current.action_reason, reason, input.nowMs,
+        publicationId, expectedGeneration, reason, input.nowMs,
+      );
+    const [updated] = await db.batch([update, audit]);
+    const written = updated?.results[0] as { action_generation?: number } | undefined;
+    return written?.action_generation === expectedGeneration;
   }
 
   const result = await db

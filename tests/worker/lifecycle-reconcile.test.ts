@@ -53,7 +53,12 @@ import {
 import type { UpsertPlan } from "../../src/pipeline/comment";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import type { ScheduledEnv } from "../../src/worker/env";
-import { createReviewCommenter, PreparedSendRejected, PublicationAuthorityUnavailable } from "../../src/pipeline/comment";
+import {
+  createReviewCommenter,
+  PreparedSendRejected,
+  PublicationAuthorityUnavailable,
+  PublicationDispatchDrift,
+} from "../../src/pipeline/comment";
 import { syncSplitPair, createMigratedTestD1, seedTarget, type TestD1, syncReviewBotColumn } from "../store/helpers";
 import { readAttemptHandoff, reserveAttemptHandoff } from "../../src/store/review-route-store";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
@@ -4017,6 +4022,8 @@ describe("an update whose target still shows the verified previous round (L2)", 
 
     expect(sends).toHaveLength(1);
     expect(sends[0]).toMatchObject({ publicationId: "pub-1", targetCommentId: 7, round: 2, body: "degraded round 2" });
+    // The send is bound to the certified operation, never a fresh choice.
+    expect(sends[0]!.authorizedDispatch).toMatchObject({ operation: "update" });
     expect(summary.applied).toBe(1);
     const row = db.raw
       .query(`SELECT phase, recovery_action, proof_json, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
@@ -4046,11 +4053,112 @@ describe("an update whose target still shows the verified previous round (L2)", 
 
     expect(sends).toHaveLength(1);
     expect(sends[0]).toMatchObject({ publicationId: "pub-1", targetCommentId: 7, round: 2, body: "review round 2" });
+    expect(sends[0]!.authorizedDispatch).toMatchObject({ operation: "update" });
     const row = db.raw
       .query(`SELECT proof_json, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
       .get() as { proof_json: string | null; action_evidence_json: string };
     expect((JSON.parse(row.proof_json!) as PublicationProof).commentId).toBe(9200);
     expect(JSON.parse(row.action_evidence_json).targetObservation).toBe("expected-previous-target");
+  });
+
+  test("a certified dispatch whose state moved drops the certificate and returns to discovery (QC2-01)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    let sent: Record<string, unknown> | undefined;
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable" } }),
+        }),
+        postPreparedDegraded: async (input) => {
+          sent = { ...input };
+          throw new PublicationDispatchDrift("the PR head moved since the certificate");
+        },
+      }),
+    });
+
+    // The sender was bound to the certified CREATE, never a fresh choice.
+    expect(sent?.authorizedDispatch).toMatchObject({ operation: "create" });
+    expect(summary.applied).toBe(0);
+    const row = db.raw
+      .query(
+        `SELECT recovery_action, action_evidence_digest, action_evidence_json, dispatch_state, proof_json
+           FROM review_publications WHERE id = 'pub-1'`,
+      )
+      .get() as {
+        recovery_action: string;
+        action_evidence_digest: string | null;
+        action_evidence_json: string | null;
+        dispatch_state: string;
+        proof_json: string | null;
+      };
+    // The stale certificate is gone, the dispatch is provably zero-effect, and
+    // the row owes a fresh observation before any new send.
+    expect(row).toMatchObject({
+      recovery_action: "discovering",
+      action_evidence_digest: null,
+      action_evidence_json: null,
+      dispatch_state: "zero-dispatch",
+      proof_json: null,
+    });
+  });
+
+  test("a lost create response leaves discovery allowed to adopt the new comment id (QC2-02)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: absence certified, the create dispatched, its response lost.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable" } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    });
+    const certified = db.raw
+      .query(`SELECT recovery_action, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { recovery_action: string; action_evidence_json: string | null };
+    // The certificate survives an uncertain dispatch (the action stays
+    // `sending`): it is what authorizes the bounded adoption of the comment
+    // that create may have left behind.
+    expect(certified.recovery_action).toBe("sending");
+    expect(JSON.parse(certified.action_evidence_json!).targetObservation).toBe("absent");
+
+    // Pass 2: the certificate is stale, so the row is rediscovered — and the
+    // observer is told a CREATE was certified, so the new id is adoptable.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "found",
+            commentId: 9300,
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable" },
+              exactCandidateIds: [9300],
+            }),
+          };
+        },
+      }),
+    });
+
+    expect(observed[0]?.authorizedCreate).toBe(true);
+    const proof = db.raw
+      .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string | null };
+    expect((JSON.parse(proof.proof_json!) as PublicationProof).commentId).toBe(9300);
   });
 
 });
