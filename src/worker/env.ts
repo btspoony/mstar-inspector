@@ -13,6 +13,10 @@ export type Env = {
   ALERT_WEBHOOK_URL?: string;
   PLATFORM_OPERATORS?: string;
   DEPLOYMENT_MODE?: string;
+  /** Generic payment-gateway endpoint; SaaS-only, absent when unconfigured. */
+  BILLING_GATEWAY_URL?: string;
+  /** Shared HMAC secret for gateway requests and inbound canonical events. */
+  BILLING_GATEWAY_SECRET?: string;
 };
 
 /**

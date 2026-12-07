@@ -1,0 +1,137 @@
+/**
+ * The SaaS-only canonical event intake: `POST /api/billing/events`.
+ *
+ * The route is a transport edge and nothing more. It refuses a self-hosted
+ * deployment with a 404 BEFORE any binding, signature or DB work, refuses an
+ * unconfigured SaaS deployment with a generic 503, verifies the signature over
+ * the EXACT received bytes, and only then parses the canonical envelope. Every
+ * consequence — duplicate, conflict, stale, applied — is `applyBillingEvent`'s
+ * decision, so the route can never invent a second idempotency rule.
+ */
+import { Hono } from "hono";
+import type { D1Database } from "@cloudflare/workers-types";
+import { applyBillingEvent, type BillingEventOutcome } from "../store/billing-events";
+import { billingGatewayConfig, verifyBillingRequest } from "./billing-gateway";
+
+/** Body cap for one canonical event; larger deliveries are refused unread. */
+export const BILLING_EVENT_BODY_LIMIT = 256_000;
+
+export type BillingEventRouteEnv = {
+  DB?: D1Database;
+  DEPLOYMENT_MODE?: string;
+  BILLING_GATEWAY_URL?: string;
+  BILLING_GATEWAY_SECRET?: string;
+};
+
+/**
+ * Outcome → HTTP status. A duplicate is a 200 (the sender's retry succeeded
+ * vacuously), a conflict and a rejection are the sender's problem (409/400),
+ * and a stale or deferred event was accepted and recorded, so it is a 200.
+ */
+function statusOf(outcome: BillingEventOutcome): 200 | 400 | 409 | 500 {
+  switch (outcome.kind) {
+    case "applied":
+    case "duplicate":
+    case "deferred":
+    case "ignored_stale":
+      return 200;
+    case "conflict":
+      return 409;
+    case "rejected":
+      return 400;
+    case "refused":
+      return 500;
+  }
+}
+
+/** The canonical answer: the outcome kind plus the event's own sequence. */
+function bodyOf(outcome: BillingEventOutcome): Record<string, unknown> {
+  switch (outcome.kind) {
+    case "applied":
+      return { outcome: "applied", sequence: outcome.sequence };
+    case "deferred":
+      return { outcome: "deferred", sequence: outcome.sequence, dueAt: outcome.dueAt };
+    case "duplicate":
+      return { outcome: "duplicate" };
+    case "ignored_stale":
+      return { outcome: "ignored_stale", sequence: outcome.sequence };
+    case "conflict":
+      return { outcome: "conflict" };
+    case "rejected":
+      return { outcome: "rejected", code: outcome.code, field: outcome.field };
+    case "refused":
+      return { outcome: "refused" };
+  }
+}
+
+/** Read the body without buffering past the cap; null means "too large". */
+async function readBodyWithinLimit(request: Request, limit: number): Promise<Uint8Array | null> {
+  const stream = request.body;
+  if (stream === null) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+export const billingApp = new Hono<{ Bindings: BillingEventRouteEnv }>();
+
+billingApp.post("/api/billing/events", async (c) => {
+  // 1. Self-hosted has no billing face at all: refuse before touching anything.
+  if (c.env.DEPLOYMENT_MODE !== "saas") return c.notFound();
+
+  // 2. An unconfigured SaaS deployment names no gateway, so nothing can prove
+  //    the sender's identity. The code is generic on purpose.
+  const config = billingGatewayConfig(c.env);
+  if (config === null) {
+    return c.json({ error: "billing_gateway_unconfigured" }, 503);
+  }
+  const db = c.env.DB;
+  if (db === undefined) return c.json({ error: "billing_gateway_unconfigured" }, 503);
+
+  // 3. The body is read and verified as BYTES; parsing happens after "ok".
+  const contentLength = Number(c.req.header("content-length") ?? "0");
+  if (contentLength > BILLING_EVENT_BODY_LIMIT) return c.text("payload too large", 413);
+  const rawBody = await readBodyWithinLimit(c.req.raw, BILLING_EVENT_BODY_LIMIT);
+  if (rawBody === null) return c.text("payload too large", 413);
+
+  const check = await verifyBillingRequest({
+    secret: config.secret,
+    timestamp: c.req.header("x-billing-timestamp"),
+    signature: c.req.header("x-billing-signature"),
+    rawBody,
+  });
+  if (check !== "ok") return c.json({ error: "invalid_signature" }, 401);
+
+  let event: unknown;
+  try {
+    event = JSON.parse(new TextDecoder().decode(rawBody));
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+
+  let outcome: BillingEventOutcome;
+  try {
+    outcome = await applyBillingEvent(db, { event });
+  } catch {
+    // A storage fault is retryable by the sender; no internal detail escapes.
+    return c.json({ error: "billing_unavailable" }, 500);
+  }
+  return c.json(bodyOf(outcome), statusOf(outcome));
+});

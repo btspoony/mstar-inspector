@@ -70,9 +70,16 @@ import { adminApp } from "../admin/index";
 import { isFlagEnabled } from "../admin/flags";
 import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
+import { billingApp } from "./billing-events";
 import { APP_VERSION } from "../version";
 
 const app = new Hono<{ Bindings: Env }>();
+/**
+ * The canonical billing-event intake rides the SaaS app BEFORE the SPA
+ * fallback and answers 404 on its own in self-hosted mode, so every other
+ * deployment shape is untouched.
+ */
+app.route("/", billingApp);
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);
