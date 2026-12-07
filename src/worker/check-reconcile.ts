@@ -624,44 +624,66 @@ async function reconcileRecoveryDebt(
         // is still claimable, and the create below reuses it unchanged.
         if (own === null) {
           // fall through to the claim with the exact persisted identity
-        } else if (own.publicationId === publicationId && own.identity.headSha === headSha) {
-          // Created, linked (and possibly already concluded) for THIS trigger:
-          // that is the answer, and the Check lane owns its conclusion.
-          if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
-          continue;
-        } else if (own.terminalMs !== null) {
-          // A terminal row has no lease, but a provable repair exists when its
-          // head matches the settlement-time head and it has no publication:
-          // fill that exact link, never an existing one.
-          if (
+        } else {
+          const exactLinked = own.publicationId === publicationId && own.identity.headSha === headSha;
+          // A terminal row with no link may be repaired only when its head is
+          // the exact one this debt resolved to.
+          const repairable =
+            !exactLinked &&
             own.publicationId === null &&
             own.identity.headSha === headSha &&
-            (await repairCheckPublicationLink(db, own.identity.attemptId, publicationId, headSha, nowMs))
-          ) {
-            // A repaired TERMINAL row goes through the existing proof-based
-            // terminal path: it reopens one correction when the publication
-            // proof contradicts the frozen conclusion (a no-op otherwise).
-            const repaired = await getCheckAttempt(db, own.identity.attemptId);
-            if (repaired !== null) {
+            own.terminalMs !== null;
+          if (exactLinked || repairable) {
+            let resumed = own;
+            if (repairable) {
+              if (!(await repairCheckPublicationLink(db, own.identity.attemptId, publicationId, headSha, nowMs))) {
+                await markCheckRecoveryOwedAttempt(db, debt.id, {
+                  createState: "known",
+                  alert: `check recovery owed: recorded Check ${own.identity.attemptId} could not be linked to ${publicationId} at ${headSha.slice(0, 7)} — the debt stays visible; operator action required`,
+                  nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+                  nowMs: now(),
+                });
+                continue;
+              }
+              resumed = (await getCheckAttempt(db, own.identity.attemptId)) ?? own;
+            }
+            // The durable correction-owed state IS the Check row's own
+            // correction columns. A terminal row (whose proof may contradict
+            // it) or a row whose correction is still pending hands to the
+            // existing terminal path; the debt closes only once no correction
+            // remains. A crash anywhere in this hand-off replays through the
+            // same branch because the row already records what is owed.
+            if (resumed.terminalMs !== null || resumed.correctionDesired !== null) {
               await reconcileCheckAttempt(
-                env, db, now, budget, transport, credentials, cache, repaired, log, summary,
+                env, db, now, budget, transport, credentials, cache, resumed, log, summary,
                 updateBudgetMs, false, checkEventContext(db, undefined),
               );
+              const after = await getCheckAttempt(db, resumed.identity.attemptId);
+              if (after !== null && after.correctionDesired !== null) {
+                await markCheckRecoveryOwedAttempt(db, debt.id, {
+                  createState: "known",
+                  alert: `check recovery owed: recorded Check ${resumed.identity.attemptId} still owes a correction after the resume — the debt stays due and the same row is retried`,
+                  nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+                  nowMs: now(),
+                });
+                continue;
+              }
             }
-            if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
+            if (await resolveCheckRecoveryOwed(db, debt.id, resumed.identity.attemptId, nowMs)) out.resolved += 1;
             continue;
           }
-          // Not provable: the visible run must not be replaced by a second one,
-          // and the debt must not be cleared silently.
-          await markCheckRecoveryOwedAttempt(db, debt.id, {
-            createState: "known",
-            alert: `check recovery owed: recorded Check ${own.identity.attemptId} ended without a provable publication link (publication ${own.publicationId ?? "none"}, head ${own.identity.headSha.slice(0, 7)}) — the debt stays visible; operator action required to repair or replace it`,
-            nextAttemptMs: now() + backoffFor(debt.attempts + 1),
-            nowMs: now(),
-          });
-          continue;
+          if (own.terminalMs !== null) {
+            // Unlinked terminal on another head/publication: never rewritten.
+            await markCheckRecoveryOwedAttempt(db, debt.id, {
+              createState: "known",
+              alert: `check recovery owed: recorded Check ${own.identity.attemptId} ended without a provable publication link (publication ${own.publicationId ?? "none"}, head ${own.identity.headSha.slice(0, 7)}) — the debt stays visible; operator action required to repair or replace it`,
+              nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+              nowMs: now(),
+            });
+            continue;
+          }
+          // Still unlinked and live: adopt it below by its exact identity.
         }
-        // Still unlinked and live: adopt it below by its exact identity.
       }
 
       // Keep going: later debts may be dischargeable from local facts alone.

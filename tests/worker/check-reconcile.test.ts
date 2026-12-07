@@ -6704,6 +6704,39 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(debt.check_attempt_id).toBe(attempt.identity.attemptId);
   });
 
+  test("a linked terminal Check with an unfinished correction keeps the debt and resumes it", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    const pair = db.raw
+      .prepare("SELECT generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { generation: number };
+    // The crash window: link + terminal correction authorisation landed, the
+    // correction itself did not. The row IS the durable correction-owed state.
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET terminal_ms = ?, desired = 'failure', observed = 'failure',
+                recovery_state = 'remote-unconfirmed', publication_id = 'pub-owed',
+                correction_desired = 'success', correction_generation = ?,
+                correction_dispatched_ms = NULL
+          WHERE id = ?`,
+      )
+      .run(T0 + 2, pair.generation, attempt.identity.attemptId);
+    seedDebt(db, "comment:9001", { checkAttemptId: attempt.identity.attemptId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.alert).toContain("still owes a correction");
+    expect(checkRowsForHead(db)).toHaveLength(1);
+  });
+
   test("a terminal Check whose head cannot be proven keeps the debt visible and blocked", async () => {
     const db = seededDb();
     seedPublicationWithoutProof(db);

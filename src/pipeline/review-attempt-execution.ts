@@ -1014,9 +1014,34 @@ async function settlePublicationHandoff(input: {
 
   const explicit = isExplicitTrigger(payload);
   const triggerId = explicit ? triggerIdentityOf(payload) : `delivery:${attemptId}`;
+  const debtId = explicit ? checkRecoveryOwedId(scope.appId, triggerId) : null;
+  const reliableHeadSha = payload.head_sha ?? null;
+  // §7.2: an owed row is the record of what this trigger may retry. It must be
+  // checked BEFORE any re-arm: a different (or unverifiable) target is never
+  // re-armed, and an unreadable row cannot grant that authority either.
+  let debtBlocked = false;
+  if (debtId !== null) {
+    try {
+      const debt = await readCheckRecoveryOwedById(deps.env.DB, debtId);
+      if (debt !== null && owedDebtBlocks(debt, publication.id, headSha, reliableHeadSha)) {
+        debtBlocked = true;
+        deps.log.warn(
+          fields,
+          `owed Check ${debtId} records another target (publication ${debt.publicationId ?? "none"}, head ${debt.headSha?.slice(0, 7) ?? "unknown"}) or has no reliable trigger head — no re-arm; the debt stays open`,
+        );
+      }
+    } catch (err) {
+      debtBlocked = true;
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(
+        fields,
+        `owed Check ${debtId} could not be read (${detail}) — no re-arm can be authorised; the debt stays open`,
+      );
+    }
+  }
   let trigger: PublicationTriggerRearmResult | null = null;
   let triggerFault: string | null = null;
-  if (explicit && publication.phase !== "applied") {
+  if (explicit && !debtBlocked && publication.phase !== "applied") {
     try {
       trigger = await rearmPublicationForTrigger(deps, payload, scope, publication.id);
     } catch (err) {
@@ -1140,6 +1165,7 @@ async function settlePublicationHandoff(input: {
           checkRecoveryOwedId(scope.appId, triggerId),
           publication.id,
           headSha,
+          reliableHeadSha,
           check.handle.attemptId,
           nowMs,
         ).catch(() => false);
@@ -1187,7 +1213,10 @@ async function settlePublicationHandoff(input: {
       `owed Check recorded for ${debtTriggerId} (${debtCause}) — M7 creates/adopts it later; the user request is not silently dropped`,
     );
   };
-  if (explicit && triggerFault !== null && linkFault !== null) {
+  if (debtBlocked) {
+    // Nothing is written for a target this trigger does not own or cannot
+    // prove: the existing row (if any) stays exactly as it is.
+  } else if (explicit && triggerFault !== null && linkFault !== null) {
     // TWO distinct faults: the action debt keeps its own row (priority) and
     // the link fault is persisted separately, so one can never overwrite the
     // other's cause or retry path.
@@ -6279,6 +6308,23 @@ async function recordUnresolvedHeadDebt(
 }
 
 /**
+ * May this delivery act for an existing owed row? A recorded target must BE
+ * this handoff's exact pair. A row with no head is only fillable when the
+ * TRIGGER EVENT carried the same head — the checkout alone is not identity.
+ */
+function owedDebtBlocks(
+  debt: { publicationId: string | null; headSha: string | null },
+  publicationId: string,
+  headSha: string,
+  reliableHeadSha: string | null,
+): boolean {
+  if (debt.publicationId !== null && debt.publicationId !== publicationId) return true;
+  if (debt.headSha !== null && debt.headSha !== headSha) return true;
+  if (debt.headSha === null && reliableHeadSha !== headSha) return true;
+  return false;
+}
+
+/**
  * Resolve an owed row only when the handoff's exact target agrees with what the
  * debt already records. A null side is filled from this reliable delivery;
  * a mismatch is never "repaired" by overwriting it.
@@ -6289,22 +6335,16 @@ async function resolveCompatibleOwedCheck(
   debtId: string,
   publicationId: string,
   headSha: string,
+  reliableHeadSha: string | null,
   checkAttemptId: string,
   nowMs: number,
 ): Promise<boolean> {
   const debt = await readCheckRecoveryOwedById(deps.env.DB, debtId);
   if (debt === null) return false;
-  if (debt.publicationId !== null && debt.publicationId !== publicationId) {
+  if (owedDebtBlocks(debt, publicationId, headSha, reliableHeadSha)) {
     deps.log.warn(
       fields,
-      `owed Check ${debtId} records publication ${debt.publicationId}, not ${publicationId} — the debt is not resolved`,
-    );
-    return false;
-  }
-  if (debt.headSha !== null && debt.headSha !== headSha) {
-    deps.log.warn(
-      fields,
-      `owed Check ${debtId} records head ${debt.headSha.slice(0, 7)}, not ${headSha.slice(0, 7)} — the debt is not resolved`,
+      `owed Check ${debtId} records another target (publication ${debt.publicationId ?? "none"}, head ${debt.headSha?.slice(0, 7) ?? "unknown"}) — this delivery neither re-arms nor resolves it`,
     );
     return false;
   }
