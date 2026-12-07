@@ -97,16 +97,22 @@ async function seedLifecycle(db: TestD1): Promise<LineIntent> {
   await stagePublication(db, { id: PUB_ID, payload, nowMs: 1000 });
   const lease = await claimPublication(db, PUB_ID, "fixture", 2000, "prepared");
   if (lease === null) throw new Error("fixture: publication claim failed");
-  const proven = await recordPublicationProof(db, PUB_ID, lease, {
-    publicationId: PUB_ID,
-    scope: SCOPE,
-    headSha: SHA,
-    kind: "review",
-    round: 1,
-    commentId: 555,
-    bodySha256: payload.bodySha256,
-    confirmedMs: 3000,
-  });
+  const proven = await recordPublicationProof(
+    db,
+    PUB_ID,
+    lease,
+    {
+      publicationId: PUB_ID,
+      scope: SCOPE,
+      headSha: SHA,
+      kind: "review",
+      round: 1,
+      commentId: 555,
+      bodySha256: payload.bodySha256,
+      confirmedMs: 3000,
+    },
+    { atMs: 3000 },
+  );
   if (!proven) throw new Error("fixture: publication proof failed");
   db.raw
     .prepare(

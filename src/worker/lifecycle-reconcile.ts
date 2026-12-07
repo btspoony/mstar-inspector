@@ -568,8 +568,26 @@ async function applyConfirmedPublication(
 ): Promise<void> {
   const lease = await claimPublication(db, row.id, HOLDER, now(), row.phase);
   if (lease === null) return;
-  const at = now();
+  await applyProvenPublication(db, now, row, lease, summary, waitUntil, queue);
+}
+
+/**
+ * Apply a row that already carries proof, and treat EVERY failure — a `false`
+ * result or a thrown chunk — as a deferrable apply failure. Proof is durable, so
+ * nothing here may be parked as a discovery exhaustion.
+ */
+async function applyProvenPublication(
+  db: D1Like,
+  now: () => number,
+  row: PublicationRow,
+  lease: Lease,
+  summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
+): Promise<void> {
+  let reason: string | null = null;
   try {
+    const at = now();
     const tail = await settlementTailStatements(db, row, at);
     const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
     if (applied) {
@@ -577,10 +595,11 @@ async function applyConfirmedPublication(
       emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "applied");
       return;
     }
-    await deferProvenApply(db, now, row, lease, "apply rejected (lease/proof/payload gate)", summary);
+    reason = "post-proof apply did not complete";
   } catch (error) {
-    await deferProvenApply(db, now, row, lease, error instanceof Error ? error.message : String(error), summary);
+    reason = error instanceof Error ? error.message : String(error);
   }
+  await deferProvenApply(db, now, row, lease, reason, summary);
 }
 
 /**
@@ -884,16 +903,23 @@ async function sendPreparedPublication(
       const sent = await resolved.reviewer.postPreparedReview(target);
       commentId = sent.commentId;
     }
-    const recorded = await recordPublicationProof(db, row.id, lease, {
-      publicationId: row.id,
-      scope,
-      headSha: row.payload.headSha,
-      kind: row.payload.kind,
-      round: row.payload.round,
-      commentId,
-      bodySha256: row.payload.bodySha256,
-      confirmedMs: now(),
-    });
+    const confirmedAt = now();
+    const recorded = await recordPublicationProof(
+      db,
+      row.id,
+      lease,
+      {
+        publicationId: row.id,
+        scope,
+        headSha: row.payload.headSha,
+        kind: row.payload.kind,
+        round: row.payload.round,
+        commentId,
+        bodySha256: row.payload.bodySha256,
+        confirmedMs: confirmedAt,
+      },
+      { atMs: now },
+    );
     if (!recorded) {
       await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "proof persistence rejected the confirmation", summary, true);
       return;
@@ -997,15 +1023,7 @@ async function discoverUncertainPublication(
   if (current.proof !== null) {
     // A proven row needs its local apply, never another observation: applying
     // under this claim also lands the terminal action for the adoption.
-    const at = now();
-    const tail = await settlementTailStatements(db, current, at);
-    const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
-    if (applied) {
-      summary.applied += 1;
-      emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "applied");
-      return;
-    }
-    await deferProvenApply(db, now, current, lease, "post-proof apply did not complete", summary);
+    await applyProvenPublication(db, now, current, lease, summary, waitUntil, queue);
     return;
   }
   row = current;
@@ -1058,16 +1076,23 @@ async function discoverUncertainPublication(
     emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "claim_moved");
     return;
   }
-  const recorded = await recordPublicationProof(db, row.id, lease, {
-    publicationId: row.id,
-    scope,
-    headSha: row.payload.headSha,
-    kind: row.payload.kind,
-    round: row.payload.round,
-    commentId: observation.commentId,
-    bodySha256: row.payload.bodySha256,
-    confirmedMs: now(),
-  });
+  const confirmedAt = now();
+  const recorded = await recordPublicationProof(
+    db,
+    row.id,
+    lease,
+    {
+      publicationId: row.id,
+      scope,
+      headSha: row.payload.headSha,
+      kind: row.payload.kind,
+      round: row.payload.round,
+      commentId: observation.commentId,
+      bodySha256: row.payload.bodySha256,
+      confirmedMs: confirmedAt,
+    },
+    { atMs: now },
+  );
   if (!recorded) {
     // Remote fact is found, local proof is not: rediscover next pass, never resend.
     await settleFailedPublicationAttempt(
@@ -1082,14 +1107,10 @@ async function discoverUncertainPublication(
     "exact publication adopted without mutation",
   );
   emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovered");
-  const at = now();
-  const tail = await settlementTailStatements(db, row, at);
-  const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
-  if (applied) {
-    summary.applied += 1;
-    return;
-  }
-  await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "post-proof apply did not complete", summary, false);
+  // Proof is already durable: from here EVERY failure is an apply failure, not
+  // a discovery one, so it takes the proven-apply lane and can never be capped
+  // into local-error.
+  await applyProvenPublication(db, now, row, lease, summary, waitUntil, queue);
 }
 
 async function settleFailedPublicationAttempt(

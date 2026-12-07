@@ -726,13 +726,24 @@ export async function releasePublicationLease(
  * Confirmation moves the row to `confirmed` with recovery `pending` — the
  * apply is now due.
  *
- * The liveness predicate is `proof.confirmedMs`, the caller's own confirmation
- * clock: a candidate recorded just before the window closed must not still
- * persist proof after it (the next claimant owns a new epoch and must
- * re-observe).
+ * The liveness predicate is evaluated by SQL at execution time, never bound
+ * from a pre-sampled `proof.confirmedMs`: a write that queues across the window
+ * must land zero rows. The store's authority is the database clock; a caller
+ * that runs on its own logical clock (replay, or a frozen-clock test) passes
+ * `atMs` — a number, or a thunk read when the statement is about to run — and
+ * that value becomes the predicate instead.
  */
-export async function recordPublicationProof(db: D1Like, id: string, lease: Lease, proof: PublicationProof): Promise<boolean> {
+export async function recordPublicationProof(
+  db: D1Like,
+  id: string,
+  lease: Lease,
+  proof: PublicationProof,
+  options: { atMs?: number | (() => number) } = {},
+): Promise<boolean> {
   if (proof.publicationId !== id) return false;
+  // Read the caller's logical clock at write time, never at proof-construction
+  // time: this is what makes a queued write fail after the window closed.
+  const atMs = typeof options.atMs === "function" ? options.atMs() : options.atMs;
   const result = await db
     .prepare(
       `UPDATE review_publications
@@ -742,13 +753,15 @@ export async function recordPublicationProof(db: D1Like, id: string, lease: Leas
          AND phase IN ('prepared','sending','unknown','confirmed')
          AND app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
          AND head_sha = ?
-         AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+         AND lease_until_ms IS NOT NULL
+         AND lease_until_ms > COALESCE(?, CAST(strftime('%s','now') AS INTEGER) * 1000)`,
     )
     .bind(
       JSON.stringify(proof), proof.confirmedMs, proof.confirmedMs,
       id, lease.holder, lease.epoch,
       proof.scope.appId, proof.scope.installationId, proof.scope.owner, proof.scope.repo, proof.scope.prNumber,
-      proof.headSha, proof.confirmedMs,
+      proof.headSha,
+      atMs ?? null,
     )
     .run();
   return result.meta.changes > 0;

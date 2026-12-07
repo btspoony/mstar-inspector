@@ -9037,16 +9037,22 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     const journalLease = await claimPublication(db, "journal-prepared", "publisher", linked.next_attempt_ms!, "prepared");
     expect(journalLease).not.toBeNull();
     expect(
-      await recordPublicationProof(db, "journal-prepared", journalLease!, {
-        publicationId: "journal-prepared",
-        scope: CHECK_SCOPE,
-        headSha: SHA,
-        kind: "review",
-        round: 1,
-        commentId: 7,
-        bodySha256: "b".repeat(64),
-        confirmedMs: linked.next_attempt_ms!,
-      }),
+      await recordPublicationProof(
+        db,
+        "journal-prepared",
+        journalLease!,
+        {
+          publicationId: "journal-prepared",
+          scope: CHECK_SCOPE,
+          headSha: SHA,
+          kind: "review",
+          round: 1,
+          commentId: 7,
+          bodySha256: "b".repeat(64),
+          confirmedMs: linked.next_attempt_ms!,
+        },
+        { atMs: linked.next_attempt_ms! },
+      ),
     ).toBe(true);
 
     seedAppInstallation(db);
