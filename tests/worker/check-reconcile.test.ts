@@ -7106,11 +7106,21 @@ describe("owed Check reconciliation (§7.2)", () => {
     // 500ms would mean the ordinary request walked into the owed lane's time.
     expect(aborts[0]!).toBeLessThan(350);
   });
-  test("QC3-04 the minimum legal round still admits a due debt before ordinary work", async () => {
+  test("QC3-04 the minimum legal round alternates lanes so neither side starves", async () => {
     const db = seededDb();
-    seedPublicationWithoutProof(db);
-    seedWatermark(db);
-    seedDebt(db);
+    // A persistent backlog (heads/publications still unknowable, so every owed
+    // pass records attempts and spends no network) plus two pending ordinary
+    // Checks: with a fixed service order one side starves forever. Six debts
+    // keep at least one due across the four passes (per-debt backoff grows).
+    for (let index = 0; index < 8; index += 1) {
+      const triggerId = `comment:90${String(index + 1).padStart(2, "0")}`;
+      seedDebt(db, triggerId, { headSha: null, publicationId: null });
+      // Stagger them so at least one debt is due on EVERY pass: a fixed
+      // service order would then reserve the round for owed forever.
+      db.raw
+        .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = ?")
+        .run(T0 - 1_000 + index * 60_000, triggerId);
+    }
     await claim(db);
     await claim(db, { headSha: "b".repeat(40) });
     for (const [key, value] of [
@@ -7119,26 +7129,59 @@ describe("owed Check reconciliation (§7.2)", () => {
     ] as const) {
       db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
     }
-    // The legal minimum cannot fund a cold row AND a debt in one pass; the
-    // debt must not be the one that starves every pass.
+    // The legal minimum cannot fund a cold row AND a debt in one pass.
     expect(checkOwedLaneReserve({
       ...RECONCILE_DEFAULTS, checkMaxRequests: 6, checkRowMaxRequests: 6,
       checkPerRequestMs: 500, checkRunBudgetMs: 3_000,
     })).toEqual({ requests: 5, ms: 2_500 });
 
-    const credentials = scriptedCredentials(db, {
-      begin: async (identity) => ({
-        kind: "ready" as const,
-        remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
-      }),
-    });
-    const first = await run(db, { now: () => T0, credentials });
-    expect(first.completed).toBe(0);
+    const credentials = scriptedCredentials(db, agreeingScript(db));
+    const summaries: CheckReconcileSummary[] = [];
+    for (const at of [T0, T0 + 60_000, T0 + 120_000, T0 + 180_000]) {
+      summaries.push(await run(db, { now: () => at, credentials }));
+    }
+    const completed = summaries.reduce((total, summary) => total + summary.completed, 0);
+    // Ordinary work completed a Check, and owed passes kept recording attempts.
+    expect(completed).toBeGreaterThanOrEqual(1);
+    const owedAttempts = (db.raw
+      .prepare("SELECT SUM(attempts) AS total FROM check_recovery_owed")
+      .get() as { total: number | null }).total ?? 0;
+    expect(owedAttempts).toBeGreaterThanOrEqual(2);
+    expect(debtRow(db, "comment:9001").resolved_ms).toBeNull();
+  });
+
+  test("QC3-04 ordinary local work hands the pass to the debt lane before its window opens", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    // Ordinary work on APP_B; the debt belongs to APP, so the fake clock can
+    // advance for ordinary work only.
+    await claim(db, { scope: SCOPE_B, githubAppId: NUMERIC_APP_B });
+    await claim(db, { scope: SCOPE_B, githubAppId: NUMERIC_APP_B, headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let ordinaryCalls = 0;
+    const credentials: CheckCredentialFactory = async (input) => {
+      if (input.scope.appId === APP_B) {
+        ordinaryCalls += 1;
+        // One ordinary row's local work already crosses the debt's window.
+        clock += 1_600;
+      }
+      return scriptedCredentials(db, agreeingScript(db))(input);
+    };
+    const summary = await run(db, { now: () => clock, credentials });
+    // The row list is cut at the debt's window: the SECOND ordinary row was
+    // never examined, so its local work could not eat the debt's time.
+    expect(ordinaryCalls).toBe(1);
+    expect(summary.examined).toBe(1);
     expect(debtRow(db).resolved_ms).not.toBeNull();
     expect(linkedCheck(db)).toHaveLength(1);
-
-    // The debt is answered; ordinary work now owns the whole round.
-    const second = await run(db, { now: () => T0 + 300_000, credentials: scriptedCredentials(db, agreeingScript(db)) });
-    expect(second.completed).toBeGreaterThanOrEqual(1);
   });
 });
