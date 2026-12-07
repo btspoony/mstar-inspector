@@ -283,12 +283,15 @@ function frozenPlanTerms(row: CatalogRow): PlanTerms {
  * - No snapshot exists yet: `at` may create the initial one from `plans` and
  *   the quota profile, but only within {@link INITIAL_SNAPSHOT_CLOCK_SKEW_MS}
  *   of `now`. Anything older is a backfill and fails closed.
- * - A snapshot exists and covers a HISTORICAL `at`: that row is the answer,
- *   full stop. No quota profile is consulted either, so a delayed resolution
- *   returns exactly what the period was sold under.
- * - A snapshot exists and `at` is now or later: a newer quota profile appends a
- *   new row carrying the covering row's frozen plan-derived terms; identical
- *   quota terms reuse the row.
+ * - A snapshot exists and `at` is now, or earlier within
+ *   INITIAL_SNAPSHOT_CLOCK_SKEW_MS (5 minutes): it is the CURRENT period — a
+ *   renewal whose `periodStart` was minted seconds ago still lands here. The
+ *   covering row supplies the frozen plan terms, the quota profile in force at
+ *   `at` supplies the conversion terms, and a changed quota half appends a new
+ *   row. Plan terms are never re-derived.
+ * - A snapshot exists and `at` is older than that window: it is HISTORY, and
+ *   the covering row is returned untouched — no quota profile is consulted, so
+ *   a delayed resolution reproduces exactly what the period was sold under.
  * - A snapshot exists but none covers `at`: fail closed. A period before the
  *   authority began cannot be priced, and `plans` is not a historical source.
  *
@@ -319,10 +322,12 @@ export async function ensureBillingCatalogSnapshot(
   }
 
   const covering = await coveringSnapshot(db, planId, instant);
-  // A period that already started is HISTORY: the covering row is the answer,
-  // and no term source is consulted for it. Appending is reserved for a period
-  // starting now or later, where a newer quota profile legitimately applies.
-  if (instant < nowIso) {
+  // A period start inside the clock-skew window is CURRENT, not history: a
+  // renewal mints `periodStart` seconds before its event resolves it, and the
+  // quota profile in force at that instant legitimately prices it. Only a
+  // start older than the window is replay of a past period.
+  const historical = now.getTime() - Date.parse(instant) > INITIAL_SNAPSHOT_CLOCK_SKEW_MS;
+  if (historical) {
     if (covering === null) {
       throw new Error(
         `billing catalog has no snapshot covering plan '${planId}' at ${instant}; mutable plans are not a historical price source, so this period needs an explicit catalogVersionId`,
