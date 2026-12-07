@@ -732,6 +732,13 @@ export async function releasePublicationLease(
  * that runs on its own logical clock (replay, or a frozen-clock test) passes
  * `atMs` — a number, or a thunk read when the statement is about to run — and
  * that value becomes the predicate instead.
+ *
+ * SQLite's `strftime('%s')` TRUNCATES to whole seconds, so using it directly
+ * would admit a lease that expires 900ms into the current second. The
+ * database-clock branch therefore compares against the second's LAST
+ * millisecond — the latest instant still inside the executing second. That is
+ * conservative: a lease expiring anywhere in the current second is refused,
+ * over-rejecting by at most 999ms, which is safe and simply retryable.
  */
 export async function recordPublicationProof(
   db: D1Like,
@@ -754,7 +761,7 @@ export async function recordPublicationProof(
          AND app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
          AND head_sha = ?
          AND lease_until_ms IS NOT NULL
-         AND lease_until_ms > COALESCE(?, CAST(strftime('%s','now') AS INTEGER) * 1000)`,
+         AND lease_until_ms > COALESCE(?, CAST(strftime('%s','now') AS INTEGER) * 1000 + 999)`,
     )
     .bind(
       JSON.stringify(proof), proof.confirmedMs, proof.confirmedMs,
