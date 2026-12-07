@@ -3386,8 +3386,10 @@ function isSignedCreditMicros(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value);
 }
 /**
- * True when any key in the payload spells RP, in camelCase or snake_case.
- * Matched per word segment so `currentPeriodStart` is not mistaken for one.
+ * True when any key in the payload spells RP, in camelCase, snake_case or an
+ * acronym run (`balanceRPMicros`, `RPMicros`, `granted_rp_micros`). Two
+ * boundaries are inserted: lower→upper, and the end of an acronym run before
+ * its last capital and a lowercase letter, so `RPMicros` splits at `RP`.
  */
 function hasRpKey(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(hasRpKey);
@@ -3395,6 +3397,7 @@ function hasRpKey(value: unknown): boolean {
   return Object.entries(value).some(([key, entry]) => {
     const segments = key
       .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
       .split(/[^A-Za-z0-9]+/)
       .map((segment) => segment.toLowerCase());
     return segments.includes("rp") || hasRpKey(entry);
@@ -3474,14 +3477,17 @@ export function parseBillingRead(data: unknown): BillingRead | null {
 /**
  * The gateway URL a subscription command answered with.
  *
- * The card navigates to this value, so the scheme is checked at the trust
- * boundary: anything but http(s) is a refusal, never an assignment.
+ * The card navigates to this value, so it is parsed rather than prefix-matched:
+ * `https://` alone is not a URL, and anything but the http(s) protocol is a
+ * refusal. Only the protocol and absolute shape are checked — a gateway on
+ * another host is legitimate here.
  */
 export function parseSubscriptionActionUrl(body: string): string | null {
   try {
     const data: unknown = JSON.parse(body);
     if (!isRecord(data) || typeof data.url !== "string") return null;
-    return /^https?:\/\//.test(data.url) ? data.url : null;
+    const url = new URL(data.url);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
   } catch {
     return null;
   }

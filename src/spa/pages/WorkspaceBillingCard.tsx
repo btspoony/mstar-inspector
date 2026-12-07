@@ -68,6 +68,9 @@ export function WorkspaceBillingCard({
   // Cleared on success, so a retry after a lost answer replays one command and
   // the next deliberate action is a new one.
   const intentKeys = useRef(new Map<BillingAction, string>());
+  // A portal hand-off leaves the document; the return is the only moment the
+  // provider's subscription change becomes readable here.
+  const portalReturn = useRef(false);
 
   useEffect(() => {
     // Self-hosted deployments have no billing surface, so this card starts no read.
@@ -92,6 +95,26 @@ export function WorkspaceBillingCard({
     };
   }, [attempt, deploymentMode]);
 
+  useEffect(() => {
+    if (deploymentMode === "self-hosted") return;
+    // bfcache restore does not remount, so the effect above never reruns; the
+    // gateway may have changed the subscription while this page was parked.
+    const refreshAfterPortal = () => {
+      if (!portalReturn.current) return;
+      portalReturn.current = false;
+      setAttempt((previous) => previous + 1);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refreshAfterPortal();
+    };
+    window.addEventListener("pageshow", refreshAfterPortal);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pageshow", refreshAfterPortal);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [deploymentMode]);
+
   if (deploymentMode === "self-hosted") return null;
 
   async function send(action: BillingAction): Promise<void> {
@@ -101,35 +124,45 @@ export function WorkspaceBillingCard({
     setBusy(action);
     setNotice(null);
     const failedCopy = t(locale, "workspace.billingCommandFailed");
+    const fail = () => setNotice({ kind: "error", message: failedCopy });
     try {
       const { status, body } = await postJson(
         `${apiBase()}/api/billing/subscription/${action}`,
         action === "cancel" ? { atPeriodEnd: true, intentKey } : { intentKey },
       );
       if (status < 200 || status >= 300) {
+        const pending = status === 409 && body.includes("billing_command_in_progress");
         setNotice({
-          kind: status === 409 && body.includes("billing_command_in_progress") ? "warn" : "error",
-          message: t(
-            locale,
-            status === 409 && body.includes("billing_command_in_progress")
-              ? "workspace.billingCommandPending"
-              : "workspace.billingCommandFailed",
-          ),
+          kind: pending ? "warn" : "error",
+          message: t(locale, pending ? "workspace.billingCommandPending" : "workspace.billingCommandFailed"),
         });
         return;
       }
-      intentKeys.current.delete(action);
-      const url = action === "portal" ? parseSubscriptionActionUrl(body) : null;
       if (action === "portal") {
-        if (url === null) setNotice({ kind: "error", message: failedCopy });
-        else window.location.assign(url);
+        // The key survives a 2xx that carries no usable link, or a navigation
+        // the browser refuses: from the user's side the action has not happened.
+        const url = parseSubscriptionActionUrl(body);
+        if (url === null) {
+          fail();
+          return;
+        }
+        portalReturn.current = true;
+        intentKeys.current.delete(action);
+        try {
+          window.location.assign(url);
+        } catch {
+          portalReturn.current = false;
+          intentKeys.current.set(action, intentKey);
+          fail();
+        }
         return;
       }
+      intentKeys.current.delete(action);
       setNotice({ kind: "success", message: t(locale, "workspace.billingCommandSent") });
       // Re-read rather than assume: the state moves only with the provider event.
       setAttempt((previous) => previous + 1);
     } catch {
-      setNotice({ kind: "error", message: failedCopy });
+      fail();
     } finally {
       setBusy(null);
     }

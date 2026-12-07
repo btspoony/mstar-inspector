@@ -338,6 +338,121 @@ describe("workspace billing card", () => {
     }
   });
 
+  test("returning from the portal re-reads the subscription it may have changed", async () => {
+    let subscriptionStatus = "active";
+    const card = await mountCard({
+      respond: (call) => {
+        if (call.method === "POST") return json({ url: "https://billing.example/portal/abc" });
+        return json(withSubscription({ status: subscriptionStatus }));
+      },
+      deploymentMode: "saas",
+    });
+    try {
+      expect(card.text()).toContain(t("en", "workspace.billingStatusActive"));
+      await card.click(t("en", "workspace.billingManage"));
+      expect(card.assigned).toEqual(["https://billing.example/portal/abc"]);
+
+      // The gateway changed the plan while the document was gone.
+      subscriptionStatus = "canceled";
+      const reads = () => card.calls.filter((call) => call.url === "/dashboard/ws_acme/api/billing").length;
+      expect(reads()).toBe(1);
+      await act(async () => {
+        card.win.dispatchEvent(new card.win.Event("pageshow"));
+      });
+      await act(async () => {});
+      expect(reads()).toBe(2);
+      expect(card.text()).toContain(t("en", "workspace.billingStatusCanceled"));
+
+      // A portal tab that is switched back to without a page restore is the
+      // same return: visibility is the other signal.
+      await card.click(t("en", "workspace.billingManage"));
+      await act(async () => {
+        card.win.document.dispatchEvent(new card.win.Event("visibilitychange"));
+      });
+      await act(async () => {});
+      expect(reads()).toBe(3);
+    } finally {
+      await card.close();
+    }
+  });
+
+  test("a return that no portal hand-off preceded re-reads nothing", async () => {
+    const card = await mountCard({ respond: () => json(BILLING), deploymentMode: "saas" });
+    try {
+      const reads = () => card.calls.filter((call) => call.url === "/dashboard/ws_acme/api/billing").length;
+      expect(reads()).toBe(1);
+      await act(async () => {
+        card.win.dispatchEvent(new card.win.Event("pageshow"));
+      });
+      await act(async () => {});
+      expect(reads()).toBe(1);
+    } finally {
+      await card.close();
+    }
+  });
+
+  test("a 2xx with an unusable link keeps the intent so a retry replays it", async () => {
+    let posts = 0;
+    const card = await mountCard({
+      respond: (call) => {
+        if (call.method !== "POST") return json(BILLING);
+        posts += 1;
+        return posts === 1
+          ? json({ url: "https://" })
+          : json({ url: "https://billing.example/portal/abc" });
+      },
+      deploymentMode: "saas",
+    });
+    try {
+      // A malformed link is not navigable, so the action has not happened.
+      await card.click(t("en", "workspace.billingManage"));
+      expect(card.text()).toContain(t("en", "workspace.billingCommandFailed"));
+      expect(card.assigned).toEqual([]);
+
+      await card.click(t("en", "workspace.billingManage"));
+      expect(card.assigned).toEqual(["https://billing.example/portal/abc"]);
+      const keys = card.calls
+        .filter((call) => call.method === "POST")
+        .map((call) => (JSON.parse(call.body) as { intentKey: string }).intentKey);
+      expect(keys).toHaveLength(2);
+      expect(keys[1]).toBe(keys[0] as string);
+    } finally {
+      await card.close();
+    }
+  });
+
+  test("a navigation the browser refuses keeps the intent for the retry", async () => {
+    let posts = 0;
+    const card = await mountCard({
+      respond: (call) => {
+        if (call.method !== "POST") return json(BILLING);
+        posts += 1;
+        return json({ url: `https://billing.example/portal/${posts}` });
+      },
+      deploymentMode: "saas",
+    });
+    const realAssign = card.win.location.assign.bind(card.win.location);
+    try {
+      card.win.location.assign = () => {
+        throw new Error("navigation blocked");
+      };
+      await card.click(t("en", "workspace.billingManage"));
+      expect(card.text()).toContain(t("en", "workspace.billingCommandFailed"));
+
+      card.win.location.assign = realAssign;
+      await card.click(t("en", "workspace.billingManage"));
+      // Only the retry reached navigation; the refused attempt assigned nothing.
+      expect(card.assigned).toEqual(["https://billing.example/portal/2"]);
+      const keys = card.calls
+        .filter((call) => call.method === "POST")
+        .map((call) => (JSON.parse(call.body) as { intentKey: string }).intentKey);
+      expect(keys[1]).toBe(keys[0] as string);
+    } finally {
+      card.win.location.assign = realAssign;
+      await card.close();
+    }
+  });
+
   test("a successful command drops the cached billing read", async () => {
     const { cleanup } = installDom(PATH);
     try {
@@ -391,6 +506,24 @@ describe("billing response parser", () => {
     ).toBeNull();
   });
 
+  test("refuses RP acronyms at a word or acronym boundary, at any depth", () => {
+    for (const payload of [
+      { ...BILLING, credits: { ...BILLING.credits, balanceRPMicros: 100 } },
+      { ...BILLING, credits: { ...BILLING.credits, RPMicros: 100 } },
+      { ...BILLING, credits: { ...BILLING.credits, reservedMicros: 0, rpReserved: 5 } },
+      { ...BILLING, subscription: { ...BILLING.subscription, RPPeriod: "2026-11-15" } },
+      { ...BILLING, lots: [{ ...BILLING.lots[0], lotSourceRp: "free" }] },
+      { ...BILLING, ledger: [{ ...BILLING.ledger[0], nested: { deepest: { rpValue: 1 } } }] },
+    ]) {
+      expect(parseBillingRead(payload), JSON.stringify(payload)).toBeNull();
+    }
+  });
+
+  test("a key that merely contains those letters is not an RP field", () => {
+    // `currentPeriodStart` / `graceUntil` must not trip the guard.
+    expect(parseBillingRead(BILLING)).not.toBeNull();
+  });
+
   test("refuses an unknown status, a non-boolean flag and a missing plan", () => {
     expect(parseBillingRead(withSubscription({ status: "paused" as never }))).toBeNull();
     expect(parseBillingRead(withSubscription({ cancelAtPeriodEnd: 1 as never }))).toBeNull();
@@ -402,6 +535,10 @@ describe("billing response parser", () => {
       "https://billing.example/x",
     );
     expect(parseSubscriptionActionUrl(JSON.stringify({ url: "javascript:alert(1)" }))).toBeNull();
+    expect(parseSubscriptionActionUrl(JSON.stringify({ url: "https://" }))).toBeNull();
+    expect(parseSubscriptionActionUrl(JSON.stringify({ url: "http://" }))).toBeNull();
+    expect(parseSubscriptionActionUrl(JSON.stringify({ url: "ftp://billing.example/x" }))).toBeNull();
+    expect(parseSubscriptionActionUrl(JSON.stringify({ url: "/dashboard/ws_acme/settings" }))).toBeNull();
     expect(parseSubscriptionActionUrl(JSON.stringify({ commandId: "cmd" }))).toBeNull();
     expect(parseSubscriptionActionUrl("not json")).toBeNull();
   });
