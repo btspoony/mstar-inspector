@@ -71,11 +71,33 @@ export type PublicationClaimPhase = 'prepared' | 'sending' | 'unknown' | 'confir
 
 export type PublicationPhase = PublicationClaimPhase | 'applied' | 'failed' | 'superseded';
 
+/**
+ * The three-valued remote-publication fact (recovery architecture §1). It is
+ * independent of `phase` and `recovery_state`: neither `local-error` nor an
+ * empty read proves absence. Persisted proof always reads as `published`.
+ */
+export type PublicationEvidence = 'published' | 'confirmed-absent' | 'unconfirmable';
+
+/** The bounded publication recovery action's durable state (§4.2). */
+export type PublicationActionState =
+  | 'idle' | 'discovering' | 'ready-to-send' | 'sending' | 'applying'
+  | 'adopted' | 'republished' | 'blocked';
+
+/**
+ * The prior dispatch's quiescence evidence (§3.2). Only `zero-dispatch`,
+ * `completed` and `timeout` are quiescent; lease expiry alone is `unknown`
+ * authority, never absence.
+ */
+export type PublicationDispatchState = 'unknown' | 'zero-dispatch' | 'completed' | 'timeout' | 'possibly-sent';
+
 export type PublicationRow = {
   id: string; payload: PublicationPayload; proof: PublicationProof | null;
   phase: 'prepared' | 'sending' | 'confirmed' | 'applied' | 'failed' | 'unknown' | 'superseded';
   lease: Lease | null; attempts: number; nextAttemptMs: number | null;
   recoveryState: 'pending' | 'done' | 'local-error' | 'suspended';
+  evidence: PublicationEvidence; action: PublicationActionState;
+  actionGeneration: number; actionReason: string | null;
+  dispatchState: PublicationDispatchState;
 };
 
 
@@ -104,6 +126,14 @@ function leaseOf(row: { holder: string | null; lease_epoch: number; lease_until_
   return { holder: row.holder, epoch: row.lease_epoch, untilMs: row.lease_until_ms };
 }
 
+/** Persisted proof is the only positive-publication fact; it outranks the
+ *  stored class so a legacy or racing writer can never make proof read as
+ *  absent. A null class on a proofless row is `unconfirmable`, never absent. */
+export function publicationEvidenceOf(row: { proof_json: string | null; publication_evidence: string | null }): PublicationEvidence {
+  if (row.proof_json !== null) return 'published';
+  return (row.publication_evidence as PublicationEvidence | null) ?? 'unconfirmable';
+}
+
 function publicationRowOf(row: ReviewPublicationRow): PublicationRow {
   return {
     id: row.id,
@@ -114,6 +144,11 @@ function publicationRowOf(row: ReviewPublicationRow): PublicationRow {
     attempts: row.attempts,
     nextAttemptMs: row.next_attempt_ms,
     recoveryState: row.recovery_state as PublicationRow["recoveryState"],
+    evidence: publicationEvidenceOf(row),
+    action: row.recovery_action as PublicationActionState,
+    actionGeneration: row.action_generation,
+    actionReason: row.action_reason,
+    dispatchState: row.dispatch_state as PublicationDispatchState,
   };
 }
 
@@ -347,8 +382,10 @@ export async function readPublication(db: D1Like, id: string): Promise<Publicati
  * `applied`/`failed`/`superseded` are terminal) with a free or expired
  * lease can be claimed; claiming increments the epoch, stamps holder and a
  * fresh 120s lease, counts one attempt, and moves `prepared` to `sending`.
- * Returns null when the row is gone, terminal, or another holder owns a
- * live lease.
+ * A `prepared` row owned by a recovery action (`recovery_action <> 'idle'`)
+ * is refused: the ordinary first-send path must never bypass discovery or a
+ * republish authorization. Returns null when the row is gone, terminal, or
+ * another holder owns a live lease.
  */
 export async function claimPublication(
   db: D1Like,
@@ -365,6 +402,7 @@ export async function claimPublication(
            phase = CASE WHEN phase = 'prepared' THEN 'sending' ELSE phase END
        WHERE id = ? AND phase = ?
          AND phase IN ('prepared','sending','unknown','confirmed')
+         AND (phase <> 'prepared' OR recovery_action = 'idle')
          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
        RETURNING holder, lease_epoch, lease_until_ms`,
     )
@@ -381,11 +419,229 @@ export async function claimPublication(
   return { holder, epoch: written.lease_epoch, untilMs: written.lease_until_ms };
 }
 
+/**
+ * The absolute absence certificate (recovery architecture §3.2). It is an
+ * INPUT fact, not something the store infers: every field must come from a
+ * complete authoritative observation whose quiescence and candidate counts
+ * were classified. `appId` is the publication's exact App id as bound by the
+ * caller's credential resolution; `provenance` names how that identity was
+ * proven (a REST `performed_via_github_app` readback, for example).
+ */
+export type PublicationAbsenceEvidence = {
+  publicationId: string;
+  scope: Scope;
+  headSha: string;
+  kind: "review" | "degraded";
+  round: number;
+  targetCommentId: number | null;
+  bodySha256: string;
+  observationId: string;
+  observedMs: number;
+  /** The discovery claim this certificate was produced under. A certificate
+   *  from another epoch/generation is stale and can never authorize a send. */
+  claimEpoch: number;
+  actionGeneration: number;
+  appId: string;
+  provenance: string;
+  dispatch: { state: PublicationDispatchState; evidence: string };
+  coverage: { pages: number; complete: boolean; finalCount: number; stable: boolean };
+  targetObservation: "absent" | "present-other" | "inaccessible";
+  candidates: {
+    exact: number;
+    samePublicationId: number;
+    sameTarget: number;
+    newerRound: number;
+    foreignApp: number;
+  };
+  evidenceDigest: string;
+};
+
+/**
+ * Whether an observation can authorize a stored-payload republish. This is
+ * the §3.2 decision expressed once: complete stable coverage, validated App
+ * identity, quiescent prior dispatch, an authoritative absent target, and
+ * zero exact or conflicting candidates. An incomplete walk, an error, an
+ * ambiguous match or a `local-error` history can never satisfy it.
+ */
+export function absenceEvidenceIsAuthoritative(evidence: PublicationAbsenceEvidence): boolean {
+  const { candidates, dispatch, coverage } = evidence;
+  return evidence.publicationId.length > 0
+    && evidence.observationId.length > 0
+    && evidence.appId.length > 0
+    && evidence.provenance.length > 0
+    && evidence.evidenceDigest.length > 0
+    && evidence.claimEpoch > 0
+    && evidence.actionGeneration > 0
+    && evidence.observedMs > 0
+    && evidence.headSha.length > 0
+    && evidence.bodySha256.length > 0
+    && coverage.complete && coverage.stable
+    && evidence.targetObservation === "absent"
+    && (dispatch.state === "zero-dispatch" || dispatch.state === "completed" || dispatch.state === "timeout")
+    && dispatch.evidence.length > 0
+    && candidates.exact === 0
+    && candidates.samePublicationId === 0
+    && candidates.sameTarget === 0
+    && candidates.newerRound === 0
+    && candidates.foreignApp === 0;
+}
+
+function absenceEvidenceMatchesRow(evidence: PublicationAbsenceEvidence, row: ReviewPublicationRow): boolean {
+  const payload = JSON.parse(row.payload_json) as PublicationPayload;
+  return row.app_id === evidence.appId
+    && row.app_id === evidence.scope.appId
+    && row.installation_id === evidence.scope.installationId
+    && row.owner === evidence.scope.owner
+    && row.repo === evidence.scope.repo
+    && row.pr_number === evidence.scope.prNumber
+    && row.head_sha === evidence.headSha
+    && payload.headSha === evidence.headSha
+    && row.kind === evidence.kind
+    && payload.round === evidence.round
+    && payload.targetCommentId === evidence.targetCommentId
+    && payload.bodySha256 === evidence.bodySha256;
+}
+
+/**
+ * Park an armed trigger cycle whose persisted budget is spent (each armed
+ * claim consumes one unit). A crash after the final claim leaves a due
+ * `pending`/`discovering` row that neither the automatic cap nor a coalesced
+ * trigger may consume again; this transition makes that state explicit and
+ * consistent for the selector (it selects the row once to park it), the claim
+ * (it parks and yields null) and the trigger (it refuses `trigger-budget`).
+ * Only a free/expired lease is parked; live work is never yanked.
+ */
+function parkExhaustedTriggerStatement(
+  db: D1Like,
+  publicationId: string,
+  nowMs: number,
+  triggerId?: string,
+): D1StatementLike {
+  // A trigger-scoped park must not change the row when this trigger already
+  // has an audit: the decision is already recorded and must be replayed.
+  const auditGuard =
+    triggerId === undefined
+      ? ""
+      : ` AND NOT EXISTS (
+            SELECT 1 FROM review_publication_trigger_actions AS existing
+             WHERE existing.publication_id = ? AND existing.trigger_id = ?
+          )`;
+  const binds = triggerId === undefined ? [nowMs, nowMs, publicationId, nowMs] : [nowMs, nowMs, publicationId, nowMs, publicationId, triggerId];
+  return db
+    .prepare(
+      `UPDATE review_publications
+          SET recovery_state = 'local-error', recovery_action = 'blocked',
+              trigger_action_armed = 0, action_reason = 'trigger-budget', action_ms = ?,
+              updated_ms = ?, holder = NULL, lease_until_ms = NULL
+        WHERE id = ? AND recovery_state = 'pending'
+          AND trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
+          AND trigger_attempts >= trigger_max_attempts
+          AND recovery_action IN ('discovering','ready-to-send','sending')
+          AND phase IN ('prepared','sending','unknown') AND proof_json IS NULL
+          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)${auditGuard}`,
+    )
+    .bind(...binds);
+}
+
+async function parkExhaustedTriggerAction(db: D1Like, publicationId: string, nowMs: number): Promise<boolean> {
+  const result = await parkExhaustedTriggerStatement(db, publicationId, nowMs).run();
+  return result.meta.changes === 1;
+}
+
+/** The action states whose claim is still legitimate. Terminal outcomes are
+ *  never re-claimed; a lapsed `sending` action is claimable only by a new
+ *  recovery claim (lease expiry required), which turns it back into
+ *  `discovering` — a possibly-sent action never resumes as a direct send. */
+export const PUBLICATION_RECOVERY_CLAIMABLE_ACTIONS: readonly PublicationActionState[] = [
+  "idle", "discovering", "ready-to-send", "sending",
+];
+
+export type PublicationRecoveryClaim = {
+  lease: Lease;
+  action: { state: PublicationActionState; generation: number };
+};
+
+/**
+ * Claim the row for one bounded recovery action (§4.2, §5 step 1). One
+ * conditional write moves the action to `discovering`, increments the action
+ * generation AND the row lease epoch, and grants a fresh 120s window — so a
+ * stale selector that lost the row can neither record evidence nor authorize
+ * a send. `expectedActionEpoch` (the action generation) additionally refuses
+ * a caller whose snapshot predates the current action. A lapsed `sending`
+ * action IS claimable (the free/expired-lease guard must pass) and always
+ * becomes `discovering`: a possibly-sent republish is rediscovered, never
+ * resent directly. A trigger-armed row also consumes one trigger-budget unit
+ * per claim and is refused once `trigger_attempts` reaches the admitted bound,
+ * so a crash loop cannot outlive its user-triggered cycle. Null means
+ * contention or no eligible row; the caller must not branch from its stale
+ * candidate.
+ */
+export async function claimPublicationRecovery(
+  db: D1Like,
+  input: { publicationId: string; holder: string; expectedActionEpoch?: number; nowMs: number },
+): Promise<PublicationRecoveryClaim | null> {
+  if (input.holder.length === 0) {
+    throw new Error("finding-lifecycle: recovery claim requires a nonblank holder identity");
+  }
+  // A spent trigger cycle left by a crash is parked here rather than selected
+  // forever: the selector surfaces it once, the claim settles it and yields
+  // null (no work to do).
+  if (await parkExhaustedTriggerAction(db, input.publicationId, input.nowMs)) return null;
+  const epochGuard = input.expectedActionEpoch === undefined ? "" : " AND action_generation = ?";
+  const binds: unknown[] = [
+    input.holder,
+    input.nowMs + PUBLICATION_LEASE_MS,
+    input.nowMs,
+    input.nowMs,
+    input.publicationId,
+    input.nowMs,
+  ];
+  if (input.expectedActionEpoch !== undefined) binds.push(input.expectedActionEpoch);
+
+  const claim = await db
+    .prepare(
+      `UPDATE review_publications
+          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?, updated_ms = ?,
+              attempts = attempts + 1, action_generation = action_generation + 1,
+              recovery_action = 'discovering', action_ms = ?,
+              trigger_attempts = CASE WHEN trigger_action_armed = 1
+                                      THEN trigger_attempts + 1 ELSE trigger_attempts END
+        WHERE id = ? AND phase IN ('prepared','sending','unknown','confirmed')
+          AND recovery_state = 'pending'
+          AND recovery_action IN ('idle','discovering','ready-to-send','sending')
+          AND (trigger_action_armed = 0
+               OR (trigger_max_attempts IS NOT NULL AND trigger_attempts < trigger_max_attempts)
+               OR (phase = 'confirmed' AND proof_json IS NOT NULL))
+          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)${epochGuard}
+        RETURNING holder, lease_epoch, lease_until_ms, recovery_action, action_generation`,
+    )
+    .bind(...binds)
+    .run<{
+      holder: string;
+      lease_epoch: number;
+      lease_until_ms: number | null;
+      recovery_action: string;
+      action_generation: number;
+    }>();
+
+  const written = claim.results[0];
+  if (
+    written === undefined ||
+    written.holder !== input.holder ||
+    written.lease_until_ms !== input.nowMs + PUBLICATION_LEASE_MS
+  ) {
+    return null;
+  }
+  return {
+    lease: { holder: input.holder, epoch: written.lease_epoch, untilMs: written.lease_until_ms },
+    action: { state: written.recovery_action as PublicationActionState, generation: written.action_generation },
+  };
+}
+
 
 /** What a publication acquisition is for. Not part of the key: a `recover`
  *  contends with a live `send` of the same action instead of bypassing it. */
 export type PublicationLeaseMode = "send" | "recover";
-
 /** The durable identity of one publishable action on one attempt. `actionKey`
  *  is the mutation (`check:complete`, `comment:<publicationId>`), never a
  *  caller or a delivery. */
@@ -489,6 +745,214 @@ export async function recordPublicationProof(db: D1Like, id: string, lease: Leas
     )
     .run();
   return result.meta.changes > 0;
+}
+
+/**
+ * Record an authoritative absence certificate on the DISCOVERED generation
+ * (§4.2, §5 step 4). This moves the action to `ready-to-send` and persists the
+ * evidence digest/observation; it does NOT grant a send right, and it never
+ * changes the phase. Refused for an unquiescent/incomplete/ambiguous
+ * certificate, a row whose payload identity differs, a stale holder/epoch, a
+ * non-`discovering` action, or a row that already carries proof (proof is
+ * never undone by an observation).
+ */
+export async function recordPublicationAbsence(
+  db: D1Like,
+  publicationId: string,
+  lease: Lease,
+  evidence: PublicationAbsenceEvidence,
+  nowMs: number,
+): Promise<boolean> {
+  if (evidence.publicationId !== publicationId) return false;
+  if (!absenceEvidenceIsAuthoritative(evidence)) return false;
+
+  const row = await db
+    .prepare(`SELECT * FROM review_publications WHERE id = ?`)
+    .bind(publicationId)
+    .first<ReviewPublicationRow>();
+  if (row === null) return false;
+  if (row.holder !== lease.holder || row.lease_epoch !== lease.epoch) return false;
+  if (evidence.claimEpoch !== lease.epoch) return false;
+  if (evidence.actionGeneration !== row.action_generation) return false;
+  if (evidence.observedMs < (row.action_ms ?? 0) || evidence.observedMs > nowMs) return false;
+  if (!absenceEvidenceMatchesRow(evidence, row)) return false;
+
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET recovery_action = 'ready-to-send', publication_evidence = 'confirmed-absent',
+              action_evidence_json = ?, action_evidence_digest = ?, action_evidence_ms = ?,
+              action_success = NULL,
+              dispatch_state = ?, dispatch_evidence_json = ?, action_reason = NULL, updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ?
+          AND recovery_action = 'discovering' AND action_generation = ?
+          AND action_ms <= ?
+          AND recovery_state = 'pending'
+          AND phase IN ('prepared','sending','unknown') AND proof_json IS NULL
+          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+    )
+    .bind(
+      JSON.stringify(evidence), evidence.evidenceDigest, evidence.observedMs,
+      evidence.dispatch.state, evidence.dispatch.evidence, nowMs,
+      publicationId, lease.holder, evidence.claimEpoch, evidence.actionGeneration,
+      evidence.observedMs, nowMs,
+    )
+    .run();
+  return result.meta.changes === 1;
+}
+
+/**
+ * The ONLY transition that grants a second send right (§4.2, §5 step 4):
+ * `ready-to-send` -> `sending`. `sending`/`unknown` phases are left as-is; a
+ * `prepared` row moves to `sending` as its fenced recovery-send form. A reader
+ * that predates the action column only runs discovery on those phases, never
+ * the first-send path, and the explicit `recovery_action='sending'` is what
+ * the recovery sender must honor. The
+ * terminal candidate `action_success='republished'` is persisted BEFORE the
+ * send so a crash after proof still lands the terminal action.
+ *
+ * Evidence returns to `unconfirmable` because a dispatch is now possible. The
+ * transition requires the exact live lease, the absence digest it is
+ * authorizing, no proof, and a possibly-dispatched phase. Zero rows means the
+ * evidence/lease/action moved — return null and send nothing.
+ */
+export async function authorizePublicationRepublish(
+  db: D1Like,
+  publicationId: string,
+  lease: Lease,
+  absenceEvidenceDigest: string,
+  nowMs: number,
+): Promise<Lease | null> {
+  if (absenceEvidenceDigest.length === 0) return null;
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET phase = CASE WHEN phase = 'prepared' THEN 'sending' ELSE phase END,
+              recovery_action = 'sending', action_success = 'republished',
+              publication_evidence = 'unconfirmable', updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ?
+          AND recovery_action = 'ready-to-send'
+          AND action_evidence_digest = ? AND proof_json IS NULL
+          AND phase IN ('prepared','sending','unknown')
+          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+    )
+    .bind(nowMs, publicationId, lease.holder, lease.epoch, absenceEvidenceDigest, nowMs)
+    .run();
+  return result.meta.changes === 1 ? lease : null;
+}
+
+/**
+ * Persist the adoption candidate BEFORE `recordPublicationProof` (§6.2): an
+ * exact remote publication was observed, but proof is not yet local. The
+ * action stays `discovering`; only `action_success='adopted'` is recorded, so
+ * a crash after proof still lets the apply lane's `markPublicationApplied`
+ * land the terminal action. Requires the live claim and no proof yet. It is
+ * idempotent and may REPLACE a `republished` candidate: a rediscovered exact
+ * publication is the truth, and a republish candidate must never block
+ * adoption. The candidate survives a recovery re-claim; an absence
+ * certificate clears it.
+ */
+export async function markPublicationAdoptionCandidate(
+  db: D1Like,
+  publicationId: string,
+  lease: Lease,
+  nowMs: number,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET action_success = 'adopted', updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ?
+          AND proof_json IS NULL
+          AND (action_success IS NULL OR action_success IN ('adopted','republished'))
+          AND recovery_action IN ('discovering','ready-to-send')
+          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+    )
+    .bind(nowMs, publicationId, lease.holder, lease.epoch, nowMs)
+    .run();
+  return result.meta.changes === 1;
+}
+
+/**
+ * Fenced removal of a terminal candidate whose send/proof definitively did
+ * not happen (§7 item 7). Keeps the action and evidence untouched so the
+ * normal discovery/absence path decides the next outcome. Zero rows means the
+ * lease/action moved or no candidate existed.
+ */
+export async function clearPublicationActionSuccess(
+  db: D1Like,
+  publicationId: string,
+  lease: Lease,
+  reason: string,
+  nowMs: number,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET action_success = NULL, action_reason = ?, action_ms = ?, updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ?
+          AND action_success IS NOT NULL
+          AND recovery_action IN ('discovering','ready-to-send','sending','applying')
+          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+    )
+    .bind(recoveryReason(reason), nowMs, nowMs, publicationId, lease.holder, lease.epoch, nowMs)
+    .run();
+  return result.meta.changes === 1;
+}
+
+/** Terminal action outcomes (`adopted`/`republished`) are immutable; `blocked`
+ *  parks the row until a bounded trigger/operator re-arm starts a new action. */
+export type PublicationActionOutcome = "adopted" | "republished" | "blocked";
+
+/**
+ * Persist the action outcome (§4.2). A proven outcome does NOT release the
+ * row lease the apply still needs: it moves the action to `applying`, records
+ * which terminal success the apply will hand off (`action_success`), and
+ * keeps holder/epoch for `applyPublishedLifecycle`. The applied marker lands
+ * that success atomically (see `markPublicationApplied`).
+ *
+ * `blocked` parks recovery (`local-error`) while retaining phase, evidence,
+ * payload and the automatic attempt count, and releases the lease. Both paths
+ * require the live lease. A replayed or mismatched action writes zero rows.
+ */
+export async function recordPublicationActionOutcome(
+  db: D1Like,
+  publicationId: string,
+  lease: Lease,
+  outcome: PublicationActionOutcome,
+  reason: string,
+  nowMs: number,
+): Promise<boolean> {
+  if (outcome === "blocked") {
+    const result = await db
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_action = 'blocked', recovery_state = 'local-error',
+                action_success = NULL, trigger_action_armed = 0,
+                action_reason = ?, action_ms = ?, updated_ms = ?,
+                holder = NULL, lease_until_ms = NULL
+          WHERE id = ? AND holder = ? AND lease_epoch = ?
+            AND recovery_action IN ('idle','discovering','ready-to-send','sending','applying')
+            AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+      )
+      .bind(recoveryReason(reason), nowMs, nowMs, publicationId, lease.holder, lease.epoch, nowMs)
+      .run();
+    return result.meta.changes === 1;
+  }
+
+  const result = await db
+    .prepare(
+      `UPDATE review_publications
+          SET recovery_action = 'applying', action_success = ?, action_reason = ?, action_ms = ?,
+              updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ?
+          AND proof_json IS NOT NULL
+          AND recovery_action IN ('discovering','ready-to-send','sending')
+          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
+    )
+    .bind(outcome, recoveryReason(reason), nowMs, nowMs, publicationId, lease.holder, lease.epoch, nowMs)
+    .run();
+  return result.meta.changes === 1;
 }
 
 /**
@@ -741,6 +1205,11 @@ function markPublicationApplied(db: D1Like, id: string, lease: Lease, nowMs: num
     .prepare(
       `UPDATE review_publications
        SET phase = 'applied', applied_ms = ?, updated_ms = ?, recovery_state = 'done',
+           trigger_action_armed = 0,
+           recovery_action = CASE
+             WHEN action_success IS NOT NULL THEN action_success
+             WHEN recovery_action = 'applying' THEN 'idle'
+             ELSE recovery_action END,
            holder = NULL, lease_until_ms = NULL
        WHERE id = ? AND holder = ? AND lease_epoch = ? AND phase = 'confirmed' AND proof_json IS NOT NULL
          AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
@@ -893,15 +1362,28 @@ function lifecycleApplyBatch(
 
 /**
  * Publication recovery selection (M8 only): recovery pending, due, lease
- * free/expired, attempts under the cap; ordered by due/created/id. Phase is
- * deliberately NOT filtered — the reconciler decides per phase (prepared →
- * send, sending/unknown → read-only discovery, confirmed → apply).
+ * free/expired; ordered by due/created/id. Phase is deliberately NOT filtered
+ * — the reconciler decides per phase (prepared → send, sending/unknown →
+ * read-only discovery, confirmed → apply).
+ *
+ * Past the automatic attempt cap only two independent conditions remain:
+ * a trigger-armed action still inside its own persisted budget (each claim
+ * consumes a unit; re-arm never resets the automatic history), and a
+ * confirmed publication with proof, whose apply must not be starved by the
+ * recovery cap. A plain automatic action stops at the cap; `blocked`/terminal
+ * outcomes and an unarmed row are never selected by the override.
  */
 export async function listPublicationRecovery(db: D1Like, nowMs: number, limit: number, maxAttempts: number): Promise<PublicationRow[]> {
   const rows = await db
     .prepare(
       `SELECT * FROM review_publications
-       WHERE recovery_state = 'pending' AND attempts < ?
+       WHERE recovery_state = 'pending'
+         AND (attempts < ?
+              OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
+                  AND trigger_attempts < trigger_max_attempts)
+              OR (trigger_action_armed = 1 AND trigger_max_attempts IS NOT NULL
+                  AND trigger_attempts >= trigger_max_attempts)
+              OR (phase = 'confirmed' AND proof_json IS NOT NULL))
          AND (next_attempt_ms IS NULL OR next_attempt_ms <= ?)
          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
        ORDER BY COALESCE(next_attempt_ms, created_ms), id
@@ -983,6 +1465,363 @@ export async function retryLifecycleWork(
     .bind(input.nowMs, input.associationId!, ...scopeBinds, input.nowMs)
     .run();
   return result.meta.changes > 0;
+}
+
+/** Why an accepted user trigger did not start a new action. */
+export type PublicationTriggerRefusalReason =
+  | "unknown-publication" | "scope-mismatch" | "terminal-phase" | "suspended" | "trigger-budget";
+
+/**
+ * The explicit-user recovery outcome (§8.3). Only `armed` starts one new
+ * bounded action; `coalesced` joins work that already owns the row, and
+ * `deferred` reports the persisted cooldown without spending anything.
+ */
+export type PublicationTriggerRearmResult =
+  | { kind: "armed"; generation: number }
+  | { kind: "coalesced"; action: PublicationActionState; generation: number }
+  | { kind: "deferred"; nextMs: number; reason: "cooldown" }
+  | { kind: "refused"; reason: PublicationTriggerRefusalReason };
+
+/** Action states that already own the row: a trigger joins them. */
+const TRIGGER_ACTIVE_ACTIONS: readonly PublicationActionState[] = [
+  "discovering", "ready-to-send", "sending", "applying", "adopted", "republished",
+];
+
+type TriggerAuditRow = {
+  outcome: "armed" | "coalesced" | "deferred" | "refused";
+  reason: string | null;
+  prior_action: string | null;
+  action_generation: number;
+  next_ms: number | null;
+};
+
+function replayTriggerOutcome(stored: TriggerAuditRow): PublicationTriggerRearmResult {
+  switch (stored.outcome) {
+    case "armed":
+      return { kind: "armed", generation: stored.action_generation };
+    case "coalesced":
+      return {
+        kind: "coalesced",
+        action: (stored.prior_action ?? "idle") as PublicationActionState,
+        generation: stored.action_generation,
+      };
+    case "deferred":
+      return { kind: "deferred", nextMs: stored.next_ms ?? 0, reason: "cooldown" };
+    case "refused":
+      return { kind: "refused", reason: (stored.reason ?? "unknown-publication") as PublicationTriggerRefusalReason };
+  }
+}
+
+/**
+ * Admit an explicit user retrigger as ONE bounded recovery action on the SAME
+ * publication (§7.1, §8.3). It only moves a blocked/`local-error` row back to
+ * `pending`/`discovering` under the exact scope and a free lease; it never
+ * grants send authority, clears evidence, rewrites the payload or resets the
+ * automatic `attempts`/`last_error` history. The separate trigger budget and
+ * cooldown come from operator runtime settings, never source constants.
+ *
+ * Every attempt appends one trigger-audit row (armed/coalesced/deferred/
+ * refused) with the prior evidence/state/reason. The armed state change and
+ * its audit row are one batch (all-or-nothing). The update stamps
+ * `trigger_current_id`; the audit insert only fires for that exact owner, so a
+ * losing competitor can never forge an armed record. Every path then re-reads
+ * the stored audit row and replays it, so a concurrent same-trigger delivery
+ * never reports `coalesced` now and `armed` on a retry. A redelivered trigger
+ * never repeats work. The prior `action_reason` is retained and audited.
+ */
+export async function rearmPublicationFromTrigger(
+  db: D1Like,
+  input: {
+    publicationId: string;
+    scope: Scope;
+    triggerId: string;
+    actor: string | null;
+    nowMs: number;
+    maxAttempts: number;
+    cooldownMs: number;
+  },
+): Promise<PublicationTriggerRearmResult> {
+  if (input.triggerId.length === 0) {
+    throw new Error("finding-lifecycle: trigger re-arm requires a nonblank trigger identity");
+  }
+  const auditId = `${input.publicationId}:${input.triggerId}`;
+  const audited = await db
+    .prepare(
+      `SELECT outcome, reason, prior_action, action_generation, next_ms
+         FROM review_publication_trigger_actions
+        WHERE publication_id = ? AND trigger_id = ?`,
+    )
+    .bind(input.publicationId, input.triggerId)
+    .first<TriggerAuditRow>();
+  if (audited !== null) return replayTriggerOutcome(audited);
+
+  const row = await db
+    .prepare(`SELECT * FROM review_publications WHERE id = ?`)
+    .bind(input.publicationId)
+    .first<ReviewPublicationRow>();
+  if (row === null) return { kind: "refused", reason: "unknown-publication" };
+
+  const scope = input.scope;
+  if (
+    row.app_id !== scope.appId ||
+    row.installation_id !== scope.installationId ||
+    row.owner !== scope.owner ||
+    row.repo !== scope.repo ||
+    row.pr_number !== scope.prNumber
+  ) {
+    return { kind: "refused", reason: "scope-mismatch" };
+  }
+
+  const action = row.recovery_action as PublicationActionState;
+  const readAudit = async (): Promise<TriggerAuditRow | null> =>
+    db
+      .prepare(
+        `SELECT outcome, reason, prior_action, action_generation, next_ms
+           FROM review_publication_trigger_actions
+          WHERE publication_id = ? AND trigger_id = ?`,
+      )
+      .bind(input.publicationId, input.triggerId)
+      .first<TriggerAuditRow>();
+  // Every non-armed outcome appends one row and then REPLAYS the stored row.
+  // If a concurrent delivery of the same trigger won, its row is what we
+  // replay — the caller never sees `coalesced` here and `armed` on a retry.
+  const auditStatement = (
+    outcome: "coalesced" | "deferred" | "refused",
+    reason: string,
+    generation: number,
+    nextMs: number | null = null,
+  ): D1StatementLike =>
+    db
+      .prepare(
+        `INSERT INTO review_publication_trigger_actions
+           (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+            prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(publication_id, trigger_id) DO NOTHING`,
+      )
+      .bind(
+        auditId, input.publicationId, input.triggerId, input.actor,
+        publicationEvidenceOf(row), row.recovery_state, row.recovery_action, row.action_reason,
+        generation, outcome, reason, nextMs, input.nowMs,
+      );
+  const replayAudit = async (): Promise<PublicationTriggerRearmResult> => {
+    const stored = await readAudit();
+    if (stored === null) {
+      throw new Error("finding-lifecycle: trigger audit row vanished after insert");
+    }
+    return replayTriggerOutcome(stored);
+  };
+  const audit = async (
+    outcome: "coalesced" | "deferred" | "refused",
+    reason: string,
+    generation: number,
+    nextMs: number | null = null,
+  ): Promise<PublicationTriggerRearmResult> => {
+    await auditStatement(outcome, reason, generation, nextMs).run();
+    return await replayAudit();
+  };
+
+  if (row.phase === "failed" || row.phase === "superseded" || row.phase === "applied") {
+    return await audit("refused", "terminal-phase", row.action_generation);
+  }
+  if (row.recovery_state === "suspended") {
+    return await audit("refused", "suspended", row.action_generation);
+  }
+  const liveLease = row.holder !== null && row.lease_until_ms !== null && row.lease_until_ms > input.nowMs;
+  const triggerBudgetSpent =
+    row.trigger_action_armed === 1 &&
+    row.trigger_max_attempts !== null &&
+    row.trigger_attempts >= row.trigger_max_attempts;
+  if (triggerBudgetSpent && !liveLease && row.recovery_state === "pending") {
+    if (row.proof_json !== null) {
+      // Proof exists: apply is owed and must never be parked as a failed
+      // recovery. Clear the spent trigger ownership and join the apply lane.
+      const clearArmed = db
+        .prepare(
+          `UPDATE review_publications
+              SET trigger_action_armed = 0, updated_ms = ?
+            WHERE id = ? AND trigger_action_armed = 1 AND recovery_state = 'pending'
+              AND NOT EXISTS (
+                SELECT 1 FROM review_publication_trigger_actions AS existing
+                 WHERE existing.publication_id = ? AND existing.trigger_id = ?
+              )`,
+        )
+        .bind(input.nowMs, input.publicationId, input.publicationId, input.triggerId);
+      await db.batch([clearArmed, auditStatement("coalesced", "apply-owned", row.action_generation)]);
+      return await replayAudit();
+    }
+    // The last armed claim crashed before proof: park the cycle and record the
+    // refusal in ONE transaction. The audit SELECT is conditioned on the park's
+    // committed result, so a proof landing concurrently cannot produce a false
+    // refusal; a zero-row park re-decides below.
+    const parkAudit = db
+      .prepare(
+        `INSERT INTO review_publication_trigger_actions
+           (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+            prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, action_generation, 'refused', 'trigger-budget', NULL, ?
+           FROM review_publications
+          WHERE id = ? AND recovery_state = 'local-error' AND recovery_action = 'blocked'
+            AND action_reason = 'trigger-budget' AND trigger_action_armed = 0
+            AND proof_json IS NULL AND updated_ms = ?
+         ON CONFLICT(publication_id, trigger_id) DO NOTHING`,
+      )
+      .bind(
+        auditId, input.publicationId, input.triggerId, input.actor,
+        publicationEvidenceOf(row), row.recovery_state, row.recovery_action, row.action_reason,
+        input.nowMs, input.publicationId, input.nowMs,
+      );
+    await db.batch([
+      parkExhaustedTriggerStatement(db, input.publicationId, input.nowMs, input.triggerId),
+      parkAudit,
+    ]);
+    const stored = await readAudit();
+    if (stored !== null) return replayTriggerOutcome(stored);
+
+    // The park wrote nothing: proof or another writer intervened. Record the
+    // result actually observed now, never an unconditional refusal.
+    const current = await db
+      .prepare(`SELECT recovery_state, recovery_action, action_reason, action_generation, proof_json FROM review_publications WHERE id = ?`)
+      .bind(input.publicationId)
+      .first<{
+        recovery_state: string;
+        recovery_action: string;
+        action_reason: string | null;
+        action_generation: number;
+        proof_json: string | null;
+      }>();
+    if (current === null) return { kind: "refused", reason: "unknown-publication" };
+    if (current.proof_json !== null) {
+      const clearArmed = db
+        .prepare(
+          `UPDATE review_publications
+              SET trigger_action_armed = 0, updated_ms = ?
+            WHERE id = ? AND trigger_action_armed = 1 AND recovery_state = 'pending'
+              AND NOT EXISTS (
+                SELECT 1 FROM review_publication_trigger_actions AS existing
+                 WHERE existing.publication_id = ? AND existing.trigger_id = ?
+              )`,
+        )
+        .bind(input.nowMs, input.publicationId, input.publicationId, input.triggerId);
+      await db.batch([clearArmed, auditStatement("coalesced", "apply-owned", current.action_generation)]);
+      return await replayAudit();
+    }
+    if (
+      current.recovery_state === "local-error" &&
+      current.recovery_action === "blocked" &&
+      current.action_reason === "trigger-budget"
+    ) {
+      return await audit("refused", "trigger-budget", current.action_generation);
+    }
+    return await audit("coalesced", "contended", current.action_generation);
+  }
+  // Cooldown is reported before "active work" so a trigger inside an admitted
+  // cycle learns when the same publication can be retried, not just that it
+  // was coalesced.
+  if (row.trigger_next_ms !== null && row.trigger_next_ms > input.nowMs) {
+    return await audit("deferred", "cooldown", row.action_generation, row.trigger_next_ms);
+  }
+  if (TRIGGER_ACTIVE_ACTIONS.includes(action) || liveLease) {
+    return await audit("coalesced", action, row.action_generation);
+  }
+  if (row.recovery_state !== "local-error" && action !== "blocked") {
+    // The automatic lane already owns this due/pending row; do not spend a
+    // user-retry unit to duplicate queued work.
+    return await audit("coalesced", action, row.action_generation);
+  }
+  if (input.maxAttempts <= 0 || row.trigger_attempts >= input.maxAttempts) {
+    return await audit("refused", "trigger-budget", row.action_generation);
+  }
+
+  const cooldownMs = Math.max(0, input.cooldownMs);
+  const expectedGeneration = row.action_generation + 1;
+  const expectedTriggerAttempts = row.trigger_attempts;
+  // The state change and its audit row are one transaction. The audit insert
+  // only fires when THIS update produced its exact generation/attempt stamp,
+  // so a concurrent trigger or claim writes zero rows and no false audit.
+  const update = db
+    .prepare(
+      `UPDATE review_publications
+          SET recovery_state = 'pending', recovery_action = 'discovering',
+              action_generation = action_generation + 1, action_ms = ?,
+              next_attempt_ms = NULL,
+              trigger_max_attempts = ?, trigger_action_armed = 1, trigger_current_id = ?,
+              trigger_last_started_ms = ?, trigger_next_ms = ?,
+              updated_ms = ?
+        WHERE id = ? AND app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
+          AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
+          AND phase IN ('prepared','sending','unknown','confirmed')
+          AND recovery_state IN ('local-error','pending')
+          AND recovery_action IN ('blocked','idle')
+          AND action_generation = ? AND trigger_attempts < ?
+          AND NOT EXISTS (
+            SELECT 1 FROM review_publication_trigger_actions AS existing
+             WHERE existing.publication_id = ? AND existing.trigger_id = ?
+          )
+        RETURNING action_generation`,
+    )
+    .bind(
+      input.nowMs, input.maxAttempts, input.triggerId,
+      input.nowMs, input.nowMs + cooldownMs, input.nowMs,
+      input.publicationId, scope.appId, scope.installationId, scope.owner, scope.repo, scope.prNumber,
+      input.nowMs, row.action_generation, input.maxAttempts,
+      input.publicationId, input.triggerId,
+    );
+  const insertAudit = db
+    .prepare(
+      `INSERT INTO review_publication_trigger_actions
+         (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+          prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, action_generation, 'armed', 'admitted', NULL, ?
+         FROM review_publications
+        WHERE id = ? AND recovery_action = 'discovering'
+          AND trigger_current_id = ?
+          AND action_generation = ? AND trigger_attempts = ? AND trigger_last_started_ms = ?
+          AND NOT EXISTS (
+            SELECT 1 FROM review_publication_trigger_actions
+             WHERE publication_id = ? AND trigger_id = ?
+          )
+       ON CONFLICT(publication_id, trigger_id) DO NOTHING`,
+    )
+    .bind(
+      auditId, input.publicationId, input.triggerId, input.actor,
+      publicationEvidenceOf(row), row.recovery_state, row.recovery_action, row.action_reason,
+      input.nowMs, input.publicationId, input.triggerId,
+      expectedGeneration, expectedTriggerAttempts, input.nowMs,
+      input.publicationId, input.triggerId,
+    );
+
+  const [updated] = await db.batch([update, insertAudit]);
+  // A same-trigger concurrent winner may have committed its armed row while
+  // this update wrote zero rows. Replay that saved outcome — never report
+  // `coalesced` now and `armed` on a redelivery.
+  const stored = await readAudit();
+  if (stored !== null) return replayTriggerOutcome(stored);
+  const written = (updated?.results[0] ?? undefined) as { action_generation?: number } | undefined;
+  if (written?.action_generation !== undefined) {
+    // The update committed. The batched guarded insert must have written the
+    // armed audit; make that invariant explicit rather than ever reporting
+    // `coalesced` for an action that actually started.
+    await db
+      .prepare(
+        `INSERT INTO review_publication_trigger_actions
+           (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+            prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'armed', 'admitted', NULL, ?)
+         ON CONFLICT(publication_id, trigger_id) DO NOTHING`,
+      )
+      .bind(
+        auditId, input.publicationId, input.triggerId, input.actor,
+        publicationEvidenceOf(row), row.recovery_state, row.recovery_action, row.action_reason,
+        written.action_generation, input.nowMs,
+      )
+      .run();
+    return await replayAudit();
+  }
+  // The update lost to a concurrent trigger/claim. Record this trigger's
+  // failed decision under its OWN unique key (no owner dependency), so a
+  // redelivery replays `coalesced` instead of trying — and later arming.
+  return await audit("coalesced", "contended", row.action_generation);
 }
 
 
