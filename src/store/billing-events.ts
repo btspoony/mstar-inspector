@@ -225,12 +225,22 @@ async function pastDueGraceHours(db: D1Like): Promise<number> {
 }
 
 /**
- * The ledger id of one revocation this delivery writes. The transport identity
- * makes the row attributable to exactly one application: the same business
- * `refundId` delivered again is a different row, never a reused one.
+ * The length-framed prefix every revocation of one delivery shares.
+ *
+ * A canonical `sourceEventId` may contain any characters, `:` included, so a
+ * raw `revoke:<source>:<id>:` prefix is NOT a delivery boundary: a delivery
+ * named `evt-r:1` also starts with the prefix of `evt-r`. Framing both
+ * components with their lengths makes the prefix self-delimiting, so no valid
+ * delivery id can be a prefix of another's. The ledger id and the recount
+ * condition are built from this ONE function, so they cannot disagree.
  */
+function refundRevocationPrefix(event: BillingEventEnvelope): string {
+  return `revoke:${event.source.length}:${event.source}:${event.sourceEventId.length}:${event.sourceEventId}:`;
+}
+
+/** The ledger id of one revocation this delivery writes. */
 function refundRevocationEntryId(event: BillingEventEnvelope, lotId: string): string {
-  return `revoke:${event.source}:${event.sourceEventId}:${lotId}`;
+  return `${refundRevocationPrefix(event)}${lotId}`;
 }
 
 /** `ceil(unused × amount ÷ remainingValue)`, capped at the unused balance. */
@@ -998,7 +1008,8 @@ async function subscriptionTransitionStatements(
         // balance change can stand in for the revocation this batch had to
         // write. A debit that moved a chosen lot after the read (even by
         // exactly the prepared amount) leaves those inserts inert, the total
-        // short of the expectation, and the whole refund retryable.
+        // short of the expectation, and the whole refund retryable. The prefix
+        // is length-framed, so another delivery's rows can never be counted.
         ledgerFence(db, {
           id: `refund-fence:${refundId}`,
           workspaceId: event.workspaceId,
@@ -1010,7 +1021,7 @@ async function subscriptionTransitionStatements(
             event.workspaceId,
             cumulativeAmountCents,
             expectedRevoke,
-            `revoke:${event.source}:${event.sourceEventId}:`,
+            refundRevocationPrefix(event),
           ],
         }),
       );

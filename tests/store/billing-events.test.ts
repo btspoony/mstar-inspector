@@ -85,6 +85,7 @@ function refund(
     sequence?: number;
     subscriptionRef?: string;
     periodStart?: string;
+    refundId?: string;
     kind?: "full" | "partial";
     amountCents?: number;
     cumulativeAmountCents?: number;
@@ -102,12 +103,17 @@ function refund(
     payload: {
       subscriptionRef: overrides.subscriptionRef ?? "sub-1",
       periodStart: overrides.periodStart ?? AT,
-      refundId: overrides.sourceEventId ?? "ref-1",
+      refundId: overrides.refundId ?? overrides.sourceEventId ?? "ref-1",
       kind: overrides.kind ?? "full",
       amountCents: overrides.amountCents ?? 2000,
       cumulativeAmountCents: overrides.cumulativeAmountCents ?? 2000,
     },
   };
+}
+
+/** The ledger id a revocation of `lotId` by this delivery must carry. */
+function revocationId(source: string, sourceEventId: string, lotId: string): string {
+  return `revoke:${source.length}:${source}:${sourceEventId.length}:${sourceEventId}:${lotId}`;
 }
 
 function applyOn(
@@ -2000,7 +2006,7 @@ describe("financial effects are decided at the write clock", () => {
     expect(lot?.remaining_micros).toBe(499_999_995);
     expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([
       {
-        id: `revoke:gateway:evt-refund-1:subscription:${WORKSPACE}:sub-1:${AT}`,
+        id: revocationId("gateway", "evt-refund-1", `subscription:${WORKSPACE}:sub-1:${AT}`),
         lot_id: `subscription:${WORKSPACE}:sub-1:${AT}`,
         kind: "revoke",
         amount_micros: -499_999_995,
@@ -2506,7 +2512,14 @@ describe("a refund proves its own revocation, not a coincidental balance", () =>
     expect(
       await applyOn(
         database,
-        refund({ sourceEventId: "evt-r1", sequence: 2, kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }),
+        refund({
+          sourceEventId: "evt-r1",
+          refundId: "refund-shared",
+          sequence: 2,
+          kind: "partial",
+          amountCents: 500,
+          cumulativeAmountCents: 500,
+        }),
       ),
     ).toEqual({ kind: "applied", sequence: 2, type: "subscription.refunded" });
     expect(facts.subscription()?.refunded_cents).toBe(500);
@@ -2518,20 +2531,27 @@ describe("a refund proves its own revocation, not a coincidental balance", () =>
     expect(
       await applyOn(
         database,
-        refund({ sourceEventId: "evt-r2", sequence: 3, kind: "partial", amountCents: 500, cumulativeAmountCents: 1000 }),
+        refund({
+          sourceEventId: "evt-r2",
+          refundId: "refund-shared",
+          sequence: 3,
+          kind: "partial",
+          amountCents: 500,
+          cumulativeAmountCents: 1000,
+        }),
       ),
     ).toEqual({ kind: "applied", sequence: 3, type: "subscription.refunded" });
     expect(facts.subscription()?.refunded_cents).toBe(1000);
     expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(500_000_000);
     expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([
       {
-        id: `revoke:gateway:evt-r1:${lotId}`,
+        id: revocationId("gateway", "evt-r1", lotId),
         lot_id: lotId,
         kind: "revoke",
         amount_micros: -250_000_000,
       },
       {
-        id: `revoke:gateway:evt-r2:${lotId}`,
+        id: revocationId("gateway", "evt-r2", lotId),
         lot_id: lotId,
         kind: "revoke",
         amount_micros: -250_000_000,
@@ -2543,7 +2563,14 @@ describe("a refund proves its own revocation, not a coincidental balance", () =>
     expect(
       await applyOn(
         database,
-        refund({ sourceEventId: "evt-r3", sequence: 4, kind: "partial", amountCents: 500, cumulativeAmountCents: 1000 }),
+        refund({
+          sourceEventId: "evt-r3",
+          refundId: "refund-shared",
+          sequence: 4,
+          kind: "partial",
+          amountCents: 500,
+          cumulativeAmountCents: 1000,
+        }),
       ),
     ).toEqual({ kind: "ignored_stale", sequence: 4 });
     expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(500_000_000);
@@ -2630,5 +2657,124 @@ describe("a deferred replacement never borrows another subscription's grace", ()
     expect(
       facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${NEXT_END}`)?.remaining_micros,
     ).toBe(INCLUDED_MICROS);
+  });
+});
+
+describe("the revocation proof is scoped to the exact delivery", () => {
+  test("a longer delivery id is neither blocked by nor counted as the shorter delivery's ref", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    const lotId = `subscription:${WORKSPACE}:sub-1:${AT}`;
+
+    // `evt-r:1` is a legal transport id whose raw text starts with `evt-r`.
+    expect(
+      await applyOn(
+        database,
+        refund({
+          sourceEventId: "evt-r:1",
+          refundId: "refund-a",
+          sequence: 2,
+          kind: "partial",
+          amountCents: 500,
+          cumulativeAmountCents: 500,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 2, type: "subscription.refunded" });
+
+    // The shorter, later delivery writes 250 000 000 of its own. A raw prefix
+    // would recount the historical row as well (500 000 000) and refuse this.
+    expect(
+      await applyOn(
+        database,
+        refund({
+          sourceEventId: "evt-r",
+          refundId: "refund-b",
+          sequence: 3,
+          kind: "partial",
+          amountCents: 500,
+          cumulativeAmountCents: 1000,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 3, type: "subscription.refunded" });
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(500_000_000);
+    // Ordered by id: the framed 5-character component sorts before the
+    // 7-character one, which is also proof the two rows are distinct.
+    expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([
+      {
+        id: revocationId("gateway", "evt-r", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -250_000_000,
+      },
+      {
+        id: revocationId("gateway", "evt-r:1", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -250_000_000,
+      },
+    ]);
+  });
+
+  test("a historical revocation of the expected amount cannot excuse a matching-debit race", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    const lotId = `subscription:${WORKSPACE}:sub-1:${AT}`;
+
+    // History under `evt-r:1` revokes exactly the 250 000 000 the next refund
+    // will expect, so a raw prefix would let it stand in for that revocation.
+    await applyOn(
+      database,
+      refund({
+        sourceEventId: "evt-r:1",
+        refundId: "refund-a",
+        sequence: 2,
+        kind: "partial",
+        amountCents: 500,
+        cumulativeAmountCents: 500,
+      }),
+    );
+
+    // The debit lands before the refund batch and spends exactly the prepared
+    // revocation, so the refund writes none of its own rows.
+    const racing = raceBeforeBatch(database, () => consume(database, 250_000_000));
+    const current = refund({
+      sourceEventId: "evt-r",
+      refundId: "refund-b",
+      sequence: 3,
+      kind: "partial",
+      amountCents: 500,
+      cumulativeAmountCents: 1000,
+    });
+    await expect(applyOn(racing, current)).rejects.toThrow(
+      /NOT NULL constraint failed: billing_credit_entries\.amount_micros/,
+    );
+
+    // Only the historical delivery has ledger evidence; the receipt did not land.
+    expect(facts.subscription()?.refunded_cents).toBe(500);
+    expect(facts.inbox().map((row) => row.source_event_id)).toEqual(["evt-1", "evt-r:1"]);
+    expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([
+      {
+        id: revocationId("gateway", "evt-r:1", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -250_000_000,
+      },
+    ]);
+    expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(500_000_000);
+
+    // The retry revokes from the live 500 000 000: cumulative 1 000 of 2 000
+    // with 1 500 cents of remaining value → another 250 000 000.
+    expect(await applyOn(database, current)).toEqual({
+      kind: "applied",
+      sequence: 3,
+      type: "subscription.refunded",
+    });
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    expect(facts.entries().filter((entry) => entry.kind === "revoke")).toHaveLength(2);
   });
 });
