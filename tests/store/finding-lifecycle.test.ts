@@ -2313,6 +2313,22 @@ describe("publication evidence and recovery action fences (recovery architecture
     expect(await authorizePublicationRepublish(db, "pub-1", current.lease, "d".repeat(64), 131_000)).toEqual(current.lease);
   });
 
+  test("a prepared recovery row gets a fenced send transition, never a prepared first send", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 2000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { observedMs: 2200 }), 2500)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({ phase: "prepared", recovery_action: "ready-to-send" });
+
+    expect(await authorizePublicationRepublish(db, "pub-1", claim.lease, "d".repeat(64), 3000)).toEqual(claim.lease);
+    // The prepared row is fenced into `sending`: a pre-action reader only discovers it.
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "sending", recovery_action: "sending", action_success: "republished",
+    });
+    expect(await claimPublication(db, "pub-1", "consumer", 4000, "prepared")).toBeNull();
+    expect(await claimPublication(db, "pub-1", "consumer", claim.lease.untilMs + 1, "sending")).not.toBeNull();
+  });
+
   test("a republish authorization is not resumable by the first-send path and lapses into discovery", async () => {
     const db = createSeededTestD1();
     await uncertainPublication(db);
@@ -2395,6 +2411,56 @@ describe("publication evidence and recovery action fences (recovery architecture
     expect(publicationRow(db, "pub-1")).toMatchObject({
       phase: "applied", recovery_action: "adopted", recovery_state: "done", trigger_action_armed: 0,
     });
+  });
+
+  test("an adoption candidate survives a crash re-claim and can replace a republished candidate", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const first = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", first.lease, 4500)).toBe(true);
+
+    // Crash before proof: the claim lapses, and a new claim must keep the candidate.
+    const second = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1", holder: "recovery-2", nowMs: first.lease.untilMs + 1,
+    }))!;
+    expect(publicationRow(db, "pub-1")).toMatchObject({ recovery_action: "discovering", action_success: "adopted" });
+
+    // A republished candidate is rewritten by a rediscovered exact publication.
+    db.raw.prepare("UPDATE review_publications SET action_success = 'republished' WHERE id = 'pub-1'").run();
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", second.lease, second.lease.untilMs - 1)).toBe(true);
+    expect(publicationRow(db, "pub-1").action_success).toBe("adopted");
+
+    // Idempotent re-validation under the same claim.
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", second.lease, second.lease.untilMs - 1)).toBe(true);
+    expect(publicationRow(db, "pub-1").action_success).toBe("adopted");
+  });
+
+  test("an exhausted trigger cycle left by a crash is parked by a trigger and refuses", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'pending', recovery_action = 'discovering',
+                trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2,
+                trigger_current_id = 'old', attempts = 5
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-crash", actor: "user",
+        nowMs: 3000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "refused", reason: "trigger-budget" });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked", action_reason: "trigger-budget",
+      trigger_action_armed: 0,
+    });
+    const audit = triggerAudit(db, "pub-1");
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ outcome: "refused", reason: "trigger-budget" });
   });
 
   test("a republish candidate can be fenced clear on a definite non-send", async () => {
@@ -2499,6 +2565,30 @@ describe("publication evidence and recovery action fences (recovery architecture
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({ trigger_id: "trigger-a", outcome: "armed" });
     expect(publicationRow(db, "pub-1").trigger_current_id).toBe("trigger-a");
+
+    // The SAME trigger delivered twice concurrently: the loser must replay the
+    // winner's saved `armed`, not report `coalesced` and later become armed.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked',
+                trigger_action_armed = 0, trigger_next_ms = NULL, trigger_attempts = 0
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    const sameId = armCompetitorBeforeBatch(db, async () => {
+      const winner = await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-same", actor: "winner",
+        nowMs: 70_000, maxAttempts: 3, cooldownMs: 0,
+      });
+      expect(winner).toEqual({ kind: "armed", generation: 2 });
+    });
+    const duplicate = await rearmPublicationFromTrigger(sameId, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-same", actor: "loser",
+      nowMs: 70_000, maxAttempts: 3, cooldownMs: 0,
+    });
+    expect(duplicate).toEqual({ kind: "armed", generation: 2 });
+    expect(triggerAudit(db, "pub-1").filter((row) => row.trigger_id === "trigger-same")).toHaveLength(1);
   });
 
   test("a re-armed action past the automatic cap stays selectable only within its trigger budget", async () => {
@@ -2536,8 +2626,19 @@ describe("publication evidence and recovery action fences (recovery architecture
       publicationId: "pub-1", holder: "recovery", nowMs: firstClaim.lease.untilMs + 2,
     }))!;
     expect(publicationRow(db, "pub-1").trigger_attempts).toBe(2);
-    // The trigger budget is spent: repeated crashes cannot keep the row selected.
-    expect(await listPublicationRecovery(db, secondClaim.lease.untilMs + 1, 10, 5)).toHaveLength(0);
+    // The trigger budget is spent. The selector surfaces the crashed row once
+    // so the claim can park it; it never becomes ordinary work again.
+    expect(await listPublicationRecovery(db, secondClaim.lease.untilMs + 1, 10, 5)).toHaveLength(1);
+    expect(
+      await claimPublicationRecovery(db, {
+        publicationId: "pub-1", holder: "recovery", nowMs: secondClaim.lease.untilMs + 2,
+      }),
+    ).toBeNull();
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked",
+      action_reason: "trigger-budget", trigger_action_armed: 0, holder: null,
+    });
+    expect(await listPublicationRecovery(db, secondClaim.lease.untilMs + 3, 10, 5)).toHaveLength(0);
   });
 
   test("a confirmed publication with proof is selectable for apply at the automatic cap", async () => {
