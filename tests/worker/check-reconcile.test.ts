@@ -7156,4 +7156,61 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect((db.raw.prepare("SELECT recovery_state FROM review_checks WHERE id = ?").get(third.attempt.identity.attemptId) as { recovery_state: string }).recovery_state)
       .toBe("suspended");
   });
+  test("QC3-04 an ordinary row stops at each stage once the debt window opens", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    // A live-work row (execution window open) released to recovery: the probe
+    // finds the staged publication and the row would defer on it.
+    const runAt = T0 + 120_000;
+    const { attempt, lease } = await claim(db, { executionDeadlineMs: T0 + 900_000 });
+    await releaseCheckClaim(db, attempt.identity.attemptId, lease, T0);
+    // Released live work needs its own due time to re-enter the selector while
+    // its execution window is still open.
+    db.raw.prepare("UPDATE review_checks SET next_attempt_ms = ? WHERE id = ?")
+      .run(T0 + 1, attempt.identity.attemptId);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = runAt;
+    let probes = 0;
+    let proofReads = 0;
+    // Stage 1 (publication probe) crosses the debt window; stage 2 (proof
+    // read) would spend the whole remaining round.
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("has_proof FROM review_publications")) {
+          probes += 1;
+          clock = runAt + 600;
+        }
+        if (sql.includes("SELECT proof_json FROM review_publications")) {
+          proofReads += 1;
+          clock += 3_000;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    const before = await rawRow(db, attempt.identity.attemptId);
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // The probe itself ran, then the ordinary phase yielded BEFORE the proof
+    // read (and before any claim/mutation) so the debt kept its share.
+    expect(probes).toBe(1);
+    expect(proofReads).toBe(0);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    const row = await rawRow(db, attempt.identity.attemptId);
+    // No claim, no attempt and no deferral: the row is exactly as it was.
+    expect(row.attempts).toBe(before.attempts);
+    expect(row.holder).toBe(before.holder);
+    expect(row.next_attempt_ms).toBe(before.next_attempt_ms);
+  });
 });

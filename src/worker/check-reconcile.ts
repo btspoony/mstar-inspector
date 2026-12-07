@@ -1198,24 +1198,31 @@ async function reconcileCheckAttempt(
   let proofPublicationId: string | null = row.publicationId;
   const beforeDeadline = now() < row.executionDeadlineMs;
   const pending = await probePendingPublication(db, row);
+  if (outOfOrdinaryTime(budget, now())) return;
   if (pending.kind === "proven") proofPublicationId = pending.publicationId;
   else if (pending.kind === "pending" && proofPublicationId === null) {
     proofPublicationId = pending.publicationId;
   }
   if (!isCorrection && beforeDeadline && row.desired !== "neutral") {
     const unusable = await pairUnusableReason(db, scope);
+    if (outOfOrdinaryTime(budget, now())) return;
     if (unusable !== null) {
       await suspendUnusablePair(db, scope, unusable, undefined, now, log, summary);
       return;
     }
-    const waiting =
+    const pendingWait =
       waitIsTerminal(pending, proofPublicationId) ||
       pending.kind === "pending" ||
-      pending.kind === "unknown" ||
-      (await readProof(db, row.identity, proofPublicationId)).kind !== "read";
+      pending.kind === "unknown";
+    const proofRead = pendingWait ? null : await readProof(db, row.identity, proofPublicationId);
+    if (outOfOrdinaryTime(budget, now())) return;
+    const waiting = pendingWait || proofRead === null || proofRead.kind !== "read";
     if (waiting) {
       const waitingLease = await claimCheckRecovery(db, attemptId, HOLDER, now(), budget.settings.checkMaxAttempts);
       if (waitingLease === null) return;
+      // No send follows a proof wait; a claim won past the window is simply
+      // left to expire rather than doing one more local write.
+      if (outOfOrdinaryTime(budget, now())) return;
       const nextAttemptMs = Math.min(now() + CHECK_BACKOFF_MS[0]!, row.executionDeadlineMs);
       const rearmed = await deferCheckWithOwed(db, {
         checkAttemptId: attemptId,
@@ -1249,6 +1256,9 @@ async function reconcileCheckAttempt(
 
   const claimed = await claimCheckRecovery(db, attemptId, HOLDER, now(), budget.settings.checkMaxAttempts);
   if (claimed === null) return;
+  // Nothing has been sent or concluded; a claim that landed past the ordinary
+  // window is left to its lease rather than starting a mutation.
+  if (outOfOrdinaryTime(budget, now())) return;
   const lease: Lease = claimed;
 
   const owned = await getCheckOwnership(db, attemptId, lease, now());
