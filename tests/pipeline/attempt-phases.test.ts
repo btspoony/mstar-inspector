@@ -7969,6 +7969,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
     async function runTrigger(
       payloadPatch: Partial<ReviewJobPayload>,
       seed: (db: Seeded) => void,
+      wire: (deps: ProcessDeps, db: Seeded) => void = () => {},
     ): Promise<{ db: Seeded; rows: Array<Record<string, unknown>> }> {
       const { deps, db } = await makeDeps();
       const pending: Promise<unknown>[] = [];
@@ -7982,6 +7983,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
       registerGitOpsCommands(h.sandbox, payload);
       h.sandbox.resolvedSha = SHA;
       seed(db);
+      wire(deps, db);
       await prepareAttempt(deps, makeRef(payload));
       await Promise.allSettled(pending);
       return { db, rows: rowsOf(db) };
@@ -8064,6 +8066,149 @@ describe("the review-attempt log · classifications and publish paths", () => {
       expect(
         db.raw.prepare("SELECT COUNT(*) AS c FROM review_publication_trigger_actions").get(),
       ).toEqual({ c: 0 });
+      expect(family(rows, "workflow_review_classified")).toEqual([
+        expect.objectContaining({ class: "publication_exists" }),
+      ]);
+    });
+
+    test("an active action outranks the cooldown: the second mention coalesces", async () => {
+      const until = Date.now() + 600_000;
+      const { db, rows } = await runTrigger({}, (target) =>
+        seedPublication(target, {
+          phase: "sending",
+          recoveryState: "pending",
+          action: "discovering",
+          triggerNextMs: until,
+        }),
+      );
+      expect(auditRow(db)).toMatchObject({ outcome: "coalesced", prior_action: "discovering" });
+      expect(publicationState(db)).toMatchObject({
+        recovery_state: "pending",
+        recovery_action: "discovering",
+        trigger_next_ms: until,
+      });
+      expect(family(rows, "workflow_review_classified")).toContainEqual(
+        expect.objectContaining({ class: "trigger_coalesced" }),
+      );
+    });
+
+    test("a null-head mention begins a real Check at the checked-out head and links the publication", async () => {
+      const { createCheckLifecycle } = await import("../../src/pipeline/checks");
+      const { remoteFor, scriptedAdapter } = await import("../worker/helpers/check-reconcile");
+      const begun: string[] = [];
+      const { db } = await runTrigger({}, seedPublication, (deps, target) => {
+        const transport = { boundMs: () => 1_000, fetchImpl: async () => new Response("{}") };
+        const adapter = scriptedAdapter(
+          target,
+          {
+            begin: async (identity) => {
+              begun.push(identity.headSha);
+              return { kind: "ready", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) };
+            },
+          },
+          transport,
+        );
+        deps.checks = createCheckLifecycle({
+          db: target as never,
+          nowMs: () => Date.now(),
+          getAdapter: () => adapter,
+          getCheckGate: async () => null,
+        });
+      });
+      expect(begun).toEqual([SHA]);
+      const check = db.raw
+        .prepare(
+          `SELECT head_sha, publication_id, holder, lease_until_ms, recovery_state
+             FROM review_checks ORDER BY created_ms DESC, id DESC LIMIT 1`,
+        )
+        .get() as {
+        head_sha: string;
+        publication_id: string | null;
+        holder: string | null;
+        lease_until_ms: number | null;
+        recovery_state: string;
+      };
+      expect(check.head_sha).toBe(SHA);
+      expect(check.publication_id).toBe("pub-trigger");
+      expect(check.holder).toBeNull();
+      expect(check.lease_until_ms).toBeNull();
+      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
+    });
+
+    test("a re-arm store fault leaves durable debt instead of a silent ACK (no handle)", async () => {
+      const { db, rows } = await runTrigger({}, seedPublication, (deps) => {
+        const base = deps.env.DB;
+        deps.env.DB = {
+          prepare(sql: string) {
+            if (sql.includes("review_publication_trigger_actions")) throw new Error("audit read failed");
+            return base.prepare(sql);
+          },
+          batch: (statements: never) => base.batch(statements),
+        } as never;
+      });
+      const debt = db.raw
+        .prepare(
+          `SELECT cause, create_state, check_attempt_id, alert FROM check_recovery_owed
+            WHERE publication_id = 'pub-trigger' AND trigger_id = 'comment:9001'`,
+        )
+        .get() as { cause: string; create_state: string; check_attempt_id: string | null; alert: string };
+      expect(debt.cause).toBe("store-fault");
+      expect(debt.create_state).toBe("not-sent");
+      expect(debt.check_attempt_id).toBeNull();
+      expect(debt.alert).toContain("did not commit");
+      expect(family(rows, "workflow_review_classified")).toContainEqual(
+        expect.objectContaining({ class: "trigger_refused" }),
+      );
+      expect(publicationState(db).recovery_state).toBe("local-error");
+    });
+
+    test("a re-arm store fault with a live handle records the exact Check on the debt", async () => {
+      const { db, rows } = await runTrigger(
+        {},
+        seedPublication,
+        (deps) => {
+          const base = deps.env.DB;
+          deps.env.DB = {
+            prepare(sql: string) {
+              if (sql.includes("review_publication_trigger_actions")) throw new Error("audit read failed");
+              return base.prepare(sql);
+            },
+            batch: (statements: never) => base.batch(statements),
+          } as never;
+          deps.checks = {
+            begin: async () => HANDLE,
+            terminalize: async () => {},
+            abandonTerminalize: async () => true,
+          };
+        },
+      );
+      const debt = db.raw
+        .prepare(
+          `SELECT cause, create_state, check_attempt_id FROM check_recovery_owed
+            WHERE publication_id = 'pub-trigger' AND trigger_id = 'comment:9001'`,
+        )
+        .get() as { cause: string; create_state: string; check_attempt_id: string | null };
+      expect(debt).toEqual({ cause: "store-fault", create_state: "known", check_attempt_id: ATTEMPT_ID });
+      expect(family(rows, "workflow_review_classified")).toContainEqual(
+        expect.objectContaining({ class: "trigger_refused" }),
+      );
+    });
+
+    test("an applied publication with proof links the Check and never re-arms", async () => {
+      const { db, rows } = await runTrigger(
+        {},
+        (target) => {
+          seedPublication(target, { phase: "applied" });
+          target.raw
+            .prepare(
+              "UPDATE review_publications SET proof_json = ?, recovery_state = 'done' WHERE id = 'pub-trigger'",
+            )
+            .run(JSON.stringify({ publicationId: "pub-trigger" }));
+        },
+      );
+      expect(auditRow(db)).toBeNull();
+      expect(publicationState(db).recovery_state).toBe("done");
+      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
       expect(family(rows, "workflow_review_classified")).toEqual([
         expect.objectContaining({ class: "publication_exists" }),
       ]);

@@ -6,12 +6,16 @@ import { clearCheckOwed, clearConcludedCheckOwed, deferCheckWithOwed } from "../
 import type { D1Like } from "../store/types";
 import {
   attachCheckRunId,
-  CHECK_NAME,
   CHECK_BACKOFF_MS,
+  CHECK_NAME,
+  CHECK_RECOVERY_LEASE_MS,
   checkSuspensionKindOf,
   checkSuspensionReason,
   claimCheckRecovery,
+  deferCheckRecovery,
   dropCheckCorrection,
+  findCheckLinkedToPublication,
+  linkCheckPublication,
   type CheckAttempt,
   type CheckConclusion,
   type CheckRemote,
@@ -63,6 +67,7 @@ import { findPublicationJournal, PUBLICATION_PROOF_WAIT_PHASES } from "../store/
 import {
   CHECK_SUMMARIES,
   CheckRequestNotDispatched,
+  createCheckLifecycle,
   decideConclusion,
   isRequestNotDispatched,
   readCheckExecutor,
@@ -81,6 +86,11 @@ import { createSecretbox } from "../dashboard/secretbox";
 import { getCheckBudgets } from "../dashboard/runtime-config-store";
 import { sha256Hex } from "../pipeline/review-threads";
 import type { ReconcileTransport } from "./lifecycle-reconcile";
+import {
+  listCheckRecoveryOwed,
+  markCheckRecoveryOwedAttempt,
+  resolveCheckRecoveryOwed,
+} from "../store/check-recovery-owed";
 
 
 export type CheckReconcileSummary = {
@@ -433,6 +443,188 @@ function giveUpLine(scope: Scope, workId: string, attempts: number, reason: stri
 }
 
 
+function emptySummary(): CheckReconcileSummary {
+  return { examined: 0, completed: 0, unconfirmed: 0, suspended: 0, gaveUp: 0, errors: 0, deferred: 0 };
+}
+
+/**
+ * §7.2 owed-Check lane: an accepted trigger whose Check could not be created,
+ * concluded or linked leaves one durable obligation. This bounded pass
+ * discharges it at the authoritative head. Duplicate safety comes from durable
+ * facts, never from this pass's own memory: an existing Check linked to the
+ * publication resolves the row outright, and a known attempt id resolves it
+ * too, so the mint happens at most once per obligation.
+ */
+async function reconcileRecoveryDebt(
+  env: ScheduledEnv,
+  db: D1Like,
+  now: () => number,
+  budget: RunBudget,
+  transport: CheckTransport,
+  credentials: CheckCredentialFactory,
+  cache: Map<string, Promise<CheckCredentialResolution>>,
+  log: CheckReconcileLog,
+  summary: CheckReconcileSummary,
+  updateBudgetMs: number | undefined,
+): Promise<{ examined: number; resolved: number }> {
+  const out = { examined: 0, resolved: 0 };
+  const debts = await listCheckRecoveryOwed(db, now(), budget.settings.checkSelectLimit);
+  for (const debt of debts) {
+    budget.rowSpent = 0;
+    budget.refused = false;
+    budget.rowActive = true;
+    out.examined += 1;
+    try {
+      const linked = await findCheckLinkedToPublication(db, debt.publicationId);
+      if (linked !== null) {
+        if (await resolveCheckRecoveryOwed(db, debt.id, linked, now())) out.resolved += 1;
+        continue;
+      }
+      if (debt.checkAttemptId !== null) {
+        // A Check already exists for this obligation; the ordinary lane owns
+        // its conclusion. Minting again would be a second live Check.
+        if (await resolveCheckRecoveryOwed(db, debt.id, debt.checkAttemptId, now())) out.resolved += 1;
+        continue;
+      }
+      if (!canSpend(budget, now(), CREDENTIAL_REQUESTS + 2, true)) return out;
+      const scope: Scope = {
+        appId: debt.appId,
+        installationId: debt.installationId,
+        owner: debt.owner,
+        repo: debt.repo,
+        prNumber: debt.prNumber,
+      };
+      const resolution = await credentialsForPair(
+        db, env, scope, now, budget, transport, credentials, cache, log, summary, updateBudgetMs,
+      );
+      if (resolution.kind !== "ok") {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "not-sent",
+          alert: `check recovery owed: ${UNAVAILABLE_REASON_TEXT[resolution.reason]} — no Check created yet; the publication recovery is unaffected`,
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      const routing = await checkRoutingRow(db, debt.appId, debt.installationId);
+      if (routing === null) {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "not-sent",
+          alert: "check recovery owed: no App routing row — no Check created",
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      if (!canSpend(budget, now(), 2, true)) return out;
+      const lifecycle = createCheckLifecycle({
+        db,
+        nowMs: now,
+        getAdapter: (candidate) =>
+          candidate.appId === scope.appId && candidate.installationId === scope.installationId
+            ? resolution.adapter
+            : null,
+        // Creation needs no gate; the Check lane's own next pass reads it.
+        getCheckGate: async () => null,
+      });
+      let handle: { attemptId: string; lease: Lease } | null = null;
+      try {
+        handle = await lifecycle.begin({
+          scope,
+          githubAppId: routing.github_app_id,
+          headSha: debt.headSha,
+          triggeredBy: debt.triggeredBy,
+          action: debt.action,
+          executionDeadlineMs: now() + CHECK_RECOVERY_LEASE_MS,
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "unknown",
+          alert: `check recovery owed: Check create faulted (${detail}) — a remote run may exist; the next pass adopts before creating`,
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      if (handle === null) {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "not-sent",
+          alert: "check recovery owed: the Check lane refused the mint (no claim) — retrying on its backoff",
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      const mintedAt = now();
+      if (!(await linkCheckPublication(db, handle.attemptId, handle.lease, debt.publicationId, mintedAt))) {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "known",
+          checkAttemptId: handle.attemptId,
+          alert: "check recovery owed: the Check exists but its publication link was fenced off — the Check lane adopts it by id",
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      await deferCheckRecovery(
+        db,
+        handle.attemptId,
+        handle.lease,
+        {
+          state: "pending",
+          nextAttemptMs: now() + CHECK_BACKOFF_MS[0]!,
+          reason: "check created from trigger recovery debt",
+        },
+        now(),
+      );
+      if (await resolveCheckRecoveryOwed(db, debt.id, handle.attemptId, now())) out.resolved += 1;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const last = CHECK_BACKOFF_MS[CHECK_BACKOFF_MS.length - 1]!;
+      await markCheckRecoveryOwedAttempt(db, debt.id, {
+        createState: "unknown",
+        alert: `check recovery owed: reconcile fault (${detail})`,
+        nextAttemptMs: now() + last,
+        nowMs: now(),
+      }).catch(() => false);
+      log.warn({ event: "ops_check_recovery_owed_failed", detail: `${debt.id}: ${detail}` }, "owed-Check reconciliation failed — the debt stays due");
+    } finally {
+      budget.rowActive = false;
+    }
+  }
+  return out;
+}
+
+/**
+ * Public entry for the owed-Check lane, so a focused caller (or a test) can
+ * discharge one batch without running the whole M7 selector.
+ */
+export async function reconcileCheckRecoveryOwed(
+  env: ScheduledEnv,
+  deps: CheckReconcileDeps = {},
+): Promise<{ examined: number; resolved: number }> {
+  const log = deps.log ?? defaultCheckReconcileLog;
+  const db = env.DB;
+  if (!db) return { examined: 0, resolved: 0 };
+  const settings = await getReconcileSettings(db);
+  const now = deps.now ?? (() => Date.now());
+  const budget: RunBudget = {
+    settings: settings.values,
+    spent: 0,
+    deadline: now() + settings.values.checkRunBudgetMs,
+    rowSpent: 0,
+    rowActive: false,
+    refused: false,
+  };
+  const transport = buildTransport(budget, now, deps.fetchImpl);
+  const cache = new Map<string, Promise<CheckCredentialResolution>>();
+  return await reconcileRecoveryDebt(
+    env, db, now, budget, transport, deps.credentials ?? productionCheckCredentials, cache, log,
+    emptySummary(), undefined,
+  );
+}
+
 /**
  * One bounded M7 Check recovery pass. Never throws (the §7.11 composition
  * contract: each cron stage is caught independently — a throw here must never
@@ -506,6 +698,18 @@ export async function reconcileReviewChecks(
       } finally {
         budget.rowActive = false;
       }
+    }
+
+    try {
+      await reconcileRecoveryDebt(
+        env, db, now, budget, transport, credentials, credentialCache, log,
+        summary, checkBudgets.updateMs,
+      );
+    } catch (error) {
+      log.warn(
+        { event: "ops_check_recovery_owed_failed", detail: error instanceof Error ? error.message : String(error) },
+        "owed-Check lane failed — its debts stay due",
+      );
     }
 
     log.info({ event: "ops_check_reconcile", ...summary }, "check reconcile pass complete");

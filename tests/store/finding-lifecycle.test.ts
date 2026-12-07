@@ -2573,6 +2573,24 @@ describe("publication evidence and recovery action fences (recovery architecture
     expect(await clearPublicationActionSuccess(db, "pub-1", claim.lease, "replayed", 6000)).toBe(false);
   });
 
+  test("a parked row inside its trigger cooldown defers visibly", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked', trigger_next_ms = 65000
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    const deferred = await rearmPublicationFromTrigger(db, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-1", actor: "user-1",
+      nowMs: 5000, maxAttempts: 2, cooldownMs: 60_000,
+    });
+    expect(deferred).toEqual({ kind: "deferred", nextMs: 65_000, reason: "cooldown" });
+    expect(triggerAudit(db, "pub-1")[0]).toMatchObject({ outcome: "deferred", reason: "cooldown", next_ms: 65_000 });
+  });
+
   test("user trigger re-arms a blocked row without erasing automatic history", async () => {
     const db = createSeededTestD1();
     await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
@@ -2603,12 +2621,15 @@ describe("publication evidence and recovery action fences (recovery architecture
       prior_reason: "ambiguous evidence", action_generation: 1, outcome: "armed", created_ms: 5000,
     });
 
-    const deferred = await rearmPublicationFromTrigger(db, {
+    // Active ownership outranks the cooldown: the second mention joins the
+    // admitted cycle instead of being told to wait (§8.3).
+    const second = await rearmPublicationFromTrigger(db, {
       publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-2", actor: "user-2",
       nowMs: 6000, maxAttempts: 2, cooldownMs: 60_000,
     });
-    expect(deferred).toEqual({ kind: "deferred", nextMs: 65_000, reason: "cooldown" });
+    expect(second).toEqual({ kind: "coalesced", action: "discovering", generation: 1 });
     expect(publicationRow(db, "pub-1").trigger_attempts).toBe(0);
+
 
     const coalesced = await rearmPublicationFromTrigger(db, {
       publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-3", actor: "user-3",
@@ -2629,7 +2650,7 @@ describe("publication evidence and recovery action fences (recovery architecture
         publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-2", actor: "user-2",
         nowMs: 80_000, maxAttempts: 2, cooldownMs: 60_000,
       }),
-    ).toEqual({ kind: "deferred", nextMs: 65_000, reason: "cooldown" });
+    ).toEqual({ kind: "coalesced", action: "discovering", generation: 1 });
     expect(publicationRow(db, "pub-1").trigger_attempts).toBe(0);
     expect(triggerAudit(db, "pub-1")).toHaveLength(3);
   });
