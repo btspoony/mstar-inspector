@@ -2961,6 +2961,83 @@ describe("uncertain-publication exact discovery (recovery §5.3/§6)", () => {
     expect(pubRow(db, "pub-1").last_error).toBeNull();
   });
 
+  test("production adoption leaves the proof-liveness clock to SQL, and an expired lease is refused", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+
+    // Capture the exact bind list the production-shape run sends to the proof
+    // write. Production derives `now` from the wall clock, so the reconciler
+    // must NOT pre-sample it: the last bind is the SQL clock override.
+    const env = asEnv(db);
+    const inner = env.DB as unknown as D1Like;
+    let proofBinds: unknown[] | undefined;
+    const recordingDb: D1Like = {
+      prepare(query: string) {
+        const statement = inner.prepare(query);
+        if (!query.includes("SET phase = 'confirmed'")) return statement;
+        const bind = statement.bind.bind(statement);
+        return {
+          bind: (...values: unknown[]) => {
+            proofBinds = values;
+            return bind(...values);
+          },
+          first: () => statement.first(),
+          all: () => statement.all(),
+          run: () => statement.run(),
+        } as never;
+      },
+      batch: (statements) => inner.batch(statements),
+    };
+
+    const summary = await reconcileReviewLifecycle(
+      { ...env, DB: recordingDb as unknown as ScheduledEnv["DB"] },
+      {
+        log: SILENT_LOG,
+        // No `now` injected: this is the production shape.
+        reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+      },
+    );
+
+    expect(summary.applied).toBe(1);
+    // Production passes no clock override, so COALESCE falls through to the
+    // database's own strftime('now') at statement execution.
+    expect(proofBinds).toBeDefined();
+    expect(proofBinds![proofBinds!.length - 1]).toBeNull();
+
+    // The negative half: the very same statement shape refuses a lease that
+    // the database clock sees as already expired.
+    // The SQL clock is second-granular, so "expired" must be unambiguously in
+    // the past, not one millisecond ago.
+    const expiredUntilMs = Date.now() - 120_000;
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+           SET phase = 'sending', proof_json = NULL, recovery_state = 'pending',
+               holder = 'expired-holder', lease_epoch = lease_epoch + 1,
+               lease_until_ms = ?
+         WHERE id = 'pub-1'`,
+      )
+      .run(expiredUntilMs);
+    const expired = {
+      publicationId: "pub-1",
+      scope: SCOPE,
+      headSha: SHA,
+      kind: "degraded" as const,
+      round: 1,
+      commentId: 8003,
+      bodySha256: degradedPayload(SCOPE).bodySha256,
+      confirmedMs: Date.now(),
+    };
+    const lease = { holder: "expired-holder", epoch: 2, untilMs: expiredUntilMs };
+    expect(await recordPublicationProof(db, "pub-1", lease, expired)).toBe(false);
+    const row = db.raw
+      .query(`SELECT phase, proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { phase: string; proof_json: string | null };
+    expect(row.phase).toBe("sending");
+    expect(row.proof_json).toBeNull();
+  });
+
   test("first adoption whose apply fails at the attempt cap still converges", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
