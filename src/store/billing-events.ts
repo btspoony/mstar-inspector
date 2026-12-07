@@ -966,13 +966,16 @@ export type ApplyDueBillingEventsResult = {
 };
 
 /**
- * Whether the tenant's entitlement has moved past a deferral's period: a later
- * applied lifecycle/operator/retirement event exists, or the workspace is gone.
+ * Whether the tenant's entitlement has moved past a deferral's period.
  *
- * A deferral promises a period that has not begun yet, so a cancellation, an
- * override, a refund, an expiry or a retirement applied afterwards decides what
- * the tenant actually has. Activating the old future period then would revive
- * entitlement the tenant already left behind.
+ * A deferral promises a period that has not begun yet, so only a later applied
+ * event that actually changes the tenant's entitlement can cancel it: a
+ * cancellation, expiry or refund of the SAME subscription, a period transition
+ * that replaces it or moves it forward, an operator override, or retirement.
+ * A later comp grant and a later `past_due`/`recovered` are payment bookkeeping,
+ * not a different entitlement, so they do NOT supersede a paid renewal.
+ *
+ * `?3` is the deferred event's `subscriptionRef` and `?4` its `periodStart`.
  */
 const SUPERSEDED_SQL = `
   EXISTS (
@@ -981,10 +984,18 @@ const SUPERSEDED_SQL = `
        AND later.outcome = 'applied'
        AND later.sequence > ?2
        AND (
-         later.type IN (
-           'subscription.canceled', 'subscription.past_due', 'subscription.recovered',
-           'subscription.expired', 'subscription.refunded',
-           'operator.plan_override', 'credit.comp_granted'
+         later.type = 'operator.plan_override'
+         OR (later.type = 'subscription.expired' AND later.source = 'system')
+         OR (
+           later.type IN ('subscription.canceled', 'subscription.expired', 'subscription.refunded')
+           AND json_extract(later.payload, '$.subscriptionRef') = ?3
+         )
+         OR (
+           later.type IN ('subscription.started', 'subscription.renewed')
+           AND (
+             json_extract(later.payload, '$.subscriptionRef') <> ?3
+             OR json_extract(later.payload, '$.periodStart') >= ?4
+           )
          )
        ))
   OR NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ?1 AND w.deleted_at IS NULL)`;
@@ -1007,22 +1018,34 @@ export async function applyDueBillingEvents(
   const nowIso = now.toISOString();
   const due = await db
     .prepare(
-      `SELECT d.source, d.source_event_id, d.workspace_id, e.payload, e.sequence
+      `SELECT d.source, d.source_event_id, d.workspace_id, d.due_at, e.payload, e.sequence,
+              json_extract(e.payload, '$.subscriptionRef') AS subscription_ref
          FROM billing_deferred_events d
          JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
         WHERE d.applied_at IS NULL AND d.superseded_at IS NULL AND d.due_at <= ?1
         ORDER BY d.due_at, d.source, d.source_event_id`,
     )
     .bind(nowIso)
-    .all<{ source: string; source_event_id: string; workspace_id: string; payload: string; sequence: number }>();
+    .all<{
+      source: string;
+      source_event_id: string;
+      workspace_id: string;
+      due_at: string;
+      payload: string;
+      sequence: number;
+      subscription_ref: string | null;
+    }>();
 
   let applied = 0;
   let superseded = 0;
   let stillDeferred = 0;
   for (const row of due.results) {
+    // Only a period transition is deferred, so its identity is available; a row
+    // that somehow lacks one is compared by its empty identity, which no later
+    // event can match.
     const stillRelevant = await db
       .prepare(`SELECT CASE WHEN ${SUPERSEDED_SQL} THEN 0 ELSE 1 END AS relevant`)
-      .bind(row.workspace_id, row.sequence)
+      .bind(row.workspace_id, row.sequence, row.subscription_ref ?? "", row.due_at)
       .first<{ relevant: number }>();
     if ((stillRelevant?.relevant ?? 0) === 0) {
       await stmt(

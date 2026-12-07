@@ -962,6 +962,224 @@ describe("a deferral superseded by a later decision never activates", () => {
   });
 });
 
+describe("the supersession predicate is scoped to real entitlement changes", () => {
+  test("a comp grant after the early renewal does not cancel it", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    const granted = await applyOperatorCreditGrant(database, {
+      workspaceId: WORKSPACE,
+      amountMicros: 5_000_000,
+      expiresAt: null,
+      reason: "courtesy",
+      actorLogin: "Support-Bot",
+      now: AT,
+    });
+    expect(granted.status).toBe("applied");
+    const grantId = granted.status === "applied" ? granted.grantId : "";
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+
+    // The comp lot AND the new period's grant both exist.
+    expect(facts.lots()).toEqual([
+      { id: `comp:${grantId}`, source: "comp", remaining_micros: 5_000_000 },
+      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:sub-1:${PERIOD_END}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
+    ]);
+    const balance = await liveBalance(database);
+    expect(balance.balanceMicros).toBe(INCLUDED_MICROS + 5_000_000);
+  });
+
+  test("a later payment-state event does not cancel the paid renewal either", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 3 }));
+    await applyOn(database, lifecycle("subscription.recovered", { sourceEventId: "evt-rec", sequence: 4 }));
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()?.current_period_start).toBe(PERIOD_END);
+    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+      INCLUDED_MICROS,
+    );
+  });
+
+  test("a later replacement subscription supersedes the deferral", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    // A different subscription takes over at the same instant.
+    expect(
+      await applyOn(
+        database,
+        started({ sourceEventId: "evt-swap", sequence: 3, type: "subscription.started", subscriptionRef: "sub-2" }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 3, type: "subscription.started" });
+    const subscriptionBefore = facts.subscription();
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+
+    // The replaced subscription's future period never activates.
+    expect(facts.subscription()).toEqual(subscriptionBefore);
+    expect(facts.subscription()?.subscription_ref).toBe("sub-2");
+    expect(facts.lots().some((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)).toBe(false);
+  });
+
+  test("a later period of the SAME subscription supersedes the earlier deferral", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    // The tenant was renewed further ahead by a later accepted sale.
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-further",
+        sequence: 3,
+        type: "subscription.renewed",
+        periodStart: NEXT_END,
+        periodEnd: "2027-03-05T00:00:00.000Z",
+      }),
+      { now: new Date(NEXT_END) },
+    );
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+    expect(facts.lots().some((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)).toBe(false);
+    expect(facts.subscription()?.current_period_start).toBe(NEXT_END);
+  });
+
+  test("a cancellation recorded for another subscription does not supersede this deferral", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    // An applied cancellation that names a subscription this tenant never had
+    // (a mis-routed delivery that still landed in the inbox): it is evidence of
+    // something else, so it must not decide this deferral's fate.
+    await database.batch([
+      database
+        .prepare(
+          `INSERT INTO billing_events (
+             source, source_event_id, workspace_id, sequence, type, occurred_at,
+             effective_at, payload, payload_hash, outcome, received_at
+           ) VALUES ('gateway', 'evt-foreign-cancel', ?1, 3, 'subscription.canceled', ?2, ?2, ?3, 'h', 'applied', ?2)`,
+        )
+        .bind(WORKSPACE, AT, JSON.stringify({ subscriptionRef: "sub-foreign" })),
+    ]);
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()?.current_period_start).toBe(PERIOD_END);
+  });
+
+  test("a deleted workspace supersedes its deferral even without retirement having run", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    // The soft delete happened outside the billing path: no retirement event,
+    // no deferral invalidation, only the stamp.
+    database.raw.prepare("UPDATE workspaces SET deleted_at = ? WHERE id = ?").run(AT, WORKSPACE);
+    expect(
+      database.raw
+        .query<{ superseded_at: string | null }, []>("SELECT superseded_at FROM billing_deferred_events")
+        .get(),
+    ).toEqual({ superseded_at: null });
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+
+    // Nothing was activated for the retired tenant.
+    expect(facts.subscription()?.current_period_start).toBe(AT);
+    expect(facts.lots().some((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)).toBe(false);
+  });
+});
+
 describe("lifecycle events only touch the subscription they name", () => {
   /** One workspace whose provider subscription has been replaced by a second. */
   async function replaced(): Promise<{ database: TestD1; facts: ReturnType<typeof factsOf> }> {
