@@ -326,30 +326,6 @@ export async function resolveCheckRecoveryOwed(
 }
 
 /**
- * The recorded Check cannot answer this obligation (its row is gone). Clear it
- * so the next pass mints a new generation, and keep the debt due: a broken
- * link is not a discharge.
- */
-export async function releaseCheckRecoveryOwedAttempt(
-  db: D1Like,
-  id: string,
-  input: { alert: string; nextAttemptMs: number; nowMs: number },
-): Promise<boolean> {
-  const written = await db
-    .prepare(
-      `UPDATE check_recovery_owed
-          SET attempts = attempts + 1,
-              create_state = 'not-sent',
-              check_attempt_id = NULL,
-              alert = ?, next_attempt_ms = ?, updated_ms = ?
-        WHERE id = ? AND resolved_ms IS NULL`,
-    )
-    .bind(input.alert, input.nextAttemptMs, input.nowMs, id)
-    .run();
-  return written.meta.changes === 1;
-}
-
-/**
  * Record what a trigger-action retry observed, including its new cause. Used by
  * M7 to execute the persisted re-arm after a store fault instead of treating
  * the failed handoff as a completed one.
