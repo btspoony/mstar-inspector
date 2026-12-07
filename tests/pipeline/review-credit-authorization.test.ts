@@ -447,6 +447,52 @@ describe("prepareAttempt — a retry reuses the pinned factor", () => {
 });
 
 describe("prepareAttempt — terminal cleanup releases the retained hold", () => {
+  test("an active hold retained across retryable failures is released by cleanup", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    const ref = makeRef(payload);
+
+    // Two transient prepare failures model a retry that never gets further.
+    h.sandbox.provisionOutcome = "unavailable";
+    for (let retry = 0; retry < 2; retry += 1) {
+      await expect(prepareAttempt(deps, ref)).rejects.toBeInstanceOf(PhaseTransientError);
+    }
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "active" });
+
+    await cleanupAttempt(deps, ref);
+
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "released" });
+    db.raw.close();
+  });
+
+  test("self-hosted and undeclared cleanup perform no billing read", async () => {
+    for (const deploymentMode of ["self-hosted", undefined]) {
+      const db = await newDatabase();
+      const deps = await buildDeps(db, deploymentMode === undefined ? {} : { deploymentMode });
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      const step = await prepareAttempt(deps, makeRef(payload));
+      expect(step.kind).toBe("prepared");
+
+      let billingReads = 0;
+      const counting: D1Like = {
+        prepare: (sql) => {
+          if (/billing_|workspace_subscriptions/.test(sql)) billingReads += 1;
+          return db.prepare(sql);
+        },
+        batch: (statements) => db.batch(statements),
+      };
+      deps.env.DB = counting as never;
+
+      await cleanupAttempt(deps, makeRef(payload));
+
+      expect(billingReads).toBe(0);
+      db.raw.close();
+    }
+  });
+
   test("a retry that exits at ensureRunnerConfig releases it", async () => {
     const db = await newDatabase();
     const deps = await buildDeps(db, { deploymentMode: "saas" });

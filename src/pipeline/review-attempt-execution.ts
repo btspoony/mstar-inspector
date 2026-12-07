@@ -6663,14 +6663,19 @@ export async function cleanupAttempt(
   // reserved until the sweep's TTL. Only THIS attempt's token is named, and
   // `releaseCreditAuthorization` flips only an `active` hold — so a consumed
   // reservation, or another attempt's, is never touched. A failure here never
-  // changes the cleanup outcome: the sweep is the fallback.
-  try {
-    await releaseCreditAuthorization(deps.env.DB, `usage-attempt:${attemptId}`);
-  } catch (err) {
-    deps.log.warn(
-      { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
-      `Credit hold release failed (the sweep surrenders it at its TTL): ${err instanceof Error ? err.message : String(err)}`,
-    );
+  // changes the cleanup outcome: the sweep is the fallback. The commercial
+  // shape is the only one that owns billing rows, so self-hosted (and an
+  // undeclared shape) returns before touching them — the same classification
+  // the preflight uses.
+  if (deps.env.DEPLOYMENT_MODE === "saas") {
+    try {
+      await releaseCreditAuthorization(deps.env.DB, `usage-attempt:${attemptId}`);
+    } catch (err) {
+      deps.log.warn(
+        { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
+        `Credit hold release failed (the sweep surrenders it at its TTL): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
   let claimed = false;
   try {
