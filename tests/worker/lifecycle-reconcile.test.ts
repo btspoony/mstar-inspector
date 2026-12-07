@@ -5,8 +5,12 @@ import { idemKey } from "../../src/contracts/idem";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import {
   applyPublishedLifecycle,
+  authorizePublicationRepublish,
   claimPublication,
+  claimPublicationRecovery,
+  claimPublicationRepublish,
   publicationEvidenceOf,
+  recordPublicationAbsence,
   captureLineComments,
   PUBLICATION_LEASE_MS,
   listPublicationRecovery,
@@ -3818,4 +3822,180 @@ describe("conditional stored-payload republish (recovery §5)", () => {
       (db.raw.prepare(`SELECT recovery_action FROM review_publications WHERE id = 'pub-1'`).get() as { recovery_action: string }).recovery_action,
     ).toBe("discovering");
   });
+});
+
+describe("dispatch quiescence is never reused across an authorization (L2)", () => {
+  test("authorization flips the prior dispatch fact so a crash cannot certify absence again", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // A send whose fence refuses: zero dispatch, refund, ready-to-send again.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({ kind: "absent", evidence: observationEvidence() }),
+        postPreparedDegraded: async () => {
+          throw new PublicationAuthorityUnavailable("nothing was sent");
+        },
+      }),
+    });
+    const digest = (
+      db.raw.prepare(`SELECT action_evidence_digest FROM review_publications WHERE id = 'pub-1'`).get() as {
+        action_evidence_digest: string | null;
+      }
+    ).action_evidence_digest;
+    expect(digest).not.toBeNull();
+
+    // Authorize under a fresh claim, then simulate a crash before any outcome:
+    // the PREVIOUS completed(502) fact must no longer describe the row.
+    const lease = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: T0 + 1000 }))!;
+    expect(lease).not.toBeNull();
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, digest!, T0 + 1000)).toEqual(lease);
+    const row = db.raw
+      .query(`SELECT dispatch_state, dispatch_evidence_json, recovery_action FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { dispatch_state: string; dispatch_evidence_json: string; recovery_action: string };
+    expect(row).toMatchObject({ dispatch_state: "possibly-sent", recovery_action: "sending" });
+    expect(row.dispatch_evidence_json).toContain("no dispatch outcome recorded");
+
+    // A later complete absence observation cannot certify: the row is no longer
+    // quiescent, so a certificate claiming the old dispatch fact is refused.
+    db.raw
+      .prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL, recovery_action = 'discovering' WHERE id = 'pub-1'`)
+      .run();
+    const again = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: T0 + 2000 }))!;
+    const certificate = {
+      publicationId: "pub-1",
+      scope: SCOPE,
+      headSha: SHA,
+      kind: "degraded" as const,
+      round: 1,
+      targetCommentId: null,
+      bodySha256: "c".repeat(64),
+      observationId: "obs",
+      observedMs: T0 + 2000,
+      claimEpoch: again.lease.epoch,
+      actionGeneration: again.action.generation,
+      appId: APP,
+      provenance: "rest:performed_via_github_app:1001",
+      dispatch: { state: "completed" as const, evidence: "HTTP 502: bad gateway" },
+      coverage: { pages: 2, complete: true, finalCount: 3, stable: true },
+      targetObservation: "absent" as const,
+      candidates: { exact: 0, samePublicationId: 0, sameTarget: 0, newerRound: 0, foreignApp: 0 },
+      evidenceDigest: "f".repeat(64),
+    };
+    expect(await recordPublicationAbsence(db, "pub-1", again.lease, certificate, T0 + 2001)).toBe(false);
+  });
+
+  test("a plain Error that merely says 'timed out' is possibly-sent, not quiescent", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        planReviewUpsert: async (): Promise<UpsertPlan> => ({ action: "create", round: 1 }),
+        postPreparedDegraded: async () => {
+          throw new Error("request timed out while publishing");
+        },
+      }),
+    });
+    expect(
+      (db.raw.prepare(`SELECT dispatch_state FROM review_publications WHERE id = 'pub-1'`).get() as { dispatch_state: string })
+        .dispatch_state,
+    ).toBe("possibly-sent");
+  });
+
+  test("only the transport's own abort/timeout error type is recorded as quiescent", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        planReviewUpsert: async (): Promise<UpsertPlan> => ({ action: "create", round: 1 }),
+        postPreparedDegraded: async () => {
+          throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+        },
+      }),
+    });
+    expect(
+      (db.raw.prepare(`SELECT dispatch_state FROM review_publications WHERE id = 'pub-1'`).get() as { dispatch_state: string })
+        .dispatch_state,
+    ).toBe("timeout");
+  });
+});
+
+describe("an update whose target still shows the verified previous round (L2)", () => {
+  async function seedQuiescentUpdate(pay: PublicationPayload): Promise<TestD1> {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", pay, 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications SET phase = 'sending', attempts = 1,
+           dispatch_state = 'completed', dispatch_evidence_json = 'HTTP 502: bad gateway' WHERE id = 'pub-1'`,
+      )
+      .run();
+    return db;
+  }
+
+  test("degraded: a 502 update republishes over the verified previous-round target", async () => {
+    const pay = degradedPayload(SCOPE, { round: 2, targetCommentId: 7, body: "degraded round 2" });
+    const db = await seedQuiescentUpdate(pay);
+    const sends: Array<Record<string, unknown>> = [];
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: 7, state: "previous-round" } }),
+        }),
+        postPreparedDegraded: async (input) => {
+          sends.push({ ...input });
+          return { posted: true, commentId: 9100 };
+        },
+      }),
+    });
+
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ publicationId: "pub-1", targetCommentId: 7, round: 2, body: "degraded round 2" });
+    expect(summary.applied).toBe(1);
+    const row = db.raw
+      .query(`SELECT phase, recovery_action, proof_json, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { phase: string; recovery_action: string; proof_json: string; action_evidence_json: string };
+    expect(row).toMatchObject({ phase: "applied", recovery_action: "republished" });
+    expect((JSON.parse(row.proof_json) as PublicationProof).commentId).toBe(9100);
+    expect(JSON.parse(row.action_evidence_json).targetObservation).toBe("expected-previous-target");
+  });
+
+  test("review: a 502 update republishes the stored round over the previous-round target", async () => {
+    const pay = reviewPayload(SCOPE, { round: 2, targetCommentId: 7, body: "review round 2" });
+    const db = await seedQuiescentUpdate(pay);
+    const sends: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: 7, state: "previous-round" } }),
+        }),
+        postPreparedReview: async (input) => {
+          sends.push({ ...input });
+          return { commentId: 9200 };
+        },
+      }),
+    });
+
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ publicationId: "pub-1", targetCommentId: 7, round: 2, body: "review round 2" });
+    const row = db.raw
+      .query(`SELECT proof_json, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string | null; action_evidence_json: string };
+    expect((JSON.parse(row.proof_json!) as PublicationProof).commentId).toBe(9200);
+    expect(JSON.parse(row.action_evidence_json).targetObservation).toBe("expected-previous-target");
+  });
+
 });

@@ -534,7 +534,12 @@ export function parseReviewRound(body: string): number | null {
  * is how GitHub distinguishes app-authored comments ("Bot" — the identity
  * our installation posts as) from human ones ("User").
  */
-export type ReviewComment = { id: number; body?: string | null; user?: { type?: string } | null };
+export type ReviewComment = {
+  id: number;
+  body?: string | null;
+  user?: { type?: string; login?: string } | null;
+  performedViaGithubApp?: { id?: number } | null;
+};
 
 /**
  * Find OUR review comment in an issues.listComments response (qc2 F-002):
@@ -866,6 +871,9 @@ export type PostPreparedReviewInput = CommenterTargetInput & {
   notAfterMs?: number;
   attemptId?: string;
   journalClaim?: Lease;
+  /** Exact App identity of the sender, for verifying a no-mutation adoption. */
+  githubAppId?: number;
+  appLogin?: string;
 };
 
 export type PostPreparedDegradedInput = CommenterTargetInput & {
@@ -878,6 +886,9 @@ export type PostPreparedDegradedInput = CommenterTargetInput & {
   notAfterMs?: number;
   attemptId?: string;
   journalClaim?: Lease;
+  /** Exact App identity of the sender, for verifying a no-mutation adoption. */
+  githubAppId?: number;
+  appLogin?: string;
 };
 
 /**
@@ -1098,6 +1109,14 @@ export class PublicationAuthorityUnavailable extends PreparedSendRejected {}
  * a named Check attempt wins (its per-action lease), else the caller's journal
  * claim, else a refusal — absence of a Check handle is not authority.
  */
+/** A no-mutation adoption that cannot be attributed: nothing is sent and the
+ *  caller must rediscover rather than record a proof. */
+function adoptionUnverifiable(publicationId: string): PublicationAuthorityUnavailable {
+  return new PublicationAuthorityUnavailable(
+    `an existing comment already carries this publication body but its exact App/marker/target identity cannot be verified — nothing was sent; rediscovery is required (publication ${publicationId})`,
+  );
+}
+
 export function publicationSendGuard(
   db: D1Like | undefined,
   nowMs: () => number,
@@ -1168,6 +1187,51 @@ async function underPublicationFence<T>(
 }
 
 /**
+ * Whether an existing comment that already carries the EXACT prepared body may
+ * be ADOPTED without a mutation (§5 step 5: "the existing adapter may adopt an
+ * already-exact body and return its id without mutation"). Adoption is a
+ * publication claim, so it needs the exact App provenance, the publication
+ * marker's identity, the staged target and the byte-identical body. Only when
+ * every one verifies is the id trustworthy; an unverifiable match is refused so
+ * the caller returns to discovery instead of recording a proof it cannot
+ * attribute.
+ */
+function adoptionIsVerifiable(
+  comment: ReviewComment,
+  input: {
+    body: string;
+    publicationId: string;
+    headSha: string;
+    kind: "review" | "degraded";
+    /** The staged target, or null for a create plan (no target to match). */
+    targetCommentId: number | null;
+    githubAppId?: number | undefined;
+    appLogin?: string | undefined;
+  },
+): boolean {
+  if (comment.body !== input.body) return false;
+  if (input.targetCommentId !== null && comment.id !== input.targetCommentId) return false;
+  const marker = parsePublicationMarker(comment.body);
+  if (
+    marker === null ||
+    marker.publicationId !== input.publicationId ||
+    marker.headSha !== input.headSha ||
+    marker.kind !== input.kind
+  ) {
+    return false;
+  }
+  const statedAppId = comment.performedViaGithubApp?.id;
+  if (input.githubAppId !== undefined && typeof statedAppId === "number") {
+    return statedAppId === input.githubAppId;
+  }
+  const login = comment.user?.login;
+  if (input.appLogin !== undefined && typeof login === "string") return login === input.appLogin;
+  // Neither an App id nor the App login is known for this comment: the body may
+  // have been copied by a human or another App, so it is not this publication.
+  return false;
+}
+
+/**
  * Publish the EXACT prepared review body against a caller-provided octokit
  * (§7.7 step 8). Before sending, the target is RE-READ and must
  * show its expected previous version — or an already-matching exact
@@ -1216,6 +1280,7 @@ async function publishPreparedReview(
       return createPreparedComment(issues, input);
     }
     if (target.body === input.body) {
+      if (!adoptionIsVerifiable(target, { ...input, kind: "review" })) throw adoptionUnverifiable(input.publicationId);
       return { commentId: target.id };
     }
     if (target.user?.type !== "Bot" || parsedRound(target.body) !== input.round - 1) {
@@ -1243,7 +1308,10 @@ async function publishPreparedReview(
 
   const markerComments = comments.filter((c) => c.user?.type === "Bot" && parsedRound(c.body) !== null);
   for (const marker of markerComments) {
-    if (marker.body === input.body) return { commentId: marker.id };
+    if (marker.body === input.body) {
+      if (!adoptionIsVerifiable(marker, { ...input, kind: "review", targetCommentId: null })) throw adoptionUnverifiable(input.publicationId);
+      return { commentId: marker.id };
+    }
     throw new PreparedSendRejected(
       `a bot review marker (comment ${marker.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
     );
@@ -1316,7 +1384,10 @@ async function publishPreparedDegraded(
       const id = created?.data?.id;
       return { posted: true, commentId: typeof id === "number" ? id : null };
     }
-    if (target.body === input.body) return { posted: true, commentId: target.id };
+    if (target.body === input.body) {
+      if (!adoptionIsVerifiable(target, { ...input, kind: "degraded" })) throw adoptionUnverifiable(input.publicationId);
+      return { posted: true, commentId: target.id };
+    }
     if (target.user?.type !== "Bot" || degradedRoundOf(target.body) !== input.round - 1) {
       throw new PreparedSendRejected(
         `prepared degraded target ${input.targetCommentId} no longer shows its expected previous version (round ${input.round - 1}) — refusing to overwrite (spec §7.7)`,
@@ -1348,7 +1419,10 @@ async function publishPreparedDegraded(
   }
 
   for (const marker of comments.filter((c) => c.user?.type === "Bot" && degradedRoundOf(c.body) !== null)) {
-    if (marker.body === input.body) return { posted: true, commentId: marker.id };
+    if (marker.body === input.body) {
+      if (!adoptionIsVerifiable(marker, { ...input, kind: "degraded", targetCommentId: null })) throw adoptionUnverifiable(input.publicationId);
+      return { posted: true, commentId: marker.id };
+    }
     throw new PreparedSendRejected(
       `a bot degraded marker (comment ${marker.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
     );
