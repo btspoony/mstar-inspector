@@ -8,6 +8,7 @@ import { quotaMonth, quotaStartsOn } from "../../src/store/quota-store";
 import { listQuotaVersions } from "../../src/admin/quota-versions";
 import type { DashboardD1, DashboardD1Statement } from "../../src/dashboard/users";
 import { QUOTA_PLAN_SKIP_REASON, QUOTA_STAGE } from "../../src/contracts/failure-stages";
+import { BYOK_RATE_MAX_BPS } from "../../src/contracts/billing";
 import { RP_PER_CREDIT_MAX } from "../../src/contracts/rp-limits";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
@@ -141,6 +142,7 @@ function candidate(effectiveFrom = nextFirst()): Record<string, unknown> {
     base: { quick: 1, default: 2, deep: 6 },
     source: { byok: 1, shared: 10 },
     rpPerCredit: 20,
+    byokRateBps: 500,
     monthlyRp: { free: 2000, pro: 20000, unlimited: null },
     notes: "fixture",
   };
@@ -175,6 +177,7 @@ describe("GET /_internal_admin/api/quota-versions", () => {
         state: "current",
         base: { quick: 1, default: 2, deep: 6 },
         rpPerCredit: 20,
+        byokRateBps: 500,
         notes: "v1 baseline: free 2000 RP, pro 20000 RP, unlimited uncapped.",
         monthlyRp: { free: 2000, pro: 20000, unlimited: null },
       },
@@ -186,6 +189,7 @@ describe("GET /_internal_admin/api/quota-versions", () => {
         state: "scheduled",
         base: { quick: 50, default: 100, deep: 300 },
         rpPerCredit: 1000,
+        byokRateBps: 500,
         notes:
           "v2: large base 50/100/300, 1 credit = 1000 RP; ceilings scaled by the superseded profile's own base total.",
         monthlyRp: { free: 100_000, pro: 1_000_000, unlimited: null },
@@ -238,11 +242,11 @@ describe("POST /_internal_admin/api/quota-versions/preview", () => {
 
     const res = await adminFetch(db, "POST", "/api/quota-versions/preview", candidate());
     expect(res.status).toBe(200);
-    const impact = (await res.json()) as { count: number; total: number; startsOn: string };
+    const impact = (await res.json()) as { count: number; total: number; startsOn: string; byokRateBps: number };
     const live = db.raw.query("SELECT COUNT(*) AS n FROM workspaces WHERE deleted_at IS NULL").get() as {
       n: number;
     };
-    expect(impact).toEqual({ count: 2, total: live.n, startsOn: nextFirst() });
+    expect(impact).toEqual({ count: 2, total: live.n, startsOn: nextFirst(), byokRateBps: 500 });
   });
 
   test("a NULL candidate ceiling is unlimited: that plan is never counted", async () => {
@@ -293,15 +297,16 @@ describe("POST /_internal_admin/api/quota-versions/preview", () => {
     const blank = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", {
       ...candidate(),
       monthlyRp: { free: null, pro: null, unlimited: null },
-    })).json()) as { count: number; total: number; startsOn: string };
-    expect(blank).toEqual({ count: 0, total: live, startsOn: nextFirst() });
+    })).json()) as { count: number; total: number; startsOn: string; byokRateBps: number };
+    expect(blank).toEqual({ count: 0, total: live, startsOn: nextFirst(), byokRateBps: 500 });
 
     const filled = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", candidate())).json()) as {
       count: number;
       total: number;
       startsOn: string;
+      byokRateBps: number;
     };
-    expect(filled).toEqual({ count: 1, total: live, startsOn: nextFirst() });
+    expect(filled).toEqual({ count: 1, total: live, startsOn: nextFirst(), byokRateBps: 500 });
 
     expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual(before);
   });
@@ -332,7 +337,7 @@ describe("POST /_internal_admin/api/quota-versions", () => {
     seedWorkspace(db, "ws-over");
     seedSubscription(db, "ws-over", "free");
     seedUsage(db, "ws-over", 5000);
-    const stale = { ...candidate(), impact: { count: 0, total: 1, startsOn: nextFirst() } };
+    const stale = { ...candidate(), impact: { count: 0, total: 1, startsOn: nextFirst(), byokRateBps: 500 } };
     const res = await adminFetch(db, "POST", "/api/quota-versions", stale);
     expect(res.status).toBe(409);
     expect(((await res.json()) as { error: string }).error).toContain("preview");
@@ -342,7 +347,7 @@ describe("POST /_internal_admin/api/quota-versions", () => {
   test("publishes one profile with its plan rows and one audit row, mutating nothing else", async () => {
     const db = fixture();
     const before = db.raw.query("SELECT * FROM quota_profiles WHERE id = 'quota-v1'").get();
-    const body = candidate();
+    const body = { ...candidate(), byokRateBps: BYOK_RATE_MAX_BPS };
     const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
       count: number;
       total: number;
@@ -381,6 +386,18 @@ describe("POST /_internal_admin/api/quota-versions", () => {
       },
     ]);
     expect(db.raw.query("SELECT * FROM quota_profiles WHERE id = 'quota-v1'").get()).toEqual(before);
+    expect(
+      db.raw.query("SELECT byok_rate_bps FROM quota_profiles WHERE version = 3").get(),
+    ).toEqual({ byok_rate_bps: BYOK_RATE_MAX_BPS });
+    const detail = JSON.parse(
+      (db.raw.query("SELECT detail_json FROM platform_audit_events").get() as { detail_json: string })
+        .detail_json,
+    ) as Record<string, unknown>;
+    expect(detail.byokRateBps).toBe(BYOK_RATE_MAX_BPS);
+    const listed = (await (await adminFetch(db, "GET", "/api/quota-versions")).json()) as {
+      versions: Array<{ version: number; byokRateBps: number }>;
+    };
+    expect(listed.versions.find((row) => row.version === 3)?.byokRateBps).toBe(BYOK_RATE_MAX_BPS);
   });
 
   // QC F4-2: ONE rate contract. The reader refuses 0, a fraction and a
@@ -389,7 +406,7 @@ describe("POST /_internal_admin/api/quota-versions", () => {
   // `2**53` is refused HERE rather than becoming an unopenable page later.
   test("the rate boundary: the writer refuses what the read domain cannot render", async () => {
     const db = fixture();
-    const impact = { count: 0, total: 1, startsOn: nextFirst() };
+    const impact = { count: 0, total: 1, startsOn: nextFirst(), byokRateBps: 500 };
     for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "1000", 2 ** 53, RP_PER_CREDIT_MAX + 1]) {
       const res = await adminFetch(db, "POST", "/api/quota-versions", {
         ...candidate(),
@@ -411,6 +428,58 @@ describe("POST /_internal_admin/api/quota-versions", () => {
     expect(
       db.raw.query("SELECT rp_per_credit FROM quota_profiles WHERE version = 3").get(),
     ).toEqual({ rp_per_credit: RP_PER_CREDIT_MAX });
+  });
+
+  test("the BYOK rate boundary: 0 and 1500 publish, anything else is refused with no row", async () => {
+    for (const bad of [-1, BYOK_RATE_MAX_BPS + 1, 1.5, Number.NaN, "500", undefined]) {
+      const db = fixture();
+      const body: Record<string, unknown> = {
+        ...candidate(),
+        impact: { count: 0, total: 1, startsOn: nextFirst(), byokRateBps: 500 },
+      };
+      if (bad === undefined) delete body.byokRateBps;
+      else body.byokRateBps = bad;
+      const res = await adminFetch(db, "POST", "/api/quota-versions", body);
+      expect(res.status, `publish ${String(bad)}`).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain("byokRateBps");
+      expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual({
+        n: SEEDED_PROFILES,
+      });
+    }
+
+    for (const bps of [0, BYOK_RATE_MAX_BPS]) {
+      const db = fixture();
+      const body = { ...candidate(), byokRateBps: bps };
+      const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as Record<
+        string,
+        unknown
+      >;
+      // The preview echoes the rate it was computed with, so the publish can pin it.
+      expect(impact.byokRateBps).toBe(bps);
+      const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
+      expect(res.status, `publish ${bps}`).toBe(201);
+      expect(
+        db.raw.query("SELECT byok_rate_bps FROM quota_profiles WHERE version = 3").get(),
+      ).toEqual({ byok_rate_bps: bps });
+    }
+  });
+
+  test("a publish refuses an impact previewed at another rate", async () => {
+    const db = fixture();
+    const body = candidate();
+    const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as Record<
+      string,
+      unknown
+    >;
+    const res = await adminFetch(db, "POST", "/api/quota-versions", {
+      ...body,
+      impact: { ...impact, byokRateBps: BYOK_RATE_MAX_BPS },
+    });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain("byokRateBps");
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual({
+      n: SEEDED_PROFILES,
+    });
   });
 
   test("refuses an effective time that would judge the month in progress", async () => {
@@ -534,6 +603,7 @@ describe("the impact preview agrees with the enqueue", () => {
       base: { quick: 1, default: 2, deep: 6 },
       source: { byok: 1, shared: 10 },
       rpPerCredit: 20,
+      byokRateBps: 500,
       monthlyRp: { free: 2000, pro: 20, unlimited: null },
     };
     const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", numbers)).json()) as {

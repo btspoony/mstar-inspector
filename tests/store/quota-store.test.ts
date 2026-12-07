@@ -14,12 +14,20 @@ import {
 import type { D1Like } from "../../src/store/types";
 import { resolveWorkspacePlan } from "../../src/dashboard/entitlement";
 import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
+import { BYOK_RATE_MAX_BPS } from "../../src/contracts/billing";
+import { isByokRateBps } from "../../src/contracts/rp-limits";
 
 const V1_AT = "2026-10-24T00:00:00.000Z";
 
 function insertProfile(
   db: TestD1,
-  row: { id: string; version?: number; effectiveFrom: string; baseStandard?: number },
+  row: {
+    id: string;
+    version?: number;
+    effectiveFrom: string;
+    baseStandard?: number;
+    byokRateBps?: number;
+  },
 ): void {
   const version =
     row.version ?? (db.raw.query("SELECT COALESCE(MAX(version), 0) + 1 AS n FROM quota_profiles").get() as { n: number }).n;
@@ -27,10 +35,10 @@ function insertProfile(
     .prepare(
       `INSERT INTO quota_profiles (
          id, version, effective_from, base_quick, base_standard, base_deep,
-         rp_per_credit, notes, created_at, created_by
-       ) VALUES (?, ?, ?, 50, ?, 300, 1000, NULL, ?, 'test')`,
+         rp_per_credit, byok_rate_bps, notes, created_at, created_by
+       ) VALUES (?, ?, ?, 50, ?, 300, 1000, ?, NULL, ?, 'test')`,
     )
-    .run(row.id, version, row.effectiveFrom, row.baseStandard ?? 2, row.effectiveFrom);
+    .run(row.id, version, row.effectiveFrom, row.baseStandard ?? 2, row.byokRateBps ?? 500, row.effectiveFrom);
   for (const planId of ["free", "pro", "unlimited"]) {
     db.raw
       .prepare(`INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES (?, ?, ?)`)
@@ -154,6 +162,44 @@ describe("the seeded quota profiles", () => {
     expect(columns).not.toContain("reviews_included");
     db.raw.close();
   });
+
+  test("the BYOK rate column is integer, NOT NULL, defaults to 500 and admits 0..1500", () => {
+    const db = createMigratedTestD1();
+    expect(
+      db.raw
+        .prepare(
+          `SELECT type, "notnull", dflt_value FROM pragma_table_info('quota_profiles')
+            WHERE name = 'byok_rate_bps'`,
+        )
+        .get(),
+    ).toEqual({ type: "INTEGER", notnull: 1, dflt_value: "500" });
+    // Every version authored before the column existed reads the default; no
+    // row and no historical ceiling was rewritten.
+    expect(db.raw.query("SELECT DISTINCT byok_rate_bps AS bps FROM quota_profiles").all()).toEqual([
+      { bps: 500 },
+    ]);
+    const insertAt = (id: string, effectiveFrom: string, bps: number) =>
+      db.raw
+        .prepare(
+          `INSERT INTO quota_profiles (
+             id, version, effective_from, base_quick, base_standard, base_deep,
+             rp_per_credit, byok_rate_bps, notes, created_at, created_by
+           ) VALUES (?, (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+                     ?, 50, 100, 300, 1000, ?, NULL, ?, 'test')`,
+        )
+        .run(id, effectiveFrom, bps, effectiveFrom);
+    expect(() => insertAt("quota-rate-min", "2031-01-01T00:00:00.000Z", 0)).not.toThrow();
+    expect(() =>
+      insertAt("quota-rate-max", "2032-01-01T00:00:00.000Z", BYOK_RATE_MAX_BPS),
+    ).not.toThrow();
+    expect(() => insertAt("quota-rate-low", "2033-01-01T00:00:00.000Z", -1)).toThrow(
+      /CHECK constraint failed/,
+    );
+    expect(() =>
+      insertAt("quota-rate-high", "2034-01-01T00:00:00.000Z", BYOK_RATE_MAX_BPS + 1),
+    ).toThrow(/CHECK constraint failed/);
+    db.raw.close();
+  });
 });
 
 describe("resolveQuotaProfile", () => {
@@ -174,6 +220,25 @@ describe("resolveQuotaProfile", () => {
     insertProfile(db, { id: "quota-v2", effectiveFrom: "2026-11-15T00:00:00.000Z" });
 
     expect((await resolveQuotaProfile(db, "2020-01-01T00:00:00.000Z")).id).toBe("quota-v1");
+    db.raw.close();
+  });
+
+  test("a stored profile carries its BYOK rate; the pre-column seed reads 500", async () => {
+    const db = createMigratedTestD1();
+    expect((await resolveQuotaProfile(db, V1_AT)).byokRateBps).toBe(500);
+    insertProfile(db, {
+      id: "quota-v2",
+      effectiveFrom: "2026-11-15T00:00:00.000Z",
+      byokRateBps: BYOK_RATE_MAX_BPS,
+    });
+    expect((await resolveQuotaProfile(db, "2026-11-15T00:00:00.000Z")).byokRateBps).toBe(
+      BYOK_RATE_MAX_BPS,
+    );
+    // The resolver every face and the metering write share pins the same rate.
+    expect(
+      (await resolveWorkspaceMonthlyQuota(db, "default", "pro", new Date("2026-11-20T00:00:00.000Z")))
+        .profile.byokRateBps,
+    ).toBe(BYOK_RATE_MAX_BPS);
     db.raw.close();
   });
 
@@ -259,6 +324,7 @@ describe("rpFor — ceil(base × multiplier)", () => {
     effectiveFrom: V1_AT,
     base: { quick: 50, default: 100, deep: 300 },
     rpPerCredit: 1000,
+    byokRateBps: 500,
   };
 
   const cases: Array<{ base: number; multiplier: number; rp: number; why: string }> = [
@@ -300,6 +366,7 @@ describe("rpFor — ceil(base × multiplier)", () => {
       ...profile,
       base: { quick: 60, default: 120, deep: 360 },
       rpPerCredit: 500,
+      byokRateBps: 500,
     };
     expect(rpFor("deep", 1.5, repriced)).toBe(540);
     expect(rpFor("quick", 1.5, repriced)).toBe(90);
@@ -413,6 +480,27 @@ describe("the price and ceiling reads answer from ONE statement", () => {
       expect(() => planMonthlyRp("quota-v1", { free: 1000 }, planId)).toThrow(
         "has no ceiling for plan",
       );
+    }
+  });
+});
+
+describe("isByokRateBps — the pinned rate's one domain", () => {
+  test("admits 0 and the bound, inclusive", () => {
+    for (const bps of [0, 1, 500, BYOK_RATE_MAX_BPS]) expect(isByokRateBps(bps)).toBe(true);
+  });
+
+  test("refuses a negative, a fraction, a non-number and anything past the bound", () => {
+    for (const bad of [
+      -1,
+      BYOK_RATE_MAX_BPS + 1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      "500",
+      null,
+      undefined,
+    ]) {
+      expect(isByokRateBps(bad), String(bad)).toBe(false);
     }
   });
 });

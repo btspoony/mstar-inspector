@@ -1,6 +1,7 @@
 import { FREE_PLAN_ID } from "../dashboard/entitlement";
 import type { DashboardD1 } from "../dashboard/users";
-import { isRpCeiling, isRpPerCredit, QUOTA_BASE_MAX, RP_PER_CREDIT_MAX } from "../contracts/rp-limits";
+import { BYOK_RATE_MAX_BPS } from "../contracts/billing";
+import { isByokRateBps, isRpCeiling, isRpPerCredit, QUOTA_BASE_MAX, RP_PER_CREDIT_MAX } from "../contracts/rp-limits";
 import {
   decodeQuotaProfiles,
   pickQuotaProfile,
@@ -26,6 +27,7 @@ export type QuotaVersionRow = {
   state: "past" | "current" | "scheduled";
   base: Record<ReviewLevel, number>;
   rpPerCredit: number;
+  byokRateBps: number;
   notes: string | null;
   monthlyRp: Record<string, number | null>;
 };
@@ -73,6 +75,7 @@ export async function listQuotaVersions(db: DashboardD1, now: Date): Promise<Quo
           : ("past" as const),
     base: profile.base,
     rpPerCredit: profile.rpPerCredit,
+    byokRateBps: profile.byokRateBps,
     notes: profile.notes,
     monthlyRp: profile.monthlyRp,
   }));
@@ -92,6 +95,7 @@ export async function listQuotaVersions(db: DashboardD1, now: Date): Promise<Quo
 /** The candidate numbers a preview and a publish share. */
 export type QuotaCandidate = {
   effectiveFrom: string;
+  byokRateBps: number;
   monthlyRp: Record<string, number | null>;
 };
 
@@ -99,6 +103,8 @@ export type QuotaImpact = {
   count: number;
   total: number;
   startsOn: string;
+  /** The rate the previewed numbers were computed with. */
+  byokRateBps: number;
 };
 
 async function liveWorkspacePlans(db: DashboardD1): Promise<Array<{ id: string; planId: string }>> {
@@ -149,7 +155,12 @@ export async function previewQuotaImpact(
       count += 1;
     }
   }
-  return { count, total: workspaces.length, startsOn: quotaStartsOn(candidate.effectiveFrom) };
+  return {
+    count,
+    total: workspaces.length,
+    startsOn: quotaStartsOn(candidate.effectiveFrom),
+    byokRateBps: candidate.byokRateBps,
+  };
 }
 
 /** The full create request: the candidate numbers plus its pricing fields. */
@@ -166,8 +177,8 @@ export type CreateQuotaVersionOutcome =
 const PROFILE_INSERT_SQL = `
   INSERT INTO quota_profiles
     (id, version, effective_from, base_quick, base_standard, base_deep,
-     rp_per_credit, notes, created_at, created_by)
-  SELECT ?1, COALESCE(MAX(version), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+     rp_per_credit, byok_rate_bps, notes, created_at, created_by)
+  SELECT ?1, COALESCE(MAX(version), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
     FROM quota_profiles`;
 
 const PLAN_INSERT_SQL = `
@@ -209,6 +220,7 @@ export async function createQuotaVersion(
           input.base.default,
           input.base.deep,
           input.rpPerCredit,
+          input.byokRateBps,
           input.notes,
           now,
           actorLogin,
@@ -226,6 +238,7 @@ export async function createQuotaVersion(
             effectiveFrom: input.effectiveFrom,
             base: input.base,
             rpPerCredit: input.rpPerCredit,
+            byokRateBps: input.byokRateBps,
             monthlyRp: input.monthlyRp,
             notes: input.notes,
           }),
@@ -281,6 +294,13 @@ export function parseQuotaCandidate(body: unknown, planIds: readonly string[]): 
   if (effectiveFrom === null) {
     return { ok: false, error: `effectiveFrom ${JSON.stringify(fields.effectiveFrom)} is not a calendar date (YYYY-MM-DD)` };
   }
+  const byokRateBps = isByokRateBps(fields.byokRateBps) ? fields.byokRateBps : null;
+  if (byokRateBps === null) {
+    return {
+      ok: false,
+      error: `byokRateBps must be a whole number of basis points from 0 to ${BYOK_RATE_MAX_BPS}`,
+    };
+  }
   const monthlyRp = record(fields.monthlyRp);
   if (monthlyRp === null) {
     return { ok: false, error: "monthlyRp must be an object keyed by plan id" };
@@ -306,7 +326,7 @@ export function parseQuotaCandidate(body: unknown, planIds: readonly string[]): 
     }
     ceilings[planId] = rp;
   }
-  return { ok: true, value: { effectiveFrom, monthlyRp: ceilings } };
+  return { ok: true, value: { effectiveFrom, byokRateBps, monthlyRp: ceilings } };
 }
 
 /**
@@ -365,5 +385,7 @@ export function parseQuotaImpact(body: unknown): QuotaImpact | null {
   if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
   if (typeof total !== "number" || !Number.isInteger(total) || total < 0) return null;
   if (typeof startsOn !== "string") return null;
-  return { count, total, startsOn };
+  const byokRateBps = isByokRateBps(impact.byokRateBps) ? impact.byokRateBps : null;
+  if (byokRateBps === null) return null;
+  return { count, total, startsOn, byokRateBps };
 }

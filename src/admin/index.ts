@@ -1039,12 +1039,20 @@ async function publishQuotaVersion(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry the impact you previewed: POST /api/quota-versions/preview first, then publish with its { count, total, startsOn }",
+          "body must carry the impact you previewed: POST /api/quota-versions/preview first, then publish with its { count, total, startsOn, byokRateBps }",
       },
       400,
     );
   }
   const fresh = await previewQuotaImpact(db, candidate.value, now);
+  if (fresh.byokRateBps !== impact.byokRateBps) {
+    return c.json(
+      {
+        error: `byokRateBps changed since it was previewed (it is ${fresh.byokRateBps} now); preview these numbers again before publishing`,
+      },
+      409,
+    );
+  }
   if (fresh.count !== impact.count || fresh.total !== impact.total || fresh.startsOn !== impact.startsOn) {
     return c.json(
       {

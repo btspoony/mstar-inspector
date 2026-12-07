@@ -24,6 +24,7 @@ const PROFILE: QuotaProfile = {
   effectiveFrom: TS,
   base: { quick: 50, default: 100, deep: 300 },
   rpPerCredit: 1000,
+  byokRateBps: 500,
 };
 
 /**

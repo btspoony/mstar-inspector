@@ -269,7 +269,7 @@ describe("migrations/0138_perf_cron_indexes.sql", () => {
     const captured: string[] = [];
     await previewQuotaImpact(
       capturing(db, captured) as never,
-      { effectiveFrom: "2026-12-01T00:00:00.000Z", monthlyRp: {} },
+      { effectiveFrom: "2026-12-01T00:00:00.000Z", byokRateBps: 500, monthlyRp: {} },
       new Date("2026-12-01T00:00:00.000Z"),
     );
     const sql = captured.find((query) => query.includes("FROM workspace_quota_binding"));
