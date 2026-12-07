@@ -79,6 +79,7 @@ const {
   PhaseTransientError,
   prepareAttempt,
   publishAttempt,
+  rearmPublicationForTrigger,
   reviewAttempt,
   settleAttemptFailure,
   settleSkippedRow,
@@ -7886,6 +7887,200 @@ describe("the review-attempt log · classifications and publish paths", () => {
     expect(family(rows, "workflow_review_classified")).toEqual([
       expect.objectContaining({ class: "publication_exists" }),
     ]);
+  });
+
+  describe("explicit publication retrigger (§7.1)", () => {
+    type Seeded = TestD1;
+    /** A parked publication (the retrigger's only admitted shape) for this scope/head. */
+    function seedPublication(
+      db: Seeded,
+      fields: {
+        phase?: string;
+        recoveryState?: string;
+        action?: string;
+        reason?: string | null;
+        actionGeneration?: number;
+        triggerNextMs?: number | null;
+        attempts?: number;
+      } = {},
+    ): void {
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, created_ms, updated_ms, recovery_state, recovery_action,
+              action_reason, action_generation, trigger_next_ms, attempts, last_error)
+           VALUES ('pub-trigger', ?, 123, 'acme', 'widgets', 42, ?, 'review', ?,
+                   '{}', 1000, 1000, ?, ?, ?, ?, ?, 2, 'boom')`,
+        )
+        .run(
+          TEST_APP_ID,
+          SHA,
+          fields.phase ?? "confirmed",
+          fields.recoveryState ?? "local-error",
+          fields.action ?? "blocked",
+          fields.reason === undefined ? "legacy-exhausted" : fields.reason,
+          fields.actionGeneration ?? 1,
+          fields.triggerNextMs ?? null,
+        );
+    }
+
+    function publicationState(db: Seeded): {
+      recovery_state: string;
+      recovery_action: string;
+      trigger_action_armed: number;
+      trigger_max_attempts: number | null;
+      trigger_attempts: number;
+      action_reason: string | null;
+      attempts: number;
+      trigger_next_ms: number | null;
+    } {
+      return db.raw
+        .prepare(
+          `SELECT recovery_state, recovery_action, trigger_action_armed, trigger_max_attempts,
+                  trigger_attempts, action_reason, attempts, trigger_next_ms
+             FROM review_publications WHERE id = 'pub-trigger'`,
+        )
+        .get() as never;
+    }
+
+    function auditRow(
+      db: Seeded,
+      triggerId = "comment:9001",
+    ):
+      | {
+          outcome: string;
+          reason: string | null;
+          prior_action: string | null;
+          prior_reason: string | null;
+          action_generation: number;
+          next_ms: number | null;
+        }
+      | undefined {
+      return db.raw
+        .prepare(
+          `SELECT outcome, reason, prior_action, prior_reason, action_generation, next_ms
+             FROM review_publication_trigger_actions
+            WHERE publication_id = 'pub-trigger' AND trigger_id = ?`,
+        )
+        .get(triggerId) as never;
+    }
+
+    async function runTrigger(
+      payloadPatch: Partial<ReviewJobPayload>,
+      seed: (db: Seeded) => void,
+    ): Promise<{ db: Seeded; rows: Array<Record<string, unknown>> }> {
+      const { deps, db } = await makeDeps();
+      const pending: Promise<unknown>[] = [];
+      deps.background = { waitUntil: (promise) => pending.push(promise) };
+      const payload = makePayload({
+        triggered_by: "issue_comment",
+        comment_id: 9001,
+        head_sha: null,
+        ...payloadPatch,
+      });
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      seed(db);
+      await prepareAttempt(deps, makeRef(payload));
+      await Promise.allSettled(pending);
+      return { db, rows: rowsOf(db) };
+    }
+
+    test("re-arms the parked publication with the operator budget and no paid review", async () => {
+      const { db, rows } = await runTrigger({}, seedPublication);
+      expect(auditRow(db)).toMatchObject({
+        outcome: "armed",
+        prior_action: "blocked",
+        prior_reason: "legacy-exhausted",
+      });
+      const state = publicationState(db);
+      expect(state).toMatchObject({
+        recovery_state: "pending",
+        recovery_action: "discovering",
+        trigger_action_armed: 1,
+        trigger_max_attempts: 2,
+        trigger_attempts: 0,
+        action_reason: "legacy-exhausted",
+        attempts: 2,
+      });
+      expect(state.trigger_next_ms).toBeGreaterThan(0);
+      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM reviews").get()).toEqual({ c: 0 });
+      expect(family(rows, "workflow_usage_applied")).toEqual([]);
+      expect(family(rows, "workflow_review_classified")).toContainEqual(
+        expect.objectContaining({ class: "trigger_rearmed" }),
+      );
+    });
+
+    test("coalesces with an action that already owns the row", async () => {
+      const { db, rows } = await runTrigger({}, (target) =>
+        seedPublication(target, { phase: "sending", recoveryState: "pending", action: "discovering" }),
+      );
+      expect(auditRow(db)).toMatchObject({ outcome: "coalesced", prior_action: "discovering" });
+      expect(publicationState(db)).toMatchObject({
+        recovery_state: "pending",
+        recovery_action: "discovering",
+        trigger_action_armed: 0,
+      });
+      expect(family(rows, "workflow_review_classified")).toContainEqual(
+        expect.objectContaining({ class: "trigger_coalesced" }),
+      );
+    });
+
+    test("defers visibly inside the publication cooldown window", async () => {
+      const until = Date.now() + 600_000;
+      const { db, rows } = await runTrigger({}, (target) =>
+        seedPublication(target, { triggerNextMs: until }),
+      );
+      expect(auditRow(db)).toMatchObject({ outcome: "deferred", reason: "cooldown", next_ms: until });
+      expect(publicationState(db).recovery_state).toBe("local-error");
+      expect(family(rows, "workflow_review_classified")).toContainEqual(
+        expect.objectContaining({ class: "trigger_deferred" }),
+      );
+    });
+
+    test("refuses a suspended publication instead of silently accepting", async () => {
+      const { db, rows } = await runTrigger({}, (target) =>
+        seedPublication(target, { recoveryState: "suspended" }),
+      );
+      expect(auditRow(db)).toMatchObject({ outcome: "refused", reason: "suspended" });
+      expect(publicationState(db).recovery_state).toBe("suspended");
+      expect(family(rows, "workflow_review_classified")).toContainEqual(
+        expect.objectContaining({ class: "trigger_refused" }),
+      );
+    });
+
+    test("an automatic delivery never spends the trigger budget", async () => {
+      const { db, rows } = await runTrigger(
+        { triggered_by: "pull_request", comment_id: undefined, head_sha: SHA },
+        seedPublication,
+      );
+      expect(auditRow(db)).toBeNull();
+      expect(publicationState(db)).toMatchObject({
+        recovery_state: "local-error",
+        recovery_action: "blocked",
+        trigger_action_armed: 0,
+      });
+      expect(
+        db.raw.prepare("SELECT COUNT(*) AS c FROM review_publication_trigger_actions").get(),
+      ).toEqual({ c: 0 });
+      expect(family(rows, "workflow_review_classified")).toEqual([
+        expect.objectContaining({ class: "publication_exists" }),
+      ]);
+    });
+
+    test("a redelivered trigger replays its stored armed outcome once", async () => {
+      const { deps, db } = await makeDeps();
+      seedPublication(db);
+      const payload = makePayload({ triggered_by: "issue_comment", comment_id: 9001, head_sha: null });
+      const first = await rearmPublicationForTrigger(deps, payload, SCOPE, "pub-trigger");
+      const second = await rearmPublicationForTrigger(deps, payload, SCOPE, "pub-trigger");
+      expect(first).toEqual({ kind: "armed", generation: 2 });
+      expect(second).toEqual(first);
+      expect(
+        db.raw.prepare("SELECT COUNT(*) AS c FROM review_publication_trigger_actions").get(),
+      ).toEqual({ c: 1 });
+    });
   });
 
   test("an unknown-class settlement stores the unresolved path", async () => {

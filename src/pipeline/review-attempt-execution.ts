@@ -87,10 +87,12 @@ import {
   readLineBatchState,
   recordPublicationProof,
   recordLineDispatchIntent,
+  rearmPublicationFromTrigger,
   releaseDegradedTarget,
   releaseLineDispatch,
   releaseUnspentPublicationClaim,
   readPublication,
+  type PublicationTriggerRearmResult,
   selectAssessmentTargets,
   stagePublication,
   type Lease,
@@ -182,6 +184,11 @@ import {
   FAILURE_SUMMARIES,
   type FailureCode,
 } from "../contracts/failure-codes";
+import {
+  RECONCILE_DEFAULTS,
+  publicationTriggerBudgetOf,
+} from "../contracts/reconcile-settings";
+import { getReconcileSettings } from "../dashboard/runtime-config-store";
 import {
   type AttemptEventInput,
   type AttemptEventName,
@@ -299,7 +306,7 @@ type DiffCaptureDecline = {
  * query finds every occurrence; `last_stage` is the runner's last traced stage,
  * the only structured answer to where a review stopped without a dashboard read. */
 export type ConsumerLogFields = {
-  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed";
+  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed";
   action: string;
   installation_id: number;
   owner: string;
@@ -894,6 +901,54 @@ export async function journalHandoffRow(
   headSha: string,
 ): Promise<{ id: string; phase: PublicationRow["phase"] } | null> {
   return findPublicationJournal(db, { scope, headSha, phases: PUBLICATION_HANDOFF_PHASES });
+}
+
+/** An explicit user mention (§7.1) — the only delivery that may re-arm a parked row. */
+export function isExplicitTrigger(payload: ReviewJobPayload): boolean {
+  return payload.triggered_by === "issue_comment" && payload.comment_id !== undefined;
+}
+
+/**
+ * §7.1/§8.3: route ONE explicit user retrigger onto the SAME publication's
+ * bounded recovery action, using the operator's trigger budget/cooldown. No
+ * review, collect, publish, model or usage path is reachable from this helper;
+ * the re-armed action still needs the normal absence-evidence gate before any
+ * send. A non-explicit delivery returns `null` — the automatic lane owns those
+ * rows, and a trigger must not spend its budget on them.
+ */
+export async function rearmPublicationForTrigger(
+  deps: Pick<ProcessDeps, "env" | "log">,
+  payload: ReviewJobPayload,
+  scope: Scope,
+  publicationId: string,
+): Promise<PublicationTriggerRearmResult | null> {
+  if (!isExplicitTrigger(payload)) return null;
+  let budget = publicationTriggerBudgetOf(RECONCILE_DEFAULTS);
+  try {
+    const settings = await getReconcileSettings(deps.env.DB);
+    budget = publicationTriggerBudgetOf(settings.values);
+    if (settings.issue !== null) {
+      deps.log.warn(
+        { ...toBaseFields(payload), event: "review_trigger_budget_degraded" },
+        `trigger budget settings unreadable (${JSON.stringify(settings.issue)}) — using the documented defaults`,
+      );
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    deps.log.warn(
+      { ...toBaseFields(payload), event: "review_trigger_budget_degraded" },
+      `trigger budget settings read failed (${detail}) — using the documented defaults`,
+    );
+  }
+  return await rearmPublicationFromTrigger(deps.env.DB, {
+    publicationId,
+    scope,
+    triggerId: `comment:${payload.comment_id}`,
+    actor: null,
+    nowMs: Date.now(),
+    maxAttempts: budget.maxAttempts,
+    cooldownMs: budget.cooldownMs,
+  });
 }
 
 async function applyPendingLifecycleJournals(
@@ -3527,13 +3582,57 @@ async function preparePhase(
       claimed_head_sha: payload.head_sha,
       checked_out_head_sha: headSha,
     });
+    // §7.1: an explicit mention is the operator's ONE bounded retry for this
+    // exact publication; automatic deliveries never spend the trigger budget.
+    let trigger: PublicationTriggerRearmResult | null = null;
+    let triggerFault: string | null = null;
+    try {
+      trigger = await rearmPublicationForTrigger(deps, payload, lifecycleScope, journalRow.id);
+    } catch (err) {
+      triggerFault = err instanceof Error ? err.message : String(err);
+    }
+    if (trigger !== null || triggerFault !== null) {
+      const triggerClass =
+        triggerFault !== null
+          ? "trigger_refused"
+          : trigger!.kind === "armed"
+            ? "trigger_rearmed"
+            : trigger!.kind === "coalesced"
+              ? "trigger_coalesced"
+              : trigger!.kind === "deferred"
+                ? "trigger_deferred"
+                : "trigger_refused";
+      emitReviewClassified(deps, attemptId, "prepare", {
+        class: triggerClass,
+        assignment_max_bytes: null,
+        required_bytes: null,
+        claimed_head_sha: payload.head_sha,
+        checked_out_head_sha: headSha,
+      });
+      deps.log.info(
+        fields,
+        triggerFault !== null
+          ? `publication retrigger re-arm faulted (${triggerFault}) — the parked publication stays operator-visible, no second review`
+          : trigger!.kind === "armed"
+            ? "publication retrigger re-armed one bounded recovery action; no paid review, a send still needs absence evidence"
+            : `publication retrigger ${trigger!.kind}; no paid review started`,
+      );
+    }
     if (check.handle !== null) {
       const nowMs = Date.now();
+      const refused = trigger?.kind === "refused" ? trigger : null;
+      const handoffReason = refused
+        ? `publication recovery refused (${refused.reason}); no new review was run`
+        : trigger?.kind === "armed"
+          ? "publication retrigger armed"
+          : "publication journal handoff";
+      const nextAttemptMs =
+        trigger?.kind === "deferred" ? trigger.nextMs : nowMs + CHECK_BACKOFF_MS[0]!;
       const handoffFields = {
         ...fields,
         sandbox_id: sandboxId,
         attempt_id: check.handle.attemptId,
-        check_reason: "publication journal handoff",
+        check_reason: handoffReason,
       };
       try {
         if (
@@ -3551,15 +3650,22 @@ async function preparePhase(
           );
           emitCheckUpdate(deps, attemptId, "abandon", "failed", "publication link refused by the check lease fence");
         }
-        if (
+        if (refused) {
+          // A refused retrigger is a visible outcome, never a silent ACK. The
+          // row keeps its publication link, so late proof can still correct it.
+          await check.abandon(check.handle, handoffReason, {
+            outcome: "local-error",
+            failureDetail: handoffReason,
+          });
+        } else if (
           !(await deferCheckRecovery(
             deps.env.DB,
             check.handle.attemptId,
             check.handle.lease,
             {
               state: "remote-unconfirmed",
-              nextAttemptMs: nowMs + CHECK_BACKOFF_MS[0]!,
-              reason: "publication journal handoff",
+              nextAttemptMs,
+              reason: handoffReason,
             },
             nowMs,
           ))
@@ -3582,6 +3688,12 @@ async function preparePhase(
       await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists", {
         attemptId,
       });
+      if (trigger?.kind === "armed" || trigger?.kind === "deferred") {
+        // No Check row to conclude here: stamp the attempt's owed settlement so
+        // the Check lane still retries it. The trigger audit row written by the
+        // re-arm stays the durable, operator-visible record of this request.
+        await noteOwedCheck(deps, ref, headSha);
+      }
     }
     return { kind: "settled", outcome: { kind: "ok" } };
   }
