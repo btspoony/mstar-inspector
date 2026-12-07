@@ -376,6 +376,45 @@ describe("FEFO allocation", () => {
     expect(projection?.updatedAt).not.toBe("2026-11-20T00:00:00.000Z");
   });
 
+  test("a December zero-rate replay leaves January's granted projection untouched", async () => {
+    const database = db();
+    await ensureFreeCreditGrant(database, WORKSPACE, NOW);
+    database.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp)
+         VALUES ('review-1', 5, 'exec-zero', ?, ?, 0)`,
+      )
+      .run(WORKSPACE, AT);
+    await runDebit(
+      database,
+      debitInput({ executionToken: "exec-zero", amountMicros: 0, seq: 5 }),
+    );
+
+    // January's Free grant replaces December's, and its batch is the last word
+    // on the read model.
+    const january = new Date(JANUARY);
+    await ensureFreeCreditGrant(database, WORKSPACE, january);
+    const before = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(before?.balanceMicros).toBe(FREE_MICROS);
+    expect(before?.updatedAt).toBe(JANUARY);
+
+    // The same zero-rate token replays in January: a true no-op, not a refresh
+    // stamped with December's entry instant (which would re-count December's
+    // lot and overwrite January's balance).
+    const replay = await creditDebitStatements(
+      database,
+      debitInput({ executionToken: "exec-zero", amountMicros: 0, seq: 5, now: JANUARY }),
+    );
+    expect(replay.statements).toEqual([]);
+    await database.batch(replay.statements);
+
+    const after = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(after).toEqual(before);
+    expect(
+      count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = 'exec-zero'"),
+    ).toBe(1);
+  });
+
   test("a debit spanning more than 47 lots still fits one statement", async () => {
     const database = db();
     for (let index = 1; index <= 60; index += 1) {

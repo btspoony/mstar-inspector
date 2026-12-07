@@ -283,17 +283,21 @@ export async function creditDebitStatements(
     throw new Error(`credit debit needs a positive usage seq, got '${input.seq}'`);
   }
 
-  // The ledger is the replay evidence: a token that already consumed composes
-  // nothing, so a second preparation cannot plan a second debit.
+  // The ledger is the replay evidence. The row COUNT — not the summed amount —
+  // is what makes the decision, because a zero-rate consumption sums to zero and
+  // would otherwise look like a first charge. A replay composes NOTHING at all:
+  // in particular no projection refresh, since a refresh would be stamped with
+  // the original entry's instant and could re-stamp a later month's balances.
   const charged = await db
     .prepare(
-      `SELECT COALESCE(-SUM(amount_micros), 0) AS allocated FROM billing_credit_entries
+      `SELECT COUNT(*) AS entries, COALESCE(-SUM(amount_micros), 0) AS allocated
+         FROM billing_credit_entries
         WHERE workspace_id = ?1 AND execution_token = ?2 AND kind = 'consume'`,
     )
     .bind(input.workspaceId, input.executionToken)
-    .first<{ allocated: number }>();
-  const already = Number(charged?.allocated ?? 0);
-  if (already > 0) {
+    .first<{ entries: number; allocated: number }>();
+  if (Number(charged?.entries ?? 0) > 0) {
+    const already = Number(charged?.allocated ?? 0);
     return { statements: [], allocatedMicros: already, shortfallMicros: amount - already };
   }
 
