@@ -1,28 +1,25 @@
 /**
- * Immutable commercial catalog snapshots.
+ * Immutable commercial catalog snapshots — the commercial authority.
  *
- * One row is the frozen terms of one plan at one instant: the price, the seat,
- * App and shared-bot capabilities, the included Credits and the two conversion
- * rates. The sources are the ones already authoritative — `plans` for the
- * catalogue columns and the quota profile in force for the conversion and BYOK
- * rate — so this module adds no second mutable price source and copies no live
- * operator setting (a Pro App cap read from settings would turn a snapshot into
- * a pointer at a mutable value).
+ * From its first row on, `billing_catalog_versions` IS the catalogue: a period
+ * resolves the newest snapshot effective at or before its start, and the
+ * mutable `plans` rows are never a historical source. That is why migration
+ * 0142 freezes `plans` with a trigger the moment a snapshot references it —
+ * otherwise an un-snapshotted term change would silently rewrite what a later
+ * snapshot inherits, and a past period would be priced from something it was
+ * never sold under.
  *
- * `effective_from` is the instant a subscription period resolves its snapshot
- * at, so a snapshot is addressed by `(plan, instant)`. The two directions are
- * deliberately different:
+ * The one exception is the FIRST snapshot: it has to come from somewhere, so it
+ * may be derived from `plans` only while `at` is within
+ * {@link INITIAL_SNAPSHOT_CLOCK_SKEW_MS} of the write clock — the ordinary
+ * first checkout, whose period start is a few seconds old by the time the event
+ * lands. An older first start is a backfill, and a backfill needs an explicit
+ * `catalogVersionId` (or a future backfill writer), so it fails closed rather
+ * than inventing a price from today's rows.
  *
- * - A period that already started is HISTORY. The snapshot covering it is the
- *   answer and the mutable catalogue is not consulted at all, because a later
- *   price edit must not rewrite what a past period was sold under. When nothing
- *   covers it, the call fails closed instead of inventing a price from today's
- *   terms.
- * - A period starting now or later is CURRENT. Its terms are derived from the
- *   catalogue, reused when they equal the newest covering snapshot, and
- *   otherwise frozen as a new row at its start.
- *
- * Historical rows are guarded by the schema's `UPDATE`/`DELETE` triggers.
+ * A newer quota profile is the one term source that may legitimately move: a
+ * new period under it appends a new snapshot that carries the frozen
+ * plan-derived terms plus the new conversion and BYOK rate.
  */
 import type { BillingCatalogVersion } from "../contracts/billing";
 import { CREDIT_MICROS_PER_CREDIT } from "../contracts/billing";
@@ -30,6 +27,14 @@ import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FREE_PLAN_ID } from "../dashboard/entitlement";
 import { planMonthlyRp, resolveQuotaProfile } from "./quota-store";
 import type { D1Like } from "./types";
+
+/**
+ * How far before the write clock a FIRST snapshot may reach back into `plans`.
+ * A checkout's period start is minted milliseconds before the canonical event
+ * resolves it; five minutes absorbs retries and clock skew without admitting a
+ * genuine backfill, which must name its snapshot explicitly.
+ */
+export const INITIAL_SNAPSHOT_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 type PlanRow = {
   id: string;
@@ -58,17 +63,23 @@ const CATALOG_COLUMNS = `id, plan_id, effective_from, price_cents, included_memb
   apps_per_workspace, shared_bot_allowed, included_credit_micros, credits_unlimited,
   rp_per_credit, byok_rate_bps, created_at`;
 
-/** The terms a snapshot freezes, in the columns' own shapes. */
-type CatalogTerms = {
+/** The plan-derived terms: frozen once the first snapshot captures them. */
+type PlanTerms = {
   priceCents: number | null;
   includedMembers: number;
   appsPerWorkspace: number | null;
   sharedBotAllowed: boolean;
+};
+
+/** The quota-derived terms: the only ones a newer profile may move. */
+type QuotaTerms = {
   includedCreditMicros: number | null;
   creditsUnlimited: boolean;
   rpPerCredit: number;
   byokRateBps: number;
 };
+
+type CatalogTerms = PlanTerms & QuotaTerms;
 
 function catalogVersion(row: CatalogRow): BillingCatalogVersion {
   return {
@@ -124,12 +135,12 @@ function includedCreditMicros(
 }
 
 /**
- * The terms in force for `planId` at `instant`. A NULL ceiling is the explicit
- * legacy non-commercial state (`credits_unlimited`), never a zero allowance; an
- * absent ceiling row and a plan with no seat cap are configuration defects, so
- * both refuse here rather than freeze a row nothing can interpret.
+ * The plan-derived terms in force. A NULL seat cap is not a sold term — the
+ * non-commercial operator tier has no snapshot — so it refuses here rather than
+ * freezing a row nothing can interpret. The commercial `plans` UPDATE/DELETE
+ * trigger is what keeps these terms stable after the first snapshot.
  */
-async function deriveTerms(db: D1Like, planId: string, instant: string): Promise<CatalogTerms> {
+async function derivePlanTerms(db: D1Like, planId: string): Promise<PlanTerms> {
   const plan = await db
     .prepare(
       `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed
@@ -145,7 +156,21 @@ async function deriveTerms(db: D1Like, planId: string, instant: string): Promise
       `billing catalog cannot snapshot plan '${planId}': plans.included_members is NULL, and a non-commercial tier publishes no sold seat cap`,
     );
   }
+  return {
+    priceCents: plan.monthly_price_cents,
+    includedMembers: plan.included_members,
+    appsPerWorkspace: appCap(plan),
+    sharedBotAllowed: plan.shared_bot_allowed !== 0,
+  };
+}
 
+/**
+ * The quota-derived terms at `instant`. A NULL ceiling is the explicit legacy
+ * non-commercial state (`credits_unlimited`), never a zero allowance; an absent
+ * ceiling row is a configuration defect, so it refuses with the profile's own
+ * diagnostic instead of freezing a row nothing can interpret.
+ */
+async function deriveQuotaTerms(db: D1Like, planId: string, instant: string): Promise<QuotaTerms> {
   const profile = await resolveQuotaProfile(db, instant);
   const ceilingRows = await db
     .prepare(`SELECT plan_id, monthly_rp FROM quota_profile_plans WHERE profile_id = ?1`)
@@ -156,10 +181,6 @@ async function deriveTerms(db: D1Like, planId: string, instant: string): Promise
   const monthlyRp = planMonthlyRp(profile.id, ceilings, planId);
 
   return {
-    priceCents: plan.monthly_price_cents,
-    includedMembers: plan.included_members,
-    appsPerWorkspace: appCap(plan),
-    sharedBotAllowed: plan.shared_bot_allowed !== 0,
     includedCreditMicros: includedCreditMicros(planId, monthlyRp, profile.rpPerCredit),
     creditsUnlimited: monthlyRp === null,
     rpPerCredit: profile.rpPerCredit,
@@ -167,12 +188,8 @@ async function deriveTerms(db: D1Like, planId: string, instant: string): Promise
   };
 }
 
-function sameTerms(row: CatalogRow, terms: CatalogTerms): boolean {
+function sameQuotaTerms(row: CatalogRow, terms: QuotaTerms): boolean {
   return (
-    row.price_cents === terms.priceCents &&
-    row.included_members === terms.includedMembers &&
-    row.apps_per_workspace === terms.appsPerWorkspace &&
-    (row.shared_bot_allowed !== 0) === terms.sharedBotAllowed &&
     row.included_credit_micros === terms.includedCreditMicros &&
     (row.credits_unlimited !== 0) === terms.creditsUnlimited &&
     row.rp_per_credit === terms.rpPerCredit &&
@@ -196,48 +213,23 @@ async function coveringSnapshot(
     .first<CatalogRow>();
 }
 
-/**
- * The immutable snapshot for `planId` at `at`.
- *
- * A HISTORICAL instant (`at` before the write clock) never derives anything: the
- * covering snapshot is returned as-is, and its absence is refused — a past
- * period cannot be priced from today's mutable catalogue.
- *
- * A CURRENT or FUTURE instant derives the terms from `plans` and the quota
- * profile. Identical terms reuse the newest covering snapshot; a term change
- * appends a new row at `at`. The insert is `DO NOTHING` on
- * `(plan_id, effective_from)` because two callers can pin the same plan at the
- * same instant concurrently, and the read after it returns whichever row the
- * first writer froze.
- *
- * `now` is the write instant recorded as `created_at`, and it decides which
- * branch `at` falls in; callers pass it only to make a reproduction exact.
- */
-export async function ensureBillingCatalogSnapshot(
+/** Whether this plan has ANY snapshot — the authority has started. */
+async function hasAnySnapshot(db: D1Like, planId: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS present FROM billing_catalog_versions WHERE plan_id = ?1 LIMIT 1`)
+    .bind(planId)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
+/** Append one immutable row at `instant`; a concurrent twin leaves the first. */
+async function insertSnapshot(
   db: D1Like,
   planId: string,
-  at: string,
-  now: Date = new Date(),
+  instant: string,
+  terms: CatalogTerms,
+  nowIso: string,
 ): Promise<BillingCatalogVersion> {
-  const instant = normalizeRfc3339(at);
-  if (instant === undefined) {
-    throw new Error(`billing catalog needs an RFC3339 instant, got '${at}'`);
-  }
-  const nowIso = now.toISOString();
-  const covering = await coveringSnapshot(db, planId, instant);
-
-  if (instant < nowIso) {
-    if (covering === null) {
-      throw new Error(
-        `billing catalog has no snapshot covering plan '${planId}' at ${instant}; a historical period cannot be priced from current terms`,
-      );
-    }
-    return catalogVersion(covering);
-  }
-
-  const terms = await deriveTerms(db, planId, instant);
-  if (covering !== null && sameTerms(covering, terms)) return catalogVersion(covering);
-
   await db
     .prepare(
       `INSERT INTO billing_catalog_versions (
@@ -274,4 +266,79 @@ export async function ensureBillingCatalogSnapshot(
     throw new Error(`billing catalog snapshot for '${planId}' at ${instant} was not stored`);
   }
   return catalogVersion(frozen);
+}
+
+function frozenPlanTerms(row: CatalogRow): PlanTerms {
+  return {
+    priceCents: row.price_cents,
+    includedMembers: row.included_members,
+    appsPerWorkspace: row.apps_per_workspace,
+    sharedBotAllowed: row.shared_bot_allowed !== 0,
+  };
+}
+
+/**
+ * The immutable snapshot for `planId` at `at`.
+ *
+ * - No snapshot exists yet: `at` may create the initial one from `plans` and
+ *   the quota profile, but only within {@link INITIAL_SNAPSHOT_CLOCK_SKEW_MS}
+ *   of `now`. Anything older is a backfill and fails closed.
+ * - A snapshot exists and covers a HISTORICAL `at`: that row is the answer,
+ *   full stop. No quota profile is consulted either, so a delayed resolution
+ *   returns exactly what the period was sold under.
+ * - A snapshot exists and `at` is now or later: a newer quota profile appends a
+ *   new row carrying the covering row's frozen plan-derived terms; identical
+ *   quota terms reuse the row.
+ * - A snapshot exists but none covers `at`: fail closed. A period before the
+ *   authority began cannot be priced, and `plans` is not a historical source.
+ *
+ * `now` is the write clock: it bounds the initial derivation and is recorded as
+ * `created_at`, so a reproduction can make both exact.
+ */
+export async function ensureBillingCatalogSnapshot(
+  db: D1Like,
+  planId: string,
+  at: string,
+  now: Date = new Date(),
+): Promise<BillingCatalogVersion> {
+  const instant = normalizeRfc3339(at);
+  if (instant === undefined) {
+    throw new Error(`billing catalog needs an RFC3339 instant, got '${at}'`);
+  }
+  const nowIso = now.toISOString();
+
+  if (!(await hasAnySnapshot(db, planId))) {
+    const skewMs = Math.abs(Date.parse(instant) - now.getTime());
+    if (skewMs > INITIAL_SNAPSHOT_CLOCK_SKEW_MS) {
+      throw new Error(
+        `billing catalog has no snapshot for plan '${planId}' and ${instant} is ${Math.round(skewMs / 1000)}s from the write clock; the first snapshot may only be derived within ${INITIAL_SNAPSHOT_CLOCK_SKEW_MS / 60_000} minutes — backfill needs an explicit catalogVersionId`,
+      );
+    }
+    const terms = { ...(await derivePlanTerms(db, planId)), ...(await deriveQuotaTerms(db, planId, instant)) };
+    return insertSnapshot(db, planId, instant, terms, nowIso);
+  }
+
+  const covering = await coveringSnapshot(db, planId, instant);
+  // A period that already started is HISTORY: the covering row is the answer,
+  // and no term source is consulted for it. Appending is reserved for a period
+  // starting now or later, where a newer quota profile legitimately applies.
+  if (instant < nowIso) {
+    if (covering === null) {
+      throw new Error(
+        `billing catalog has no snapshot covering plan '${planId}' at ${instant}; mutable plans are not a historical price source, so this period needs an explicit catalogVersionId`,
+      );
+    }
+    return catalogVersion(covering);
+  }
+
+  // A snapshot exists, so none older than the authority can be priced.
+  if (covering === null) {
+    throw new Error(
+      `billing catalog has no snapshot covering plan '${planId}' at ${instant}; mutable plans are not a historical price source, so this period needs an explicit catalogVersionId`,
+    );
+  }
+
+  const quota = await deriveQuotaTerms(db, planId, instant);
+  if (sameQuotaTerms(covering, quota)) return catalogVersion(covering);
+  return insertSnapshot(db, planId, instant, { ...frozenPlanTerms(covering), ...quota }, nowIso);
 }

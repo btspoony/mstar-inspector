@@ -245,6 +245,32 @@ describe("0142 immutable catalog snapshots", () => {
     expect(() => seedCatalog(database, "cat-free-2")).toThrow(/UNIQUE/);
   });
 
+  test("a snapshotted plan is frozen against update and delete", () => {
+    const database = db();
+    seedCatalog(database);
+
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET monthly_price_cents = 900 WHERE id = 'free'").run(),
+    ).toThrow(/plans is frozen once a catalog snapshot references it/);
+    expect(() => database.raw.prepare("DELETE FROM plans WHERE id = 'free'").run()).toThrow(
+      /plans is frozen once a catalog snapshot references it/,
+    );
+    // The refusals wrote nothing.
+    const plan = database.raw
+      .query("SELECT monthly_price_cents AS price FROM plans WHERE id = 'free'")
+      .get() as { price: number | null };
+    expect(plan.price).toBe(0);
+  });
+
+  test("a plan without a snapshot is still editable, so the first snapshot can capture it", () => {
+    const database = db();
+    seedCatalog(database);
+
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run(),
+    ).not.toThrow();
+  });
+
   test("a NULL ceiling is the only unlimited state, and rates stay in range", () => {
     const database = db();
 

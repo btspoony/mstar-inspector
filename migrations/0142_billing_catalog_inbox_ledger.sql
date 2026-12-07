@@ -58,6 +58,26 @@ BEGIN
   SELECT RAISE(ABORT, 'billing_catalog_versions is immutable');
 END;
 
+-- Once a snapshot references a plan, the catalogue row behind it is frozen. The
+-- snapshot is the commercial authority from its first row on, so an UPDATE here
+-- could otherwise change terms that no snapshot captured — and a later snapshot
+-- would then inherit a history it never froze. DELETE is refused for the same
+-- reason (the FK would also refuse it, but this says why). Phase 1 ships no plan
+-- editor: new terms arrive as a new catalog version, not as an UPDATE.
+CREATE TRIGGER plans_frozen_once_snapshotted
+BEFORE UPDATE ON plans
+WHEN EXISTS (SELECT 1 FROM billing_catalog_versions WHERE plan_id = OLD.id)
+BEGIN
+  SELECT RAISE(ABORT, 'plans is frozen once a catalog snapshot references it');
+END;
+
+CREATE TRIGGER plans_frozen_once_snapshotted_delete
+BEFORE DELETE ON plans
+WHEN EXISTS (SELECT 1 FROM billing_catalog_versions WHERE plan_id = OLD.id)
+BEGIN
+  SELECT RAISE(ABORT, 'plans is frozen once a catalog snapshot references it');
+END;
+
 -- The canonical inbox. `(source, source_event_id)` is the transport identity:
 -- a replay of the same source event cannot be stored twice, and the writer
 -- compares `payload_hash` to tell an identical replay (no-op) from a
