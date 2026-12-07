@@ -8093,21 +8093,38 @@ describe("the review-attempt log · classifications and publish paths", () => {
     });
 
     test("a null-head mention begins a real Check at the checked-out head and links the publication", async () => {
-      const { createCheckLifecycle } = await import("../../src/pipeline/checks");
-      const { remoteFor, scriptedAdapter } = await import("../worker/helpers/check-reconcile");
-      const begun: string[] = [];
+      const { createCheckLifecycle, createChecksAdapter } = await import("../../src/pipeline/checks");
+      const created: Array<{ head_sha: string; external_id: string }> = [];
       const { db } = await runTrigger({}, seedPublication, (deps, target) => {
-        const transport = { boundMs: () => 1_000, fetchImpl: async () => new Response("{}") };
-        const adapter = scriptedAdapter(
-          target,
-          {
-            begin: async (identity) => {
-              begun.push(identity.headSha);
-              return { kind: "ready", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) };
+        // The REAL adapter, end to end: claim -> create -> attach -> fence.
+        const octokit = {
+          rest: {
+            checks: {
+              create: async (params: { name: string; head_sha: string; external_id: string }) => {
+                created.push({ head_sha: params.head_sha, external_id: params.external_id });
+                return {
+                  data: {
+                    id: 7001,
+                    name: params.name,
+                    head_sha: params.head_sha,
+                    external_id: params.external_id,
+                    status: "queued",
+                    conclusion: null,
+                    app: { id: 424242 },
+                  },
+                };
+              },
+              update: async () => ({ data: { id: 7001 } }),
+              get: async () => ({ data: { id: 7001 } }),
+              listForRef: async () => ({ data: { total_count: 0, check_runs: [] } }),
             },
           },
-          transport,
-        );
+        };
+        const adapter = createChecksAdapter({
+          db: target as never,
+          nowMs: () => Date.now(),
+          getOctokit: async () => octokit as never,
+        });
         deps.checks = createCheckLifecycle({
           db: target as never,
           nowMs: () => Date.now(),
@@ -8115,10 +8132,11 @@ describe("the review-attempt log · classifications and publish paths", () => {
           getCheckGate: async () => null,
         });
       });
-      expect(begun).toEqual([SHA]);
+      expect(created).toHaveLength(1);
+      expect(created[0]!.head_sha).toBe(SHA);
       const check = db.raw
         .prepare(
-          `SELECT head_sha, publication_id, holder, lease_until_ms, recovery_state
+          `SELECT head_sha, publication_id, holder, lease_until_ms, create_state, check_run_id
              FROM review_checks ORDER BY created_ms DESC, id DESC LIMIT 1`,
         )
         .get() as {
@@ -8126,9 +8144,12 @@ describe("the review-attempt log · classifications and publish paths", () => {
         publication_id: string | null;
         holder: string | null;
         lease_until_ms: number | null;
-        recovery_state: string;
+        create_state: string;
+        check_run_id: number | null;
       };
       expect(check.head_sha).toBe(SHA);
+      expect(check.create_state).toBe("known");
+      expect(check.check_run_id).toBe(7001);
       expect(check.publication_id).toBe("pub-trigger");
       expect(check.holder).toBeNull();
       expect(check.lease_until_ms).toBeNull();
