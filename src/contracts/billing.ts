@@ -73,9 +73,10 @@ export const BILLING_EVENT_TYPES = Object.freeze([
 export type BillingEventType = (typeof BILLING_EVENT_TYPES)[number];
 
 /**
- * One payload shape per event type. `catalogVersionId`, `expiresAt` and the
- * optional fields are `null`, never absent: the wire shape stays complete, so
- * two events that differ only by an omitted optional field hash differently.
+ * One payload shape per event type. `catalogVersionId` and the operator
+ * override's `expiresAt` may be omitted; `parseBillingEvent` normalizes an
+ * omitted (or explicitly `undefined`) optional field to `null` before hashing,
+ * so the omitted and explicit-null forms are the same event.
  */
 export type BillingEventPayloads = {
   "subscription.started": {
@@ -83,14 +84,14 @@ export type BillingEventPayloads = {
     planId: string;
     periodStart: string;
     periodEnd: string;
-    catalogVersionId: string | null;
+    catalogVersionId?: string | null;
   };
   "subscription.renewed": {
     subscriptionRef: string;
     planId: string;
     periodStart: string;
     periodEnd: string;
-    catalogVersionId: string | null;
+    catalogVersionId?: string | null;
   };
   "subscription.canceled": { subscriptionRef: string };
   "subscription.past_due": { subscriptionRef: string };
@@ -111,7 +112,7 @@ export type BillingEventPayloads = {
   "operator.plan_override": {
     planId: string;
     reason: string;
-    expiresAt: string | null;
+    expiresAt?: string | null;
   };
 };
 export type BillingEventPayload = BillingEventPayloads[BillingEventType];
@@ -184,7 +185,8 @@ export type CreditLot = {
 export type CreditEntry = {
   id: string;
   workspaceId: string;
-  lotId: string;
+  /** Null only on a zero-amount consumption: nothing was allocated. */
+  lotId: string | null;
   kind: BillingEntryKind;
   amountMicros: number;
   /** Set together on a consumption, referencing the RP usage fact. */
@@ -264,37 +266,37 @@ const ENVELOPE_KEYS = Object.freeze([
   "payload",
 ] as const);
 
+type PayloadKeys = { required: readonly string[]; optional?: readonly string[] };
+
 /**
  * The exact payload keys per type. Typed as a complete record over the closed
  * vocabulary, so adding an event type without its key list is a compile error.
+ * An optional key is accepted omitted, absent-because-undefined or explicit;
+ * every form normalizes to `null` before the payload is hashed.
  */
-const PAYLOAD_KEYS: Record<BillingEventType, readonly string[]> = {
-  "subscription.started": Object.freeze([
-    "subscriptionRef",
-    "planId",
-    "periodStart",
-    "periodEnd",
-    "catalogVersionId",
-  ]),
-  "subscription.renewed": Object.freeze([
-    "subscriptionRef",
-    "planId",
-    "periodStart",
-    "periodEnd",
-    "catalogVersionId",
-  ]),
-  "subscription.canceled": Object.freeze(["subscriptionRef"]),
-  "subscription.past_due": Object.freeze(["subscriptionRef"]),
-  "subscription.recovered": Object.freeze(["subscriptionRef"]),
-  "subscription.expired": Object.freeze(["subscriptionRef"]),
-  "subscription.refunded": Object.freeze([
-    "refundId",
-    "kind",
-    "amountCents",
-    "cumulativeAmountCents",
-  ]),
-  "credit.comp_granted": Object.freeze(["grantId", "amountMicros", "expiresAt", "reason"]),
-  "operator.plan_override": Object.freeze(["planId", "reason", "expiresAt"]),
+const PAYLOAD_KEYS: Record<BillingEventType, PayloadKeys> = {
+  "subscription.started": {
+    required: Object.freeze(["subscriptionRef", "planId", "periodStart", "periodEnd"]),
+    optional: Object.freeze(["catalogVersionId"]),
+  },
+  "subscription.renewed": {
+    required: Object.freeze(["subscriptionRef", "planId", "periodStart", "periodEnd"]),
+    optional: Object.freeze(["catalogVersionId"]),
+  },
+  "subscription.canceled": { required: Object.freeze(["subscriptionRef"]) },
+  "subscription.past_due": { required: Object.freeze(["subscriptionRef"]) },
+  "subscription.recovered": { required: Object.freeze(["subscriptionRef"]) },
+  "subscription.expired": { required: Object.freeze(["subscriptionRef"]) },
+  "subscription.refunded": {
+    required: Object.freeze(["refundId", "kind", "amountCents", "cumulativeAmountCents"]),
+  },
+  "credit.comp_granted": {
+    required: Object.freeze(["grantId", "amountMicros", "expiresAt", "reason"]),
+  },
+  "operator.plan_override": {
+    required: Object.freeze(["planId", "reason"]),
+    optional: Object.freeze(["expiresAt"]),
+  },
 };
 
 const MAX_ID_CHARS = 256;
@@ -323,9 +325,15 @@ function utcTime(value: unknown): string | null {
 }
 
 /** The first key that is missing or unexpected, or null when the set matches. */
-function keyMismatch(raw: Record<string, unknown>, allowed: readonly string[]): string | null {
-  for (const key of allowed) if (!Object.hasOwn(raw, key)) return key;
-  for (const key of Object.keys(raw)) if (!allowed.includes(key)) return key;
+function keyMismatch(
+  raw: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): string | null {
+  for (const key of required) if (!Object.hasOwn(raw, key)) return key;
+  for (const key of Object.keys(raw)) {
+    if (!required.includes(key) && !optional.includes(key)) return key;
+  }
   return null;
 }
 
@@ -343,7 +351,8 @@ function payloadFail(code: BillingEventRejection, field: string): PayloadResult 
 
 /** Validate and normalize one payload against its type's exact key set. */
 function parsePayload(type: BillingEventType, raw: Record<string, unknown>): PayloadResult {
-  const bad = keyMismatch(raw, PAYLOAD_KEYS[type]);
+  const keys = PAYLOAD_KEYS[type];
+  const bad = keyMismatch(raw, keys.required, keys.optional);
   if (bad !== null) return payloadFail("payload", bad);
 
   switch (type) {
@@ -356,7 +365,8 @@ function parsePayload(type: BillingEventType, raw: Record<string, unknown>): Pay
       const periodEnd = utcTime(raw.periodEnd);
       if (periodEnd === null) return payloadFail("payload", "periodEnd");
       if (periodEnd <= periodStart) return payloadFail("payload", "periodEnd");
-      if (!(raw.catalogVersionId === null || isId(raw.catalogVersionId))) {
+      const catalogVersionId = raw.catalogVersionId ?? null;
+      if (!(catalogVersionId === null || isId(catalogVersionId))) {
         return payloadFail("payload", "catalogVersionId");
       }
       return {
@@ -366,7 +376,7 @@ function parsePayload(type: BillingEventType, raw: Record<string, unknown>): Pay
           planId: raw.planId,
           periodStart,
           periodEnd,
-          catalogVersionId: raw.catalogVersionId,
+          catalogVersionId,
         },
       };
     }
@@ -423,10 +433,9 @@ function parsePayload(type: BillingEventType, raw: Record<string, unknown>): Pay
         return payloadFail("payload", "reason");
       }
       if (raw.reason.length > MAX_REASON_CHARS) return payloadFail("payload", "reason");
-      const expiresAt = raw.expiresAt === null ? null : utcTime(raw.expiresAt);
-      if (raw.expiresAt !== null && expiresAt === null) {
-        return payloadFail("payload", "expiresAt");
-      }
+      const hasExpiry = raw.expiresAt !== null && raw.expiresAt !== undefined;
+      const expiresAt = hasExpiry ? utcTime(raw.expiresAt) : null;
+      if (hasExpiry && expiresAt === null) return payloadFail("payload", "expiresAt");
       return {
         ok: true,
         payload: { planId: raw.planId, reason: raw.reason, expiresAt },

@@ -88,6 +88,43 @@ describe("parseBillingEvent — a valid canonical event", () => {
   });
 });
 
+describe("parseBillingEvent — optional payload fields", () => {
+  test("an omitted catalog version is the same event as an explicit null", async () => {
+    const omitted = await parsed({
+      payload: {
+        subscriptionRef: STARTED.subscriptionRef,
+        planId: STARTED.planId,
+        periodStart: STARTED.periodStart,
+        periodEnd: STARTED.periodEnd,
+      },
+    });
+    const explicit = await parsed();
+    const undefinedField = await parsed({ payload: { ...STARTED, catalogVersionId: undefined } });
+
+    if (omitted.event.type !== "subscription.started") throw new Error("type narrowed away");
+    expect(omitted.event.payload.catalogVersionId).toBeNull();
+    expect(omitted.payloadHash).toBe(explicit.payloadHash);
+    expect(undefinedField.payloadHash).toBe(explicit.payloadHash);
+  });
+
+  test("an operator plan override may omit its expiry", async () => {
+    const omitted = await parsed({
+      type: "operator.plan_override",
+      source: "operator",
+      payload: { planId: "pro", reason: "support" },
+    });
+    const explicit = await parsed({
+      type: "operator.plan_override",
+      source: "operator",
+      payload: { planId: "pro", reason: "support", expiresAt: null },
+    });
+
+    if (omitted.event.type !== "operator.plan_override") throw new Error("type narrowed away");
+    expect(omitted.event.payload.expiresAt).toBeNull();
+    expect(omitted.payloadHash).toBe(explicit.payloadHash);
+  });
+});
+
 describe("parseBillingEvent — version, type and envelope closure", () => {
   test("refuses an unknown version and a missing version", async () => {
     expect(await rejected({ version: 2 })).toEqual({ ok: false, code: "version", field: "version" });

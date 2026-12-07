@@ -116,13 +116,15 @@ CREATE INDEX billing_credit_lots_workspace_fefo
 -- balance is reconstructable as the sum of a lot's entries. A consumption
 -- references the existing review-level RP fact through `(review_id, seq)` and
 -- its durable `execution_token`; `amount_micros` is signed (grants positive,
--- spends negative) and 0 is admitted because a zero-rate BYOK review records
--- a zero Credit consumption rather than losing the identity. The partial
--- unique indexes make a replayed grant, expiry sweep or consumption a no-op.
+-- spends negative). A zero-rate BYOK review records a zero Credit consumption
+-- rather than losing the identity, and a zero amount has nothing to allocate,
+-- so exactly that case may omit `lot_id`; any other entry needs its lot.
+-- The partial unique indexes make a replayed grant, expiry sweep or
+-- consumption a no-op, including the no-lot zero-rate replay.
 CREATE TABLE billing_credit_entries (
   id                 TEXT    PRIMARY KEY,
   workspace_id       TEXT    NOT NULL REFERENCES workspaces(id),
-  lot_id             TEXT    NOT NULL REFERENCES billing_credit_lots(id),
+  lot_id             TEXT REFERENCES billing_credit_lots(id),
   kind               TEXT    NOT NULL CHECK (kind IN ('grant', 'consume', 'expire', 'revoke', 'adjust')),
   amount_micros      INTEGER NOT NULL,
   review_id          TEXT,
@@ -130,6 +132,7 @@ CREATE TABLE billing_credit_entries (
   execution_token    TEXT,
   catalog_version_id TEXT REFERENCES billing_catalog_versions(id),
   created_at         TEXT    NOT NULL,
+  CHECK ((kind = 'consume' AND amount_micros = 0) OR lot_id IS NOT NULL),
   CHECK ((review_id IS NULL) = (seq IS NULL)),
   FOREIGN KEY (review_id, seq) REFERENCES usage_events(review_id, seq)
 );
@@ -140,6 +143,9 @@ CREATE UNIQUE INDEX billing_credit_entries_one_expiry
   ON billing_credit_entries(lot_id) WHERE kind = 'expire';
 CREATE UNIQUE INDEX billing_credit_entries_one_consumption
   ON billing_credit_entries(lot_id, execution_token) WHERE execution_token IS NOT NULL;
+CREATE UNIQUE INDEX billing_credit_entries_one_loose_consumption
+  ON billing_credit_entries(workspace_id, execution_token)
+  WHERE execution_token IS NOT NULL AND lot_id IS NULL;
 
 CREATE TRIGGER billing_credit_entries_no_update
 BEFORE UPDATE ON billing_credit_entries

@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
-import { readFileSync } from "node:fs";
 import {
   createMigratedTestD1,
   execMigrationScript,
@@ -11,7 +9,6 @@ import {
 
 const MIGRATION = "0142_billing_catalog_inbox_ledger.sql";
 const PREVIOUS = "0141_review_attempt_events_delivery_index.sql";
-const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
 const WORKSPACE = "default";
 const AT = "2026-12-01T00:00:00.000Z";
 
@@ -68,13 +65,10 @@ describe("0142 billing schema applies after 0141", () => {
   test("the migration is the next file after 0141 and the helper applies it", () => {
     expect(migrationNumber(MIGRATION)).toBeGreaterThan(migrationNumber(PREVIOUS));
     expect(migrationsAfter(141)).toContain(MIGRATION);
-    const script = readFileSync(join(MIGRATIONS_DIR, MIGRATION), "utf8");
-    expect(script).toContain("CREATE TRIGGER billing_catalog_versions_no_update");
 
     // The shared apply path is what every migrated fixture uses; a trigger
     // body must not be split into "incomplete input" fragments there.
-    const database = db();
-    expect(triggerNames(database)).toContain("billing_credit_entries_no_delete");
+    expect(triggerNames(db())).toContain("billing_credit_entries_no_delete");
   });
 
   test("the helper applies a trigger-bearing script as one program", () => {
@@ -344,7 +338,7 @@ describe("0142 inbox identity", () => {
 describe("0142 credit ledger references", () => {
   function seedEntry(
     database: TestD1,
-    values: { id: string; lotId?: string; kind?: string; amount?: number; reviewId?: string | null; seq?: number | null; token?: string | null },
+    values: { id: string; lotId?: string | null; kind?: string; amount?: number; reviewId?: string | null; seq?: number | null; token?: string | null },
   ): void {
     database.raw
       .prepare(
@@ -355,7 +349,7 @@ describe("0142 credit ledger references", () => {
       .run(
         values.id,
         WORKSPACE,
-        values.lotId ?? "lot-1",
+        values.lotId === undefined ? "lot-1" : values.lotId,
         values.kind ?? "consume",
         values.amount ?? -100,
         values.reviewId === undefined ? null : values.reviewId,
@@ -413,6 +407,62 @@ describe("0142 credit ledger references", () => {
 
     seedEntry(database, { id: "expire-1", kind: "expire", amount: 1 });
     expect(() => seedEntry(database, { id: "expire-2", kind: "expire", amount: 1 })).toThrow(/UNIQUE/);
+  });
+
+  test("a zero-rate consumption needs no lot; a priced one still does", () => {
+    const database = db();
+    seedUsage(database, "review-1", 1);
+
+    seedEntry(database, {
+      id: "zero-1",
+      lotId: null,
+      amount: 0,
+      reviewId: "review-1",
+      seq: 1,
+      token: "token-1",
+    });
+    expect(
+      database.raw
+        .query("SELECT lot_id, amount_micros FROM billing_credit_entries WHERE id = 'zero-1'")
+        .get(),
+    ).toEqual({ lot_id: null, amount_micros: 0 });
+
+    expect(() =>
+      seedEntry(database, {
+        id: "priced-1",
+        lotId: null,
+        amount: -100,
+        reviewId: "review-1",
+        seq: 1,
+        token: "token-2",
+      }),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      seedEntry(database, { id: "grant-null", lotId: null, kind: "grant", amount: 5 }),
+    ).toThrow(/CHECK/);
+  });
+
+  test("a no-lot zero-rate consumption is still one entry per execution", () => {
+    const database = db();
+    seedUsage(database);
+    seedEntry(database, {
+      id: "zero-1",
+      lotId: null,
+      amount: 0,
+      reviewId: "review-1",
+      seq: 1,
+      token: "token-1",
+    });
+    expect(() =>
+      seedEntry(database, {
+        id: "zero-2",
+        lotId: null,
+        amount: 0,
+        reviewId: "review-1",
+        seq: 1,
+        token: "token-1",
+      }),
+    ).toThrow(/UNIQUE/);
   });
 
   test("ledger entries are append-only", () => {

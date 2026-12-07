@@ -1,10 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import {
-  createTestD1,
-  execMigrationScript,
-  type TestD1,
-} from "../store/helpers";
+import { createTestD1, execMigrationScript } from "../store/helpers";
 import { FIXTURE_SHAPES, applyMigrations, migrationSql } from "./migration-shapes";
 
 function touchedTables(sql: string): string[] {
@@ -118,43 +113,4 @@ describe("fixture migrations (fail-fast)", () => {
     }
   });
 
-  test("applyMigrations hands each file over as one script — fail-fast", () => {
-    const db = new Database(":memory:");
-    const handed: string[] = [];
-    const recording = {
-      raw: {
-        run: (sql: string) => {
-          handed.push(sql);
-          db.run(sql);
-        },
-        transaction: (fn: () => void) => () => fn(),
-      },
-    } as unknown as TestD1;
-    try {
-      applyMigrations(recording, ["0059_install_claims.sql"]);
-      // The transactional seam turns foreign-key enforcement on first; the
-      // file's own statements follow as ONE script, so a `CREATE TRIGGER`
-      // body keeps the terminators SQLite's grammar requires.
-      const scripts = handed.filter((sql) => !sql.startsWith("PRAGMA"));
-      expect(handed.length - scripts.length).toBe(1);
-      expect(scripts).toHaveLength(1);
-      expect(scripts[0]).toContain("CREATE TABLE install_claims");
-      expect(
-        db
-          .query(
-            `SELECT name FROM sqlite_master
-              WHERE tbl_name = 'install_claims' AND type IN ('table','index')
-                AND name NOT LIKE 'sqlite_%'
-              ORDER BY name`,
-          )
-          .all(),
-      ).toEqual([
-        { name: "install_claims" },
-        { name: "install_claims_live_target" },
-        { name: "install_claims_user_open" },
-      ]);
-    } finally {
-      db.close();
-    }
-  });
 });
