@@ -75,6 +75,15 @@ The closed vocabulary is `subscription.started`, `subscription.renewed`, `subscr
 
 An accepted `subscription.started` or `subscription.renewed` whose `periodStart` is still in the future is stored as `deferred` and scheduled in `billing_deferred_events`. `applyDueBillingEvents` runs once per SaaS scheduled tick with `BILLING_DUE_ROW_CAP` (100) rows and applies each due event through the same transition builder as live intake. Each activation batch re-evaluates, at the write clock, that the deferral is still open, that no later event which actually took effect (an `applied` one, or a deferral whose `applied_at` is set) has changed the entitlement the deferred period assumed, and that the tenant is still live; any of those failing aborts the batch and marks the deferral `superseded`. `applied_at` is set only for an activation whose effects committed, so it is the evidence later deferrals are judged by. The payment status and grace the activation writes are derived inside that same batch from the live subscription row and the latest applied payment event, so a `past_due` or `recovered` committed after the scan's reads is carried, never reverted. The carried fact must belong to the sale: the live row has to be `active` and name the incoming `subscriptionRef`, so a replacement never inherits another subscription's grace. A re-run is a no-op because every grant and revocation has a deterministic id.
 
+### Public gateway catalog feed
+
+`GET /api/billing/gateway/catalog` is additive to the canonical event intake; it changes no command, event or tenant route. It exists so a deployment-private adapter can synchronize its provider mapping from the public commercial authority. The request is a bodyless GET carrying the same `x-billing-timestamp` / `x-billing-signature` headers; the signed input is `timestamp + "." + rawBodyBytes`, which is `timestamp + "."` because the body is zero bytes. The same five-minute window and `401 invalid_signature` answer apply. `readBillingCatalogFeed` projects one entry per sellable plan from the newest immutable snapshot whose `effective_from <= generatedAt`; it only reads and never creates a snapshot or otherwise moves catalog authority.
+
+- A sellable plan is one with non-null `included_members` and `monthly_price_cents`, the same predicate the tenant catalog quotes. Unpriced, operator-only and otherwise non-sellable plans are omitted without a snapshot lookup.
+- Every entry carries `currency: "USD"` and the envelope declares `supportedCurrencies: ["USD"]`; only two-decimal currencies may enter the commercial boundary, and the feed never converts or advertises another one. No provider id, tenant id, secret or provider payload appears in the feed.
+- A sellable plan with no covering snapshot, or whose covering snapshot has a null price, fails the whole feed closed with `503 billing_catalog_unavailable`; it is never padded with a fabricated or partial catalog.
+- Responses carry `cache-control: no-store`. Self-hosted answers `404` before any configuration, signature or database work; a missing gateway configuration or DB answers `503 billing_gateway_unconfigured`.
+
 ### Subscription and refund state machine
 
 The paid tenant has one `workspace_subscriptions` row. Canonical events are its only paid-entitlement writer; the non-paid Free creation row remains the workspace store's write.
@@ -190,6 +199,10 @@ The tenant SPA card reads only `GET /api/billing`, parses it strictly (rejecting
 | Event intake | conflicting duplicate | 409 `conflict` |
 | Event intake | storage fault | 500 `billing_unavailable`; one `ops_billing_event_intake_failed` warn carries `failure_class: "storage_fault"` |
 | Event intake | canonical event the store cannot apply | 500 with `{ outcome: "refused" }`; the same warn carries `failure_class: "store_refused"` |
+| Catalog feed | self-hosted | 404 before any config, signature or DB work |
+| Catalog feed | unconfigured SaaS gateway or missing DB | 503 `billing_gateway_unconfigured` |
+| Catalog feed | invalid signature | 401 `invalid_signature` |
+| Catalog feed | unreadable store, sellable plan without a covering snapshot, or an unpriced covering snapshot | 503 `billing_catalog_unavailable`; the whole feed is refused with no internal detail |
 | Sweep | lot expiry, hold release or deferred-event reconciliation fails | logged; sibling lanes continue and the next tick retries |
 
 The intake warn is deliberately content-free: `failure_class`, the verified `source` label (`gateway`/`operator`/`system`) and a `correlation` value — 128 bits of SHA-256 over `(source, sourceEventId)` — and nothing else. No request body, signature, payload field, secret, tenant id, raw `sourceEventId`, exception message or store refusal reason is logged, because every one of those is caller- or driver-controlled text that can carry private metadata; `redactSecrets` is a known-shape filter, not a privacy boundary. The same delivery always yields the same correlation, so an operator can match repeats in Workers Logs; it cannot be reversed to the event id. The generic HTTP answer is the sender's contract. Scheduled reconciliation and the sweep keep their own `ops_billing_*` events.
@@ -219,7 +232,7 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 ## Where it lives
 
 - `src/contracts/billing.ts`: `BILLING_EVENT_VERSION`, `CREDIT_MICROS_PER_CREDIT`, `DEFAULT_BYOK_RATE_BPS`, `BYOK_RATE_MAX_BPS`, the event types and payloads, catalog/lot/entry/hold/command/projection types, `parseBillingEvent`.
-- `src/store/billing-catalog.ts`: `ensureBillingCatalogSnapshot`, `quoteBillingCatalog`, `quoteBillingPlan`, `INITIAL_SNAPSHOT_CLOCK_SKEW_MS`.
+- `src/store/billing-catalog.ts`: `ensureBillingCatalogSnapshot`, `quoteBillingCatalog`, `quoteBillingPlan`, `readBillingCatalogFeed`, `INITIAL_SNAPSHOT_CLOCK_SKEW_MS`.
 - `src/store/billing-events.ts`: `applyBillingEvent`, `applyDueBillingEvents`, `applyOperatorPlanOverride`, `applyOperatorCreditGrant`, `workspaceRetirementBillingStatements`, `BILLING_DUE_ROW_CAP`.
 - `src/store/billing-credits.ts`: `ensureFreeCreditGrant`, `readCreditBalance`, `creditDebitStatements`, `expireCreditLots`, `releaseExpiredCreditHolds`.
 - `src/store/review-credits.ts`: `authorizeReviewExecution`, `releaseCreditAuthorization`.
@@ -227,6 +240,7 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `src/store/billing-projection.ts`: `readWorkspaceBillingProjection`, `billingProjectionStatement`, `rebuildWorkspaceBillingProjection`.
 - `src/worker/billing-gateway.ts`: `signBillingRequest`, `verifyBillingRequest`, `createBillingGatewayClient`, the signature headers, the five-minute timestamp window, the ten-second timeout.
 - `src/worker/billing-events.ts`: `POST /api/billing/events`.
+- `src/worker/billing-catalog-feed.ts`: `GET /api/billing/gateway/catalog`.
 - `src/dashboard/billing-routes.ts`: the tenant read, catalog and command handlers, mounted in `APP_ROUTES` in `src/dashboard/index.ts`.
 - `src/pipeline/review-attempt-execution.ts`: pre-sandbox `preflightPrepareCredit`, `InsufficientCreditsError`, `BillingAuthorizationError`, hold release and settlement.
 - `src/dashboard/runtime-config-store.ts`: `BILLING_PAST_DUE_GRACE_KEY`, `parseBillingPastDueGrace`, `setBillingPastDueGrace`.
@@ -240,6 +254,6 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 
 ## Change obligations
 
-Update this page in the same change that alters a catalog field or resolution rule, an event type or payload, a subscription or refund transition, a price formula, the FEFO or expiry rule, a hold or settlement rule, a billing route or payload, a failure mapping, or the self-hosted/commercial boundary.
+Update this page in the same change that alters a catalog field or resolution rule, an event type or payload, a subscription or refund transition, a price formula, the FEFO or expiry rule, a hold or settlement rule, a billing route or payload (including the gateway catalog feed), a failure mapping, or the self-hosted/commercial boundary.
 
 Numeric commercial rules are load-bearing: changing the micro-Credit scale, the BYOK basis-point domain, a rounding rule, or the grace bounds requires the migration, contract, store, route and test changes together, and a new catalog version rather than an edit to historical rows. The entitlement page states the RP/Credit boundary; the operator admin page states the operator controls. Keep all three linked and consistent.

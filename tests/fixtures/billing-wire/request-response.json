@@ -1,0 +1,50 @@
+{
+  "description": "Synthetic wire fixture for GET /api/billing/gateway/catalog. The secret is not a credential; an independently implemented HMAC oracle must reproduce the signature from the documented signed input, so no Inspector module needs importing.",
+  "request": {
+    "method": "GET",
+    "path": "/api/billing/gateway/catalog",
+    "headers": {
+      "x-billing-timestamp": "1765152000",
+      "x-billing-signature": "229f8682e1ee2ce6882ad72ec86ed91c6997cf102d195ebd44cc32efc4c43c51"
+    },
+    "rawBody": ""
+  },
+  "signature": {
+    "algorithm": "HMAC-SHA256",
+    "encoding": "lowercase hex, bare (no prefix)",
+    "secret": "synthetic-billing-gateway-secret-0001",
+    "timestamp": "1765152000",
+    "rawBodyBytes": 0,
+    "signedInput": "timestamp + \".\" + rawBodyBytes, UTF-8: \"1765152000.\" (the body is zero bytes)",
+    "expectedSignature": "229f8682e1ee2ce6882ad72ec86ed91c6997cf102d195ebd44cc32efc4c43c51"
+  },
+  "response": {
+    "status": 200,
+    "contentType": "application/json",
+    "cacheControl": "no-store",
+    "body": {
+      "version": 1,
+      "generatedAt": "2025-12-08T00:00:00.000Z",
+      "supportedCurrencies": ["USD"],
+      "plans": [
+        {
+          "planId": "pro",
+          "name": "Pro",
+          "active": true,
+          "catalogVersionId": "pro:2025-12-01T00:00:00.000Z",
+          "priceCents": 2000,
+          "currency": "USD",
+          "effectiveFrom": "2025-12-01T00:00:00.000Z",
+          "createdAt": "2025-12-01T00:00:00.000Z",
+          "includedMembers": 5,
+          "appsPerWorkspace": null,
+          "sharedBotAllowed": false,
+          "includedCreditMicros": 100000000,
+          "creditsUnlimited": false,
+          "rpPerCredit": 20,
+          "byokRateBps": 500
+        }
+      ]
+    }
+  }
+}
