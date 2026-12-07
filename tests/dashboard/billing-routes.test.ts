@@ -656,37 +656,47 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     expect(db.raw.query("SELECT status FROM billing_gateway_commands").get()).toEqual({ status: "sent" });
   });
 
-  test("a late first attempt cannot replace the answer a takeover recorded", async () => {
+  test("a takeover replays the original command while a late first attempt is fenced out", async () => {
     const db = fixture();
     const commandId = `ws-acme:subscription.portal:${INTENT}`;
-    const asked: string[] = [];
+    // Every actual outbound body, so both sends can be compared field for field.
+    const bodies: Array<{ commandId: string; workspaceId: string; command: unknown }> = [];
     let calls = 0;
+    let entered: () => void = () => {};
+    const firstEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
     let releaseFirst: () => void = () => {};
     const firstHeld = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
 
-    // Attempt 1's request is processed by the gateway and its answer is HELD, so
-    // the sender never gets to record a result — the worker is presumed dead.
+    // An IDEMPOTENT gateway: the recorded result is keyed by command id, so a
+    // second delivery of the same command returns the original outcome.
+    const recorded = new Map<string, string>();
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
       calls += 1;
-      const commandIdOfCall = (JSON.parse(String(init?.body)) as { commandId: string }).commandId;
-      asked.push(commandIdOfCall);
+      const body = JSON.parse(String(init?.body)) as {
+        commandId: string;
+        workspaceId: string;
+        command: unknown;
+      };
+      bodies.push(body);
       if (calls === 1) {
+        entered();
+        // Processed, but the answer never reaches the route: the worker is dead.
         await firstHeld;
-        // Deliberately different from the takeover's answer: if the late write
-        // lands, the stored response proves it.
-        return new Response(JSON.stringify({ commandId: commandIdOfCall, url: "https://gateway.example.com/late" }), {
-          headers: { "content-type": "application/json" },
-        });
       }
-      return new Response(JSON.stringify({ commandId: commandIdOfCall, url: "https://gateway.example.com/takeover" }), {
+      const url = recorded.get(body.commandId) ?? "https://gateway.example.com/checkout";
+      recorded.set(body.commandId, url);
+      return new Response(JSON.stringify({ commandId: body.commandId, url }), {
         headers: { "content-type": "application/json" },
       });
     }) as unknown as typeof fetch;
 
     const firstAttempt = post(db, "portal", { intentKey: INTENT });
-    await Bun.sleep(10);
+    // The stub, not a sleep, says the first attempt is inside the gateway.
+    await firstEntered;
     expect(calls).toBe(1);
     expect(db.raw.query("SELECT status FROM billing_gateway_commands").get()).toEqual({ status: "pending" });
 
@@ -698,44 +708,158 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
       new Date(Date.now() - 1000).toISOString(),
     );
 
-    // Attempt 2 is the REAL route: it takes the claim over, resends the SAME
-    // command id and the ORIGINAL persisted payload, and records its answer.
+    // Attempt 2 is the REAL route: it takes the claim over and replays.
     const takeover = await post(db, "portal", { intentKey: INTENT });
     expect(takeover.status).toBe(200);
-    expect(await takeover.json()).toMatchObject({ url: "https://gateway.example.com/takeover" });
+    expect(await takeover.json()).toMatchObject({ url: "https://gateway.example.com/checkout" });
     expect(calls).toBe(2);
-    expect(asked).toEqual([commandId, commandId]);
 
-    // The takeover's token, so the fence below is what rejects attempt 1.
-    const takeoverToken = (
-      db.raw
-        .query("SELECT lease_token FROM billing_gateway_commands WHERE command_id = ?")
-        .get(commandId) as { lease_token: string }
-    ).lease_token;
-    expect(takeoverToken).not.toBeNull();
+    // Both actual sends carry the SAME command id and the SAME payload.
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]!.commandId).toBe(bodies[0]!.commandId);
+    expect(bodies[1]!.commandId).toBe(commandId);
+    expect(bodies[1]!.workspaceId).toBe(bodies[0]!.workspaceId);
+    expect(bodies[1]!.command).toEqual(bodies[0]!.command);
+    expect(bodies[1]!.command).toEqual({ kind: "subscription.portal" });
 
     // Attempt 1's late answer arrives now; its fenced write must lose.
     releaseFirst();
     const late = await firstAttempt;
     expect(late.status).toBe(200);
-    expect(await late.json()).toMatchObject({ url: "https://gateway.example.com/late" });
 
     const settled = db.raw
       .query("SELECT status, response, lease_token FROM billing_gateway_commands WHERE command_id = ?")
       .get(commandId) as { status: string; response: string; lease_token: string | null };
     expect(settled.status).toBe("sent");
-    expect(JSON.parse(settled.response)).toEqual({ url: "https://gateway.example.com/takeover" });
-    // The takeover's token owns the row: the late sender's write was refused.
+    expect(JSON.parse(settled.response)).toEqual({ url: "https://gateway.example.com/checkout" });
     expect(settled.lease_token).toMatch(/^[0-9a-f-]{36}$/);
 
-    // The fence is load-bearing: with it disabled the late write wins, so this
-    // assertion (not the response body alone) is what pins the behaviour.
-    expect(settled.response).not.toContain("/late");
-
-    // And the intent keeps answering the takeover's recorded result.
+    // And the intent keeps answering the recorded result without a third send.
     const after = await post(db, "portal", { intentKey: INTENT });
-    expect(await after.json()).toMatchObject({ url: "https://gateway.example.com/takeover" });
+    expect(await after.json()).toMatchObject({ url: "https://gateway.example.com/checkout" });
     expect(calls).toBe(2);
+  });
+
+  test("a late first attempt cannot overwrite a DIFFERENT recorded answer", async () => {
+    const db = fixture();
+    const commandId = `ws-acme:subscription.portal:${INTENT}`;
+    let calls = 0;
+    let entered: () => void = () => {};
+    const firstEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let releaseFirst: () => void = () => {};
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    // A NON-idempotent stub on purpose: the two attempts answer differently, so
+    // a late write that slipped past the fence would be visible in the journal.
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      calls += 1;
+      const asked = (JSON.parse(String(init?.body)) as { commandId: string }).commandId;
+      if (calls === 1) {
+        entered();
+        await firstHeld;
+        return new Response(JSON.stringify({ commandId: asked, url: "https://gateway.example.com/late" }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ commandId: asked, url: "https://gateway.example.com/winner" }), {
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const firstAttempt = post(db, "portal", { intentKey: INTENT });
+    await firstEntered;
+    seed(
+      db,
+      `UPDATE billing_gateway_commands SET lease_until = ?2 WHERE command_id = ?1`,
+      commandId,
+      new Date(Date.now() - 1000).toISOString(),
+    );
+
+    const takeover = await post(db, "portal", { intentKey: INTENT });
+    expect(await takeover.json()).toMatchObject({ url: "https://gateway.example.com/winner" });
+
+    releaseFirst();
+    await firstAttempt;
+
+    const settled = db.raw
+      .query("SELECT status, response FROM billing_gateway_commands WHERE command_id = ?")
+      .get(commandId) as { status: string; response: string };
+    // The winner's answer stands; the late sender's token no longer owns the row.
+    expect(settled.status).toBe("sent");
+    expect(JSON.parse(settled.response)).toEqual({ url: "https://gateway.example.com/winner" });
+  });
+
+  test("a sender whose lease expires during the renewal await does not send", async () => {
+    const base = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+    const commandId = `ws-acme:subscription.portal:${INTENT}`;
+
+    // A renewal that is slow enough to outlive the lease: while its own await is
+    // outstanding, the row's deadline passes and another owner takes the claim.
+    let expired = false;
+    const racing: TestD1 = {
+      ...base,
+      prepare(query: string) {
+        const statement = base.prepare(query);
+        // The pre-send renewal statement, identified by its own SQL clock.
+        const watched = query.includes("SET lease_until = strftime") && query.includes("lease_until >= strftime");
+        return new Proxy(statement, {
+          get(target, property, receiver) {
+            if (property === "bind" && watched) {
+              return (...values: unknown[]) => {
+                const bound = target.bind(...values);
+                return new Proxy(bound, {
+                  get(boundTarget, boundProperty, boundReceiver) {
+                    if (boundProperty === "run") {
+                      return async () => {
+                        // Awaited BEFORE the statement lands, so the lease the
+                        // renewal would extend has already lapsed.
+                        await Bun.sleep(5);
+                        const result = await boundTarget.run();
+                        expired = true;
+                        // The lease lapses while the renewal waits; the token is
+                        // deliberately UNCHANGED, so only the time check can
+                        // refuse this attempt.
+                        seed(
+                          base,
+                          `UPDATE billing_gateway_commands SET lease_until = ?2 WHERE command_id = ?1`,
+                          commandId,
+                          new Date(Date.now() - 1000).toISOString(),
+                        );
+                        return result;
+                      };
+                    }
+                    const value = Reflect.get(boundTarget, boundProperty, boundReceiver);
+                    return typeof value === "function" ? value.bind(boundTarget) : value;
+                  },
+                });
+              };
+            }
+            const value = Reflect.get(target, property, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+    };
+
+    const res = await call(racing, "/ws-acme/api/billing/subscription/portal", {
+      login: "dana",
+      method: "POST",
+      body: { intentKey: INTENT },
+      env: { BILLING_GATEWAY_URL: GATEWAY_URL, BILLING_GATEWAY_SECRET: GATEWAY_SECRET },
+    });
+
+    // The renewal round-trip completed, but the read-back found the lease already
+    // lapsed (same token), so the request never reached the gateway.
+    expect(expired).toBe(true);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "billing_command_in_progress" });
+    expect(seen).toHaveLength(0);
   });
 
   test("a sender that lost its lease before the send does not send at all", async () => {
@@ -766,7 +890,8 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
       ...base,
       prepare(query: string) {
         const statement = base.prepare(query);
-        const watched = query.includes("SET lease_token = ?2, lease_until = ?3, updated_at = ?4");
+        // The reclaim statement, matched by its own SQL-clock deadline.
+        const watched = query.includes("SET lease_token = ?2, lease_until = strftime");
         return new Proxy(statement, {
           get(target, property, receiver) {
             if (property === "bind" && watched) {

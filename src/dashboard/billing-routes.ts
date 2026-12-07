@@ -187,7 +187,16 @@ const INTENT_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
  * D1 round trip; a longer lease only delays recovery, never risks a double send,
  * because the takeover reuses the same command id.
  */
-const CLAIM_LEASE_MS = 60_000;
+const CLAIM_LEASE_SEC = 60;
+
+/**
+ * The database's own clock, in the stored ISO-8601 shape. Lease deadlines and
+ * expiry predicates are evaluated by SQLite at the statement, never compared to
+ * a Worker timestamp: a value read before an await describes a moment that has
+ * already passed by the time the write lands.
+ */
+const SQL_NOW = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
+const SQL_LEASE_UNTIL = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+${CLAIM_LEASE_SEC} seconds')`;
 
 type ClaimRow = {
   command_id: string;
@@ -229,18 +238,17 @@ function recordedAnswer(claim: ClaimRow): Response {
  * itself a compare-and-set over the exact state it read, so two recoverers
  * cannot both win it.
  *
- * The deadline is minted AT the claim, never earlier: a catalog quote can take
- * several queries, so a lease computed before it could already be expired when
- * the row lands and a concurrent retry would legitimately take over a live
- * sender. Every takeover likewise mints its own fresh deadline.
+ * Every deadline and every expiry predicate is SQLITE's clock, evaluated by the
+ * statement that acts on it. A timestamp captured in the Worker before an await
+ * would describe a moment that has already passed when the write lands, so a
+ * delayed renewal could certify a lease that expired in the meantime.
  *
- * Immediately before the send the lease is renewed in a single statement fenced
- * on `(command_id, lease_token, status = 'pending', unexpired)`. Zero changed
- * rows means this attempt no longer owns the claim, so it does not send at all.
- * That, plus the same `command_id` on every attempt, is what keeps the overlap
- * window to a gateway that is idempotent by that id — nothing here can prevent
- * two requests from reaching it, so the fence exists to make the second one
- * refuse rather than race.
+ * After the renewal awaits, the claim is read back and its usability is decided
+ * by the database again: a lease that expired (or was taken over) during that
+ * await refuses the send. That, plus the same `command_id` on every attempt, is
+ * what keeps the residual overlap to a gateway that is idempotent by that id —
+ * nothing here can prevent two requests from reaching it, so the fence exists to
+ * make the second one refuse rather than race.
  *
  * Nothing here writes to the subscription: the gateway's canonical events own
  * that state.
@@ -261,15 +269,6 @@ async function dispatchCommand(
   const commandId = commandIdOf(workspaceId, kind, intentKey);
   const leaseToken = crypto.randomUUID();
 
-  /** A deadline that starts now: the lease covers the send, never the work before it. */
-  const freshLease = () => {
-    const now = Date.now();
-    return {
-      nowIso: new Date(now).toISOString(),
-      leaseUntil: new Date(now + CLAIM_LEASE_MS).toISOString(),
-    };
-  };
-
   const readClaim = () =>
     db
       .prepare(
@@ -287,25 +286,24 @@ async function dispatchCommand(
       return c.json({ error: "billing_intent_conflict", commandId }, 409);
     }
     if (claim.status === "sent") return recordedAnswer(claim);
-    // The deadline is minted here, at the reclaim itself.
-    const { nowIso, leaseUntil } = freshLease();
     const reclaimed =
       claim.status === "failed"
         ? await db
             .prepare(
               `UPDATE billing_gateway_commands
-                  SET status = 'pending', response = NULL, lease_token = ?2, lease_until = ?3, updated_at = ?4
+                  SET status = 'pending', response = NULL, lease_token = ?2,
+                      lease_until = ${SQL_LEASE_UNTIL}, updated_at = ${SQL_NOW}
                 WHERE command_id = ?1 AND status = 'failed'`,
             )
-            .bind(commandId, leaseToken, leaseUntil, nowIso)
+            .bind(commandId, leaseToken)
             .run()
         : await db
             .prepare(
               `UPDATE billing_gateway_commands
-                  SET lease_token = ?2, lease_until = ?3, updated_at = ?4
-                WHERE command_id = ?1 AND status = 'pending' AND lease_until < ?4`,
+                  SET lease_token = ?2, lease_until = ${SQL_LEASE_UNTIL}, updated_at = ${SQL_NOW}
+                WHERE command_id = ?1 AND status = 'pending' AND lease_until < ${SQL_NOW}`,
             )
-            .bind(commandId, leaseToken, leaseUntil, nowIso)
+            .bind(commandId, leaseToken)
             .run();
     // A live `pending` lease is another sender; a losing reclaim raced one.
     if (reclaimed.meta.changes === 0) return inProgress();
@@ -314,17 +312,16 @@ async function dispatchCommand(
     // quotes, so a retry never depends on today's price.
     const quoted = await quote();
     if (quoted === null) return c.json({ error: "billing_plan_not_sellable" }, 409);
-    // The quote can take several queries, so the deadline is minted AFTER it.
-    const { nowIso, leaseUntil } = freshLease();
     const inserted = await db
       .prepare(
         `INSERT INTO billing_gateway_commands
            (command_id, workspace_id, kind, request_hash, request, status, response,
             lease_token, lease_until, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8, ?8)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6,
+                 ${SQL_LEASE_UNTIL}, ${SQL_NOW}, ${SQL_NOW})
          ON CONFLICT (command_id) DO NOTHING`,
       )
-      .bind(commandId, workspaceId, kind, requestHash, JSON.stringify(quoted), leaseToken, leaseUntil, nowIso)
+      .bind(commandId, workspaceId, kind, requestHash, JSON.stringify(quoted), leaseToken)
       .run();
     claim = await readClaim();
     if (claim === null) return c.json({ error: "billing_command_unavailable" }, 500);
@@ -337,22 +334,37 @@ async function dispatchCommand(
     }
   }
 
-  // Confirm ownership and extend the lease in ONE statement immediately before
-  // the send. Zero changed rows means this attempt was taken over meanwhile.
-  const { nowIso: sendIso, leaseUntil: sendLease } = freshLease();
-  const owned = await db
+  // Renew for the send, fenced on ownership AND on unexpired-ness, both decided
+  // by the database at this statement.
+  await db
     .prepare(
       `UPDATE billing_gateway_commands
-          SET lease_until = ?2, updated_at = ?3
-        WHERE command_id = ?1 AND lease_token = ?4 AND status = 'pending' AND lease_until >= ?3`,
+          SET lease_until = ${SQL_LEASE_UNTIL}, updated_at = ${SQL_NOW}
+        WHERE command_id = ?1 AND lease_token = ?2 AND status = 'pending'
+          AND lease_until >= ${SQL_NOW}`,
     )
-    .bind(commandId, sendLease, sendIso, leaseToken)
+    .bind(commandId, leaseToken)
     .run();
-  if (owned.meta.changes === 0) return inProgress();
+
+  // Read the claim back AFTER that await: a lease that expired (or was taken
+  // over) while the renewal was in flight must not send, whatever the update
+  // reported.
+  const usable = await db
+    .prepare(
+      `SELECT request, status, lease_token,
+              (lease_until IS NOT NULL AND lease_until >= ${SQL_NOW}) AS usable
+         FROM billing_gateway_commands WHERE command_id = ?1`,
+    )
+    .bind(commandId)
+    .first<{ request: string; status: string; lease_token: string | null; usable: number }>();
+  if (usable === null) return c.json({ error: "billing_command_unavailable" }, 500);
+  if (usable.usable === 0 || usable.status !== "pending" || usable.lease_token !== leaseToken) {
+    return inProgress();
+  }
 
   // The ORIGINAL persisted command is what every send uses, so a retry after a
   // quota or catalog change cannot move the pinned terms under the same id.
-  const pinned = JSON.parse(claim.request) as BillingGatewayCommandPayload;
+  const pinned = JSON.parse(usable.request) as BillingGatewayCommandPayload;
   const result = await createBillingGatewayClient(config).send({
     workspaceId,
     command: pinned,
