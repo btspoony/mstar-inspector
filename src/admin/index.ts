@@ -9,6 +9,7 @@ import {
   type BotScope,
 } from "../dashboard/apps-store";
 import { listAllActiveSupportGrants } from "../dashboard/operator-store";
+import { retryLifecycleWork as retryLifecycleRow } from "../store/finding-lifecycle";
 import {
   CHECK_TERMINALIZE_MAX,
   CHECK_TERMINALIZE_MIN,
@@ -1210,6 +1211,68 @@ async function replayMaintenanceDeferred(c: AdminContext): Promise<Response> {
   return c.json({ failureId, state: outcome.state }, 202);
 }
 
+/** The scope/work identity one operator retry addresses (validated once). */
+type LifecycleRetryRequest = {
+  scope: { appId: string; installationId: number; owner: string; repo: string; prNumber: number };
+  publicationId?: string;
+  associationId?: string;
+  reason: string;
+};
+
+function parseLifecycleRetry(raw: unknown): LifecycleRetryRequest | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const value = raw as Record<string, unknown>;
+  const scope = value.scope;
+  if (typeof scope !== "object" || scope === null) return null;
+  const fields = scope as Record<string, unknown>;
+  const { appId, installationId, owner, repo, prNumber } = fields;
+  if (typeof appId !== "string" || appId.length === 0) return null;
+  if (typeof installationId !== "number" || !Number.isSafeInteger(installationId)) return null;
+  if (typeof owner !== "string" || owner.length === 0) return null;
+  if (typeof repo !== "string" || repo.length === 0) return null;
+  if (typeof prNumber !== "number" || !Number.isSafeInteger(prNumber)) return null;
+  if (typeof value.reason !== "string" || value.reason.trim().length === 0) return null;
+  const publicationId = typeof value.publicationId === "string" && value.publicationId.length > 0 ? value.publicationId : undefined;
+  const associationId = typeof value.associationId === "string" && value.associationId.length > 0 ? value.associationId : undefined;
+  if ((publicationId === undefined) === (associationId === undefined)) return null;
+  return {
+    scope: { appId, installationId, owner, repo, prNumber },
+    ...(publicationId === undefined ? {} : { publicationId }),
+    ...(associationId === undefined ? {} : { associationId }),
+    reason: value.reason.trim(),
+  };
+}
+
+/**
+ * Operator retry of ONE parked review work row (publication or resolution
+ * association). The operator session login is the audited actor and the reason
+ * is required; the store writes its append-only audit in the same transaction,
+ * and a refused transition (terminal phase, live lease, unknown row) changes
+ * nothing.
+ */
+async function retryLifecycleWork(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = adminMutationDb(c);
+  if (!db) return c.notFound();
+  let parsed: unknown = {};
+  try {
+    parsed = await c.req.json();
+  } catch {
+  }
+  const request = parseLifecycleRetry(parsed);
+  if (request === null) return c.json({ error: "invalid_retry_request" }, 400);
+  const retried = await retryLifecycleRow(db, {
+    scope: request.scope,
+    nowMs: Date.now(),
+    operator: { actor: login, reason: request.reason },
+    ...(request.publicationId === undefined ? {} : { publicationId: request.publicationId }),
+    ...(request.associationId === undefined ? {} : { associationId: request.associationId }),
+  });
+  if (!retried) return c.json({ error: "retry_refused" }, 409);
+  return c.json({ retried: true });
+}
+
 async function serveDocument(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
@@ -1253,6 +1316,7 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
   { method: "get", path: "/api/data-upgrades", handler: readDataUpgrades },
   { method: "post", path: "/api/data-upgrades/:id/:action", handler: dataUpgradeAction },
   { method: "post", path: "/api/maintenance-deferred/:failureId/replay", handler: replayMaintenanceDeferred },
+  { method: "post", path: "/api/lifecycle/retry", handler: retryLifecycleWork },
   { method: "get", path: "/", handler: serveDocument },
   ...ADMIN_PAGES.map((page) => ({ method: "get" as const, path: `/${page.id}`, handler: serveDocument })),
 ];

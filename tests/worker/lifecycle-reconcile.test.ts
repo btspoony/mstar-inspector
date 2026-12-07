@@ -2735,7 +2735,7 @@ function observationEvidence(overrides: Partial<PublicationObservationEvidence> 
     commentsRead: 3,
     finalPageStable: true,
     headSha: SHA,
-    target: { commentId: null, state: "not-applicable" },
+    target: { commentId: null, state: "not-applicable", bodySha256: null },
     exactCandidateIds: [],
     exactCandidateProvenance: null,
     conflicts: [],
@@ -3612,7 +3612,7 @@ describe("conditional stored-payload republish (recovery §5)", () => {
       reviewer: okReviewer({
         observePublication: async () => ({
           kind: "absent",
-          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable" } }),
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
         }),
         postPreparedDegraded: async (input) => {
           sends.push({ ...input });
@@ -3941,6 +3941,7 @@ describe("dispatch quiescence is never reused across an authorization (L2)", () 
       dispatch: { state: "completed" as const, evidence: "HTTP 502: bad gateway" },
       coverage: { pages: 2, complete: true, finalCount: 3, stable: true },
       targetObservation: "absent" as const,
+      targetBodySha256: null,
       candidates: { exact: 0, samePublicationId: 0, sameTarget: 0, newerRound: 0, foreignApp: 0 },
       evidenceDigest: "f".repeat(64),
     };
@@ -4011,7 +4012,9 @@ describe("an update whose target still shows the verified previous round (L2)", 
       reviewer: okReviewer({
         observePublication: async () => ({
           kind: "absent",
-          evidence: observationEvidence({ target: { commentId: 7, state: "previous-round" } }),
+          evidence: observationEvidence({
+            target: { commentId: 7, state: "previous-round", bodySha256: "b".repeat(64) },
+          }),
         }),
         postPreparedDegraded: async (input) => {
           sends.push({ ...input });
@@ -4042,7 +4045,9 @@ describe("an update whose target still shows the verified previous round (L2)", 
       reviewer: okReviewer({
         observePublication: async () => ({
           kind: "absent",
-          evidence: observationEvidence({ target: { commentId: 7, state: "previous-round" } }),
+          evidence: observationEvidence({
+            target: { commentId: 7, state: "previous-round", bodySha256: "b".repeat(64) },
+          }),
         }),
         postPreparedReview: async (input) => {
           sends.push({ ...input });
@@ -4072,7 +4077,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
       reviewer: okReviewer({
         observePublication: async () => ({
           kind: "absent",
-          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable" } }),
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
         }),
         postPreparedDegraded: async (input) => {
           sent = { ...input };
@@ -4107,6 +4112,55 @@ describe("an update whose target still shows the verified previous round (L2)", 
     });
   });
 
+  test("a certified but NOT YET AUTHORIZED create may not claim a new comment id (QC2-02/A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: the absence was certified, but the send was refused BEFORE
+    // dispatch — the certificate is retained and nothing was authorized.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new PreparedSendRejected("refused before dispatch");
+        },
+      }),
+    });
+    const row = db.raw
+      .query(`SELECT recovery_action, action_success, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { recovery_action: string; action_success: string | null; action_evidence_json: string | null };
+    // Certificate retained, send right NOT granted.
+    expect(row).toMatchObject({ recovery_action: "ready-to-send", action_success: null });
+    expect(JSON.parse(row.action_evidence_json!).targetObservation).toBe("absent");
+
+    // Pass 2: the certificate is stale, so discovery runs — without any create
+    // authorization, an exact comment at a NEW id stays a target conflict.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "conflict",
+            reason: "target-mismatch",
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9400],
+            }),
+          };
+        },
+      }),
+    });
+
+    expect(observed[0]?.authorizedCreate).toBeUndefined();
+  });
+
   test("a lost create response leaves discovery allowed to adopt the new comment id (QC2-02)", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
@@ -4118,7 +4172,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
       reviewer: okReviewer({
         observePublication: async () => ({
           kind: "absent",
-          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable" } }),
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
         }),
         postPreparedDegraded: async () => {
           throw new Error("socket hang up");
@@ -4146,7 +4200,7 @@ describe("an update whose target still shows the verified previous round (L2)", 
             kind: "found",
             commentId: 9300,
             evidence: observationEvidence({
-              target: { commentId: null, state: "not-applicable" },
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
               exactCandidateIds: [9300],
             }),
           };

@@ -97,6 +97,9 @@ export type PublicationRow = {
   recoveryState: 'pending' | 'done' | 'local-error' | 'suspended';
   evidence: PublicationEvidence; action: PublicationActionState;
   actionGeneration: number; actionReason: string | null;
+  /** The pending terminal candidate. `republished` is written by the send
+   *  AUTHORIZATION, so it is the durable mark of "a send was authorized". */
+  actionSuccess: "adopted" | "republished" | null;
   dispatchState: PublicationDispatchState;
   dispatchEvidence: string | null;
   actionEvidenceMs: number | null;
@@ -150,6 +153,7 @@ function publicationRowOf(row: ReviewPublicationRow): PublicationRow {
     action: row.recovery_action as PublicationActionState,
     actionGeneration: row.action_generation,
     actionReason: row.action_reason,
+    actionSuccess: (row.action_success ?? null) as PublicationRow["actionSuccess"],
     dispatchState: row.dispatch_state as PublicationDispatchState,
     dispatchEvidence: row.dispatch_evidence_json,
     actionEvidenceMs: row.action_evidence_ms,
@@ -458,6 +462,10 @@ export type PublicationAbsenceEvidence = {
    *  previous round, i.e. this publication is absent and the target is the
    *  normal pre-update base. */
   targetObservation: "absent" | "expected-previous-target" | "present-other" | "inaccessible";
+  /** SHA-256 of the target body as OBSERVED (null when the target is absent).
+   *  The dispatch re-verifies it, so a same-round in-place rewrite after
+   *  certification cannot be overwritten under this certificate. */
+  targetBodySha256: string | null;
   candidates: {
     exact: number;
     samePublicationId: number;
@@ -510,7 +518,11 @@ export function absenceEvidenceIsAuthoritative(evidence: PublicationAbsenceEvide
     && evidence.bodySha256.length > 0
     && coverage.complete && coverage.stable
     && (evidence.targetObservation === "absent"
-        || (evidence.targetObservation === "expected-previous-target" && evidence.targetCommentId !== null))
+        ? evidence.targetBodySha256 === null
+        : evidence.targetObservation === "expected-previous-target"
+          && evidence.targetCommentId !== null
+          && typeof evidence.targetBodySha256 === "string"
+          && /^[0-9a-f]{64}$/i.test(evidence.targetBodySha256))
     && dispatchIsQuiescent(dispatch.state)
     && dispatch.evidence.length > 0
     && candidates.exact === 0

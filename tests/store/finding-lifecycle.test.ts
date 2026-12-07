@@ -2315,6 +2315,7 @@ function absenceEvidence(overrides: Partial<PublicationAbsenceEvidence> = {}): P
     dispatch: { state: "completed", evidence: "502 completed exchange" },
     coverage: { pages: 2, complete: true, finalCount: 12, stable: true },
     targetObservation: "absent",
+    targetBodySha256: null,
     candidates: { exact: 0, samePublicationId: 0, sameTarget: 0, newerRound: 0, foreignApp: 0 },
     evidenceDigest: "d".repeat(64),
     ...overrides,
@@ -3211,12 +3212,19 @@ describe("conditional republish fences (recovery §5 steps 4–5)", () => {
   });
 
   test("expected-previous-target is authoritative only for an update's verified target", () => {
-    const update = absenceEvidence({ targetObservation: "expected-previous-target", targetCommentId: 7 });
+    const update = absenceEvidence({
+      targetObservation: "expected-previous-target",
+      targetCommentId: 7,
+      targetBodySha256: "e".repeat(64),
+    });
     expect(absenceEvidenceIsAuthoritative(update)).toBe(true);
+    // The certified target CONTENT is part of the authority: an update
+    // certificate without the observed target body proves nothing.
+    expect(absenceEvidenceIsAuthoritative({ ...update, targetBodySha256: null })).toBe(false);
     // A create publication has no target version to verify.
     expect(absenceEvidenceIsAuthoritative({ ...update, targetCommentId: null })).toBe(false);
     // Anything else at the target still refuses.
-    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ targetObservation: "present-other" }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ targetObservation: "present-other", targetCommentId: 7 }))).toBe(false);
     expect(absenceEvidenceIsAuthoritative(absenceEvidence({ targetObservation: "inaccessible" }))).toBe(false);
   });
 

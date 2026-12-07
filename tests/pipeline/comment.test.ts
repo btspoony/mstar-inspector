@@ -26,6 +26,7 @@ import {
   PublicationAuthorityUnavailable,
   PublicationDeadlineSpent,
   PublicationDispatchDrift,
+  PreparedSendRejected,
   deleteDegradedCommentWithOctokit,
   REVIEW_BODY_LIMIT,
   SUMMARY_MD_LIMIT,
@@ -1874,8 +1875,18 @@ describe("certified recovery dispatch (QC2-01/QC2-02: one certified operation)",
     githubAppId: 1001,
     appLogin: "acme-inspector[bot]",
   };
-  const updateCertificate = { operation: "update" as const, evidenceDigest: "d".repeat(64) };
-  const createCertificate = { operation: "create" as const, evidenceDigest: "e".repeat(64) };
+  // SHA-256 of `previousRound.body`: the certified target content.
+  const PREVIOUS_ROUND_SHA256 = "8bbbe0124d5e6d1d6ef4bfe81f3bf2d260db3970e3807e30596f7004c3a45609";
+  const updateCertificate = {
+    operation: "update" as const,
+    evidenceDigest: "d".repeat(64),
+    targetBodySha256: PREVIOUS_ROUND_SHA256,
+  };
+  const createCertificate = {
+    operation: "create" as const,
+    evidenceDigest: "e".repeat(64),
+    targetBodySha256: null,
+  };
 
   type MockComment = {
     id: number;
@@ -1894,9 +1905,14 @@ describe("certified recovery dispatch (QC2-01/QC2-02: one certified operation)",
       update?: Record<string, unknown>;
       create?: Record<string, unknown>;
       headReads: number;
-    } = { headReads: 0 };
+      /** Read order: the head must be re-read AFTER the comment scan. */
+      order: string[];
+    } = { headReads: 0, order: [] };
     const octokit: PostOctokit = {
-      paginate: mock(async () => options.comments),
+      paginate: mock(async () => {
+        calls.order.push("scan");
+        return options.comments;
+      }),
       rest: {
         issues: {
           listComments: mock(async () => {
@@ -1918,6 +1934,7 @@ describe("certified recovery dispatch (QC2-01/QC2-02: one certified operation)",
               pulls: {
                 get: mock(async () => {
                   calls.headReads += 1;
+                  calls.order.push("head");
                   return { data: { head: { sha: options.head === undefined ? sha : options.head } } };
                 }),
               },
@@ -2022,6 +2039,122 @@ describe("certified recovery dispatch (QC2-01/QC2-02: one certified operation)",
     expect(failure).toBeInstanceOf(PublicationDispatchDrift);
     expect(calls.create).toBeUndefined();
     expect(calls.update).toBeUndefined();
+  });
+
+  test("a certified update re-reads the head AFTER the scan and refuses a same-round body change", async () => {
+    // Same round, DIFFERENT content: the certificate bound the observed body.
+    const rewritten = {
+      id: 7,
+      body: "<!-- mstar-inspector:review:v1 round=2 -->\nRound 2 rewritten",
+      user: { type: "Bot", login: "acme-inspector[bot]" },
+    };
+    const { calls, octokit } = certifiedOctok({ comments: [rewritten] });
+    const failure = await refusal(
+      postPreparedReviewWithOctokit(octokit, { ...sendInput, authorizedDispatch: updateCertificate }),
+    );
+    expect(failure).toBeInstanceOf(PublicationDispatchDrift);
+    expect(calls.order).toEqual(["scan", "head"]);
+    expect(calls.update).toBeUndefined();
+    expect(calls.create).toBeUndefined();
+  });
+
+  test("a certified update refuses a conflicting marker that appeared after certification", async () => {
+    const newer = { id: 9, body: "<!-- mstar-inspector:review:v1 round=9 -->\nRound 9", user: { type: "Bot", login: "acme-inspector[bot]" } };
+    const newerSend = certifiedOctok({ comments: [previousRound, newer] });
+    expect(
+      await refusal(postPreparedReviewWithOctokit(newerSend.octokit, { ...sendInput, authorizedDispatch: updateCertificate })),
+    ).toBeInstanceOf(PublicationDispatchDrift);
+    expect(newerSend.calls.update).toBeUndefined();
+
+    // Another comment carrying THIS publication id is a duplicate, not a base.
+    const duplicateBody = `${previousRound.body}\n${buildPublicationMarker({ publicationId, headSha: sha, kind: "review" })}`;
+    const sameId = { id: 8, body: duplicateBody, user: { type: "Bot", login: "acme-inspector[bot]" } };
+    const sameIdSend = certifiedOctok({ comments: [previousRound, sameId] });
+    expect(
+      await refusal(postPreparedReviewWithOctokit(sameIdSend.octokit, { ...sendInput, authorizedDispatch: updateCertificate })),
+    ).toBeInstanceOf(PublicationDispatchDrift);
+    expect(sameIdSend.calls.update).toBeUndefined();
+  });
+
+  test("degraded: a certified update refuses a same-round body change", async () => {
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    const targetBody = "<!-- mstar-inspector:review-degraded:v1 round=1 -->\nDegraded 1";
+    const rewritten = { id: 7, body: "<!-- mstar-inspector:review-degraded:v1 round=1 -->\nDegraded 1 rewritten", user: { type: "Bot" } };
+    const { calls, octokit } = certifiedOctok({ comments: [rewritten] });
+    const failure = await refusal(
+      postPreparedDegradedWithOctokit(octokit, {
+        appId: "11111111-2222-3333-4444-555555555555",
+        installationId: 1,
+        owner: "acme",
+        repo: "widgets",
+        prNumber: 42,
+        headSha: sha,
+        round: 2,
+        targetCommentId: 7,
+        body: "<!-- mstar-inspector:review-degraded:v1 round=2 -->\nDegraded 2",
+        publicationId: "pub-degraded",
+        authorizedDispatch: {
+          operation: "update",
+          evidenceDigest: "d".repeat(64),
+          targetBodySha256: await sha256Hex(targetBody),
+        },
+      }),
+    );
+    expect(failure).toBeInstanceOf(PublicationDispatchDrift);
+    expect(calls.update).toBeUndefined();
+    expect(calls.create).toBeUndefined();
+  });
+
+  test("a create send classifies every candidate: duplicates and out-of-order conflicts never get claimed", async () => {
+    // Two comments already carry the exact body: claiming one of them would be
+    // an arbitrary pick, so nothing is adopted.
+    const duplicate = certifiedOctok({ comments: [
+      { id: 11, body, user: { type: "Bot", login: "acme-inspector[bot]" } },
+      { id: 12, body, user: { type: "Bot", login: "acme-inspector[bot]" } },
+    ] });
+    const duplicateFailure = await refusal(
+      postPreparedReviewWithOctokit(duplicate.octokit, { ...sendInput, targetCommentId: null }),
+    );
+    expect(duplicateFailure).toBeInstanceOf(PreparedSendRejected);
+    expect(String((duplicateFailure as Error).message)).toMatch(/duplicate publication/);
+    expect(duplicate.calls.create).toBeUndefined();
+
+    // The conflicting marker comes FIRST: the old first-match loop would have
+    // thrown here anyway, but the exact body behind it must never be adopted.
+    const ordered = certifiedOctok({ comments: [
+      { id: 13, body: "<!-- mstar-inspector:review:v1 round=5 -->\nsomeone else", user: { type: "Bot" } },
+      { id: 14, body, user: { type: "Bot", login: "acme-inspector[bot]" } },
+    ] });
+    const orderedFailure = await refusal(
+      postPreparedReviewWithOctokit(ordered.octokit, { ...sendInput, targetCommentId: null }),
+    );
+    expect(orderedFailure).toBeInstanceOf(PreparedSendRejected);
+    expect(ordered.calls.create).toBeUndefined();
+  });
+
+  test("degraded: duplicate exact candidates are refused before claiming", async () => {
+    const body = "<!-- mstar-inspector:review-degraded:v1 round=1 -->\nDegraded 1";
+    const { calls, octokit } = certifiedOctok({ comments: [
+      { id: 21, body, user: { type: "Bot" } },
+      { id: 22, body, user: { type: "Bot" } },
+    ] });
+    const failure = await refusal(
+      postPreparedDegradedWithOctokit(octokit, {
+        appId: "11111111-2222-3333-4444-555555555555",
+        installationId: 1,
+        owner: "acme",
+        repo: "widgets",
+        prNumber: 42,
+        headSha: sha,
+        round: 1,
+        targetCommentId: null,
+        body,
+        publicationId: "pub-degraded",
+      }),
+    );
+    expect(failure).toBeInstanceOf(PreparedSendRejected);
+    expect(String((failure as Error).message)).toMatch(/duplicate publication/);
+    expect(calls.create).toBeUndefined();
   });
 
   test("the dispatch fence re-checks the live certificate, not only the lease", async () => {

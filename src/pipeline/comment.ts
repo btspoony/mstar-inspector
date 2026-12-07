@@ -28,6 +28,7 @@ import {
 import {
   buildLineBatchMarker,
   buildLineCommentBody,
+  sha256Hex,
   createReviewThreads,
   parseLineBatchMarker,
   parseLineMarker,
@@ -885,6 +886,8 @@ export type AuthorizedDispatch = {
   operation: "create" | "update";
   /** The certificate's evidence digest; the send's fence re-checks it. */
   evidenceDigest: string;
+  /** SHA-256 of the target body the certificate observed (null: absent). */
+  targetBodySha256: string | null;
 };
 
 /**
@@ -1429,25 +1432,40 @@ async function publishPreparedReview(
     );
   }
   const authorized = input.authorizedDispatch;
-  if (authorized !== undefined) await verifyAuthorizedHead(octokit, input);
   const comments = await scanCommentsWithOctokit(octokit, input, "review");
+  // The head is re-read AFTER the scan: the certificate must still describe the
+  // PR the scan just saw, not the PR it described a moment earlier.
+  if (authorized !== undefined) await verifyAuthorizedHead(octokit, input);
   const issues = guardMutations(surface, input.notAfterMs, fence);
   const parsedRound = (body: string | null | undefined): number | null =>
     body ? parseReviewRound(body) : null;
-  // One create path for both shapes: a plan with no target, and a certified
-  // create (the target was proven absent). A marker that appeared meanwhile is
-  // adopted only when it already carries the exact body; any other marker is a
-  // definitive refusal, so a duplicate publication is never created.
+  const markers = comments.filter((c) => c.user?.type === "Bot" && parsedRound(c.body) !== null);
+  // A certified conflict is DRIFT (rediscovery under a fresh certificate), not a
+  // definitive rejection of the publication itself.
+  const refuse = (message: string): never => {
+    throw authorized === undefined ? new PreparedSendRejected(message) : new PublicationDispatchDrift(message);
+  };
+  // Classify EVERY candidate before claiming anything: neither scan order nor a
+  // duplicate may decide which publication this send adopts.
   const createOrAdopt = async (): Promise<{ commentId: number }> => {
-    const markerComments = comments.filter((c) => c.user?.type === "Bot" && parsedRound(c.body) !== null);
-    for (const marker of markerComments) {
-      if (marker.body === input.body) {
-        if (!adoptionIsVerifiable(marker, { ...input, kind: "review", targetCommentId: null })) throw adoptionUnverifiable(input.publicationId);
-        return { commentId: marker.id };
-      }
-      throw new PreparedSendRejected(
-        `a bot review marker (comment ${marker.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
+    const exact = markers.filter((marker) => marker.body === input.body);
+    const others = markers.filter((marker) => marker.body !== input.body);
+    if (others.length > 0) {
+      refuse(
+        `a bot review marker (comment ${others[0]!.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
       );
+    }
+    if (exact.length > 1) {
+      refuse(
+        `comments ${exact.map((marker) => marker.id).join(", ")} all carry this exact prepared body — refusing to claim one of a duplicate publication (publication ${input.publicationId})`,
+      );
+    }
+    if (exact.length === 1) {
+      const marker = exact[0]!;
+      if (!adoptionIsVerifiable(marker, { ...input, kind: "review", targetCommentId: null })) {
+        throw adoptionUnverifiable(input.publicationId);
+      }
+      return { commentId: marker.id };
     }
     return createPreparedComment(issues, input);
   };
@@ -1475,6 +1493,29 @@ async function publishPreparedReview(
       throw new PreparedSendRejected(
         `prepared review target ${input.targetCommentId} no longer shows its expected previous version (round ${input.round - 1}) — refusing to overwrite (spec §7.7)`,
       );
+    }
+    if (authorized !== undefined) {
+      // A1: the certificate binds the target's CONTENT and the marker set it
+      // certified. A same-round in-place rewrite or a conflicting marker since
+      // then means this send would write over a state nobody certified.
+      const expectedTarget = authorized.targetBodySha256;
+      if (typeof expectedTarget !== "string" || (await sha256Hex(target.body ?? "")) !== expectedTarget) {
+        throw new PublicationDispatchDrift(
+          `certified update target ${target.id} carries a different body than the one the certificate observed (publication ${input.publicationId}) — nothing was sent; rediscovery is required`,
+        );
+      }
+      const conflicting = markers.filter(
+        (marker) =>
+          marker.id !== target.id &&
+          (marker.body === input.body ||
+            parsePublicationMarker(marker.body ?? "")?.publicationId === input.publicationId ||
+            (parsedRound(marker.body) ?? 0) > input.round),
+      );
+      if (conflicting.length > 0) {
+        throw new PublicationDispatchDrift(
+          `certification saw no conflicting publication, but comment ${conflicting[0]!.id} now carries a newer round or this publication id (publication ${input.publicationId}) — nothing was sent`,
+        );
+      }
     }
     try {
       await issues.updateComment({
@@ -1552,12 +1593,16 @@ async function publishPreparedDegraded(
     );
   }
   const authorized = input.authorizedDispatch;
-  if (authorized !== undefined) await verifyAuthorizedHead(octokit, input);
   const comments = await scanCommentsWithOctokit(octokit, input, "degraded");
+  if (authorized !== undefined) await verifyAuthorizedHead(octokit, input);
   const issues = guardMutations(surface, input.notAfterMs, fence);
   const degradedRoundOf = (body: string | null | undefined): number | null => {
     if (!body || !body.startsWith(DEGRADED_MARKER_PREFIX)) return null;
     return parseDegradedRound(body);
+  };
+  const markers = comments.filter((c) => c.user?.type === "Bot" && degradedRoundOf(c.body) !== null);
+  const refuse = (message: string): never => {
+    throw authorized === undefined ? new PreparedSendRejected(message) : new PublicationDispatchDrift(message);
   };
   const createPreparedDegraded = async (): Promise<{ posted: boolean; commentId: number | null }> => {
     const created = (await issues.createComment({
@@ -1569,15 +1614,26 @@ async function publishPreparedDegraded(
     const id = created?.data?.id;
     return { posted: true, commentId: typeof id === "number" ? id : null };
   };
+  // Full classification before claiming: order and duplicates never decide.
   const createOrAdopt = async (): Promise<{ posted: boolean; commentId: number | null }> => {
-    for (const marker of comments.filter((c) => c.user?.type === "Bot" && degradedRoundOf(c.body) !== null)) {
-      if (marker.body === input.body) {
-        if (!adoptionIsVerifiable(marker, { ...input, kind: "degraded", targetCommentId: null })) throw adoptionUnverifiable(input.publicationId);
-        return { posted: true, commentId: marker.id };
-      }
-      throw new PreparedSendRejected(
-        `a bot degraded marker (comment ${marker.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
+    const exact = markers.filter((marker) => marker.body === input.body);
+    const others = markers.filter((marker) => marker.body !== input.body);
+    if (others.length > 0) {
+      refuse(
+        `a bot degraded marker (comment ${others[0]!.id}) appeared after the pre-staging plan — refusing to create a second publication (spec §7.7)`,
       );
+    }
+    if (exact.length > 1) {
+      refuse(
+        `comments ${exact.map((marker) => marker.id).join(", ")} all carry this exact prepared body — refusing to claim one of a duplicate publication (publication ${input.publicationId})`,
+      );
+    }
+    if (exact.length === 1) {
+      const marker = exact[0]!;
+      if (!adoptionIsVerifiable(marker, { ...input, kind: "degraded", targetCommentId: null })) {
+        throw adoptionUnverifiable(input.publicationId);
+      }
+      return { posted: true, commentId: marker.id };
     }
     return createPreparedDegraded();
   };
@@ -1606,6 +1662,26 @@ async function publishPreparedDegraded(
       throw new PreparedSendRejected(
         `prepared degraded target ${input.targetCommentId} no longer shows its expected previous version (round ${input.round - 1}) — refusing to overwrite (spec §7.7)`,
       );
+    }
+    if (authorized !== undefined) {
+      const expectedTarget = authorized.targetBodySha256;
+      if (typeof expectedTarget !== "string" || (await sha256Hex(target.body ?? "")) !== expectedTarget) {
+        throw new PublicationDispatchDrift(
+          `certified degraded update target ${target.id} carries a different body than the one the certificate observed (publication ${input.publicationId}) — nothing was sent; rediscovery is required`,
+        );
+      }
+      const conflicting = markers.filter(
+        (marker) =>
+          marker.id !== target.id &&
+          (marker.body === input.body ||
+            parsePublicationMarker(marker.body ?? "")?.publicationId === input.publicationId ||
+            (degradedRoundOf(marker.body) ?? 0) > input.round),
+      );
+      if (conflicting.length > 0) {
+        throw new PublicationDispatchDrift(
+          `certification saw no conflicting publication, but comment ${conflicting[0]!.id} now carries a newer round or this publication id (publication ${input.publicationId}) — nothing was sent`,
+        );
+      }
     }
     try {
       await issues.updateComment({
