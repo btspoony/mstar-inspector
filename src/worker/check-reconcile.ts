@@ -1227,6 +1227,7 @@ async function reopenTerminalCheck(
   if (proofRead.kind === "unreadable") return "undetermined";
   // No proof yet / a proof for another row: nothing can contradict the row.
   if (proofRead.kind !== "read") return "decided";
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
   let unusable: CheckCredentialReason | null;
   try {
     unusable = await pairUnusableReason(db, scope);
@@ -1236,11 +1237,13 @@ async function reopenTerminalCheck(
   // Proof was read but no conclusion was decided: an App that cannot act right
   // now is NOT "nothing to correct". Keep the obligation until the App can.
   if (unusable !== null) return "undetermined";
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
   const [gateRead, reviewRead] = await Promise.all([
     readRecoveryGate(db, scope),
     readRecoveryReview(db, row.identity, publicationId),
   ]);
   if (gateRead.kind !== "read" || reviewRead.kind !== "read") return "undetermined";
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
   const owed = decideConclusion({
     proof: proofRead.proof,
     outcome: "expired",
@@ -1374,9 +1377,14 @@ async function reconcileCheckAttempt(
 
   const owned = await getCheckOwnership(db, attemptId, lease, now());
   if (owned === null) return;
+  // Past the claim, every further read must yield to the debt window: returning
+  // stops all later reads/mutations, the lease simply expires (no extension,
+  // no deferral), and the row stays due for the next pass.
+  if (outOfOrdinaryTime(budget, now())) return;
 
   const current = await getCheckAttempt(db, attemptId);
   if (current === null) return;
+  if (outOfOrdinaryTime(budget, now())) return;
   const attemptsBefore = current.attempts;
 
   const owedDesired =
@@ -1411,11 +1419,13 @@ async function reconcileCheckAttempt(
 
   const proofSourceId = proofPublicationId ?? owned.publicationId;
   const proofRead = await readProof(db, owned.identity, proofSourceId);
+  if (outOfOrdinaryTime(budget, now())) return;
   const proof = proofRead.kind === "read" ? proofRead.proof : null;
   const [gateRead, reviewRead] = await Promise.all([
     readRecoveryGate(db, scope),
     readRecoveryReview(db, owned.identity, proof?.publicationId ?? null),
   ]);
+  if (outOfOrdinaryTime(budget, now())) return;
   if (
     isCorrection &&
     (gateRead.kind !== "read" || reviewRead.kind !== "read" || proofRead.kind === "unreadable")
@@ -1441,6 +1451,7 @@ async function reconcileCheckAttempt(
   // answers `null` for it — the documented omission — so the sentence stays out
   // instead of printing "unknown".
   const executor = await readCheckExecutor(db, scope, owned.executorBotId);
+  if (outOfOrdinaryTime(budget, now())) return;
   const stopDerived = proof === null && owned.desired === "in_progress";
   let stopSnapshot: StopEvidenceSnapshot | null = null;
   let conclusion: CheckConclusion;
@@ -1573,6 +1584,7 @@ async function reconcileCheckAttempt(
     intentFrozen = await setCheckDesired(db, attemptId, lease, conclusion, intentPublicationId, now(), { recovery: true });
   }
   const intent = await getCheckOwnership(db, attemptId, lease, now());
+  if (outOfOrdinaryTime(budget, now())) return;
   if (intent === null) return;
   if (intent.desired === "in_progress") {
     await releaseCheckClaim(db, attemptId, lease, now());
