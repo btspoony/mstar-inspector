@@ -2102,12 +2102,15 @@ async function processMessage(
         let movedHeadSha: string | null = null;
         if (earlyReviewed) {
           const live = await liveHead();
-          if (live === null || live === earlyHeadSha) {
+          // §7.1: an explicit mention still continues to the checkout so its
+          // exact publication/proof/apply decision runs first. An idempotency
+          // hit is an answer for a NEW review, not for a retried publication.
+          if ((live === null || live === earlyHeadSha) && !isExplicitTrigger(payload)) {
             deps.log.info(earlyFields, earlyDone ? "KV idempotency hit — ack" : "idempotency hit — ack");
             await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
             return finish({ kind: "ok" }, "already_reviewed");
           }
-          movedHeadSha = live;
+          if (live !== null && live !== earlyHeadSha) movedHeadSha = live;
         }
         let earlyJournal: { id: string; phase: PublicationRow["phase"] } | null = null;
         try {

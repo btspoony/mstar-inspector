@@ -1151,17 +1151,17 @@ export async function linkCheckPublication(
 export async function findCheckLinkedToPublication(
   db: D1Like,
   publicationId: string,
-): Promise<string | null> {
+): Promise<{ id: string; headSha: string; terminalMs: number | null } | null> {
   const row = await db
     .prepare(
-      `SELECT id FROM review_checks
+      `SELECT id, head_sha, terminal_ms FROM review_checks
         WHERE publication_id = ?
         ORDER BY generation DESC, created_ms DESC, id DESC
         LIMIT 1`,
     )
     .bind(publicationId)
-    .first<{ id: string }>();
-  return row?.id ?? null;
+    .first<{ id: string; head_sha: string; terminal_ms: number | null }>();
+  return row === null ? null : { id: row.id, headSha: row.head_sha, terminalMs: row.terminal_ms };
 }
 
 /**

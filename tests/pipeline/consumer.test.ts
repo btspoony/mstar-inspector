@@ -8872,6 +8872,53 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     expect(h.logLines.some((line) => line.msg.includes("reviewing the live head"))).toBe(false);
   });
 
+  test("check lifecycle: an explicit mention on a reviewed head reaches the exact publication decision", async () => {
+    const db = await createSeededTestD1();
+    await createArtifactStore(db).put({
+      kind: "review",
+      key: idemKey({ installation_id: 123, owner: "acme", repo: "widgets", pr_number: 42, head_sha: SHA }),
+      schema: "mstar.review/v1",
+      payload: GATED_OUTPUT,
+      appId: TEST_APP_ID,
+      targetId: `target-${TEST_APP_ID}`,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, proof_json, created_ms, updated_ms, recovery_state)
+         VALUES ('pub-mention', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'applied', '{}', ?, 1000, 1000, 'done')`,
+      )
+      .run(TEST_APP_ID, SHA, JSON.stringify({ publicationId: "pub-mention" }));
+    await seedPrHead(db, { headSha: SHA, headAt: new Date().toISOString() });
+    const mention = makePayload({ triggered_by: "issue_comment", comment_id: 9001, head_sha: null });
+    db.raw
+      .prepare(
+        `INSERT INTO comment_trigger_claims
+           (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms)
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, 1, 1)`,
+      )
+      .run(
+        mention.installation_id,
+        mention.owner,
+        mention.repo,
+        mention.pr_number,
+        9001,
+        JSON.stringify(mention),
+      );
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      createAppCommenter: () => commenterWithChecks(checksAdapterFor(db)),
+    });
+    await consumer(h.makeBatch(mention));
+    // The idempotency hit is an answer for a NEW review; an explicit mention
+    // must resolve its exact publication first and never ACK early.
+    expect(h.logLines.filter((line) => line.msg === "idempotency hit — ack")).toHaveLength(0);
+    expect(h.sandbox.calls.length).toBeGreaterThan(0);
+    expect(h.logLines.some((line) => line.msg.includes("publication journal hit"))).toBe(true);
+    expect(reviewCount(db)).toBe(1);
+  });
+
   test("check lifecycle: a mention keyed on a stale watermark still reviews the live head", async () => {
     const db = await createSeededTestD1();
     h.sandbox.resolvedSha = SHA2;

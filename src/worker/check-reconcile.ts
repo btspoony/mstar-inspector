@@ -1,5 +1,9 @@
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
-import { RECONCILE_REQUEST_ESTIMATES, type ReconcileValues } from "../contracts/reconcile-settings";
+import {
+  RECONCILE_REQUEST_ESTIMATES,
+  publicationTriggerBudgetOf,
+  type ReconcileValues,
+} from "../contracts/reconcile-settings";
 import type { ScheduledEnv } from "./env";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { clearCheckOwed, clearConcludedCheckOwed, deferCheckWithOwed } from "../pipeline/review-attempt";
@@ -63,7 +67,11 @@ import {
   enqueueDiagnostic,
   type DiagnosticQueue,
 } from "../pipeline/review-attempt-execution";
-import { findPublicationJournal, PUBLICATION_PROOF_WAIT_PHASES } from "../store/finding-lifecycle";
+import {
+  findPublicationJournal,
+  PUBLICATION_PROOF_WAIT_PHASES,
+  rearmPublicationFromTrigger,
+} from "../store/finding-lifecycle";
 import {
   CHECK_SUMMARIES,
   CheckRequestNotDispatched,
@@ -89,6 +97,8 @@ import type { ReconcileTransport } from "./lifecycle-reconcile";
 import {
   listCheckRecoveryOwed,
   markCheckRecoveryOwedAttempt,
+  recordCheckRecoveryOwedRetry,
+  releaseCheckRecoveryOwedAttempt,
   resolveCheckRecoveryOwed,
 } from "../store/check-recovery-owed";
 
@@ -475,16 +485,90 @@ async function reconcileRecoveryDebt(
     budget.rowActive = true;
     out.examined += 1;
     try {
+      const nowMs = now();
+      const retryAt = (): number => now() + backoffFor(debt.attempts + 1);
       const linked = await findCheckLinkedToPublication(db, debt.publicationId);
       if (linked !== null) {
-        if (await resolveCheckRecoveryOwed(db, debt.id, linked, now())) out.resolved += 1;
+        // The obligation is discharged only by THIS publication's recoverable
+        // Check at THIS head. A terminal or other-head row is a broken link.
+        if (linked.headSha === debt.headSha && linked.terminalMs === null) {
+          if (await resolveCheckRecoveryOwed(db, debt.id, linked.id, nowMs)) out.resolved += 1;
+          continue;
+        }
+        await releaseCheckRecoveryOwedAttempt(db, debt.id, {
+          alert:
+            linked.terminalMs !== null
+              ? `check recovery owed: linked Check ${linked.id} is terminal — a fresh generation is owed`
+              : `check recovery owed: linked Check ${linked.id} is for ${linked.headSha.slice(0, 7)}, not ${debt.headSha.slice(0, 7)} — a fresh generation is owed`,
+          nextAttemptMs: retryAt(),
+          nowMs,
+        });
         continue;
       }
       if (debt.checkAttemptId !== null) {
-        // A Check already exists for this obligation; the ordinary lane owns
-        // its conclusion. Minting again would be a second live Check.
-        if (await resolveCheckRecoveryOwed(db, debt.id, debt.checkAttemptId, now())) out.resolved += 1;
+        const attempt = await getCheckAttempt(db, debt.checkAttemptId);
+        if (
+          attempt !== null &&
+          attempt.identity.headSha === debt.headSha &&
+          attempt.terminalMs === null
+        ) {
+          // A recoverable Check exists for this obligation; the ordinary lane
+          // owns its conclusion. Minting again would be a second live Check.
+          if (await resolveCheckRecoveryOwed(db, debt.id, debt.checkAttemptId, nowMs)) out.resolved += 1;
+          continue;
+        }
+        await releaseCheckRecoveryOwedAttempt(db, debt.id, {
+          alert: `check recovery owed: recorded Check ${debt.checkAttemptId} is ${
+            attempt === null ? "gone" : attempt.terminalMs !== null ? "terminal" : "at another head"
+          } — a fresh generation is owed`,
+          nextAttemptMs: retryAt(),
+          nowMs,
+        });
         continue;
+      }
+      // A failed trigger re-arm is EXECUTED here, never assumed completed. The
+      // owed row names the exact publication/trigger and the re-arm's own audit
+      // makes the retry idempotent (a delivered trigger replays its outcome).
+      if (debt.cause === "store-fault") {
+        const triggerBudget = publicationTriggerBudgetOf(budget.settings);
+        try {
+          const retried = await rearmPublicationFromTrigger(db, {
+            publicationId: debt.publicationId,
+            scope: {
+              appId: debt.appId,
+              installationId: debt.installationId,
+              owner: debt.owner,
+              repo: debt.repo,
+              prNumber: debt.prNumber,
+            },
+            triggerId: debt.triggerId,
+            actor: null,
+            nowMs: now(),
+            maxAttempts: triggerBudget.maxAttempts,
+            cooldownMs: triggerBudget.cooldownMs,
+          });
+          await recordCheckRecoveryOwedRetry(db, debt.id, {
+            cause: retried.kind === "refused" ? "refused" : "coalesced",
+            alert:
+              retried.kind === "refused"
+                ? `check recovery owed: trigger re-arm retry refused (${retried.reason}); no new review was run`
+                : retried.kind === "deferred"
+                  ? `check recovery owed: trigger re-arm retry cools down until ${retried.nextMs}`
+                  : `check recovery owed: trigger re-arm retry ${retried.kind}; the Check is still owed`,
+            nextAttemptMs: retried.kind === "deferred" ? retried.nextMs : retryAt(),
+            nowMs: now(),
+          });
+          continue;
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          await recordCheckRecoveryOwedRetry(db, debt.id, {
+            cause: "store-fault",
+            alert: `check recovery owed: trigger re-arm retry failed (${detail}) — it will be retried`,
+            nextAttemptMs: retryAt(),
+            nowMs: now(),
+          });
+          continue;
+        }
       }
       if (!canSpend(budget, now(), CREDENTIAL_REQUESTS + 2, true)) return out;
       const scope: Scope = {
