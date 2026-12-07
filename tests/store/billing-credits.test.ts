@@ -334,9 +334,71 @@ describe("FEFO allocation", () => {
 
     await runDebit(database, debitInput({ amountMicros: 40 }));
 
+    const entry = database.raw
+      .query("SELECT created_at FROM billing_credit_entries WHERE execution_token = 'exec-1'")
+      .get() as { created_at: string };
     const projection = await readWorkspaceBillingProjection(database, WORKSPACE);
     expect(projection?.balanceMicros).toBe(60);
-    expect(projection?.updatedAt).toBe(AT);
+    expect(projection?.updatedAt).toBe(entry.created_at);
+  });
+
+  test("a cross-month debit stamps the projection with the entry's commit instant, not the preparation one", async () => {
+    const database = db();
+    // The month-boundary lot is live at the November preparation instant and
+    // already expired at the December commit instant.
+    seedLot(database, { id: "lot-november", micros: 50, expiresAt: "2026-12-01T00:00:00.000Z", sequence: 1 });
+    seedLot(database, { id: "lot-live", micros: 40, expiresAt: NEVER, sequence: 2 });
+    database.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp)
+         VALUES ('review-1', 4, 'exec-zero', ?, ?, 0)`,
+      )
+      .run(WORKSPACE, "2026-11-20T00:00:00.000Z");
+
+    // Zero-rate: no lot is touched, so only the projection's instant decides
+    // whether November's lot is still counted.
+    await runDebit(
+      database,
+      debitInput({
+        executionToken: "exec-zero",
+        amountMicros: 0,
+        seq: 4,
+        now: "2026-11-20T00:00:00.000Z",
+      }),
+    );
+
+    const entry = database.raw
+      .query("SELECT created_at FROM billing_credit_entries WHERE execution_token = 'exec-zero'")
+      .get() as { created_at: string };
+    const projection = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(projection?.balanceMicros).toBe(40);
+    expect(projection?.updatedAt).toBe(entry.created_at);
+    expect(projection?.updatedAt).not.toBe("2026-11-20T00:00:00.000Z");
+  });
+
+  test("a debit spanning more than 47 lots still fits one statement", async () => {
+    const database = db();
+    for (let index = 1; index <= 60; index += 1) {
+      seedLot(database, { id: `lot-${index}`, micros: 1, expiresAt: NEVER, sequence: index });
+    }
+    seedUsage(database, "review-1", 1, "exec-1");
+    const bindsBefore = database.boundValueCounts?.length ?? 0;
+
+    const prepared = await runDebit(database, debitInput({ amountMicros: 60 }));
+
+    expect(prepared.shortfallMicros).toBe(0);
+    expect(
+      count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries WHERE kind = 'consume'"),
+    ).toBe(60);
+    expect(
+      count(
+        database,
+        "SELECT COUNT(*) AS n FROM billing_credit_lots WHERE remaining_micros = 0",
+      ),
+    ).toBe(60);
+    const counts = (database.boundValueCounts ?? []).slice(bindsBefore);
+    expect(counts.length).toBeGreaterThan(0);
+    expect(Math.max(...counts)).toBeLessThanOrEqual(100);
   });
 
   test("two prepared batches for one token debit exactly once", async () => {

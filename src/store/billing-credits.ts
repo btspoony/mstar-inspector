@@ -17,19 +17,16 @@ import type { CreditLot } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FREE_PLAN_ID } from "../dashboard/entitlement";
 import { ensureBillingCatalogSnapshot } from "./billing-catalog";
-import { billingProjectionStatement } from "./billing-projection";
+import {
+  BILLING_SQL_NOW,
+  billingProjectionStatement,
+  billingProjectionStatementForEntry,
+} from "./billing-projection";
 import { quotaMonth } from "./quota-store";
 import type { D1Like, D1StatementLike } from "./types";
 
 const LOT_COLUMNS = `id, workspace_id, source, granted_micros, remaining_micros,
   expires_at, sequence, catalog_version_id, source_ref, created_at`;
-
-/**
- * The commit instant of a ledger row, minted by SQLite rather than bound by a
- * caller: the consumption trigger compares expiry against exactly this value,
- * so a stale preparation instant cannot outlive the time it was read at.
- */
-const SQL_NOW = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
 
 const MAX_SAFE_MICROS = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -302,6 +299,8 @@ export async function creditDebitStatements(
 
   const statements: D1StatementLike[] = [];
   let allocated = 0;
+  /** The entry the projection reads its commit instant back from. */
+  let firstEntryId = `consume:${input.executionToken}`;
 
   if (amount === 0) {
     statements.push(
@@ -311,7 +310,7 @@ export async function creditDebitStatements(
            id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
            execution_token, catalog_version_id, created_at
          )
-         SELECT ?1, ?2, NULL, 'consume', 0, ?3, ?4, ?5, ?6, ${SQL_NOW}
+         SELECT ?1, ?2, NULL, 'consume', 0, ?3, ?4, ?5, ?6, ${BILLING_SQL_NOW}
           WHERE NOT EXISTS (
             SELECT 1 FROM billing_credit_entries e WHERE e.id = ?1)`,
         `consume:${input.executionToken}`,
@@ -336,34 +335,28 @@ export async function creditDebitStatements(
     if (allocations.length > 0) {
       // ONE statement for the whole debit, so every row shares the statement's
       // single `now`: the trigger compares expiry per row and a split would let
-      // two halves disagree about the instant they were written at. The
+      // two halves disagree about the instant they were written at. The plan
+      // travels as ONE JSON parameter and is expanded by `json_each`, so the
+      // statement's parameter count does not grow with the lots it spans. The
       // deterministic id is derived in SQL and each row inserts only while its
       // entry is absent — never `OR IGNORE`, which would also swallow a
       // trigger's CHECK refusal and leave a ledger row with no balance move.
-      // The common columns ride a one-row CTE, so each lot costs two binds; a
-      // debit wider than ~47 lots would exceed D1's per-statement parameter
-      // ceiling (shortcut: one statement, 2 binds per lot; upgrade if a single
-      // debit can span more lots than that).
-      const binds: unknown[] = [
-        input.workspaceId,
-        input.reviewId,
-        input.seq,
-        input.executionToken,
-        input.catalogVersionId ?? null,
-      ];
-      const lotRows = allocations.map((allocation, index) => {
-        const lotParam = 6 + index * 2;
-        binds.push(allocation.lotId, -allocation.take);
-        return `SELECT ?${lotParam}, ?${lotParam + 1}`;
-      });
+      const plan = JSON.stringify(
+        allocations.map((allocation) => ({ lot: allocation.lotId, amount: -allocation.take })),
+      );
+      firstEntryId = `consume:${input.executionToken}:${allocations[0]!.lotId}`;
       statements.push(
         stmt(
           db,
           `WITH src AS (
              SELECT ?1 AS workspace_id, ?2 AS review_id, ?3 AS seq,
-                    ?4 AS execution_token, ?5 AS catalog_version_id, ${SQL_NOW} AS at
+                    ?4 AS execution_token, ?5 AS catalog_version_id, ${BILLING_SQL_NOW} AS at
            ),
-           alloc(lot_id, amount_micros) AS (${lotRows.join(" UNION ALL ")})
+           alloc AS (
+             SELECT json_extract(value, '$.lot') AS lot_id,
+                    json_extract(value, '$.amount') AS amount_micros
+               FROM json_each(?6)
+           )
            INSERT INTO billing_credit_entries (
              id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
              execution_token, catalog_version_id, created_at
@@ -375,7 +368,12 @@ export async function creditDebitStatements(
             WHERE NOT EXISTS (
               SELECT 1 FROM billing_credit_entries e
                WHERE e.id = 'consume:' || s.execution_token || ':' || a.lot_id)`,
-          ...binds,
+          input.workspaceId,
+          input.reviewId,
+          input.seq,
+          input.executionToken,
+          input.catalogVersionId ?? null,
+          plan,
         ),
       );
     }
@@ -392,7 +390,7 @@ export async function creditDebitStatements(
          id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
          execution_token, created_at
        )
-       SELECT ?1, ?2, NULL, 'consume', NULL, ?3, ?4, ?5, ${SQL_NOW}
+       SELECT ?1, ?2, NULL, 'consume', NULL, ?3, ?4, ?5, ${BILLING_SQL_NOW}
         WHERE ?6 <> (
           SELECT COALESCE(-SUM(amount_micros), 0) FROM billing_credit_entries
            WHERE workspace_id = ?2 AND execution_token = ?5 AND kind = 'consume')`,
@@ -403,9 +401,10 @@ export async function creditDebitStatements(
       input.executionToken,
       amount,
     ),
-    // The read model catches up in the same batch, so a spend is visible to the
-    // next display read without waiting for an unrelated event.
-    billingProjectionStatement(db, input.workspaceId, at),
+    // The read model catches up in the same batch, stamped with the instant the
+    // consumption entry itself committed — a spend has one time boundary, not a
+    // preparation instant and a write instant.
+    billingProjectionStatementForEntry(db, input.workspaceId, firstEntryId),
   );
 
   return { statements, allocatedMicros: allocated, shortfallMicros: amount - allocated };

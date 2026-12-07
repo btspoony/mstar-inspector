@@ -43,13 +43,23 @@ const PROJECTION_COLUMNS = `workspace_id, plan_id, subscription_status, payment_
   updated_at`;
 
 /**
- * The refresh as ONE statement over the authoritative rows. `?2` is the instant
- * both the expiry comparison and `updated_at` use. The schema's CHECKs are the
- * fail-closed boundary: a subscription state this read model cannot render
- * aborts the caller's transaction instead of storing it.
+ * The ledger's commit clock, in SQL: the one instant a spend, its ledger row and
+ * this read model share. A caller that already wrote the authoritative row must
+ * read the instant back from it instead of taking a second clock reading.
  */
-const PROJECTION_UPSERT_SQL = `
-  WITH at_instant AS (SELECT ?2 AS at)
+export const BILLING_SQL_NOW = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
+
+/**
+ * The refresh as ONE statement over the authoritative rows. `instant` is the
+ * SQL expression both the expiry comparison and `updated_at` use — a bound value
+ * for a caller that owns the instant, or a subquery over the ledger row that
+ * explains a spend. The schema's CHECKs are the fail-closed boundary: a
+ * subscription state this read model cannot render aborts the caller's
+ * transaction instead of storing it.
+ */
+function projectionUpsertSql(instant: string): string {
+  return `
+  WITH at_instant AS (SELECT ${instant} AS at)
   INSERT INTO workspace_billing_projection (
     workspace_id, plan_id, subscription_status, payment_status,
     current_period_start, current_period_end, cancel_at_period_end, grace_until,
@@ -92,6 +102,9 @@ const PROJECTION_UPSERT_SQL = `
     reserved_micros = excluded.reserved_micros,
     included_remaining_micros = excluded.included_remaining_micros,
     updated_at = excluded.updated_at`;
+}
+
+const PROJECTION_UPSERT_SQL = projectionUpsertSql("?2");
 
 /**
  * The projection's spelling of a stored subscription status. Pre-billing rows
@@ -180,6 +193,22 @@ export function billingProjectionStatement(
   at: string,
 ): D1StatementLike {
   return db.prepare(PROJECTION_UPSERT_SQL).bind(workspaceId, at);
+}
+
+/**
+ * The same refresh stamped with the instant the ledger row it explains was
+ * written at. A spend has exactly one time boundary — the statement clock of
+ * its consumption INSERT — so the read model reads `created_at` back from that
+ * entry (primary-key lookup) instead of being handed a second, earlier instant.
+ * The fallback is the same statement clock, never a caller-supplied time.
+ */
+export function billingProjectionStatementForEntry(
+  db: Pick<D1Like, "prepare">,
+  workspaceId: string,
+  entryId: string,
+): D1StatementLike {
+  const instant = `COALESCE((SELECT created_at FROM billing_credit_entries WHERE id = ?2), ${BILLING_SQL_NOW})`;
+  return db.prepare(projectionUpsertSql(instant)).bind(workspaceId, entryId);
 }
 
 /**
