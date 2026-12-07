@@ -8548,7 +8548,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
 
     test("an unknown-head debt is upgraded only by a reliable re-delivery at its exact publication", async () => {
       const { db } = await runTrigger(
-        {},
+        { head_sha: SHA },
         (target) => {
           seedPublication(target);
           target.raw
@@ -8581,6 +8581,42 @@ describe("the review-attempt log · classifications and publish paths", () => {
       ).toEqual({ publication_id: "pub-trigger", head_sha: SHA, resolved_ms: expect.any(Number) });
     });
 
+    test("an unknown-head debt is not re-armed or settled from the checkout alone", async () => {
+      const { db } = await runTrigger({}, (target) => {
+        seedPublication(target);
+        target.raw
+          .prepare(
+            `INSERT INTO check_recovery_owed
+               (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number,
+                head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
+                attempts, next_attempt_ms, created_ms, updated_ms)
+             VALUES (?, NULL, 'comment:9001', ?, 123, 'acme', 'widgets', 42, NULL,
+                     'issue_comment', 'opened', 'head-unresolved', 'not-sent', NULL, 'no head', 0, 1, 1, 1)`,
+          )
+          .run(`${TEST_APP_ID}:comment:9001`, TEST_APP_ID);
+        // A later watermark is explicitly NOT a reliable trigger identity.
+        target.raw
+          .prepare(
+            `INSERT INTO pull_requests (id, app_id, owner, repo, pr_number, state, head_sha)
+             VALUES ('pr-moved', ?, 'acme', 'widgets', 42, 'open', ?)`,
+          )
+          .run(TEST_APP_ID, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+      });
+      expect(
+        db.raw
+          .prepare("SELECT COUNT(*) AS c FROM review_publication_trigger_actions")
+          .get(),
+      ).toEqual({ c: 0 });
+      expect(
+        db.raw
+          .prepare(
+            `SELECT publication_id, head_sha, resolved_ms FROM check_recovery_owed
+              WHERE trigger_id = 'comment:9001'`,
+          )
+          .get(),
+      ).toEqual({ publication_id: null, head_sha: null, resolved_ms: null });
+    });
+
     test("a re-delivery whose head disagrees with the recorded debt never resolves it", async () => {
       const otherHead = "cccccccccccccccccccccccccccccccccccccccc";
       const { db } = await runTrigger(
@@ -8608,6 +8644,9 @@ describe("the review-attempt log · classifications and publish paths", () => {
           )
           .get(),
       ).toEqual({ publication_id: null, head_sha: otherHead, resolved_ms: null });
+      expect(
+        db.raw.prepare("SELECT COUNT(*) AS c FROM review_publication_trigger_actions").get(),
+      ).toEqual({ c: 0 });
     });
 
     test("a redelivered trigger replays its stored armed outcome once", async () => {
