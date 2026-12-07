@@ -440,7 +440,8 @@ const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
     updated_at = excluded.updated_at,
     plan_id = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
                    THEN workspace_subscriptions.plan_id ELSE excluded.plan_id END,
-    status = 'active',
+    status = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
+                  THEN workspace_subscriptions.status ELSE 'active' END,
     subscription_ref = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
                             THEN workspace_subscriptions.subscription_ref ELSE excluded.subscription_ref END,
     catalog_version_id = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
@@ -681,7 +682,10 @@ export async function applyBillingEvent(
     }
 
     case "subscription.refunded": {
-      const { refundId, kind, cumulativeAmountCents } = event.payload;
+      const { subscriptionRef, refundId, kind, cumulativeAmountCents } = event.payload;
+      // A refund naming a subscription this tenant has replaced is stale: its
+      // money belonged to that subscription's period, not to its successor's.
+      if (subscriptionRef !== activeRef) return stale();
       if (activeRef === null) {
         return { kind: "refused", reason: "refund targets no canonical subscription" };
       }
@@ -822,6 +826,11 @@ export async function applyBillingEvent(
       // grace belong to the period it replaced. Lots are untouched.
       statements.push(
         stmt(db, OPERATOR_PLAN_UPSERT_SQL, event.workspaceId, event.payload.planId, nowIso),
+        // The replaced provider period's allowance is closed with it, or the
+        // workspace would keep spendable Credits no subscription can account
+        // for. `source = 'subscription'` is what keeps top-up and comp lots —
+        // and every ledger row — intact.
+        ...expireAllSubscriptionStatements(db, event.workspaceId, nowIso),
         stmt(
           db,
           AUDIT_INSERT_SQL,

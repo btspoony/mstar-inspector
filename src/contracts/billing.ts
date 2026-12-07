@@ -97,7 +97,13 @@ export type BillingEventPayloads = {
   "subscription.past_due": { subscriptionRef: string };
   "subscription.recovered": { subscriptionRef: string };
   "subscription.expired": { subscriptionRef: string };
+  /**
+   * `subscriptionRef` names the subscription being refunded, so a refund for a
+   * subscription the tenant has since replaced can be recognised as stale
+   * instead of being applied to its successor.
+   */
   "subscription.refunded": {
+    subscriptionRef: string;
     refundId: string;
     kind: "full" | "partial";
     amountCents: number;
@@ -292,7 +298,13 @@ const PAYLOAD_KEYS: Record<BillingEventType, PayloadKeys> = {
   "subscription.recovered": { required: Object.freeze(["subscriptionRef"]) },
   "subscription.expired": { required: Object.freeze(["subscriptionRef"]) },
   "subscription.refunded": {
-    required: Object.freeze(["refundId", "kind", "amountCents", "cumulativeAmountCents"]),
+    required: Object.freeze([
+      "subscriptionRef",
+      "refundId",
+      "kind",
+      "amountCents",
+      "cumulativeAmountCents",
+    ]),
   },
   "credit.comp_granted": {
     required: Object.freeze(["grantId", "amountMicros", "expiresAt", "reason"]),
@@ -392,6 +404,7 @@ function parsePayload(type: BillingEventType, raw: Record<string, unknown>): Pay
       return { ok: true, payload: { subscriptionRef: raw.subscriptionRef } };
     }
     case "subscription.refunded": {
+      if (!isId(raw.subscriptionRef)) return payloadFail("payload", "subscriptionRef");
       if (!isId(raw.refundId)) return payloadFail("payload", "refundId");
       if (raw.kind !== "full" && raw.kind !== "partial") {
         return payloadFail("payload", "kind");
@@ -403,6 +416,7 @@ function parsePayload(type: BillingEventType, raw: Record<string, unknown>): Pay
       return {
         ok: true,
         payload: {
+          subscriptionRef: raw.subscriptionRef,
           refundId: raw.refundId,
           kind: raw.kind,
           amountCents: raw.amountCents,

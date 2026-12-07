@@ -220,6 +220,7 @@ describe("parseBillingEvent — payload validation", () => {
       await rejected({
         type: "subscription.refunded",
         payload: {
+          subscriptionRef: "sub-1",
           refundId: "refund-1",
           kind: "partial",
           amountCents: 500,
@@ -256,6 +257,7 @@ describe("parseBillingEvent — safe integer money", () => {
       await rejected({
         type: "subscription.refunded",
         payload: {
+          subscriptionRef: "sub-1",
           refundId: "refund-1",
           kind: "full",
           amountCents: 0.5,

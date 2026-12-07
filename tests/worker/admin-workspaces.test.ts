@@ -976,14 +976,20 @@ describe("operator plan assignment resets the provider period", () => {
          ) VALUES (?, 'pro', 'active', ?, ?, 'sub-1', NULL, ?, ?, 1, 'past_due', ?, 1500)`,
       )
       .run("ws-alpha", STAMP, STAMP, STAMP, liveFromNow(), liveFromNow());
-    db.raw
-      .prepare(
-        `INSERT INTO billing_credit_lots (
-           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
-           sequence, catalog_version_id, source_ref, created_at
-         ) VALUES ('comp:kept', 'ws-alpha', 'comp', 500000, 400000, NULL, 1, NULL, 'support', ?)`,
-      )
-      .run(STAMP);
+    for (const [id, source, remaining, sequence] of [
+      ["comp:kept", "comp", 400_000, 1],
+      ["subscription:sub-1", "subscription", 900_000, 2],
+      ["topup:kept", "top_up", 300_000, 3],
+    ] as const) {
+      db.raw
+        .prepare(
+          `INSERT INTO billing_credit_lots (
+             id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+             sequence, catalog_version_id, source_ref, created_at
+           ) VALUES (?, 'ws-alpha', ?, ?, ?, NULL, ?, NULL, NULL, ?)`,
+        )
+        .run(id, source, remaining, remaining, sequence, STAMP);
+    }
 
     const res = await api(db, {
       method: "PATCH",
@@ -1013,10 +1019,19 @@ describe("operator plan assignment resets the provider period", () => {
       refunded_cents: 0,
     });
 
-    // Already granted Credits are evidence, not provider state.
-    const lot = db.raw
-      .prepare("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'comp:kept'")
-      .get() as { remaining_micros: number } | null;
-    expect(lot?.remaining_micros).toBe(400_000);
+    // The replaced provider period's allowance is closed with it; comp and
+    // top-up lots stay spendable and every ledger row stays readable.
+    const lots = db.raw
+      .prepare("SELECT id, remaining_micros FROM billing_credit_lots ORDER BY id")
+      .all() as Array<{ id: string; remaining_micros: number }>;
+    expect(lots).toEqual([
+      { id: "comp:kept", remaining_micros: 400_000 },
+      { id: "subscription:sub-1", remaining_micros: 0 },
+      { id: "topup:kept", remaining_micros: 300_000 },
+    ]);
+    const expireEntry = db.raw
+      .prepare("SELECT kind, amount_micros FROM billing_credit_entries WHERE lot_id = 'subscription:sub-1'")
+      .get() as { kind: string; amount_micros: number } | null;
+    expect(expireEntry).toEqual({ kind: "expire", amount_micros: -900_000 });
   });
 });

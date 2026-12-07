@@ -75,6 +75,7 @@ function refund(
   overrides: {
     sourceEventId?: string;
     sequence?: number;
+    subscriptionRef?: string;
     kind?: "full" | "partial";
     amountCents?: number;
     cumulativeAmountCents?: number;
@@ -90,6 +91,7 @@ function refund(
     occurredAt: AT,
     effectiveAt: AT,
     payload: {
+      subscriptionRef: overrides.subscriptionRef ?? "sub-1",
       refundId: overrides.sourceEventId ?? "ref-1",
       kind: overrides.kind ?? "full",
       amountCents: overrides.amountCents ?? 2000,
@@ -425,6 +427,50 @@ describe("refunds select only subscription lots", () => {
     expect(facts.inbox()).toHaveLength(1);
   });
 
+  test("the exact out-of-order pair: cumulative 1000 first, then the stale cumulative 500", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    pricePaidPeriod(database);
+    await applyOn(database, started());
+
+    // 1 000 000 000 × 1000 ÷ 2000 = 500 000 000 revoked, matching the 1000 cents
+    // this delivery says have been refunded in total.
+    expect(
+      await applyOn(
+        database,
+        refund({
+          sourceEventId: "refund-late",
+          sequence: 3,
+          kind: "partial",
+          amountCents: 500,
+          cumulativeAmountCents: 1000,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 3, type: "subscription.refunded" });
+    expect(facts.lots().find((lot) => lot.source === "subscription")?.remaining_micros).toBe(500_000_000);
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    const entriesAfterFirst = facts.entries();
+
+    // The earlier refund now arrives out of order. Its cumulative is already
+    // accounted for, so it must add no revocation and no ledger row.
+    expect(
+      await applyOn(
+        database,
+        refund({
+          sourceEventId: "refund-early",
+          sequence: 4,
+          kind: "partial",
+          amountCents: 500,
+          cumulativeAmountCents: 500,
+        }),
+      ),
+    ).toEqual({ kind: "ignored_stale", sequence: 4 });
+
+    expect(facts.lots().find((lot) => lot.source === "subscription")?.remaining_micros).toBe(500_000_000);
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    expect(facts.entries()).toEqual(entriesAfterFirst);
+  });
+
   test("an out-of-order lower cumulative refund revokes nothing and records itself stale", async () => {
     const database = db();
     const facts = factsOf(database);
@@ -525,6 +571,25 @@ describe("lifecycle events only touch the subscription they name", () => {
     expect(facts.inbox().filter((row) => row.outcome === "ignored_stale")).toHaveLength(4);
   });
 
+  test("a replaced subscription's refund cannot touch its successor", async () => {
+    const { database, facts } = await replaced();
+    const before = { subscription: facts.subscription(), lots: facts.lots() };
+
+    expect(
+      await applyOn(database, refund({ subscriptionRef: "sub-a", sourceEventId: "refund-a", sequence: 4 })),
+    ).toEqual({ kind: "ignored_stale", sequence: 4 });
+
+    expect(facts.subscription()).toEqual(before.subscription);
+    expect(facts.lots()).toEqual(before.lots);
+    expect(facts.subscription()?.refunded_cents).toBe(0);
+
+    // The successor's own refund still applies.
+    expect(
+      await applyOn(database, refund({ subscriptionRef: "sub-b", sourceEventId: "refund-b", sequence: 5 })),
+    ).toEqual({ kind: "applied", sequence: 5, type: "subscription.refunded" });
+    expect(facts.subscription()).toMatchObject({ subscription_ref: "sub-b", status: "refunded" });
+  });
+
   test("the replacement's own lifecycle events still apply", async () => {
     const { database, facts } = await replaced();
 
@@ -590,6 +655,20 @@ describe("same-period events preserve the period's provider state", () => {
     });
   });
 
+  test("a full refund is not undone by a re-announced same period", async () => {
+    const { database, facts } = await paidPeriod();
+    await applyOn(database, refund());
+    expect(facts.subscription()).toMatchObject({ status: "refunded", refunded_cents: 2000 });
+
+    expect(
+      await applyOn(database, started({ sourceEventId: "evt-repeat", sequence: 5, type: "subscription.renewed" })),
+    ).toEqual({ kind: "applied", sequence: 5, type: "subscription.renewed" });
+
+    // Terminal stays terminal: a same-period replay is not a new sale.
+    expect(facts.subscription()).toMatchObject({ status: "refunded", refunded_cents: 2000 });
+    expect(facts.lots()[0]?.remaining_micros).toBe(0);
+  });
+
   test("a genuinely later period does start current", async () => {
     const { database, facts } = await paidPeriod();
     await applyOn(database, refund({ kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }));
@@ -645,12 +724,28 @@ describe("an operator override opens a fresh operator period", () => {
     });
   });
 
-  test("a past-due workspace loses its grace and keeps its granted lots", async () => {
+  test("a past-due workspace loses its grace and its unused subscription lots only", async () => {
     const database = db();
     const facts = factsOf(database);
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('comp:keep', ?, 'comp', 5000000, 4000000, NULL, 50, NULL, 'support', ?)`,
+      )
+      .run(WORKSPACE, AT);
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('topup:keep', ?, 'top_up', 3000000, 3000000, NULL, 51, NULL, NULL, ?)`,
+      )
+      .run(WORKSPACE, AT);
     await applyOn(database, started());
     await applyOn(database, lifecycle("subscription.past_due"));
-    const lotsBefore = facts.lots();
+    const entriesBefore = facts.entries();
 
     await applyOperatorPlanOverride(database, {
       workspaceId: WORKSPACE,
@@ -664,10 +759,28 @@ describe("an operator override opens a fresh operator period", () => {
       payment_status: "current",
       grace_until: null,
       cancel_at_period_end: 0,
+      subscription_ref: null,
     });
-    // History is evidence: the granted lots are neither deleted nor revoked.
-    expect(facts.lots()).toEqual(lotsBefore);
-    expect(facts.entries().filter((entry) => entry.kind !== "grant")).toEqual([]);
+    // The replaced provider period's allowance is closed with it; top-up and
+    // comp lots stay spendable, and every ledger row is still there.
+    expect(facts.lots()).toEqual([
+      { id: "comp:keep", source: "comp", remaining_micros: 4_000_000 },
+      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: "topup:keep", source: "top_up", remaining_micros: 3_000_000 },
+    ]);
+    // The grant entry is still there and only one expiry was appended: the
+    // ledger history is preserved, not rewritten.
+    expect(entriesBefore.filter((entry) => entry.kind === "grant")).toEqual(
+      facts.entries().filter((entry) => entry.kind === "grant"),
+    );
+    expect(facts.entries().filter((entry) => entry.kind === "expire")).toEqual([
+      {
+        id: `expire:subscription:sub-1:${AT}`,
+        lot_id: `subscription:sub-1:${AT}`,
+        kind: "expire",
+        amount_micros: -INCLUDED_MICROS,
+      },
+    ]);
   });
 });
 
