@@ -207,14 +207,19 @@ const MAX_SETTLEMENT_ATTEMPTS = 3;
  * the monthly ceiling. `seq` is minted inside the same statement, so the attempt
  * ordinal is a property of the write, not of a prior read.
  *
- * With a `creditAuthorization` (every SaaS call) the same batch also finalizes
+ * With a `creditAuthorization` (every SaaS call) the usage pair prices the RP
+ * DIRECTLY from the authorization's pinned quota profile — this path never reads
+ * or writes `workspace_quota_binding`, so a month's binding can neither override
+ * an authorization nor be pinned by a stale one — and the same batch finalizes
  * the reservation and appends the FEFO ledger consumption, so the RP fact and
  * the Credit debit commit together or not at all. The ledger entry references
  * the usage row by `(review_id, seq)`, so this path pins the seq it composed
  * into the usage INSERT: a concurrent writer that took it makes the insert a
  * primary-key conflict, which aborts the batch instead of pointing the debit at
  * another attempt's row. A replay — the execution token already charged — is
- * the no-op it always was and appends no second entry.
+ * the no-op it always was and appends no second entry. A FEFO abort from a
+ * concurrent valid settlement is retried on a fresh preparation within
+ * {@link MAX_SETTLEMENT_ATTEMPTS}; every attempt is one atomic batch.
  */
 export async function chargeUsage(
   db: D1Like,
@@ -233,7 +238,7 @@ export async function chargeUsage(
 
   const credit = input.creditAuthorization;
   if (credit === undefined) {
-    return interpretCharge(await db.batch(chargeStatements(db, input, baseColumn, null, null)));
+    return interpretCharge(await db.batch(rpOnlyStatements(db, input, baseColumn)), 1);
   }
   if (
     credit.executionToken !== input.executionToken ||
@@ -251,7 +256,7 @@ export async function chargeUsage(
     if (settlement.kind === "replay") return { charged: false };
     if (settlement.kind === "refused") return { charged: false, refused: settlement.refusal };
     try {
-      return interpretCharge(await db.batch(settlement.statements));
+      return interpretCharge(await db.batch(settlement.statements), 0);
     } catch (error) {
       // A concurrent valid settlement may have moved a lot under the prepared
       // allocation. Every attempt is one atomic batch, so re-preparing against
@@ -261,10 +266,16 @@ export async function chargeUsage(
   }
 }
 
-/** The charge batch's outcome, read from the usage insert and its read-back. */
-function interpretCharge(results: D1BatchResult[]): { charged: boolean; refused?: ChargeRefusal } {
-  if ((results[1]?.meta.changes ?? 0) > 0) return { charged: true };
-  const [observed] = (results[2]?.results ?? []) as Array<{ base: number; rp: number }>;
+/**
+ * The charge batch's outcome, read from the usage insert at `usageIndex` and
+ * its read-back (the next statement).
+ */
+function interpretCharge(
+  results: D1BatchResult[],
+  usageIndex: number,
+): { charged: boolean; refused?: ChargeRefusal } {
+  if ((results[usageIndex]?.meta.changes ?? 0) > 0) return { charged: true };
+  const [observed] = (results[usageIndex + 1]?.results ?? []) as Array<{ base: number; rp: number }>;
   if (observed !== undefined && (!isRpPrice(observed.rp) || !isStoredQuotaBase(observed.base))) {
     return { charged: false, refused: "price-out-of-domain" };
   }
@@ -272,85 +283,41 @@ function interpretCharge(results: D1BatchResult[]): { charged: boolean; refused?
 }
 
 /**
- * The binding, usage and read-back statements — the whole charge when no Credit
- * reservation is supplied.
- *
- * `seq` pins the attempt ordinal the ledger entry references (a SaaS settlement
- * needs it before the batch); without one the statement mints it itself.
- * `profileId` binds the month to the AUTHORIZATION's pinned profile instead of
- * re-resolving whichever version is effective now, so a charge that crosses a
- * UTC month boundary prices the RP fact with the terms it was authorized under.
+ * The unchanged RP-only charge: bind the month's version, append the priced
+ * usage row, and read back the factors so a refusal can be named. `seq` is
+ * minted inside the usage statement, so this path never needs a prior read.
  */
-function chargeStatements(
+function rpOnlyStatements(
   db: D1Like,
   input: ChargeUsageInput,
   baseColumn: string,
-  seq: number | null,
-  profileId: string | null,
 ): D1StatementLike[] {
-  const binding =
-    profileId === null
-      ? db
-          .prepare(
-            `INSERT OR IGNORE INTO workspace_quota_binding (workspace_id, month, profile_id)
-             SELECT ?1, ?2, chosen.id
-               FROM (SELECT p.id AS id, p.${baseColumn} AS base
-                       FROM quota_profiles p
-                      WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)
-                      ORDER BY CASE WHEN p.effective_from <= ?3 THEN 0 ELSE 1 END,
-                               CASE WHEN p.effective_from <= ?3 THEN p.effective_from END DESC,
-                               p.effective_from ASC
-                      LIMIT 1) chosen
-              -- A whole, positive RP weight (the column is DECLARED INTEGER but
-              -- the engine's affinity does not reject a REAL, so 1.5 would
-              -- otherwise bind) whose price this review's multiplier can
-              -- represent.
-              WHERE chosen.base > 0
-                AND chosen.base = CAST(chosen.base AS INTEGER)
-                AND ${priceOf("chosen.base", "?5")} <= ${RP_CEILING_MAX}`,
-          )
-          .bind(input.workspaceId, input.month, input.occurredAt, input.executionToken, input.multiplier)
-      : db
-          .prepare(
-            `INSERT OR IGNORE INTO workspace_quota_binding (workspace_id, month, profile_id)
-             SELECT ?1, ?2, p.id
-               FROM quota_profiles p
-              WHERE p.id = ?6
-                AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)
-                AND p.${baseColumn} > 0
-                AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)
-                AND ${priceOf(`p.${baseColumn}`, "?5")} <= ${RP_CEILING_MAX}`,
-          )
-          .bind(
-            input.workspaceId,
-            input.month,
-            input.occurredAt,
-            input.executionToken,
-            input.multiplier,
-            profileId,
-          );
-
-  const usageBinds: unknown[] = [
-    input.workspaceId,
-    input.month,
-    input.occurredAt,
-    input.executionToken,
-    input.reviewId,
-    input.occurredAt,
-    input.multiplier,
-    input.source,
-    input.botId,
-  ];
-  if (seq !== null) usageBinds.push(seq);
-
   return [
-    binding,
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO workspace_quota_binding (workspace_id, month, profile_id)
+         SELECT ?1, ?2, chosen.id
+           FROM (SELECT p.id AS id, p.${baseColumn} AS base
+                   FROM quota_profiles p
+                  WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)
+                  ORDER BY CASE WHEN p.effective_from <= ?3 THEN 0 ELSE 1 END,
+                           CASE WHEN p.effective_from <= ?3 THEN p.effective_from END DESC,
+                           p.effective_from ASC
+                  LIMIT 1) chosen
+          -- A whole, positive RP weight (the column is DECLARED INTEGER but the
+          -- engine's affinity does not reject a REAL, so 1.5 would otherwise
+          -- bind) whose price this review's multiplier can represent.
+          WHERE chosen.base > 0
+            AND chosen.base = CAST(chosen.base AS INTEGER)
+            AND ${priceOf("chosen.base", "?5")} <= ${RP_CEILING_MAX}`,
+      )
+      .bind(input.workspaceId, input.month, input.occurredAt, input.executionToken, input.multiplier),
     db
       .prepare(
         `INSERT INTO usage_events
            (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
          SELECT ?5,
-                ${seq === null ? `(SELECT COALESCE(MAX(seq), 0) + 1 FROM usage_events WHERE review_id = ?5)` : "?10"},
+                (SELECT COALESCE(MAX(seq), 0) + 1 FROM usage_events WHERE review_id = ?5),
                 ?4, ?1, ?6,
                 ${priceOf(`p.${baseColumn}`, "?7")},
                 ?8, ?9
@@ -363,7 +330,17 @@ function chargeStatements(
             AND p.${baseColumn} > 0
             AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)`,
       )
-      .bind(...usageBinds),
+      .bind(
+        input.workspaceId,
+        input.month,
+        input.occurredAt,
+        input.executionToken,
+        input.reviewId,
+        input.occurredAt,
+        input.multiplier,
+        input.source,
+        input.botId,
+      ),
     db
       .prepare(
         `SELECT p.${baseColumn} AS base, ${priceOf(`p.${baseColumn}`, "?3")} AS rp
@@ -379,6 +356,59 @@ function chargeStatements(
             AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)`,
       )
       .bind(input.workspaceId, input.month, input.multiplier, input.executionToken, input.occurredAt),
+  ];
+}
+
+/**
+ * The Credit-authorized charge's usage pair: the seq the settlement pinned and
+ * the RP priced DIRECTLY from the authorization's quota profile.
+ *
+ * This path deliberately never reads or writes `workspace_quota_binding`: a
+ * binding that exists for the charge's month must not override the profile the
+ * review was authorized under, and an old authorization must not pin a month
+ * for every later review in it. The usage row is the fact either way.
+ */
+function creditedStatements(
+  db: D1Like,
+  input: ChargeUsageInput,
+  baseColumn: string,
+  seq: number,
+  profileId: string,
+): D1StatementLike[] {
+  return [
+    db
+      .prepare(
+        `INSERT INTO usage_events
+           (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+         SELECT ?4, ?8, ?3, ?1, ?2,
+                ${priceOf(`p.${baseColumn}`, "?5")},
+                ?6, ?7
+           FROM quota_profiles p
+          WHERE p.id = ?9
+            AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?3)
+            AND ${priceOf(`p.${baseColumn}`, "?5")} <= ${RP_CEILING_MAX}
+            AND p.${baseColumn} > 0
+            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)`,
+      )
+      .bind(
+        input.workspaceId,
+        input.occurredAt,
+        input.executionToken,
+        input.reviewId,
+        input.multiplier,
+        input.source,
+        input.botId,
+        seq,
+        profileId,
+      ),
+    db
+      .prepare(
+        `SELECT p.${baseColumn} AS base, ${priceOf(`p.${baseColumn}`, "?1")} AS rp
+           FROM quota_profiles p
+          WHERE p.id = ?3
+            AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?2)`,
+      )
+      .bind(input.multiplier, input.executionToken, profileId),
   ];
 }
 
@@ -447,7 +477,7 @@ async function prepareCreditSettlement(
   return {
     kind: "settled",
     statements: [
-      ...chargeStatements(db, input, baseColumn, seq, credit.quotaProfileId),
+      ...creditedStatements(db, input, baseColumn, seq, credit.quotaProfileId),
       // Finalize the reservation in this batch: the projection the ledger
       // trigger refreshes then counts the Credits as spent, not reserved.
       db

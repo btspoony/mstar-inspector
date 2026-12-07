@@ -1082,7 +1082,7 @@ describe("chargeUsage — a zero-rate own-key review still has its ledger identi
 });
 
 describe("chargeUsage — the pinned profile outlives its UTC month", () => {
-  test("a charge crossing a month boundary binds the authorized profile, not a newer one", async () => {
+  function paidDb(): TestD1 {
     const db = createMigratedTestD1();
     seedUsageBot(db);
     db.raw
@@ -1110,7 +1110,10 @@ describe("chargeUsage — the pinned profile outlives its UTC month", () => {
          ) VALUES ('lot-comp', 'default', 'comp', 500000, 500000, NULL, 1, NULL, NULL, ?)`,
       )
       .run(AT);
+    return db;
+  }
 
+  async function authorizeAtOctober(db: TestD1) {
     const authorization = await authorizeReviewExecution(db, {
       mode: "saas",
       workspaceId: USAGE.workspaceId,
@@ -1122,6 +1125,12 @@ describe("chargeUsage — the pinned profile outlives its UTC month", () => {
       now: new Date(AT),
     });
     if (authorization.kind !== "authorized") throw new Error(`preflight refused with ${authorization.kind}`);
+    return authorization;
+  }
+
+  test("a charge crossing a month boundary prices with the authorized profile and pins nothing", async () => {
+    const db = paidDb();
+    const authorization = await authorizeAtOctober(db);
 
     // A newer profile becomes effective before the charge's own month: it must
     // not re-price a review that was authorized under the October profile.
@@ -1148,9 +1157,42 @@ describe("chargeUsage — the pinned profile outlives its UTC month", () => {
       rp: 6,
       occurred_at: "2026-11-05T00:00:00.000Z",
     });
+    // An old authorization never pins the month it happens to be charged in.
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM workspace_quota_binding").get()).toEqual({ n: 0 });
+  });
+
+  test("a month already bound to a heavier profile does not override the authorization", async () => {
+    const db = paidDb();
+    const authorization = await authorizeAtOctober(db);
+    db.raw
+      .prepare(
+        `INSERT INTO quota_profiles (
+           id, version, effective_from, base_quick, base_standard, base_deep,
+           rp_per_credit, byok_rate_bps, notes, created_at, created_by
+         ) VALUES ('quota-heavy', (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+                   '2026-10-25T00:00:00.000Z', 300, 300, 300, 2, 500, 'fixture', ?, 'migration')`,
+      )
+      .run(AT);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_quota_binding (workspace_id, month, profile_id)
+         VALUES ('default', '2026-10', 'quota-heavy')`,
+      )
+      .run();
+
+    const outcome = await chargeUsage(db, {
+      ...USAGE,
+      executionToken: "token-credit",
+      creditAuthorization: authorization,
+    });
+
+    expect(outcome).toEqual({ charged: true });
+    // Deep ×1 prices 6 RP under the authorized `quota-v1`, never 300 RP under
+    // the month's binding.
+    expect(db.raw.query("SELECT rp FROM usage_events").get()).toEqual({ rp: 6 });
     expect(
-      db.raw.query("SELECT profile_id FROM workspace_quota_binding WHERE month = '2026-11'").get(),
-    ).toEqual({ profile_id: "quota-v1" });
+      db.raw.query("SELECT profile_id FROM workspace_quota_binding WHERE month = '2026-10'").get(),
+    ).toEqual({ profile_id: "quota-heavy" });
   });
 });
 

@@ -279,6 +279,14 @@ export async function authorizeReviewExecution(
 
   const now = input.now ?? new Date();
   const at = now.toISOString();
+
+  // An existing reservation is the answer, read BEFORE any plan, catalog or
+  // profile resolution: a replay must not be re-priced with whatever the
+  // commercial state resolves to now. It is checked for the identity it names
+  // and for the entitlement still holding — never recomputed.
+  const existing = await readHold(db, input.executionToken);
+  if (existing !== null) return replayAuthorization(db, input, existing, at);
+
   const plan = await resolveWorkspacePlan(db, input.workspaceId, input.mode, { includeAppCaps: false });
   // The operator tier is non-commercial: it never reserves or debits Credits.
   if (plan.id === UNLIMITED_PLAN_ID) return { kind: "unlimited" };
@@ -358,25 +366,27 @@ export async function authorizeReviewExecution(
       `review credit authorization: execution '${input.executionToken}' already belongs to another workspace`,
     );
   }
-  // A replay may only re-state the SAME reservation: the stored amount settles
-  // the stored terms, so a changed level, source, multiplier, profile, period or
-  // catalog is a conflict, never a second price.
+  // A concurrent twin's row is the reservation that stands: the stored pins
+  // answer, and only the review identity the request names is compared.
+  return settledAuthorization(input, hold);
+}
+
+/** The stored reservation's pins, checked against the identity the request names. */
+function settledAuthorization(
+  input: AuthorizeReviewExecutionInput,
+  hold: HoldRow,
+): CreditAuthorization {
   if (
-    hold.review_id !== pins.reviewId ||
-    hold.quota_profile_id !== pins.quotaProfileId ||
-    hold.level !== pins.level ||
-    hold.source !== pins.source ||
-    hold.multiplier !== pins.multiplier ||
-    hold.catalog_version_id !== pins.catalogVersionId ||
-    hold.period_start !== pins.periodStart ||
-    hold.subscription_ref !== pins.subscriptionRef
+    hold.review_id !== input.reviewId ||
+    hold.level !== input.level ||
+    hold.source !== input.source ||
+    hold.multiplier !== input.multiplier
   ) {
     throw new Error(
-      `review credit authorization: execution '${input.executionToken}' replays with a different identity or terms`,
+      `review credit authorization: execution '${input.executionToken}' replays with a different review identity`,
     );
   }
   if (hold.status === "released") return { kind: "refused", refusal: "insufficient-credits" };
-
   return {
     kind: "authorized",
     executionToken: input.executionToken,
@@ -392,6 +402,54 @@ export async function authorizeReviewExecution(
     subscriptionRef: hold.subscription_ref,
     expiresAt: hold.expires_at,
   };
+}
+
+/**
+ * Whether the reservation's tier still holds, from ONE current read of the
+ * workspace's active subscription: a past-due period past its grace refuses
+ * (`not-entitled`), and a paid reservation whose period, catalog or
+ * subscription is no longer active — a refund, an expiry, an override —
+ * refuses even though the workspace's remaining lots would cover the amount.
+ * A Free reservation only requires that no paid subscription took over.
+ */
+async function currentEntitlementRefusal(
+  db: D1Like,
+  workspaceId: string,
+  hold: HoldRow,
+  at: string,
+): Promise<CreditAuthorizationRefusal | null> {
+  const subscription = await readActiveSubscription(db, workspaceId);
+  if (subscription !== null && !entitled(subscription, at)) return "not-entitled";
+  if (hold.period_start === null) {
+    return subscription === null ? null : "billing-period-unconfigured";
+  }
+  if (
+    subscription === null ||
+    subscription.current_period_start !== hold.period_start ||
+    subscription.catalog_version_id !== hold.catalog_version_id ||
+    subscription.subscription_ref !== hold.subscription_ref
+  ) {
+    return "billing-period-unconfigured";
+  }
+  return null;
+}
+
+/**
+ * The replay path: the stored reservation is authoritative, so only its
+ * immutable review identity and the CURRENT entitlement are re-checked — never
+ * a freshly resolved price or a re-derived Free grant.
+ */
+async function replayAuthorization(
+  db: D1Like,
+  input: AuthorizeReviewExecutionInput,
+  hold: HoldRow,
+  at: string,
+): Promise<CreditAuthorization> {
+  const decision = settledAuthorization(input, hold);
+  if (decision.kind !== "authorized") return decision;
+  const refusal = await currentEntitlementRefusal(db, input.workspaceId, hold, at);
+  if (refusal !== null) return { kind: "refused", refusal };
+  return decision;
 }
 
 /**

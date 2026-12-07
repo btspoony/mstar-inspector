@@ -343,11 +343,66 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     expect(first.kind).toBe("authorized");
 
     await expect(authorizeReviewExecution(database, authInput({ level: "deep" }))).rejects.toThrow(
-      /different identity or terms/,
+      /different review identity/,
     );
     await expect(authorizeReviewExecution(database, authInput({ source: "byok" }))).rejects.toThrow(
-      /different identity or terms/,
+      /different review identity/,
     );
+  });
+
+  test("a replay returns the stored pins instead of re-pricing them", async () => {
+    const database = db();
+    const first = await authorizeReviewExecution(database, authInput());
+    if (first.kind !== "authorized") throw new Error(`expected an authorization, got ${first.kind}`);
+
+    // A newer profile would price the same review ten times heavier; the stored
+    // reservation is still the answer.
+    database.raw
+      .prepare(
+        `INSERT INTO quota_profiles (
+           id, version, effective_from, base_quick, base_standard, base_deep,
+           rp_per_credit, byok_rate_bps, notes, created_at, created_by
+         ) VALUES ('quota-after', (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+                   '2026-12-04T00:00:00.000Z', 100, 200, 600, 2, 1500, 'fixture', ?, 'migration')`,
+      )
+      .run(AT);
+
+    expect(await authorizeReviewExecution(database, authInput())).toEqual(first);
+    expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 1 });
+  });
+
+  test("a Free replay across months only requires the workspace to still be Free", async () => {
+    const database = db();
+    const first = await authorizeReviewExecution(database, authInput());
+    if (first.kind !== "authorized") throw new Error(`expected an authorization, got ${first.kind}`);
+
+    const later = await authorizeReviewExecution(
+      database,
+      authInput({ now: new Date("2027-02-05T00:00:00.000Z") }),
+    );
+
+    expect(later).toEqual(first);
+    // The replay did not mint the later month's Free grant.
+    expect(database.raw.query("SELECT id FROM billing_credit_lots").all()).toEqual([
+      { id: "free:default:2026-12" },
+    ]);
+  });
+
+  test("a replay after a refund refuses even though a comp lot would cover it", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-comp", 500_000);
+    const first = await authorizeReviewExecution(database, authInput());
+    expect(first.kind).toBe("authorized");
+
+    database.raw
+      .prepare(`UPDATE workspace_subscriptions SET status = 'refunded' WHERE workspace_id = ?`)
+      .run(WORKSPACE);
+
+    expect(await authorizeReviewExecution(database, authInput())).toEqual({
+      kind: "refused",
+      refusal: "billing-period-unconfigured",
+    });
   });
 
   test("the operator's unlimited tier authorizes with no hold and no ledger entry", async () => {
