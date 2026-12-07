@@ -151,28 +151,48 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
  * The intent key a command is claimed under.
  *
  * A command is a financial request, so a retry must not become a second one.
- * The browser therefore names its INTENT: the same key resubmitted is the same
- * request, and a genuinely new action uses a new key. The claim is durable and
- * keyed by `(workspace_id, kind, intent_key)` in `billing_gateway_commands`,
- * whose derived `command_id` carries the kind and key — so the primary key is
- * the atomic claim and two simultaneous requests cannot both win it.
+ * The browser names its INTENT: the same key resubmitted is the same request,
+ * and a genuinely new action uses a new key. The claim is durable and keyed by
+ * `(workspace, kind, intent_key)` in `billing_gateway_commands`, whose derived
+ * `command_id` carries all three — so the primary key IS the atomic claim and
+ * two simultaneous requests cannot both win it.
  *
  * `request_hash` is the hex SHA-256 of the CLIENT payload — never of the
- * outbound command, whose catalog snapshot the server re-resolves. That makes
- * an identical retry replay the recorded response even minutes later, while a
- * different payload under the same key is a 409 instead of a second command.
+ * outbound command, whose catalog snapshot the server re-resolves. An identical
+ * retry replays the recorded response; a different payload under the same key is
+ * a conflict instead of a second command.
  *
- * A `sent` claim is answered from its stored response forever, so a lost HTTP
- * response is retried without a second checkout. A `failed` claim is reclaimed
- * in place. A `pending` claim that this request did not create is another send
- * already in flight: it answers 409 `billing_command_in_progress`, and the same
- * key retried after that send lands on the recorded response.
+ * `request` is the ORIGINAL persisted command, and it is what every resend uses.
+ * Reclaiming therefore cannot present the gateway new terms under an id it has
+ * already seen: a timeout followed by a quota/catalog change keeps the pinned
+ * snapshot in both the journal and the retried request.
+ *
+ * The lease is the recovery half. A claim is committed `pending` before the
+ * send, so a worker killed between those steps — or between a gateway success
+ * and recording it — would otherwise leave the intent in progress with no live
+ * sender. `lease_token` names the attempt and `lease_until` says when it may be
+ * presumed dead; an expired lease or a `failed` row is reclaimed by a
+ * compare-and-set, which is what keeps exactly one live sender. Every result
+ * write is fenced on the winning token, so a stale sender can never overwrite it.
+ *
+ * Recovering a claim whose gateway call MIGHT have succeeded is safe because the
+ * gateway sees the same `command_id` with the same pinned request: an idempotent
+ * gateway answers its original command, which is exactly the intent's identity.
  */
 const INTENT_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
+
+/**
+ * How long a sender may hold a claim before another request may take it over.
+ * It bounds the gateway call (10s) plus the result write, with room for a slow
+ * D1 round trip; a longer lease only delays recovery, never risks a double send,
+ * because the takeover reuses the same command id.
+ */
+const CLAIM_LEASE_MS = 60_000;
 
 type ClaimRow = {
   command_id: string;
   request_hash: string;
+  request: string;
   status: string;
   response: string | null;
 };
@@ -194,88 +214,128 @@ async function digestOf(request: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** A recorded answer, replayed verbatim for an identical retry. */
+function recordedAnswer(claim: ClaimRow): Response {
+  return Response.json({ commandId: claim.command_id, ...(JSON.parse(claim.response ?? "{}") as object) });
+}
+
 /**
- * Claim the intent, send it at most once, and record the answer.
+ * Claim the intent, send it at most once per lease, and record the answer.
  *
  * The INSERT is the concurrency control: `ON CONFLICT DO NOTHING` reports zero
  * changed rows to every loser, which then answers from the winner's row instead
- * of sending. A `failed` claim is the one reclaimable state, and the reclaim is
- * itself a compare-and-set, so two retries of it still cannot both send.
+ * of sending. A loser takes the claim over only when the winner can no longer be
+ * live — `failed`, or `pending` with an expired lease — and that takeover is
+ * itself a compare-and-set over the exact state it read, so two recoverers
+ * cannot both win it.
  *
- * `request_hash` is compared on every read path, so a different payload under
- * the same key is refused rather than sent. Nothing here writes to the
- * subscription: the gateway's canonical events own that state.
+ * Nothing here writes to the subscription: the gateway's canonical events own
+ * that state.
  */
 async function dispatchCommand(
   c: DashboardContext,
   db: D1Like,
   workspaceId: string,
+  kind: BillingGatewayCommandPayload["kind"],
   intentKey: string,
   intentPayload: unknown,
-  command: BillingGatewayCommandPayload,
+  quote: () => Promise<BillingGatewayCommandPayload | null>,
 ): Promise<Response> {
   const config = billingGatewayConfig(c.env);
   if (config === null) return c.json({ error: "billing_gateway_unconfigured" }, 503);
 
-  const kind = command.kind;
-  const request = JSON.stringify(command);
   const requestHash = await digestOf(JSON.stringify(intentPayload));
   const commandId = commandIdOf(workspaceId, kind, intentKey);
-  const at = new Date().toISOString();
-  const inserted = await db
-    .prepare(
-      `INSERT INTO billing_gateway_commands
-         (command_id, workspace_id, kind, request_hash, request, status, response, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?6)
-       ON CONFLICT (command_id) DO NOTHING`,
-    )
-    .bind(commandId, workspaceId, kind, requestHash, request, at)
-    .run();
+  const leaseToken = crypto.randomUUID();
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const leaseUntil = new Date(now + CLAIM_LEASE_MS).toISOString();
 
-  if (inserted.meta.changes === 0) {
-    const existing = await db
+  const readClaim = () =>
+    db
       .prepare(
-        `SELECT command_id, request_hash, status, response
+        `SELECT command_id, request_hash, request, status, response
            FROM billing_gateway_commands WHERE command_id = ?1`,
       )
       .bind(commandId)
       .first<ClaimRow>();
-    if (existing === null) return c.json({ error: "billing_command_unavailable" }, 500);
-    if (existing.request_hash !== requestHash) {
+
+  let claim = await readClaim();
+  if (claim !== null) {
+    if (claim.request_hash !== requestHash) {
       return c.json({ error: "billing_intent_conflict", commandId }, 409);
     }
-    if (existing.status === "sent" || existing.status === "pending") {
-      if (existing.status === "sent") {
-        return c.json({ commandId, ...(JSON.parse(existing.response ?? "{}") as object) });
-      }
-      return c.json({ error: "billing_command_in_progress", commandId }, 409);
-    }
-    // `failed`: the only reclaimable state, and the CAS is what keeps two
-    // retries from both taking it.
-    const reclaimed = await db
-      .prepare(
-        `UPDATE billing_gateway_commands
-            SET status = 'pending', response = NULL, updated_at = ?2
-          WHERE command_id = ?1 AND status = 'failed'`,
-      )
-      .bind(commandId, new Date().toISOString())
-      .run();
+    if (claim.status === "sent") return recordedAnswer(claim);
+    const reclaimed =
+      claim.status === "failed"
+        ? await db
+            .prepare(
+              `UPDATE billing_gateway_commands
+                  SET status = 'pending', response = NULL, lease_token = ?2, lease_until = ?3, updated_at = ?4
+                WHERE command_id = ?1 AND status = 'failed'`,
+            )
+            .bind(commandId, leaseToken, leaseUntil, nowIso)
+            .run()
+        : await db
+            .prepare(
+              `UPDATE billing_gateway_commands
+                  SET lease_token = ?2, lease_until = ?3, updated_at = ?4
+                WHERE command_id = ?1 AND status = 'pending' AND lease_until < ?4`,
+            )
+            .bind(commandId, leaseToken, leaseUntil, nowIso)
+            .run();
+    // A live `pending` lease is another sender; a losing reclaim raced one.
     if (reclaimed.meta.changes === 0) {
       return c.json({ error: "billing_command_in_progress", commandId }, 409);
     }
+  } else {
+    // A retry resends what the journal already pinned: only a NEW claim
+    // quotes, so a retry never depends on today's price.
+    const quoted = await quote();
+    if (quoted === null) return c.json({ error: "billing_plan_not_sellable" }, 409);
+    const inserted = await db
+      .prepare(
+        `INSERT INTO billing_gateway_commands
+           (command_id, workspace_id, kind, request_hash, request, status, response,
+            lease_token, lease_until, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8, ?8)
+         ON CONFLICT (command_id) DO NOTHING`,
+      )
+      .bind(commandId, workspaceId, kind, requestHash, JSON.stringify(quoted), leaseToken, leaseUntil, nowIso)
+      .run();
+    claim = await readClaim();
+    if (claim === null) return c.json({ error: "billing_command_unavailable" }, 500);
+    if (inserted.meta.changes === 0) {
+      // A concurrent sender claimed it first; answer from that row, not a send.
+      if (claim.request_hash !== requestHash) {
+        return c.json({ error: "billing_intent_conflict", commandId }, 409);
+      }
+      return claim.status === "sent"
+        ? recordedAnswer(claim)
+        : c.json({ error: "billing_command_in_progress", commandId }, 409);
+    }
   }
 
-  const result = await createBillingGatewayClient(config).send({ workspaceId, command, commandId });
+  // The ORIGINAL persisted command is what every send uses, so a retry after a
+  // quota or catalog change cannot move the pinned terms under the same id.
+  const pinned = JSON.parse(claim.request) as BillingGatewayCommandPayload;
+  const result = await createBillingGatewayClient(config).send({
+    workspaceId,
+    command: pinned,
+    commandId,
+  });
   const recorded = result.ok
     ? JSON.stringify({ url: result.url })
     : JSON.stringify({ code: result.code, status: result.status ?? null });
+  // Fenced on this attempt's token: a sender whose lease was taken over records
+  // nothing, so it cannot overwrite the winner's answer.
   await db
     .prepare(
       `UPDATE billing_gateway_commands
-          SET status = ?1, response = ?2, updated_at = ?3
-        WHERE command_id = ?4`,
+          SET status = ?1, response = ?2, updated_at = ?3, lease_until = NULL
+        WHERE command_id = ?4 AND lease_token = ?5`,
     )
-    .bind(result.ok ? "sent" : "failed", recorded, new Date().toISOString(), commandId)
+    .bind(result.ok ? "sent" : "failed", recorded, new Date().toISOString(), commandId, leaseToken)
     .run();
 
   if (!result.ok) {
@@ -315,17 +375,20 @@ export async function billingCheckoutRoute(c: DashboardContext): Promise<Respons
   const intentKey = intentKeyOf(body);
   if (intentKey === null) return c.json({ error: "invalid_intent_key" }, 400);
 
-  const now = new Date();
-  const version = await quoteBillingPlan(member.db, planId, now.toISOString(), now);
-  if (version === null) return c.json({ error: "billing_plan_not_sellable" }, 409);
-
   return await dispatchCommand(
     c,
     member.db,
     member.scope.workspaceId,
+    "subscription.checkout",
     intentKey,
     { planId },
-    { kind: "subscription.checkout", planId: version.planId, catalogVersionId: version.id },
+    async () => {
+      const now = new Date();
+      const version = await quoteBillingPlan(member.db, planId, now.toISOString(), now);
+      return version === null
+        ? null
+        : { kind: "subscription.checkout", planId: version.planId, catalogVersionId: version.id };
+    },
   );
 }
 
@@ -339,9 +402,15 @@ export async function billingPortalRoute(c: DashboardContext): Promise<Response>
   const body = (await c.req.json().catch(() => null)) as unknown;
   const intentKey = intentKeyOf(body);
   if (intentKey === null) return c.json({ error: "invalid_intent_key" }, 400);
-  return await dispatchCommand(c, member.db, member.scope.workspaceId, intentKey, {}, {
-    kind: "subscription.portal",
-  });
+  return await dispatchCommand(
+    c,
+    member.db,
+    member.scope.workspaceId,
+    "subscription.portal",
+    intentKey,
+    {},
+    async () => ({ kind: "subscription.portal" }),
+  );
 }
 
 /**
@@ -358,8 +427,13 @@ export async function billingCancelRoute(c: DashboardContext): Promise<Response>
   if (body?.atPeriodEnd !== true) return c.json({ error: "at_period_end_required" }, 400);
   const intentKey = intentKeyOf(body);
   if (intentKey === null) return c.json({ error: "invalid_intent_key" }, 400);
-  return await dispatchCommand(c, member.db, member.scope.workspaceId, intentKey, { atPeriodEnd: true }, {
-    kind: "subscription.cancel",
-    atPeriodEnd: true,
-  });
+  return await dispatchCommand(
+    c,
+    member.db,
+    member.scope.workspaceId,
+    "subscription.cancel",
+    intentKey,
+    { atPeriodEnd: true },
+    async () => ({ kind: "subscription.cancel", atPeriodEnd: true }),
+  );
 }

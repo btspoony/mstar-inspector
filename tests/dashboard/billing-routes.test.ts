@@ -563,6 +563,10 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
   test("two simultaneous identical submissions send once and answer the same url", async () => {
     const db = fixture();
     let sends = 0;
+    let enteredSend: () => void = () => {};
+    const sendEntered = new Promise<void>((resolve) => {
+      enteredSend = resolve;
+    });
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -570,7 +574,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
       sends += 1;
       const commandId = (JSON.parse(String(init?.body)) as { commandId: string }).commandId;
-      // Hold the first send open so both requests are provably in flight.
+      enteredSend();
       await gate;
       return new Response(
         JSON.stringify({ commandId, url: "https://gateway.example.com/session/1" }),
@@ -578,27 +582,152 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
       );
     }) as unknown as typeof fetch;
 
+    // The first request must reach the gateway BEFORE the second is fired, so
+    // the claim is provably committed and the barrier is the test's own.
     const first = post(db, "portal", { intentKey: INTENT });
-    const second = post(db, "portal", { intentKey: INTENT });
-    release();
-    const [a, b] = await Promise.all([first, second]);
-
-    // One claim, one send: the loser answers from the in-flight claim.
+    await sendEntered;
     expect(sends).toBe(1);
-    const bodies = await Promise.all([a.json(), b.json()]);
-    const accepted = [a.status, b.status].filter((status) => status === 200);
-    expect(accepted).toHaveLength(1);
-    expect(bodies.some((body) => (body as { url?: string }).url === "https://gateway.example.com/session/1")).toBe(
-      true,
-    );
-    expect(bodies.some((body) => (body as { error?: string }).error === "billing_command_in_progress")).toBe(true);
+
+    const second = post(db, "portal", { intentKey: INTENT });
+    // The second has observed the live claim: it is answered without a send,
+    // and its answer is available while the first send is still held open.
+    const secondResponse = await second;
+    expect(secondResponse.status).toBe(409);
+    expect(await secondResponse.json()).toMatchObject({ error: "billing_command_in_progress" });
+    expect(sends).toBe(1);
+
+    release();
+    const firstResponse = await first;
+    expect(firstResponse.status).toBe(200);
+    expect(await firstResponse.json()).toMatchObject({ url: "https://gateway.example.com/session/1" });
+
+    // One claim and one send for the whole episode.
+    expect(sends).toBe(1);
     expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_gateway_commands").get()).toEqual({ n: 1 });
 
-    // The loser's retry, after the winner landed, converges on that answer.
+    // A retry after the winner landed converges on the recorded answer.
     const after = await post(db, "portal", { intentKey: INTENT });
     expect(after.status).toBe(200);
     expect(await after.json()).toMatchObject({ url: "https://gateway.example.com/session/1" });
     expect(sends).toBe(1);
+  });
+
+  test("an abandoned claim is recovered after its lease expires, under the same id", async () => {
+    const db = fixture();
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+
+    // A sender was killed between committing the claim and sending.
+    seed(
+      db,
+      `INSERT INTO billing_gateway_commands
+         (command_id, workspace_id, kind, request_hash, request, status, response,
+          lease_token, lease_until, created_at, updated_at)
+       VALUES (?, 'ws-acme', 'subscription.portal', ?, '{"kind":"subscription.portal"}', 'pending', NULL,
+               'dead-sender', ?, ?, ?)`,
+      `ws-acme:subscription.portal:${INTENT}`,
+      await sha256Hex(JSON.stringify({})),
+      new Date(Date.now() - 1000).toISOString(),
+      TS,
+      TS,
+    );
+
+    // A LIVE lease still blocks a second sender.
+    seed(
+      db,
+      `UPDATE billing_gateway_commands SET lease_until = ?2 WHERE command_id = ?1`,
+      `ws-acme:subscription.portal:${INTENT}`,
+      new Date(Date.now() + 60_000).toISOString(),
+    );
+    expect((await post(db, "portal", { intentKey: INTENT })).status).toBe(409);
+    expect(seen).toHaveLength(0);
+
+    // Once it expires the same key takes over and sends under the SAME id.
+    seed(
+      db,
+      `UPDATE billing_gateway_commands SET lease_until = ?2 WHERE command_id = ?1`,
+      `ws-acme:subscription.portal:${INTENT}`,
+      new Date(Date.now() - 1000).toISOString(),
+    );
+    const res = await post(db, "portal", { intentKey: INTENT });
+    expect(res.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect((seen[0]!.body as { commandId: string }).commandId).toBe(`ws-acme:subscription.portal:${INTENT}`);
+    expect(db.raw.query("SELECT status FROM billing_gateway_commands").get()).toEqual({ status: "sent" });
+  });
+
+  test("a stale sender cannot overwrite the answer the winner recorded", async () => {
+    const db = fixture();
+    const commandId = `ws-acme:subscription.portal:${INTENT}`;
+    seed(
+      db,
+      `INSERT INTO billing_gateway_commands
+         (command_id, workspace_id, kind, request_hash, request, status, response,
+          lease_token, lease_until, created_at, updated_at)
+       VALUES (?, 'ws-acme', 'subscription.portal', ?, '{"kind":"subscription.portal"}', 'sent',
+               '{"url":"https://gateway.example.com/winner"}', 'winner-token', NULL, ?, ?)`,
+      commandId,
+      await sha256Hex(JSON.stringify({})),
+      TS,
+      TS,
+    );
+
+    // A stale sender's fenced write targets its own token, so it changes nothing.
+    await db
+      .prepare(
+        `UPDATE billing_gateway_commands SET status = 'failed', response = '{"code":"timeout"}'
+          WHERE command_id = ?1 AND lease_token = ?2`,
+      )
+      .bind(commandId, "stale-token")
+      .run();
+
+    const row = db.raw
+      .query("SELECT status, response FROM billing_gateway_commands WHERE command_id = ?")
+      .get(commandId) as { status: string; response: string };
+    expect(row).toEqual({ status: "sent", response: '{"url":"https://gateway.example.com/winner"}' });
+
+    // And the retry still replays the winner's answer.
+    const res = await post(db, "portal", { intentKey: INTENT });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ url: "https://gateway.example.com/winner" });
+  });
+
+  test("a failed checkout retry resends the original pinned command, never new terms", async () => {
+    const db = fixture();
+    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
+    stubGateway(seen);
+    globalThis.fetch = (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch;
+
+    const timedOut = await post(db, "checkout", { planId: "pro", intentKey: INTENT });
+    expect(timedOut.status).toBe(502);
+    const original = db.raw
+      .query("SELECT request FROM billing_gateway_commands WHERE command_id = ?")
+      .get(`ws-acme:subscription.checkout:${INTENT}`) as { request: string };
+    const pinned = JSON.parse(original.request) as { catalogVersionId: string };
+
+    // The commercial terms move between the timeout and the retry: a new quota
+    // profile would resolve a different snapshot for a fresh quote.
+    seed(
+      db,
+      `INSERT INTO quota_profiles (id, version, effective_from, base_quick, base_standard, base_deep,
+         rp_per_credit, byok_rate_bps, notes, created_at, created_by)
+       VALUES ('quota-moved', 99, '2026-12-06T00:00:00.000Z', 50, 100, 300, 40, 900, NULL, ?, 'test')`,
+      TS,
+    );
+
+    stubGateway(seen);
+    const retried = await post(db, "checkout", { planId: "pro", intentKey: INTENT });
+    expect(retried.status).toBe(200);
+
+    // The outbound command is the ORIGINAL pinned one, not a new quote.
+    expect((seen[0]!.body as { command: unknown }).command).toEqual(pinned);
+    expect(JSON.parse(original.request)).toEqual(pinned);
+    const stored = db.raw
+      .query("SELECT request, status FROM billing_gateway_commands WHERE command_id = ?")
+      .get(`ws-acme:subscription.checkout:${INTENT}`) as { request: string; status: string };
+    expect(JSON.parse(stored.request)).toEqual(pinned);
+    expect(stored.status).toBe("sent");
   });
 
   test("a gateway failure is reported and leaves the command failed, not sent", async () => {

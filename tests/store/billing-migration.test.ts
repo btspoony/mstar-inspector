@@ -154,16 +154,22 @@ describe("0142 table shape", () => {
       "expires_at",
       "resolved_at",
     ]);
-    expect(columns(database, "billing_gateway_commands")).toEqual([
-      "command_id",
-      "workspace_id",
-      "kind",
-      "request",
-      "status",
-      "response",
-      "created_at",
-      "updated_at",
-    ]);
+    // 0142's own columns, asserted as a contract rather than an exact list:
+    // later migrations add columns to this journal (0145 adds the intent
+    // identity and its lease), and a byte-exact list would make every such
+    // additive change look like a regression here.
+    expect(columns(database, "billing_gateway_commands")).toEqual(
+      expect.arrayContaining([
+        "command_id",
+        "workspace_id",
+        "kind",
+        "request",
+        "status",
+        "response",
+        "created_at",
+        "updated_at",
+      ]),
+    );
     expect(columns(database, "workspace_billing_projection")).toEqual([
       "workspace_id",
       "plan_id",
@@ -587,5 +593,45 @@ describe("0142 billing projection invariants", () => {
       insert.run(WORKSPACE, "active", "current", AT, null, null, AT),
     ).toThrow(/CHECK/);
     insert.run(WORKSPACE, "active", "past_due", AT, AT, AT, AT);
+  });
+});
+
+describe("0145 upgrades an existing command journal without touching its rows", () => {
+  test("a pre-existing row stays readable and gains a NULL intent identity", () => {
+    const database = db();
+    // A journal row written by a release that predates the intent columns: the
+    // server minted a random UUID and no lease existed.
+    database.raw
+      .prepare(
+        `INSERT INTO billing_gateway_commands
+           (command_id, workspace_id, kind, request, status, response, created_at, updated_at)
+         VALUES ('legacy-uuid', ?, 'subscription.portal', '{"kind":"subscription.portal"}',
+                 'sent', '{"url":"https://gateway.example.com/legacy"}', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    const row = database.raw
+      .query(
+        `SELECT command_id, request, status, response, request_hash, lease_token, lease_until
+           FROM billing_gateway_commands WHERE command_id = 'legacy-uuid'`,
+      )
+      .get() as Record<string, unknown>;
+
+    // Readable exactly as written: the response still replays, and the new
+    // identity columns are NULL rather than fabricated.
+    expect(row).toEqual({
+      command_id: "legacy-uuid",
+      request: '{"kind":"subscription.portal"}',
+      status: "sent",
+      response: '{"url":"https://gateway.example.com/legacy"}',
+      request_hash: null,
+      lease_token: null,
+      lease_until: null,
+    });
+
+    // A derived claim never collides with such an id, so both coexist.
+    expect(columns(database, "billing_gateway_commands")).toEqual(
+      expect.arrayContaining(["request_hash", "lease_token", "lease_until"]),
+    );
   });
 });
