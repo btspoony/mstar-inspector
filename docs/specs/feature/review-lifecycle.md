@@ -73,6 +73,20 @@ CREATE TABLE review_publications (
   holder TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, lease_until_ms INTEGER,
   attempts INTEGER NOT NULL DEFAULT 0, next_attempt_ms INTEGER,
   recovery_state TEXT NOT NULL DEFAULT 'pending' CHECK(recovery_state IN ('pending','done','local-error','suspended')),
+  -- 0142: the remote-publication fact, the bounded recovery action and its
+  -- fences. Additive only; payload, proof, phase and lease epoch are untouched.
+  publication_evidence TEXT CHECK(publication_evidence IS NULL OR publication_evidence IN ('published','confirmed-absent','unconfirmable')),
+  recovery_action TEXT NOT NULL DEFAULT 'idle'
+    CHECK(recovery_action IN ('idle','discovering','ready-to-send','sending','applying','adopted','republished','blocked')),
+  action_generation INTEGER NOT NULL DEFAULT 0, action_reason TEXT, action_ms INTEGER,
+  action_evidence_json TEXT, action_evidence_digest TEXT, action_evidence_ms INTEGER,
+  action_success TEXT CHECK(action_success IS NULL OR action_success IN ('adopted','republished')),
+  dispatch_state TEXT NOT NULL DEFAULT 'unknown'
+    CHECK(dispatch_state IN ('unknown','zero-dispatch','completed','timeout','possibly-sent')),
+  dispatch_evidence_json TEXT,
+  trigger_attempts INTEGER NOT NULL DEFAULT 0, trigger_max_attempts INTEGER,
+  trigger_action_armed INTEGER NOT NULL DEFAULT 0 CHECK(trigger_action_armed IN (0,1)),
+  trigger_current_id TEXT, trigger_last_started_ms INTEGER, trigger_next_ms INTEGER,
   last_error TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
   confirmed_ms INTEGER, applied_ms INTEGER,
   UNIQUE(app_id, installation_id, owner, repo, pr_number, head_sha, kind)
@@ -380,6 +394,10 @@ export type PublicationRow = {
   phase: 'prepared' | 'sending' | 'confirmed' | 'applied' | 'failed' | 'unknown' | 'superseded';
   lease: Lease | null; attempts: number; nextAttemptMs: number | null;
   recoveryState: 'pending' | 'done' | 'local-error' | 'suspended';
+  // NULL publication evidence reads `unconfirmable`; a persisted proof always wins.
+  evidence: 'published' | 'confirmed-absent' | 'unconfirmable';
+  action: 'idle' | 'discovering' | 'ready-to-send' | 'sending' | 'applying' | 'adopted' | 'republished' | 'blocked';
+  dispatchState: 'unknown' | 'zero-dispatch' | 'completed' | 'timeout' | 'possibly-sent';
 };
 export function stagePublication(db: D1Like, input: { id: string; payload: PublicationPayload; nowMs: number }): Promise<PublicationRow>;
 export function claimPublication(db: D1Like, id: string, holder: string, nowMs: number): Promise<Lease | null>;
@@ -389,6 +407,39 @@ export function applyPublishedLifecycle(db: D1Like, id: string, lease: Lease, no
 export type PublicationOutcome = { kind: 'confirmed'; proof: PublicationProof } |
   { kind: 'failed'; reason: string } | { kind: 'unknown'; reason: string };
 export function publishPrepared(input: { row: PublicationRow; lease: Lease }): Promise<PublicationOutcome>;
+// Evidence-gated recovery: the ONLY writer of the quiescence fact, the
+// absence certificate, and the single conditional republish authorization.
+export function publicationDispatchFact(row: Pick<PublicationRow,'phase'|'dispatchState'|'dispatchEvidence'>):
+  { state: PublicationRow['dispatchState']; evidence: string } | null;
+export function settlePublicationDispatch(db: D1Like, id: string, lease: Lease,
+  outcome: { state: PublicationRow['dispatchState']; evidence: string }, nowMs: number): Promise<boolean>;
+export function recordPublicationAbsence(db: D1Like, id: string, lease: Lease,
+  evidence: PublicationAbsenceEvidence, nowMs: number): Promise<boolean>;
+export function claimPublicationRepublish(db: D1Like, input: { publicationId: string; holder: string; nowMs: number }): Promise<Lease | null>;
+export function authorizePublicationRepublish(db: D1Like, id: string, lease: Lease,
+  absenceEvidenceDigest: string, nowMs: number): Promise<Lease | null>;
+export function refundRepublishAuthorization(db: D1Like, id: string, lease: Lease, reason: string, nowMs: number): Promise<boolean>;
+export function rearmPublicationFromTrigger(db: D1Like, input: {
+  publicationId: string; scope: Scope; triggerId: string; actor: string | null;
+  nowMs: number; maxAttempts: number; cooldownMs: number;
+}): Promise<PublicationTriggerRearmResult>;
+export type PublicationAbsenceEvidence = {
+  publicationId: string; scope: Scope; headSha: string; kind: 'review' | 'degraded';
+  round: number; targetCommentId: number | null; bodySha256: string;
+  observationId: string; observedMs: number;
+  claimEpoch: number; actionGeneration: number;   // a certificate from another fence is stale
+  appId: string; provenance: string;
+  dispatch: { state: PublicationRow['dispatchState']; evidence: string };
+  coverage: { pages: number; complete: boolean; finalCount: number; stable: boolean };
+  targetObservation: 'absent' | 'expected-previous-target' | 'present-other' | 'inaccessible';
+  candidates: { exact: number; samePublicationId: number; sameTarget: number; newerRound: number; foreignApp: number };
+  evidenceDigest: string;
+};
+export type PublicationTriggerRearmResult =
+  | { kind: 'armed'; generation: number }
+  | { kind: 'coalesced'; action: PublicationRow['action']; generation: number }
+  | { kind: 'deferred'; nextMs: number; reason: 'cooldown' }
+  | { kind: 'refused'; reason: 'unknown-publication' | 'scope-mismatch' | 'terminal-phase' | 'suspended' | 'trigger-budget' };
 ```
 
 `stagePublication` serializes the **entire** validated redacted `ReviewArtifactDoc` (including envelope, key, app/model/provider) and lifecycle/coverage/verified snapshots, final primary body, original concern records and line intents. Size ≤1 MiB UTF-8; reject oversize rather than truncate JSON or emit an unrecoverable publication. Degraded payload has `artifact:null`, `lifecycle:null`, empty line intents and the bounded final degraded body. No result row is written here. IDs for new findings/associations are preallocated in this private payload, reused on replay and become public lifecycle rows only after proof. An insert conflict returns the existing immutable payload; never overwrite a prepared/confirmed publication with a second model result.
@@ -404,7 +455,7 @@ export function publishPrepared(input: { row: PublicationRow; lease: Lease }): P
 5. Execute normal review and concurrent bounded recheck (§7.8). Parse-degrade is typed and ACK-based, not normal envelope persistence or a queue retry of invalid model content.
 6. Apply existing redaction/clamp/cap once; compute final fingerprints; validate recheck against trusted input and final current findings; compute closure and final primary body.
 7. **Stage the complete private payload before any primary GitHub mutation.** If staging fails, no publication/line comments/result writes are allowed. Retry only the bounded D1 write in this invocation (3 attempts within 5s); if unavailable, report a pre-publication pipeline failure. This cannot promise preservation before a durable write succeeds; it is not a post-publication repair claim.
-8. Claim publication lease (120s, epoch-fenced), record phase `sending`, then publish the exact prepared upsert. Validate response ID/body/App marker. Immediately persist proof before KV done. If response/proof write is lost, retain prepared body and `sending`/`unknown` for read-only discovery; never claim no publication simply because the proof write failed.
+8. Claim publication lease (120s, epoch-fenced), record phase `sending`, then publish the exact prepared upsert. Validate response ID/body/App marker. Immediately persist proof before KV done. If response/proof write is lost, retain prepared body and `sending`/`unknown` for read-only discovery; never claim no publication simply because the proof write failed. **Every send records its dispatch fact before any row transition** (§7.7a): a typed pre-send stop is `zero-dispatch`, a response the Worker received (any status, a 502 included) is `completed`, and every other failure is `possibly-sent`. The first send and the conditional republish use the same writer, so the original failure is exactly as recoverable as one the recovery lane produced.
 9. With positive persisted proof only: `store.put(artifact)` for a normal review, then one idempotent lifecycle batch, then mark applied; degraded proof creates no normal review/lifecycle rows. KV done follows durable confirmation (it is a fast hint, not the only recovery source). Local write failures do not undo publication and do not rerun the model.
 10. Post/capture intended COMMENT-only line review after the result/lifecycle apply; persist exact returned review/comment IDs. Persist intent before send, so a lost response can be discovered against §7.5. Remote line failure is explicit fallback; never fabricate mappings. Newly-created threads are not resolved using a verification performed before their conversation existed.
 11. Resolve prior addressed associations with saved evidence/fences; enqueue pending/retry rows **before** inline mutation so a crash before the first attempt remains discoverable. Refresh degraded cleanup best-effort only after normal publication proof. Cleanup must not delete the only unconfirmed degraded-publication evidence.
@@ -461,13 +512,35 @@ The classes are not peers on one list; each belongs to one stage:
 | Boundary | Durable source | Recovery / visible outcome |
 |---|---|---|
 | Before staging succeeds | No publication allowed | Pre-publication failure; no fabricated proof |
-| Staged, before send | Full payload, phase prepared | M8 sends once with same identity when enabled/current |
+| Staged, before send | Full payload, phase prepared, `zero-dispatch` | The initial send, or one conditional republish after complete absence (§7.7a) |
 | Sent, response or proof persistence lost | Full payload, sending/unknown | Read-only exact-marker/body discovery; unknown if unprovable |
 | Proof saved, store/apply not complete | Proof + complete payload | Idempotent store/apply; no model |
 | Line create/capture interrupted | Confirmed publication + line intents | Exact batch/root discovery; unknown/ambiguous stays unmapped |
 | Crash before/after resolve API | Pending association + verified snapshot | M8 retries original fences; already resolved adopted only after ownership proof |
 | Same-SHA ack | Existing journal/association/check rows | Scheduled recovery remains due; no force rerun |
 | Persistent API/D1 recovery failure | Retained payload/IDs + last_error | Bounded retries, explicit local-error/unknown, operator-scoped retry |
+
+#### 7.7a Publication evidence, bounded action and the conditional republish
+
+Three facts are kept apart, and none implies the next: the **remote publication** (`publication_evidence`), the **recovery action** (`recovery_action` + `action_generation`), and the **prior dispatch's quiescence** (`dispatch_state`). A row without `publication_evidence` reads `unconfirmable`; a persisted proof always wins over the column, so `NULL` never means "not published".
+
+| Evidence | Written when | Permits |
+|---|---|---|
+| `published` | a validated response/readback persisted proof | apply; Check correction; never a send |
+| `confirmed-absent` | ONE complete, stable, exact-App observation with zero exact and zero conflicting candidates, **and** a durable quiescent dispatch | one fenced republish of the stored payload |
+| `unconfirmable` | everything else — API error, incomplete pagination, inaccessible ID, ambiguous/foreign candidate, proof-write failure, unknown or possibly-sent dispatch | discovery and visibility only; a send is refused |
+
+`dispatch_state` is the sole quiescence fact, and `settlePublicationDispatch` is its only writer: `zero-dispatch` (a typed pre-send stop), `completed` (a received HTTP response; a 502 included), `timeout` (reserved for a future transport-level proof), `possibly-sent`, and the default `unknown`. Absence evidence cannot assert it — `recordPublicationAbsence` compares the certificate's dispatch state **and** evidence text verbatim against the row, and refuses `possibly-sent`, `unknown`, a prepared row that has no dispatch record, and any row whose lease moved. Absence is therefore two independent facts: the comment is not there, and nothing of ours can still be travelling.
+
+The action begins when a due recovery row is claimed (`idle → discovering`). `discovering` observes; `ready-to-send` holds a certificate and waits for a fresh lease; `sending` is granted by `authorizePublicationRepublish`, which in the same UPDATE consumes the certificate, flips the dispatch fact to `possibly-sent` (so a crash after authorization can never re-certify the old absence), and requires the row still be the same generation, still `unconfirmable`, proofless and non-terminal. `adopted`/`republished` are committed with the proof (`action_success`), and only the apply completion moves the action to its terminal success. `blocked` is an exhausted or legacy-exhausted row an explicit trigger may re-arm.
+
+The republish is the ONLY path that sends twice. It re-reads the row, reads the stored certificate digest, claims or keeps the claim, authorizes, and sends the **immutable stored payload** — same publication id, body, digest, round, target, kind and App identity — through the ordinary prepared send. It writes no new publication, no round, no model call and no usage row. A typed zero-dispatch refusal refunds the attempt to `ready-to-send`; `possibly-sent`, a response without a usable id, a proof-write rejection and any other uncertainty keep `unconfirmable` and defer to a new complete discovery. A stale, moved or unusable certificate falls back to discovery rather than stranding the row.
+
+**Explicit user triggers.** Only an explicit `issue_comment` delivery with a comment id may re-arm a parked row, and it does so on the SAME publication: one bounded action generation under the operator's `platform.reconcile.lifecycle.trigger_max_attempts` (default 2) and `trigger_cooldown_ms` (default 300 s), never the automatic `attempts` history, never a payload/evidence rewrite, never a second publication. The armed transition and its append-only `review_publication_trigger_actions` row (`armed | coalesced | deferred | refused`, with the prior evidence/state/reason) are one batch, keyed `(publication_id, trigger_id)`, so a redelivered mention replays its stored outcome instead of acting twice. Coalescing is explicit: an action already live, or a cooldown that has not elapsed, answers without spending the budget. Re-arming grants no send authority — the ordinary absence gate still decides.
+
+**Visible obligation.** An accepted trigger always ends in a Check, an already-visible publication, or durable operator-visible debt. When no Check adapter is routed, Check creation fails or is uncertain, the store faults, the trigger coalesced or was refused, the delivery records a `review_check_recovery_owed` row with its cause, create state, attempt link and bounded alert; M7 concludes it from the linked proof when one lands. Publication success is never reported as gate success, and failure text stays public-safe (§7.9).
+
+**Rollout and rollback.** Additive migration first, then read compatibility, observation/adoption, conditional republish, trigger routing, fairness, and finally documentation. Rollback keeps the additive data and disables the new action behavior: no column, proof, action generation or trigger-audit row is cleared, and a possibly-sent republish is never cleared — it is rediscovered and adopted.
 
 ### 7.8 Bounded discussion and model execution
 
@@ -612,6 +685,8 @@ All local updates require `(id,holder,lease_epoch,lease_until_ms > now)`; remote
 | Post-claim ACK with a publication journal row for the same head (recovery already owns the review) | no terminal conclusion from the consumer — the attempt is RELEASED to recovery (`remote-unconfirmed`, first backoff rung). Recovery then waits on the NEWEST hand-off row for that head: while THAT row has no readable proof (`prepared`/`sending`/`unknown`, or `confirmed` whose proof is not applied yet) it DEFERS each pass (no send, no attempt spent, the first backoff rung) — an older row's proof never ends a newer row's wait — and, because the handed-over attempt never linked a publication of its own, concludes the unconfirmed failure once `execution_deadline_ms` has passed | nothing beyond the unconfirmed fallback is frozen before the deadline, and no other generation's proof can decide this attempt |
 | Paused/guard-held/idempotent ACK **before** the claim | no Check | No remote or attempt row |
 
+**Publication recovery and the Check.** A journal-handoff ACK (§7.7 step 2) still concludes nothing itself. An explicit mention re-arms the bounded action on the same publication; the moment that publication's proof lands, the linked Check is corrected on its own owned run (§7.9a), and a republish is a publication event, never a second Check. When this delivery cannot itself give the user a truthful Check — no routed adapter, a failed or uncertain create, a store fault, a coalesced or refused trigger — the delivery records a `review_check_recovery_owed` row naming the cause and create state, and M7 concludes it from the linked proof. Silent acceptance is forbidden: every accepted trigger ends in a Check, an already-visible publication, or durable debt.
+
 Titles/summaries are redacted and bounded; summary ≤2000 chars, error ≤300. A summary either REPORTS A VERDICT or EXPLAINS WHY THERE IS NONE, and the executor sentence follows that split exactly.
 
 **Verdict-bearing — always closes with the sentence:** the gate-met and gate-missed summaries, and their inherited-review variants (an empty increment's baseline result, a duplicate delivery's own-head result). The success/failure summary also names the verdict, score, floor and allowed verdicts, so a red Check says what bar was missed. The sentence names the executing Review Bot AND the publishing GitHub App — two names, because a Bot name alone does not say which GitHub identity published, and a rerun of one head under a different Bot may use a different model chain or sandbox image. It is omitted in exactly one case: `executor: null`, an attempt with no recorded executor row, where there is no id to name. Partial seat coverage (§7.8's formatter) is appended BETWEEN the verdict facts and that sentence, so the sentence stays the summary's final text: `<gate verdict line> <coverage line><executor sentence>`. With no coverage line the summary is the frozen template unchanged, and with `executor: null` the coverage line simply ends it. `begin` records the executing Bot's id on the check row (first write wins), so the recovery lane composes the same sentence with no job payload; each name is redacted and flattened with the other summaries, and a name that cannot be resolved prints the id the caller already holds. A row that carries NO executor id (written before `0126`) is the `executor: null` case: nothing is invented in its place, so the sentence is absent rather than saying `"unknown"`.
@@ -631,6 +706,8 @@ A durable record may prove an outcome, close an obligation, or authorize a side 
 **Falsification test:** Reject the claim if any path can commit the same claim-bearing record while the asserted fact is false or has not been established.
 
 In the [publication journal](#77-publication-journal-complete-payload-and-crash-recovery), the staged body is intent; only a response or readback matching the App, publication marker, and exact body supports confirmation and local apply. In [Check intent versus observation](#79-app-owned-check-attempt-fencing-and-conclusions), frozen intent does not confirm completion; only matching evidence for the owned run and intended conclusion advances the observed state.
+
+**Observed absence is two facts, not one.** "The comment is not there" and "nothing of ours can still be travelling" are independent: a complete, stable, exact-App enumeration with zero exact and zero conflicting candidates is one; the row's DURABLE dispatch quiescence is the other. A 502, a lost response, a timeout, a lease expiry or a local `failed`/`local-error` proves neither on its own, and a certificate may not assert the quiescence it depends on — the store compares it verbatim against the row's stored fact and the certificate is pinned to the action generation and epoch that observed it. The single send authority is one statement that consumes that certificate and, in the same write, records that a send is now possibly in flight, so a crash after authorization can never re-use the old absence.
 
 **Limits.** This rule decides whether evidence supports a claim, not which obligations or precedence policy to choose, whether missing evidence will ever arrive, or how the remote service orders requests already sent. Transformed-output confidentiality (`I-000666`) is out of scope: proof of which attempt produced an output does not prove that the output is safe to disclose.
 
@@ -681,7 +758,11 @@ export function listResolutionRecovery(db: D1Like, nowMs: number, limit: number)
 export function retryLifecycleWork(db: D1Like, input: { scope: Scope; publicationId?: string; associationId?: string; nowMs: number }): Promise<boolean>;
 ```
 
-Publication selection: recovery pending, due `(next_attempt_ms IS NULL OR next_attempt_ms<=now)`, lease null/expired, attempts<5; order by next due/created/id, LIMIT 10. Prepared older than 60s can be sent after a conditional lease claim; sending/unknown is discovered read-only; confirmed/applied-with-pending-line-intents is replayed from its complete payload. No `store.put` from assessments-only data and no reconstruction from prose comments. After proof, local apply may proceed even if GitHub is unavailable. Suspended rows are checked for exact-App re-enable before returning to pending. Never send a stale initial publication over a newer round.
+Publication selection: recovery pending, due `(next_attempt_ms IS NULL OR next_attempt_ms<=now)`, lease null/expired, attempts<5; order by next due/created/id, LIMIT 10. Prepared older than 60s can be sent after a conditional lease claim; sending/unknown is discovered read-only and — only under §7.7a's absence certificate and dispatch quiescence — may be republished exactly once under the same publication identity; confirmed/applied-with-pending-line-intents is replayed from its complete payload. Every pass first re-reads the row under the action fence, so the selector's snapshot is a candidate, never send authority, and a certificate older than `PUBLICATION_ABSENCE_MAX_AGE_MS` (60 s) authorizes nothing.
+
+**Action, trigger and debt.** The recovery lane owns one bounded action per publication (`recovery_action`, `action_generation`) and one terminal success committed with the proof (`action_success`). It never stages a second payload, never increments a round, never calls the model and never writes usage. An explicit `issue_comment` trigger is the only delivery that may re-arm an exhausted/blocked row onto the SAME publication, under `platform.reconcile.lifecycle.trigger_max_attempts` (default 2) and `trigger_cooldown_ms` (default 300 s) — separate from the automatic `attempts` history — and each attempt appends one idempotent `review_publication_trigger_actions` row. Automatic recovery and operator `retryLifecycleWork` remain distinct audited entry points with the same evidence gate. When a Check cannot be created or owned, the owed-Check row makes the obligation durable and operator-visible rather than silent.
+
+**Compatibility.** Legacy rows migrate conservatively: a persisted proof reads `published`, every other row `unconfirmable`, and an exhausted (`local-error`) row is `blocked/legacy-exhausted` — never `confirmed-absent`. Rollback disables the action behavior and keeps every additive column, proof, generation and trigger-audit row; a possibly-sent republish is never cleared, it is rediscovered and adopted. No `store.put` from assessments-only data and no reconstruction from prose comments. After proof, local apply may proceed even if GitHub is unavailable. Suspended rows are checked for exact-App re-enable before returning to pending. Never send a stale initial publication over a newer round.
 
 Thread selection: `(resolution_state IN ('pending','retry')) AND verified_json IS NOT NULL AND superseded_by_publication_id IS NULL AND due AND lease-null-or-expired AND attempts<5`, LIMIT 10, oldest due/id. This includes a crash **before the first resolve**, not just failed rows. Acquire lease/epoch; re-read finding state and stored verified snapshot; run §7.5 without replacing expected fences. HEAD/conversation mismatch → needs-recheck (next real review, no blind retry at a new snapshot); foreign/superseded → abandoned; API failure → retry; confirmed → resolved. A current round supplies fresh verified_json and resets attempts only for a genuinely new assessment, never for bookkeeping.
 
@@ -762,6 +843,7 @@ Final manifest permissions: contents write, metadata read, pull_requests write, 
 ## Where it lives
 
 - `migrations/0020_finding_lifecycle.sql`, `migrations/0021_review_checks.sql`: complete storage DDL above.
+- `migrations/0142_publication_recovery_action.sql`: the additive publication evidence, recovery-action, dispatch-fact and trigger-budget columns plus the append-only trigger audit table.
 - `packages/shared/src/recheck-wire.ts`: recheck types, constants and validation.
 - `packages/runner/src/runtime-omp.ts`: independent read-only recheck execution and budgets.
 - `src/store/finding-lifecycle.ts`, `src/store/review-checks.ts`: durable state, leases, proof and recovery selection.
@@ -819,4 +901,4 @@ deploy — the platform switch is the operator's pause.
 
 Update wire shapes, schema, markers, publication order, both recovery selectors and all direct permission surfaces together. Scoped behavioral evidence must cover identity/domain boundaries, recurrence, evidence range/content validation, truncation, crash boundaries, private-result invisibility, lease races, proof/observation separation and independent reconcilers; source-text/exact-call-count tests do not substitute for behavior. Live installation grants, remote thread resolution and other GitHub effects remain unverified without separately authorized live checks. The `contents:write` requirement for `resolveReviewThread` is based on [GitHub-maintained issue 35726](https://github.com/github/gh-aw/issues/35726) and its [maintainer explanation](https://github.com/github/gh-aw/issues/35726#issuecomment-4693962674), not an official per-mutation permission table; the Worker-only boundary does not claim live permission success.
 
-Decision history: [private publication journal](../../../.agents/adr/implemented/architecture/2026-09-12-private-publication-journal.md), [review apply idempotency](../../../.agents/adr/implemented/architecture/2026-11-15-review-apply-idempotency.md).
+Decision history: [private publication journal](../../../.agents/adr/implemented/architecture/2026-09-12-private-publication-journal.md), [review apply idempotency](../../../.agents/adr/implemented/architecture/2026-11-15-review-apply-idempotency.md), [evidence-gated publication recovery](../../../.agents/adr/implemented/architecture/2026-12-07-evidence-gated-publication-recovery.md).
