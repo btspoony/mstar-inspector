@@ -2133,7 +2133,12 @@ const workspaceDeleteRoute = async (c: DashboardContext) => {
   if (gate.scope.role !== "owner") {
     return c.text("Only the workspace owner can delete it.", 403);
   }
-  const outcome = await deleteWorkspace(gate.db, gate.scope.workspaceId, new Date().toISOString());
+  const outcome = await deleteWorkspace(
+    gate.db,
+    gate.scope.workspaceId,
+    new Date().toISOString(),
+    deploymentModeOf(c.env.DEPLOYMENT_MODE),
+  );
   if (outcome === "official_workspace") {
     // The platform App is this workspace's stored default: retiring it would
     // leave every Free workspace without one. The operator designates another

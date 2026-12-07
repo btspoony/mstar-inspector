@@ -2778,3 +2778,114 @@ describe("the revocation proof is scoped to the exact delivery", () => {
     expect(facts.entries().filter((entry) => entry.kind === "revoke")).toHaveLength(2);
   });
 });
+
+describe("a deferred period proves its price before it is acknowledged", () => {
+  test("a first paid period deferred near its start stays priceable after the window", async () => {
+    const database = db();
+    const start = new Date(NOW.getTime() + 3 * 60_000).toISOString();
+    const end = new Date(Date.parse(start) + 31 * 24 * 3_600_000).toISOString();
+
+    expect(await applyOn(database, started({ periodStart: start, periodEnd: end }))).toEqual({
+      kind: "deferred",
+      sequence: 1,
+      dueAt: start,
+    });
+    // The terms are pinned by the acknowledgement, not by the later scan.
+    expect(
+      database.raw
+        .query("SELECT rp_per_credit FROM billing_catalog_versions WHERE plan_id = 'pro' AND effective_from = ?")
+        .get(start),
+    ).toEqual({ rp_per_credit: 20 });
+
+    // The scan runs fifteen minutes after the period began: the first-snapshot
+    // window has closed, but the period the event named is already priced.
+    const scan = await applyDueBillingEvents(database, new Date(Date.parse(start) + 15 * 60_000));
+    expect(scan).toEqual({ examined: 1, applied: 1, superseded: 0, stillDeferred: 0 });
+    expect(
+      database.raw
+        .query("SELECT expires_at, remaining_micros FROM billing_credit_lots WHERE id = ?")
+        .get(`subscription:${WORKSPACE}:sub-1:${start}`),
+    ).toEqual({ expires_at: end, remaining_micros: INCLUDED_MICROS });
+  });
+
+  test("a future first period without provable terms is refused, not deferred", async () => {
+    const database = db();
+    const start = new Date(NOW.getTime() + 30 * 60_000).toISOString();
+    const outcome = await applyOn(database, started({ periodStart: start }));
+
+    expect(outcome.kind).toBe("refused");
+    // Nothing is acknowledged: the sender can still repair the event.
+    expect(factsOf(database).inbox()).toEqual([]);
+    for (const table of ["billing_deferred_events", "billing_catalog_versions"]) {
+      expect(
+        database.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get(),
+        table,
+      ).toEqual({ n: 0 });
+    }
+  });
+
+  test("a quota profile effective at the deferred period is pinned before activation", async () => {
+    const database = db();
+    await applyOn(database, started());
+    database.raw
+      .prepare(
+        `INSERT INTO quota_profiles (
+           id, version, effective_from, base_quick, base_standard, base_deep,
+           rp_per_credit, byok_rate_bps, notes, created_at, created_by
+         ) VALUES ('quota-deferred', 99, ?, 1, 2, 6, 10, 900, NULL, ?, 'test')`,
+      )
+      .run(PERIOD_END, AT);
+    database.raw
+      .prepare("INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES ('quota-deferred', 'pro', 20000)")
+      .run();
+
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-early",
+          type: "subscription.renewed",
+          sequence: 2,
+          periodStart: PERIOD_END,
+          periodEnd: NEXT_END,
+        }),
+      ),
+    ).toEqual({ kind: "deferred", sequence: 2, dueAt: PERIOD_END });
+
+    // The profile that will judge the period is frozen into its snapshot at
+    // acknowledgement, so authorization and settlement can no longer disagree.
+    expect(
+      database.raw
+        .query(
+          `SELECT rp_per_credit, byok_rate_bps, included_credit_micros
+             FROM billing_catalog_versions WHERE plan_id = 'pro' AND effective_from = ?`,
+        )
+        .get(PERIOD_END),
+    ).toEqual({ rp_per_credit: 10, byok_rate_bps: 900, included_credit_micros: 2_000_000_000 });
+  });
+});
+
+describe("a retired workspace has no financial admission", () => {
+  test("a live event cannot reactivate a retired workspace", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    const before = { subscription: facts.subscription(), inbox: facts.inbox() };
+    database.raw.prepare("UPDATE workspaces SET deleted_at = ? WHERE id = ?").run(NOW.toISOString(), WORKSPACE);
+
+    const outcome = await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-late",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    expect(outcome.kind).toBe("refused");
+    expect(facts.subscription()).toEqual(before.subscription);
+    expect(facts.inbox()).toEqual(before.inbox);
+  });
+});

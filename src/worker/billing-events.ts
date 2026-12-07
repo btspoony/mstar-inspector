@@ -128,7 +128,10 @@ billingApp.post("/api/billing/events", async (c) => {
 
   let outcome: BillingEventOutcome;
   try {
-    outcome = await applyBillingEvent(db, { event });
+    // Signature verification proves the gateway principal; it does not grant
+    // the caller a choice of internal source. `system` and `operator` have
+    // their own writers and their own authority.
+    outcome = await applyBillingEvent(db, { event, allowedSource: "gateway" });
   } catch {
     // A storage fault is retryable by the sender; no internal detail escapes.
     return c.json({ error: "billing_unavailable" }, 500);

@@ -183,6 +183,10 @@ export function createBillingGatewayClient(
             [BILLING_SIGNATURE_HEADER]: signature,
           },
           body,
+          // The signed command and its headers must reach the configured
+          // endpoint only: a redirect would carry both to a new destination
+          // the URL check never saw.
+          redirect: "manual",
           signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (error) {

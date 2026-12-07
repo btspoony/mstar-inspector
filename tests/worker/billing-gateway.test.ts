@@ -207,6 +207,24 @@ describe("the outbound gateway client", () => {
     if (!timedOut.ok) expect(timedOut.code).toBe("timeout");
   });
 
+  test("a signed request never follows a redirect", async () => {
+    let seen: RequestInit | undefined;
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      seen = init;
+      return new Response(null, { status: 302, headers: { location: "https://elsewhere.example/x" } });
+    }) as unknown as typeof fetch;
+
+    const result = await clientWith(fetchImpl).send({ workspaceId: "default", command: COMMAND });
+
+    // The signed body and headers may only reach the configured endpoint.
+    expect(seen?.redirect).toBe("manual");
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("unavailable");
+      expect(result.status).toBe(302);
+    }
+  });
+
   test("a non-https endpoint is refused at construction", () => {
     expect(() =>
       createBillingGatewayClient({ url: "http://gw.example.com/pay", secret: SECRET }),

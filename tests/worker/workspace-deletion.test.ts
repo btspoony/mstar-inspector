@@ -9,13 +9,13 @@ const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].j
 const TEST_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
 const OWNER_REFUSAL = "Only the workspace owner can delete it.";
 
-function envFor(db: TestD1): Env {
+function envFor(db: TestD1, mode: "saas" | "self-hosted" = "saas"): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
     GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
     GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
-    DEPLOYMENT_MODE: "saas",
+    DEPLOYMENT_MODE: mode,
     DASHBOARD_SESSION_SECRET: SESSION_SECRET,
     DASHBOARD_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
     DB: db,
@@ -27,6 +27,7 @@ async function request(
   path: string,
   login: string,
   init: { method?: string; body?: Record<string, string> } = {},
+  mode: "saas" | "self-hosted" = "saas",
 ): Promise<Response> {
   const session = await createSessionValue(login, null, SESSION_SECRET);
   const headers: Record<string, string> = { Cookie: `${SESSION_COOKIE}=${session}` };
@@ -37,7 +38,7 @@ async function request(
       headers,
       ...(init.body === undefined ? {} : { body: new URLSearchParams(init.body) }),
     }),
-    envFor(db),
+    envFor(db, mode),
   );
 }
 
@@ -190,6 +191,41 @@ describe("POST /dashboard/<ref>/api/workspace/delete", () => {
     ]);
   });
 
+  test("a self-hosted retirement performs no billing read or write", async () => {
+    const { db } = deletionFixture();
+    const now = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('default', 'free', 'active', ?, ?)`,
+      )
+      .run(now, now);
+
+    // Every statement the route prepares is observed: a self-hosted deployment
+    // has no billing face, so none of them may touch a billing table.
+    const captured: string[] = [];
+    const spy = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            captured.push(query);
+            return target.prepare(query);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as TestD1;
+
+    const res = await request(spy, DELETE_PATH, "dana", { method: "POST" }, "self-hosted");
+
+    expect(res.status).toBe(200);
+    expect(deletedAtOf(db)).not.toBeNull();
+    expect(subscriptionStatuses(db)).toEqual([{ status: "active" }]);
+    expect(retirementEvents(db)).toEqual([]);
+    expect(captured.filter((query) => /billing_/i.test(query))).toEqual([]);
+  });
+
   test("every workspace path answers 404 afterwards — this one included", async () => {
     const { db } = deletionFixture();
     const paths = [
@@ -274,7 +310,7 @@ describe("POST /dashboard/<ref>/api/workspace/delete", () => {
     expect((await request(db, DELETE_PATH, "dana", { method: "POST" })).status).toBe(200);
     const stampedAt = deletedAtOf(db);
 
-    const replayed = await deleteWorkspace(db, "default", new Date(Date.now() + 60_000).toISOString());
+    const replayed = await deleteWorkspace(db, "default", new Date(Date.now() + 60_000).toISOString(), "saas");
 
     expect(replayed).toBe("not_found");
     expect(deletedAtOf(db)).toBe(stampedAt);

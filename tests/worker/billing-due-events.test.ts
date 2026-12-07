@@ -4,7 +4,7 @@ import "../helpers/cloudflare-workers-mock";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
-import { applyBillingEvent } from "../../src/store/billing-events";
+import { applyBillingEvent, applyDueBillingEvents } from "../../src/store/billing-events";
 import { defaultSweepLog } from "../../src/worker/sweep";
 import { defaultReconcileLog } from "../../src/worker/lifecycle-reconcile";
 
@@ -136,6 +136,11 @@ async function tenantOnPro(startedAt: string): Promise<TestD1> {
  * One tenant with a `subscription.started` whose period began at `periodStart`.
  * Delivered at `deliveredAt` (before that instant), so the inbox defers it: the
  * row is real due work that has not been attempted yet.
+ *
+ * The row is written directly because the current intake validates a future
+ * period's terms before acknowledging it: this fixture reconstructs the
+ * deferrals an earlier deployment already accepted, which the scan must still
+ * serve.
  */
 async function seedDeferredStarted(
   db: TestD1,
@@ -147,31 +152,60 @@ async function seedDeferredStarted(
   db.raw
     .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?, ?, ?, ?)")
     .run(workspaceId, workspaceId, workspaceId, deliveredAt.toISOString());
-  const outcome = await applyBillingEvent(
-    db,
-    {
-      event: {
-        version: 1,
-        source: "gateway",
-        sourceEventId: `evt-${workspaceId}`,
-        workspaceId,
-        sequence: 1,
-        type: "subscription.started",
-        occurredAt: periodStart,
-        effectiveAt: periodStart,
-        payload: {
-          subscriptionRef: "sub-1",
-          planId,
-          periodStart,
-          periodEnd: new Date(Date.parse(periodStart) + 30 * DAY_MS).toISOString(),
-        },
-      },
-    },
+  seedLegacyDeferredEvent(db, {
+    workspaceId,
+    sourceEventId: `evt-${workspaceId}`,
+    sequence: 1,
+    type: "subscription.started",
+    planId,
+    periodStart,
     deliveredAt,
-  );
-  if (outcome.kind !== "deferred") {
-    throw new Error(`fixture ${workspaceId} was not deferred: ${JSON.stringify(outcome)}`);
-  }
+  });
+}
+
+/** A deferred event as an earlier deployment recorded it, before intake pricing. */
+function seedLegacyDeferredEvent(
+  db: TestD1,
+  input: {
+    workspaceId: string;
+    sourceEventId: string;
+    sequence: number;
+    type: "subscription.started" | "subscription.renewed";
+    planId: string;
+    periodStart: string;
+    deliveredAt: Date;
+  },
+): void {
+  const periodEnd = new Date(Date.parse(input.periodStart) + 30 * DAY_MS).toISOString();
+  const receivedAt = input.deliveredAt.toISOString();
+  db.raw
+    .prepare(
+      `INSERT INTO billing_events (
+         source, source_event_id, workspace_id, sequence, type, occurred_at,
+         effective_at, payload, payload_hash, outcome, received_at
+       ) VALUES ('gateway', ?, ?, ?, ?, ?, ?, ?, 'legacy-seed', 'deferred', ?)`,
+    )
+    .run(
+      input.sourceEventId,
+      input.workspaceId,
+      input.sequence,
+      input.type,
+      input.periodStart,
+      input.periodStart,
+      JSON.stringify({
+        subscriptionRef: "sub-1",
+        planId: input.planId,
+        periodStart: input.periodStart,
+        periodEnd,
+      }),
+      receivedAt,
+    );
+  db.raw
+    .prepare(
+      `INSERT INTO billing_deferred_events (source, source_event_id, workspace_id, due_at)
+       VALUES ('gateway', ?, ?, ?)`,
+    )
+    .run(input.sourceEventId, input.workspaceId, input.periodStart);
 }
 
 /** The workspaces whose subscription period starts at exactly `periodStart`. */
@@ -337,11 +371,19 @@ describe("scheduled due-event reconciliation", () => {
     const deliveredAt = new Date(now.getTime() - 5 * DAY_MS);
 
     // One hundred renewals whose plan the catalog cannot price. Each is a
-    // legitimate deferred row — it is delivered before its period begins — that
-    // throws when the scan tries to apply it.
+    // deferral an earlier deployment already accepted; the current intake would
+    // refuse it, but the scan must still isolate the row instead of aborting.
     for (let index = 0; index < 100; index++) {
       const periodStart = new Date(now.getTime() - 4 * DAY_MS + index * 60_000).toISOString();
-      await deliverRenewal(db, index, periodStart, deliveredAt, "ghost-plan");
+      seedLegacyDeferredEvent(db, {
+        workspaceId: WORKSPACE,
+        sourceEventId: `evt-renew-${index}`,
+        sequence: index + 2,
+        type: "subscription.renewed",
+        planId: "ghost-plan",
+        periodStart,
+        deliveredAt,
+      });
     }
     // The valid renewal is due LAST: its period started a day ago, well after
     // every failing row. Under a due-time-only order it would never be reached.
@@ -366,6 +408,64 @@ describe("scheduled due-event reconciliation", () => {
         .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = ?")
         .get(`subscription:${WORKSPACE}:sub-1:${validStart}`),
     ).not.toBeNull();
+  });
+
+  test("a row-local write failure keeps the row pending without starving the rest of the batch", async () => {
+    const now = new Date();
+    const db = createMigratedTestD1();
+    // Two tenants, each with a deferral that is due when the scan runs. Their
+    // periods are distinct, so neither row can supersede the other.
+    const deliveredAt = new Date(now.getTime() - 3_600_000);
+    for (const [workspaceId, offsetMs] of [
+      ["ws-fault", 60_000],
+      ["ws-behind", 120_000],
+    ] as const) {
+      seedDeferredStarted(
+        db,
+        workspaceId,
+        "pro",
+        new Date(now.getTime() + offsetMs).toISOString(),
+        deliveredAt,
+      );
+    }
+    expect(pendingDeferred(db)).toBe(2);
+
+    // The first row's batch (the earlier one) fails once; the second must
+    // still be applied by the same tick.
+    let failed = false;
+    const flaky = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return (statements: unknown[]) => {
+            if (!failed) {
+              failed = true;
+              throw new Error("D1_ERROR: internal error");
+            }
+            return target.batch(statements as never);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as TestD1;
+
+    const first = await applyDueBillingEvents(flaky, new Date(now.getTime() + 180_000));
+    expect(first).toEqual({ examined: 2, applied: 1, superseded: 0, stillDeferred: 1 });
+
+    const rows = db.raw
+      .query(
+        "SELECT workspace_id, applied_at, last_attempt_at FROM billing_deferred_events ORDER BY due_at",
+      )
+      .all() as Array<{ workspace_id: string; applied_at: string | null; last_attempt_at: string | null }>;
+    expect(rows[0]?.workspace_id).toBe("ws-fault");
+    expect(rows[0]?.applied_at).toBeNull();
+    expect(rows[0]?.last_attempt_at).not.toBeNull();
+    expect(rows[1]?.applied_at).not.toBeNull();
+
+    // The failed row keeps its retry position and applies on a later tick.
+    const second = await applyDueBillingEvents(db, new Date(now.getTime() + 240_000));
+    expect(second).toEqual({ examined: 1, applied: 1, superseded: 0, stillDeferred: 0 });
+    expect(pendingDeferred(db)).toBe(0);
   });
 
   test("a billing failure is logged and the sibling cron lanes still run", async () => {

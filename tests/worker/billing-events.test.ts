@@ -191,6 +191,23 @@ describe("the signature gate", () => {
 });
 
 describe("only canonical version-1 events cross the route", () => {
+  test("a signed delivery cannot select an internal source", async () => {
+    const database = db();
+    for (const source of ["system", "operator"]) {
+      const response = await signedPost(
+        JSON.stringify(event({ source, sourceEventId: `evt-${source}` })),
+        { env: saasEnv(database) },
+      );
+      expect(response.status, source).toBe(400);
+      expect(await response.json()).toEqual({ outcome: "rejected", code: "source", field: "source" });
+    }
+    // The refusal happened before any inbox or transition write.
+    expect(database.raw.prepare("SELECT COUNT(*) AS n FROM billing_events").get()).toEqual({ n: 0 });
+    expect(
+      database.raw.prepare("SELECT COUNT(*) AS n FROM workspace_subscriptions WHERE subscription_ref IS NOT NULL").get(),
+    ).toEqual({ n: 0 });
+  });
+
   test("a non-version-1 event is rejected without writing", async () => {
     const database = db();
     const response = await signedPost(JSON.stringify(event({ version: 2 })), { env: saasEnv(database) });

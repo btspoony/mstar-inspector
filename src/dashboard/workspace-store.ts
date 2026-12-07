@@ -653,18 +653,26 @@ const retirableConditionSql = (workspaceRef: string) => `EXISTS (
  * caller can tell "retired now" from "already gone, or never existed". The HTTP
  * route still answers 200 on its idempotent path (a replay never reaches here —
  * the tenant gate 404s it).
+ *
+ * `deploymentMode` is the deployment boundary: SaaS closes the tenant's
+ * commercial state through the canonical inbox, while a self-hosted deployment
+ * has no billing face at all and therefore performs no billing read or write.
  */
 export async function deleteWorkspace(
   db: WorkspaceStoreWriteD1,
   workspaceId: string,
   deletedAt: string,
+  deploymentMode: "saas" | "self-hosted",
 ): Promise<WorkspaceDeleteOutcome> {
   const retirable = retirableConditionSql("?1");
   // Retirement closes the subscription through the canonical inbox, so no
   // direct subscription writer survives beside event application. The event
   // and its expiry statements carry the same retirable guard, and they are
   // APPENDED after the facts pair below so its result indexes stay stable.
-  const billing = await workspaceRetirementBillingStatements(db, workspaceId, deletedAt);
+  const billing =
+    deploymentMode === "saas"
+      ? await workspaceRetirementBillingStatements(db, workspaceId, deletedAt)
+      : [];
   const results = await db.batch([
     ...billing,
     db.prepare(`DELETE FROM workspace_members WHERE workspace_id = ?1 AND ${retirable}`).bind(workspaceId),

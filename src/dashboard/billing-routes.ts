@@ -28,6 +28,16 @@ import { getProAppLimit } from "./runtime-config-store";
 const LOT_SUMMARY_LIMIT = 25;
 const LEDGER_LIMIT = 50;
 
+/**
+ * The tenant's recent ledger page. Exported so the index-shape test explains
+ * the exact statement the route runs instead of a copy of it.
+ */
+export const LEDGER_HISTORY_SQL = `SELECT id, lot_id, kind, amount_micros, created_at
+           FROM billing_credit_entries
+          WHERE workspace_id = ?1
+          ORDER BY created_at DESC, id DESC
+          LIMIT ?2`;
+
 type LotSummaryRow = {
   id: string;
   source: string;
@@ -75,13 +85,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
       .bind(workspaceId, LOT_SUMMARY_LIMIT)
       .all<LotSummaryRow>(),
     readDb
-      .prepare(
-        `SELECT id, lot_id, kind, amount_micros, created_at
-           FROM billing_credit_entries
-          WHERE workspace_id = ?1
-          ORDER BY created_at DESC, id DESC
-          LIMIT ?2`,
-      )
+      .prepare(LEDGER_HISTORY_SQL)
       .bind(workspaceId, LEDGER_LIMIT)
       .all<LedgerRow>(),
   ]);

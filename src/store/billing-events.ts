@@ -19,6 +19,7 @@ import {
   type BillingCatalogVersion,
   type BillingEventEnvelope,
   type BillingEventRejection,
+  type BillingEventSource,
   type BillingEventType,
 } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
@@ -66,6 +67,12 @@ export type ApplyBillingEventInput = {
   event: unknown;
   /** The operator behind an operator-source event, for audit attribution. */
   actorLogin?: string;
+  /**
+   * Gateways may only deliver gateway-source events: the internal `system` and
+   * `operator` identities are assigned by their own writers, never selected by
+   * a remote caller. Absent for those internal writers.
+   */
+  allowedSource?: BillingEventSource;
 };
 
 /** Outcome of an operator plan override; the admin route maps it 1:1. */
@@ -126,9 +133,14 @@ async function readSubscription(db: D1Like, workspaceId: string): Promise<Subscr
     .first<SubscriptionRow>();
 }
 
+/**
+ * Whether the workspace is still live. A retired tenant keeps its rows for
+ * history, so plain existence is not admission: a delayed provider delivery
+ * must not reactivate a workspace its owner closed.
+ */
 async function workspaceExists(db: D1Like, workspaceId: string): Promise<boolean> {
   const row = await db
-    .prepare(`SELECT 1 AS found FROM workspaces WHERE id = ?1`)
+    .prepare(`SELECT 1 AS found FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`)
     .bind(workspaceId)
     .first<{ found: number }>();
   return row !== null;
@@ -708,7 +720,16 @@ async function subscriptionTransitionStatements(
       // A period that has not started yet is DEFERRED, not dropped: acting now
       // would revoke the paid allowance the tenant is still using. The caller
       // schedules it and applies it once the period actually begins.
-      if (startMs > now.getTime()) return "deferred";
+      if (startMs > now.getTime()) {
+        // The scan that applies this row runs later and may be outside the
+        // five-minute first-snapshot window, where a period can no longer be
+        // priced from `plans`. Prove the terms NOW, while the event is still
+        // repairable by the sender: a future quota profile is pinned into its
+        // own snapshot here, and a period whose terms cannot be resolved is
+        // refused instead of being acknowledged as an unpriceable deferral.
+        await resolveCatalogVersion(db, event, now);
+        return "deferred";
+      }
 
       const lotId = subscriptionLotId(event.workspaceId, subscriptionRef, periodStart);
       const grantApplied =
@@ -1118,6 +1139,10 @@ export async function applyBillingEvent(
   const parsed = await parseBillingEvent(input.event);
   if (!parsed.ok) return { kind: "rejected", code: parsed.code, field: parsed.field };
   const event = parsed.event;
+  if (input.allowedSource !== undefined && event.source !== input.allowedSource) {
+    // The transport authenticated a principal that may not claim this source.
+    return { kind: "rejected", code: "source", field: "source" };
+  }
   const nowIso = now.toISOString();
 
   const existing = await db
@@ -1391,6 +1416,8 @@ export async function applyDueBillingEvents(
     sequence: number;
     subscription_ref: string | null;
   };
+  /** What one row's application decided, so the scan can count it. */
+  type DeferredRowOutcome = "applied" | "superseded" | "stillDeferred" | "none";
   const bucket = async (condition: string, order: string): Promise<DueRow[]> =>
     (
       await db
@@ -1410,10 +1437,10 @@ export async function applyDueBillingEvents(
     rows.push(...retries.slice(retryShare.length, retryShare.length + (limit - rows.length)));
   }
 
-  let applied = 0;
-  let superseded = 0;
-  let stillDeferred = 0;
-  for (const row of rows) {
+  // One row is applied by one function so a row-local failure can be caught by
+  // the scan that owns the batch: a single repeatedly failing row must keep its
+  // retry position without aborting the rows behind it.
+  const settleRow = async (row: DueRow): Promise<DeferredRowOutcome> => {
     // Stamp the attempt BEFORE any effect is written. A row that throws below
     // keeps this stamp (its own write already committed), so the next scan
     // orders it behind rows that have not been tried yet.
@@ -1442,8 +1469,7 @@ export async function applyDueBillingEvents(
         row.source_event_id,
         nowIso,
       ).run();
-      superseded += 1;
-      continue;
+      return "superseded";
     }
 
     let raw: unknown;
@@ -1465,7 +1491,7 @@ export async function applyDueBillingEvents(
         effective_at: string;
         type: string;
       }>();
-    if (stored === null) continue;
+    if (stored === null) return "none";
 
     const parsed = await parseBillingEvent({
       version: 1,
@@ -1508,12 +1534,10 @@ export async function applyDueBillingEvents(
           detail: err instanceof Error ? err.message : String(err),
         }),
       );
-      stillDeferred += 1;
-      continue;
+      return "stillDeferred";
     }
     if (transition === "deferred") {
-      stillDeferred += 1;
-      continue;
+      return "stillDeferred";
     }
 
     // A transition that no longer belongs to the live period wrote nothing;
@@ -1528,8 +1552,7 @@ export async function applyDueBillingEvents(
         row.source_event_id,
         nowIso,
       ).run();
-      if ((marked.meta.changes ?? 0) > 0) superseded += 1;
-      continue;
+      return (marked.meta.changes ?? 0) > 0 ? "superseded" : "none";
     }
 
     // The fence is the FIRST statement, so a decision, a retirement or another
@@ -1561,7 +1584,7 @@ export async function applyDueBillingEvents(
         )
         .bind(row.source, row.source_event_id)
         .first<{ applied_at: string | null; superseded_at: string | null }>();
-      if (state?.applied_at != null || state?.superseded_at != null) continue;
+      if (state?.applied_at != null || state?.superseded_at != null) return "none";
       // The fence fired because the tenant moved on inside this batch's window:
       // close the deferral as superseded instead of retrying a moot decision.
       const moved = await db
@@ -1577,16 +1600,40 @@ export async function applyDueBillingEvents(
           row.source_event_id,
           nowIso,
         ).run();
-        if ((marked.meta.changes ?? 0) > 0) superseded += 1;
-        continue;
+        return (marked.meta.changes ?? 0) > 0 ? "superseded" : "none";
       }
       if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
         // A concurrent scan applied it first; that run owns the effect.
-        continue;
+        return "none";
       }
       throw err;
     }
-    applied += 1;
+    return "applied";
+  };
+
+  let applied = 0;
+  let superseded = 0;
+  let stillDeferred = 0;
+  for (const row of rows) {
+    let outcome: DeferredRowOutcome;
+    try {
+      outcome = await settleRow(row);
+    } catch (err) {
+      // A row-local failure — an unreadable payload, a broken configuration or
+      // a write the database refused — keeps the row pending at its retry
+      // position and lets the rest of this batch proceed.
+      console.error(
+        JSON.stringify({
+          event: "billing_deferred_apply_failed",
+          source_event_id: row.source_event_id,
+          detail: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      outcome = "stillDeferred";
+    }
+    if (outcome === "applied") applied += 1;
+    else if (outcome === "superseded") superseded += 1;
+    else if (outcome === "stillDeferred") stillDeferred += 1;
   }
 
   return { examined: rows.length, applied, superseded, stillDeferred };
