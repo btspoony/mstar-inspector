@@ -445,6 +445,8 @@ describe("POST /_internal_admin/api/quota-versions", () => {
       expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual({
         n: SEEDED_PROFILES,
       });
+      // A refused publish appends no audit entry either: the batch never ran.
+      expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
     }
 
     for (const bps of [0, BYOK_RATE_MAX_BPS]) {

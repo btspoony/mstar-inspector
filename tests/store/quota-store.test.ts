@@ -163,22 +163,15 @@ describe("the seeded quota profiles", () => {
     db.raw.close();
   });
 
-  test("the BYOK rate column is integer, NOT NULL, defaults to 500 and admits 0..1500", () => {
+  test("a profile written without a rate stores 500; NULL, a fraction and out-of-range rates are refused", () => {
     const db = createMigratedTestD1();
-    expect(
-      db.raw
-        .prepare(
-          `SELECT type, "notnull", dflt_value FROM pragma_table_info('quota_profiles')
-            WHERE name = 'byok_rate_bps'`,
-        )
-        .get(),
-    ).toEqual({ type: "INTEGER", notnull: 1, dflt_value: "500" });
     // Every version authored before the column existed reads the default; no
     // row and no historical ceiling was rewritten.
     expect(db.raw.query("SELECT DISTINCT byok_rate_bps AS bps FROM quota_profiles").all()).toEqual([
       { bps: 500 },
     ]);
-    const insertAt = (id: string, effectiveFrom: string, bps: number) =>
+
+    const insertAt = (id: string, effectiveFrom: string, bps: number | null) =>
       db.raw
         .prepare(
           `INSERT INTO quota_profiles (
@@ -188,16 +181,37 @@ describe("the seeded quota profiles", () => {
                      ?, 50, 100, 300, 1000, ?, NULL, ?, 'test')`,
         )
         .run(id, effectiveFrom, bps, effectiveFrom);
-    expect(() => insertAt("quota-rate-min", "2031-01-01T00:00:00.000Z", 0)).not.toThrow();
-    expect(() =>
-      insertAt("quota-rate-max", "2032-01-01T00:00:00.000Z", BYOK_RATE_MAX_BPS),
-    ).not.toThrow();
+    const insertDefault = (id: string, effectiveFrom: string) =>
+      db.raw
+        .prepare(
+          `INSERT INTO quota_profiles (
+             id, version, effective_from, base_quick, base_standard, base_deep,
+             rp_per_credit, notes, created_at, created_by
+           ) VALUES (?, (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+                     ?, 50, 100, 300, 1000, NULL, ?, 'test')`,
+        )
+        .run(id, effectiveFrom, effectiveFrom);
+
+    expect(() => insertDefault("quota-rate-default", "2030-01-01T00:00:00.000Z")).not.toThrow();
+    expect(
+      db.raw.query("SELECT byok_rate_bps FROM quota_profiles WHERE id = 'quota-rate-default'").get(),
+    ).toEqual({ byok_rate_bps: 500 });
+    expect(() => insertAt("quota-rate-null", "2031-01-01T00:00:00.000Z", null)).toThrow(
+      /NOT NULL constraint failed/,
+    );
+    expect(() => insertAt("quota-rate-frac", "2032-01-01T00:00:00.000Z", 1.5)).toThrow(
+      /CHECK constraint failed/,
+    );
     expect(() => insertAt("quota-rate-low", "2033-01-01T00:00:00.000Z", -1)).toThrow(
       /CHECK constraint failed/,
     );
     expect(() =>
       insertAt("quota-rate-high", "2034-01-01T00:00:00.000Z", BYOK_RATE_MAX_BPS + 1),
     ).toThrow(/CHECK constraint failed/);
+    expect(() => insertAt("quota-rate-min", "2035-01-01T00:00:00.000Z", 0)).not.toThrow();
+    expect(() =>
+      insertAt("quota-rate-max", "2036-01-01T00:00:00.000Z", BYOK_RATE_MAX_BPS),
+    ).not.toThrow();
     db.raw.close();
   });
 });
