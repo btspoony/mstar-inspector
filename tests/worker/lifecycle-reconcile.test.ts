@@ -4161,6 +4161,61 @@ describe("an update whose target still shows the verified previous round (L2)", 
     expect(observed[0]?.authorizedCreate).toBeUndefined();
   });
 
+  test("a failed discovery read keeps the authorized create claim for the next claim (A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: authorized create dispatched, response lost.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    });
+
+    // Pass 2: discovery's own read fails — the row must keep its authorization.
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async () => {
+          throw new Error("network unreachable");
+        },
+      }),
+    });
+    expect(
+      (db.raw
+        .prepare(`SELECT action_success, action_evidence_json FROM review_publications WHERE id = 'pub-1'`)
+        .get() as { action_success: string | null; action_evidence_json: string | null }).action_success,
+    ).toBe("republished");
+
+    // Pass 3: the next claim still resumes as an AUTHORIZED create.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 1_200_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "found",
+            commentId: 9500,
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9500],
+            }),
+          };
+        },
+      }),
+    });
+    expect(observed[0]?.authorizedCreate).toBe(true);
+  });
+
   test("a lost create response leaves discovery allowed to adopt the new comment id (QC2-02)", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);

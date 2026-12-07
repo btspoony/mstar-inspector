@@ -1262,12 +1262,16 @@ async function retryLifecycleWork(c: AdminContext): Promise<Response> {
   }
   const request = parseLifecycleRetry(parsed);
   if (request === null) return c.json({ error: "invalid_retry_request" }, 400);
+  if (request.associationId !== undefined) {
+    // A resolution-association retry has no operator audit trail yet, so this
+    // console refuses it instead of performing an unaudited lifecycle reset.
+    return c.json({ error: "retry_audit_unavailable" }, 409);
+  }
   const retried = await retryLifecycleRow(db, {
     scope: request.scope,
     nowMs: Date.now(),
     operator: { actor: login, reason: request.reason },
-    ...(request.publicationId === undefined ? {} : { publicationId: request.publicationId }),
-    ...(request.associationId === undefined ? {} : { associationId: request.associationId }),
+    publicationId: request.publicationId!,
   });
   if (!retried) return c.json({ error: "retry_refused" }, 409);
   return c.json({ retried: true });

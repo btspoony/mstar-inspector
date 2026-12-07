@@ -1038,13 +1038,18 @@ async function discoverUncertainPublication(
 ): Promise<void> {
   const scope = row.payload.scope;
   if (!canSpend(budget, now(), DISCOVERY_REQUESTS, true)) return;
-  // A3: only a send that was ALREADY AUTHORIZED may claim a new comment id as
-  // its own create. `action='sending'` + `action_success='republished'` is the
-  // durable mark `authorizePublicationRepublish` leaves (a refund clears both);
-  // a merely certified/expired row has neither. Read from the selector
-  // snapshot: the claim below legitimately moves the action to `discovering`.
-  const sendWasAuthorized = row.action === "sending" && row.actionSuccess === "republished";
-  const claim = await claimPublicationRecovery(db, { publicationId: row.id, holder: HOLDER, nowMs: now() });
+  // A3: a new comment id may only be claimed as a create when THIS certificate
+  // already authorized a send. The durable fact is `action_success='republished'`
+  // (written by `authorizePublicationRepublish`, cleared by a refund or by a
+  // fresh certificate) plus the stored create certificate; unlike
+  // `recovery_action` it survives every discovery claim and retry. The claim is
+  // fenced on the selected action generation, so a moved action is not resumed.
+  const claim = await claimPublicationRecovery(db, {
+    publicationId: row.id,
+    holder: HOLDER,
+    nowMs: now(),
+    expectedActionEpoch: row.actionGeneration,
+  });
   if (claim === null) return;
   const lease = claim.lease;
   // The selector snapshot is a CANDIDATE. Between selection and claim another
@@ -1068,7 +1073,9 @@ async function discoverUncertainPublication(
   // durable mark authorization leaves, and a refund clears both.
   const absence = await readPublicationAbsence(db, row.id);
   const createAuthorized =
-    sendWasAuthorized && absence !== null && authorizedDispatchOperation(absence) === "create";
+    row.actionSuccess === "republished" &&
+    absence !== null &&
+    authorizedDispatchOperation(absence) === "create";
   let observation: PublicationObservation;
   try {
     observation = await resolved.reviewer.observePublication({
