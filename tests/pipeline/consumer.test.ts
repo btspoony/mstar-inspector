@@ -10492,6 +10492,56 @@ describe("check_run.rerequested rerun (the rerun id is its own idempotency dimen
     ).toEqual({ recovery_state: "pending", recovery_action: "discovering" });
     expect(reviewCount(db)).toBe(1);
   });
+
+  test("an unreadable early journal continues a rerequest to the checkout instead of acking", async () => {
+    const db = await createSeededTestD1();
+    await createArtifactStore(db).put({
+      kind: "review",
+      key: idemKey({ installation_id: 123, owner: "acme", repo: "widgets", pr_number: 42, head_sha: SHA }),
+      schema: "mstar.review/v1",
+      payload: GATED_OUTPUT,
+      appId: TEST_APP_ID,
+      targetId: `target-${TEST_APP_ID}`,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms, recovery_state, recovery_action)
+         VALUES ('pub-rerun-fault', ?, 123, 'acme', 'widgets', 42, ?, 'review', 'confirmed',
+                 '{}', 1000, 1000, 'local-error', 'blocked')`,
+      )
+      .run(TEST_APP_ID, SHA);
+    await seedPrHead(db, { headSha: SHA, headAt: new Date().toISOString() });
+    let journalReads = 0;
+    const flaky = {
+      ...db,
+      prepare(sql: string) {
+        // The EARLY lookup faults; the checkout-keyed exact lookup succeeds.
+        if (sql.includes("FROM review_publications") && journalReads++ === 0) {
+          throw new Error("journal read fault");
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: never) => db.batch(statements),
+    };
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: flaky as never }), h.testLog, {
+      ...h.overrides,
+      createAppCommenter: () => commenterWithChecks(checksAdapterFor(db)),
+    });
+    await consumer(h.makeBatch(rerunPayload()));
+    expect(h.logLines.filter((line) => line.msg === "idempotency hit — ack")).toHaveLength(0);
+    expect(h.sandbox.calls.length).toBeGreaterThan(0);
+    expect(
+      db.raw
+        .prepare(
+          `SELECT outcome FROM review_publication_trigger_actions
+            WHERE publication_id = 'pub-rerun-fault' AND trigger_id = ?`,
+        )
+        .get(`rerun:${RERUN_CHECK_RUN_ID}`),
+    ).toEqual({ outcome: "armed" });
+    expect(reviewCount(db)).toBe(1);
+  });
 });
 
 describe("partial seat coverage — a delivered review passes and says what it covered", () => {
