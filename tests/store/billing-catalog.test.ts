@@ -4,6 +4,9 @@ import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
 
 const AT = "2026-12-05T00:00:00.000Z";
 const LATER = "2026-12-20T00:00:00.000Z";
+const JANUARY = "2027-01-01T00:00:00.000Z";
+const FEBRUARY = "2027-02-01T00:00:00.000Z";
+const MARCH = "2027-03-01T00:00:00.000Z";
 const NOW = new Date(AT);
 
 /** One quota version with a ceiling for every plan the tests snapshot. */
@@ -52,13 +55,37 @@ describe("ensureBillingCatalogSnapshot freezes the catalogue terms", () => {
       effectiveFrom: AT,
       priceCents: 0,
       includedMembers: 5,
-      appsPerWorkspace: 1,
+      // The authoritative Free capability, not the catalogue's stray 1.
+      appsPerWorkspace: 0,
+      sharedBotAllowed: false,
       includedCreditMicros: 100_000_000,
       creditsUnlimited: false,
       rpPerCredit: 20,
       byokRateBps: 500,
       createdAt: AT,
     });
+  });
+
+  test("the shared-bot capability and the catalogue App cap are frozen for a paid plan", async () => {
+    const db = createMigratedTestD1();
+    const snapshot = await ensureBillingCatalogSnapshot(db, "pro", AT, NOW);
+
+    expect(snapshot.appsPerWorkspace).toBe(10);
+    expect(snapshot.sharedBotAllowed).toBe(true);
+  });
+
+  test("a later capability change freezes a new row and leaves the historical terms untouched", async () => {
+    const db = createMigratedTestD1();
+    const before = await ensureBillingCatalogSnapshot(db, "pro", AT, NOW);
+
+    db.raw.prepare("UPDATE plans SET shared_bot_allowed = 0 WHERE id = 'pro'").run();
+    const after = await ensureBillingCatalogSnapshot(db, "pro", LATER, new Date(LATER));
+
+    expect(after.id).not.toBe(before.id);
+    expect(after.sharedBotAllowed).toBe(false);
+    const rows = catalogRows(db);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.effective_from).toBe(AT);
   });
 
   test("identical terms reuse the frozen row even when asked at a later instant", async () => {
@@ -193,5 +220,85 @@ describe("ensureBillingCatalogSnapshot freezes the catalogue terms", () => {
   test("an instant that is not RFC3339 is refused", async () => {
     const db = createMigratedTestD1();
     await expect(ensureBillingCatalogSnapshot(db, "free", "2026-12-05", NOW)).rejects.toThrow(/RFC3339/);
+  });
+});
+
+describe("a historical period resolves its own snapshot, never today's terms", () => {
+  /** December's snapshot, priced at 0. */
+  async function december(db: TestD1) {
+    const snapshot = await ensureBillingCatalogSnapshot(db, "free", AT, NOW);
+    db.raw.prepare("UPDATE plans SET monthly_price_cents = 1500 WHERE id = 'free'").run();
+    return snapshot;
+  }
+
+  test("January's delayed resolution returns December's snapshot despite the later price", async () => {
+    const db = createMigratedTestD1();
+    const decemberSnapshot = await december(db);
+    const writeNow = new Date(FEBRUARY);
+
+    // A January period is resolved in February, after the price moved.
+    const january = await ensureBillingCatalogSnapshot(db, "free", JANUARY, writeNow);
+
+    expect(january.id).toBe(decemberSnapshot.id);
+    expect(january.effectiveFrom).toBe(AT);
+    expect(january.priceCents).toBe(0);
+    expect(catalogRows(db)).toHaveLength(1);
+  });
+
+  test("two delayed historical periods both resolve the snapshot that covers them", async () => {
+    const db = createMigratedTestD1();
+    const decemberSnapshot = await december(db);
+    const writeNow = new Date(FEBRUARY);
+
+    const january = await ensureBillingCatalogSnapshot(db, "free", JANUARY, writeNow);
+    const february = await ensureBillingCatalogSnapshot(db, "free", FEBRUARY, new Date(MARCH));
+
+    expect(january).toEqual(february);
+    expect(february.priceCents).toBe(decemberSnapshot.priceCents);
+    expect(catalogRows(db)).toHaveLength(1);
+  });
+
+  test("a historical period with no covering snapshot fails closed instead of inventing a price", async () => {
+    const db = createMigratedTestD1();
+    // The catalogue exists and is priced, but nothing was frozen for November.
+    await december(db);
+
+    await expect(
+      ensureBillingCatalogSnapshot(db, "free", "2026-11-01T00:00:00.000Z", new Date(FEBRUARY)),
+    ).rejects.toThrow(/no snapshot covering plan 'free'/);
+    // A refused historical resolution writes no row.
+    expect(catalogRows(db)).toHaveLength(1);
+  });
+
+  test("a historical resolution never consults the mutable catalogue, even for a new plan", async () => {
+    const db = createMigratedTestD1();
+    insertProfile(db, {
+      id: "quota-test-v2",
+      // 0121 already froze its own version at the next month's 1st.
+      effectiveFrom: "2027-01-15T00:00:00.000Z",
+      rpPerCredit: 1_000,
+      byokRateBps: 300,
+      ceilings: { free: 2_000, pro: 20_000, unlimited: null },
+    });
+    // A January period resolved after the fact, with a later version in force.
+    await expect(
+      ensureBillingCatalogSnapshot(db, "free", JANUARY, new Date(FEBRUARY)),
+    ).rejects.toThrow(/no snapshot covering plan 'free'/);
+    expect(catalogRows(db)).toHaveLength(0);
+  });
+
+  test("the current instant still derives and appends past a historical row", async () => {
+    const db = createMigratedTestD1();
+    const decemberSnapshot = await december(db);
+
+    // January is still current at the January write instant: the changed price
+    // appends a new row, and December keeps its frozen terms.
+    const january = await ensureBillingCatalogSnapshot(db, "free", JANUARY, new Date(JANUARY));
+
+    expect(january.id).not.toBe(decemberSnapshot.id);
+    expect(january.priceCents).toBe(1500);
+    const rows = catalogRows(db);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toEqual({ id: decemberSnapshot.id, effective_from: AT, price_cents: 0 });
   });
 });

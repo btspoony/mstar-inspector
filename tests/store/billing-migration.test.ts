@@ -35,10 +35,11 @@ function seedCatalog(database: TestD1, id = "cat-free-1"): void {
     .prepare(
       `INSERT INTO billing_catalog_versions (
          id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
-         included_credit_micros, credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(id, "free", AT, 0, 5, 1, 100_000_000, 0, 20, 500, AT);
+    .run(id, "free", AT, 0, 5, 0, 0, 100_000_000, 0, 20, 500, AT);
 }
 
 function seedLot(database: TestD1, id = "lot-1", expiresAt: string | null = null): void {
@@ -99,6 +100,7 @@ describe("0142 table shape", () => {
       "price_cents",
       "included_members",
       "apps_per_workspace",
+      "shared_bot_allowed",
       "included_credit_micros",
       "credits_unlimited",
       "rp_per_credit",
@@ -251,8 +253,9 @@ describe("0142 immutable catalog snapshots", () => {
         .prepare(
           `INSERT INTO billing_catalog_versions (
              id, plan_id, effective_from, included_members, apps_per_workspace,
-             included_credit_micros, credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-           ) VALUES ('bad-finite-unlimited', 'free', ?, 5, 1, 100, 1, 20, 500, ?)`,
+             shared_bot_allowed, included_credit_micros, credits_unlimited,
+             rp_per_credit, byok_rate_bps, created_at
+           ) VALUES ('bad-finite-unlimited', 'free', ?, 5, 1, 0, 100, 1, 20, 500, ?)`,
         )
         .run(AT, AT),
     ).toThrow(/CHECK/);
@@ -262,8 +265,9 @@ describe("0142 immutable catalog snapshots", () => {
         .prepare(
           `INSERT INTO billing_catalog_versions (
              id, plan_id, effective_from, included_members, apps_per_workspace,
-             included_credit_micros, credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-           ) VALUES ('bad-null-finite', 'free', ?, 5, 1, NULL, 0, 20, 500, ?)`,
+             shared_bot_allowed, included_credit_micros, credits_unlimited,
+             rp_per_credit, byok_rate_bps, created_at
+           ) VALUES ('bad-null-finite', 'free', ?, 5, 1, 0, NULL, 0, 20, 500, ?)`,
         )
         .run(AT, AT),
     ).toThrow(/CHECK/);
@@ -273,8 +277,9 @@ describe("0142 immutable catalog snapshots", () => {
         .prepare(
           `INSERT INTO billing_catalog_versions (
              id, plan_id, effective_from, included_members, apps_per_workspace,
-             included_credit_micros, credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-           ) VALUES ('bad-rate', 'free', ?, 5, 1, 100, 0, 20, 1501, ?)`,
+             shared_bot_allowed, included_credit_micros, credits_unlimited,
+             rp_per_credit, byok_rate_bps, created_at
+           ) VALUES ('bad-rate', 'free', ?, 5, 1, 0, 100, 0, 20, 1501, ?)`,
         )
         .run(AT, AT),
     ).toThrow(/CHECK/);

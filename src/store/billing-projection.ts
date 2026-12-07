@@ -6,8 +6,10 @@
  * its unresolved execution holds — so the projection can be deleted and rebuilt
  * at any time without losing a fact. It is a READ MODEL: no authorization and
  * no spend decision consumes it, which is why lag in this table can never
- * permit or refuse a review. `rebuildWorkspaceBillingProjection` is the only
- * writer; the ledger and the lots stay the authority.
+ * permit or refuse a review. RP quota enforcement is unchanged by this table;
+ * financial Credit authorization independence is Task 8 evidence.
+ * `rebuildWorkspaceBillingProjection` is the only writer; the ledger and the
+ * lots stay the authority.
  */
 import type {
   BillingPaymentStatus,
@@ -124,7 +126,9 @@ async function count(db: D1Like, sql: string, ...binds: string[]): Promise<numbe
  *   expired period is displayed as it is; a workspace with no row is the seeded
  *   Free tier, which is the same fallback `resolveWorkspacePlan` applies.
  * - `balanceMicros` is the remaining of every lot that has not expired at
- *   `at`; `includedRemainingMicros` restricts that to `subscription` grants.
+ *   `at`; `includedRemainingMicros` restricts that to the granted lots — Free
+ *   and subscription — and excludes `top_up` and `comp`, which are never an
+ *   allowance.
  *   `reservedMicros` is the sum of the still-`active` holds, which are the only
  *   pre-start reservations and therefore the only amounts not spendable.
  *
@@ -185,7 +189,7 @@ export async function rebuildWorkspaceBillingProjection(
   const includedRemainingMicros = await count(
     db,
     `SELECT COALESCE(SUM(remaining_micros), 0) AS n FROM billing_credit_lots
-      WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
+      WHERE workspace_id = ?1 AND source IN ('free', 'subscription') AND remaining_micros > 0
         AND (expires_at IS NULL OR expires_at > ?2)`,
     workspaceId,
     at,

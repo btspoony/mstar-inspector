@@ -21,8 +21,11 @@
 
 -- One row is one frozen commercial term snapshot. `effective_from` is the
 -- instant a subscription period resolves its snapshot at; `included_members`,
--- `apps_per_workspace` and `price_cents` come from `plans`, the conversion and
--- BYOK rate from the selected `quota_profiles` version. A NULL ceiling is the
+-- `apps_per_workspace`, `shared_bot_allowed` and `price_cents` come from
+-- `plans`, the conversion and BYOK rate from the selected `quota_profiles`
+-- version. `apps_per_workspace` is the snapshot's OWN capability, so the seeded
+-- `free` row's catalogue column is not what a snapshot freezes: Free owns no
+-- App on any plan, and the writer records `0`. A NULL ceiling is the
 -- explicit legacy non-commercial state, never a finite sentinel: the CHECK
 -- ties `credits_unlimited = 1` to exactly the NULL case, and a NULL price
 -- means "not configured" while 0 is a real free price.
@@ -32,7 +35,8 @@ CREATE TABLE billing_catalog_versions (
   effective_from         TEXT    NOT NULL,
   price_cents            INTEGER CHECK (price_cents IS NULL OR price_cents >= 0),
   included_members       INTEGER NOT NULL CHECK (included_members >= 0),
-  apps_per_workspace     INTEGER CHECK (apps_per_workspace IS NULL OR apps_per_workspace > 0),
+  apps_per_workspace     INTEGER CHECK (apps_per_workspace IS NULL OR apps_per_workspace >= 0),
+  shared_bot_allowed     INTEGER NOT NULL CHECK (shared_bot_allowed IN (0, 1)),
   included_credit_micros INTEGER CHECK (included_credit_micros IS NULL OR included_credit_micros > 0),
   credits_unlimited      INTEGER NOT NULL CHECK (credits_unlimited IN (0, 1)),
   rp_per_credit          INTEGER NOT NULL CHECK (rp_per_credit > 0),

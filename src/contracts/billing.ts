@@ -157,7 +157,10 @@ export type BillingCatalogVersion = {
   /** NULL means pricing is not configured; 0 is a real free price. */
   priceCents: number | null;
   includedMembers: number;
+  /** The resolved App capability: Free is 0, NULL is genuinely uncapped. */
   appsPerWorkspace: number | null;
+  /** The shared-bot capability frozen with the terms, never a live setting. */
+  sharedBotAllowed: boolean;
   /** NULL together with `creditsUnlimited` is the legacy non-commercial state. */
   includedCreditMicros: number | null;
   creditsUnlimited: boolean;

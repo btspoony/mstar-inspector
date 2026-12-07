@@ -122,7 +122,7 @@ describe("rebuildWorkspaceBillingProjection derives the read model from owned ro
     });
   });
 
-  test("balance, included remainder and reservation come from lots and active holds only", async () => {
+  test("balance counts every unexpired lot; the included remainder excludes top-up and comp", async () => {
     const db = createMigratedTestD1();
     seedLot(db, { id: "free-1", source: "free", granted: 1_000_000, remaining: 600_000, expiresAt: null, sequence: 1 });
     seedLot(db, {
@@ -142,15 +142,21 @@ describe("rebuildWorkspaceBillingProjection derives the read model from owned ro
       sequence: 3,
     });
     seedLot(db, { id: "spent-1", source: "comp", granted: 3_000_000, remaining: 0, expiresAt: null, sequence: 4 });
+    seedLot(db, { id: "topup-1", source: "top_up", granted: 8_000_000, remaining: 8_000_000, expiresAt: null, sequence: 5 });
+    seedLot(db, { id: "comp-1", source: "comp", granted: 4_000_000, remaining: 4_000_000, expiresAt: null, sequence: 6 });
     await seedHold(db, WORKSPACE, "tok-active", 250_000, "active");
     await seedHold(db, WORKSPACE, "tok-released", 900_000, "released");
     await seedHold(db, WORKSPACE, "tok-consumed", 700_000, "consumed");
 
     const projection = await rebuildWorkspaceBillingProjection(db, WORKSPACE, NOW);
 
-    // 600_000 + 2_000_000; the expired lot, the spent lot and resolved holds are excluded.
-    expect(projection.balanceMicros).toBe(2_600_000);
-    expect(projection.includedRemainingMicros).toBe(2_000_000);
+    // Every unexpired lot counts: 600_000 + 2_000_000 + 8_000_000 + 4_000_000.
+    // The expired lot, the spent lot and resolved holds are excluded.
+    expect(projection.balanceMicros).toBe(14_600_000);
+    // The allowance is the Free and subscription grants only: 600_000 + 2_000_000.
+    // A top-up is purchased Credits and a comp is an operator gift — neither is
+    // an included allowance.
+    expect(projection.includedRemainingMicros).toBe(2_600_000);
     expect(projection.reservedMicros).toBe(250_000);
   });
 
@@ -285,15 +291,16 @@ describe("rebuildWorkspaceBillingProjection derives the read model from owned ro
   });
 });
 
-describe("projection lag cannot change an authorization decision", () => {
+describe("projection lag cannot change an RP quota decision", () => {
   test("the review-quota verdict is unchanged by a stale projection row", async () => {
     const db = createMigratedTestD1();
     await rebuildWorkspaceBillingProjection(db, WORKSPACE, NOW);
     const fresh = await readWorkspaceBillingProjection(db, WORKSPACE);
 
-    // Free's ceiling is 2000 RP. The projection is display-only: a row claiming
-    // zero balance must not add a spend refusal the entitlement path does not
-    // itself make.
+    // Free's ceiling is 2000 RP. This suite proves the RP quota path only: the
+    // projection is display-only, so a row claiming zero balance must not add an
+    // RP spend refusal the entitlement path does not itself make. Whether Credit
+    // authorization is independent of this table is Task 8's evidence.
     const verdict = await checkEntitlement({
       db: db as never,
       mode: "saas",
