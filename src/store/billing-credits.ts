@@ -427,7 +427,12 @@ function expireLotStatements(
        SELECT ?1, ?2, ?3, 'expire', ?4, ?5
         WHERE EXISTS (
           SELECT 1 FROM billing_credit_lots
-           WHERE id = ?3 AND workspace_id = ?2 AND remaining_micros = ?6)
+           WHERE id = ?3 AND workspace_id = ?2 AND remaining_micros = ?6
+             -- The SAME current-deadline fact the zeroing below requires: a
+             -- period-end correction that extended this lot between selection
+             -- and this batch leaves both writes inert, so the ledger can never
+             -- claim Credits expired while the balance stays spendable.
+             AND expires_at IS NOT NULL AND expires_at <= ?5)
           AND NOT EXISTS (SELECT 1 FROM billing_credit_entries WHERE id = ?1)`,
       entryId,
       workspaceId,

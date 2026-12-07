@@ -388,9 +388,11 @@ function inboxStatement(
 
 /**
  * The batch guard for the ordered inbox insert: a sentinel row whose NULL
- * sequence cannot commit, selected only when this application's inbox row is
- * absent — the ordering fence turned the insert into a no-op. The whole batch
- * rolls back, so no effect can commit without its receipt.
+ * sequence cannot commit, selected only when the preceding insert wrote no row
+ * (`changes()` is the insertion count of the immediately preceding statement).
+ * It proves THIS application owns the receipt — a receipt another delivery
+ * already stored is not evidence that this batch may apply effects. The whole
+ * batch rolls back, so no effect can commit without its own receipt.
  */
 function inboxGuardStatement(db: D1Like, event: BillingEventEnvelope): D1StatementLike {
   return stmt(
@@ -400,8 +402,7 @@ function inboxGuardStatement(db: D1Like, event: BillingEventEnvelope): D1Stateme
        effective_at, payload, payload_hash, outcome, received_at
      )
      SELECT ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 'applied', ?9
-      WHERE NOT EXISTS (
-        SELECT 1 FROM billing_events WHERE source = ?1 AND source_event_id = ?2)`,
+      WHERE changes() = 0`,
     event.source,
     event.sourceEventId,
     event.workspaceId,
@@ -561,17 +562,41 @@ const SUBSCRIPTION_REANNOUNCE_SQL = `
  * different-reference replacement is still allowed, which is exactly how a
  * subscription swapped at the same instant is recorded.
  *
- * `?8`/`?9` are the payment state the new period starts with. A fresh sale is
- * `current`/NULL; a deferred renewal applied while an unrecovered `past_due` is
- * still in force keeps that status and its pinned grace deadline, because a
- * period boundary does not settle a payment problem.
+ * The payment state the new period starts with is `current`/NULL for a fresh
+ * sale. `?8 = 1` derives it from the state that is live AT THE WRITE instead: a
+ * deferred renewal applied while an unrecovered `past_due` is still in force
+ * keeps that status and its pinned grace deadline, because a period boundary
+ * does not settle a payment problem — and a payment event committed after the
+ * scan's preparation must not be reverted by this upsert.
  */
 const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
   INSERT INTO workspace_subscriptions (
     workspace_id, plan_id, status, created_at, updated_at, subscription_ref,
     catalog_version_id, current_period_start, current_period_end,
     cancel_at_period_end, payment_status, grace_until, refunded_cents
-  ) VALUES (?1, ?2, 'active', ?3, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, 0)
+  )
+  SELECT ?1, ?2, 'active', ?3, ?3, ?4, ?5, ?6, ?7, 0,
+         CASE WHEN carry.carry = 1 THEN 'past_due' ELSE 'current' END,
+         CASE WHEN carry.carry = 1 THEN carry.grace_until END,
+         0
+    FROM (
+      SELECT CASE
+               WHEN ?8 = 0 THEN 0
+               WHEN s.payment_status <> 'past_due' OR s.grace_until IS NULL THEN 0
+               WHEN (SELECT e.type FROM billing_events e
+                      WHERE e.workspace_id = ?1 AND e.outcome = 'applied'
+                        AND e.type IN ('subscription.past_due', 'subscription.recovered')
+                        AND json_extract(e.payload, '$.subscriptionRef') = ?4
+                      ORDER BY e.sequence DESC LIMIT 1) = 'subscription.past_due' THEN 1
+               ELSE 0
+             END AS carry,
+             s.grace_until
+        FROM (SELECT 1) AS one
+        LEFT JOIN workspace_subscriptions s ON s.workspace_id = ?1
+    ) AS carry
+   -- The WHERE disambiguates this upsert from a join constraint after a
+   -- SELECT with a FROM clause (SQLite parser requirement).
+   WHERE 1
   ON CONFLICT (workspace_id) DO UPDATE SET
     updated_at = excluded.updated_at,
     plan_id = excluded.plan_id,
@@ -626,7 +651,7 @@ const AUDIT_INSERT_SQL = `
 async function subscriptionTransitionStatements(
   db: D1Like,
   event: BillingEventEnvelope,
-  input: { actorLogin?: string; carryPayment?: { status: "past_due"; graceUntil: string | null } },
+  input: { actorLogin?: string; carryPaymentAtWrite?: boolean },
   now: Date,
   nowIso: string,
 ): Promise<D1StatementLike[] | "deferred" | "ignored_stale"> {
@@ -705,7 +730,6 @@ async function subscriptionTransitionStatements(
         subscription.subscription_ref !== null &&
         subscription.subscription_ref !== subscriptionRef;
 
-      const carry = input.carryPayment;
       statements.push(
         stmt(
           db,
@@ -717,8 +741,7 @@ async function subscriptionTransitionStatements(
           snapshot.id,
           periodStart,
           periodEnd,
-          carry === undefined ? "current" : carry.status,
-          carry === undefined ? null : carry.graceUntil,
+          input.carryPaymentAtWrite === true ? 1 : 0,
         ),
       );
       if (replacement) {
@@ -839,6 +862,26 @@ async function subscriptionTransitionStatements(
       // a superseded cumulative, not a state this event can reach.
       if (kind === "full" && cumulativeAmountCents < refundedBefore) return "ignored_stale";
 
+      // The period check above is a preparation read. A renewal — including
+      // one a deferred activation lands without a new inbox sequence — or a
+      // smaller refund can commit between that read and this batch, and the
+      // arithmetic below was derived from exactly these three facts. This
+      // statement runs FIRST in the batch, so a changed period, subscription
+      // or cumulative predecessor aborts everything instead of applying the
+      // refund to a successor period or from a stale delta.
+      statements.push(
+        ledgerFence(db, {
+          id: `refund-precedent:${refundId}`,
+          workspaceId: event.workspaceId,
+          nowIso,
+          conditionSql: `NOT EXISTS (
+              SELECT 1 FROM workspace_subscriptions
+               WHERE workspace_id = ?1 AND subscription_ref = ?2
+                 AND current_period_start = ?3 AND refunded_cents = ?4)`,
+          binds: [event.workspaceId, activeRef, periodStart, refundedBefore],
+        }),
+      );
+
       if (kind === "full") {
         statements.push(
           stmt(
@@ -929,20 +972,25 @@ async function subscriptionTransitionStatements(
           nowIso,
           activeRef,
         ),
-        // The cumulative and its revocation are ONE write-time fact. If a
-        // review debit moved a chosen lot after the allocation read, the
-        // guarded pair matched nothing; this fence then aborts the batch, so
-        // the refund stays retryable instead of advancing the cumulative with
-        // no Credits revoked. `instr` keeps a refundId with wildcard
-        // characters from widening the recount.
+        // The cumulative and its revocation are ONE write-time fact. The
+        // balances the allocation was computed from are re-read here, so a
+        // review debit or an expiry that moved a chosen lot after the read
+        // aborts the batch and the refund stays retryable. Comparing balances
+        // (not ledger rows) also keeps a historical revocation from standing in
+        // for this application's own write.
         ledgerFence(db, {
           id: `refund-fence:${refundId}`,
           workspaceId: event.workspaceId,
           nowIso,
           conditionSql: `(SELECT refunded_cents FROM workspace_subscriptions WHERE workspace_id = ?1) <> ?2
-            OR ?3 <> (SELECT COALESCE(-SUM(amount_micros), 0) FROM billing_credit_entries
-                       WHERE workspace_id = ?1 AND kind = 'revoke' AND instr(id, ?4) = 1)`,
-          binds: [event.workspaceId, cumulativeAmountCents, expectedRevoke, `revoke:${refundId}:`],
+            OR ?3 <> (SELECT COALESCE(SUM(remaining_micros), 0) FROM billing_credit_lots
+                       WHERE workspace_id = ?1 AND source = 'subscription' AND source_ref = ?4)`,
+          binds: [
+            event.workspaceId,
+            cumulativeAmountCents,
+            unusedMicros - expectedRevoke,
+            activeRef,
+          ],
         }),
       );
       break;
@@ -1405,36 +1453,16 @@ export async function applyDueBillingEvents(
     }
 
     const event = parsed.event;
-    // An unrecovered `past_due` is still in force when the period begins, so
-    // the applied renewal must keep that payment state and its pinned grace
-    // instead of declaring the tenant current. The LATEST payment-state event
-    // for this subscription decides, whether it arrived before or after the
-    // deferral was scheduled: a tenant who went past due first and was renewed
-    // ahead of time is still past due.
-    const latestPayment = await db
-      .prepare(
-        `SELECT type FROM billing_events
-          WHERE workspace_id = ?1 AND outcome = 'applied'
-            AND type IN ('subscription.past_due', 'subscription.recovered')
-            AND json_extract(payload, '$.subscriptionRef') = ?2
-          ORDER BY sequence DESC LIMIT 1`,
-      )
-      .bind(event.workspaceId, row.subscription_ref ?? "")
-      .first<{ type: string }>();
-    let carryPayment: { status: "past_due"; graceUntil: string | null } | undefined;
-    if (latestPayment?.type === "subscription.past_due") {
-      const stored = await readSubscription(db, event.workspaceId);
-      if (stored !== null && stored.payment_status === "past_due") {
-        carryPayment = { status: "past_due", graceUntil: stored.grace_until };
-      }
-    }
-
+    // The payment state this activation carries is derived INSIDE its write
+    // batch (`carryPaymentAtWrite`), so a `past_due` or `recovered` committed
+    // after this scan's reads can neither be reverted nor reinstated by a
+    // renewal prepared from stale evidence.
     let transition: D1StatementLike[] | "deferred" | "ignored_stale";
     try {
       transition = await subscriptionTransitionStatements(
         db,
         event,
-        carryPayment === undefined ? {} : { carryPayment },
+        { carryPaymentAtWrite: true },
         now,
         nowIso,
       );

@@ -9,7 +9,7 @@ import {
   type BillingEventOutcome,
 } from "../../src/store/billing-events";
 import { setWorkspacePlan } from "../../src/admin/workspaces";
-import { creditDebitStatements, readCreditBalance } from "../../src/store/billing-credits";
+import { creditDebitStatements, expireCreditLots, readCreditBalance } from "../../src/store/billing-credits";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import {
   readWorkspaceBillingProjection,
@@ -2237,5 +2237,228 @@ describe("a period-end correction moves the included lot with it", () => {
     await applyOn(database, started({ sourceEventId: "evt-shorten", sequence: 3, periodEnd: PERIOD_END }));
     expect(facts.subscription()?.current_period_end).toBe(PERIOD_END);
     expect((await readCreditBalance(database, WORKSPACE, afterOriginalEnd)).availableMicros).toBe(0);
+  });
+});
+
+/**
+ * A D1 face whose marked read first awaits `before` — the competing write that
+ * lands between two of the caller's preparation reads.
+ */
+function raceBeforeRead(database: TestD1, marker: string, before: () => Promise<void>): D1Like {
+  return {
+    prepare(query: string): D1StatementLike {
+      const statement = database.prepare(query);
+      if (!query.includes(marker)) return statement;
+      const raced = before();
+      const await_ = <T>(run: () => Promise<T>): Promise<T> => raced.then(run);
+      const wrap = (bound: D1StatementLike): D1StatementLike => ({
+        bind: (...values: unknown[]): D1StatementLike => wrap(bound.bind(...values)),
+        first: <T,>() => await_(() => bound.first<T>()),
+        all: <T,>() => await_(() => bound.all<T>()),
+        run: <T,>() => await_(() => bound.run<T>()),
+      });
+      return wrap(statement);
+    },
+    batch: (statements: D1StatementLike[]) => database.batch(statements),
+  };
+}
+
+describe("a refund is decided from the period and predecessor it validated", () => {
+  test("a smaller refund committed between the two reads aborts the stale allocation", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+
+    // The cumulative and the period are read first; the smaller refund lands
+    // before the lot read, so the prepared delta and allowance disagree.
+    const racing = raceBeforeRead(
+      database,
+      "SELECT id, remaining_micros FROM billing_credit_lots",
+      () =>
+        applyOn(
+          database,
+          refund({ sourceEventId: "ref-small", sequence: 2, kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }),
+        ).then(() => undefined),
+    );
+    const bigger = refund({
+      sourceEventId: "ref-big",
+      sequence: 3,
+      kind: "partial",
+      amountCents: 1000,
+      cumulativeAmountCents: 1000,
+    });
+    await expect(applyOn(racing, bigger)).rejects.toThrow(
+      /NOT NULL constraint failed: billing_credit_entries\.amount_micros/,
+    );
+
+    // Only the smaller refund's effect survived the rollback.
+    expect(facts.subscription()?.refunded_cents).toBe(500);
+    expect(facts.inbox().map((row) => row.source_event_id)).toEqual(["evt-1", "ref-small"]);
+
+    // The retry derives delta and allowance from the balance that is there.
+    expect(await applyOn(database, bigger)).toEqual({
+      kind: "applied",
+      sequence: 3,
+      type: "subscription.refunded",
+    });
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    expect(
+      facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${AT}`)?.remaining_micros,
+    ).toBe(500_000_000);
+  });
+
+  test("a deferred renewal that activates first protects the successor period", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    // The refund prepared against period A; the scheduled activation lands
+    // before its batch without adding an inbox sequence.
+    const racing = raceBeforeBatch(database, () => applyDueBillingEvents(database, new Date(PERIOD_END)));
+    await expect(applyOn(racing, refund({ sequence: 3 }))).rejects.toThrow(
+      /NOT NULL constraint failed: billing_credit_entries\.amount_micros/,
+    );
+
+    expect(facts.subscription()).toMatchObject({
+      subscription_ref: "sub-1",
+      current_period_start: PERIOD_END,
+      status: "active",
+      refunded_cents: 0,
+    });
+    expect(
+      facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)?.remaining_micros,
+    ).toBe(INCLUDED_MICROS);
+
+    // Retried, the refund names a period that is no longer live.
+    expect(await applyOn(database, refund({ sequence: 4 }))).toEqual({ kind: "ignored_stale", sequence: 4 });
+    expect(facts.subscription()).toMatchObject({ status: "active", refunded_cents: 0 });
+  });
+});
+
+describe("the receipt guard proves this batch owns the insert", () => {
+  test("an overlapping same-identity delivery cannot apply its own payload", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+
+    const winner = started({ sourceEventId: "evt-overlap", sequence: 2, periodEnd: NEXT_END });
+    const racing = raceBeforeBatch(database, () => applyOn(database, winner));
+    const loser = started({
+      sourceEventId: "evt-overlap",
+      sequence: 2,
+      periodEnd: "2027-01-20T00:00:00.000Z",
+    });
+
+    expect(await applyOn(racing, loser)).toEqual({ kind: "conflict" });
+
+    // The winner's receipt and its effect stand; the loser wrote nothing.
+    expect(facts.subscription()?.current_period_end).toBe(NEXT_END);
+    const rows = database.raw
+      .query<{ payload: string }, []>(`SELECT payload FROM billing_events WHERE source_event_id = 'evt-overlap'`)
+      .all();
+    expect(rows).toHaveLength(1);
+    expect((JSON.parse(rows[0]!.payload) as { periodEnd: string }).periodEnd).toBe(NEXT_END);
+  });
+});
+
+describe("an eligible renewal carries the payment state at its write", () => {
+  test("a past_due committed after the scan's reads is preserved", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    const racing = raceBeforeBatch(database, () =>
+      applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 3 })),
+    );
+    expect(await applyDueBillingEvents(racing, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+
+    // The period advanced, the payment problem did not.
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      payment_status: "past_due",
+      grace_until: "2026-12-08T00:00:00.000Z",
+    });
+  });
+
+  test("a recovery committed after the scan's reads is preserved too", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 3 }));
+
+    const racing = raceBeforeBatch(database, () =>
+      applyOn(database, lifecycle("subscription.recovered", { sourceEventId: "evt-rec", sequence: 4 })),
+    );
+    await applyDueBillingEvents(racing, new Date(PERIOD_END));
+
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      payment_status: "current",
+      grace_until: null,
+    });
+  });
+});
+
+describe("an expiry sweep shares one current-deadline fact", () => {
+  test("an extension that wins the race leaves no expiry entry, and later expires once", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    const SOON = "2026-12-06T00:00:00.000Z";
+    await applyOn(database, started({ periodEnd: SOON }));
+    const lotId = `subscription:${WORKSPACE}:sub-1:${AT}`;
+
+    const racing = raceBeforeBatch(database, () =>
+      applyOn(database, started({ sourceEventId: "evt-extend", sequence: 2, periodEnd: NEXT_END })),
+    );
+    expect(await expireCreditLots(racing, new Date("2026-12-06T01:00:00.000Z"))).toBe(0);
+
+    // Neither half of the expiry pair applied: no ledger claim, intact balance.
+    expect(facts.entries().filter((entry) => entry.kind === "expire")).toEqual([]);
+    expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(INCLUDED_MICROS);
+
+    // Past the corrected end both halves apply together, exactly once.
+    expect(await expireCreditLots(database, new Date(NEXT_END))).toBe(1);
+    expect(facts.entries().filter((entry) => entry.kind === "expire")).toEqual([
+      { id: `expire:${lotId}`, lot_id: lotId, kind: "expire", amount_micros: -INCLUDED_MICROS },
+    ]);
+    expect(facts.lots().find((lot) => lot.id === lotId)?.remaining_micros).toBe(0);
+    expect(await expireCreditLots(database, new Date(NEXT_END))).toBe(0);
   });
 });

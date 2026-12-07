@@ -121,8 +121,9 @@ function seedHold(
     .prepare(
       `INSERT INTO billing_credit_holds (
          execution_token, workspace_id, amount_micros, status, catalog_version_id,
-         review_id, created_at, expires_at, resolved_at
-       ) VALUES (?, ?, ?, ?, 'cat-hold', NULL, ?, ?, ?)`,
+         review_id, quota_profile_id, level, source, multiplier,
+         created_at, expires_at, resolved_at
+       ) VALUES (?, ?, ?, ?, 'cat-hold', NULL, 'quota-v1', 'quick', 'shared', 1, ?, ?, ?)`,
     )
     .run(
       input.executionToken,
