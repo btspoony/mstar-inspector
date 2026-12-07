@@ -5,7 +5,7 @@ import { defaultSweepLog, runSweep } from "./sweep";
 import { reconcileReviewLifecycle } from "./lifecycle-reconcile";
 import { reconcileReviewChecks } from "./check-reconcile";
 import { reconcileReviewRoute } from "../pipeline/route-reconcile";
-import { applyDueBillingEvents } from "../store/billing-events";
+import { applyDueBillingEvents, BILLING_DUE_ROW_CAP } from "../store/billing-events";
 import { redactSecrets } from "../pipeline/redact";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import { IDEMPOTENCY_SECONDS } from "../contracts/idem";
@@ -1082,33 +1082,30 @@ const saasApp = new Hono<{ Bindings: Env }>()
 export const CHECK_RECOVERY_CRON = "* * * * *";
 
 /**
- * Passes one billing reconciliation gives each cron tick. Each pass applies
- * everything currently due, so a capped run drains a backlog over a few ticks
- * instead of holding the invocation past its budget.
- */
-const BILLING_DUE_MAX_PASSES = 5;
-
-/**
  * Apply the deferred billing events that have come due. SaaS only: a
  * self-hosted deployment has no billing inbox, and the free workspace never
- * needs one. A failure is logged and swallowed — the deferred rows keep their
- * `applied_at` unset, so the next tick retries them.
+ * needs one.
+ *
+ * ONE scan per tick, capped at `BILLING_DUE_ROW_CAP` rows: a backlog drains
+ * across ticks, and a row whose application keeps failing is retried on a
+ * later tick rather than being re-scanned in the same invocation. A failure is
+ * logged and swallowed — the rows keep their `applied_at` unset.
  */
 async function reconcileDueBillingEvents(db: D1Database): Promise<void> {
-  for (let pass = 0; pass < BILLING_DUE_MAX_PASSES; pass++) {
-    const result = await applyDueBillingEvents(db);
-    if (result.examined === 0) return;
-    defaultSweepLog.info?.(
-      { event: "ops_billing_due_reconcile", ...result },
-      "deferred billing events reconciled",
+  const result = await applyDueBillingEvents(db, new Date(), BILLING_DUE_ROW_CAP);
+  if (result.examined === 0) return;
+  if (result.examined === BILLING_DUE_ROW_CAP) {
+    defaultSweepLog.warn(
+      {
+        event: "ops_billing_due_reconcile_capped",
+        detail: `row cap ${BILLING_DUE_ROW_CAP} reached — the next tick continues`,
+      },
+      "deferred billing events remain due past the row cap",
     );
   }
-  defaultSweepLog.warn(
-    {
-      event: "ops_billing_due_reconcile_capped",
-      detail: `pass cap ${BILLING_DUE_MAX_PASSES} reached — the next tick continues`,
-    },
-    "deferred billing events remain due past the pass cap",
+  defaultSweepLog.info?.(
+    { event: "ops_billing_due_reconcile", ...result },
+    "deferred billing events reconciled",
   );
 }
 

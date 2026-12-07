@@ -962,6 +962,14 @@ function deferStatement(db: D1Like, event: BillingEventEnvelope, dueAt: string):
   );
 }
 
+/**
+ * How many deferred rows one scan may take. A tick applies at most this many
+ * and leaves the rest pending, so a large backlog drains across ticks instead
+ * of holding one invocation past its budget — and a row whose application
+ * keeps failing is retried on a later tick, not in the same call.
+ */
+export const BILLING_DUE_ROW_CAP = 100;
+
 export type ApplyDueBillingEventsResult = {
   /** Deferred events the scan examined. */
   examined: number;
@@ -1029,6 +1037,7 @@ const SUPERSEDED_SQL = `
 export async function applyDueBillingEvents(
   db: D1Like,
   now: Date = new Date(),
+  limit: number = BILLING_DUE_ROW_CAP,
 ): Promise<ApplyDueBillingEventsResult> {
   const nowIso = now.toISOString();
   const due = await db
@@ -1038,9 +1047,10 @@ export async function applyDueBillingEvents(
          FROM billing_deferred_events d
          JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
         WHERE d.applied_at IS NULL AND d.superseded_at IS NULL AND d.due_at <= ?1
-        ORDER BY d.due_at, d.source, d.source_event_id`,
+        ORDER BY d.due_at, d.source, d.source_event_id
+        LIMIT ?2`,
     )
-    .bind(nowIso)
+    .bind(nowIso, limit)
     .all<{
       source: string;
       source_event_id: string;

@@ -4,10 +4,14 @@ import "../helpers/cloudflare-workers-mock";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { applyBillingEvent } from "../../src/store/billing-events";
 import { defaultSweepLog } from "../../src/worker/sweep";
+import { defaultReconcileLog } from "../../src/worker/lifecycle-reconcile";
 
 const NOOP_CONTROLLER = {} as ScheduledController;
 const NOOP_CTX = {} as ExecutionContext;
+const WORKSPACE = "default";
+const DAY_MS = 86_400_000;
 
 function envFor(db: unknown, mode: "saas" | "self-hosted"): Env {
   return {
@@ -18,58 +22,242 @@ function envFor(db: unknown, mode: "saas" | "self-hosted"): Env {
   } as unknown as Env;
 }
 
-/**
- * A DB proxy recording every statement that names the deferred billing table —
- * the one read the reconciliation pass is.
- */
-function spyingDb(db: TestD1, failDueRead = false): { db: TestD1; dueReads: () => number } {
-  let dueReads = 0;
-  const spy = {
-    prepare(query: string) {
-      if (query.includes("billing_deferred_events")) {
-        dueReads += 1;
-        if (failDueRead) throw new Error("d1 down on billing");
-      }
-      return db.prepare(query);
+/** One canonical event delivered at `now`, exactly as the inbox receives it. */
+async function deliver(
+  db: TestD1,
+  event: {
+    sourceEventId: string;
+    sequence: number;
+    type: string;
+    effectiveAt: string;
+    payload: Record<string, unknown>;
+    source?: "gateway" | "system";
+  },
+  now: Date,
+): Promise<void> {
+  const outcome = await applyBillingEvent(
+    db,
+    {
+      event: {
+        version: 1,
+        source: event.source ?? "gateway",
+        sourceEventId: event.sourceEventId,
+        workspaceId: WORKSPACE,
+        sequence: event.sequence,
+        type: event.type,
+        occurredAt: event.effectiveAt,
+        effectiveAt: event.effectiveAt,
+        payload: event.payload,
+      },
     },
-    batch: (statements: never[]) => db.batch(statements),
-  } as unknown as TestD1;
-  return { db: spy, dueReads: () => dueReads };
+    now,
+  );
+  if (!("kind" in outcome) || (outcome.kind !== "applied" && outcome.kind !== "deferred")) {
+    throw new Error(`fixture event ${event.sourceEventId} did not land: ${JSON.stringify(outcome)}`);
+  }
+}
+
+function subscription(db: TestD1): { status: string; current_period_start: string | null } | null {
+  return (
+    db.raw
+      .query("SELECT status, current_period_start FROM workspace_subscriptions WHERE workspace_id = ?")
+      .get(WORKSPACE) as { status: string; current_period_start: string | null } | null
+  );
+}
+
+function pendingDeferred(db: TestD1): number {
+  return (
+    db.raw
+      .query(
+        "SELECT COUNT(*) AS n FROM billing_deferred_events WHERE applied_at IS NULL AND superseded_at IS NULL",
+      )
+      .get() as { n: number }
+  ).n;
+}
+
+function processedDeferred(db: TestD1): number {
+  return (
+    db.raw
+      .query("SELECT COUNT(*) AS n FROM billing_deferred_events WHERE superseded_at IS NOT NULL")
+      .get() as { n: number }
+  ).n;
+}
+
+/** Deliver one renewal for a period that begins at `periodStart`. */
+async function deliverRenewal(
+  db: TestD1,
+  index: number,
+  periodStart: string,
+  now: Date,
+): Promise<void> {
+  await deliver(
+    db,
+    {
+      sourceEventId: `evt-renew-${index}`,
+      sequence: index + 2,
+      type: "subscription.renewed",
+      effectiveAt: periodStart,
+      payload: {
+        subscriptionRef: "sub-1",
+        planId: "pro",
+        periodStart,
+        periodEnd: new Date(Date.parse(periodStart) + 30 * DAY_MS).toISOString(),
+      },
+    },
+    now,
+  );
+}
+
+/** A DB whose only failing statement is the deferred-billing scan. */
+function withBillingFault(db: TestD1): TestD1 {
+  return new Proxy(db, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (query: string) => {
+          if (query.includes("billing_deferred_events")) throw new Error("d1 down on billing");
+          return target.prepare(query);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as TestD1;
+}
+
+/** A tenant on Pro, with one future renewal already recorded as deferred. */
+async function tenantWithDeferredRenewal(): Promise<{ db: TestD1; periodStart: string }> {
+  const db = createMigratedTestD1();
+  const now = new Date();
+  const startedAt = new Date(now.getTime() - 600_000).toISOString();
+  await deliver(
+    db,
+    {
+      sourceEventId: "evt-start",
+      sequence: 1,
+      type: "subscription.started",
+      effectiveAt: startedAt,
+      payload: {
+        subscriptionRef: "sub-1",
+        planId: "pro",
+        periodStart: startedAt,
+        periodEnd: new Date(Date.parse(startedAt) + 30 * DAY_MS).toISOString(),
+      },
+    },
+    new Date(now.getTime() - 600_000),
+  );
+  const periodStart = new Date(now.getTime() - 200_000).toISOString();
+  // Delivered before its period begins, so the inbox defers it.
+  await deliverRenewal(db, 0, periodStart, new Date(now.getTime() - 400_000));
+  expect(subscription(db)?.current_period_start).toBe(startedAt);
+  expect(pendingDeferred(db)).toBe(1);
+  return { db, periodStart };
 }
 
 describe("scheduled due-event reconciliation", () => {
-  test("a SaaS deployment scans the deferred billing inbox", async () => {
-    const spy = spyingDb(createMigratedTestD1());
-    await worker.scheduled(NOOP_CONTROLLER, envFor(spy.db, "saas"), NOOP_CTX);
-    expect(spy.dueReads()).toBeGreaterThan(0);
+  test("a SaaS tick applies a deferred renewal whose period has begun", async () => {
+    const { db, periodStart } = await tenantWithDeferredRenewal();
+
+    await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
+
+    expect(subscription(db)).toMatchObject({ status: "active", current_period_start: periodStart });
+    expect(pendingDeferred(db)).toBe(0);
+    expect(
+      db.raw
+        .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = ?")
+        .get(`subscription:sub-1:${periodStart}`),
+    ).not.toBeNull();
   });
 
-  test("a self-hosted deployment never touches the billing inbox", async () => {
-    const spy = spyingDb(createMigratedTestD1());
-    await worker.scheduled(NOOP_CONTROLLER, envFor(spy.db, "self-hosted"), NOOP_CTX);
-    expect(spy.dueReads()).toBe(0);
+  test("a self-hosted tick leaves the deferred renewal pending and the period unchanged", async () => {
+    const { db } = await tenantWithDeferredRenewal();
+    const before = subscription(db);
+
+    await worker.scheduled(NOOP_CONTROLLER, envFor(db, "self-hosted"), NOOP_CTX);
+
+    expect(subscription(db)).toEqual(before);
+    expect(pendingDeferred(db)).toBe(1);
   });
 
-  test("a failing reconciliation logs once and leaves the rest of the tick intact", async () => {
-    const spy = spyingDb(createMigratedTestD1(), true);
-    const warnCalls: Array<{ fields: Record<string, unknown> }> = [];
+  test("a backlog above the row cap leaves the remainder pending for the next tick", async () => {
+    const db = createMigratedTestD1();
+    const now = new Date();
+    const startedAt = new Date(now.getTime() - 10 * DAY_MS).toISOString();
+    await deliver(
+      db,
+      {
+        sourceEventId: "evt-start",
+        sequence: 1,
+        type: "subscription.started",
+        effectiveAt: startedAt,
+        payload: {
+          subscriptionRef: "sub-1",
+          planId: "pro",
+          periodStart: startedAt,
+          periodEnd: new Date(Date.parse(startedAt) + 30 * DAY_MS).toISOString(),
+        },
+      },
+      new Date(now.getTime() - 10 * DAY_MS),
+    );
+    const deliveries = new Date(now.getTime() - 5 * DAY_MS);
+    for (let index = 0; index < 105; index++) {
+      const periodStart = new Date(now.getTime() - 4 * DAY_MS + index * 60_000).toISOString();
+      await deliverRenewal(db, index, periodStart, deliveries);
+    }
+    expect(pendingDeferred(db)).toBe(105);
+    // A later applied expiry supersedes every pending renewal: cheap, real work
+    // that still exercises the scan and the cap.
+    await deliver(
+      db,
+      {
+        sourceEventId: "evt-expired",
+        sequence: 200,
+        type: "subscription.expired",
+        effectiveAt: new Date(now.getTime() - 1 * DAY_MS).toISOString(),
+        payload: { subscriptionRef: "sub-1" },
+        source: "system",
+      },
+      new Date(now.getTime() - 1 * DAY_MS),
+    );
+
+    const warnEvents: string[] = [];
     const originalWarn = defaultSweepLog.warn;
-    defaultSweepLog.warn = (fields) => void warnCalls.push({ fields: fields as Record<string, unknown> });
+    defaultSweepLog.warn = (fields) =>
+      void warnEvents.push(typeof fields.event === "string" ? fields.event : "");
     try {
-      await expect(
-        worker.scheduled(NOOP_CONTROLLER, envFor(spy.db, "saas"), NOOP_CTX),
-      ).resolves.toBeUndefined();
+      await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
     } finally {
       defaultSweepLog.warn = originalWarn;
     }
-    const failure = warnCalls.find((call) => call.fields.event === "ops_billing_due_reconcile_failed");
-    expect(failure?.fields.detail).toContain("d1 down on billing");
+    expect(processedDeferred(db)).toBe(100);
+    expect(pendingDeferred(db)).toBe(5);
+    expect(warnEvents).toContain("ops_billing_due_reconcile_capped");
+
+    await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
+    expect(processedDeferred(db)).toBe(105);
+    expect(pendingDeferred(db)).toBe(0);
   });
 
-  test("the reconciliation stops early when nothing is due", async () => {
-    const spy = spyingDb(createMigratedTestD1());
-    await worker.scheduled(NOOP_CONTROLLER, envFor(spy.db, "saas"), NOOP_CTX);
-    // One scan, no repeats: the pass returns as soon as the inbox is empty.
-    expect(spy.dueReads()).toBe(1);
+  test("a billing failure is logged and the sibling cron lanes still run", async () => {
+    const { db } = await tenantWithDeferredRenewal();
+    const warnEvents: string[] = [];
+    const infoEvents: string[] = [];
+    const eventOf = (fields: Record<string, unknown>): string =>
+      typeof fields.event === "string" ? fields.event : "";
+    const originalWarn = defaultSweepLog.warn;
+    const originalLifecycleInfo = defaultReconcileLog.info;
+    defaultSweepLog.warn = (fields) => void warnEvents.push(eventOf({ ...fields }));
+    defaultReconcileLog.info = (fields) => void infoEvents.push(eventOf({ ...fields }));
+    try {
+      await worker.scheduled(NOOP_CONTROLLER, envFor(withBillingFault(db), "saas"), NOOP_CTX);
+    } finally {
+      defaultSweepLog.warn = originalWarn;
+      defaultReconcileLog.info = originalLifecycleInfo;
+    }
+
+    expect(warnEvents).toContain("ops_billing_due_reconcile_failed");
+    // The lifecycle lane is the tick's next step: its completion proves the
+    // billing fault did not abort the invocation.
+    expect(infoEvents).toContain("ops_lifecycle_reconcile");
+    expect(pendingDeferred(db)).toBe(1);
   });
 });

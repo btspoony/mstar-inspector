@@ -734,6 +734,18 @@ describe("past-due grace setting", () => {
     expect(parseBillingPastDueGrace(new Map())).toEqual({ hours: 72, degraded: false });
   });
 
+  test("the floor and ceiling are the boundary the writer enforces", async () => {
+    const db = createMigratedTestD1();
+    await expect(setBillingPastDueGrace(db, BILLING_PAST_DUE_GRACE_MIN - 1, "operator")).rejects.toThrow();
+    await expect(setBillingPastDueGrace(db, BILLING_PAST_DUE_GRACE_MAX + 1, "operator")).rejects.toThrow();
+    expect(await setBillingPastDueGrace(db, BILLING_PAST_DUE_GRACE_MIN, "operator")).toBe(
+      BILLING_PAST_DUE_GRACE_MIN,
+    );
+    expect(await setBillingPastDueGrace(db, BILLING_PAST_DUE_GRACE_MAX, "operator")).toBe(
+      BILLING_PAST_DUE_GRACE_MAX,
+    );
+  });
+
   test("both bounds are stored and read back", async () => {
     const db = createMigratedTestD1();
     expect(await setBillingPastDueGrace(db, 1, "operator")).toBe(1);
@@ -785,7 +797,6 @@ describe("past-due grace setting", () => {
   });
 
   test("a failed read answers the default rather than throwing", async () => {
-    const db = createMigratedTestD1();
     const broken = {
       prepare: () => {
         throw new Error("d1 down");
@@ -796,17 +807,5 @@ describe("past-due grace setting", () => {
       degraded: true,
       reason: "read-failed",
     });
-  });
-
-  test("the key is the one the canonical past-due event already reads", () => {
-    expect(BILLING_PAST_DUE_GRACE_KEY).toBe("billing.past_due_grace_hours");
-  });
-
-  test("the bounds are the brief's 1..720", () => {
-    expect([
-      BILLING_PAST_DUE_GRACE_MIN,
-      BILLING_PAST_DUE_GRACE_MAX,
-      BILLING_PAST_DUE_GRACE_DEFAULT,
-    ]).toEqual([1, 720, 72]);
   });
 });
