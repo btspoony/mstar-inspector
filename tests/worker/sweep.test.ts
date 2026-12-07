@@ -14,6 +14,7 @@ import {
   runSweep,
   type SweepAlertFields,
   type SweepCommentClaimFields,
+  type SweepCreditFields,
   type SweepDeps,
   type SweepInviteLapseFields,
   type SweepInflightFields,
@@ -97,6 +98,7 @@ type WarnCall = {
     | SweepCommentClaimFields
     | SweepMaintenanceReplayFields
     | SweepInflightFields
+    | SweepCreditFields
     | CommentClaimSettingsLogFields;
   msg?: string;
 };
@@ -412,10 +414,11 @@ describe("runSweep", () => {
     };
     const { log, calls } = captureLog();
     const result = await runSweep(db, { log });
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
     expect(calls[0]!.fields).toEqual({ event: "retention_swept", deleted: 3 });
     expect(calls[1]!.fields).toEqual({ event: "pull_request_retention_swept", deleted: 3 });
     expect(calls[2]!.fields).toEqual({ event: "inflight_pruned", deleted: 3 });
+    expect(calls[3]!.fields).toEqual({ event: "credit_holds_released", released: 3 });
     expect(result).toEqual({
       failures24h: 0,
       thresholdBreached: false,

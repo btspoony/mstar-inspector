@@ -13,6 +13,7 @@ import { expireLapsedInvites } from "../dashboard/invite-store";
 import { getMaintenanceMode, getSweepSettings, maintenanceClosed, reviewRunState } from "../dashboard/runtime-config-store";
 import { retryMaintenanceReplay } from "../admin/maintenance-replay";
 import { pruneExpiredInflight } from "../store/inflight-store";
+import { expireCreditLots, releaseExpiredCreditHolds } from "../store/billing-credits";
 import {
   MAINTENANCE_DEFERRED_STAGE,
   PAGING_EXCLUDED_STAGES,
@@ -173,6 +174,17 @@ export type SweepInflightFields =
   | { event: "inflight_prune_failed"; detail: string };
 
 /**
+ * Credit-lot expiry and stale-hold release (billing schema 0142). Both are
+ * balance-shaped janitors: a quiet run logs nothing, and either failure is a
+ * warn that leaves the lane for the next tick instead of failing the sweep.
+ */
+export type SweepCreditFields =
+  | { event: "credit_lots_expired"; expired: number }
+  | { event: "credit_lots_expire_failed"; detail: string }
+  | { event: "credit_holds_released"; released: number }
+  | { event: "credit_holds_release_failed"; detail: string };
+
+/**
  * The sweep only ever warns: a quiet system logs nothing. A warn-only view
  * of the consumer log channel — the `msg` parameter type is derived from
  * `ConsumerLog["warn"]` so the call shape cannot drift; the field union is
@@ -191,6 +203,7 @@ export type SweepLog = {
       | SweepCommentClaimFields
       | SweepMaintenanceReplayFields
       | SweepInflightFields
+      | SweepCreditFields
       | CommentClaimSettingsLogFields,
     msg?: Parameters<ConsumerLog["warn"]>[1],
   ) => void;
@@ -397,6 +410,32 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
     log.warn(
       { event: "inflight_prune_failed", detail: warnDetail(error, deps.alertUrl) },
       "review_inflight purge failed — continuing",
+    );
+  }
+  // One instant for both Credit lanes, so the expiry comparison and the hold
+  // release agree on "now". Each is warn-only and capped: a batch that cannot
+  // finish leaves the rest for the next tick instead of failing the sweep.
+  const creditNow = new Date();
+  try {
+    const expired = await expireCreditLots(db, creditNow);
+    if (expired > 0) {
+      log.warn({ event: "credit_lots_expired", expired }, "billing Credit lot expiry sweep");
+    }
+  } catch (error) {
+    log.warn(
+      { event: "credit_lots_expire_failed", detail: warnDetail(error, deps.alertUrl) },
+      "billing Credit lot expiry sweep failed — continuing",
+    );
+  }
+  try {
+    const released = await releaseExpiredCreditHolds(db, creditNow);
+    if (released > 0) {
+      log.warn({ event: "credit_holds_released", released }, "billing stale Credit hold release");
+    }
+  } catch (error) {
+    log.warn(
+      { event: "credit_holds_release_failed", detail: warnDetail(error, deps.alertUrl) },
+      "billing stale Credit hold release failed — continuing",
     );
   }
   if (deps.queue !== undefined) {
