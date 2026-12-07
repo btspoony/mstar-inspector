@@ -121,16 +121,25 @@ END;
 -- and scheduled here, so it is applied once its period actually starts instead
 -- of being dropped as stale. The primary key is the inbox identity (the event
 -- itself), which makes a repeated early delivery schedule nothing new, and a
--- single row can be applied once: `applied_at` moves from NULL to an instant
--- and is never cleared. `due_at` is the period start the event named.
+-- single row resolves once: `applied_at` or `superseded_at` moves from NULL to
+-- an instant and neither is ever cleared.
+--
+-- `superseded_at` is the other exit. A deferral describes a period that has not
+-- begun, so anything applied later that changes what the tenant's entitlement
+-- IS — a cancellation, an operator override, a refund, an expiry, the
+-- retirement of the workspace — makes that future period moot. The scanner
+-- marks such a row superseded instead of activating a period the tenant has
+-- already moved past.
 CREATE TABLE billing_deferred_events (
   source          TEXT    NOT NULL,
   source_event_id TEXT    NOT NULL,
   workspace_id    TEXT    NOT NULL REFERENCES workspaces(id),
   due_at          TEXT    NOT NULL,
   applied_at      TEXT,
+  superseded_at   TEXT,
   PRIMARY KEY (source, source_event_id),
-  FOREIGN KEY (source, source_event_id) REFERENCES billing_events(source, source_event_id)
+  FOREIGN KEY (source, source_event_id) REFERENCES billing_events(source, source_event_id),
+  CHECK (applied_at IS NULL OR superseded_at IS NULL)
 );
 
 -- The due scan reads due rows only, oldest first.

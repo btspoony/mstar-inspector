@@ -5,6 +5,7 @@ import {
   applyOperatorCreditGrant,
   applyDueBillingEvents,
   applyOperatorPlanOverride,
+  workspaceRetirementBillingStatements,
   type BillingEventOutcome,
 } from "../../src/store/billing-events";
 import { setWorkspacePlan } from "../../src/admin/workspaces";
@@ -788,6 +789,7 @@ describe("a future renewal is deferred, not dropped", () => {
     expect(await applyDueBillingEvents(database, NOW)).toEqual({
       examined: 0,
       applied: 0,
+      superseded: 0,
       stillDeferred: 0,
     });
     expect(facts.subscription()).toEqual(before.subscription);
@@ -797,6 +799,7 @@ describe("a future renewal is deferred, not dropped", () => {
     expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
       examined: 1,
       applied: 1,
+      superseded: 0,
       stillDeferred: 0,
     });
     expect(facts.subscription()).toMatchObject({
@@ -822,6 +825,7 @@ describe("a future renewal is deferred, not dropped", () => {
     expect(await applyDueBillingEvents(database, new Date(NEXT_END))).toEqual({
       examined: 0,
       applied: 0,
+      superseded: 0,
       stillDeferred: 0,
     });
     expect(await liveBalance(database)).toEqual(afterApply);
@@ -857,10 +861,104 @@ describe("a future renewal is deferred, not dropped", () => {
     expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
       examined: 0,
       applied: 0,
+      superseded: 0,
       stillDeferred: 0,
     });
     expect(facts.lots()).toEqual(lotsAfterFirst);
     expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(2);
+  });
+});
+
+describe("a deferral superseded by a later decision never activates", () => {
+  test("a cancellation after the early renewal supersedes it at the due scan", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    // A later decision: the tenant cancels while still in the paid period.
+    expect(await applyOn(database, lifecycle("subscription.canceled", { sequence: 3 }))).toEqual({
+      kind: "applied",
+      sequence: 3,
+      type: "subscription.canceled",
+    });
+    const beforeScan = { subscription: facts.subscription(), lots: facts.lots(), balance: await liveBalance(database) };
+    expect(beforeScan.subscription).toMatchObject({ current_period_start: AT, cancel_at_period_end: 1 });
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+
+    // The future period is NOT activated and the cancellation is NOT reset.
+    expect(facts.subscription()).toEqual(beforeScan.subscription);
+    expect(facts.lots()).toEqual(beforeScan.lots);
+    expect(await liveBalance(database)).toEqual(beforeScan.balance);
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(1);
+
+    const row = database.raw
+      .query<{ applied_at: string | null; superseded_at: string | null }, []>(
+        "SELECT applied_at, superseded_at FROM billing_deferred_events",
+      )
+      .get();
+    expect(row).toEqual({ applied_at: null, superseded_at: PERIOD_END });
+
+    // A later scan finds nothing left to examine.
+    expect(await applyDueBillingEvents(database, new Date(NEXT_END))).toEqual({
+      examined: 0,
+      applied: 0,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toEqual(beforeScan.subscription);
+  });
+
+  test("retirement between the deferral and its due scan invalidates it", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    // Retirement resolves the deferral in its own deletion batch.
+    const retirement = await workspaceRetirementBillingStatements(database, WORKSPACE, AT);
+    await database.batch(retirement);
+    expect(
+      database.raw
+        .query<{ superseded_at: string | null }, []>(
+          "SELECT superseded_at FROM billing_deferred_events",
+        )
+        .get(),
+    ).toEqual({ superseded_at: AT });
+
+    // The tenant is gone, so the due scan resurrects nothing.
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 0,
+      applied: 0,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toMatchObject({ status: "expired" });
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(1);
+    expect(facts.lots()[0]?.remaining_micros).toBe(0);
   });
 });
 

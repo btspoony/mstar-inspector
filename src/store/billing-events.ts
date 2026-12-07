@@ -959,9 +959,35 @@ export type ApplyDueBillingEventsResult = {
   examined: number;
   /** Events applied by this call, in due order. */
   applied: number;
+  /** Events marked superseded instead of applied, because the tenant moved on. */
+  superseded: number;
   /** Events examined whose deferred application was itself deferred again. */
   stillDeferred: number;
 };
+
+/**
+ * Whether the tenant's entitlement has moved past a deferral's period: a later
+ * applied lifecycle/operator/retirement event exists, or the workspace is gone.
+ *
+ * A deferral promises a period that has not begun yet, so a cancellation, an
+ * override, a refund, an expiry or a retirement applied afterwards decides what
+ * the tenant actually has. Activating the old future period then would revive
+ * entitlement the tenant already left behind.
+ */
+const SUPERSEDED_SQL = `
+  EXISTS (
+    SELECT 1 FROM billing_events later
+     WHERE later.workspace_id = ?1
+       AND later.outcome = 'applied'
+       AND later.sequence > ?2
+       AND (
+         later.type IN (
+           'subscription.canceled', 'subscription.past_due', 'subscription.recovered',
+           'subscription.expired', 'subscription.refunded',
+           'operator.plan_override', 'credit.comp_granted'
+         )
+       ))
+  OR NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ?1 AND w.deleted_at IS NULL)`;
 
 /**
  * Apply the deferred events whose period has started.
@@ -981,18 +1007,36 @@ export async function applyDueBillingEvents(
   const nowIso = now.toISOString();
   const due = await db
     .prepare(
-      `SELECT d.source, d.source_event_id, e.payload
+      `SELECT d.source, d.source_event_id, d.workspace_id, e.payload, e.sequence
          FROM billing_deferred_events d
          JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
-        WHERE d.applied_at IS NULL AND d.due_at <= ?1
+        WHERE d.applied_at IS NULL AND d.superseded_at IS NULL AND d.due_at <= ?1
         ORDER BY d.due_at, d.source, d.source_event_id`,
     )
     .bind(nowIso)
-    .all<{ source: string; source_event_id: string; payload: string }>();
+    .all<{ source: string; source_event_id: string; workspace_id: string; payload: string; sequence: number }>();
 
   let applied = 0;
+  let superseded = 0;
   let stillDeferred = 0;
   for (const row of due.results) {
+    const stillRelevant = await db
+      .prepare(`SELECT CASE WHEN ${SUPERSEDED_SQL} THEN 0 ELSE 1 END AS relevant`)
+      .bind(row.workspace_id, row.sequence)
+      .first<{ relevant: number }>();
+    if ((stillRelevant?.relevant ?? 0) === 0) {
+      await stmt(
+        db,
+        `UPDATE billing_deferred_events SET superseded_at = ?3
+          WHERE source = ?1 AND source_event_id = ?2 AND applied_at IS NULL AND superseded_at IS NULL`,
+        row.source,
+        row.source_event_id,
+        nowIso,
+      ).run();
+      superseded += 1;
+      continue;
+    }
+
     let raw: unknown;
     try {
       raw = JSON.parse(row.payload);
@@ -1083,7 +1127,7 @@ export async function applyDueBillingEvents(
     if (transition !== "ignored_stale") applied += 1;
   }
 
-  return { examined: due.results.length, applied, stillDeferred };
+  return { examined: due.results.length, applied, superseded, stillDeferred };
 }
 
 /**
@@ -1266,5 +1310,16 @@ export async function workspaceRetirementBillingStatements(
     // The terminal expiry pair carries the same guard, so a refused retirement
     // leaves the tenant's lots untouched.
     ...expireAllSubscriptionStatements(db, workspaceId, now, { guard: RETIREABLE_SQL("?1") }),
+    // A retired tenant must not have a future period activated later: its
+    // deferrals are resolved here, in the same batch, and the scanner's own
+    // live-workspace check is the second line of defence.
+    stmt(
+      db,
+      `UPDATE billing_deferred_events SET superseded_at = ?2
+        WHERE workspace_id = ?1 AND applied_at IS NULL AND superseded_at IS NULL
+          AND ${RETIREABLE_SQL("?1")}`,
+      workspaceId,
+      now,
+    ),
   ];
 }
