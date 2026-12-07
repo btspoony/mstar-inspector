@@ -119,6 +119,14 @@ export function checkOwedLaneReserve(values: ReconcileValues): { requests: numbe
   return { requests, ms };
 }
 
+/**
+ * True when the round is too small to fund both a cold Check row and one due
+ * debt, so the lanes must take turns rather than one starving the other.
+ */
+export function checkLanesMustRotate(values: ReconcileValues): boolean {
+  return values.checkMaxRequests < CHECK_ROW_MIN_REQUESTS + checkOwedLaneReserve(values).requests;
+}
+
 export function invalidReconcileRelations(values: ReconcileValues): ReconcileField[] {
   const invalid: ReconcileField[] = [];
   if (values.lifecyclePerRequestMs > values.lifecycleRunBudgetMs) invalid.push("lifecyclePerRequestMs", "lifecycleRunBudgetMs");

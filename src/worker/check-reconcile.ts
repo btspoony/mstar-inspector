@@ -1,6 +1,7 @@
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
 import {
   RECONCILE_REQUEST_ESTIMATES,
+  checkLanesMustRotate,
   checkOwedLaneReserve,
   publicationTriggerBudgetOf,
   type ReconcileValues,
@@ -8,6 +9,7 @@ import {
 import type { ScheduledEnv } from "./env";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { clearCheckOwed, clearConcludedCheckOwed, deferCheckWithOwed } from "../pipeline/review-attempt";
+import { readCheckLaneRotation, writeCheckLaneRotation, type CheckLane } from "../store/check-lane-rotation";
 import type { D1Like } from "../store/types";
 import {
   attachCheckRunId,
@@ -833,55 +835,84 @@ export async function reconcileReviewChecks(
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
 
-    // Carve the owed lane's floor out before any ordinary work runs: a busy
-    // ordinary batch must never leave a due debt unprocessed every pass. No due
-    // debt means no share is held back, so ordinary work keeps the whole round.
-    if ((await listCheckRecoveryOwed(db, now(), 1)).length > 0) {
-      const owedReserve = checkOwedLaneReserve(settings.values);
-      budget.reservedRequests = owedReserve.requests;
-      budget.reservedMs = owedReserve.ms;
-    }
+    // Time the ordinary lanes may use: the rest is the due debt's window. A
+    // local DB step (or a slow read) that crosses this hands the pass over
+    // immediately instead of eating the debt's time.
+    const ordinaryUntil = (): number => budget.deadline - budget.reservedMs;
 
-    await reenableHealthyAppChecks(env, db, now, budget, credentials, transport, log, checkBudgets.updateMs);
-
-    await clearConcludedCheckOwed(db).catch(() => {});
-    const rows = await listCheckReconcileBatch(db, now(), budget.settings.checkMaxAttempts, budget.settings.checkSelectLimit);
-    for (const row of rows) {
-      summary.examined += 1;
-      budget.rowSpent = 0;
-      budget.refused = false;
-      budget.rowActive = true;
-      try {
-        await reconcileCheckAttempt(env, db, now, budget, transport, credentials, credentialCache, row, log, summary, checkBudgets.updateMs, false, events);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        summary.errors += 1;
-        log.warn(
-          {
-            event: "ops_check_reconcile_row_failed",
-            detail: `${row.identity.attemptId}: ${detail}`,
-          },
-          "check reconcile row failed — row left to its next due time",
-        );
-        emitCheckEvent(events, row.identity.attemptId, "row_failed", NO_CHECK_FACT, { detail });
-      } finally {
-        budget.rowActive = false;
+    const runOrdinary = async (): Promise<void> => {
+      await reenableHealthyAppChecks(env, db, now, budget, credentials, transport, log, checkBudgets.updateMs);
+      await clearConcludedCheckOwed(db).catch(() => {});
+      const rows = await listCheckReconcileBatch(db, now(), budget.settings.checkMaxAttempts, budget.settings.checkSelectLimit);
+      for (const row of rows) {
+        // Only a reserved debt window cuts the ordinary phase short; with no
+        // reserve (or a rotating pass) the whole round is ordinary work.
+        if (budget.reservedMs > 0 && now() >= ordinaryUntil()) break;
+        summary.examined += 1;
+        budget.rowSpent = 0;
+        budget.refused = false;
+        budget.rowActive = true;
+        try {
+          await reconcileCheckAttempt(env, db, now, budget, transport, credentials, credentialCache, row, log, summary, checkBudgets.updateMs, false, events);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          summary.errors += 1;
+          log.warn(
+            {
+              event: "ops_check_reconcile_row_failed",
+              detail: `${row.identity.attemptId}: ${detail}`,
+            },
+            "check reconcile row failed — row left to its next due time",
+          );
+          emitCheckEvent(events, row.identity.attemptId, "row_failed", NO_CHECK_FACT, { detail });
+        } finally {
+          budget.rowActive = false;
+        }
       }
-    }
+    };
+    const runOwed = async (): Promise<void> => {
+      // The owed lane owns whatever the ordinary lanes left alone.
+      budget.reservedRequests = 0;
+      budget.reservedMs = 0;
+      try {
+        await reconcileRecoveryDebt(
+          env, db, now, budget, transport, credentials, credentialCache, log,
+          summary, checkBudgets.updateMs,
+        );
+      } catch (error) {
+        log.warn(
+          { event: "ops_check_recovery_owed_failed", detail: error instanceof Error ? error.message : String(error) },
+          "owed-Check lane failed — its debts stay due",
+        );
+      }
+    };
 
-    // The owed lane now owns the allowance the ordinary lanes left alone.
-    budget.reservedRequests = 0;
-    budget.reservedMs = 0;
-    try {
-      await reconcileRecoveryDebt(
-        env, db, now, budget, transport, credentials, credentialCache, log,
-        summary, checkBudgets.updateMs,
-      );
-    } catch (error) {
-      log.warn(
-        { event: "ops_check_recovery_owed_failed", detail: error instanceof Error ? error.message : String(error) },
-        "owed-Check lane failed — its debts stay due",
-      );
+    const dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
+    if (dueDebt && checkLanesMustRotate(settings.values)) {
+      // The legal-minimum round cannot fund a cold row AND a debt: serve one
+      // lane per pass and alternate, so neither a persistent backlog nor a
+      // steady ordinary stream can starve the other.
+      const last = await readCheckLaneRotation(db);
+      const first: CheckLane = last === "ordinary" ? "owed" : "ordinary";
+      if (first === "owed") {
+        await runOwed();
+        await runOrdinary();
+      } else {
+        await runOrdinary();
+        await runOwed();
+      }
+      await writeCheckLaneRotation(db, first);
+    } else {
+      // Carve the owed lane's floor out before any ordinary work runs: a busy
+      // ordinary batch must never leave a due debt unprocessed every pass. No
+      // due debt means no share is held back, so ordinary work keeps the round.
+      if (dueDebt) {
+        const owedReserve = checkOwedLaneReserve(settings.values);
+        budget.reservedRequests = owedReserve.requests;
+        budget.reservedMs = owedReserve.ms;
+      }
+      await runOrdinary();
+      await runOwed();
     }
 
     log.info({ event: "ops_check_reconcile", ...summary }, "check reconcile pass complete");
@@ -906,6 +937,7 @@ async function reenableHealthyAppChecks(
   log: CheckReconcileLog,
   updateBudgetMs: number | undefined,
 ): Promise<void> {
+  if (budget.reservedMs > 0 && now() >= budget.deadline - budget.reservedMs) return;
   const { results: suspended } = await db
     // shortcut: tenant-bypass — bounded reconciliation scan selecting ids only;
     // no tenant-facing field. Upgrade: tenant-filter it once check
