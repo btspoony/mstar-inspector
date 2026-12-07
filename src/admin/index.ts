@@ -944,9 +944,13 @@ async function assignPlan(c: AdminContext): Promise<Response> {
  * `POST /api/workspaces/:id/credit-grants` — the one operator comp writer.
  *
  * It applies an audited `credit.comp_granted` event: a `comp` lot, never a
- * top-up purchase, so nothing here can stand in for a paid Phase 2 product.
- * The amount is positive safe-integer micro-Credits and the reason is
- * required, because the audit row is the operator's only record.
+ * top-up purchase, so nothing here can stand in for a paid Phase 2 product. The
+ * amount is positive safe-integer micro-Credits and the reason is required,
+ * because the audit row is the operator's only record.
+ *
+ * A refused grant is a CLIENT error, never a 500: the store reports the
+ * canonical rejection (`rejected`) or an unapplyable state (`refused`), and only
+ * an applied grant answers 201 with its id.
  */
 async function grantCredits(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
@@ -990,9 +994,8 @@ async function grantCredits(c: AdminContext): Promise<Response> {
     .first<{ found: number }>();
   if (workspace === null) return c.json({ error: "workspace not found" }, 404);
 
-  const normalizedExpiry =
-    typeof expiresAt === "string" ? new Date(expiresAt).toISOString() : null;
-  const { grantId } = await applyOperatorCreditGrant(db, {
+  const normalizedExpiry = typeof expiresAt === "string" ? new Date(expiresAt).toISOString() : null;
+  const outcome = await applyOperatorCreditGrant(db, {
     workspaceId,
     amountMicros,
     expiresAt: normalizedExpiry,
@@ -1000,7 +1003,14 @@ async function grantCredits(c: AdminContext): Promise<Response> {
     actorLogin: login,
     now,
   });
-  return c.json({ grantId, workspaceId, amountMicros, expiresAt: normalizedExpiry }, 201);
+  if (outcome.status === "rejected") return invalid(outcome.reason);
+  if (outcome.status === "refused") {
+    return c.json({ error: `credit grant refused: ${outcome.reason}` }, 409);
+  }
+  return c.json(
+    { grantId: outcome.grantId, workspaceId, amountMicros, expiresAt: normalizedExpiry },
+    201,
+  );
 }
 
 async function setSlug(c: AdminContext): Promise<Response> {

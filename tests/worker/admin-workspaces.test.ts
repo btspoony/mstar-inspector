@@ -946,8 +946,77 @@ describe("POST /_internal_admin/api/workspaces/:id/credit-grants", () => {
     });
     expect(unknown.status).toBe(404);
 
+    // A reason the canonical contract refuses is a client error, never a 500.
+    const tooLong = await api(db, {
+      method: "POST",
+      path: "/api/workspaces/ws-alpha/credit-grants",
+      body: JSON.stringify({ amountMicros: 1000, reason: "x".repeat(501) }),
+    });
+    expect(tooLong.status).toBe(400);
+    expect(((await tooLong.json()) as { error: string }).error).toContain("invalid credit grant");
+
     expect(count(db, "SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(0);
     expect(count(db, "SELECT COUNT(*) AS n FROM billing_events")).toBe(0);
     expect(auditRows(db)).toEqual([]);
+  });
+});
+
+describe("operator plan assignment resets the provider period", () => {
+  test("a refunded, past-due, canceled workspace starts current on the new plan and keeps its lots", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at, subscription_ref,
+           catalog_version_id, current_period_start, current_period_end,
+           cancel_at_period_end, payment_status, grace_until, refunded_cents
+         ) VALUES (?, 'pro', 'active', ?, ?, 'sub-1', NULL, ?, ?, 1, 'past_due', ?, 1500)`,
+      )
+      .run("ws-alpha", STAMP, STAMP, STAMP, liveFromNow(), liveFromNow());
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('comp:kept', 'ws-alpha', 'comp', 500000, 400000, NULL, 1, NULL, 'support', ?)`,
+      )
+      .run(STAMP);
+
+    const res = await api(db, {
+      method: "PATCH",
+      path: "/api/workspaces/ws-alpha/plan",
+      body: JSON.stringify({ planId: "unlimited" }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ workspaceId: "ws-alpha", planId: "unlimited" });
+
+    const row = db.raw
+      .prepare(
+        `SELECT plan_id, status, subscription_ref, catalog_version_id, current_period_start,
+                current_period_end, cancel_at_period_end, payment_status, grace_until, refunded_cents
+           FROM workspace_subscriptions WHERE workspace_id = 'ws-alpha'`,
+      )
+      .get("ws-alpha");
+    expect(row).toEqual({
+      plan_id: "unlimited",
+      status: "active",
+      subscription_ref: null,
+      catalog_version_id: null,
+      current_period_start: null,
+      current_period_end: null,
+      cancel_at_period_end: 0,
+      payment_status: "current",
+      grace_until: null,
+      refunded_cents: 0,
+    });
+
+    // Already granted Credits are evidence, not provider state.
+    const lot = db.raw
+      .prepare("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'comp:kept'")
+      .get() as { remaining_micros: number } | null;
+    expect(lot?.remaining_micros).toBe(400_000);
   });
 });

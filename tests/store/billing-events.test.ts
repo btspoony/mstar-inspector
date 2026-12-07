@@ -425,18 +425,318 @@ describe("refunds select only subscription lots", () => {
     expect(facts.inbox()).toHaveLength(1);
   });
 
-  test("a cumulative refund that moves backwards is refused", async () => {
+  test("an out-of-order lower cumulative refund revokes nothing and records itself stale", async () => {
     const database = db();
+    const facts = factsOf(database);
     pricePaidPeriod(database);
     await applyOn(database, started());
     await applyOn(database, refund({ kind: "partial", amountCents: 1000, cumulativeAmountCents: 1000 }));
+    const afterSecond = facts.lots().find((lot) => lot.source === "subscription")?.remaining_micros;
 
+    // The FIRST refund (cumulative 500) arrives after the second. Its delta is
+    // negative, so it must not revoke twice — but it is a real delivery, so it
+    // is recorded as stale rather than refused.
     expect(
       await applyOn(
         database,
-        refund({ sourceEventId: "ref-2", sequence: 4, kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }),
+        refund({ sourceEventId: "ref-1-late", sequence: 4, kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }),
       ),
-    ).toEqual({ kind: "refused", reason: "cumulative refunded amount cannot move backwards" });
+    ).toEqual({ kind: "ignored_stale", sequence: 4 });
+
+    expect(facts.lots().find((lot) => lot.source === "subscription")?.remaining_micros).toBe(afterSecond);
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    expect(facts.inbox().map((row) => row.outcome)).toEqual(["applied", "applied", "ignored_stale"]);
+  });
+
+  test("each accepted refund revokes only its own cumulative delta", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    pricePaidPeriod(database);
+    await applyOn(database, started());
+
+    // 1000 of 2000 refunded: 1 000 000 000 × 1000 ÷ 2000 = 500 000 000.
+    await applyOn(database, refund({ kind: "partial", amountCents: 1000, cumulativeAmountCents: 1000 }));
+    expect(facts.lots().find((lot) => lot.source === "subscription")?.remaining_micros).toBe(500_000_000);
+
+    // A LATER cumulative adds only its own 500 of value: remaining value is
+    // 1000, so 500 000 000 × 500 ÷ 1000 = 250 000 000 more.
+    await applyOn(
+      database,
+      refund({ sourceEventId: "ref-later", sequence: 4, kind: "partial", amountCents: 500, cumulativeAmountCents: 1500 }),
+    );
+    expect(facts.lots().find((lot) => lot.source === "subscription")?.remaining_micros).toBe(250_000_000);
+    expect(facts.subscription()?.refunded_cents).toBe(1500);
+  });
+
+});
+
+describe("lifecycle events only touch the subscription they name", () => {
+  /** One workspace whose provider subscription has been replaced by a second. */
+  async function replaced(): Promise<{ database: TestD1; facts: ReturnType<typeof factsOf> }> {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-b",
+        sequence: 2,
+        type: "subscription.renewed",
+        subscriptionRef: "sub-b",
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    return { database, facts };
+  }
+
+  test("a replaced subscription's lifetime events cannot touch its successor or its lots", async () => {
+    const { database, facts } = await replaced();
+    const before = { subscription: facts.subscription(), lots: facts.lots() };
+    expect(before.subscription?.subscription_ref).toBe("sub-b");
+
+    for (const [index, type] of [
+      "subscription.canceled",
+      "subscription.past_due",
+      "subscription.recovered",
+      "subscription.expired",
+    ].entries()) {
+      const outcome = await applyOn(database, {
+        version: 1,
+        source: "gateway",
+        sourceEventId: `evt-a-${type}`,
+        workspaceId: WORKSPACE,
+        sequence: 3 + index,
+        type,
+        occurredAt: AT,
+        effectiveAt: AT,
+        payload: { subscriptionRef: "sub-a" },
+      });
+      expect(outcome, type).toEqual({ kind: "ignored_stale", sequence: 3 + index });
+    }
+
+    // The successor keeps its period, its status and its allowance.
+    expect(facts.subscription()).toEqual(before.subscription);
+    expect(facts.lots()).toEqual(before.lots);
+    expect(facts.lots().find((lot) => lot.id === `subscription:sub-b:${PERIOD_END}`)?.remaining_micros).toBe(
+      INCLUDED_MICROS,
+    );
+    expect(facts.inbox().filter((row) => row.outcome === "ignored_stale")).toHaveLength(4);
+  });
+
+  test("the replacement's own lifecycle events still apply", async () => {
+    const { database, facts } = await replaced();
+
+    expect(
+      await applyOn(database, {
+        version: 1,
+        source: "gateway",
+        sourceEventId: "evt-b-cancel",
+        workspaceId: WORKSPACE,
+        sequence: 5,
+        type: "subscription.canceled",
+        occurredAt: AT,
+        effectiveAt: AT,
+        payload: { subscriptionRef: "sub-b" },
+      }),
+    ).toEqual({ kind: "applied", sequence: 5, type: "subscription.canceled" });
+    expect(facts.subscription()).toMatchObject({ subscription_ref: "sub-b", cancel_at_period_end: 1 });
+  });
+});
+
+describe("same-period events preserve the period's provider state", () => {
+  /** A paid period with 2000 cents of remaining value. */
+  async function paidPeriod(): Promise<{ database: TestD1; facts: ReturnType<typeof factsOf> }> {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    return { database, facts };
+  }
+
+  test("a re-announced period keeps the refund it already has", async () => {
+    const { database, facts } = await paidPeriod();
+    await applyOn(database, refund({ kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }));
+    const refundedLot = facts.lots()[0]?.remaining_micros;
+
+    // A different source sequence describing the SAME period is a renewal
+    // replay, not a new period: it must not hand the refund back.
+    expect(
+      await applyOn(
+        database,
+        started({ sourceEventId: "evt-repeat", sequence: 5, type: "subscription.renewed" }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 5, type: "subscription.renewed" });
+
+    expect(facts.subscription()?.refunded_cents).toBe(500);
+    expect(facts.lots()[0]?.remaining_micros).toBe(refundedLot);
+  });
+
+  test("a re-announced period keeps its cancellation and its past-due grace", async () => {
+    const { database, facts } = await paidPeriod();
+    await applyOn(database, lifecycle("subscription.canceled"));
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 3 }));
+    const grace = facts.subscription()?.grace_until;
+    expect(facts.subscription()).toMatchObject({ cancel_at_period_end: 1, payment_status: "past_due" });
+    expect(grace).toBe("2026-12-08T00:00:00.000Z");
+
+    await applyOn(database, started({ sourceEventId: "evt-repeat", sequence: 4, type: "subscription.renewed" }));
+
+    expect(facts.subscription()).toMatchObject({
+      cancel_at_period_end: 1,
+      payment_status: "past_due",
+      grace_until: grace,
+    });
+  });
+
+  test("a genuinely later period does start current", async () => {
+    const { database, facts } = await paidPeriod();
+    await applyOn(database, refund({ kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }));
+    await applyOn(database, lifecycle("subscription.canceled", { sourceEventId: "evt-cancel", sequence: 3 }));
+
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-next",
+        sequence: 4,
+        type: "subscription.renewed",
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      cancel_at_period_end: 0,
+      payment_status: "current",
+      grace_until: null,
+      refunded_cents: 0,
+    });
+  });
+});
+
+describe("an operator override opens a fresh operator period", () => {
+  test("a refunded workspace is no longer reporting a provider refund", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    await applyOn(database, refund());
+    expect(facts.subscription()).toMatchObject({ status: "refunded", refunded_cents: 2000 });
+
+    await applyOperatorPlanOverride(database, {
+      workspaceId: WORKSPACE,
+      planId: "free",
+      actorLogin: "Support-Bot",
+      now: AT,
+    });
+
+    expect(facts.subscription()).toEqual({
+      plan_id: "free",
+      status: "active",
+      subscription_ref: null,
+      current_period_start: null,
+      current_period_end: null,
+      cancel_at_period_end: 0,
+      payment_status: "current",
+      grace_until: null,
+      refunded_cents: 0,
+    });
+  });
+
+  test("a past-due workspace loses its grace and keeps its granted lots", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(database, lifecycle("subscription.past_due"));
+    const lotsBefore = facts.lots();
+
+    await applyOperatorPlanOverride(database, {
+      workspaceId: WORKSPACE,
+      planId: "unlimited",
+      actorLogin: "Support-Bot",
+      now: AT,
+    });
+
+    expect(facts.subscription()).toMatchObject({
+      plan_id: "unlimited",
+      payment_status: "current",
+      grace_until: null,
+      cancel_at_period_end: 0,
+    });
+    // History is evidence: the granted lots are neither deleted nor revoked.
+    expect(facts.lots()).toEqual(lotsBefore);
+    expect(facts.entries().filter((entry) => entry.kind !== "grant")).toEqual([]);
+  });
+});
+
+describe("the projection refresh rides inside the event batch", () => {
+  test("an applied event stores the projection in the same transaction", async () => {
+    const database = db();
+    await applyOn(database, started());
+
+    const stored = database.raw
+      .query<{ plan_id: string; subscription_status: string; included_remaining_micros: number }, []>(
+        "SELECT plan_id, subscription_status, included_remaining_micros FROM workspace_billing_projection WHERE workspace_id = 'default'",
+      )
+      .get();
+    expect(stored).toEqual({
+      plan_id: "pro",
+      subscription_status: "active",
+      included_remaining_micros: INCLUDED_MICROS,
+    });
+  });
+
+  test("a projection the schema refuses rolls the whole event back", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    // A stored subscription state this read model cannot render: the projection
+    // CHECK aborts. A comp grant does not touch the subscription row, so the
+    // refusal reaches the caller from inside the batch — and the lot that came
+    // before the refresh must roll back with it.
+    database.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?, 'pro', 'paused', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    await expect(
+      applyOperatorCreditGrant(database, {
+        workspaceId: WORKSPACE,
+        amountMicros: 1_000_000,
+        expiresAt: null,
+        reason: "would be refused",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).rejects.toThrow(/CHECK constraint failed/);
+
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_events")).toBe(0);
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(0);
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(0);
+    expect(facts.count("SELECT COUNT(*) AS n FROM workspace_billing_projection")).toBe(0);
+    expect(facts.subscription()?.status).toBe("paused");
+  });
+
+  test("a duplicate replay repairs a stale projection without repeating a grant", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    const lotsAfterFirst = facts.lots();
+    const entriesAfterFirst = facts.entries();
+
+    // Someone deleted the read model, or it never got written by an older
+    // release: the replay must repair it.
+    database.raw.prepare("DELETE FROM workspace_billing_projection").run();
+
+    expect(await applyOn(database, started())).toEqual({ kind: "duplicate" });
+
+    expect(facts.lots()).toEqual(lotsAfterFirst);
+    expect(facts.entries()).toEqual(entriesAfterFirst);
+    expect(facts.count("SELECT COUNT(*) AS n FROM workspace_billing_projection")).toBe(1);
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_events")).toBe(1);
   });
 });
 
@@ -445,7 +745,7 @@ describe("operator writers are explicit and audited", () => {
     const database = db();
     const facts = factsOf(database);
 
-    const { grantId } = await applyOperatorCreditGrant(database, {
+    const outcome = await applyOperatorCreditGrant(database, {
       workspaceId: WORKSPACE,
       amountMicros: 25_000_000,
       expiresAt: "2027-01-05T00:00:00.000Z",
@@ -453,6 +753,8 @@ describe("operator writers are explicit and audited", () => {
       actorLogin: "Support-Bot",
       now: AT,
     });
+    expect(outcome.status).toBe("applied");
+    const grantId = outcome.status === "applied" ? outcome.grantId : "";
 
     expect(facts.lots()).toEqual([{ id: `comp:${grantId}`, source: "comp", remaining_micros: 25_000_000 }]);
     expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_lots WHERE source = 'top_up'")).toBe(0);
@@ -472,16 +774,18 @@ describe("operator writers are explicit and audited", () => {
   test("a comp grant refuses a non-positive or unsafe amount", async () => {
     const database = db();
     for (const amountMicros of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
-      await expect(
-        applyOperatorCreditGrant(database, {
-          workspaceId: WORKSPACE,
-          amountMicros,
-          expiresAt: null,
-          reason: "why not",
-          actorLogin: "Support-Bot",
-          now: AT,
-        }),
-      ).rejects.toThrow(/positive safe-integer/);
+      const outcome = await applyOperatorCreditGrant(database, {
+        workspaceId: WORKSPACE,
+        amountMicros,
+        expiresAt: null,
+        reason: "why not",
+        actorLogin: "Support-Bot",
+        now: AT,
+      });
+      expect(outcome).toEqual({
+        status: "rejected",
+        reason: "a comp grant needs a positive safe-integer micro-Credit amount",
+      });
     }
     expect(factsOf(database).lots()).toEqual([]);
   });
