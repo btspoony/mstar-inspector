@@ -1,4 +1,5 @@
-import { FREE_PLAN_ID, resolveWorkspacePlan } from "../dashboard/entitlement";
+import { FREE_PLAN_ID } from "../dashboard/entitlement";
+import { applyOperatorPlanOverride } from "../store/billing-events";
 import type { DashboardD1, DashboardD1BatchResult } from "../dashboard/users";
 import { officialWorkspaceIdStatement } from "../dashboard/runtime-config-store";
 import { batchCount, pageOffset, type AdminListQuery } from "./list-page";
@@ -102,19 +103,6 @@ export type SetWorkspacePlanOutcome =
   | { kind: "unknown_plan" }
   | { kind: "unknown_workspace" };
 
-const SUBSCRIPTION_UPSERT_SQL = `
-  INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-  VALUES (?1, ?2, 'active', ?3, ?3)
-  ON CONFLICT (workspace_id) DO UPDATE SET
-    plan_id = excluded.plan_id,
-    status = 'active',
-    updated_at = excluded.updated_at`;
-
-const AUDIT_INSERT_SQL = `
-  INSERT INTO platform_audit_events
-    (id, actor_login, action, target_type, target_id, detail_json, created_at)
-  VALUES (?1, ?2, 'workspace.plan.set', 'workspace', ?3, ?4, ?5)`;
-
 /**
  * The workspace slug grammar, 2–39 lowercase letters/digits/hyphens starting
  * with a letter or digit — the rule the deleted owner route enforced before
@@ -197,44 +185,21 @@ export async function setWorkspaceSlug(
  * Assign one workspace's plan (spec §3.2).
  *
  * The plan id is validated against the catalogue first, so an unknown id is a
- * refusal with no write at all — `plans` is read-only at runtime, so that read
- * cannot go stale between the check and the batch. A downgrade below the live
- * member count is deliberately allowed: it blocks NEW invites through the seat
- * guard every invite write carries (src/dashboard/invite-store.ts:164), and it
- * never removes a member — no membership row is touched here.
+ * refusal with no write at all. The write itself is the canonical operator
+ * override event (`src/store/billing-events.ts`), not a second subscription
+ * writer: it appends the inbox row, the subscription transition and the one
+ * `workspace.plan.set` audit row in a single batch.
  *
- * `previousPlanId` is what the workspace RESOLVED to before the write. The
- * console only exists on `saas`, so passing that mode is the registration
- * contract, not a guess.
+ * A downgrade below the live member count is deliberately allowed: it blocks
+ * NEW invites through the seat guard every invite write carries
+ * (src/dashboard/invite-store.ts:164), and it never removes a member.
+ *
+ * `previousPlanId` is what the workspace RESOLVED to before the write, which
+ * the event batch records in its audit detail.
  */
 export async function setWorkspacePlan(
   db: DashboardD1,
   input: { workspaceId: string; planId: string; actorLogin: string; now: string },
 ): Promise<SetWorkspacePlanOutcome> {
-  const plan = await db
-    .prepare("SELECT 1 AS found FROM plans WHERE id = ?")
-    .bind(input.planId)
-    .first<{ found: number }>();
-  if (!plan) return { kind: "unknown_plan" };
-
-  const workspace = await db
-    .prepare("SELECT 1 AS found FROM workspaces WHERE id = ? AND deleted_at IS NULL")
-    .bind(input.workspaceId)
-    .first<{ found: number }>();
-  if (!workspace) return { kind: "unknown_workspace" };
-
-  const previousPlanId = (await resolveWorkspacePlan(db, input.workspaceId, "saas")).id;
-  await db.batch([
-    db.prepare(SUBSCRIPTION_UPSERT_SQL).bind(input.workspaceId, input.planId, input.now),
-    db
-      .prepare(AUDIT_INSERT_SQL)
-      .bind(
-        crypto.randomUUID(),
-        input.actorLogin,
-        input.workspaceId,
-        JSON.stringify({ before: previousPlanId, after: input.planId }),
-        input.now,
-      ),
-  ]);
-  return { kind: "ok", planId: input.planId };
+  return applyOperatorPlanOverride(db, input);
 }

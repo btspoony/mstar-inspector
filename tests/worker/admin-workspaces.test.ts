@@ -132,7 +132,7 @@ function envFor(db: TestD1, overrides: Partial<Env> = {}): Env {
 async function api(
   db: TestD1,
   init: {
-    method: "GET" | "PATCH";
+    method: "GET" | "PATCH" | "POST";
     path: string;
     body?: string;
     login?: string | null;
@@ -876,5 +876,78 @@ describe("GET /_internal_admin/api/workspaces paging", () => {
     expect(body.workspaces.map((row) => row.id)).toEqual(["ws-guild"]);
     expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
     expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
+  });
+});
+
+describe("POST /_internal_admin/api/workspaces/:id/credit-grants", () => {
+  test("201 mints one audited comp lot and never a top-up purchase", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+
+    const res = await api(db, {
+      method: "POST",
+      path: "/api/workspaces/ws-alpha/credit-grants",
+      body: JSON.stringify({
+        amountMicros: 25_000_000,
+        expiresAt: "2027-01-05T00:00:00.000Z",
+        reason: "support courtesy",
+      }),
+    });
+    expect(res.status).toBe(201);
+    type GrantResponse = { grantId: string; workspaceId: string; amountMicros: number; expiresAt: string | null };
+    const body = (await res.json()) as GrantResponse;
+    expect(Object.keys(body).sort()).toEqual(["amountMicros", "expiresAt", "grantId", "workspaceId"]);
+    expect(body.amountMicros).toBe(25_000_000);
+
+    const lots = db.raw
+      .prepare("SELECT id, source, granted_micros, remaining_micros, expires_at FROM billing_credit_lots")
+      .all() as Array<{ id: string; source: string; granted_micros: number; remaining_micros: number; expires_at: string | null }>;
+    expect(lots).toEqual([
+      {
+        id: `comp:${body.grantId}`,
+        source: "comp",
+        granted_micros: 25_000_000,
+        remaining_micros: 25_000_000,
+        expires_at: "2027-01-05T00:00:00.000Z",
+      },
+    ]);
+    expect(auditRows(db).map((row) => row.action)).toEqual(["workspace.credit.grant"]);
+  });
+
+  test("a malformed amount, a missing reason, a past expiry and an unknown workspace write nothing", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+
+    const bodies: unknown[] = [
+      { reason: "no amount" },
+      { amountMicros: 0, reason: "zero" },
+      { amountMicros: -5, reason: "negative" },
+      { amountMicros: 1.5, reason: "fraction" },
+      { amountMicros: 1000 },
+      { amountMicros: 1000, reason: "   " },
+      { amountMicros: 1000, reason: "past", expiresAt: "2020-01-01T00:00:00.000Z" },
+      { amountMicros: 1000, reason: "junk", expiresAt: "not-a-time" },
+    ];
+    for (const body of bodies) {
+      const res = await api(db, {
+        method: "POST",
+        path: "/api/workspaces/ws-alpha/credit-grants",
+        body: JSON.stringify(body),
+      });
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+
+    const unknown = await api(db, {
+      method: "POST",
+      path: "/api/workspaces/ws-ghost/credit-grants",
+      body: JSON.stringify({ amountMicros: 1000, reason: "why" }),
+    });
+    expect(unknown.status).toBe(404);
+
+    expect(count(db, "SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(0);
+    expect(count(db, "SELECT COUNT(*) AS n FROM billing_events")).toBe(0);
+    expect(auditRows(db)).toEqual([]);
   });
 });

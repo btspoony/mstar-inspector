@@ -152,6 +152,14 @@ function subscriptionStatuses(db: TestD1): Array<{ status: string }> {
     .all() as Array<{ status: string }>;
 }
 
+function retirementEvents(db: TestD1): Array<{ source: string; type: string; outcome: string }> {
+  return db.raw
+    .query<{ source: string; type: string; outcome: string }, []>(
+      "SELECT source, type, outcome FROM billing_events WHERE workspace_id = 'default' ORDER BY sequence",
+    )
+    .all();
+}
+
 describe("POST /dashboard/<ref>/api/workspace/delete", () => {
   test("the owner retires the workspace, its memberships, its pending invites and its subscription", async () => {
     const { db } = deletionFixture();
@@ -174,7 +182,12 @@ describe("POST /dashboard/<ref>/api/workspace/delete", () => {
       count(db, "SELECT COUNT(*) AS n FROM workspace_members WHERE workspace_id = 'default'"),
     ).toBe(0);
     expect(inviteStatuses(db)).toEqual([{ status: "revoked" }]);
-    expect(subscriptionStatuses(db)).toEqual([{ status: "canceled" }]);
+    // Retirement closes the subscription through the canonical inbox: one
+    // `system` expiry event, so the row is terminal rather than merely canceled.
+    expect(subscriptionStatuses(db)).toEqual([{ status: "expired" }]);
+    expect(retirementEvents(db)).toEqual([
+      { source: "system", type: "subscription.expired", outcome: "applied" },
+    ]);
   });
 
   test("every workspace path answers 404 afterwards — this one included", async () => {
@@ -253,6 +266,7 @@ describe("POST /dashboard/<ref>/api/workspace/delete", () => {
     ).toBe(3);
     expect(inviteStatuses(db)).toEqual([{ status: "pending" }]);
     expect(subscriptionStatuses(db)).toEqual([]);
+    expect(retirementEvents(db)).toEqual([]);
   });
 
   test("a store-level replay is a no-op that reports it changed nothing", async () => {

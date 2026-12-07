@@ -8,6 +8,7 @@ import {
   UNLIMITED_PLAN_NAME,
 } from "./entitlement";
 import { OFFICIAL_WORKSPACE_KEY } from "./runtime-config-store";
+import { workspaceRetirementBillingStatements } from "../store/billing-events";
 import type { DashboardUserRow } from "./users";
 
 /** Membership role inside one workspace (migration 0026 CHECK domain). */
@@ -659,13 +660,13 @@ export async function deleteWorkspace(
   deletedAt: string,
 ): Promise<WorkspaceDeleteOutcome> {
   const retirable = retirableConditionSql("?1");
+  // Retirement closes the subscription through the canonical inbox, so no
+  // direct subscription writer survives beside event application. The event
+  // and its expiry statements carry the same retirable guard, and they are
+  // APPENDED after the facts pair below so its result indexes stay stable.
+  const billing = await workspaceRetirementBillingStatements(db, workspaceId, deletedAt);
   const results = await db.batch([
-    db
-      .prepare(
-        `UPDATE workspace_subscriptions SET status = 'canceled', updated_at = ?2
-          WHERE workspace_id = ?1 AND status = 'active' AND ${retirable}`,
-      )
-      .bind(workspaceId, deletedAt),
+    ...billing,
     db.prepare(`DELETE FROM workspace_members WHERE workspace_id = ?1 AND ${retirable}`).bind(workspaceId),
     db
       .prepare(
@@ -690,8 +691,8 @@ export async function deleteWorkspace(
       )
       .bind(workspaceId),
   ]);
-  if ((results[4]?.meta.changes ?? 0) > 0) return "deleted";
-  const facts = results[5]?.results[0] as { live: number; official: number } | undefined;
+  if ((results[billing.length + 3]?.meta.changes ?? 0) > 0) return "deleted";
+  const facts = results[billing.length + 4]?.results[0] as { live: number; official: number } | undefined;
   // Live but not stamped: the official-workspace veto is the only guard the
   // stamp could have hit.
   if (facts !== undefined && facts.live === 1 && facts.official === 1) return "official_workspace";

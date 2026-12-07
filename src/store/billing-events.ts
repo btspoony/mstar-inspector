@@ -1,0 +1,899 @@
+/**
+ * The canonical billing inbox and the subscription/refund state machine.
+ *
+ * Every paid entitlement change enters through one validated canonical event
+ * and leaves through ONE `db.batch()`: the inbox row, the subscription
+ * transition, the derived grant/revocation ledger entries and the operator
+ * audit row commit together or not at all. The rebuildable projection is
+ * refreshed afterwards — it is a read model, never a writer's authority.
+ *
+ * The inbox is the idempotency boundary: `(source, source_event_id)` is the
+ * transport identity and `(workspace_id, sequence)` orders one tenant's
+ * events. A replayed identity with the same payload hash is a no-op, a changed
+ * payload is a conflict, and a lower sequence is recorded as `ignored_stale`
+ * without touching entitlement or ledger state. Nothing here reprices
+ * historical usage.
+ */
+import {
+  parseBillingEvent,
+  type BillingCatalogVersion,
+  type BillingEventEnvelope,
+  type BillingEventRejection,
+  type BillingEventType,
+} from "../contracts/billing";
+import { normalizeRfc3339 } from "../contracts/rfc3339";
+import { resolveWorkspacePlan } from "../dashboard/entitlement";
+import { ensureBillingCatalogSnapshot } from "./billing-catalog";
+import { rebuildWorkspaceBillingProjection } from "./billing-projection";
+import type { D1Like, D1StatementLike } from "./types";
+
+/** The past-due grace default, in hours; the setting overrides it per event. */
+const PAST_DUE_GRACE_DEFAULT_HOURS = 72;
+const PAST_DUE_GRACE_MIN_HOURS = 1;
+const PAST_DUE_GRACE_MAX_HOURS = 720;
+/**
+ * Task 6 moves this key, its bounds and its parser into the runtime settings
+ * store; the canonical past-due event reads the same key from the start so no
+ * second grace key can appear in between.
+ */
+const PAST_DUE_GRACE_KEY = "billing.past_due_grace_hours";
+
+/** Mirrors `retirableConditionSql` in `src/dashboard/workspace-store.ts`. */
+const RETIREABLE_SQL = `EXISTS (
+           SELECT 1 FROM workspaces w WHERE w.id = ?1 AND w.deleted_at IS NULL)
+       AND NOT EXISTS (
+           SELECT 1 FROM review_runtime_settings s
+            WHERE s.key = 'platform.official_workspace_id' AND s.value = ?1)`;
+
+const encoder = new TextEncoder();
+
+/** Lowercase hex SHA-256 of the UTF-8 input (workerd + bun compatible). */
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(input));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * What one application did. `refused` is a configuration fault the batch could
+ * not express (an unpriceable period, a missing snapshot); `rejected` is a
+ * malformed event that never reached a write.
+ */
+export type BillingEventOutcome =
+  | { kind: "applied"; sequence: number; type: BillingEventType }
+  | { kind: "duplicate" }
+  | { kind: "ignored_stale"; sequence: number }
+  | { kind: "conflict" }
+  | { kind: "rejected"; code: BillingEventRejection; field: string }
+  | { kind: "refused"; reason: string };
+
+export type ApplyBillingEventInput = {
+  /** The raw canonical envelope; validation happens before any write. */
+  event: unknown;
+  /** The operator behind an operator-source event, for audit attribution. */
+  actorLogin?: string;
+};
+
+/** Outcome of an operator plan override; the admin route maps it 1:1. */
+export type SetWorkspacePlanOutcome =
+  | { kind: "ok"; planId: string }
+  | { kind: "unknown_plan" }
+  | { kind: "unknown_workspace" };
+
+type SubscriptionRow = {
+  plan_id: string;
+  status: string;
+  subscription_ref: string | null;
+  catalog_version_id: string | null;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  cancel_at_period_end: number;
+  payment_status: string;
+  grace_until: string | null;
+  refunded_cents: number;
+};
+
+function stmt(db: D1Like, sql: string, ...binds: unknown[]): D1StatementLike {
+  return db.prepare(sql).bind(...binds);
+}
+
+/**
+ * The next order number for one workspace's inbox. Operator and system events
+ * are minted server-side, so they allocate it here; a concurrent twin lands on
+ * the unique key and is refused rather than silently reordered.
+ */
+async function nextSequence(db: D1Like, workspaceId: string): Promise<number> {
+  const row = await db
+    .prepare(`SELECT COALESCE(MAX(sequence), 0) + 1 AS n FROM billing_events WHERE workspace_id = ?1`)
+    .bind(workspaceId)
+    .first<{ n: number }>();
+  return row?.n ?? 1;
+}
+
+/** The live workspace's subscription row, or null for the seeded Free tier. */
+async function readSubscription(db: D1Like, workspaceId: string): Promise<SubscriptionRow | null> {
+  return db
+    .prepare(
+      `SELECT plan_id, status, subscription_ref, catalog_version_id, current_period_start,
+              current_period_end, cancel_at_period_end, payment_status, grace_until, refunded_cents
+         FROM workspace_subscriptions WHERE workspace_id = ?1`,
+    )
+    .bind(workspaceId)
+    .first<SubscriptionRow>();
+}
+
+async function workspaceExists(db: D1Like, workspaceId: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS found FROM workspaces WHERE id = ?1`)
+    .bind(workspaceId)
+    .first<{ found: number }>();
+  return row !== null;
+}
+
+/** The pinned included allowance: NULL/`creditsUnlimited` is not a grant. */
+function includedGrantMicros(snapshot: BillingCatalogVersion): number | null {
+  if (snapshot.creditsUnlimited) return null;
+  return snapshot.includedCreditMicros;
+}
+
+/**
+ * The snapshot a period is sold under. An explicit id must belong to the plan
+ * and cover the period start, and is returned verbatim; otherwise the server
+ * resolves the immutable snapshot at that instant, which never reads mutable
+ * plan terms.
+ */
+async function resolveCatalogVersion(
+  db: D1Like,
+  event: BillingEventEnvelope & { type: "subscription.started" | "subscription.renewed" },
+  now: Date,
+): Promise<BillingCatalogVersion> {
+  const { planId, periodStart, catalogVersionId } = event.payload;
+  if (typeof catalogVersionId === "string") {
+    const row = await db
+      .prepare(
+        `SELECT id, plan_id, effective_from, price_cents, included_members,
+                apps_per_workspace, shared_bot_allowed, included_credit_micros,
+                credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+           FROM billing_catalog_versions
+          WHERE id = ?1 AND plan_id = ?2 AND effective_from <= ?3`,
+      )
+      .bind(catalogVersionId, planId, periodStart)
+      .first<{
+        id: string;
+        plan_id: string;
+        effective_from: string;
+        price_cents: number | null;
+        included_members: number;
+        apps_per_workspace: number | null;
+        shared_bot_allowed: number;
+        included_credit_micros: number | null;
+        credits_unlimited: number;
+        rp_per_credit: number;
+        byok_rate_bps: number;
+        created_at: string;
+      }>();
+    if (row === null) {
+      throw new Error(
+        `catalogVersionId '${catalogVersionId}' does not belong to plan '${planId}' and cover ${periodStart}`,
+      );
+    }
+    return {
+      id: row.id,
+      planId: row.plan_id,
+      effectiveFrom: row.effective_from,
+      priceCents: row.price_cents,
+      includedMembers: row.included_members,
+      appsPerWorkspace: row.apps_per_workspace,
+      sharedBotAllowed: row.shared_bot_allowed !== 0,
+      includedCreditMicros: row.included_credit_micros,
+      creditsUnlimited: row.credits_unlimited !== 0,
+      rpPerCredit: row.rp_per_credit,
+      byokRateBps: row.byok_rate_bps,
+      createdAt: row.created_at,
+    };
+  }
+  return ensureBillingCatalogSnapshot(db, planId, periodStart, now);
+}
+
+/** The pinned period price, or null when the snapshot never configured one. */
+async function periodPriceCents(db: D1Like, catalogVersionId: string | null): Promise<number | null> {
+  if (catalogVersionId === null) return null;
+  const row = await db
+    .prepare(`SELECT price_cents FROM billing_catalog_versions WHERE id = ?1`)
+    .bind(catalogVersionId)
+    .first<{ price_cents: number | null }>();
+  return row?.price_cents ?? null;
+}
+
+/** How many hours a `past_due` event pins its grace deadline for. */
+async function pastDueGraceHours(db: D1Like): Promise<number> {
+  const row = await db
+    .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+    .bind(PAST_DUE_GRACE_KEY)
+    .first<{ value: string }>();
+  const parsed = row === null ? Number.NaN : Number.parseInt(row.value, 10);
+  if (!Number.isInteger(parsed) || parsed < PAST_DUE_GRACE_MIN_HOURS || parsed > PAST_DUE_GRACE_MAX_HOURS) {
+    return PAST_DUE_GRACE_DEFAULT_HOURS;
+  }
+  return parsed;
+}
+
+/** `ceil(unused × amount ÷ remainingValue)`, capped at the unused balance. */
+function proportionalRevoke(
+  unusedMicros: number,
+  amountCents: number,
+  remainingValueCents: number,
+): number {
+  const numerator = BigInt(unusedMicros) * BigInt(amountCents);
+  const denominator = BigInt(remainingValueCents);
+  const rounded = (numerator + denominator - 1n) / denominator;
+  return Number(rounded > BigInt(unusedMicros) ? BigInt(unusedMicros) : rounded);
+}
+
+type RefundLots = { id: string; remaining_micros: number };
+
+/** The spendable subscription lots in FEFO order (earliest expiry, non-expiring last). */
+async function unusedSubscriptionLots(db: D1Like, workspaceId: string): Promise<RefundLots[]> {
+  const rows = await db
+    .prepare(
+      `SELECT id, remaining_micros FROM billing_credit_lots
+        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
+        ORDER BY (expires_at IS NULL), expires_at, sequence`,
+    )
+    .bind(workspaceId)
+    .all<RefundLots>();
+  return rows.results;
+}
+
+/**
+ * Expire every unused subscription lot of `workspaceId` whose period already
+ * closed at or before `cutoff`, appending one `expire` entry per lot and
+ * zeroing it. Deterministic and replay-safe: the partial unique index allows
+ * one expiry entry per lot.
+ */
+function expireClosedPeriodStatements(
+  db: D1Like,
+  workspaceId: string,
+  cutoff: string,
+  nowIso: string,
+): D1StatementLike[] {
+  return [
+    stmt(
+      db,
+      `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+       SELECT 'expire:' || id, workspace_id, id, 'expire', -remaining_micros, ?3
+         FROM billing_credit_lots
+        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
+          AND expires_at IS NOT NULL AND expires_at <= ?2
+          AND NOT EXISTS (
+            SELECT 1 FROM billing_credit_entries e
+             WHERE e.lot_id = billing_credit_lots.id AND e.kind = 'expire')`,
+      workspaceId,
+      cutoff,
+      nowIso,
+    ),
+    stmt(
+      db,
+      `UPDATE billing_credit_lots SET remaining_micros = 0
+        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
+          AND expires_at IS NOT NULL AND expires_at <= ?2`,
+      workspaceId,
+      cutoff,
+    ),
+  ];
+}
+
+/** Expire every unused subscription lot, regardless of its expiry instant. */
+function expireAllSubscriptionStatements(
+  db: D1Like,
+  workspaceId: string,
+  nowIso: string,
+  guard = "1 = 1",
+): D1StatementLike[] {
+  return [
+    stmt(
+      db,
+      `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+       SELECT 'expire:' || id, workspace_id, id, 'expire', -remaining_micros, ?2
+         FROM billing_credit_lots
+        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM billing_credit_entries e
+             WHERE e.lot_id = billing_credit_lots.id AND e.kind = 'expire')
+          AND ${guard}`,
+      workspaceId,
+      nowIso,
+    ),
+    stmt(
+      db,
+      `UPDATE billing_credit_lots SET remaining_micros = 0
+        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
+          AND ${guard}`,
+      workspaceId,
+    ),
+  ];
+}
+
+/** The inbox row: append-only evidence of what this application decided. */
+function inboxStatement(
+  db: D1Like,
+  event: BillingEventEnvelope,
+  payloadHash: string,
+  outcome: "applied" | "ignored_stale",
+  nowIso: string,
+): D1StatementLike {
+  return stmt(
+    db,
+    `INSERT INTO billing_events (
+       source, source_event_id, workspace_id, sequence, type, occurred_at,
+       effective_at, payload, payload_hash, outcome, received_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+    event.source,
+    event.sourceEventId,
+    event.workspaceId,
+    event.sequence,
+    event.type,
+    event.occurredAt,
+    event.effectiveAt,
+    JSON.stringify(event.payload),
+    payloadHash,
+    outcome,
+    nowIso,
+  );
+}
+
+/** The one grant insert: a deterministic id makes a replay mint no second lot. */
+function grantLotStatement(
+  db: D1Like,
+  input: {
+    lotId: string;
+    workspaceId: string;
+    source: "subscription" | "comp";
+    grantedMicros: number;
+    expiresAt: string | null;
+    catalogVersionId: string | null;
+    sourceRef: string | null;
+    nowIso: string;
+  },
+): D1StatementLike {
+  return stmt(
+    db,
+    `INSERT INTO billing_credit_lots (
+       id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+       sequence, catalog_version_id, source_ref, created_at
+     )
+     SELECT ?1, ?2, ?3, ?4, ?4, ?5,
+            (SELECT COALESCE(MAX(sequence), 0) + 1 FROM billing_credit_lots WHERE workspace_id = ?2),
+            ?6, ?7, ?8
+      WHERE NOT EXISTS (SELECT 1 FROM billing_credit_lots WHERE id = ?1)`,
+    input.lotId,
+    input.workspaceId,
+    input.source,
+    input.grantedMicros,
+    input.expiresAt,
+    input.catalogVersionId,
+    input.sourceRef,
+    input.nowIso,
+  );
+}
+
+/** The matching `grant` entry, only for a lot that exists and is not yet granted. */
+function grantEntryStatement(
+  db: D1Like,
+  input: { lotId: string; workspaceId: string; nowIso: string },
+): D1StatementLike {
+  return stmt(
+    db,
+    `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+     SELECT 'grant:' || ?1, ?2, ?1, 'grant', granted_micros, ?3
+       FROM billing_credit_lots
+      WHERE id = ?1
+        AND NOT EXISTS (
+          SELECT 1 FROM billing_credit_entries e WHERE e.lot_id = ?1 AND e.kind = 'grant')`,
+    input.lotId,
+    input.workspaceId,
+    input.nowIso,
+  );
+}
+
+const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
+  INSERT INTO workspace_subscriptions (
+    workspace_id, plan_id, status, created_at, updated_at, subscription_ref,
+    catalog_version_id, current_period_start, current_period_end,
+    cancel_at_period_end, payment_status, grace_until, refunded_cents
+  ) VALUES (?1, ?2, 'active', ?3, ?3, ?4, ?5, ?6, ?7, 0, 'current', NULL, 0)
+  ON CONFLICT (workspace_id) DO UPDATE SET
+    plan_id = excluded.plan_id,
+    status = 'active',
+    updated_at = excluded.updated_at,
+    subscription_ref = excluded.subscription_ref,
+    catalog_version_id = excluded.catalog_version_id,
+    current_period_start = excluded.current_period_start,
+    current_period_end = excluded.current_period_end,
+    cancel_at_period_end = 0,
+    payment_status = 'current',
+    grace_until = NULL,
+    refunded_cents = 0
+  WHERE workspace_subscriptions.current_period_start IS NULL
+     OR workspace_subscriptions.current_period_start <= excluded.current_period_start`;
+
+const OPERATOR_PLAN_UPSERT_SQL = `
+  INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+  VALUES (?1, ?2, 'active', ?3, ?3)
+  ON CONFLICT (workspace_id) DO UPDATE SET
+    plan_id = excluded.plan_id,
+    status = 'active',
+    updated_at = excluded.updated_at`;
+
+const AUDIT_INSERT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, ?3, 'workspace', ?4, ?5, ?6)`;
+
+/**
+ * Apply one canonical event.
+ *
+ * Validation, duplicate/conflict detection and stale ordering are pure reads
+ * before the write; the accepted event then commits its inbox row, the
+ * subscription transition and its ledger/audit statements in ONE batch. The
+ * projection is rebuilt afterwards and is never consulted for a decision.
+ */
+export async function applyBillingEvent(
+  db: D1Like,
+  input: ApplyBillingEventInput,
+  now: Date = new Date(),
+): Promise<BillingEventOutcome> {
+  const parsed = await parseBillingEvent(input.event);
+  if (!parsed.ok) return { kind: "rejected", code: parsed.code, field: parsed.field };
+  const event = parsed.event;
+  const nowIso = now.toISOString();
+
+  const existing = await db
+    .prepare(
+      `SELECT payload_hash FROM billing_events WHERE source = ?1 AND source_event_id = ?2`,
+    )
+    .bind(event.source, event.sourceEventId)
+    .first<{ payload_hash: string }>();
+  if (existing !== null) {
+    return existing.payload_hash === parsed.payloadHash ? { kind: "duplicate" } : { kind: "conflict" };
+  }
+
+  if (!(await workspaceExists(db, event.workspaceId))) {
+    return { kind: "refused", reason: `unknown workspace '${event.workspaceId}'` };
+  }
+
+  const order = await db
+    .prepare(
+      `SELECT COALESCE(MAX(sequence), 0) AS max_seq,
+              (SELECT 1 FROM billing_events WHERE workspace_id = ?1 AND sequence = ?2) AS occupied
+         FROM billing_events WHERE workspace_id = ?1`,
+    )
+    .bind(event.workspaceId, event.sequence)
+    .first<{ max_seq: number; occupied: number | null }>();
+  if (event.sequence <= (order?.max_seq ?? 0)) {
+    // Recorded once as stale when its slot is free; a replayed slot is already
+    // evidence of another event, so this application writes nothing at all.
+    if (!order?.occupied) {
+      await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
+    }
+    return { kind: "ignored_stale", sequence: event.sequence };
+  }
+
+  const statements: D1StatementLike[] = [inboxStatement(db, event, parsed.payloadHash, "applied", nowIso)];
+  const subscription = await readSubscription(db, event.workspaceId);
+
+  switch (event.type) {
+    case "subscription.started":
+    case "subscription.renewed": {
+      let snapshot: BillingCatalogVersion;
+      try {
+        snapshot = await resolveCatalogVersion(db, event, now);
+      } catch (err) {
+        return {
+          kind: "refused",
+          reason: err instanceof Error ? err.message : "billing catalog refused the period",
+        };
+      }
+      const { subscriptionRef, planId, periodStart, periodEnd } = event.payload;
+      statements.push(
+        stmt(
+          db,
+          SUBSCRIPTION_PERIOD_UPSERT_SQL,
+          event.workspaceId,
+          planId,
+          nowIso,
+          subscriptionRef,
+          snapshot.id,
+          periodStart,
+          periodEnd,
+        ),
+      );
+      // A renewed period closes the previous one: its unused allowance expires
+      // here rather than lingering into a period it was never sold for.
+      statements.push(...expireClosedPeriodStatements(db, event.workspaceId, periodStart, nowIso));
+      const granted = includedGrantMicros(snapshot);
+      if (granted !== null) {
+        const lotId = `subscription:${subscriptionRef}:${periodStart}`;
+        statements.push(
+          grantLotStatement(db, {
+            lotId,
+            workspaceId: event.workspaceId,
+            source: "subscription",
+            grantedMicros: granted,
+            expiresAt: periodEnd,
+            catalogVersionId: snapshot.id,
+            sourceRef: subscriptionRef,
+            nowIso,
+          }),
+          grantEntryStatement(db, { lotId, workspaceId: event.workspaceId, nowIso }),
+        );
+      }
+      break;
+    }
+
+    case "subscription.canceled": {
+      statements.push(
+        stmt(
+          db,
+          `UPDATE workspace_subscriptions SET cancel_at_period_end = 1, updated_at = ?2
+            WHERE workspace_id = ?1 AND status = 'active'`,
+          event.workspaceId,
+          nowIso,
+        ),
+      );
+      break;
+    }
+
+    case "subscription.past_due": {
+      const graceMs = (await pastDueGraceHours(db)) * 3_600_000;
+      const graceUntil = new Date(Date.parse(event.effectiveAt) + graceMs).toISOString();
+      statements.push(
+        stmt(
+          db,
+          `UPDATE workspace_subscriptions
+              SET payment_status = 'past_due', grace_until = ?2, updated_at = ?3
+            WHERE workspace_id = ?1 AND status = 'active'`,
+          event.workspaceId,
+          graceUntil,
+          nowIso,
+        ),
+      );
+      break;
+    }
+
+    case "subscription.recovered": {
+      statements.push(
+        stmt(
+          db,
+          `UPDATE workspace_subscriptions
+              SET payment_status = 'current', grace_until = NULL, updated_at = ?2
+            WHERE workspace_id = ?1`,
+          event.workspaceId,
+          nowIso,
+        ),
+      );
+      break;
+    }
+
+    case "subscription.expired": {
+      statements.push(
+        stmt(
+          db,
+          `UPDATE workspace_subscriptions
+              SET status = 'expired', cancel_at_period_end = 1, updated_at = ?2
+            WHERE workspace_id = ?1 AND status IN ('active', 'canceled')`,
+          event.workspaceId,
+          nowIso,
+        ),
+      );
+      statements.push(...expireAllSubscriptionStatements(db, event.workspaceId, nowIso));
+      break;
+    }
+
+    case "subscription.refunded": {
+      const { refundId, kind, amountCents, cumulativeAmountCents } = event.payload;
+      const refundedBefore = subscription?.refunded_cents ?? 0;
+      if (cumulativeAmountCents <= refundedBefore) {
+        return { kind: "refused", reason: "cumulative refunded amount cannot move backwards" };
+      }
+      if (kind === "full") {
+        statements.push(
+          stmt(
+            db,
+            `UPDATE workspace_subscriptions
+                SET status = 'refunded', refunded_cents = ?2, updated_at = ?3
+              WHERE workspace_id = ?1 AND refunded_cents <= ?2`,
+            event.workspaceId,
+            cumulativeAmountCents,
+            nowIso,
+          ),
+        );
+        statements.push(...expireAllSubscriptionStatements(db, event.workspaceId, nowIso));
+        break;
+      }
+
+      const priceCents = await periodPriceCents(db, subscription?.catalog_version_id ?? null);
+      if (priceCents === null) {
+        return {
+          kind: "refused",
+          reason: "partial refund needs the pinned period price and the catalog has none",
+        };
+      }
+      const remainingValueCents = priceCents - refundedBefore;
+      if (remainingValueCents <= 0) {
+        return { kind: "refused", reason: "partial refund has no remaining subscription value" };
+      }
+      const lots = await unusedSubscriptionLots(db, event.workspaceId);
+      const unusedMicros = lots.reduce((total, lot) => total + lot.remaining_micros, 0);
+      let toRevoke = proportionalRevoke(unusedMicros, amountCents, remainingValueCents);
+      for (const lot of lots) {
+        if (toRevoke <= 0) break;
+        const take = Math.min(lot.remaining_micros, toRevoke);
+        toRevoke -= take;
+        const after = lot.remaining_micros - take;
+        // Entry first, guarded on the balance it explains, so a concurrent
+        // consumption that already moved the lot leaves both writes inert.
+        statements.push(
+          stmt(
+            db,
+            `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+             SELECT ?1, ?2, ?3, 'revoke', ?4, ?5
+              WHERE EXISTS (
+                SELECT 1 FROM billing_credit_lots
+                 WHERE id = ?3 AND remaining_micros = ?6)
+                AND NOT EXISTS (
+                  SELECT 1 FROM billing_credit_entries WHERE id = ?1)`,
+            `revoke:${refundId}:${lot.id}`,
+            event.workspaceId,
+            lot.id,
+            -take,
+            nowIso,
+            lot.remaining_micros,
+          ),
+          stmt(
+            db,
+            `UPDATE billing_credit_lots SET remaining_micros = ?3
+              WHERE id = ?1 AND workspace_id = ?2 AND remaining_micros = ?4`,
+            lot.id,
+            event.workspaceId,
+            after,
+            lot.remaining_micros,
+          ),
+        );
+      }
+      statements.push(
+        stmt(
+          db,
+          `UPDATE workspace_subscriptions SET refunded_cents = ?2, updated_at = ?3
+            WHERE workspace_id = ?1 AND refunded_cents <= ?2`,
+          event.workspaceId,
+          cumulativeAmountCents,
+          nowIso,
+        ),
+      );
+      break;
+    }
+
+    case "credit.comp_granted": {
+      if (input.actorLogin === undefined) {
+        return { kind: "refused", reason: "an operator comp grant needs its operator for audit" };
+      }
+      const { grantId, amountMicros, expiresAt, reason } = event.payload;
+      const lotId = `comp:${grantId}`;
+      statements.push(
+        grantLotStatement(db, {
+          lotId,
+          workspaceId: event.workspaceId,
+          source: "comp",
+          grantedMicros: amountMicros,
+          expiresAt,
+          catalogVersionId: null,
+          sourceRef: reason,
+          nowIso,
+        }),
+        grantEntryStatement(db, { lotId, workspaceId: event.workspaceId, nowIso }),
+        stmt(
+          db,
+          AUDIT_INSERT_SQL,
+          crypto.randomUUID(),
+          input.actorLogin,
+          "workspace.credit.grant",
+          event.workspaceId,
+          JSON.stringify({ grantId, amountMicros, expiresAt, reason }),
+          nowIso,
+        ),
+      );
+      break;
+    }
+
+    case "operator.plan_override": {
+      if (input.actorLogin === undefined) {
+        return { kind: "refused", reason: "an operator plan override needs its operator for audit" };
+      }
+      const exists = await db
+        .prepare(`SELECT 1 AS found FROM plans WHERE id = ?1`)
+        .bind(event.payload.planId)
+        .first<{ found: number }>();
+      if (exists === null) {
+        return { kind: "refused", reason: `unknown plan '${event.payload.planId}'` };
+      }
+      const before = (await resolveWorkspacePlan(db, event.workspaceId, "saas")).id;
+      statements.push(
+        stmt(db, OPERATOR_PLAN_UPSERT_SQL, event.workspaceId, event.payload.planId, nowIso),
+        stmt(
+          db,
+          AUDIT_INSERT_SQL,
+          crypto.randomUUID(),
+          input.actorLogin,
+          "workspace.plan.set",
+          event.workspaceId,
+          JSON.stringify({ before, after: event.payload.planId }),
+          nowIso,
+        ),
+      );
+      break;
+    }
+  }
+
+  try {
+    await db.batch(statements);
+  } catch (err) {
+    // A concurrent identical transport identity lost the insert race: same
+    // event, no second application.
+    if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+      return { kind: "duplicate" };
+    }
+    throw err;
+  }
+
+  await rebuildWorkspaceBillingProjection(db, event.workspaceId, now);
+  return { kind: "applied", sequence: event.sequence, type: event.type };
+}
+
+/**
+ * The single operator plan writer. It validates the catalogue and the live
+ * tenant first, then applies one audited `operator.plan_override` event, so no
+ * direct `workspace_subscriptions` update exists outside event application.
+ */
+export async function applyOperatorPlanOverride(
+  db: D1Like,
+  input: {
+    workspaceId: string;
+    planId: string;
+    actorLogin: string;
+    now: string;
+    reason?: string;
+  },
+): Promise<SetWorkspacePlanOutcome> {
+  const plan = await db
+    .prepare(`SELECT 1 AS found FROM plans WHERE id = ?1`)
+    .bind(input.planId)
+    .first<{ found: number }>();
+  if (plan === null) return { kind: "unknown_plan" };
+
+  const workspace = await db
+    .prepare(`SELECT 1 AS found FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`)
+    .bind(input.workspaceId)
+    .first<{ found: number }>();
+  if (workspace === null) return { kind: "unknown_workspace" };
+
+  const at = normalizeRfc3339(input.now);
+  if (at === undefined) throw new Error(`operator override needs an RFC3339 instant, got '${input.now}'`);
+
+  const event: BillingEventEnvelope = {
+    version: 1,
+    source: "operator",
+    sourceEventId: `operator:${crypto.randomUUID()}`,
+    workspaceId: input.workspaceId,
+    sequence: await nextSequence(db, input.workspaceId),
+    type: "operator.plan_override",
+    occurredAt: at,
+    effectiveAt: at,
+    payload: {
+      planId: input.planId,
+      reason: input.reason ?? `operator plan assignment by ${input.actorLogin}`,
+      expiresAt: null,
+    },
+  };
+
+  const outcome = await applyBillingEvent(db, { event, actorLogin: input.actorLogin }, new Date(at));
+  if (outcome.kind === "refused") throw new Error(outcome.reason);
+  return { kind: "ok", planId: input.planId };
+}
+
+/**
+ * The single operator comp-grant writer: one audited `credit.comp_granted`
+ * event. It mints a `comp` lot and can never create a top-up purchase.
+ */
+export async function applyOperatorCreditGrant(
+  db: D1Like,
+  input: {
+    workspaceId: string;
+    amountMicros: number;
+    expiresAt: string | null;
+    reason: string;
+    actorLogin: string;
+    now: string;
+  },
+): Promise<{ grantId: string }> {
+  if (!Number.isSafeInteger(input.amountMicros) || input.amountMicros <= 0) {
+    throw new Error("a comp grant needs a positive safe-integer micro-Credit amount");
+  }
+  if (!(await workspaceExists(db, input.workspaceId))) {
+    throw new Error(`unknown workspace '${input.workspaceId}'`);
+  }
+  const at = normalizeRfc3339(input.now);
+  if (at === undefined) throw new Error(`operator comp grant needs an RFC3339 instant, got '${input.now}'`);
+
+  const grantId = crypto.randomUUID();
+  const event: BillingEventEnvelope = {
+    version: 1,
+    source: "operator",
+    sourceEventId: `operator:${crypto.randomUUID()}`,
+    workspaceId: input.workspaceId,
+    sequence: await nextSequence(db, input.workspaceId),
+    type: "credit.comp_granted",
+    occurredAt: at,
+    effectiveAt: at,
+    payload: {
+      grantId,
+      amountMicros: input.amountMicros,
+      expiresAt: input.expiresAt,
+      reason: input.reason,
+    },
+  };
+
+  const outcome = await applyBillingEvent(db, { event, actorLogin: input.actorLogin }, new Date(at));
+  if (outcome.kind === "refused") throw new Error(outcome.reason);
+  return { grantId };
+}
+
+/**
+ * The retirement's billing half, for `deleteWorkspace`'s existing batch.
+ *
+ * A retired tenant's subscription is closed by one `system`
+ * `subscription.expired` event carrying the same retirable guard the deletion
+ * batch already uses, so a refused retirement (official workspace, already
+ * gone) writes no event either. Returned statements are appended AFTER the
+ * existing stamp/facts pair, which keeps that batch's result indexes stable.
+ */
+export async function workspaceRetirementBillingStatements(
+  db: D1Like,
+  workspaceId: string,
+  now: string,
+): Promise<D1StatementLike[]> {
+  const subscription = await readSubscription(db, workspaceId);
+  const subscriptionRef = subscription?.subscription_ref ?? workspaceId;
+  const sequence = await nextSequence(db, workspaceId);
+  const payload = { subscriptionRef };
+  const payloadHash = await sha256Hex(JSON.stringify(["subscription.expired", payload]));
+
+  return [
+    stmt(
+      db,
+      `INSERT INTO billing_events (
+         source, source_event_id, workspace_id, sequence, type, occurred_at,
+         effective_at, payload, payload_hash, outcome, received_at
+       )
+       SELECT 'system', ?2, ?1, ?3, 'subscription.expired', ?4, ?4, ?5, ?6, 'applied', ?4
+        WHERE ${RETIREABLE_SQL}
+       ON CONFLICT DO NOTHING`,
+      workspaceId,
+      `system:retire:${workspaceId}`,
+      sequence,
+      now,
+      JSON.stringify(payload),
+      payloadHash,
+    ),
+    stmt(
+      db,
+      `UPDATE workspace_subscriptions
+          SET status = 'expired', cancel_at_period_end = 1, updated_at = ?2
+        WHERE workspace_id = ?1 AND status IN ('active', 'canceled') AND ${RETIREABLE_SQL}`,
+      workspaceId,
+      now,
+    ),
+    // The terminal expiry pair carries the same guard, so a refused retirement
+    // leaves the tenant's lots untouched.
+    ...expireAllSubscriptionStatements(db, workspaceId, now, RETIREABLE_SQL),
+  ];
+}

@@ -122,6 +122,7 @@ import { listUsers } from "./users";
 import { adminPaginationOf, parseAdminListQuery } from "./list-page";
 import { readReviewUsagePage, reviewUsageMonth } from "../dashboard/review-usage-store";
 import { WORKSPACE_SLUG_PATTERN, listWorkspaces, readOfficialWorkspace, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
+import { applyOperatorCreditGrant } from "../store/billing-events";
 import {
   createQuotaVersion,
   listPlans,
@@ -939,6 +940,69 @@ async function assignPlan(c: AdminContext): Promise<Response> {
   return c.json({ workspaceId, planId: outcome.planId });
 }
 
+/**
+ * `POST /api/workspaces/:id/credit-grants` — the one operator comp writer.
+ *
+ * It applies an audited `credit.comp_granted` event: a `comp` lot, never a
+ * top-up purchase, so nothing here can stand in for a paid Phase 2 product.
+ * The amount is positive safe-integer micro-Credits and the reason is
+ * required, because the audit row is the operator's only record.
+ */
+async function grantCredits(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = adminMutationDb(c);
+  if (!db) return c.notFound();
+  const workspaceId = c.req.param("id");
+  if (!workspaceId) return c.notFound();
+
+  let parsed: unknown = {};
+  try {
+    parsed = await c.req.json();
+  } catch {
+  }
+  const invalid = (detail: string) => c.json({ error: `invalid credit grant: ${detail}` }, 400);
+  if (parsed === null || typeof parsed !== "object") return invalid("body must be a JSON object");
+  const { amountMicros, expiresAt, reason } = parsed as {
+    amountMicros?: unknown;
+    expiresAt?: unknown;
+    reason?: unknown;
+  };
+  if (typeof amountMicros !== "number" || !Number.isSafeInteger(amountMicros) || amountMicros <= 0) {
+    return invalid("amountMicros must be a positive safe integer of micro-Credits");
+  }
+  if (typeof reason !== "string" || reason.trim().length === 0) {
+    return invalid("reason must be non-empty");
+  }
+  const now = new Date().toISOString();
+  if (expiresAt !== undefined && expiresAt !== null) {
+    if (typeof expiresAt !== "string" || Number.isNaN(Date.parse(expiresAt))) {
+      return invalid("expiresAt must be an RFC3339 instant");
+    }
+    if (new Date(expiresAt).toISOString() <= now) {
+      return invalid("expiresAt must be in the future");
+    }
+  }
+
+  const workspace = await db
+    .prepare("SELECT 1 AS found FROM workspaces WHERE id = ? AND deleted_at IS NULL")
+    .bind(workspaceId)
+    .first<{ found: number }>();
+  if (workspace === null) return c.json({ error: "workspace not found" }, 404);
+
+  const normalizedExpiry =
+    typeof expiresAt === "string" ? new Date(expiresAt).toISOString() : null;
+  const { grantId } = await applyOperatorCreditGrant(db, {
+    workspaceId,
+    amountMicros,
+    expiresAt: normalizedExpiry,
+    reason,
+    actorLogin: login,
+    now,
+  });
+  return c.json({ grantId, workspaceId, amountMicros, expiresAt: normalizedExpiry }, 201);
+}
+
 async function setSlug(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
@@ -1250,6 +1314,7 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
   { method: "post", path: "/api/quota-versions/preview", handler: previewQuotaVersion },
   { method: "post", path: "/api/quota-versions", handler: publishQuotaVersion },
   { method: "patch", path: "/api/workspaces/:id/plan", handler: assignPlan },
+  { method: "post", path: "/api/workspaces/:id/credit-grants", handler: grantCredits },
   { method: "patch", path: "/api/workspaces/:id/slug", handler: setSlug },
   { method: "patch", path: "/api/official-workspace", handler: assignOfficialWorkspace },
   { method: "patch", path: "/api/bots/:botId/scope", handler: assignAppScope },
