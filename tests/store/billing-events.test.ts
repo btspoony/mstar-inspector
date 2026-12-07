@@ -346,6 +346,206 @@ describe("the subscription state machine derives grants and revocations", () => 
     expect(facts.subscription()).toMatchObject({ payment_status: "current", grace_until: null });
   });
 
+  /**
+   * Paired with the gateway's public projection.
+   *
+   * These envelopes are byte-for-byte the shape the gateway emits for "period B
+   * is dunned, period C pays while B is still outstanding" and for "B finally
+   * pays". The gateway asserts that shape in
+   * `mstar-payment-gateway/tests/contracts/public-billing-events.test.ts`; here
+   * the same rows go through the real intake, so the consumer transitions —
+   * grace deadline, stale period, reference matching — are proven against the
+   * code that runs in production rather than a model of it.
+   */
+  describe("paired with the gateway's public projection", () => {
+    const B_START = "2027-01-05T00:00:00.000Z";
+    const B_END = "2027-02-05T00:00:00.000Z";
+    const B_DUNNED_AT = "2027-01-06T00:00:00.000Z";
+    const C_START = "2027-02-05T00:00:00.000Z";
+    const C_END = "2027-03-05T00:00:00.000Z";
+    const C_PAID_AT = "2027-02-07T00:00:00.000Z";
+    const B_PAID_AT = "2027-02-10T00:00:00.000Z";
+    const B_GRACE_UNTIL = "2027-01-08T00:00:00.000Z";
+
+    function gatewayEvent(input: {
+      sourceEventId: string;
+      sequence: number;
+      type: string;
+      occurredAt: string;
+      effectiveAt: string;
+      payload: Record<string, unknown>;
+    }): Record<string, unknown> {
+      return { version: 1, source: "gateway", workspaceId: WORKSPACE, ...input };
+    }
+
+    function withGrace(database: TestD1): TestD1 {
+      database.raw
+        .prepare(
+          "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('billing.past_due_grace_hours', '48', ?)",
+        )
+        .run(AT);
+      return database;
+    }
+
+    async function dunnedThenCPaid(database: TestD1): Promise<void> {
+      const facts = factsOf(database);
+      await applyOn(database, started());
+      expect(
+        await applyOn(
+          database,
+          gatewayEvent({
+            sourceEventId: "evt-past-due-b",
+            sequence: 2,
+            type: "subscription.past_due",
+            occurredAt: B_DUNNED_AT,
+            effectiveAt: B_DUNNED_AT,
+            payload: { subscriptionRef: "sub-1" },
+          }),
+        ),
+      ).toMatchObject({ kind: "applied" });
+      expect(facts.subscription()).toMatchObject({
+        payment_status: "past_due",
+        grace_until: B_GRACE_UNTIL,
+      });
+
+      // C pays. The consumer's own `renewed` transition clears the payment
+      // status — the behaviour the gateway's correction exists to answer.
+      expect(
+        await applyOn(
+          database,
+          gatewayEvent({
+            sourceEventId: "evt-renewed-c",
+            sequence: 3,
+            type: "subscription.renewed",
+            occurredAt: C_PAID_AT,
+            effectiveAt: C_START,
+            payload: { subscriptionRef: "sub-1", planId: "pro", periodStart: C_START, periodEnd: C_END },
+          }),
+          { now: new Date(C_PAID_AT) },
+        ),
+      ).toMatchObject({ kind: "applied" });
+      expect(facts.subscription()).toMatchObject({ payment_status: "current", grace_until: null });
+
+      // The gateway's correction re-asserts B with the dunning instant it holds.
+      expect(
+        await applyOn(
+          database,
+          gatewayEvent({
+            sourceEventId: "evt-correction-b",
+            sequence: 4,
+            type: "subscription.past_due",
+            occurredAt: C_PAID_AT,
+            effectiveAt: B_DUNNED_AT,
+            payload: { subscriptionRef: "sub-1" },
+          }),
+          { now: new Date(C_PAID_AT) },
+        ),
+      ).toMatchObject({ kind: "applied" });
+    }
+
+    test("paying C leaves B dunned with its ORIGINAL grace deadline", async () => {
+      const database = withGrace(db());
+      const facts = factsOf(database);
+      await dunnedThenCPaid(database);
+
+      expect(facts.subscription()).toMatchObject({
+        payment_status: "past_due",
+        grace_until: B_GRACE_UNTIL,
+      });
+      // C's allowance was granted even though the subscription stays dunned.
+      expect(facts.lots().map((lot) => lot.id)).toContain(`subscription:${WORKSPACE}:sub-1:${C_START}`);
+    });
+
+    test("a second payment while B stays dunned cannot move the deadline", async () => {
+      const database = withGrace(db());
+      const facts = factsOf(database);
+      await dunnedThenCPaid(database);
+
+      // A further correction from a later payment repeats the same instant.
+      await applyOn(
+        database,
+        gatewayEvent({
+          sourceEventId: "evt-correction-b-again",
+          sequence: 5,
+          type: "subscription.past_due",
+          occurredAt: "2027-02-20T00:00:00.000Z",
+          effectiveAt: B_DUNNED_AT,
+          payload: { subscriptionRef: "sub-1" },
+        }),
+        { now: new Date("2027-02-20T00:00:00.000Z") },
+      );
+      expect(facts.subscription()).toMatchObject({ grace_until: B_GRACE_UNTIL });
+    });
+
+    test("B's last payment is a stale period, then recovery clears the dunning", async () => {
+      const database = withGrace(db());
+      const facts = factsOf(database);
+      await dunnedThenCPaid(database);
+
+      // B pays after C: its period event is older than the live period, so it
+      // changes nothing — the gateway says so too.
+      expect(
+        await applyOn(
+          database,
+          gatewayEvent({
+            sourceEventId: "evt-renewed-b-late",
+            sequence: 5,
+            type: "subscription.renewed",
+            occurredAt: B_PAID_AT,
+            effectiveAt: B_START,
+            payload: { subscriptionRef: "sub-1", planId: "pro", periodStart: B_START, periodEnd: B_END },
+          }),
+          { now: new Date(B_PAID_AT) },
+        ),
+      ).toMatchObject({ kind: "ignored_stale" });
+      expect(facts.subscription()).toMatchObject({
+        current_period_start: C_START,
+        payment_status: "past_due",
+      });
+
+      expect(
+        await applyOn(
+          database,
+          gatewayEvent({
+            sourceEventId: "evt-recovered-b",
+            sequence: 6,
+            type: "subscription.recovered",
+            occurredAt: B_PAID_AT,
+            effectiveAt: B_PAID_AT,
+            payload: { subscriptionRef: "sub-1" },
+          }),
+          { now: new Date(B_PAID_AT) },
+        ),
+      ).toMatchObject({ kind: "applied" });
+      expect(facts.subscription()).toMatchObject({ payment_status: "current", grace_until: null });
+    });
+
+    test("a dunning for another subscription reference is ignored", async () => {
+      const database = withGrace(db());
+      const facts = factsOf(database);
+      await dunnedThenCPaid(database);
+
+      expect(
+        await applyOn(
+          database,
+          gatewayEvent({
+            sourceEventId: "evt-past-due-other-ref",
+            sequence: 5,
+            type: "subscription.past_due",
+            occurredAt: C_PAID_AT,
+            effectiveAt: B_DUNNED_AT,
+            payload: { subscriptionRef: "sub-replaced" },
+          }),
+          { now: new Date(C_PAID_AT) },
+        ),
+      ).toMatchObject({ kind: "ignored_stale" });
+      expect(facts.subscription()).toMatchObject({
+        payment_status: "past_due",
+        grace_until: B_GRACE_UNTIL,
+      });
+    });
+  });
+
   test("past_due without a stored setting pins the 72-hour default", async () => {
     const database = db();
     const facts = factsOf(database);
