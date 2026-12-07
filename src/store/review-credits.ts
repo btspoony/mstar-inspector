@@ -339,10 +339,11 @@ export async function authorizeReviewExecution(
   const expiresAt = new Date(now.getTime() + AUTHORIZATION_TTL_MS).toISOString();
   // The reservation and the read model commit together, so the displayed
   // reserved amount moves with the hold instead of waiting for another event.
-  await db.batch([
+  const [inserted] = await db.batch([
     holdStatement(db, { ...pins, amountMicros, at, expiresAt }),
     billingProjectionStatement(db, input.workspaceId, at),
   ]);
+  const created = (inserted?.meta.changes ?? 0) > 0;
 
   const hold = await readHold(db, input.executionToken);
   if (hold === null) {
@@ -365,7 +366,14 @@ export async function authorizeReviewExecution(
   // like a replay: the same workspace and review identity, and an entitlement
   // that still holds. A twin whose period was revoked while it inserted must
   // not be handed back as an authorization.
-  return replayAuthorization(db, input, hold, at);
+  const decision = await replayAuthorization(db, input, hold, at);
+  // A hold THIS call opened and then refused is surrendered in the same
+  // moment: a reservation may never occupy the workspace's Credits until the
+  // sweep notices it. A losing twin is not ours to release.
+  if (created && decision.kind === "refused") {
+    await releaseCreditAuthorization(db, input.executionToken, now);
+  }
+  return decision;
 }
 
 /** The stored reservation's pins, checked against the identity the request names. */

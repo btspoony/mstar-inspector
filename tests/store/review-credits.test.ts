@@ -495,6 +495,21 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     });
   });
 
+  test("a refund between the hold commit and its recheck releases the new hold", async () => {
+    const database = db();
+    seedCatalog(database, "cat-pro", "pro");
+    seedLot(database, "lot-comp", 500_000);
+
+    const result = await authorizeReviewExecution(refundOnSubscriptionRecheck(database), authInput());
+
+    expect(result).toEqual({ kind: "refused", refusal: "billing-period-unconfigured" });
+    // The reservation this call opened is surrendered with its projection, so
+    // the comp Credits are available immediately instead of until the sweep.
+    expect(holdOf(database, "exec-1")).toMatchObject({ status: "released", resolved_at: AT });
+    expect((await readCreditBalance(database, WORKSPACE, NOW)).availableMicros).toBe(500_000);
+    expect((await readWorkspaceBillingProjection(database, WORKSPACE))?.reservedMicros).toBe(0);
+  });
+
   test("a refund landing between the entitlement read and the hold insert refuses", async () => {
     const database = db();
     seedCatalog(database, "cat-pro", "pro");
@@ -530,6 +545,35 @@ function holdInsertRace(database: TestD1, before: () => void): D1Like {
   return {
     prepare: (query: string) =>
       query.includes("INSERT INTO billing_credit_holds")
+        ? wrap(database.prepare(query))
+        : database.prepare(query),
+    batch: (statements: D1StatementLike[]) => database.batch(statements),
+  };
+}
+
+/**
+ * A D1 face that refunds the subscription on the SECOND read of it: the
+ * preflight's entitlement read is the first, the post-insert recheck the second.
+ */
+function refundOnSubscriptionRecheck(database: TestD1): D1Like {
+  let reads = 0;
+  const wrap = (statement: D1StatementLike): D1StatementLike => ({
+    bind: (...values: unknown[]) => wrap(statement.bind(...values)),
+    first: async <T,>() => {
+      reads += 1;
+      if (reads === 2) {
+        database.raw
+          .prepare(`UPDATE workspace_subscriptions SET status = 'refunded' WHERE workspace_id = ?`)
+          .run(WORKSPACE);
+      }
+      return statement.first<T>();
+    },
+    all: <T,>() => statement.all<T>(),
+    run: <T,>() => statement.run<T>(),
+  });
+  return {
+    prepare: (query: string) =>
+      query.includes("FROM workspace_subscriptions")
         ? wrap(database.prepare(query))
         : database.prepare(query),
     batch: (statements: D1StatementLike[]) => database.batch(statements),
