@@ -179,6 +179,18 @@ export async function readCheckRecoveryOwed(
   return raw === null ? null : toRow(raw);
 }
 
+/** Read one unresolved row by its stable id (the handoff compatibility check). */
+export async function readCheckRecoveryOwedById(
+  db: D1Like,
+  id: string,
+): Promise<CheckRecoveryOwedRow | null> {
+  const raw = await db
+    .prepare(`SELECT ${SELECT_COLUMNS} FROM check_recovery_owed WHERE id = ? AND resolved_ms IS NULL`)
+    .bind(id)
+    .first<RawOwedRow>();
+  return raw === null ? null : toRow(raw);
+}
+
 /** The bounded M7 lane: unresolved rows whose next attempt is due. */
 export async function listCheckRecoveryOwed(
   db: D1Like,

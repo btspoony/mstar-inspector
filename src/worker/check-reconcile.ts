@@ -630,6 +630,16 @@ async function reconcileRecoveryDebt(
             own.identity.headSha === headSha &&
             (await repairCheckPublicationLink(db, own.identity.attemptId, publicationId, headSha, nowMs))
           ) {
+            // A repaired TERMINAL row goes through the existing proof-based
+            // terminal path: it reopens one correction when the publication
+            // proof contradicts the frozen conclusion (a no-op otherwise).
+            const repaired = await getCheckAttempt(db, own.identity.attemptId);
+            if (repaired !== null) {
+              await reconcileCheckAttempt(
+                env, db, now, budget, transport, credentials, cache, repaired, log, summary,
+                updateBudgetMs, false, checkEventContext(db, undefined),
+              );
+            }
             if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
             continue;
           }
