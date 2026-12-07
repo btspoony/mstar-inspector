@@ -8,9 +8,11 @@
  * no spend decision consumes it, which is why lag in this table can never
  * permit or refuse a review. RP quota enforcement is unchanged by this table;
  * financial Credit authorization independence is Task 8 evidence.
- * `billingProjectionStatement` is the only writer, and an event application
- * places it in its own batch so the refresh commits or rolls back with the facts
- * it explains. The ledger and the lots stay the authority.
+ * `billingProjectionStatement` is the writer for grants, expiry and hold
+ * release, and the 0142 consuming trigger owns the spend's refresh (only an
+ * actual ledger insert may refresh). Either way the refresh rides the batch that
+ * produced the fact, so it cannot commit without it. The ledger and the lots
+ * stay the authority.
  */
 import type {
   BillingPaymentStatus,
@@ -195,21 +197,6 @@ export function billingProjectionStatement(
   return db.prepare(PROJECTION_UPSERT_SQL).bind(workspaceId, at);
 }
 
-/**
- * The same refresh stamped with the instant the ledger row it explains was
- * written at. A spend has exactly one time boundary — the statement clock of
- * its consumption INSERT — so the read model reads `created_at` back from that
- * entry (primary-key lookup) instead of being handed a second, earlier instant.
- * The fallback is the same statement clock, never a caller-supplied time.
- */
-export function billingProjectionStatementForEntry(
-  db: Pick<D1Like, "prepare">,
-  workspaceId: string,
-  entryId: string,
-): D1StatementLike {
-  const instant = `COALESCE((SELECT created_at FROM billing_credit_entries WHERE id = ?2), ${BILLING_SQL_NOW})`;
-  return db.prepare(projectionUpsertSql(instant)).bind(workspaceId, entryId);
-}
 
 /**
  * Rebuild one workspace's projection and return it.

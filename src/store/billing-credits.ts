@@ -17,11 +17,7 @@ import type { CreditLot } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FREE_PLAN_ID } from "../dashboard/entitlement";
 import { ensureBillingCatalogSnapshot } from "./billing-catalog";
-import {
-  BILLING_SQL_NOW,
-  billingProjectionStatement,
-  billingProjectionStatementForEntry,
-} from "./billing-projection";
+import { BILLING_SQL_NOW, billingProjectionStatement } from "./billing-projection";
 import { quotaMonth } from "./quota-store";
 import type { D1Like, D1StatementLike } from "./types";
 
@@ -303,8 +299,6 @@ export async function creditDebitStatements(
 
   const statements: D1StatementLike[] = [];
   let allocated = 0;
-  /** The entry the projection reads its commit instant back from. */
-  let firstEntryId = `consume:${input.executionToken}`;
 
   if (amount === 0) {
     statements.push(
@@ -348,7 +342,6 @@ export async function creditDebitStatements(
       const plan = JSON.stringify(
         allocations.map((allocation) => ({ lot: allocation.lotId, amount: -allocation.take })),
       );
-      firstEntryId = `consume:${input.executionToken}:${allocations[0]!.lotId}`;
       statements.push(
         stmt(
           db,
@@ -405,11 +398,11 @@ export async function creditDebitStatements(
       input.executionToken,
       amount,
     ),
-    // The read model catches up in the same batch, stamped with the instant the
-    // consumption entry itself committed — a spend has one time boundary, not a
-    // preparation instant and a write instant.
-    billingProjectionStatementForEntry(db, input.workspaceId, firstEntryId),
   );
+  // The projection refresh is deliberately NOT composed here: the 0142 AFTER
+  // INSERT trigger owns it, so only a row that was actually inserted refreshes
+  // the read model. A duplicate or a prepared replay inserts nothing and
+  // therefore cannot re-stamp a later month with this entry's instant.
 
   return { statements, allocatedMicros: allocated, shortfallMicros: amount - allocated };
 }

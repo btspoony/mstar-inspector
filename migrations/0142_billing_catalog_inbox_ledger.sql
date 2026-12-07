@@ -216,56 +216,6 @@ BEGIN
   SELECT RAISE(ABORT, 'billing_credit_entries is append-only');
 END;
 
--- A consumption is the one ledger insert that must move a lot balance, so the
--- move lives here instead of in a writer: an `INSERT OR IGNORE` that hits the
--- deterministic id or a partial unique index inserts nothing and therefore
--- never fires this trigger, which is what makes a replayed consumption debit
--- exactly once. The entry's `created_at` is minted by the inserting statement's
--- own SQL clock, so the expiry comparison is the instant the row actually
--- commits — never the caller's preparation-time read. FEFO is re-checked
--- against the authoritative lot rows: a concurrent grant that sorts before the
--- debited lot aborts the batch instead of being silently skipped. The column
--- CHECKs (`remaining_micros >= 0` and `<= granted_micros`) are the overdraw and
--- over-credit guards on the decrement itself.
-CREATE TRIGGER billing_credit_entries_consume
-AFTER INSERT ON billing_credit_entries
--- A missing lot is the foreign key's refusal, not this trigger's: skipping the
--- body lets the FK abort with its own diagnostic.
-WHEN NEW.kind = 'consume' AND NEW.lot_id IS NOT NULL
- AND EXISTS (SELECT 1 FROM billing_credit_lots WHERE id = NEW.lot_id)
-BEGIN
-  SELECT RAISE(ABORT, 'billing consumption targets an expired Credit lot')
-   WHERE NOT EXISTS (
-     SELECT 1 FROM billing_credit_lots l
-      WHERE l.id = NEW.lot_id AND l.workspace_id = NEW.workspace_id
-        AND (l.expires_at IS NULL OR l.expires_at > NEW.created_at));
-
-  SELECT RAISE(ABORT, 'billing consumption skips an earlier FEFO Credit lot')
-   WHERE EXISTS (
-     SELECT 1
-       FROM billing_credit_lots l, billing_credit_lots cur
-      WHERE cur.id = NEW.lot_id
-        AND l.workspace_id = NEW.workspace_id
-        AND cur.workspace_id = NEW.workspace_id
-        AND l.id <> cur.id
-        AND l.remaining_micros > 0
-        AND (l.expires_at IS NULL OR l.expires_at > NEW.created_at)
-        AND (
-          (l.expires_at IS NULL) < (cur.expires_at IS NULL)
-          OR ((l.expires_at IS NULL) = 0 AND (cur.expires_at IS NULL) = 0
-              AND (l.expires_at < cur.expires_at
-                   OR (l.expires_at = cur.expires_at
-                       AND (l.sequence < cur.sequence
-                            OR (l.sequence = cur.sequence AND l.id < cur.id)))))
-          OR ((l.expires_at IS NULL) = 1 AND (cur.expires_at IS NULL) = 1
-              AND (l.sequence < cur.sequence
-                   OR (l.sequence = cur.sequence AND l.id < cur.id)))));
-
-  UPDATE billing_credit_lots
-     SET remaining_micros = remaining_micros + NEW.amount_micros
-   WHERE id = NEW.lot_id AND workspace_id = NEW.workspace_id;
-END;
-
 -- The only pre-start reservation: one review-execution authorization keyed by
 -- the durable `execution_token`, which is why the token is the primary key
 -- and a replay cannot open a second hold. `active` means unresolved and only
@@ -332,6 +282,107 @@ CREATE TABLE workspace_billing_projection (
 -- its pinned snapshot, cancellation, payment/grace state and the cumulative
 -- refunded amount. Every default is the pre-billing state, so the Free row
 -- and every historical row keep their current meaning without an UPDATE.
+-- A consumption is the one ledger insert that moves a lot balance and changes a
+-- workspace's Credit position, so both effects live here instead of in a
+-- writer. The trigger only fires for a row that was actually inserted: a
+-- prepared duplicate inserts nothing, so it neither debits nor re-stamps the
+-- read model — the decisive property is that no insert means no effect at all,
+-- not that a writer remembered to skip.
+--
+-- The entry's `created_at` is minted by the inserting statement's own SQL clock,
+-- so the expiry and FEFO checks below and the projection's instant are the same
+-- one value — never a caller's preparation-time read.
+CREATE TRIGGER billing_credit_entries_consume
+AFTER INSERT ON billing_credit_entries
+-- A lot-less row (a zero-rate spend) has no balance to move but still refreshes
+-- the projection. A lot id that does not exist is the foreign key's refusal, not
+-- this trigger's: skipping the body lets the FK abort with its own diagnostic.
+WHEN NEW.kind = 'consume'
+ AND (NEW.lot_id IS NULL
+      OR EXISTS (SELECT 1 FROM billing_credit_lots WHERE id = NEW.lot_id))
+BEGIN
+  SELECT RAISE(ABORT, 'billing consumption targets an expired Credit lot')
+   WHERE NEW.lot_id IS NOT NULL
+     AND NOT EXISTS (
+       SELECT 1 FROM billing_credit_lots l
+        WHERE l.id = NEW.lot_id AND l.workspace_id = NEW.workspace_id
+          AND (l.expires_at IS NULL OR l.expires_at > NEW.created_at));
+
+  SELECT RAISE(ABORT, 'billing consumption skips an earlier FEFO Credit lot')
+   WHERE NEW.lot_id IS NOT NULL
+     AND EXISTS (
+       SELECT 1
+         FROM billing_credit_lots l, billing_credit_lots cur
+        WHERE cur.id = NEW.lot_id
+          AND l.workspace_id = NEW.workspace_id
+          AND cur.workspace_id = NEW.workspace_id
+          AND l.id <> cur.id
+          AND l.remaining_micros > 0
+          AND (l.expires_at IS NULL OR l.expires_at > NEW.created_at)
+          AND (
+            (l.expires_at IS NULL) < (cur.expires_at IS NULL)
+            OR ((l.expires_at IS NULL) = 0 AND (cur.expires_at IS NULL) = 0
+                AND (l.expires_at < cur.expires_at
+                     OR (l.expires_at = cur.expires_at
+                         AND (l.sequence < cur.sequence
+                              OR (l.sequence = cur.sequence AND l.id < cur.id)))))
+            OR ((l.expires_at IS NULL) = 1 AND (cur.expires_at IS NULL) = 1
+                AND (l.sequence < cur.sequence
+                     OR (l.sequence = cur.sequence AND l.id < cur.id)))));
+
+  -- The column CHECKs (`remaining_micros >= 0` and `<= granted_micros`) are the
+  -- overdraw and over-credit guards on this decrement.
+  UPDATE billing_credit_lots
+     SET remaining_micros = remaining_micros + NEW.amount_micros
+   WHERE id = NEW.lot_id AND workspace_id = NEW.workspace_id;
+
+  -- The read model, refreshed in the same trigger: it mirrors the derivation in
+  -- `src/store/billing-projection.ts` but stamped with THIS entry's instant, so
+  -- a spend is visible to the next display read without a second time boundary.
+  INSERT INTO workspace_billing_projection (
+    workspace_id, plan_id, subscription_status, payment_status,
+    current_period_start, current_period_end, cancel_at_period_end, grace_until,
+    catalog_version_id, balance_micros, reserved_micros, included_remaining_micros,
+    updated_at
+  )
+  SELECT
+    NEW.workspace_id,
+    COALESCE(s.plan_id, 'free'),
+    COALESCE(s.status, 'active'),
+    COALESCE(s.payment_status, 'current'),
+    s.current_period_start,
+    s.current_period_end,
+    COALESCE(s.cancel_at_period_end, 0),
+    CASE WHEN COALESCE(s.payment_status, 'current') = 'past_due' THEN s.grace_until END,
+    s.catalog_version_id,
+    (SELECT COALESCE(SUM(l.remaining_micros), 0) FROM billing_credit_lots l
+      WHERE l.workspace_id = NEW.workspace_id AND l.remaining_micros > 0
+        AND (l.expires_at IS NULL OR l.expires_at > NEW.created_at)),
+    (SELECT COALESCE(SUM(h.amount_micros), 0) FROM billing_credit_holds h
+      WHERE h.workspace_id = NEW.workspace_id AND h.status = 'active'),
+    (SELECT COALESCE(SUM(l.remaining_micros), 0) FROM billing_credit_lots l
+      WHERE l.workspace_id = NEW.workspace_id AND l.source IN ('free', 'subscription')
+        AND l.remaining_micros > 0
+        AND (l.expires_at IS NULL OR l.expires_at > NEW.created_at)),
+    NEW.created_at
+  FROM (SELECT 1) AS one
+  LEFT JOIN workspace_subscriptions s ON s.workspace_id = NEW.workspace_id
+  WHERE EXISTS (SELECT 1 FROM workspaces w WHERE w.id = NEW.workspace_id)
+  ON CONFLICT (workspace_id) DO UPDATE SET
+    plan_id = excluded.plan_id,
+    subscription_status = excluded.subscription_status,
+    payment_status = excluded.payment_status,
+    current_period_start = excluded.current_period_start,
+    current_period_end = excluded.current_period_end,
+    cancel_at_period_end = excluded.cancel_at_period_end,
+    grace_until = excluded.grace_until,
+    catalog_version_id = excluded.catalog_version_id,
+    balance_micros = excluded.balance_micros,
+    reserved_micros = excluded.reserved_micros,
+    included_remaining_micros = excluded.included_remaining_micros,
+    updated_at = excluded.updated_at;
+END;
+
 ALTER TABLE workspace_subscriptions ADD COLUMN subscription_ref TEXT;
 ALTER TABLE workspace_subscriptions ADD COLUMN catalog_version_id TEXT REFERENCES billing_catalog_versions(id);
 ALTER TABLE workspace_subscriptions ADD COLUMN current_period_start TEXT;

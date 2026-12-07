@@ -415,6 +415,40 @@ describe("FEFO allocation", () => {
     ).toBe(1);
   });
 
+  test("two prepared zero-rate batches leave the read model alone on the second commit", async () => {
+    const database = db();
+    await ensureFreeCreditGrant(database, WORKSPACE, NOW);
+    database.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp)
+         VALUES ('review-1', 6, 'exec-zero', ?, ?, 0)`,
+      )
+      .run(WORKSPACE, AT);
+    const input = debitInput({ executionToken: "exec-zero", amountMicros: 0, seq: 6 });
+
+    // Both batches are prepared before either commits, so the second carries a
+    // first-charge insert rather than the empty replay composition.
+    const first = await creditDebitStatements(database, input);
+    const second = await creditDebitStatements(database, input);
+    expect(second.statements.length).toBeGreaterThan(0);
+
+    await database.batch(first.statements);
+    const january = new Date(JANUARY);
+    await ensureFreeCreditGrant(database, WORKSPACE, january);
+    const januaryProjection = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(januaryProjection?.balanceMicros).toBe(FREE_MICROS);
+    expect(januaryProjection?.updatedAt).toBe(JANUARY);
+
+    // The stale prepared batch inserts no entry, so its trigger never fires and
+    // January's projection survives untouched.
+    await database.batch(second.statements);
+
+    expect(await readWorkspaceBillingProjection(database, WORKSPACE)).toEqual(januaryProjection);
+    expect(
+      count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = 'exec-zero'"),
+    ).toBe(1);
+  });
+
   test("a debit spanning more than 47 lots still fits one statement", async () => {
     const database = db();
     for (let index = 1; index <= 60; index += 1) {
