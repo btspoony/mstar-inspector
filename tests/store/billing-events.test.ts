@@ -836,6 +836,67 @@ describe("a future renewal is deferred, not dropped", () => {
     );
   });
 
+  test("an unrecovered past_due survives the deferred renewal", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 3 }));
+    const grace = facts.subscription()?.grace_until;
+    expect(facts.subscription()).toMatchObject({ payment_status: "past_due", grace_until: grace });
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+
+    // A period boundary does not settle a payment problem.
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      payment_status: "past_due",
+      grace_until: grace,
+    });
+    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+      INCLUDED_MICROS,
+    );
+  });
+
+  test("a recovered past_due lets the deferred renewal start current", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 3 }));
+    await applyOn(database, lifecycle("subscription.recovered", { sourceEventId: "evt-rec", sequence: 4 }));
+
+    await applyDueBillingEvents(database, new Date(PERIOD_END));
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      payment_status: "current",
+      grace_until: null,
+    });
+  });
+
   test("the deferred renewal is applied once even if the scan runs twice at the same instant", async () => {
     const database = db();
     const facts = factsOf(database);
@@ -1032,6 +1093,70 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
     expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
       INCLUDED_MICROS,
     );
+  });
+
+  test("a partial refund of the prior period does not cancel the deferred renewal", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    // A partial refund of the CURRENT period: the subscription stays in force,
+    // so the future period must still be granted.
+    expect(
+      await applyOn(database, refund({ kind: "partial", amountCents: 500, cumulativeAmountCents: 500, sequence: 3 })),
+    ).toEqual({ kind: "applied", sequence: 3, type: "subscription.refunded" });
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+      INCLUDED_MICROS,
+    );
+    expect(facts.subscription()?.current_period_start).toBe(PERIOD_END);
+    // The prior period's lot ends at the new start, so it closes with it; the
+    // new period's grant is what remains spendable.
+    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${AT}`)?.remaining_micros).toBe(0);
+    const balance = await liveBalance(database);
+    expect(balance.includedRemainingMicros).toBe(INCLUDED_MICROS);
+  });
+
+  test("a full refund of the prior period still supersedes the deferred renewal", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    await applyOn(database, refund({ sequence: 3 }));
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+    expect(facts.lots().some((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)).toBe(false);
   });
 
   test("a later replacement subscription supersedes the deferral", async () => {

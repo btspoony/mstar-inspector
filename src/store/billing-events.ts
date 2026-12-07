@@ -435,13 +435,18 @@ const SUBSCRIPTION_REANNOUNCE_SQL = `
  * for an older period from moving the tenant backwards; an equal-start
  * different-reference replacement is still allowed, which is exactly how a
  * subscription swapped at the same instant is recorded.
+ *
+ * `?8`/`?9` are the payment state the new period starts with. A fresh sale is
+ * `current`/NULL; a deferred renewal applied while an unrecovered `past_due` is
+ * still in force keeps that status and its pinned grace deadline, because a
+ * period boundary does not settle a payment problem.
  */
 const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
   INSERT INTO workspace_subscriptions (
     workspace_id, plan_id, status, created_at, updated_at, subscription_ref,
     catalog_version_id, current_period_start, current_period_end,
     cancel_at_period_end, payment_status, grace_until, refunded_cents
-  ) VALUES (?1, ?2, 'active', ?3, ?3, ?4, ?5, ?6, ?7, 0, 'current', NULL, 0)
+  ) VALUES (?1, ?2, 'active', ?3, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, 0)
   ON CONFLICT (workspace_id) DO UPDATE SET
     updated_at = excluded.updated_at,
     plan_id = excluded.plan_id,
@@ -451,8 +456,8 @@ const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
     current_period_start = excluded.current_period_start,
     current_period_end = excluded.current_period_end,
     cancel_at_period_end = 0,
-    payment_status = 'current',
-    grace_until = NULL,
+    payment_status = excluded.payment_status,
+    grace_until = excluded.grace_until,
     refunded_cents = 0
   WHERE workspace_subscriptions.current_period_start IS NULL
      OR workspace_subscriptions.current_period_start <= excluded.current_period_start`;
@@ -496,7 +501,7 @@ const AUDIT_INSERT_SQL = `
 async function subscriptionTransitionStatements(
   db: D1Like,
   event: BillingEventEnvelope,
-  input: { actorLogin?: string },
+  input: { actorLogin?: string; carryPayment?: { status: "past_due"; graceUntil: string | null } },
   now: Date,
   nowIso: string,
 ): Promise<D1StatementLike[] | "deferred" | "ignored_stale"> {
@@ -561,6 +566,7 @@ async function subscriptionTransitionStatements(
         subscription.subscription_ref !== null &&
         subscription.subscription_ref !== subscriptionRef;
 
+      const carry = input.carryPayment;
       statements.push(
         stmt(
           db,
@@ -572,6 +578,8 @@ async function subscriptionTransitionStatements(
           snapshot.id,
           periodStart,
           periodEnd,
+          carry === undefined ? "current" : carry.status,
+          carry === undefined ? null : carry.graceUntil,
         ),
       );
       if (replacement) {
@@ -987,8 +995,15 @@ const SUPERSEDED_SQL = `
          later.type = 'operator.plan_override'
          OR (later.type = 'subscription.expired' AND later.source = 'system')
          OR (
-           later.type IN ('subscription.canceled', 'subscription.expired', 'subscription.refunded')
+           later.type IN ('subscription.canceled', 'subscription.expired')
            AND json_extract(later.payload, '$.subscriptionRef') = ?3
+         )
+         OR (
+           -- A partial refund leaves the subscription in force (it only revokes
+           -- some unused value), so the deferred renewal must still be granted.
+           later.type = 'subscription.refunded'
+           AND json_extract(later.payload, '$.subscriptionRef') = ?3
+           AND json_extract(later.payload, '$.kind') = 'full'
          )
          OR (
            later.type IN ('subscription.started', 'subscription.renewed')
@@ -1099,9 +1114,36 @@ export async function applyDueBillingEvents(
     }
 
     const event = parsed.event;
+    // An unrecovered `past_due` recorded after this deferral is still in force
+    // when its period begins, so the applied renewal must keep that payment
+    // state and its pinned grace instead of declaring the tenant current.
+    const latestPayment = await db
+      .prepare(
+        `SELECT type FROM billing_events
+          WHERE workspace_id = ?1 AND outcome = 'applied' AND sequence > ?2
+            AND type IN ('subscription.past_due', 'subscription.recovered')
+            AND json_extract(payload, '$.subscriptionRef') = ?3
+          ORDER BY sequence DESC LIMIT 1`,
+      )
+      .bind(event.workspaceId, event.sequence, row.subscription_ref ?? "")
+      .first<{ type: string }>();
+    let carryPayment: { status: "past_due"; graceUntil: string | null } | undefined;
+    if (latestPayment?.type === "subscription.past_due") {
+      const stored = await readSubscription(db, event.workspaceId);
+      if (stored !== null && stored.payment_status === "past_due") {
+        carryPayment = { status: "past_due", graceUntil: stored.grace_until };
+      }
+    }
+
     let transition: D1StatementLike[] | "deferred" | "ignored_stale";
     try {
-      transition = await subscriptionTransitionStatements(db, event, {}, now, nowIso);
+      transition = await subscriptionTransitionStatements(
+        db,
+        event,
+        carryPayment === undefined ? {} : { carryPayment },
+        now,
+        nowIso,
+      );
     } catch (err) {
       // The event is due but its configuration is broken: leave it due so a
       // fixed configuration can apply it, instead of dropping it.
