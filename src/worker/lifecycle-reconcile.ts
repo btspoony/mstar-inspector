@@ -34,6 +34,7 @@ import {
   recordLineDiscoveryFailure,
   recordNeedsRecheck,
   resetLineDiscoveryFailures,
+  readPublication,
   recordPublicationProof,
   recordLineDispatchIntent,
   reenableLifecycleForApps,
@@ -549,6 +550,13 @@ async function settlementTailStatements(
   return statement === null ? [] : [statement];
 }
 
+/**
+ * Local apply of a CONFIRMED publication. Its failures are NOT discovery
+ * failures: a proven publication must never be parked `local-error` because a
+ * chunk of its local write failed. The retry is bounded by the same attempt
+ * cap and always stays due, so the next pass resumes from the durable proof and
+ * converges — the confirmed selector keeps such rows even past the cap.
+ */
 async function applyConfirmedPublication(
   db: D1Like,
   now: () => number,
@@ -560,8 +568,8 @@ async function applyConfirmedPublication(
 ): Promise<void> {
   const lease = await claimPublication(db, row.id, HOLDER, now(), row.phase);
   if (lease === null) return;
+  const at = now();
   try {
-    const at = now();
     const tail = await settlementTailStatements(db, row, at);
     const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
     if (applied) {
@@ -569,10 +577,30 @@ async function applyConfirmedPublication(
       emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "applied");
       return;
     }
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "apply rejected (lease/proof/payload gate)", summary, false);
+    await deferProvenApply(db, now, row, lease, "apply rejected (lease/proof/payload gate)", summary);
   } catch (error) {
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, error instanceof Error ? error.message : String(error), summary, false);
+    await deferProvenApply(db, now, row, lease, error instanceof Error ? error.message : String(error), summary);
   }
+}
+
+/**
+ * The apply retry for a row that already carries proof (§6.2 step 7). It is a
+ * separate lane from discovery: `deferPublicationRecovery` keeps the phase
+ * (`confirmed`) and recovery `pending`, schedules its own due time behind the
+ * same bounded backoff, and the confirmed selector surfaces it again whatever
+ * the discovery attempt cap says — so a partial-chunk apply always converges
+ * and never becomes `local-error`.
+ */
+async function deferProvenApply(
+  db: D1Like,
+  now: () => number,
+  row: PublicationRow,
+  lease: Lease,
+  reason: string,
+  summary: LifecycleReconcileSummary,
+): Promise<void> {
+  summary.errors += 1;
+  await deferPublicationRecovery(db, row.id, lease, now() + backoffFor(row.attempts + 1), reason, now());
 }
 
 async function reconcileLineBatches(
@@ -960,6 +988,27 @@ async function discoverUncertainPublication(
   const claim = await claimPublicationRecovery(db, { publicationId: row.id, holder: HOLDER, nowMs: now() });
   if (claim === null) return;
   const lease = claim.lease;
+  // The selector snapshot is a CANDIDATE. Between selection and claim another
+  // holder may have proven or applied this row; only the row read after the
+  // claim decides what this holder does next (§4.3).
+  const current = await readPublication(db, row.id);
+  if (current === null) return;
+  if (current.phase === "failed" || current.phase === "applied" || current.phase === "superseded") return;
+  if (current.proof !== null) {
+    // A proven row needs its local apply, never another observation: applying
+    // under this claim also lands the terminal action for the adoption.
+    const at = now();
+    const tail = await settlementTailStatements(db, current, at);
+    const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
+    if (applied) {
+      summary.applied += 1;
+      emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "applied");
+      return;
+    }
+    await deferProvenApply(db, now, current, lease, "post-proof apply did not complete", summary);
+    return;
+  }
+  row = current;
   let observation: PublicationObservation;
   try {
     observation = await resolved.reviewer.observePublication({
