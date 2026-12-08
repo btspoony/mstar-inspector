@@ -1690,17 +1690,18 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
     const database = db();
     const facts = factsOf(database);
     await applyOn(database, started());
-    // The operator decides the plan first...
+    // The operator decides the plan first, on a LATER clock than the purchase
+    // that follows it — the receipt instant is not the order.
     expect(
       await applyOperatorPlanOverride(database, {
         workspaceId: WORKSPACE,
         planId: "pro",
         actorLogin: "Support-Bot",
-        now: AT,
+        now: new Date(Date.parse(AT) + 3_600_000).toISOString(),
       }),
     ).toEqual({ kind: "ok", planId: "pro" });
 
-    // ...and the tenant buys a future period afterwards.
+    // ...and the tenant buys a future period afterwards, with the earlier clock.
     expect(
       await applyOn(
         database,
@@ -1715,8 +1716,8 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
       ),
     ).toEqual({ kind: "deferred", sequence: 2, dueAt: PERIOD_END });
 
-    // Same instant: only the admission order separates the two, and an older
-    // decision did not displace a period bought after it.
+    // Commit order decides: the override was admitted first even though its
+    // receipt carries the later clock, so it did not displace the purchase.
     expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
       examined: 1,
       applied: 1,
@@ -1767,6 +1768,59 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
     expect(facts.subscription()).toMatchObject({ plan_id: "pro" });
     expect(
       facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`),
+    ).toBe(false);
+  });
+
+  test("an override at operator sequence 2 supersedes a gateway deferral at sequence 1", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    // A near-future first period is deferred at gateway sequence 1 (its terms
+    // are still priceable); the operator then writes sequence 1 (grant) and 2
+    // (override).
+    const soonStart = new Date(NOW.getTime() + 60_000).toISOString();
+    const soonEnd = new Date(Date.parse(soonStart) + 30 * 86_400_000).toISOString();
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-deferred",
+          sequence: 1,
+          periodStart: soonStart,
+          periodEnd: soonEnd,
+        }),
+      ),
+    ).toEqual({ kind: "deferred", sequence: 1, dueAt: soonStart });
+    expect(
+      (
+        await applyOperatorCreditGrant(database, {
+          workspaceId: WORKSPACE,
+          amountMicros: 1_000,
+          expiresAt: null,
+          reason: "before the override",
+          actorLogin: "Support-Bot",
+          now: AT,
+        })
+      ).status,
+    ).toBe("applied");
+    expect(
+      await applyOperatorPlanOverride(database, {
+        workspaceId: WORKSPACE,
+        planId: "pro",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).toEqual({ kind: "ok", planId: "pro" });
+
+    expect(await applyDueBillingEvents(database, new Date(soonStart))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+    // The override committed after the deferral, so it displaced it.
+    expect(facts.subscription()).toMatchObject({ plan_id: "pro" });
+    expect(
+      facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${soonStart}`),
     ).toBe(false);
   });
 

@@ -900,11 +900,13 @@ describe("0150 admission order is the commit order", () => {
       .run(source, sourceEventId, WORKSPACE, sequence, AT, AT, `hash-${sourceEventId}`, receivedAt);
   }
 
-  test("existing rows are seeded in their stored received_at order", () => {
+  test("existing rows are seeded in their version-1 workspace sequence order", () => {
     const database = preAdmission();
-    seedEvent(database, "gateway", "evt-late", 3, "2026-12-03T00:00:00.000Z");
-    seedEvent(database, "operator", "evt-early", 1, "2026-12-01T00:00:00.000Z");
-    seedEvent(database, "system", "evt-mid", 2, "2026-12-02T00:00:00.000Z");
+    // `received_at` deliberately runs opposite to the stored sequence: version 1
+    // ordered one workspace stream, and that sequence is the history to restore.
+    seedEvent(database, "gateway", "evt-first", 1, "2026-12-03T00:00:00.000Z");
+    seedEvent(database, "operator", "evt-second", 2, "2026-12-01T00:00:00.000Z");
+    seedEvent(database, "system", "evt-third", 3, "2026-12-02T00:00:00.000Z");
 
     applyMigration(database.raw, [ADMISSION_MIGRATION]);
 
@@ -919,14 +921,30 @@ describe("0150 admission order is the commit order", () => {
         .query("SELECT source_event_id FROM billing_event_admission_order ORDER BY ordinal")
         .all(),
     ).toEqual([
-      { source_event_id: "evt-early" },
-      { source_event_id: "evt-mid" },
-      { source_event_id: "evt-late" },
+      { source_event_id: "evt-first" },
+      { source_event_id: "evt-second" },
+      { source_event_id: "evt-third" },
     ]);
     // Every stored event received exactly one admission row.
     expect(
       database.raw.query("SELECT COUNT(*) AS n FROM billing_event_admission_order").get(),
     ).toEqual({ n: 3 });
+  });
+
+  test("a database that already holds version-2 rows refuses the backfill", () => {
+    const database = preAdmission();
+    // The version-2 partition lets two sources share one position; version 1
+    // never could. That collision proves mixed history, so nothing is guessed.
+    seedEvent(database, "gateway", "evt-gateway", 1, "2026-12-01T00:00:00.000Z");
+    seedEvent(database, "operator", "evt-operator", 1, "2026-12-01T00:00:00.000Z");
+
+    expect(() => applyMigration(database.raw, [ADMISSION_MIGRATION])).toThrow(
+      /already holds version-2 rows/,
+    );
+    // The refused migration left no partial schema behind.
+    expect(() =>
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_event_admission_order").get(),
+    ).toThrow(/no such table/);
   });
 
   test("one admission row per source event, and new ordinals follow the stored maximum", () => {

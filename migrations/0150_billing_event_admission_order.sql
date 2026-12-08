@@ -16,9 +16,13 @@
 -- therefore allocates no new ordinal, and an `ignored_stale` receipt records no
 -- admission.
 --
--- Existing rows are seeded in their stored `received_at` order, the best
--- evidence history offers. That ordering is a migration input only: no new
--- event reads a caller clock to establish order again.
+-- History is different: version-1 rows were written under ONE numbered stream
+-- per workspace, so their existing `(workspace_id, sequence)` IS the remembered
+-- supersession order. The backfill restores exactly that order — never
+-- `received_at`, which reorders events by the clock their sender happened to
+-- stamp. A database that already holds version-2 writes cannot be ordered this
+-- way, so the backfill refuses instead of guessing a mixed order; finish the
+-- v1→v2 cutover (a v1-only history) before applying this migration.
 CREATE TABLE billing_event_admission_order (
   ordinal         INTEGER PRIMARY KEY AUTOINCREMENT,
   source          TEXT    NOT NULL,
@@ -27,10 +31,36 @@ CREATE TABLE billing_event_admission_order (
   UNIQUE (source, source_event_id)
 );
 
+-- Version 1 made `(workspace_id, sequence)` unique across ALL sources: one
+-- workspace had one stream. The version-2 partition is what lets two sources
+-- share a number, so such a collision proves v2 rows are already present. The
+-- guard inserts one sentinel row only when that collision exists, and the
+-- trigger turns it into a readable refusal instead of a silent wrong order.
+CREATE TRIGGER billing_event_admission_order_mixed_history
+BEFORE INSERT ON billing_event_admission_order
+WHEN NEW.source = 'version-2-history'
+BEGIN
+  SELECT RAISE(
+    ABORT,
+    'billing_events already holds version-2 rows: finish the v1-to-v2 cutover before 0150_billing_event_admission_order'
+  );
+END;
+
+INSERT INTO billing_event_admission_order (source, source_event_id, workspace_id)
+SELECT 'version-2-history', 'mixed', workspace_id
+  FROM billing_events
+ GROUP BY workspace_id, sequence
+HAVING COUNT(DISTINCT source) > 1
+ LIMIT 1;
+
+DROP TRIGGER billing_event_admission_order_mixed_history;
+
+-- The version-1 order: one workspace stream. `source`/`source_event_id` only
+-- break a tie no v1 database can actually contain.
 INSERT INTO billing_event_admission_order (source, source_event_id, workspace_id)
 SELECT source, source_event_id, workspace_id
   FROM billing_events
- ORDER BY received_at, source, source_event_id;
+ ORDER BY workspace_id, sequence, source, source_event_id;
 
 -- The allocation-race sentinel. A counter allocation that changed no row is a
 -- lost position: the applying batch inserts `next_sequence = 0`, and this trigger
