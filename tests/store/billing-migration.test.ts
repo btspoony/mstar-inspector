@@ -1060,7 +1060,11 @@ describe("0149 records a full refund of a not-yet-active period", () => {
     seedEvent(database, "evt-refund");
     seedRefund(database);
     // The same transport identity cannot be recorded twice — the primary key.
-    expect(() => seedRefund(database)).toThrow(/UNIQUE constraint failed/);
+    // A DIFFERENT refund id keeps the four-column business identity distinct, so
+    // only `(source, source_event_id)` can refuse this row.
+    expect(() => seedRefund(database, { refundId: "refund-other" })).toThrow(
+      /UNIQUE constraint failed: billing_period_refunds\.source, billing_period_refunds\.source_event_id/,
+    );
 
     // A DIFFERENT valid inbox identity carrying the same business refund of the
     // same period is refused by the four-column identity, not by the inbox key:
