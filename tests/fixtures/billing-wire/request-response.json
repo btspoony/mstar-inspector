@@ -1,5 +1,5 @@
 {
-  "description": "Synthetic wire fixture for GET /api/billing/gateway/catalog. The secret is not a credential; an independently implemented HMAC oracle must reproduce the signature from the documented signed input, so no Inspector module needs importing.",
+  "description": "Shared synthetic wire fixture for GET /api/billing/gateway/catalog. The secret is not a credential; an independently implemented HMAC oracle must reproduce the signature from the documented signed input, so no Inspector module needs importing. Each repository keeps a semantic copy; `scripts/billing-wire-fixture.ts --check <sibling copy>` proves parity.",
   "request": {
     "method": "GET",
     "path": "/api/billing/gateway/catalog",
@@ -26,7 +26,9 @@
       "version": 2,
       "sequenceVersion": 2,
       "generatedAt": "2025-12-08T00:00:00.000Z",
-      "supportedCurrencies": ["USD"],
+      "supportedCurrencies": [
+        "USD"
+      ],
       "plans": [
         {
           "planId": "pro",
@@ -42,6 +44,23 @@
           "sharedBotAllowed": false,
           "includedCreditMicros": 100000000,
           "creditsUnlimited": false,
+          "rpPerCredit": 20,
+          "byokRateBps": 500
+        },
+        {
+          "planId": "scale",
+          "name": "Scale",
+          "active": true,
+          "catalogVersionId": "scale:2025-12-01T00:00:00.000Z",
+          "priceCents": 9000,
+          "currency": "USD",
+          "effectiveFrom": "2025-12-01T00:00:00.000Z",
+          "createdAt": "2025-12-01T00:00:00.000Z",
+          "includedMembers": 20,
+          "appsPerWorkspace": null,
+          "sharedBotAllowed": true,
+          "includedCreditMicros": null,
+          "creditsUnlimited": true,
           "rpPerCredit": 20,
           "byokRateBps": 500
         }

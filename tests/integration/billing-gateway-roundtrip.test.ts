@@ -12,7 +12,7 @@
  * Offline only: no provider, deployment, webhook or real credential is used.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
@@ -26,9 +26,22 @@ import {
 } from "../../src/worker/billing-gateway";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
-import { splitSqlStatements } from "../store/helpers";
-import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
-import { withSpaAssets } from "../helpers/spa";
+import { applyOperatorCreditGrant, applyDueBillingEvents } from "../../src/store/billing-events";
+import { creditEntitlementRefusal, readActiveSubscription } from "../../src/store/billing-entitlement";
+import { BILLING_EVENT_VERSION, parseBillingEvent } from "../../src/contracts/billing";
+import {
+  SEMANTIC_PIN_SCOPE,
+  semanticDigest,
+  semanticView,
+  type WireFixture,
+} from "../../scripts/billing-wire-fixture";
+import {
+  billingEnv,
+  openBillingDb,
+  seedBillingAuthority,
+  startBillingPeer,
+  type BillingPeer,
+} from "./peer-server";
 import fixture from "../fixtures/billing-wire/request-response.json";
 import pin from "../fixtures/billing-wire/semantic-vector.json";
 
@@ -73,157 +86,53 @@ const PLAN_KEYS = [
   "sharedBotAllowed",
 ].sort();
 
-const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
 const PRIVATE_TEST = "tests/integration/public-billing-roundtrip.test.ts";
 const PRIVATE_FIXTURE = "tests/fixtures/billing-wire/request-response.json";
+const PRIVATE_SCRIPT = "scripts/billing-wire-fixture.ts";
 const INVALID_STATEMENT = "INSERT INTO billing_events (source, source_event_id) VALUES ('gateway', NULL)";
 
 const enc = new TextEncoder();
 
-/**
- * Rebuild whole statements from the test splitter's fragments. It cuts at every
- * `;`, which is right for ordinary DDL but breaks a `CREATE TRIGGER ... BEGIN
- * ... END;` body; D1 needs the body terminator back.
- *
- * shortcut: trigger bodies are merged up to the first fragment ending in END.
- * The migrations have no CASE expression inside a trigger body; one would need
- * a real SQL parser.
- */
-function migrationStatements(): string[] {
-  const statements: string[] = [];
-  const files = readdirOfMigrations();
-  for (const file of files) {
-    let pending: string | null = null;
-    for (const fragment of splitSqlStatements(readFileSync(join(MIGRATIONS_DIR, file), "utf8"))) {
-      if (pending !== null) {
-        pending += `;\n${fragment}`;
-        if (/\bEND$/i.test(fragment.trim())) {
-          statements.push(`${pending};`);
-          pending = null;
-        }
-        continue;
-      }
-      if (/CREATE\s+TRIGGER\b/i.test(fragment)) {
-        if (/\bEND$/i.test(fragment.trim())) statements.push(`${fragment};`);
-        else pending = fragment;
-        continue;
-      }
-      statements.push(fragment);
-    }
-    if (pending !== null) throw new Error(`unterminated trigger body in ${file}`);
-  }
-  return statements;
-}
-
-function readdirOfMigrations(): string[] {
-  // Sorted by filename == numeric migration prefix == wrangler's apply order.
-  return readdirSync(MIGRATIONS_DIR).filter((name) => name.endsWith(".sql")).sort();
-}
-
-
-/** Applied once at module load; each test applies the same statements to its own D1. */
-const MIGRATION_STATEMENTS = migrationStatements();
-const MIGRATION_CHUNK = 80;
-
-let miniflare: Miniflare | null = null;
+let disposeBillingDb: (() => Promise<void>) | null = null;
 
 afterEach(async () => {
-  await miniflare?.dispose();
-  miniflare = null;
+  await disposeBillingDb?.();
+  disposeBillingDb = null;
 });
 
 /**
- * A real local D1 (Miniflare/workerd), migrated statement by statement. A new
- * instance per test keeps every scenario on an empty commercial authority.
+ * A fresh commercial authority: a real local Miniflare D1 migrated by the real
+ * chain. A new instance per test keeps every scenario on an empty authority.
  */
 async function freshDb(): Promise<D1Database> {
-  const instance = new Miniflare(
-    convertV4MiniflareOptions({
-      script: "export default { fetch() { return new Response('ok') } }",
-      modules: true,
-      d1Databases: { DB: "billing-roundtrip" },
-    }),
-  );
-  miniflare = instance;
-  const db = await instance.getD1Database("DB");
-  for (let index = 0; index < MIGRATION_STATEMENTS.length; index += MIGRATION_CHUNK) {
-    await db.batch(
-      MIGRATION_STATEMENTS.slice(index, index + MIGRATION_CHUNK).map((sql) => db.prepare(sql)),
-    );
-  }
-  return db as unknown as D1Database;
-}
-
-type SnapshotSeed = {
-  planId: string;
-  priceCents: number;
-  includedCreditMicros: number;
-};
-
-async function insertSnapshot(db: D1Database, seed: SnapshotSeed): Promise<string> {
-  const id = `${seed.planId}:${SNAPSHOT_FROM}`;
-  await db
-    .prepare(
-      `INSERT INTO billing_catalog_versions (
-         id, plan_id, effective_from, price_cents, included_members,
-         apps_per_workspace, shared_bot_allowed, included_credit_micros,
-         credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-       ) VALUES (?1, ?2, ?3, ?4, 5, ?5, 0, ?6, 0, 20, 500, ?3)`,
-    )
-    .bind(id, seed.planId, SNAPSHOT_FROM, seed.priceCents, seed.planId === "free" ? 0 : null, seed.includedCreditMicros)
-    .run();
-  return id;
+  const opened = await openBillingDb();
+  await disposeBillingDb?.();
+  disposeBillingDb = opened.dispose;
+  return opened.db;
 }
 
 /**
- * One owner and one sellable Pro plan. Both `free` and `pro` have a covering
- * immutable snapshot, so the feed never has to invent a plan, and the Pro
- * period is priced for the refund arithmetic.
+ * The seeded authority: one owner, one workspace and the sellable tiers the
+ * public feed quotes, including the unlimited-allowance tier.
  */
 async function fixtureDb(): Promise<D1Database> {
   const db = await freshDb();
-  // 0121 seeds a quota profile from the database clock; with it in force the
-  // first quote would append a second snapshot at the write clock. Removing it
-  // leaves 0063's profile, so the seeded immutable snapshot is the one quoted.
-  await db.prepare("DELETE FROM quota_profile_plans WHERE profile_id = 'quota-v2-large-base'").run();
-  await db.prepare("DELETE FROM quota_profiles WHERE id = 'quota-v2-large-base'").run();
-  await db.prepare("UPDATE plans SET monthly_price_cents = 2000, included_members = 5 WHERE id = 'pro'").run();
-  await insertSnapshot(db, { planId: "free", priceCents: 0, includedCreditMicros: FREE_MICROS });
-  await insertSnapshot(db, { planId: "pro", priceCents: 2000, includedCreditMicros: INCLUDED_MICROS });
-  await db
-    .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?1, 'acme', 'Acme', ?2)")
-    .bind(WORKSPACE, NOW_ISO)
-    .run();
-  await db
-    .prepare(
-      "INSERT INTO users (id, github_login, role, created_at, invited_by) VALUES ('user-dana', 'dana', 'member', ?1, NULL)",
-    )
-    .bind(NOW_ISO)
-    .run();
-  await db
-    .prepare("INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?1, 'user-dana', 'owner', ?2)")
-    .bind(WORKSPACE, NOW_ISO)
-    .run();
+  await seedBillingAuthority(db, { workspaceId: WORKSPACE, snapshotFrom: SNAPSHOT_FROM });
   return db;
 }
 
 function saasEnv(db: D1Database): Env {
-  return withSpaAssets({
-    REVIEW_QUEUE: { send: async () => {} },
-    IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
-    DEPLOYMENT_MODE: "saas",
-    DASHBOARD_SESSION_SECRET: SESSION_SECRET,
-    GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
-    GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
-    BILLING_GATEWAY_URL: GATEWAY_URL,
-    BILLING_GATEWAY_SECRET: SECRET,
-    DB: db,
-  } as unknown as Env);
+  return billingEnv(db, {
+    gatewayUrl: GATEWAY_URL,
+    secret: SECRET,
+    sessionSecret: SESSION_SECRET,
+  });
 }
 
 type EventOverrides = {
   sourceEventId?: string;
   sequence?: number;
+  version?: number;
   type?: string;
   source?: string;
   periodStart?: string;
@@ -243,7 +152,7 @@ function canonicalEvent(overrides: EventOverrides = {}): Record<string, unknown>
     ...(overrides.catalogVersionId === undefined ? {} : { catalogVersionId: overrides.catalogVersionId }),
   };
   return {
-    version: BILLING_EVENT_VERSION,
+    version: overrides.version ?? BILLING_EVENT_VERSION,
     source: overrides.source ?? "gateway",
     sourceEventId: overrides.sourceEventId ?? `evt-${type}-1`,
     workspaceId: WORKSPACE,
@@ -274,6 +183,7 @@ function refundEvent(overrides: {
   amountCents: number;
   cumulativeAmountCents: number;
   periodStart?: string;
+  refundId?: string;
 }): Record<string, unknown> {
   return canonicalEvent({
     type: "subscription.refunded",
@@ -282,7 +192,7 @@ function refundEvent(overrides: {
     payload: {
       subscriptionRef: SUBSCRIPTION_REF,
       periodStart: overrides.periodStart ?? PERIOD_START,
-      refundId: overrides.sourceEventId,
+      refundId: overrides.refundId ?? overrides.sourceEventId,
       kind: overrides.kind,
       amountCents: overrides.amountCents,
       cumulativeAmountCents: overrides.cumulativeAmountCents,
@@ -343,24 +253,28 @@ async function signedFeed(db: D1Database): Promise<Response> {
   );
 }
 
+async function tenantRequest(
+  path: "checkout" | "portal" | "cancel",
+  body: Record<string, unknown>,
+): Promise<Request> {
+  const cookie = await createSessionValue("dana", null, SESSION_SECRET);
+  return new Request(`https://worker.local/dashboard/${WORKSPACE}/api/billing/subscription/${path}`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "content-type": "application/json",
+      Cookie: `${SESSION_COOKIE}=${cookie}`,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
 async function tenantCommand(
   db: D1Database,
   path: "checkout" | "portal" | "cancel",
   body: Record<string, unknown>,
 ): Promise<Response> {
-  const cookie = await createSessionValue("dana", null, SESSION_SECRET);
-  return worker.fetch(
-    new Request(`https://worker.local/dashboard/${WORKSPACE}/api/billing/subscription/${path}`, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "content-type": "application/json",
-        Cookie: `${SESSION_COOKIE}=${cookie}`,
-      },
-      body: JSON.stringify(body),
-    }),
-    saasEnv(db),
-  );
+  return worker.fetch(await tenantRequest(path, body), saasEnv(db));
 }
 
 type SeenCommand = {
@@ -478,78 +392,6 @@ function keysOf(value: unknown, into: string[] = []): string[] {
   return into;
 }
 
-/**
- * The semantic wire vector the pin commits to: the request, the signature
- * inputs and the documented response facts. Whitespace and key order of the
- * fixture file are irrelevant; this projection is what must match everywhere.
- */
-type WireFixture = typeof fixture;
-
-function semanticView(source: WireFixture) {
-  return {
-    request: source.request,
-    signature: {
-      timestamp: source.signature.timestamp,
-      signedInput: source.signature.signedInput,
-      expectedSignature: source.signature.expectedSignature,
-    },
-    response: {
-      status: source.response.status,
-      contentType: source.response.contentType,
-      cacheControl: source.response.cacheControl,
-      body: {
-        version: source.response.body.version,
-        sequenceVersion: source.response.body.sequenceVersion,
-        generatedAt: source.response.body.generatedAt,
-        supportedCurrencies: source.response.body.supportedCurrencies,
-        plans: source.response.body.plans,
-      },
-    },
-  };
-}
-
-/**
- * Recursively key-sorted JSON: object property order is formatting, so it must
- * not move the pin. Array order is meaningful and is preserved.
- */
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => canonicalize(item));
-  if (typeof value === "object" && value !== null) {
-    const source = value as Record<string, unknown>;
-    const ordered: Record<string, unknown> = {};
-    for (const key of Object.keys(source).sort()) ordered[key] = canonicalize(source[key]);
-    return ordered;
-  }
-  return value;
-}
-
-async function semanticDigest(source: WireFixture): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    enc.encode(JSON.stringify(canonicalize(semanticView(source)))),
-  );
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-/** Narrow a parsed JSON file to the fixture shape; a malformed copy fails loudly. */
-function readWireFixture(path: string): WireFixture {
-  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (typeof parsed !== "object" || parsed === null) throw new Error(`${path} is not a wire fixture`);
-  const candidate = parsed as Partial<WireFixture>;
-  if (
-    typeof candidate.request !== "object" ||
-    candidate.request === null ||
-    typeof candidate.signature !== "object" ||
-    candidate.signature === null ||
-    typeof candidate.response !== "object" ||
-    candidate.response === null ||
-    !Array.isArray(candidate.response.body?.plans)
-  ) {
-    throw new Error(`${path} is not a wire fixture`);
-  }
-  return candidate as WireFixture;
-}
-
 /** Reverse every object's key insertion order; values and array order stay. */
 function reorderKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map((item) => reorderKeysDeep(item));
@@ -562,14 +404,33 @@ function reorderKeysDeep(value: unknown): unknown {
   return value;
 }
 
-function readPin(path: string): { algorithm: string; digest: string } {
+/** Narrow a parsed JSON file to the fixture shape; a malformed copy fails loudly. */
+function readWireFixture(path: string): WireFixture {
+  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (typeof parsed !== "object" || parsed === null) throw new Error(`${path} is not a wire fixture`);
+  const candidate = parsed as Partial<WireFixture>;
+  if (typeof candidate.request !== "object" || candidate.request === null) {
+    throw new Error(`${path} is not a wire fixture`);
+  }
+  return candidate as WireFixture;
+}
+
+function readPin(path: string): { algorithm: string; scope: readonly string[]; semanticDigest: string } {
   const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
   if (typeof parsed !== "object" || parsed === null) throw new Error(`${path} is not a digest pin`);
-  const candidate = parsed as { algorithm?: unknown; digest?: unknown };
-  if (typeof candidate.algorithm !== "string" || typeof candidate.digest !== "string") {
+  const candidate = parsed as { algorithm?: unknown; scope?: unknown; semanticDigest?: unknown };
+  if (
+    typeof candidate.algorithm !== "string" ||
+    !Array.isArray(candidate.scope) ||
+    typeof candidate.semanticDigest !== "string"
+  ) {
     throw new Error(`${path} is not a digest pin`);
   }
-  return { algorithm: candidate.algorithm, digest: candidate.digest };
+  return {
+    algorithm: candidate.algorithm,
+    scope: candidate.scope as string[],
+    semanticDigest: candidate.semanticDigest,
+  };
 }
 
 const LOCAL_PIN = join(import.meta.dir, "../fixtures/billing-wire/semantic-vector.json");
@@ -653,7 +514,7 @@ describe("the catalog feed and the canonical intake share one authority", () => 
     };
     expect(body.version).toBe(fixture.response.body.version);
     expect(body.supportedCurrencies).toEqual(["USD"]);
-    expect(body.plans.map((plan) => plan.planId)).toEqual(["free", "pro"]);
+    expect(body.plans.map((plan) => plan.planId)).toEqual(["free", "pro", "scale"]);
     for (const plan of body.plans) {
       expect(Object.keys(plan).sort()).toEqual(PLAN_KEYS);
       expect(plan.currency).toBe("USD");
@@ -1029,30 +890,31 @@ describe("responses carry the canonical contract and no provider payload", () =>
 });
 
 describe("the shared synthetic wire fixture", () => {
-  test("the tracked semantic digest pins the local copy's request, signature and response", async () => {
-    expect(pin.algorithm).toBe("SHA-256");
-    expect(pin.digest).toMatch(/^[0-9a-f]{64}$/);
-    expect(await semanticDigest(fixture)).toBe(pin.digest);
+  test("the tracked semantic digest pins the local copy's request, signature and response", () => {
+    expect(pin.algorithm).toBe("sha256");
+    expect(pin.scope).toEqual([...SEMANTIC_PIN_SCOPE]);
+    expect(pin.semanticDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(semanticDigest(fixture as WireFixture)).toBe(pin.semanticDigest);
   });
 
-  test("nested key order is formatting; a changed value or array order moves the digest", async () => {
+  test("nested key order is formatting; a changed value or array order moves the digest", () => {
     // Format-only: every object level (request, headers, signature, response,
     // each plan) gets its keys reversed. The semantic projection and the
     // canonical digest must not move.
     const reordered = reorderKeysDeep(fixture) as WireFixture;
-    expect(semanticView(reordered)).toEqual(semanticView(fixture));
-    expect(await semanticDigest(reordered)).toBe(await semanticDigest(fixture));
+    expect(semanticView(reordered)).toEqual(semanticView(fixture as WireFixture));
+    expect(semanticDigest(reordered)).toBe(semanticDigest(fixture as WireFixture));
 
-    const changedValue = structuredClone(fixture);
+    const changedValue = structuredClone(fixture) as WireFixture;
     changedValue.response.body.plans[0]!.priceCents = 2001;
-    expect(await semanticDigest(changedValue)).not.toBe(await semanticDigest(fixture));
+    expect(semanticDigest(changedValue)).not.toBe(semanticDigest(fixture as WireFixture));
 
     // Arrays are ordered facts: the same members in another order differ.
-    const usdEur = structuredClone(fixture);
+    const usdEur = structuredClone(fixture) as WireFixture;
     usdEur.response.body.supportedCurrencies = ["USD", "EUR"];
-    const eurUsd = structuredClone(fixture);
+    const eurUsd = structuredClone(fixture) as WireFixture;
     eurUsd.response.body.supportedCurrencies = ["EUR", "USD"];
-    expect(await semanticDigest(usdEur)).not.toBe(await semanticDigest(eurUsd));
+    expect(semanticDigest(usdEur)).not.toBe(semanticDigest(eurUsd));
   });
 
   test("the documented signature reproduces independently and the public feed answers that request", async () => {
@@ -1080,14 +942,23 @@ describe("the shared synthetic wire fixture", () => {
     expect(live.headers.get("content-type")).toContain("application/json");
     const body = (await live.json()) as {
       version: number;
+      sequenceVersion: number;
       supportedCurrencies: string[];
       plans: Array<Record<string, unknown>>;
     };
-    expect(body.version).toBe(fixture.response.body.version);
+    expect(body.version).toBe(2);
+    expect(body.sequenceVersion).toBe(2);
     expect(body.supportedCurrencies).toEqual(fixture.response.body.supportedCurrencies);
-    // Semantic parity: every served plan has exactly the fixture's documented keys.
+    // Semantic parity: every served plan has exactly the fixture's documented
+    // keys, and the unlimited tier publishes no allowance while it says so.
     const documented = Object.keys(fixture.response.body.plans[0]!).sort();
     for (const plan of body.plans) expect(Object.keys(plan).sort()).toEqual(documented);
+    const unlimited = body.plans.find((plan) => plan.planId === "scale");
+    expect(unlimited).toMatchObject({
+      creditsUnlimited: true,
+      includedCreditMicros: null,
+      appsPerWorkspace: null,
+    });
   });
 });
 
@@ -1096,16 +967,28 @@ describe("optional paired proof", () => {
 
   // Never part of CI: only an explicit PRIVATE_ROOT opts into the sibling
   // checks, and no private production module is imported.
-  test.skipIf(privateRoot === "")("the sibling fixture matches the pinned vector and its named test passes", async () => {
+  test.skipIf(privateRoot === "")("both copies agree semantically and the sibling suite passes", () => {
     const siblingFixturePath = join(privateRoot, PRIVATE_FIXTURE);
     expect(existsSync(siblingFixturePath), `${PRIVATE_FIXTURE} exists under PRIVATE_ROOT`).toBe(true);
     const sibling = readWireFixture(siblingFixturePath);
-    // Both repository copies must project to the same semantic vector and the
-    // same digest. Each repository pins its own copy with its own canonical
-    // projection, so only the fixture vectors are compared across checkouts.
-    expect(semanticView(sibling)).toEqual(semanticView(fixture));
-    expect(await semanticDigest(sibling)).toBe(await semanticDigest(fixture));
-    expect(await semanticDigest(sibling)).toBe(readPin(LOCAL_PIN).digest);
+    // Both copies project to the same vector under this repository's canonical
+    // projection, and this pin is the digest both copies now carry.
+    expect(semanticView(sibling)).toEqual(semanticView(fixture as WireFixture));
+    expect(semanticDigest(sibling)).toBe(semanticDigest(fixture as WireFixture));
+    expect(semanticDigest(sibling)).toBe(readPin(LOCAL_PIN).semanticDigest);
+
+    // The sibling's own generator/checker must agree, so parity does not depend
+    // on this repository's projection being the right one.
+    const checkerPath = join(privateRoot, PRIVATE_SCRIPT);
+    expect(existsSync(checkerPath), `${PRIVATE_SCRIPT} exists under PRIVATE_ROOT`).toBe(true);
+    const check = Bun.spawnSync({
+      cmd: [process.execPath, PRIVATE_SCRIPT, "--check", join(import.meta.dir, "../fixtures/billing-wire/request-response.json")],
+      cwd: privateRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 60_000,
+    });
+    expect(check.exitCode, check.stdout.toString() + check.stderr.toString()).toBe(0);
 
     const privateTestPath = join(privateRoot, PRIVATE_TEST);
     expect(existsSync(privateTestPath), `${PRIVATE_TEST} exists under PRIVATE_ROOT`).toBe(true);
@@ -1115,8 +998,554 @@ describe("optional paired proof", () => {
       env: { ...process.env, PRIVATE_ROOT: "" },
       stdout: "pipe",
       stderr: "pipe",
-      timeout: 180_000,
+      timeout: 240_000,
     });
     expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+  }, 300_000);
+});
+
+// ---------------------------------------------------------------------------
+// Canonical receipts
+// ---------------------------------------------------------------------------
+
+/** The exact key set every receipt is allowed to carry for one outcome. */
+function receiptKeys(body: Record<string, unknown>): string[] {
+  return Object.keys(body).sort();
+}
+
+describe("the intake answers with exactly the canonical receipts", () => {
+  test("applied, deferred, duplicate and stale each carry their stored position", async () => {
+    const db = await fixtureDb();
+    const started = await signedPost(db, canonicalEvent());
+    expect(started.status).toBe(200);
+    expect(receiptKeys((await started.json()) as Record<string, unknown>)).toEqual([
+      "outcome",
+      "sequence",
+    ]);
+
+    const futureStart = new Date(Date.now() + 10 * DAY_MS).toISOString();
+    const futureEnd = new Date(Date.now() + 40 * DAY_MS).toISOString();
+    const deferred = await signedPost(
+      db,
+      canonicalEvent({
+        type: "subscription.renewed",
+        sequence: 3,
+        sourceEventId: "evt-renewed-future",
+        periodStart: futureStart,
+        periodEnd: futureEnd,
+      }),
+    );
+    expect(deferred.status).toBe(200);
+    expect(await deferred.json()).toEqual({
+      outcome: "deferred",
+      sequence: 3,
+      dueAt: futureStart,
+    });
+
+    const duplicate = await signedPost(db, canonicalEvent());
+    expect(await duplicate.json()).toEqual({ outcome: "duplicate", sequence: 1 });
+
+    // Slot 2 is free and below the source maximum: an acknowledged no-op that
+    // keeps its own position.
+    const stale = await signedPost(db, lifecycleEvent("subscription.past_due", 2));
+    expect(stale.status).toBe(200);
+    expect(await stale.json()).toEqual({ outcome: "ignored_stale", sequence: 2 });
+
+    // The same identity with different bytes is the sender's problem only.
+    const changed = canonicalEvent({ sequence: 1 });
+    (changed.payload as Record<string, unknown>).periodEnd = futureEnd;
+    const conflict = await signedPost(db, changed);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ outcome: "conflict" });
   });
+});
+
+describe("version-1 history keeps its frozen position", () => {
+  test("an exact v1 replay answers duplicate; an unseen v1 delivery is rejected without a row", async () => {
+    const db = await fixtureDb();
+    await signedPost(db, canonicalEvent());
+    const historical = { ...canonicalEvent({ sourceEventId: "evt-v1", sequence: 7 }), version: 1 };
+    const parsed = await parseBillingEvent(historical);
+    if (!parsed.ok) throw new Error(`fixture is not canonical: ${parsed.code}/${parsed.field}`);
+    // A row exactly as a release that wrote version 1 left it.
+    await db
+      .prepare(
+        `INSERT INTO billing_events (
+           source, source_event_id, workspace_id, sequence, version, type, occurred_at,
+           effective_at, payload, payload_hash, outcome, received_at
+         ) VALUES ('gateway', 'evt-v1', ?1, 7, 1, 'subscription.started', ?2, ?2, ?3, ?4, 'applied', ?2)`,
+      )
+      .bind(WORKSPACE, NOW_ISO, JSON.stringify(parsed.event.payload), parsed.payloadHash)
+      .run();
+
+    const replay = await signedPost(db, historical);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 7 });
+
+    const unseen = await signedPost(db, {
+      ...canonicalEvent({ sourceEventId: "evt-v1-unseen", sequence: 8 }),
+      version: 1,
+    });
+    expect(unseen.status).toBe(400);
+    expect(await unseen.json()).toEqual({
+      outcome: "rejected",
+      code: "version",
+      field: "version",
+    });
+    expect(await count(db, "billing_events")).toBe(2);
+    expect(await inboxOutcomes(db)).toEqual(["applied", "applied"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cross-repository durable boundaries
+// ---------------------------------------------------------------------------
+
+/** Admission for one pinned period, read from the durable subscription row. */
+async function admissionAt(db: D1Database, at: string): Promise<string | null> {
+  return creditEntitlementRefusal(
+    await readActiveSubscription(db, WORKSPACE),
+    {
+      periodStart: RENEWED_START,
+      subscriptionRef: SUBSCRIPTION_REF,
+      catalogVersionId: PRO_SNAPSHOT_ID,
+    },
+    at,
+  );
+}
+
+describe("dunning grace survives every paid boundary", () => {
+  test("a paid period immediately after dunning keeps its exact grace and stays refused", async () => {
+    const db = await fixtureDb();
+    await signedPost(db, canonicalEvent());
+    await signedPost(db, lifecycleEvent("subscription.past_due", 2));
+    const dunned = await subscriptionRow(db);
+    const grace = dunned!.grace_until!;
+    expect(dunned?.payment_status).toBe("past_due");
+
+    const renewed = await signedPost(
+      db,
+      canonicalEvent({
+        type: "subscription.renewed",
+        sequence: 3,
+        sourceEventId: "evt-renewed-after-dunning",
+        periodStart: RENEWED_START,
+        periodEnd: RENEWED_END,
+        catalogVersionId: PRO_SNAPSHOT_ID,
+      }),
+    );
+    expect(await renewed.json()).toEqual({ outcome: "applied", sequence: 3 });
+
+    // The durable boundary: the paid period landed, and the dunning state is
+    // untouched — no second delivery repair is required for safety.
+    const after = await subscriptionRow(db);
+    expect(after).toMatchObject({
+      payment_status: "past_due",
+      grace_until: grace,
+      current_period_start: RENEWED_START,
+      current_period_end: RENEWED_END,
+    });
+    expect(await lotsOf(db)).toHaveLength(2);
+
+    // Beyond the preserved deadline, admission is refused at the new period.
+    expect(await admissionAt(db, new Date(Date.now() + 73 * 3_600_000).toISOString())).toBe(
+      "not-entitled",
+    );
+  });
+
+  test("deferred activation carries the dunning instead of starting the period current", async () => {
+    const db = await fixtureDb();
+    await signedPost(db, canonicalEvent());
+    await signedPost(db, lifecycleEvent("subscription.past_due", 2));
+    const grace = (await subscriptionRow(db))?.grace_until;
+
+    const futureStart = new Date(Date.now() + 10 * DAY_MS).toISOString();
+    const futureEnd = new Date(Date.now() + 40 * DAY_MS).toISOString();
+    const deferred = await signedPost(
+      db,
+      canonicalEvent({
+        type: "subscription.renewed",
+        sequence: 3,
+        sourceEventId: "evt-renewed-deferred-dunning",
+        periodStart: futureStart,
+        periodEnd: futureEnd,
+        catalogVersionId: PRO_SNAPSHOT_ID,
+      }),
+    );
+    expect(await deferred.json()).toEqual({
+      outcome: "deferred",
+      sequence: 3,
+      dueAt: futureStart,
+    });
+
+    expect(await applyDueBillingEvents(db, new Date(futureStart))).toMatchObject({ applied: 1 });
+    const activated = await subscriptionRow(db);
+    expect(activated).toMatchObject({
+      payment_status: "past_due",
+      grace_until: grace,
+      current_period_start: futureStart,
+    });
+    // The expired grace is preserved as expired, never refreshed by renewal.
+    expect(await admissionAt(db, new Date(futureStart).toISOString())).toBe("not-entitled");
+  });
+});
+
+describe("a full refund of a deferred period fences its activation", () => {
+  test("the refund applies, the deferral closes and no sweep or replay grants the period", async () => {
+    const db = await fixtureDb();
+    await signedPost(db, canonicalEvent());
+
+    const futureStart = new Date(Date.now() + 10 * DAY_MS).toISOString();
+    const futureEnd = new Date(Date.now() + 40 * DAY_MS).toISOString();
+    const deferred = await signedPost(
+      db,
+      canonicalEvent({
+        type: "subscription.renewed",
+        sequence: 2,
+        sourceEventId: "evt-renewed-refunded",
+        periodStart: futureStart,
+        periodEnd: futureEnd,
+        catalogVersionId: PRO_SNAPSHOT_ID,
+      }),
+    );
+    expect(await deferred.json()).toMatchObject({ outcome: "deferred", sequence: 2 });
+
+    const refund = refundEvent({
+      sequence: 3,
+      sourceEventId: "evt-refund-deferred",
+      kind: "full",
+      amountCents: 2000,
+      cumulativeAmountCents: 2000,
+      periodStart: futureStart,
+    });
+    const applied = await signedPost(db, refund);
+    expect(await applied.json()).toEqual({ outcome: "applied", sequence: 3 });
+
+    // The refund is an accepted fact with its own ledger row; the live period
+    // and its allowance are untouched.
+    const refunds = await db
+      .prepare("SELECT period_start, refund_id FROM billing_period_refunds WHERE workspace_id = ?1")
+      .bind(WORKSPACE)
+      .all<{ period_start: string; refund_id: string }>();
+    expect(refunds.results).toEqual([{ period_start: futureStart, refund_id: "evt-refund-deferred" }]);
+    expect((await subscriptionRow(db))?.current_period_start).toBe(PERIOD_START);
+    expect(await lotsOf(db)).toHaveLength(1);
+
+    // Both sweeps see a closed deferral and grant nothing.
+    expect(await applyDueBillingEvents(db, new Date(futureStart))).toMatchObject({ applied: 0 });
+    expect(await applyDueBillingEvents(db, new Date(futureStart))).toMatchObject({ applied: 0 });
+    expect((await subscriptionRow(db))?.current_period_start).toBe(PERIOD_START);
+    expect(await lotsOf(db)).toHaveLength(1);
+
+    expect(await signedPost(db, refund)).toMatchObject({ status: 200 });
+    expect(await (await signedPost(db, refund)).json()).toEqual({ outcome: "duplicate", sequence: 3 });
+
+    // The same business refund delivered as a distinct event is stale, and it
+    // writes no second ledger row.
+    const distinct = refundEvent({
+      sequence: 4,
+      sourceEventId: "evt-refund-deferred-retry",
+      refundId: "evt-refund-deferred",
+      kind: "full",
+      amountCents: 2000,
+      cumulativeAmountCents: 2000,
+      periodStart: futureStart,
+    });
+    expect(await (await signedPost(db, distinct)).json()).toEqual({
+      outcome: "ignored_stale",
+      sequence: 4,
+    });
+    expect(await count(db, "billing_credit_lots")).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The real gateway
+// ---------------------------------------------------------------------------
+
+/**
+ * One live gateway process from the sibling checkout. It imports only its own
+ * modules and serves its own D1; this test reaches it over HTTP and reads its
+ * durable state through the run-token-guarded harness endpoint.
+ */
+async function spawnGatewayPeer(
+  privateRoot: string,
+  workspaceId: string,
+): Promise<{ url: string; token: string; stop: () => Promise<void> }> {
+  const token = crypto.randomUUID();
+  const child = Bun.spawn({
+    cmd: [process.execPath, "tests/integration/peer-server.ts"],
+    cwd: privateRoot,
+    env: { ...process.env, PEER_TOKEN: token, PEER_WORKSPACE: workspaceId },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const reader = child.stdout.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    const { value, done } = await reader.read();
+    if (done === true) throw new Error(`gateway peer exited before it was ready: ${buffer}`);
+    buffer += decoder.decode(value);
+    const ready = /PEER_READY (\{[^}]*\})/.exec(buffer);
+    if (ready !== null) {
+      reader.releaseLock();
+      const { url } = JSON.parse(ready[1]!) as { url: string };
+      return {
+        url,
+        token,
+        stop: async () => {
+          child.kill();
+          await child.exited;
+        },
+      };
+    }
+  }
+  child.kill();
+  throw new Error(`gateway peer did not become ready within the deadline: ${buffer}`);
+}
+
+/** One harness call: setup or a durable-state read, never business logic. */
+async function peerHarness(
+  peer: { url: string; token: string },
+  op: string,
+  body: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const response = await fetch(`${peer.url}/_harness/${op}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-peer-token": peer.token },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`gateway peer ${op} answered ${response.status}`);
+  return (await response.json()) as Record<string, unknown>;
+}
+
+/**
+ * Point the Worker's outbound command client at the local gateway. The signed
+ * bytes, headers, method and path are unchanged; only the deployed origin is
+ * substituted for the peer's.
+ */
+function installGatewayForwarder(origin: string): () => void {
+  const original = globalThis.fetch;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const target = new URL(
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+    );
+    return original(`${origin}${target.pathname}`, init);
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+const PAIRED_TOKEN = crypto.randomUUID();
+
+describe("optional paired gateway proof", () => {
+  const privateRoot = process.env.PRIVATE_ROOT ?? "";
+
+  test.skipIf(privateRoot === "")(
+    "the real gateway accepts every canonical command and writes no entitlement",
+    async () => {
+      const peer = await startBillingPeer({
+        workspaceId: WORKSPACE,
+        token: PAIRED_TOKEN,
+        gatewayUrl: "https://gateway.example.com/api/billing/commands",
+        sessionSecret: SESSION_SECRET,
+      });
+      const gateway = await spawnGatewayPeer(privateRoot, WORKSPACE);
+      const restore = installGatewayForwarder(gateway.url);
+      try {
+        const synced = await peerHarness(gateway, "sync-catalog", { origin: peer.url });
+        expect(synced).toMatchObject({ applied: 3, failed: 0 });
+
+        const checkout = await peer.fetch(
+          await tenantRequest("checkout", { planId: PLAN_ID, intentKey: "intent-wire-checkout" }),
+        );
+        expect(checkout.status).toBe(200);
+        expect(await checkout.json()).toEqual({
+          commandId: `${WORKSPACE}:subscription.checkout:intent-wire-checkout`,
+          url: "https://checkout.test/public-1",
+        });
+
+        const portal = await peer.fetch(await tenantRequest("portal", { intentKey: "intent-wire-portal" }));
+        expect(portal.status).toBe(200);
+        expect(await portal.json()).toEqual({
+          commandId: `${WORKSPACE}:subscription.portal:intent-wire-portal`,
+          url: "https://portal.test/1",
+        });
+
+        const cancel = await peer.fetch(
+          await tenantRequest("cancel", { atPeriodEnd: true, intentKey: "intent-wire-cancel" }),
+        );
+        expect(cancel.status).toBe(200);
+        expect(await cancel.json()).toEqual({
+          commandId: `${WORKSPACE}:subscription.cancel:intent-wire-cancel`,
+          url: "https://billing.example.test/portal",
+        });
+
+        // The gateway's own journal is the evidence that the canonical ids, not
+        // a provider vocabulary, crossed the boundary.
+        const state = await peerHarness(gateway, "state");
+        const journal = (state.commands as Array<{ commandId: string; status: string; response: string }>).map(
+          (row) => ({
+            commandId: row.commandId,
+            status: row.status,
+            url: (JSON.parse(row.response) as { url: string }).url,
+          }),
+        );
+        expect(journal).toEqual([
+          {
+            commandId: `${WORKSPACE}:subscription.cancel:intent-wire-cancel`,
+            status: "completed",
+            url: "https://billing.example.test/portal",
+          },
+          {
+            commandId: `${WORKSPACE}:subscription.checkout:intent-wire-checkout`,
+            status: "completed",
+            url: "https://checkout.test/public-1",
+          },
+          {
+            commandId: `${WORKSPACE}:subscription.portal:intent-wire-portal`,
+            status: "completed",
+            url: "https://portal.test/1",
+          },
+        ]);
+
+        // A command records intent; only a canonical event changes entitlement.
+        const facts = await peer.state();
+        expect(facts.events).toEqual([]);
+        expect(facts.subscription).toBeNull();
+        expect(facts.lots).toEqual([]);
+      } finally {
+        restore();
+        await gateway.stop();
+        await peer.dispose();
+      }
+    },
+    180_000,
+  );
+
+  test.skipIf(privateRoot === "")(
+    "an operator comp grant between two real gateway sequences leaves every effect applied once",
+    async () => {
+      const peer = await startBillingPeer({ workspaceId: WORKSPACE, token: PAIRED_TOKEN });
+      const gateway = await spawnGatewayPeer(privateRoot, WORKSPACE);
+      const nowSec = Math.floor(Date.now() / 1000);
+      try {
+        expect(await peerHarness(gateway, "sync-catalog", { origin: peer.url })).toMatchObject({
+          applied: 3,
+          failed: 0,
+        });
+
+        // Gateway sequence 1: the first paid period, reported by the provider.
+        expect(
+          await peerHarness(gateway, "provider-event", {
+            kind: "paid",
+            start: nowSec - 40 * 86_400,
+            end: nowSec - 10 * 86_400,
+            eventId: "evt_wire_paid_1",
+            transactionId: "tran_wire_1",
+          }),
+        ).toMatchObject({ status: 200, body: { kind: "applied" } });
+        expect(await peerHarness(gateway, "deliver", { origin: peer.url })).toMatchObject({
+          delivered: 1,
+          deadLettered: 0,
+        });
+
+        // The consumer state right after the first durable boundary.
+        const first = await peer.state();
+        expect(first.events.map((event) => [event.source, event.sequence, event.type, event.outcome])).toEqual([
+          ["gateway", 1, "subscription.started", "applied"],
+        ]);
+        expect(first.subscription).toMatchObject({ subscriptionRef: "gsub_1", paymentStatus: "current" });
+        expect(first.lots).toHaveLength(1);
+
+        // Operator sequence 1 between the two gateway positions.
+        expect(
+          await applyOperatorCreditGrant(peer.db, {
+            workspaceId: WORKSPACE,
+            amountMicros: 5_000_000,
+            expiresAt: null,
+            reason: "wire interleave",
+            actorLogin: "dana",
+            now: new Date().toISOString(),
+          }),
+        ).toMatchObject({ status: "applied" });
+        expect((await peer.state()).counters).toEqual([{ source: "operator", nextSequence: 2 }]);
+
+        // Gateway sequence 2: a period that has already begun, so it applies.
+        expect(
+          await peerHarness(gateway, "provider-event", {
+            kind: "renewal",
+            start: nowSec - 10 * 86_400,
+            end: nowSec + 20 * 86_400,
+            eventId: "evt_wire_paid_2",
+            transactionId: "tran_wire_2",
+          }),
+        ).toMatchObject({ status: 200, body: { kind: "applied" } });
+        expect(await peerHarness(gateway, "deliver", { origin: peer.url })).toMatchObject({
+          delivered: 1,
+          deadLettered: 0,
+        });
+
+        const final = await peer.state();
+        expect(final.events.map((event) => [event.source, event.sequence, event.type, event.outcome])).toEqual([
+          ["gateway", 1, "subscription.started", "applied"],
+          ["operator", 1, "credit.comp_granted", "applied"],
+          ["gateway", 2, "subscription.renewed", "applied"],
+        ]);
+        const gatewayState = await peerHarness(gateway, "state");
+        const mappingVersion = (
+          gatewayState.mappings as Array<{ planId: string; catalogVersionId: string }>
+        ).find((mapping) => mapping.planId === PLAN_ID)!.catalogVersionId;
+        // Both fiscal effects persisted exactly once. The first period's lot is
+        // spent and expired at the boundary, the new period's lot is whole, and
+        // the comp grant is untouched by both.
+        expect(final.lots).toEqual([
+          {
+            source: "subscription",
+            grantedMicros: INCLUDED_MICROS,
+            remainingMicros: 0,
+            expiresAt: final.subscription!.periodStart,
+            catalogVersionId: mappingVersion,
+          },
+          { source: "comp", grantedMicros: 5_000_000, remainingMicros: 5_000_000, expiresAt: null, catalogVersionId: null },
+          {
+            source: "subscription",
+            grantedMicros: INCLUDED_MICROS,
+            remainingMicros: INCLUDED_MICROS,
+            expiresAt: final.subscription!.periodEnd,
+            catalogVersionId: mappingVersion,
+          },
+        ]);
+        expect(final.subscription?.periodEnd).toBe(new Date((nowSec + 20 * 86_400) * 1000).toISOString());
+
+        // An exact replay of the frozen gateway body is the canonical duplicate.
+        const frozen = (gatewayState.events as Array<{ sequence: number; body: string }>)[1]!;
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const replay = await fetch(`${peer.url}/api/billing/events`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [BILLING_TIMESTAMP_HEADER]: timestamp,
+            [BILLING_SIGNATURE_HEADER]: await oracleSignature(SECRET, `${timestamp}.${frozen.body}`),
+          },
+          body: frozen.body,
+        });
+        expect(replay.status).toBe(200);
+        expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 2 });
+
+        expect(gatewayState.head).toBe(2);
+        expect((gatewayState.events as Array<{ status: string }>).map((event) => event.status)).toEqual([
+          "delivered",
+          "delivered",
+        ]);
+      } finally {
+        await gateway.stop();
+        await peer.dispose();
+      }
+    },
+    180_000,
+  );
 });
