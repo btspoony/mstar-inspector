@@ -4232,6 +4232,30 @@ describe("a deferred period proves its price before it is acknowledged", () => {
   });
 });
 
+/**
+ * A member and a pending invite, so a retirement's non-billing half has
+ * something to tear down: a batch that stopped sharing one transaction with the
+ * allocation would leave one of them behind.
+ */
+function seedTenantPeople(database: TestD1): void {
+  database.raw
+    .prepare(
+      "INSERT INTO users (id, github_login, role, created_at, invited_by) VALUES ('u-member', 'member-a', 'member', ?, NULL)",
+    )
+    .run(AT);
+  database.raw
+    .prepare(
+      "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?, 'u-member', 'member', ?)",
+    )
+    .run(WORKSPACE, AT);
+  database.raw
+    .prepare(
+      `INSERT INTO workspace_invites (id, workspace_id, github_login, role, status, invited_by, created_at, expires_at)
+       VALUES ('invite-a', ?, 'pending-a', 'member', 'pending', NULL, ?, ?)`,
+    )
+    .run(WORKSPACE, AT, PERIOD_END);
+}
+
 describe("a retirement committed before the write is terminal", () => {
   /**
    * A database whose next batch first commits a workspace retirement, so the
@@ -4427,6 +4451,7 @@ describe("a retirement committed before the write is terminal", () => {
     const database = db();
     const facts = factsOf(database);
     await applyOn(database, started());
+    seedTenantPeople(database);
     const before = { subscription: facts.subscription(), lots: facts.lots() };
 
     const racing = raceBeforeBatch(database, () => {
@@ -4485,19 +4510,31 @@ describe("a retirement committed before the write is terminal", () => {
     expect(facts.lots()).toEqual([
       { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
     ]);
+    // The non-billing half ran too: the member is gone and the invite revoked.
+    expect(
+      database.raw.query("SELECT user_id FROM workspace_members WHERE workspace_id = ?").all(WORKSPACE),
+    ).toEqual([]);
+    expect(
+      database.raw.query("SELECT status FROM workspace_invites WHERE id = 'invite-a'").get(),
+    ).toEqual({ status: "revoked" });
   });
 
   test("a retirement that keeps losing the allocation retires nothing", async () => {
     const database = db();
     const facts = factsOf(database);
     await applyOn(database, started());
+    seedTenantPeople(database);
     const before = { subscription: facts.subscription(), lots: facts.lots() };
 
     // One more competing allocation than the bound, so a raised bound fails
-    // this test instead of hanging on an unbounded retry.
+    // this test instead of hanging on an unbounded retry. Every competing
+    // allocation names one batch attempt, so the count is the retry budget the
+    // refusal reports.
+    let attempts = 0;
     const racing = raceBeforeBatch(
       database,
       () => {
+        attempts += 1;
         // Every attempt's opening read is stale by the time its batch runs.
         database.raw
           .prepare(
@@ -4513,8 +4550,11 @@ describe("a retirement committed before the write is terminal", () => {
     await expect(
       deleteWorkspace(racing, WORKSPACE, new Date(NOW.getTime() + 3_600_000).toISOString(), "saas"),
     ).rejects.toThrow(
-      /retirement allocation attempts, nothing was retired: billing allocation race/,
+      /lost 3 retirement allocation attempts, nothing was retired: billing allocation race/,
     );
+    // Exactly the bound: a limit of one or two answers before the third losing
+    // attempt, and a larger one lets a later attempt win.
+    expect(attempts).toBe(3);
 
     // Exhausted retries left no partial deletion: no stamp, no closed
     // subscription, no expired lot, no receipt and no admission row.
@@ -4531,6 +4571,13 @@ describe("a retirement committed before the write is terminal", () => {
         .query("SELECT COUNT(*) AS n FROM billing_event_admission_order WHERE source = 'system'")
         .get(),
     ).toEqual({ n: 0 });
+    // The non-billing half was never touched either.
+    expect(
+      database.raw.query("SELECT user_id FROM workspace_members WHERE workspace_id = ?").all(WORKSPACE),
+    ).toEqual([{ user_id: "u-member" }]);
+    expect(
+      database.raw.query("SELECT status FROM workspace_invites WHERE id = 'invite-a'").get(),
+    ).toEqual({ status: "pending" });
   });
 
   test("a local write that loses to retirement leaves no operator position", async () => {
