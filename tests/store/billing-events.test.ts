@@ -1686,6 +1686,124 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
     );
   });
 
+  test("an override admitted before the deferral does not cancel the later renewal", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    // The operator decides the plan first...
+    expect(
+      await applyOperatorPlanOverride(database, {
+        workspaceId: WORKSPACE,
+        planId: "pro",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).toEqual({ kind: "ok", planId: "pro" });
+
+    // ...and the tenant buys a future period afterwards.
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-early",
+          type: "subscription.renewed",
+          sequence: 2,
+          periodStart: PERIOD_END,
+          periodEnd: NEXT_END,
+        }),
+        { now: new Date(Date.parse(AT) + 3_600_000) },
+      ),
+    ).toEqual({ kind: "deferred", sequence: 2, dueAt: PERIOD_END });
+
+    // An older decision did not displace a period bought after it.
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toMatchObject({
+      subscription_ref: "sub-1",
+      current_period_start: PERIOD_END,
+    });
+    expect(
+      facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`),
+    ).toBe(true);
+  });
+
+  test("an override admitted after the deferral supersedes it", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    expect(
+      await applyOperatorPlanOverride(database, {
+        workspaceId: WORKSPACE,
+        planId: "pro",
+        actorLogin: "Support-Bot",
+        now: new Date(Date.parse(AT) + 3_600_000).toISOString(),
+      }),
+    ).toEqual({ kind: "ok", planId: "pro" });
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+    // The operator decision stands and the period never activates.
+    expect(facts.subscription()).toMatchObject({ plan_id: "pro" });
+    expect(
+      facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`),
+    ).toBe(false);
+  });
+
+  test("a concurrent override makes the activation batch inert", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    // The override commits after the scan's relevance read but before its
+    // activation batch, which must then abort on the write-time fence.
+    const racing = raceBeforeBatch(database, () =>
+      applyOperatorPlanOverride(database, {
+        workspaceId: WORKSPACE,
+        planId: "pro",
+        actorLogin: "Support-Bot",
+        now: new Date(Date.parse(AT) + 3_600_000).toISOString(),
+      }),
+    );
+    expect(await applyDueBillingEvents(racing, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toMatchObject({ plan_id: "pro" });
+    expect(
+      facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`),
+    ).toBe(false);
+  });
+
   test("a partial refund of the prior period does not cancel the deferred renewal", async () => {
     const database = db();
     const facts = factsOf(database);
@@ -2357,6 +2475,157 @@ describe("operator writers are explicit and audited", () => {
     expect(facts.audit()).toEqual([]);
   });
 
+  test("a business refusal after a prior local event is surfaced, not retried as a lost race", async () => {
+    const database = db();
+    expect(
+      (
+        await applyOperatorCreditGrant(database, {
+          workspaceId: WORKSPACE,
+          amountMicros: 1_000,
+          expiresAt: null,
+          reason: "prior grant",
+          actorLogin: "Support-Bot",
+          now: AT,
+        })
+      ).status,
+    ).toBe("applied");
+
+    const nearLimit = Number.MAX_SAFE_INTEGER - 100;
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('lot-near-limit', 'default', 'comp', ?, ?, NULL, 2, NULL, NULL, ?)`,
+      )
+      .run(nearLimit, nearLimit, AT);
+
+    // The counter did not move, so this is the refusal itself — not a lost
+    // allocation that a retry could fix.
+    expect(
+      await applyOperatorCreditGrant(database, {
+        workspaceId: WORKSPACE,
+        amountMicros: 200,
+        expiresAt: null,
+        reason: "would overflow",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).toEqual({
+      status: "refused",
+      reason: "the grant would push the workspace Credit balance outside the safe-integer domain",
+    });
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM billing_events WHERE source = 'operator'")
+        .get(),
+    ).toEqual({ n: 1 });
+    expect(
+      database.raw
+        .prepare(
+          "SELECT next_sequence FROM billing_event_sequence_counters WHERE workspace_id = ? AND source = 'operator'",
+        )
+        .get(WORKSPACE),
+    ).toEqual({ next_sequence: 2 });
+  });
+
+  test("a competing allocation after a prior local event still retries on the next position", async () => {
+    const database = db();
+    expect(
+      (
+        await applyOperatorCreditGrant(database, {
+          workspaceId: WORKSPACE,
+          amountMicros: 1_000,
+          expiresAt: null,
+          reason: "prior grant",
+          actorLogin: "Support-Bot",
+          now: AT,
+        })
+      ).status,
+    ).toBe("applied");
+
+    const racing = loseFirstBatchAfter(database, async () => {
+      expect(
+        (
+          await applyOperatorCreditGrant(database, {
+            workspaceId: WORKSPACE,
+            amountMicros: 2_000,
+            expiresAt: null,
+            reason: "competing writer",
+            actorLogin: "Support-Bot",
+            now: AT,
+          })
+        ).status,
+      ).toBe("applied");
+    });
+    expect(
+      await applyOperatorPlanOverride(racing.db, {
+        workspaceId: WORKSPACE,
+        planId: "pro",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).toEqual({ kind: "ok", planId: "pro" });
+
+    expect(
+      database.raw
+        .query("SELECT sequence FROM billing_events WHERE source = 'operator' ORDER BY sequence")
+        .all(),
+    ).toEqual([{ sequence: 1 }, { sequence: 2 }, { sequence: 3 }]);
+  });
+
+  test("a retried comp grant keeps one event, grant and audit identity", async () => {
+    const database = db();
+    const racing = loseFirstBatchAfter(database, async () => {
+      expect(
+        (
+          await applyOperatorCreditGrant(database, {
+            workspaceId: WORKSPACE,
+            amountMicros: 1_000,
+            expiresAt: null,
+            reason: "competing writer",
+            actorLogin: "Support-Bot",
+            now: AT,
+          })
+        ).status,
+      ).toBe("applied");
+    });
+
+    const granted = await applyOperatorCreditGrant(racing.db, {
+      workspaceId: WORKSPACE,
+      amountMicros: 5_000_000,
+      expiresAt: null,
+      reason: "retried grant",
+      actorLogin: "Support-Bot",
+      now: AT,
+    });
+    expect(granted.status).toBe("applied");
+    const grantId = granted.status === "applied" ? granted.grantId : "";
+
+    // The retry persisted exactly the identities the failed attempt was built
+    // with: one event, one lot, one audit row for this grant.
+    expect([...racing.operatorIds]).toHaveLength(1);
+    expect([...racing.compLotIds]).toEqual([`comp:${grantId}`]);
+    const stored = database.raw
+      .query<{ source_event_id: string }, []>(
+        "SELECT source_event_id FROM billing_events WHERE source = 'operator' ORDER BY sequence",
+      )
+      .all();
+    expect(stored).toHaveLength(2);
+    // The retried grant committed the identity the failed attempt was built
+    // with; the competing writer's event is its own.
+    expect(stored[1]?.source_event_id).toBe([...racing.operatorIds][0]);
+    expect(stored[0]?.source_event_id).not.toBe(stored[1]?.source_event_id);
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?")
+        .get(`comp:${grantId}`),
+    ).toEqual({ n: 1 });
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get(),
+    ).toEqual({ n: 2 });
+  });
+
   test("a comp grant refuses a non-positive or unsafe amount", async () => {
     const database = db();
     for (const amountMicros of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
@@ -2473,22 +2742,93 @@ function raceBeforeBatch(database: TestD1, before: () => unknown): D1Like {
 }
 
 /**
- * A D1 face whose FIRST batch runs `before` and then fails — the competing
- * writer that consumed the position this attempt had allocated. Later batches
- * reach the real database, so a retried write succeeds.
+ * A D1 face whose FIRST batch records the operator/comp identities it was
+ * built with, runs `before` — the competing writer that consumed the position
+ * this attempt had allocated — and then fails. Later batches reach the real
+ * database, so a retried write succeeds. The recorded identities are what a
+ * stable retry must reuse.
  */
-function loseFirstBatchAfter(database: TestD1, before: () => Promise<unknown>): D1Like {
+function loseFirstBatchAfter(
+  database: TestD1,
+  before: () => Promise<unknown>,
+): { db: D1Like; operatorIds: Set<string>; compLotIds: Set<string> } {
+  const operatorIds = new Set<string>();
+  const compLotIds = new Set<string>();
   let lost = false;
   return {
-    prepare: (query: string): D1StatementLike => database.prepare(query),
-    async batch(statements: D1StatementLike[]) {
-      if (!lost) {
-        lost = true;
-        await before();
-        throw new Error("database is locked");
-      }
-      return database.batch(statements);
+    operatorIds,
+    compLotIds,
+    db: {
+      prepare(query: string): D1StatementLike {
+        const statement = database.prepare(query);
+        const handle: D1StatementLike = {
+          bind(...values: unknown[]) {
+            for (const value of values) {
+              if (typeof value !== "string") continue;
+              if (value.startsWith("operator:")) operatorIds.add(value);
+              if (value.startsWith("comp:")) compLotIds.add(value);
+            }
+            statement.bind(...values);
+            return handle;
+          },
+          first<T = Record<string, unknown>>() {
+            return statement.first<T>();
+          },
+          all<T = Record<string, unknown>>() {
+            return statement.all<T>();
+          },
+          run<T = Record<string, unknown>>() {
+            return statement.run<T>();
+          },
+        };
+        return handle;
+      },
+      async batch(statements: D1StatementLike[]) {
+        if (!lost) {
+          lost = true;
+          await before();
+          throw new Error("database is locked");
+        }
+        return database.batch(statements);
+      },
     },
+  };
+}
+
+/**
+ * A D1 face that runs `before` once, immediately before an `ignored_stale`
+ * receipt insert executes — the competing delivery that takes the slot between
+ * the ordering read and the write.
+ */
+function raceStaleReceipt(database: TestD1, before: () => Promise<unknown>): D1Like {
+  let pending: Promise<unknown> | null = null;
+  return {
+    prepare(query: string): D1StatementLike {
+      const statement = database.prepare(query);
+      const handle: D1StatementLike = {
+        bind(...values: unknown[]) {
+          statement.bind(...values);
+          if (pending === null && values.includes("ignored_stale")) pending = before();
+          return handle;
+        },
+        first<T = Record<string, unknown>>() {
+          return statement.first<T>();
+        },
+        all<T = Record<string, unknown>>() {
+          return statement.all<T>();
+        },
+        async run<T = Record<string, unknown>>() {
+          if (pending !== null) {
+            const settling = pending;
+            pending = null;
+            await settling;
+          }
+          return statement.run<T>();
+        },
+      };
+      return handle;
+    },
+    batch: (statements) => database.batch(statements),
   };
 }
 
@@ -2581,14 +2921,44 @@ describe("inbox ordering and duplicate classification are decided at the write",
     expect(facts.inbox().map((row) => row.outcome)).toEqual(["applied", "ignored_stale", "applied"]);
   });
 
+  test("a stale receipt whose identity another delivery stored is a duplicate, not stale", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started({ sequence: 5 }));
+    const stale = started({ sourceEventId: "evt-stale", sequence: 3, subscriptionRef: "sub-old" });
+
+    // The competing delivery records the same identity between the ordering
+    // read and the receipt insert.
+    const racing = raceStaleReceipt(database, () => applyOn(database, stale));
+    expect(await applyOn(racing, stale)).toEqual({ kind: "duplicate", sequence: 3 });
+    expect(facts.inbox().filter((row) => row.source_event_id === "evt-stale")).toHaveLength(1);
+  });
+
+  test("a stale receipt that loses its free slot to another delivery is a conflict", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started({ sequence: 5 }));
+
+    const racing = raceStaleReceipt(database, () =>
+      applyOn(database, started({ sourceEventId: "evt-other", sequence: 3, subscriptionRef: "sub-other" })),
+    );
+    expect(
+      await applyOn(
+        racing,
+        started({ sourceEventId: "evt-stale", sequence: 3, subscriptionRef: "sub-old" }),
+      ),
+    ).toEqual({ kind: "conflict" });
+    expect(facts.inbox().map((row) => row.source_event_id)).toEqual(["evt-other", "evt-1"]);
+  });
+
   test("a lost counter race retries the complete operator write on the next position", async () => {
     const database = db();
     const facts = factsOf(database);
     await applyOn(database, started());
 
     // A competing operator write commits its own event first and the caller's
-    // batch is then refused as a lost allocation: the retry must write one
-    // fresh event, not reuse the failed attempt's identity.
+    // batch is then refused as a lost allocation: the retry rebuilds the same
+    // event identity on the next position.
     const racing = loseFirstBatchAfter(database, async () => {
       const competing = await applyOperatorCreditGrant(database, {
         workspaceId: WORKSPACE,
@@ -2601,7 +2971,7 @@ describe("inbox ordering and duplicate classification are decided at the write",
       expect(competing.status).toBe("applied");
     });
     expect(
-      await applyOperatorPlanOverride(racing, {
+      await applyOperatorPlanOverride(racing.db, {
         workspaceId: WORKSPACE,
         planId: "pro",
         actorLogin: "Support-Bot",
@@ -2621,7 +2991,14 @@ describe("inbox ordering and duplicate classification are decided at the write",
       { source: "operator", sequence: 2, outcome: "applied" },
     ]);
     expect(facts.subscription()).toMatchObject({ plan_id: "pro", cancel_at_period_end: 0 });
-    // One audit row per applied event: the failed attempt wrote none.
+    // One event and one audit row: the retry reused the failed attempt's
+    // identities, and the failed batch left nothing behind.
+    expect([...racing.operatorIds]).toHaveLength(1);
+    expect(
+      database.raw
+        .query("SELECT source_event_id FROM billing_events WHERE source = 'operator' AND sequence = 2")
+        .get(),
+    ).toEqual({ source_event_id: [...racing.operatorIds][0] });
     expect(facts.audit()).toHaveLength(2);
   });
 });
@@ -3562,6 +3939,36 @@ describe("a retirement committed before the write is terminal", () => {
         )
         .get(WORKSPACE),
     ).toEqual(afterFirst.counter);
+  });
+
+  test("a local write that loses to retirement leaves no operator position", async () => {
+    const database = db();
+    const retiring = raceBeforeBatch(database, () =>
+      deleteWorkspace(
+        database,
+        WORKSPACE,
+        new Date(NOW.getTime() + 3_600_000).toISOString(),
+        "saas",
+      ),
+    );
+
+    await expect(
+      applyOperatorPlanOverride(retiring, {
+        workspaceId: WORKSPACE,
+        planId: "pro",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).rejects.toThrow(/retired/);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_events WHERE source = 'operator'").get(),
+    ).toEqual({ n: 0 });
+    // The receipt guard rolled the allocation back with the batch.
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM billing_event_sequence_counters WHERE source = 'operator'")
+        .get(),
+    ).toEqual({ n: 0 });
   });
 
   test("a first delivery that loses to retirement leaves no snapshot and no frozen plan", async () => {
