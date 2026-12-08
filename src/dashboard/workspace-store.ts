@@ -8,7 +8,7 @@ import {
   UNLIMITED_PLAN_NAME,
 } from "./entitlement";
 import { OFFICIAL_WORKSPACE_KEY } from "./runtime-config-store";
-import { workspaceRetirementBillingStatements } from "../store/billing-events";
+import { isBillingAllocationRace, workspaceRetirementBillingStatements } from "../store/billing-events";
 import type { DashboardUserRow } from "./users";
 
 /** Membership role inside one workspace (migration 0026 CHECK domain). */
@@ -636,7 +636,7 @@ const retirableConditionSql = (workspaceRef: string) => `EXISTS (
            SELECT 1 FROM review_runtime_settings s
             WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ${workspaceRef})`;
 
-/** A retirement that loses the system allocation restarts this many times. */
+/** Total batch executions when a retirement keeps losing the system allocation (so at most two restarts). */
 const RETIREMENT_ALLOCATION_ATTEMPTS = 3;
 
 /**
@@ -716,7 +716,7 @@ export async function deleteWorkspace(
           .bind(workspaceId),
       ]);
     } catch (err) {
-      if (!(err instanceof Error) || !/billing allocation race/.test(err.message)) throw err;
+      if (!isBillingAllocationRace(err)) throw err;
       if (attempt >= RETIREMENT_ALLOCATION_ATTEMPTS) {
         throw new Error(
           `workspace '${workspaceId}' lost ${attempt} retirement allocation attempts, nothing was retired: ${err.message}`,

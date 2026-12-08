@@ -600,6 +600,18 @@ async function nextAllocationPosition(
   return row?.next_sequence ?? 1;
 }
 
+/** The abort text 0154's counter trigger raises for a zero-row allocation. */
+const ALLOCATION_RACE_SENTINEL = "billing allocation race";
+
+/**
+ * Whether an error is that trigger's abort. The single owner of the sentinel's
+ * meaning: the intake conflict path and the retirement retry both ask here, so
+ * a change to the trigger's text reaches one classification, not two.
+ */
+export function isBillingAllocationRace(error: unknown): error is Error {
+  return error instanceof Error && error.message.includes(ALLOCATION_RACE_SENTINEL);
+}
+
 /**
  * The one-row change sentinel for the allocation above: a zero-change
  * allocation aborts the batch before any receipt can claim a position the
@@ -1785,11 +1797,7 @@ export async function applyBillingEvent(
       // names `billing allocation race`: that contention is the ONLY retryable
       // failure. A business refusal, a fence or a storage fault is the caller's
       // answer even when another writer advanced a counter meanwhile.
-      if (
-        input.localSource !== undefined &&
-        err instanceof Error &&
-        /billing allocation race/.test(err.message)
-      ) {
+      if (input.localSource !== undefined && isBillingAllocationRace(err)) {
         return { kind: "conflict" };
       }
       throw err;

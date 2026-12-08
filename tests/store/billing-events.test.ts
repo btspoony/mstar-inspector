@@ -6,6 +6,7 @@ import {
   applyOperatorCreditGrant,
   applyDueBillingEvents,
   applyOperatorPlanOverride,
+  isBillingAllocationRace,
   workspaceRetirementBillingStatements,
   type BillingEventOutcome,
 } from "../../src/store/billing-events";
@@ -4578,6 +4579,33 @@ describe("a retirement committed before the write is terminal", () => {
     expect(
       database.raw.query("SELECT status FROM workspace_invites WHERE id = 'invite-a'").get(),
     ).toEqual({ status: "pending" });
+  });
+
+  test("the allocation sentinel has one classification", () => {
+    expect(isBillingAllocationRace(new Error("D1_ERROR: billing allocation race"))).toBe(true);
+    expect(
+      isBillingAllocationRace(new Error("UNIQUE constraint failed: billing_events.sequence")),
+    ).toBe(false);
+    expect(isBillingAllocationRace("billing allocation race")).toBe(false);
+  });
+
+  test("a non-sentinel batch failure is not retried", async () => {
+    const database = db();
+    const failure = new Error("NOT NULL constraint failed: billing_events.sequence");
+    let batches = 0;
+    const failing: D1Like = {
+      prepare: (query: string): D1StatementLike => database.prepare(query),
+      async batch() {
+        batches += 1;
+        throw failure;
+      },
+    };
+
+    await expect(
+      deleteWorkspace(failing, WORKSPACE, new Date(NOW.getTime() + 3_600_000).toISOString(), "saas"),
+    ).rejects.toBe(failure);
+    // A storage fault is the caller's answer, not contention: one attempt only.
+    expect(batches).toBe(1);
   });
 
   test("a local write that loses to retirement leaves no operator position", async () => {
