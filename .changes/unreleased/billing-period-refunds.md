@@ -1,0 +1,8 @@
+---
+category: Fixed
+---
+
+- **A full refund of a period that has not started is recorded instead of lost.** When a `subscription.refunded` full-refund delivery matches an open deferral for the same workspace, reference and period start, Inspector records it in the new append-only `billing_period_refunds` table and marks every matching open deferral `superseded` in the same inbox batch, returning `applied`. The live period, its cumulative refunded cents and its current lots are untouched, because they belong to a different sale. The batch proves the deferral is still open: if activation wins the race, the batch aborts and the retry takes the ordinary live-refund path. Deferred activation, and a same-period `started`/`renewed` re-announcement, now refuse to create an allowance for a fully refunded period. The exact event replay returns `duplicate`; a lower cumulative replay returns `ignored_stale` with no second ledger row. A full refund with no matching open deferral keeps the existing live-period behavior, and a partial refund of a future period stays outside this change (the gateway quarantines it).
+
+<!-- CN -->
+- **尚未开始的周期被全额退款时会记录，而不再丢失。** 当 `subscription.refunded` 全额退款与同一 workspace、同一订阅引用、同一周期开始的未决延迟记录匹配时，Inspector 在新的 append-only `billing_period_refunds` 表中记录该事实，并在同一 inbox 批次内把所有匹配的未决延迟记录标记为 `superseded`，返回 `applied`。当前周期、其累计退款金额与现有额度批次均不受影响，因为它们属于另一笔销售。该批次同时证明延迟记录仍处于未决状态：若激活先赢得竞态，批次整体回滚，重试走既有的活动周期退款路径。延迟激活与同周期的 `started`/`renewed` 重新通告都不再为已全额退款的周期创建额度。完全相同的事件重放返回 `duplicate`；更低累计金额的重放返回 `ignored_stale` 且不产生第二条记录。没有匹配未决延迟记录的全额退款保持现有活动周期行为；未来周期的部分退款不在本次范围内（由 gateway 隔离）。
