@@ -1625,6 +1625,71 @@ describe("a future renewal is deferred, not dropped", () => {
     expect(await admissionAt(database, pins, activation)).toEqual({ read: "not-entitled", sql: 0 });
   });
 
+  test("a deferred activation inside the preserved grace still admits the new period", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('billing.past_due_grace_hours', '48', ?)",
+      )
+      .run(AT);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    // Dunned one day before the boundary: 2027-01-04 + 48h = 2027-01-06, so the
+    // activation at the boundary still lands inside the advertised grace.
+    const DUNNED = "2027-01-04T00:00:00.000Z";
+    const GRACE = "2027-01-06T00:00:00.000Z";
+    await applyOn(
+      database,
+      lifecycle("subscription.past_due", {
+        sourceEventId: "evt-pd",
+        sequence: 3,
+        effectiveAt: DUNNED,
+      }),
+      { now: new Date(DUNNED) },
+    );
+    expect(facts.subscription()).toMatchObject({ payment_status: "past_due", grace_until: GRACE });
+
+    const activation = PERIOD_END;
+    expect(await applyDueBillingEvents(database, new Date(activation))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+
+    // The boundary carried the dunning forward with its exact deadline; no
+    // follow-up delivery was applied.
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: activation,
+      payment_status: "past_due",
+      grace_until: GRACE,
+    });
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${activation}`)?.remaining_micros).toBe(
+      INCLUDED_MICROS,
+    );
+
+    // The newly pinned period is admitted while the preserved grace holds, and
+    // refused once the deadline is reached.
+    const pins = {
+      periodStart: activation,
+      subscriptionRef: "sub-1",
+      catalogVersionId: liveCatalogId(database),
+    };
+    expect(await admissionAt(database, pins, activation)).toEqual({ read: null, sql: 1 });
+    expect(await admissionAt(database, pins, "2027-01-05T23:59:59.999Z")).toEqual({ read: null, sql: 1 });
+    expect(await admissionAt(database, pins, GRACE)).toEqual({ read: "not-entitled", sql: 0 });
+  });
+
   test("a recovered past_due lets the deferred renewal start current", async () => {
     const database = db();
     const facts = factsOf(database);
