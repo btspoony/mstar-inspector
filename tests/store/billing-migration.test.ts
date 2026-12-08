@@ -119,6 +119,7 @@ describe("0142 table shape", () => {
       "source_event_id",
       "workspace_id",
       "sequence",
+      "version",
       "type",
       "occurred_at",
       "effective_at",
@@ -739,6 +740,7 @@ describe("0148 partitions the inbox sequence by source", () => {
       "source_event_id",
       "workspace_id",
       "sequence",
+      "version",
       "type",
       "occurred_at",
       "effective_at",
@@ -751,14 +753,14 @@ describe("0148 partitions the inbox sequence by source", () => {
     expect(
       database.raw
         .query(
-          "SELECT source, source_event_id, workspace_id, sequence, outcome FROM billing_events ORDER BY source_event_id",
+          "SELECT source, source_event_id, workspace_id, sequence, version, outcome FROM billing_events ORDER BY source_event_id",
         )
         .all(),
     ).toEqual([
-      { source: "gateway", source_event_id: "evt-g1", workspace_id: WORKSPACE, sequence: 1, outcome: "applied" },
-      { source: "gateway", source_event_id: "evt-g2", workspace_id: WORKSPACE, sequence: 2, outcome: "deferred" },
-      { source: "operator", source_event_id: "evt-o1", workspace_id: WORKSPACE, sequence: 3, outcome: "applied" },
-      { source: "system", source_event_id: "evt-s1", workspace_id: WORKSPACE, sequence: 4, outcome: "applied" },
+      { source: "gateway", source_event_id: "evt-g1", workspace_id: WORKSPACE, sequence: 1, version: 1, outcome: "applied" },
+      { source: "gateway", source_event_id: "evt-g2", workspace_id: WORKSPACE, sequence: 2, version: 1, outcome: "deferred" },
+      { source: "operator", source_event_id: "evt-o1", workspace_id: WORKSPACE, sequence: 3, version: 1, outcome: "applied" },
+      { source: "system", source_event_id: "evt-s1", workspace_id: WORKSPACE, sequence: 4, version: 1, outcome: "applied" },
     ]);
     expect(
       database.raw
@@ -889,15 +891,26 @@ describe("0150 admission order is the commit order", () => {
     sourceEventId: string,
     sequence: number,
     receivedAt: string,
+    version = 1,
   ): void {
     database.raw
       .prepare(
         `INSERT INTO billing_events (
-           source, source_event_id, workspace_id, sequence, type, occurred_at,
+           source, source_event_id, workspace_id, sequence, version, type, occurred_at,
            effective_at, payload, payload_hash, outcome, received_at
-         ) VALUES (?, ?, ?, ?, 'subscription.started', ?, ?, '{}', ?, 'applied', ?)`,
+         ) VALUES (?, ?, ?, ?, ?, 'subscription.started', ?, ?, '{}', ?, 'applied', ?)`,
       )
-      .run(source, sourceEventId, WORKSPACE, sequence, AT, AT, `hash-${sourceEventId}`, receivedAt);
+      .run(
+        source,
+        sourceEventId,
+        WORKSPACE,
+        sequence,
+        version,
+        AT,
+        AT,
+        `hash-${sourceEventId}`,
+        receivedAt,
+      );
   }
 
   test("existing rows are seeded in their version-1 workspace sequence order", () => {
@@ -933,10 +946,9 @@ describe("0150 admission order is the commit order", () => {
 
   test("a database that already holds version-2 rows refuses the backfill", () => {
     const database = preAdmission();
-    // The version-2 partition lets two sources share one position; version 1
-    // never could. That collision proves mixed history, so nothing is guessed.
-    seedEvent(database, "gateway", "evt-gateway", 1, "2026-12-01T00:00:00.000Z");
-    seedEvent(database, "operator", "evt-operator", 1, "2026-12-01T00:00:00.000Z");
+    // One stored version-2 row is enough: the envelope version is the contract,
+    // and it needs no cross-source collision to be visible.
+    seedEvent(database, "gateway", "evt-v2", 1, "2026-12-01T00:00:00.000Z", 2);
 
     expect(() => applyMigration(database.raw, [ADMISSION_MIGRATION])).toThrow(
       /already holds version-2 rows/,

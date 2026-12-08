@@ -356,11 +356,11 @@ describe("event version 2 partitions the sequence by source", () => {
 
     expect(
       database.raw
-        .query("SELECT source, sequence, outcome FROM billing_events ORDER BY source")
+        .query("SELECT source, sequence, version, outcome FROM billing_events ORDER BY source")
         .all(),
     ).toEqual([
-      { source: "gateway", sequence: 1, outcome: "applied" },
-      { source: "operator", sequence: 1, outcome: "applied" },
+      { source: "gateway", sequence: 1, version: 2, outcome: "applied" },
+      { source: "operator", sequence: 1, version: 2, outcome: "applied" },
     ]);
     expect(facts.subscription()).toMatchObject({ plan_id: "pro", status: "active" });
   });
@@ -410,9 +410,9 @@ describe("event version 2 partitions the sequence by source", () => {
     database.raw
       .prepare(
         `INSERT INTO billing_events (
-           source, source_event_id, workspace_id, sequence, type, occurred_at,
+           source, source_event_id, workspace_id, sequence, version, type, occurred_at,
            effective_at, payload, payload_hash, outcome, received_at
-         ) VALUES ('gateway', 'evt-v1', ?, 7, 'subscription.started', ?, ?, ?, ?, 'applied', ?)`,
+         ) VALUES ('gateway', 'evt-v1', ?, 7, 1, 'subscription.started', ?, ?, ?, ?, 'applied', ?)`,
       )
       .run(
         WORKSPACE,
@@ -422,6 +422,11 @@ describe("event version 2 partitions the sequence by source", () => {
         parsed.payloadHash,
         AT,
       );
+    expect(
+      database.raw
+        .prepare("SELECT version FROM billing_events WHERE source = 'gateway' AND source_event_id = 'evt-v1'")
+        .get(),
+    ).toEqual({ version: 1 });
 
     expect(await applyOn(database, historical)).toEqual({ kind: "duplicate", sequence: 7 });
   });

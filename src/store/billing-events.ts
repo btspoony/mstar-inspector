@@ -491,9 +491,9 @@ function inboxStatement(
     db,
     `INSERT INTO billing_events (
        source, source_event_id, workspace_id, sequence, type, occurred_at,
-       effective_at, payload, payload_hash, outcome, received_at
+       effective_at, payload, payload_hash, outcome, received_at, version
      )
-     SELECT ?1, ?2, ?3, ${sequence}, ?5, ?6, ?7, ?8, ?9, ?10, ?11${where}${conflict}`,
+     SELECT ?1, ?2, ?3, ${sequence}, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12${where}${conflict}`,
     event.source,
     event.sourceEventId,
     event.workspaceId,
@@ -505,6 +505,7 @@ function inboxStatement(
     payloadHash,
     outcome,
     nowIso,
+    event.version,
   );
 }
 
@@ -521,9 +522,9 @@ function inboxGuardStatement(db: D1Like, event: BillingEventEnvelope): D1Stateme
     db,
     `INSERT INTO billing_events (
        source, source_event_id, workspace_id, sequence, type, occurred_at,
-       effective_at, payload, payload_hash, outcome, received_at
+       effective_at, payload, payload_hash, outcome, received_at, version
      )
-     SELECT ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 'applied', ?9
+     SELECT ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 'applied', ?9, ?10
       WHERE changes() = 0`,
     event.source,
     event.sourceEventId,
@@ -534,6 +535,7 @@ function inboxGuardStatement(db: D1Like, event: BillingEventEnvelope): D1Stateme
     JSON.stringify(event.payload),
     "",
     "",
+    event.version,
   );
 }
 
@@ -2234,12 +2236,12 @@ export async function workspaceRetirementBillingStatements(
       db,
       `INSERT INTO billing_events (
          source, source_event_id, workspace_id, sequence, type, occurred_at,
-         effective_at, payload, payload_hash, outcome, received_at
+         effective_at, payload, payload_hash, outcome, received_at, version
        )
        SELECT 'system', ?2, ?1,
               (SELECT next_sequence - 1 FROM billing_event_sequence_counters
                 WHERE workspace_id = ?1 AND source = 'system'),
-              'subscription.expired', ?3, ?3, ?4, ?5, 'applied', ?3
+              'subscription.expired', ?3, ?3, ?4, ?5, 'applied', ?3, ?6
         WHERE ${writesEvent}
        ON CONFLICT DO NOTHING`,
       workspaceId,
@@ -2247,6 +2249,7 @@ export async function workspaceRetirementBillingStatements(
       event.occurredAt,
       JSON.stringify(event.payload),
       parsed.payloadHash,
+      event.version,
     ),
     // Receipt ownership sentinel: while this retirement is still supposed to
     // write its event, a receipt that landed nowhere aborts the whole deletion
@@ -2255,14 +2258,15 @@ export async function workspaceRetirementBillingStatements(
       db,
       `INSERT INTO billing_events (
          source, source_event_id, workspace_id, sequence, type, occurred_at,
-         effective_at, payload, payload_hash, outcome, received_at
+         effective_at, payload, payload_hash, outcome, received_at, version
        )
-       SELECT 'system', ?2, ?1, NULL, 'subscription.expired', ?3, ?3, ?4, '', 'applied', ?3
+       SELECT 'system', ?2, ?1, NULL, 'subscription.expired', ?3, ?3, ?4, '', 'applied', ?3, ?5
         WHERE changes() = 0 AND ${writesEvent}`,
       workspaceId,
       event.sourceEventId,
       event.occurredAt,
       JSON.stringify(event.payload),
+      event.version,
     ),
     stmt(
       db,

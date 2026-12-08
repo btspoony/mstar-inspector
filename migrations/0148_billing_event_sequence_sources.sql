@@ -15,6 +15,11 @@
 -- evidence. `(source, source_event_id)` stays the transport identity, so an
 -- exact replay still resolves before any ordering decision.
 --
+-- Version 2 also makes the envelope version a stored column: history is copied
+-- as version 1 and every new insert names its parsed version, so a migration
+-- later in this release can tell pure version-1 history from a database that
+-- already accepted version-2 events. The column changes no payload or hash.
+--
 -- SQLite cannot change a unique constraint, so this is the standard table
 -- rebuild: create → copy → drop → re-create. The rows are copied back into a
 -- table created under the FINAL name rather than into a staging table renamed
@@ -41,6 +46,7 @@ CREATE TABLE billing_events_staging (
   source_event_id TEXT    NOT NULL,
   workspace_id    TEXT    NOT NULL REFERENCES workspaces(id),
   sequence        INTEGER NOT NULL CHECK (sequence > 0),
+  version         INTEGER NOT NULL DEFAULT 1 CHECK (version IN (1, 2)),
   type            TEXT    NOT NULL,
   occurred_at     TEXT    NOT NULL,
   effective_at    TEXT    NOT NULL,
@@ -53,11 +59,11 @@ CREATE TABLE billing_events_staging (
 );
 
 INSERT INTO billing_events_staging (
-  source, source_event_id, workspace_id, sequence, type, occurred_at,
+  source, source_event_id, workspace_id, sequence, version, type, occurred_at,
   effective_at, payload, payload_hash, outcome, received_at
 )
 SELECT
-  source, source_event_id, workspace_id, sequence, type, occurred_at,
+  source, source_event_id, workspace_id, sequence, 1, type, occurred_at,
   effective_at, payload, payload_hash, outcome, received_at
 FROM billing_events;
 
@@ -68,6 +74,7 @@ CREATE TABLE billing_events (
   source_event_id TEXT    NOT NULL,
   workspace_id    TEXT    NOT NULL REFERENCES workspaces(id),
   sequence        INTEGER NOT NULL CHECK (sequence > 0),
+  version         INTEGER NOT NULL DEFAULT 1 CHECK (version IN (1, 2)),
   type            TEXT    NOT NULL,
   occurred_at     TEXT    NOT NULL,
   effective_at    TEXT    NOT NULL,
@@ -80,11 +87,11 @@ CREATE TABLE billing_events (
 );
 
 INSERT INTO billing_events (
-  source, source_event_id, workspace_id, sequence, type, occurred_at,
+  source, source_event_id, workspace_id, sequence, version, type, occurred_at,
   effective_at, payload, payload_hash, outcome, received_at
 )
 SELECT
-  source, source_event_id, workspace_id, sequence, type, occurred_at,
+  source, source_event_id, workspace_id, sequence, version, type, occurred_at,
   effective_at, payload, payload_hash, outcome, received_at
 FROM billing_events_staging;
 

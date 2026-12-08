@@ -20,9 +20,10 @@
 -- per workspace, so their existing `(workspace_id, sequence)` IS the remembered
 -- supersession order. The backfill restores exactly that order — never
 -- `received_at`, which reorders events by the clock their sender happened to
--- stamp. A database that already holds version-2 writes cannot be ordered this
--- way, so the backfill refuses instead of guessing a mixed order; finish the
--- v1→v2 cutover (a v1-only history) before applying this migration.
+-- stamp. `billing_events.version` (0148) records each row's envelope version, so
+-- a database that already holds a version-2 row cannot be ordered this way: the
+-- backfill refuses instead of guessing a mixed order. Finish the v1→v2 cutover
+-- (a v1-only history) before applying this migration.
 CREATE TABLE billing_event_admission_order (
   ordinal         INTEGER PRIMARY KEY AUTOINCREMENT,
   source          TEXT    NOT NULL,
@@ -31,11 +32,12 @@ CREATE TABLE billing_event_admission_order (
   UNIQUE (source, source_event_id)
 );
 
--- Version 1 made `(workspace_id, sequence)` unique across ALL sources: one
--- workspace had one stream. The version-2 partition is what lets two sources
--- share a number, so such a collision proves v2 rows are already present. The
--- guard inserts one sentinel row only when that collision exists, and the
--- trigger turns it into a readable refusal instead of a silent wrong order.
+-- The stored envelope version is the authoritative signal: 0148 copies history
+-- as version 1 and every live writer names its parsed version, so any row with
+-- version <> 1 means version-2 events were already accepted and their history
+-- cannot be reconstructed by one workspace stream. The guard inserts one
+-- sentinel row only when such a row exists, and the trigger turns it into a
+-- readable refusal instead of a silent wrong order.
 CREATE TRIGGER billing_event_admission_order_mixed_history
 BEFORE INSERT ON billing_event_admission_order
 WHEN NEW.source = 'version-2-history'
@@ -49,8 +51,7 @@ END;
 INSERT INTO billing_event_admission_order (source, source_event_id, workspace_id)
 SELECT 'version-2-history', 'mixed', workspace_id
   FROM billing_events
- GROUP BY workspace_id, sequence
-HAVING COUNT(DISTINCT source) > 1
+ WHERE version <> 1
  LIMIT 1;
 
 DROP TRIGGER billing_event_admission_order_mixed_history;
