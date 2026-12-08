@@ -996,3 +996,94 @@ describe("0150 admission order is the commit order", () => {
     ).toThrow(/CHECK/);
   });
 });
+
+describe("0149 records a full refund of a not-yet-active period", () => {
+  const REFUND_MIGRATION = "0149_billing_period_refunds.sql";
+
+  function columns(database: TestD1, table: string): string[] {
+    return (database.raw.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+      (row) => row.name,
+    );
+  }
+
+  function indexColumns(database: TestD1, name: string): string[] {
+    return (database.raw.query(`PRAGMA index_info(${name})`).all() as Array<{ name: string | null }>).map(
+      (row) => row.name ?? "",
+    );
+  }
+
+  function seedEvent(database: TestD1, sourceEventId: string): void {
+    database.raw
+      .prepare(
+        `INSERT INTO billing_events (
+           source, source_event_id, workspace_id, sequence, version, type, occurred_at,
+           effective_at, payload, payload_hash, outcome, received_at
+         ) VALUES ('gateway', ?, ?, 1, 2, 'subscription.refunded', ?, ?, '{}', ?, 'applied', ?)`,
+      )
+      .run(sourceEventId, WORKSPACE, AT, AT, `hash-${sourceEventId}`, AT);
+  }
+
+  function seedRefund(database: TestD1, overrides: { refundId?: string; eventId?: string } = {}): void {
+    database.raw
+      .prepare(
+        `INSERT INTO billing_period_refunds (
+           source, source_event_id, workspace_id, subscription_ref, period_start,
+           refund_id, kind, cumulative_amount_cents, received_at
+         ) VALUES ('gateway', ?, ?, 'sub-1', '2027-01-05T00:00:00.000Z', ?, 'full', 2000, ?)`,
+      )
+      .run(overrides.eventId ?? "evt-refund", WORKSPACE, overrides.refundId ?? "refund-1", AT);
+  }
+
+  test("the migration is a later file than the admission order and applies to a fresh database", () => {
+    expect(migrationsAfter(147)).toContain(REFUND_MIGRATION);
+    expect(columns(createMigratedTestD1(), "billing_period_refunds")).toEqual([
+      "source",
+      "source_event_id",
+      "workspace_id",
+      "subscription_ref",
+      "period_start",
+      "refund_id",
+      "kind",
+      "cumulative_amount_cents",
+      "received_at",
+    ]);
+  });
+
+  test("the period index and the one-refund-per-period identity exist", () => {
+    const database = createMigratedTestD1();
+    expect(indexColumns(database, "billing_period_refunds_period")).toEqual([
+      "workspace_id",
+      "subscription_ref",
+      "period_start",
+    ]);
+
+    seedEvent(database, "evt-refund");
+    seedRefund(database);
+    // The same business refund of the same period cannot be recorded twice.
+    expect(() => seedRefund(database)).toThrow(/UNIQUE constraint failed/);
+  });
+
+  test("only a full refund has a defined outcome, and the rows are append-only", () => {
+    const database = createMigratedTestD1();
+    seedEvent(database, "evt-refund");
+    expect(() =>
+      database.raw
+        .prepare(
+          `INSERT INTO billing_period_refunds (
+             source, source_event_id, workspace_id, subscription_ref, period_start,
+             refund_id, kind, cumulative_amount_cents, received_at
+           ) VALUES ('gateway', 'evt-refund', ?, 'sub-1', '2027-01-05T00:00:00.000Z',
+                     'refund-1', 'partial', 500, ?)`,
+        )
+        .run(WORKSPACE, AT),
+    ).toThrow(/CHECK/);
+
+    seedRefund(database);
+    expect(() =>
+      database.raw.prepare("UPDATE billing_period_refunds SET refund_id = 'other'").run(),
+    ).toThrow(/append-only/);
+    expect(() => database.raw.prepare("DELETE FROM billing_period_refunds").run()).toThrow(
+      /append-only/,
+    );
+  });
+});

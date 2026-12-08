@@ -860,6 +860,137 @@ const AUDIT_INSERT_SQL = `
 type DeferredPeriod = { kind: "deferred"; catalogVersionId: string };
 
 /**
+ * A transition builder refused on configuration — an unpriceable period, a
+ * missing snapshot. It is an outcome, not a fault: the caller reports it as
+ * `refused` and writes nothing. `prepare` can run more than once, and this
+ * keeps the refusal distinguishable from a storage fault on every attempt.
+ */
+class TransitionRefused extends Error {}
+
+/**
+ * A full refund of a period that has not started yet. The statements record
+ * the refund and close the matching deferral; the live period and its
+ * allowance are untouched, because they belong to a different sale.
+ */
+type DeferredPeriodRefund = { kind: "deferredRefund"; statements: D1StatementLike[] };
+
+/**
+ * Whether a full refund already records this exact period as given back.
+ * `workspace`, `subscriptionRef` and `periodStart` are SQL placeholders, so one
+ * predicate serves both the refund branch and the activation fences.
+ */
+const periodRefundedSql = (workspace: string, reference: string, periodStart: string) => `EXISTS (
+  SELECT 1 FROM billing_period_refunds r
+   WHERE r.workspace_id = ${workspace} AND r.subscription_ref = ${reference}
+     AND r.period_start = ${periodStart})`;
+
+/**
+ * Whether an open deferral still advertises this exact future period. The
+ * deferral row stores no reference — it is read from the inbox payload — so the
+ * join is the only identity both sides share.
+ *
+ * `?1` workspace, `?2` period start (the deferral's `due_at`), `?3` reference.
+ */
+const OPEN_DEFERRAL_SQL = `EXISTS (
+  SELECT 1 FROM billing_deferred_events d
+    JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
+   WHERE d.workspace_id = ?1 AND d.due_at = ?2
+     AND d.applied_at IS NULL AND d.superseded_at IS NULL
+     AND json_extract(e.payload, '$.subscriptionRef') = ?3)`;
+
+/** Whether this exact future period still has an open deferral. */
+async function openDeferralExists(
+  db: D1Like,
+  workspaceId: string,
+  subscriptionRef: string,
+  periodStart: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT CASE WHEN ${OPEN_DEFERRAL_SQL} THEN 1 ELSE 0 END AS open`)
+    .bind(workspaceId, periodStart, subscriptionRef)
+    .first<{ open: number }>();
+  return (row?.open ?? 0) === 1;
+}
+
+/** The cumulative a full refund already recorded for this exact period, if any. */
+async function recordedPeriodRefundCents(
+  db: D1Like,
+  workspaceId: string,
+  subscriptionRef: string,
+  periodStart: string,
+): Promise<number | null> {
+  const row = await db
+    .prepare(
+      `SELECT MAX(cumulative_amount_cents) AS cents FROM billing_period_refunds
+        WHERE workspace_id = ?1 AND subscription_ref = ?2 AND period_start = ?3`,
+    )
+    .bind(workspaceId, subscriptionRef, periodStart)
+    .first<{ cents: number | null }>();
+  return row?.cents ?? null;
+}
+
+/**
+ * The statements that record a full refund of a period that has not started.
+ *
+ * The fence runs first and proves the matching deferral is STILL open inside
+ * the write transaction: if activation won the race, the batch aborts whole and
+ * the caller's retry sees the now-live period. Nothing here names
+ * `workspace_subscriptions`, so the current period, its cumulative refunded
+ * cents and its lots cannot move.
+ */
+function deferredPeriodRefundStatements(
+  db: D1Like,
+  event: BillingEventEnvelope & { type: "subscription.refunded" },
+  nowIso: string,
+): D1StatementLike[] {
+  const { subscriptionRef, periodStart, refundId, cumulativeAmountCents } = event.payload;
+  return [
+    ledgerFence(db, {
+      id: `period-refund-fence:${refundId}`,
+      workspaceId: event.workspaceId,
+      nowIso,
+      conditionSql: `NOT (${OPEN_DEFERRAL_SQL})`,
+      binds: [event.workspaceId, periodStart, subscriptionRef],
+    }),
+    stmt(
+      db,
+      `INSERT INTO billing_period_refunds (
+         source, source_event_id, workspace_id, subscription_ref, period_start,
+         refund_id, kind, cumulative_amount_cents, received_at
+       )
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'full', ?7, ?8)
+       ON CONFLICT (workspace_id, subscription_ref, period_start, refund_id) DO NOTHING`,
+      event.source,
+      event.sourceEventId,
+      event.workspaceId,
+      subscriptionRef,
+      periodStart,
+      refundId,
+      cumulativeAmountCents,
+      nowIso,
+    ),
+    // Every open deferral of this period is closed at once: a period given back
+    // cannot activate under any of the deliveries that announced it.
+    stmt(
+      db,
+      `UPDATE billing_deferred_events
+          SET superseded_at = ?3
+        WHERE workspace_id = ?1 AND due_at = ?2
+          AND applied_at IS NULL AND superseded_at IS NULL
+          AND EXISTS (
+            SELECT 1 FROM billing_events e
+             WHERE e.source = billing_deferred_events.source
+               AND e.source_event_id = billing_deferred_events.source_event_id
+               AND json_extract(e.payload, '$.subscriptionRef') = ?4)`,
+      event.workspaceId,
+      periodStart,
+      nowIso,
+      subscriptionRef,
+    ),
+  ];
+}
+
+/**
  * The statements an ACCEPTED event contributes beyond its inbox row: the
  * validated subscription transition, its derived grant/revocation entries and
  * the operator audit row. Returns the pinned snapshot when the event names a
@@ -884,7 +1015,7 @@ async function subscriptionTransitionStatements(
   nowIso: string,
   catalogStatements: D1StatementLike[],
   catalogFences: D1StatementLike[],
-): Promise<D1StatementLike[] | DeferredPeriod | "ignored_stale"> {
+): Promise<D1StatementLike[] | DeferredPeriod | DeferredPeriodRefund | "ignored_stale"> {
   const statements: D1StatementLike[] = [];
   const subscription = await readSubscription(db, event.workspaceId);
   // The canonical period currently in force. A lifecycle event that names any
@@ -902,11 +1033,17 @@ async function subscriptionTransitionStatements(
           ? null
           : Date.parse(subscription.current_period_start);
 
+      // A period that was fully refunded before it started is given back: a
+      // re-announcement of it may not create the allowance the refund removed.
+      const refundedPeriod = await db
+        .prepare(`SELECT CASE WHEN ${periodRefundedSql("?1", "?2", "?3")} THEN 1 ELSE 0 END AS refunded`)
+        .bind(event.workspaceId, subscriptionRef, periodStart)
+        .first<{ refunded: number }>();
+      if ((refundedPeriod?.refunded ?? 0) === 1) return "ignored_stale";
       // An event for a period the tenant has already moved past changes no
       // subscription state and has no financial effect, even at a higher
       // sequence: a late delivery must not rewind the live period.
       const olderPeriod = storedStartMs !== null && startMs < storedStartMs;
-      // A period the tenant has already moved past changes nothing.
       if (olderPeriod) return "ignored_stale";
       // A period that has not started yet is DEFERRED, not dropped: acting now
       // would revoke the paid allowance the tenant is still using. The caller
@@ -985,6 +1122,17 @@ async function subscriptionTransitionStatements(
         subscription.subscription_ref !== subscriptionRef;
 
       statements.push(
+        // The read above is a preparation read. A full refund of this exact
+        // period that committed since is its terminal fact, so this batch must
+        // not create the allowance that refund removed: the sentinel aborts it
+        // whole, and the retry records the delivery as stale.
+        ledgerFence(db, {
+          id: `period-refund-announce:${event.source}:${event.sourceEventId}`,
+          workspaceId: event.workspaceId,
+          nowIso,
+          conditionSql: periodRefundedSql("?1", "?2", "?3"),
+          binds: [event.workspaceId, subscriptionRef, periodStart],
+        }),
         stmt(
           db,
           SUBSCRIPTION_PERIOD_UPSERT_SQL,
@@ -1095,11 +1243,30 @@ async function subscriptionTransitionStatements(
 
     case "subscription.refunded": {
       const { subscriptionRef, periodStart, refundId, kind, cumulativeAmountCents } = event.payload;
+      // A full refund of a future period already recorded is a replay of a
+      // decided fact: the ledger row is the state, so no second effect exists.
+      const recordedCents = await recordedPeriodRefundCents(
+        db,
+        event.workspaceId,
+        subscriptionRef,
+        periodStart,
+      );
+      if (recordedCents !== null && cumulativeAmountCents <= recordedCents) {
+        return "ignored_stale";
+      }
       // A refund must name the period in force on the subscription in force.
       // Anything else — a replaced subscription, or the previous period of the
       // same subscription after a renewal — describes money that no longer
-      // belongs to the live period, so it changes nothing.
+      // belongs to the live period. Except for one case: a period accepted but
+      // not yet started is a real sale this refund gives back, and it must not
+      // be lost — nor may the given-back period ever activate.
       if (subscriptionRef !== activeRef || periodStart !== subscription?.current_period_start) {
+        if (
+          kind === "full" &&
+          (await openDeferralExists(db, event.workspaceId, subscriptionRef, periodStart))
+        ) {
+          return { kind: "deferredRefund", statements: deferredPeriodRefundStatements(db, event, nowIso) };
+        }
         return "ignored_stale";
       }
       if (activeRef === null) {
@@ -1400,96 +1567,173 @@ export async function applyBillingEvent(
     }
   }
 
-  let transition: D1StatementLike[] | DeferredPeriod | "ignored_stale";
-  const catalogStatements: D1StatementLike[] = [];
-  const catalogFences: D1StatementLike[] = [];
-  try {
-    transition = await subscriptionTransitionStatements(
-      db,
-      event,
-      input,
-      now,
-      nowIso,
-      catalogStatements,
-      catalogFences,
-    );
-  } catch (err) {
-    return { kind: "refused", reason: err instanceof Error ? err.message : "the event could not be applied" };
-  }
-  // Only a gateway period transition can be deferred or stale. A local writer
-  // whose event stopped applying is a writer bug, and must not acknowledge a
-  // receipt for an effect it did not write.
-  if (local && !Array.isArray(transition)) {
-    throw new Error(
-      `local ${event.type} did not apply (${transition === "ignored_stale" ? "ignored_stale" : "deferred"})`,
-    );
-  }
+  type Prepared =
+    | { kind: "stale" }
+    | {
+        kind: "batch";
+        statements: D1StatementLike[];
+        deferred: boolean;
+        dueAt: string;
+        periodRefund: boolean;
+      };
 
-  if (transition === "ignored_stale") {
-    return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
-  }
+  // The batch is prepared from reads and then written; a period-refund fence
+  // losing to a concurrent activation makes that preparation wrong, so the
+  // preparation is what a retry repeats.
+  const prepare = async (): Promise<Prepared> => {
+    let transition: D1StatementLike[] | DeferredPeriod | DeferredPeriodRefund | "ignored_stale";
+    const catalogStatements: D1StatementLike[] = [];
+    const catalogFences: D1StatementLike[] = [];
+    try {
+      transition = await subscriptionTransitionStatements(
+        db,
+        event,
+        input,
+        now,
+        nowIso,
+        catalogStatements,
+        catalogFences,
+      );
+    } catch (err) {
+      throw new TransitionRefused(
+        err instanceof Error ? err.message : "the event could not be applied",
+      );
+    }
+    // Only a gateway period transition can be deferred, refunded or stale. A
+    // local writer whose event stopped applying is a writer bug, and must not
+    // acknowledge a receipt for an effect it did not write.
+    if (local && !Array.isArray(transition)) {
+      throw new Error(
+        `local ${event.type} did not apply (${transition === "ignored_stale" ? "ignored_stale" : "deferred"})`,
+      );
+    }
+    if (transition === "ignored_stale") return { kind: "stale" };
 
-  const deferred = !Array.isArray(transition);
-  const dueAt =
-    event.type === "subscription.started" || event.type === "subscription.renewed"
-      ? event.payload.periodStart
-      : nowIso;
+    const dueAt =
+      event.type === "subscription.started" || event.type === "subscription.renewed"
+        ? event.payload.periodStart
+        : nowIso;
+    let deferred = false;
+    let effect: D1StatementLike[];
+    if (Array.isArray(transition)) {
+      effect = [...transition, billingProjectionStatement(db, event.workspaceId, nowIso)];
+    } else if (transition.kind === "deferred") {
+      deferred = true;
+      effect = [deferStatement(db, event, dueAt, transition.catalogVersionId)];
+    } else {
+      // An accepted fiscal fact: the refund and the deferral it closes commit
+      // with the receipt. The live period is absent from this batch by design.
+      effect = transition.statements;
+    }
 
-  // The ordering decision is fenced at the write: the receipt lands only while
-  // no event at or past this sequence exists in this source stream, and the
-  // guard aborts the batch when a concurrent writer took that ordering. A local
-  // event's position comes from the allocation statement in this same batch, so
-  // the guard rolls the allocation back too. Nothing below can commit an effect
-  // without its receipt.
-  const openingPosition =
-    input.localSource === undefined
-      ? null
-      : await nextAllocationPosition(db, event.workspaceId, input.localSource);
-  const statements: D1StatementLike[] = [];
-  if (input.localSource !== undefined && openingPosition !== null) {
+    // The ordering decision is fenced at the write: the receipt lands only
+    // while no event at or past this sequence exists in this source stream, and
+    // the guard aborts the batch when a concurrent writer took that ordering. A
+    // local event's position comes from the allocation statement in this same
+    // batch, so the guard rolls the allocation back too. Nothing below can
+    // commit an effect without its receipt.
+    const openingPosition =
+      input.localSource === undefined
+        ? null
+        : await nextAllocationPosition(db, event.workspaceId, input.localSource);
+    const statements: D1StatementLike[] = [];
+    if (input.localSource !== undefined && openingPosition !== null) {
+      statements.push(
+        allocateSequenceStatement(db, event.workspaceId, input.localSource, openingPosition),
+        allocationGuardStatement(db, event.workspaceId, input.localSource),
+      );
+    }
     statements.push(
-      allocateSequenceStatement(db, event.workspaceId, input.localSource, openingPosition),
-      allocationGuardStatement(db, event.workspaceId, input.localSource),
+      admissionStatement(db, event),
+      inboxStatement(db, event, parsed.payloadHash, deferred ? "deferred" : "applied", nowIso, local
+        ? { live: true, allocatedSequence: true }
+        : { ordered: true }),
+      inboxGuardStatement(db, event),
+      ...catalogStatements,
+      ...catalogFences,
     );
-  }
-  statements.push(
-    admissionStatement(db, event),
-    inboxStatement(db, event, parsed.payloadHash, deferred ? "deferred" : "applied", nowIso, local
-      ? { live: true, allocatedSequence: true }
-      : { ordered: true }),
-    inboxGuardStatement(db, event),
-    ...catalogStatements,
-    ...catalogFences,
-  );
-  if (Array.isArray(transition)) {
-    statements.push(...transition, billingProjectionStatement(db, event.workspaceId, nowIso));
-  } else {
-    statements.push(deferStatement(db, event, dueAt, transition.catalogVersionId));
-  }
+    statements.push(...effect);
+    return {
+      kind: "batch",
+      statements,
+      deferred,
+      dueAt,
+      periodRefund: !Array.isArray(transition) && transition.kind === "deferredRefund",
+    };
+  };
 
+  let prepared: Prepared;
   try {
-    await db.batch(statements);
+    prepared = await prepare();
   } catch (err) {
-    // Only the exact persisted identity with the same payload hash is a
-    // duplicate. A lost ordering or slot is a recoverable conflict, so the
-    // sender retries instead of being told a dropped event succeeded.
-    const raced = await classifyInboxRace(db, event, parsed.payloadHash, local);
-    if (raced !== null) return raced;
-    if (!(await workspaceExists(db, event.workspaceId))) {
-      return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
-    }
-    // The allocation statement is a compare-and-set and its zero-row sentinel
-    // names `billing allocation race`: that contention is the ONLY retryable
-    // failure. A business refusal, a fence or a storage fault is the caller's
-    // answer even when another writer advanced a counter meanwhile.
-    if (
-      input.localSource !== undefined &&
-      err instanceof Error &&
-      /billing allocation race/.test(err.message)
-    ) {
-      return { kind: "conflict" };
-    }
+    if (err instanceof TransitionRefused) return { kind: "refused", reason: err.message };
     throw err;
+  }
+  if (prepared.kind === "stale") return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await db.batch(prepared.statements);
+      break;
+    } catch (err) {
+      // The period-refund fence proves the deferral was still open, so a refusal
+      // means activation committed first. Re-preparing reads the now-live period
+      // and takes the ordinary live-refund branch; the aborted batch left
+      // nothing behind, so the second attempt cannot duplicate an effect.
+      const refundPayload =
+        prepared.periodRefund && event.type === "subscription.refunded" ? event.payload : null;
+      if (
+        attempt === 0 &&
+        refundPayload !== null &&
+        !(await openDeferralExists(
+          db,
+          event.workspaceId,
+          refundPayload.subscriptionRef,
+          refundPayload.periodStart,
+        ))
+      ) {
+        prepared = await prepare();
+        if (prepared.kind === "stale") return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
+        continue;
+      }
+      // The same-period announcement fence above fires when a full refund of
+      // this exact period committed after the preparation read: the period is
+      // given back, so the delivery is recorded as stale and grants nothing.
+      if (
+        attempt === 0 &&
+        (event.type === "subscription.started" || event.type === "subscription.renewed")
+      ) {
+        const refunded = await db
+          .prepare(
+            `SELECT CASE WHEN ${periodRefundedSql("?1", "?2", "?3")} THEN 1 ELSE 0 END AS refunded`,
+          )
+          .bind(event.workspaceId, event.payload.subscriptionRef, event.payload.periodStart)
+          .first<{ refunded: number }>();
+        if ((refunded?.refunded ?? 0) === 1) {
+          return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
+        }
+      }
+      // Only the exact persisted identity with the same payload hash is a
+      // duplicate. A lost ordering or slot is a recoverable conflict, so the
+      // sender retries instead of being told a dropped event succeeded.
+      const raced = await classifyInboxRace(db, event, parsed.payloadHash, local);
+      if (raced !== null) return raced;
+      if (!(await workspaceExists(db, event.workspaceId))) {
+        return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
+      }
+      // The allocation statement is a compare-and-set and its zero-row sentinel
+      // names `billing allocation race`: that contention is the ONLY retryable
+      // failure. A business refusal, a fence or a storage fault is the caller's
+      // answer even when another writer advanced a counter meanwhile.
+      if (
+        input.localSource !== undefined &&
+        err instanceof Error &&
+        /billing allocation race/.test(err.message)
+      ) {
+        return { kind: "conflict" };
+      }
+      throw err;
+    }
   }
 
   // A local receipt reads back exactly what its own row committed, so a
@@ -1497,8 +1741,8 @@ export async function applyBillingEvent(
   const sequence = local
     ? await storedSequence(db, event.source, event.sourceEventId)
     : event.sequence;
-  return deferred
-    ? { kind: "deferred", sequence, dueAt }
+  return prepared.deferred
+    ? { kind: "deferred", sequence, dueAt: prepared.dueAt }
     : { kind: "applied", sequence, type: event.type };
 }
 
@@ -1668,7 +1912,10 @@ const SUPERSEDED_SQL = `
            )
          )
        ))
-  OR NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ?1 AND w.deleted_at IS NULL)`;
+  OR NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ?1 AND w.deleted_at IS NULL)
+  -- A full refund of this exact period is that period's terminal fact, whatever
+  -- stream it arrived on: nothing about it may activate.
+  OR ${periodRefundedSql("?1", "?3", "?4")}`;
 
 /** Whether this deferral is still open (neither applied nor superseded). */
 const ACTIONABLE_DEFERRAL_SQL = `NOT EXISTS (
@@ -1843,11 +2090,14 @@ export async function applyDueBillingEvents(
     // batch from the live row, exactly like immediate intake, so a `past_due` or
     // `recovered` committed after this scan's reads can neither be reverted nor
     // reinstated by a renewal prepared from stale evidence.
+    // A deferral is only ever a period transition; a refund cannot reach this
+    // scan. Should one appear, the row is evidence this path cannot decide, so
+    // it closes as superseded rather than being written from a wrong branch.
     let transition: D1StatementLike[] | DeferredPeriod | "ignored_stale";
     const catalogStatements: D1StatementLike[] = [];
     const catalogFences: D1StatementLike[] = [];
     try {
-      transition = await subscriptionTransitionStatements(
+      const prepared = await subscriptionTransitionStatements(
         db,
         event,
         { catalogVersionId: row.catalog_version_id },
@@ -1856,6 +2106,10 @@ export async function applyDueBillingEvents(
         catalogStatements,
         catalogFences,
       );
+      transition =
+        !Array.isArray(prepared) && prepared !== "ignored_stale" && prepared.kind === "deferredRefund"
+          ? "ignored_stale"
+          : prepared;
     } catch (err) {
       // The event is due but its configuration is broken: leave it due so a
       // fixed configuration can apply it, instead of dropping it.
