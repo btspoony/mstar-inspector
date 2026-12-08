@@ -603,7 +603,7 @@ async function nextAllocationPosition(
 /**
  * The one-row change sentinel for the allocation above: a zero-change
  * allocation aborts the batch before any receipt can claim a position the
- * counter did not hand out. `0` is illegal and the 0150 trigger names it
+ * counter did not hand out. `0` is illegal and the 0154 trigger names it
  * `billing allocation race`, which is the only store failure that retries.
  */
 function allocationGuardStatement(

@@ -873,13 +873,13 @@ describe("0152 partitions the inbox sequence by source", () => {
 describe("0154 admission order is the commit order", () => {
   const ADMISSION_MIGRATION = "0154_billing_event_admission_order.sql";
 
-  /** The schema as it stood before the admission log, from the real files. */
+  /** The schema every deployment reaches before the admission log, from the real files. */
   function preAdmission(): TestD1 {
     const database = new Database(":memory:");
     applyMigration(
       database,
       migrationsAfter(0).filter(
-        (name) => migrationNumber(name) <= migrationNumber("0152_billing_event_sequence_sources.sql"),
+        (name) => migrationNumber(name) < migrationNumber(ADMISSION_MIGRATION),
       ),
     );
     return wrapDb(database);
@@ -1034,8 +1034,11 @@ describe("0153 records a full refund of a not-yet-active period", () => {
       .run(overrides.eventId ?? "evt-refund", WORKSPACE, overrides.refundId ?? "refund-1", AT);
   }
 
-  test("the migration is a later file than the admission order and applies to a fresh database", () => {
-    expect(migrationsAfter(147)).toContain(REFUND_MIGRATION);
+  test("the migration applies to a fresh database and sorts before the admission order", () => {
+    const chain = migrationsAfter(0);
+    expect(chain.indexOf(REFUND_MIGRATION)).toBeLessThan(
+      chain.indexOf("0154_billing_event_admission_order.sql"),
+    );
     expect(columns(createMigratedTestD1(), "billing_period_refunds")).toEqual([
       "source",
       "source_event_id",

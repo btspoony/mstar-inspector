@@ -3111,16 +3111,16 @@ describe("operator writers are explicit and audited", () => {
 });
 
 /**
- * A D1 face whose FIRST batch first runs `before` — the competing writer that
- * lands between the caller's preparation reads and its atomic write.
+ * A D1 face whose first `times` batches each run `before` — the competing writer
+ * that lands between the caller's preparation reads and its atomic write.
  */
-function raceBeforeBatch(database: TestD1, before: () => unknown): D1Like {
-  let fired = false;
+function raceBeforeBatch(database: TestD1, before: () => unknown, times = 1): D1Like {
+  let fired = 0;
   return {
     prepare: (query: string): D1StatementLike => database.prepare(query),
     async batch(statements: D1StatementLike[]) {
-      if (!fired) {
-        fired = true;
+      if (fired < times) {
+        fired += 1;
         await before();
       }
       return database.batch(statements);
@@ -4423,15 +4423,24 @@ describe("a retirement committed before the write is terminal", () => {
     ).toEqual({ n: 0 });
   });
 
-  test("a competing system allocation aborts the retirement before any effect", async () => {
+  test("a lost retirement allocation is retried and consumes exactly one system position", async () => {
     const database = db();
     const facts = factsOf(database);
     await applyOn(database, started());
     const before = { subscription: facts.subscription(), lots: facts.lots() };
 
-    const racing = raceBeforeBatch(database, async () => {
-      // The competing system allocation creates the counter row after the
-      // retirement's opening read, so its compare-and-set cannot land.
+    const racing = raceBeforeBatch(database, () => {
+      // A competing system writer takes position 1 after the retirement's
+      // opening read, so the first attempt's compare-and-set lands zero rows
+      // and its sentinel aborts the whole deletion.
+      database.raw
+        .prepare(
+          `INSERT INTO billing_events (
+             source, source_event_id, workspace_id, sequence, type, occurred_at,
+             effective_at, payload, payload_hash, outcome, received_at
+           ) VALUES ('system', 'evt-system-holder', ?, 1, 'subscription.expired', ?, ?, '{}', 'h', 'applied', ?)`,
+        )
+        .run(WORKSPACE, AT, AT, AT);
       database.raw
         .prepare(
           "INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence) VALUES (?, 'system', 2)",
@@ -4439,21 +4448,84 @@ describe("a retirement committed before the write is terminal", () => {
         .run(WORKSPACE);
     });
 
-    await expect(
-      deleteWorkspace(
-        racing,
-        WORKSPACE,
-        new Date(Date.parse(AT) + 3_600_000).toISOString(),
-        "saas",
-      ),
-    ).rejects.toThrow(/billing allocation race/);
+    expect(
+      await deleteWorkspace(racing, WORKSPACE, new Date(NOW.getTime() + 3_600_000).toISOString(), "saas"),
+    ).toBe("deleted");
 
-    // The whole deletion batch rolled back: workspace stamp, subscription and lots.
+    // One retirement event, at the position after the holder's: the retry read
+    // the counter again and left the competitor's position alone.
+    expect(
+      database.raw
+        .query("SELECT source_event_id, sequence FROM billing_events WHERE source = 'system' ORDER BY sequence")
+        .all(),
+    ).toEqual([
+      { source_event_id: "evt-system-holder", sequence: 1 },
+      { source_event_id: "system:retire:default", sequence: 2 },
+    ]);
+    expect(
+      database.raw
+        .query(
+          "SELECT next_sequence FROM billing_event_sequence_counters WHERE workspace_id = ? AND source = 'system'",
+        )
+        .get(WORKSPACE),
+    ).toEqual({ next_sequence: 3 });
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM billing_event_admission_order WHERE source = 'system'")
+        .get(),
+    ).toEqual({ n: 1 });
+
+    // The retry completed the SAME deletion: the tenant is stamped and its
+    // commercial state is closed, none of the batch skipped.
+    expect(
+      database.raw.prepare("SELECT deleted_at FROM workspaces WHERE id = ?").get(WORKSPACE),
+    ).toEqual({ deleted_at: new Date(NOW.getTime() + 3_600_000).toISOString() });
+    expect(facts.subscription()).toMatchObject({ status: "expired" });
+    expect(facts.subscription()).not.toEqual(before.subscription);
+    expect(facts.lots()).toEqual([
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+    ]);
+  });
+
+  test("a retirement that keeps losing the allocation retires nothing", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    const before = { subscription: facts.subscription(), lots: facts.lots() };
+
+    // One more competing allocation than the bound, so a raised bound fails
+    // this test instead of hanging on an unbounded retry.
+    const racing = raceBeforeBatch(
+      database,
+      () => {
+        // Every attempt's opening read is stale by the time its batch runs.
+        database.raw
+          .prepare(
+            `INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence)
+             VALUES (?, 'system', 2)
+             ON CONFLICT (workspace_id, source) DO UPDATE SET next_sequence = next_sequence + 1`,
+          )
+          .run(WORKSPACE);
+      },
+      4,
+    );
+
+    await expect(
+      deleteWorkspace(racing, WORKSPACE, new Date(NOW.getTime() + 3_600_000).toISOString(), "saas"),
+    ).rejects.toThrow(
+      /retirement allocation attempts, nothing was retired: billing allocation race/,
+    );
+
+    // Exhausted retries left no partial deletion: no stamp, no closed
+    // subscription, no expired lot, no receipt and no admission row.
     expect(
       database.raw.prepare("SELECT deleted_at FROM workspaces WHERE id = ?").get(WORKSPACE),
     ).toEqual({ deleted_at: null });
     expect(facts.subscription()).toEqual(before.subscription);
     expect(facts.lots()).toEqual(before.lots);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_events WHERE source = 'system'").get(),
+    ).toEqual({ n: 0 });
     expect(
       database.raw
         .query("SELECT COUNT(*) AS n FROM billing_event_admission_order WHERE source = 'system'")
