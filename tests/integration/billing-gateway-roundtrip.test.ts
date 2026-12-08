@@ -29,12 +29,7 @@ import { readWorkspaceBillingProjection } from "../../src/store/billing-projecti
 import { applyOperatorCreditGrant, applyDueBillingEvents } from "../../src/store/billing-events";
 import { creditEntitlementRefusal, readActiveSubscription } from "../../src/store/billing-entitlement";
 import { BILLING_EVENT_VERSION, parseBillingEvent } from "../../src/contracts/billing";
-import {
-  SEMANTIC_PIN_SCOPE,
-  semanticDigest,
-  semanticView,
-  type WireFixture,
-} from "../../scripts/billing-wire-fixture";
+import { semanticView, type WireFixture } from "../../scripts/billing-wire-fixture";
 import {
   billingEnv,
   openBillingDb,
@@ -43,7 +38,6 @@ import {
   type BillingPeer,
 } from "./peer-server";
 import fixture from "../fixtures/billing-wire/request-response.json";
-import pin from "../fixtures/billing-wire/semantic-vector.json";
 
 const SESSION_SECRET = ["integration", "billing", "session", "secret", "32b"].join("-");
 /** The fixture's synthetic secret, not a credential. */
@@ -415,25 +409,6 @@ function readWireFixture(path: string): WireFixture {
   return candidate as WireFixture;
 }
 
-function readPin(path: string): { algorithm: string; scope: readonly string[]; semanticDigest: string } {
-  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (typeof parsed !== "object" || parsed === null) throw new Error(`${path} is not a digest pin`);
-  const candidate = parsed as { algorithm?: unknown; scope?: unknown; semanticDigest?: unknown };
-  if (
-    typeof candidate.algorithm !== "string" ||
-    !Array.isArray(candidate.scope) ||
-    typeof candidate.semanticDigest !== "string"
-  ) {
-    throw new Error(`${path} is not a digest pin`);
-  }
-  return {
-    algorithm: candidate.algorithm,
-    scope: candidate.scope as string[],
-    semanticDigest: candidate.semanticDigest,
-  };
-}
-
-const LOCAL_PIN = join(import.meta.dir, "../fixtures/billing-wire/semantic-vector.json");
 
 describe("tenant commands cross the signed gateway boundary", () => {
   test("checkout, portal and cancel each send one signed canonical command and write no entitlement", async () => {
@@ -890,31 +865,26 @@ describe("responses carry the canonical contract and no provider payload", () =>
 });
 
 describe("the shared synthetic wire fixture", () => {
-  test("the tracked semantic digest pins the local copy's request, signature and response", () => {
-    expect(pin.algorithm).toBe("sha256");
-    expect(pin.scope).toEqual([...SEMANTIC_PIN_SCOPE]);
-    expect(pin.semanticDigest).toMatch(/^[0-9a-f]{64}$/);
-    expect(semanticDigest(fixture as WireFixture)).toBe(pin.semanticDigest);
-  });
-
-  test("nested key order is formatting; a changed value or array order moves the digest", () => {
+  test("key order is formatting; a changed value or array order changes the projection", () => {
     // Format-only: every object level (request, headers, signature, response,
-    // each plan) gets its keys reversed. The semantic projection and the
-    // canonical digest must not move.
+    // each plan) gets its keys reversed. The semantic projection must not move.
     const reordered = reorderKeysDeep(fixture) as WireFixture;
     expect(semanticView(reordered)).toEqual(semanticView(fixture as WireFixture));
-    expect(semanticDigest(reordered)).toBe(semanticDigest(fixture as WireFixture));
 
+    // A changed value is a different vector, stated field by field.
     const changedValue = structuredClone(fixture) as WireFixture;
     changedValue.response.body.plans[0]!.priceCents = 2001;
-    expect(semanticDigest(changedValue)).not.toBe(semanticDigest(fixture as WireFixture));
+    expect(semanticView(changedValue).response.plans[0]).not.toEqual(
+      semanticView(fixture as WireFixture).response.plans[0],
+    );
+    expect(semanticView(changedValue)).not.toEqual(semanticView(fixture as WireFixture));
 
     // Arrays are ordered facts: the same members in another order differ.
     const usdEur = structuredClone(fixture) as WireFixture;
     usdEur.response.body.supportedCurrencies = ["USD", "EUR"];
     const eurUsd = structuredClone(fixture) as WireFixture;
     eurUsd.response.body.supportedCurrencies = ["EUR", "USD"];
-    expect(semanticDigest(usdEur)).not.toBe(semanticDigest(eurUsd));
+    expect(semanticView(usdEur)).not.toEqual(semanticView(eurUsd));
   });
 
   test("the documented signature reproduces independently and the public feed answers that request", async () => {
@@ -971,11 +941,10 @@ describe("optional paired proof", () => {
     const siblingFixturePath = join(privateRoot, PRIVATE_FIXTURE);
     expect(existsSync(siblingFixturePath), `${PRIVATE_FIXTURE} exists under PRIVATE_ROOT`).toBe(true);
     const sibling = readWireFixture(siblingFixturePath);
-    // Both copies project to the same vector under this repository's canonical
-    // projection, and this pin is the digest both copies now carry.
+    // Both copies must project to the same semantic vector under this
+    // repository's canonical projection. The pin itself is the checker's
+    // concern, not an assertion here.
     expect(semanticView(sibling)).toEqual(semanticView(fixture as WireFixture));
-    expect(semanticDigest(sibling)).toBe(semanticDigest(fixture as WireFixture));
-    expect(semanticDigest(sibling)).toBe(readPin(LOCAL_PIN).semanticDigest);
 
     // The sibling's own generator/checker must agree, so parity does not depend
     // on this repository's projection being the right one.
@@ -1472,7 +1441,30 @@ describe("optional paired gateway proof", () => {
             now: new Date().toISOString(),
           }),
         ).toMatchObject({ status: "applied" });
-        expect((await peer.state()).counters).toEqual([{ source: "operator", nextSequence: 2 }]);
+
+        // The grant is its own durable effect — its event and its lot, not just
+        // a moved counter — and the gateway stream is untouched by it.
+        const granted = await peer.state();
+        expect(granted.events.filter((event) => event.source === "operator")).toEqual([
+          {
+            version: 2,
+            source: "operator",
+            sourceEventId: expect.stringMatching(/^operator:/),
+            sequence: 1,
+            type: "credit.comp_granted",
+            outcome: "applied",
+          },
+        ]);
+        expect(granted.counters).toEqual([{ source: "operator", nextSequence: 2 }]);
+        expect(granted.lots.filter((lot) => lot.source === "comp")).toEqual([
+          {
+            source: "comp",
+            grantedMicros: 5_000_000,
+            remainingMicros: 5_000_000,
+            expiresAt: null,
+            catalogVersionId: null,
+          },
+        ]);
 
         // Gateway sequence 2: a period that has already begun, so it applies.
         expect(
