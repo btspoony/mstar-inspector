@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { BILLING_EVENT_VERSION, parseBillingEvent } from "../../src/contracts/billing";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   applyBillingEvent,
@@ -48,7 +49,7 @@ function started(
   } = {},
 ): Record<string, unknown> {
   return {
-    version: 1,
+    version: BILLING_EVENT_VERSION,
     source: "gateway",
     sourceEventId: overrides.sourceEventId ?? "evt-1",
     workspaceId: overrides.workspaceId ?? WORKSPACE,
@@ -98,7 +99,7 @@ function lifecycle(
   overrides: { sourceEventId?: string; sequence?: number; effectiveAt?: string } = {},
 ): Record<string, unknown> {
   return {
-    version: 1,
+    version: BILLING_EVENT_VERSION,
     source: "gateway",
     sourceEventId: overrides.sourceEventId ?? `evt-${type}`,
     workspaceId: WORKSPACE,
@@ -123,7 +124,7 @@ function refund(
   } = {},
 ): Record<string, unknown> {
   return {
-    version: 1,
+    version: BILLING_EVENT_VERSION,
     source: "gateway",
     sourceEventId: overrides.sourceEventId ?? "evt-refund-1",
     workspaceId: WORKSPACE,
@@ -239,7 +240,7 @@ describe("the canonical inbox is idempotent and ordered", () => {
       type: "subscription.started",
     });
     const afterFirst = facts.lots();
-    expect(await applyOn(database, started())).toEqual({ kind: "duplicate" });
+    expect(await applyOn(database, started())).toEqual({ kind: "duplicate", sequence: 1 });
 
     expect(facts.lots()).toEqual(afterFirst);
     expect(facts.inbox()).toEqual([{ source_event_id: "evt-1", sequence: 1, outcome: "applied" }]);
@@ -276,8 +277,221 @@ describe("the canonical inbox is idempotent and ordered", () => {
 
     // The first application recorded it, so a replay is a duplicate no-op and
     // never a second inbox row.
-    expect(await applyOn(database, stale)).toEqual({ kind: "duplicate" });
+    expect(await applyOn(database, stale)).toEqual({ kind: "duplicate", sequence: 3 });
     expect(facts.inbox()).toHaveLength(2);
+  });
+});
+
+describe("event version 2 partitions the sequence by source", () => {
+  test("a real comp grant between gateway sequences 1 and 2 leaves both effects applied once", async () => {
+    const database = db();
+    const facts = factsOf(database);
+
+    expect(await applyOn(database, started())).toEqual({
+      kind: "applied",
+      sequence: 1,
+      type: "subscription.started",
+    });
+    const granted = await applyOperatorCreditGrant(database, {
+      workspaceId: WORKSPACE,
+      amountMicros: 2_000_000,
+      expiresAt: null,
+      reason: "courtesy",
+      actorLogin: "Support-Bot",
+      now: AT,
+    });
+    expect(granted.status).toBe("applied");
+    const grantId = granted.status === "applied" ? granted.grantId : "";
+
+    // The renewal keeps its own gateway position; the operator grant cannot
+    // consume or outrank it.
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-renew",
+          type: "subscription.renewed",
+          sequence: 2,
+          periodStart: PERIOD_END,
+          periodEnd: NEXT_END,
+        }),
+        { now: new Date(PERIOD_END) },
+      ),
+    ).toEqual({ kind: "applied", sequence: 2, type: "subscription.renewed" });
+
+    expect(
+      database.raw
+        .query("SELECT source, sequence, outcome FROM billing_events ORDER BY source, sequence")
+        .all(),
+    ).toEqual([
+      { source: "gateway", sequence: 1, outcome: "applied" },
+      { source: "gateway", sequence: 2, outcome: "applied" },
+      { source: "operator", sequence: 1, outcome: "applied" },
+    ]);
+    // Both fiscal effects persisted exactly once.
+    expect(facts.lots()).toEqual([
+      { id: `comp:${grantId}`, source: "comp", remaining_micros: 2_000_000 },
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      {
+        id: `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`,
+        source: "subscription",
+        remaining_micros: INCLUDED_MICROS,
+      },
+    ]);
+  });
+
+  test("an operator sequence 1 and a gateway sequence 1 both apply", async () => {
+    const database = db();
+    const facts = factsOf(database);
+
+    await applyOn(database, started());
+    expect(
+      await applyOperatorPlanOverride(database, {
+        workspaceId: WORKSPACE,
+        planId: "pro",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).toEqual({ kind: "ok", planId: "pro" });
+
+    expect(
+      database.raw
+        .query("SELECT source, sequence, outcome FROM billing_events ORDER BY source")
+        .all(),
+    ).toEqual([
+      { source: "gateway", sequence: 1, outcome: "applied" },
+      { source: "operator", sequence: 1, outcome: "applied" },
+    ]);
+    expect(facts.subscription()).toMatchObject({ plan_id: "pro", status: "active" });
+  });
+
+  test("a same-source lower sequence is stale on a free slot and a conflict on an occupied one", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started({ sequence: 5, subscriptionRef: "sub-new", periodEnd: NEXT_END }));
+
+    // A free lower slot is recorded once and changes nothing.
+    expect(
+      await applyOn(database, started({ sourceEventId: "evt-old", sequence: 3, subscriptionRef: "sub-old" })),
+    ).toEqual({ kind: "ignored_stale", sequence: 3 });
+
+    // An occupied lower slot already belongs to another delivery.
+    expect(
+      await applyOn(
+        database,
+        started({ sourceEventId: "evt-occupied", sequence: 5, subscriptionRef: "sub-occupied" }),
+      ),
+    ).toEqual({ kind: "conflict" });
+    expect(facts.inbox()).toEqual([
+      { source_event_id: "evt-old", sequence: 3, outcome: "ignored_stale" },
+      { source_event_id: "evt-1", sequence: 5, outcome: "applied" },
+    ]);
+
+    // Monotonicity still admits the next gateway position above the maximum.
+    expect(
+      await applyOn(
+        database,
+        started({ sourceEventId: "evt-6", sequence: 6, subscriptionRef: "sub-new", periodEnd: NEXT_END }),
+        { now: new Date(PERIOD_END) },
+      ),
+    ).toMatchObject({ kind: "applied", sequence: 6 });
+  });
+
+  test("a version-2 duplicate and an exact version-1 replay both return their stored sequence", async () => {
+    const database = db();
+    await applyOn(database, started());
+    expect(await applyOn(database, started())).toEqual({ kind: "duplicate", sequence: 1 });
+
+    // A row as a release that wrote version 1 left it: replay is history, and
+    // the receipt keeps the frozen position rather than re-numbering it.
+    const historical = { ...started({ sourceEventId: "evt-v1", sequence: 7 }), version: 1 };
+    const parsed = await parseBillingEvent(historical);
+    if (!parsed.ok) throw new Error(`fixture is not canonical: ${parsed.code}/${parsed.field}`);
+    database.raw
+      .prepare(
+        `INSERT INTO billing_events (
+           source, source_event_id, workspace_id, sequence, type, occurred_at,
+           effective_at, payload, payload_hash, outcome, received_at
+         ) VALUES ('gateway', 'evt-v1', ?, 7, 'subscription.started', ?, ?, ?, ?, 'applied', ?)`,
+      )
+      .run(
+        WORKSPACE,
+        AT,
+        AT,
+        JSON.stringify(parsed.event.payload),
+        parsed.payloadHash,
+        AT,
+      );
+
+    expect(await applyOn(database, historical)).toEqual({ kind: "duplicate", sequence: 7 });
+  });
+
+  test("a previously unseen version-1 event is rejected without a row", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    expect(await applyOn(database, { ...started({ sourceEventId: "evt-unseen", sequence: 3 }), version: 1 })).toEqual({
+      kind: "rejected",
+      code: "version",
+      field: "version",
+    });
+    expect(facts.inbox()).toEqual([]);
+  });
+
+  test("a failed local allocation rolls the counter back so the next write has no gap", async () => {
+    const database = db();
+    const nearLimit = Number.MAX_SAFE_INTEGER - 100;
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('lot-near-limit', 'default', 'comp', ?, ?, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(nearLimit, nearLimit, AT);
+
+    expect(
+      await applyOperatorCreditGrant(database, {
+        workspaceId: WORKSPACE,
+        amountMicros: 200,
+        expiresAt: null,
+        reason: "would overflow",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).toEqual({
+      status: "refused",
+      reason: "the grant would push the workspace Credit balance outside the safe-integer domain",
+    });
+    // The allocation and every effect rolled back together.
+    expect(
+      database.raw
+        .prepare(
+          "SELECT COUNT(*) AS n FROM billing_event_sequence_counters WHERE workspace_id = ? AND source = 'operator'",
+        )
+        .get(WORKSPACE),
+    ).toEqual({ n: 0 });
+    expect(factsOf(database).inbox()).toEqual([]);
+
+    database.raw.prepare("DELETE FROM billing_credit_lots WHERE id = 'lot-near-limit'").run();
+    const granted = await applyOperatorCreditGrant(database, {
+      workspaceId: WORKSPACE,
+      amountMicros: 1_000,
+      expiresAt: null,
+      reason: "after the rollback",
+      actorLogin: "Support-Bot",
+      now: AT,
+    });
+    expect(granted.status).toBe("applied");
+    expect(database.raw.prepare("SELECT sequence FROM billing_events WHERE source = 'operator'").get()).toEqual({
+      sequence: 1,
+    });
+    expect(
+      database.raw
+        .prepare(
+          "SELECT next_sequence FROM billing_event_sequence_counters WHERE workspace_id = ? AND source = 'operator'",
+        )
+        .get(WORKSPACE),
+    ).toEqual({ next_sequence: 2 });
   });
 });
 
@@ -375,7 +589,7 @@ describe("the subscription state machine derives grants and revocations", () => 
       effectiveAt: string;
       payload: Record<string, unknown>;
     }): Record<string, unknown> {
-      return { version: 1, source: "gateway", workspaceId: WORKSPACE, ...input };
+      return { version: BILLING_EVENT_VERSION, source: "gateway", workspaceId: WORKSPACE, ...input };
     }
 
     function withGrace(database: TestD1): TestD1 {
@@ -641,8 +855,9 @@ describe("the subscription state machine derives grants and revocations", () => 
     expect(facts.lots()[0]?.remaining_micros).toBe(0);
     expect(facts.entries().filter((entry) => entry.kind === "expire")).toHaveLength(1);
 
-    // A replay of the same order number is stale evidence: a retired period is
-    // never silently revived by a competing transition.
+    // A delivery for the position another gateway event already holds is a
+    // recoverable conflict: a retired period is never silently revived, and the
+    // sender must retry on its next position.
     expect(
       await applyOn(
         database,
@@ -654,7 +869,7 @@ describe("the subscription state machine derives grants and revocations", () => 
           periodEnd: NEXT_END,
         }),
       ),
-    ).toEqual({ kind: "ignored_stale", sequence: 2 });
+    ).toEqual({ kind: "conflict" });
   });
 });
 
@@ -1092,7 +1307,7 @@ describe("a future renewal is deferred, not dropped", () => {
     ).toEqual([{ due_at: PERIOD_END, applied_at: null }]);
 
     // A repeated early delivery is still the same no-op it was.
-    expect(await applyOn(database, early)).toEqual({ kind: "duplicate" });
+    expect(await applyOn(database, early)).toEqual({ kind: "duplicate", sequence: 2 });
     expect(await liveBalance(database)).toEqual(before.balance);
 
     // Before its due instant the scan does nothing.
@@ -1715,7 +1930,7 @@ describe("lifecycle events only touch the subscription they name", () => {
       "subscription.expired",
     ].entries()) {
       const outcome = await applyOn(database, {
-        version: 1,
+        version: BILLING_EVENT_VERSION,
         source: "gateway",
         sourceEventId: `evt-a-${type}`,
         workspaceId: WORKSPACE,
@@ -1769,7 +1984,7 @@ describe("lifecycle events only touch the subscription they name", () => {
 
     expect(
       await applyOn(database, {
-        version: 1,
+        version: BILLING_EVENT_VERSION,
         source: "gateway",
         sourceEventId: "evt-b-cancel",
         workspaceId: WORKSPACE,
@@ -2068,7 +2283,7 @@ describe("the projection refresh rides inside the event batch", () => {
     // release: the replay must repair it.
     database.raw.prepare("DELETE FROM workspace_billing_projection").run();
 
-    expect(await applyOn(database, started())).toEqual({ kind: "duplicate" });
+    expect(await applyOn(database, started())).toEqual({ kind: "duplicate", sequence: 1 });
 
     expect(facts.lots()).toEqual(lotsAfterFirst);
     expect(facts.entries()).toEqual(entriesAfterFirst);
@@ -2203,7 +2418,7 @@ describe("operator writers are explicit and audited", () => {
         database,
         {
           event: {
-            version: 1,
+            version: BILLING_EVENT_VERSION,
             source: "operator",
             sourceEventId: "operator:1",
             workspaceId: WORKSPACE,
@@ -2223,7 +2438,7 @@ describe("operator writers are explicit and audited", () => {
   test("a gateway-sourced operator event is rejected at validation", async () => {
     const database = db();
     const outcome = await applyOn(database, {
-      version: 1,
+      version: BILLING_EVENT_VERSION,
       source: "gateway",
       sourceEventId: "gw-1",
       workspaceId: WORKSPACE,
@@ -2251,6 +2466,26 @@ function raceBeforeBatch(database: TestD1, before: () => unknown): D1Like {
       if (!fired) {
         fired = true;
         await before();
+      }
+      return database.batch(statements);
+    },
+  };
+}
+
+/**
+ * A D1 face whose FIRST batch runs `before` and then fails — the competing
+ * writer that consumed the position this attempt had allocated. Later batches
+ * reach the real database, so a retried write succeeds.
+ */
+function loseFirstBatchAfter(database: TestD1, before: () => Promise<unknown>): D1Like {
+  let lost = false;
+  return {
+    prepare: (query: string): D1StatementLike => database.prepare(query),
+    async batch(statements: D1StatementLike[]) {
+      if (!lost) {
+        lost = true;
+        await before();
+        throw new Error("database is locked");
       }
       return database.batch(statements);
     },
@@ -2346,15 +2581,25 @@ describe("inbox ordering and duplicate classification are decided at the write",
     expect(facts.inbox().map((row) => row.outcome)).toEqual(["applied", "ignored_stale", "applied"]);
   });
 
-  test("a same-slot local/inbound collision is a recoverable conflict that re-mints the sequence", async () => {
+  test("a lost counter race retries the complete operator write on the next position", async () => {
     const database = db();
     const facts = factsOf(database);
     await applyOn(database, started());
 
-    // The operator mints sequence 2, then an inbound event takes slot 2 first.
-    const racing = raceBeforeBatch(database, () =>
-      applyOn(database, lifecycle("subscription.canceled", { sourceEventId: "evt-cancel", sequence: 2 })),
-    );
+    // A competing operator write commits its own event first and the caller's
+    // batch is then refused as a lost allocation: the retry must write one
+    // fresh event, not reuse the failed attempt's identity.
+    const racing = loseFirstBatchAfter(database, async () => {
+      const competing = await applyOperatorCreditGrant(database, {
+        workspaceId: WORKSPACE,
+        amountMicros: 1_000_000,
+        expiresAt: null,
+        reason: "competing writer",
+        actorLogin: "Support-Bot",
+        now: AT,
+      });
+      expect(competing.status).toBe("applied");
+    });
     expect(
       await applyOperatorPlanOverride(racing, {
         workspaceId: WORKSPACE,
@@ -2364,14 +2609,20 @@ describe("inbox ordering and duplicate classification are decided at the write",
       }),
     ).toEqual({ kind: "ok", planId: "pro" });
 
-    // Both events are stored exactly once; the override re-ordered to 3 and
-    // the inbound event was never acknowledged as a duplicate.
-    expect(facts.inbox()).toEqual([
-      { source_event_id: "evt-1", sequence: 1, outcome: "applied" },
-      { source_event_id: "evt-cancel", sequence: 2, outcome: "applied" },
-      { source_event_id: expect.stringMatching(/^operator:/) as unknown as string, sequence: 3, outcome: "applied" },
+    // The gateway stream is untouched, and the operator stream is gapless:
+    // the competing grant holds 1 and the retried override holds 2.
+    expect(
+      database.raw
+        .query("SELECT source, sequence, outcome FROM billing_events ORDER BY source, sequence")
+        .all(),
+    ).toEqual([
+      { source: "gateway", sequence: 1, outcome: "applied" },
+      { source: "operator", sequence: 1, outcome: "applied" },
+      { source: "operator", sequence: 2, outcome: "applied" },
     ]);
     expect(facts.subscription()).toMatchObject({ plan_id: "pro", cancel_at_period_end: 0 });
+    // One audit row per applied event: the failed attempt wrote none.
+    expect(facts.audit()).toHaveLength(2);
   });
 });
 
@@ -2907,7 +3158,7 @@ describe("a deferred replacement never borrows another subscription's grace", ()
     await applyOn(
       database,
       {
-        version: 1,
+        version: BILLING_EVENT_VERSION,
         source: "gateway",
         sourceEventId: "evt-pd-b",
         workspaceId: WORKSPACE,
@@ -3218,11 +3469,15 @@ describe("a retirement committed before the write is terminal", () => {
     );
 
     expect(outcome.kind).toBe("refused");
-    // The retirement's own sequence is the last receipt: no row for the
-    // renewal exists, and the subscription stayed terminal.
-    expect(facts.inbox()).toEqual([
-      { source_event_id: "evt-1", sequence: 1, outcome: "applied" },
-      { source_event_id: "system:retire:default", sequence: 2, outcome: "applied" },
+    // The retirement owns the first SYSTEM position, not a gateway one: no
+    // row for the renewal exists, and the subscription stayed terminal.
+    expect(
+      database.raw
+        .query("SELECT source, source_event_id, sequence, outcome FROM billing_events ORDER BY source, sequence")
+        .all(),
+    ).toEqual([
+      { source: "gateway", source_event_id: "evt-1", sequence: 1, outcome: "applied" },
+      { source: "system", source_event_id: "system:retire:default", sequence: 1, outcome: "applied" },
     ]);
     expect(facts.subscription()).toMatchObject({
       status: "expired",
@@ -3255,14 +3510,58 @@ describe("a retirement committed before the write is terminal", () => {
     );
 
     expect(outcome.kind).toBe("refused");
-    expect(facts.inbox()).toEqual([
-      { source_event_id: "evt-1", sequence: 1, outcome: "applied" },
-      { source_event_id: "system:retire:default", sequence: 2, outcome: "applied" },
+    expect(
+      database.raw
+        .query("SELECT source, source_event_id, sequence, outcome FROM billing_events ORDER BY source, sequence")
+        .all(),
+    ).toEqual([
+      { source: "gateway", source_event_id: "evt-1", sequence: 1, outcome: "applied" },
+      { source: "system", source_event_id: "system:retire:default", sequence: 1, outcome: "applied" },
     ]);
     expect(
       database.raw.query("SELECT COUNT(*) AS n FROM billing_deferred_events").get(),
     ).toEqual({ n: 0 });
     expect(facts.subscription()).toMatchObject({ status: "expired", current_period_start: AT });
+  });
+
+  test("a repeated retirement batch writes no second system position", async () => {
+    const database = db();
+    // A paid row is what a retirement has to close; the Free fixture has none.
+    await applyOn(database, started());
+    await database.batch(await workspaceRetirementBillingStatements(database, WORKSPACE, AT));
+    const afterFirst = {
+      inbox: database.raw
+        .query(
+          "SELECT source, source_event_id, sequence FROM billing_events WHERE source = 'system' ORDER BY sequence",
+        )
+        .all(),
+      counter: database.raw
+        .query(
+          "SELECT next_sequence FROM billing_event_sequence_counters WHERE workspace_id = ? AND source = 'system'",
+        )
+        .get(WORKSPACE),
+    };
+    expect(afterFirst).toEqual({
+      inbox: [{ source: "system", source_event_id: "system:retire:default", sequence: 1 }],
+      counter: { next_sequence: 2 },
+    });
+
+    // Every statement re-runs its own guard, so a replay burns no position.
+    await database.batch(await workspaceRetirementBillingStatements(database, WORKSPACE, AT));
+    expect(
+      database.raw
+        .query(
+          "SELECT source, source_event_id, sequence FROM billing_events WHERE source = 'system' ORDER BY sequence",
+        )
+        .all(),
+    ).toEqual(afterFirst.inbox);
+    expect(
+      database.raw
+        .query(
+          "SELECT next_sequence FROM billing_event_sequence_counters WHERE workspace_id = ? AND source = 'system'",
+        )
+        .get(WORKSPACE),
+    ).toEqual(afterFirst.counter);
   });
 
   test("a first delivery that loses to retirement leaves no snapshot and no frozen plan", async () => {

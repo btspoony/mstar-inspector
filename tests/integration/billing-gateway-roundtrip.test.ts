@@ -27,6 +27,7 @@ import {
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
 import { splitSqlStatements } from "../store/helpers";
+import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
 import { withSpaAssets } from "../helpers/spa";
 import fixture from "../fixtures/billing-wire/request-response.json";
 import pin from "../fixtures/billing-wire/semantic-vector.json";
@@ -242,7 +243,7 @@ function canonicalEvent(overrides: EventOverrides = {}): Record<string, unknown>
     ...(overrides.catalogVersionId === undefined ? {} : { catalogVersionId: overrides.catalogVersionId }),
   };
   return {
-    version: 1,
+    version: BILLING_EVENT_VERSION,
     source: overrides.source ?? "gateway",
     sourceEventId: overrides.sourceEventId ?? `evt-${type}-1`,
     workspaceId: WORKSPACE,
@@ -498,6 +499,7 @@ function semanticView(source: WireFixture) {
       cacheControl: source.response.cacheControl,
       body: {
         version: source.response.body.version,
+        sequenceVersion: source.response.body.sequenceVersion,
         generatedAt: source.response.body.generatedAt,
         supportedCurrencies: source.response.body.supportedCurrencies,
         plans: source.response.body.plans,
@@ -649,7 +651,7 @@ describe("the catalog feed and the canonical intake share one authority", () => 
       supportedCurrencies: string[];
       plans: Array<Record<string, unknown>>;
     };
-    expect(body.version).toBe(1);
+    expect(body.version).toBe(fixture.response.body.version);
     expect(body.supportedCurrencies).toEqual(["USD"]);
     expect(body.plans.map((plan) => plan.planId)).toEqual(["free", "pro"]);
     for (const plan of body.plans) {
@@ -760,7 +762,7 @@ describe("refunds follow the cumulative snapshot and replay exactly once", () =>
     expect((await lotsOf(db)).every((lot) => lot.remaining_micros === 0)).toBe(true);
 
     const entriesAfterRefund = await count(db, "billing_credit_entries");
-    expect(await (await signedPost(db, full)).json()).toEqual({ outcome: "duplicate" });
+    expect(await (await signedPost(db, full)).json()).toEqual({ outcome: "duplicate", sequence: 2 });
     expect(await count(db, "billing_credit_entries")).toBe(entriesAfterRefund);
     expect(await inboxOutcomes(db)).toEqual(["applied", "applied"]);
   });
@@ -828,7 +830,7 @@ describe("duplicate, stale and conflict are the intake's own decisions", () => {
     const db = await fixtureDb();
     const event = canonicalEvent();
     expect(await (await signedPost(db, event)).json()).toEqual({ outcome: "applied", sequence: 1 });
-    expect(await (await signedPost(db, event)).json()).toEqual({ outcome: "duplicate" });
+    expect(await (await signedPost(db, event)).json()).toEqual({ outcome: "duplicate", sequence: 1 });
 
     expect(await count(db, "billing_credit_lots")).toBe(1);
     expect(await count(db, "billing_events")).toBe(1);
@@ -922,7 +924,7 @@ describe("the real D1 transaction boundary", () => {
     expect(await count(db, "billing_credit_lots")).toBe(1);
     expect(await count(db, "billing_events")).toBe(1);
 
-    expect(await (await signedPost(db, event)).json()).toEqual({ outcome: "duplicate" });
+    expect(await (await signedPost(db, event)).json()).toEqual({ outcome: "duplicate", sequence: 1 });
     expect(await count(db, "billing_credit_lots")).toBe(1);
     expect(await count(db, "billing_credit_entries")).toBe(1);
   });
@@ -942,7 +944,7 @@ describe("the intake verifies the original request bytes", () => {
   "workspaceId": "${WORKSPACE}",
   "sourceEventId": "evt-byte-oracle",
   "source": "gateway",
-  "version": 1
+  "version": 2
 }`;
     const ts = String(Math.floor(Date.now() / 1000));
     const signature = await oracleSignature(SECRET, `${ts}.${raw}`);

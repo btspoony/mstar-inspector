@@ -351,10 +351,14 @@ describe("0142 inbox identity", () => {
     seedEvent(database, "operator", "evt-1", 2);
   });
 
-  test("one workspace has one event per sequence", () => {
+  test("one workspace has one position per source stream", () => {
     const database = db();
     seedEvent(database, "gateway", "evt-1", 1);
-    expect(() => seedEvent(database, "operator", "evt-2", 1)).toThrow(/UNIQUE/);
+    // A source partition owns its own positions, so the same number under a
+    // different source is a different stream.
+    seedEvent(database, "operator", "evt-2", 1);
+    expect(() => seedEvent(database, "gateway", "evt-3", 1)).toThrow(/UNIQUE/);
+    expect(() => seedEvent(database, "operator", "evt-4", 1)).toThrow(/UNIQUE/);
   });
 
   test("the outcome vocabulary is closed", () => {
@@ -650,5 +654,207 @@ describe("0145 upgrades an existing command journal without touching its rows", 
       lease_token: null,
       lease_until: null,
     });
+  });
+});
+
+describe("0148 partitions the inbox sequence by source", () => {
+  const SEQUENCE_MIGRATION = "0148_billing_event_sequence_sources.sql";
+
+  /** The schema as it stood before the source-partition rebuild, from the real files. */
+  function preSequence(): TestD1 {
+    const database = new Database(":memory:");
+    const through0147 = migrationsAfter(0).filter(
+      (name) => migrationNumber(name) <= migrationNumber("0147_billing_deferred_catalog_version.sql"),
+    );
+    applyMigration(database, through0147);
+    return wrapDb(database);
+  }
+
+  function seedWorkspace(database: TestD1, workspaceId: string): void {
+    database.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?, ?, ?, ?)")
+      .run(workspaceId, workspaceId, workspaceId, AT);
+  }
+
+  function seedEvent(
+    database: TestD1,
+    source: string,
+    sourceEventId: string,
+    sequence: number,
+    options: { outcome?: string; workspaceId?: string } = {},
+  ): void {
+    database.raw
+      .prepare(
+        `INSERT INTO billing_events (
+           source, source_event_id, workspace_id, sequence, type, occurred_at, effective_at,
+           payload, payload_hash, outcome, received_at
+         ) VALUES (?, ?, ?, ?, 'subscription.renewed', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        source,
+        sourceEventId,
+        options.workspaceId ?? WORKSPACE,
+        sequence,
+        AT,
+        AT,
+        JSON.stringify({ subscriptionRef: "sub-1", planId: "pro", periodStart: AT, periodEnd: AT }),
+        `hash-${sourceEventId}`,
+        options.outcome ?? "applied",
+        AT,
+      );
+  }
+
+  function foreignKeys(
+    database: TestD1,
+    table: string,
+  ): Array<{ table: string; from: string; to: string }> {
+    return (
+      database.raw.query(`PRAGMA foreign_key_list(${table})`).all() as Array<{
+        table: string;
+        from: string;
+        to: string;
+      }>
+    ).map((row) => ({ table: row.table, from: row.from, to: row.to }));
+  }
+
+  test("existing rows, deferrals, foreign keys and append-only guards survive the rebuild", () => {
+    const database = preSequence();
+    seedEvent(database, "gateway", "evt-g1", 1);
+    seedEvent(database, "gateway", "evt-g2", 2, { outcome: "deferred" });
+    seedEvent(database, "operator", "evt-o1", 3);
+    seedEvent(database, "system", "evt-s1", 4);
+    database.raw
+      .prepare(
+        `INSERT INTO billing_deferred_events (
+           source, source_event_id, workspace_id, due_at, applied_at, superseded_at,
+           catalog_version_id, last_attempt_at
+         ) VALUES ('gateway', 'evt-g2', ?, '2027-01-05T00:00:00.000Z', NULL, NULL, NULL, ?)`,
+      )
+      .run(WORKSPACE, AT);
+
+    applyMigration(database.raw, [SEQUENCE_MIGRATION]);
+
+    expect(columns(database, "billing_events")).toEqual([
+      "source",
+      "source_event_id",
+      "workspace_id",
+      "sequence",
+      "type",
+      "occurred_at",
+      "effective_at",
+      "payload",
+      "payload_hash",
+      "outcome",
+      "received_at",
+    ]);
+    // Every row is readable exactly as written: no sequence is renumbered.
+    expect(
+      database.raw
+        .query(
+          "SELECT source, source_event_id, workspace_id, sequence, outcome FROM billing_events ORDER BY source_event_id",
+        )
+        .all(),
+    ).toEqual([
+      { source: "gateway", source_event_id: "evt-g1", workspace_id: WORKSPACE, sequence: 1, outcome: "applied" },
+      { source: "gateway", source_event_id: "evt-g2", workspace_id: WORKSPACE, sequence: 2, outcome: "deferred" },
+      { source: "operator", source_event_id: "evt-o1", workspace_id: WORKSPACE, sequence: 3, outcome: "applied" },
+      { source: "system", source_event_id: "evt-s1", workspace_id: WORKSPACE, sequence: 4, outcome: "applied" },
+    ]);
+    expect(
+      database.raw
+        .query("SELECT source_event_id, due_at, applied_at, superseded_at FROM billing_deferred_events")
+        .get(),
+    ).toEqual({
+      source_event_id: "evt-g2",
+      due_at: "2027-01-05T00:00:00.000Z",
+      applied_at: null,
+      superseded_at: null,
+    });
+
+    // The referencing FK still names the rebuilt parent and is still enforced.
+    const keys = foreignKeys(database, "billing_deferred_events");
+    expect(keys).toContainEqual({ table: "billing_events", from: "source", to: "source" });
+    expect(keys).toContainEqual({ table: "billing_events", from: "source_event_id", to: "source_event_id" });
+    expect(() =>
+      database.raw
+        .prepare(
+          `INSERT INTO billing_deferred_events (source, source_event_id, workspace_id, due_at)
+           VALUES ('gateway', 'evt-missing', ?, '2027-01-05T00:00:00.000Z')`,
+        )
+        .run(WORKSPACE),
+    ).toThrow(/FOREIGN KEY/);
+
+    expect(triggerNames(database)).toEqual(
+      expect.arrayContaining(["billing_events_no_update", "billing_events_no_delete"]),
+    );
+    expect(() =>
+      database.raw.prepare("UPDATE billing_events SET outcome = 'ignored_stale'").run(),
+    ).toThrow(/append-only/);
+    expect(() => database.raw.prepare("DELETE FROM billing_events").run()).toThrow(/append-only/);
+  });
+
+  test("the unique key is per source and the source event identity survives", () => {
+    const database = preSequence();
+    seedEvent(database, "operator", "evt-1", 1);
+    applyMigration(database.raw, [SEQUENCE_MIGRATION]);
+
+    // The same position in another source is a different stream.
+    seedEvent(database, "gateway", "evt-9", 1);
+    // One stream still owns a position once.
+    expect(() => seedEvent(database, "operator", "evt-2", 1)).toThrow(/UNIQUE/);
+    // The transport identity is still unique per source.
+    expect(() => seedEvent(database, "operator", "evt-1", 2)).toThrow(/UNIQUE/);
+    seedEvent(database, "gateway", "evt-1", 2);
+  });
+
+  test("source counters are seeded only for local sources from each stream's maximum", () => {
+    const database = preSequence();
+    seedWorkspace(database, "ws-gateway-only");
+    seedWorkspace(database, "ws-operator-only");
+    seedEvent(database, "gateway", "evt-g1", 1);
+    seedEvent(database, "gateway", "evt-g2", 2);
+    seedEvent(database, "system", "evt-s1", 3);
+    seedEvent(database, "operator", "evt-o1", 4);
+    seedEvent(database, "operator", "evt-o2", 7);
+    seedEvent(database, "gateway", "evt-g3", 9, { workspaceId: "ws-gateway-only" });
+    seedEvent(database, "operator", "evt-o3", 2, { workspaceId: "ws-operator-only" });
+
+    applyMigration(database.raw, [SEQUENCE_MIGRATION]);
+
+    expect(
+      database.raw
+        .query(
+          "SELECT workspace_id, source, next_sequence FROM billing_event_sequence_counters ORDER BY workspace_id, source",
+        )
+        .all(),
+    ).toEqual([
+      { workspace_id: WORKSPACE, source: "operator", next_sequence: 8 },
+      { workspace_id: WORKSPACE, source: "system", next_sequence: 4 },
+      { workspace_id: "ws-operator-only", source: "operator", next_sequence: 3 },
+    ]);
+    // The gateway stream stays private to the gateway: no row, no seed.
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM billing_event_sequence_counters WHERE source = 'gateway'")
+        .get(),
+    ).toEqual({ n: 0 });
+  });
+
+  test("a counter is positive and exists only for a local source", () => {
+    const database = db();
+    expect(() =>
+      database.raw
+        .prepare(
+          "INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence) VALUES (?, 'operator', 0)",
+        )
+        .run(WORKSPACE),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      database.raw
+        .prepare(
+          "INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence) VALUES (?, 'gateway', 2)",
+        )
+        .run(WORKSPACE),
+    ).toThrow(/CHECK/);
   });
 });

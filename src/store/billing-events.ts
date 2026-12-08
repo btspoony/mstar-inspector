@@ -8,13 +8,14 @@
  * refreshed afterwards — it is a read model, never a writer's authority.
  *
  * The inbox is the idempotency boundary: `(source, source_event_id)` is the
- * transport identity and `(workspace_id, sequence)` orders one tenant's
- * events. A replayed identity with the same payload hash is a no-op, a changed
- * payload is a conflict, and a lower sequence is recorded as `ignored_stale`
- * without touching entitlement or ledger state. Nothing here reprices
- * historical usage.
+ * transport identity and `(workspace_id, source, sequence)` orders one tenant's
+ * events per source stream. A replayed identity with the same payload hash is a
+ * no-op, a changed payload is a conflict, and a lower sequence inside its own
+ * stream is recorded as `ignored_stale` without touching entitlement or ledger
+ * state. Nothing here reprices historical usage.
  */
 import {
+  BILLING_EVENT_VERSION,
   parseBillingEvent,
   type BillingCatalogVersion,
   type BillingEventEnvelope,
@@ -56,7 +57,7 @@ const RETIREABLE_SQL = (ref: string) => `EXISTS (
 export type BillingEventOutcome =
   | { kind: "applied"; sequence: number; type: BillingEventType }
   | { kind: "deferred"; sequence: number; dueAt: string }
-  | { kind: "duplicate" }
+  | { kind: "duplicate"; sequence: number }
   | { kind: "ignored_stale"; sequence: number }
   | { kind: "conflict" }
   | { kind: "rejected"; code: BillingEventRejection; field: string }
@@ -73,6 +74,12 @@ export type ApplyBillingEventInput = {
    * a remote caller. Absent for those internal writers.
    */
   allowedSource?: BillingEventSource;
+  /**
+   * The internal writers' path: this source's next sequence is allocated from
+   * its counter inside the applying batch, so the envelope's own `sequence` is
+   * never used or stored.
+   */
+  localSource?: LocalBillingSource;
 };
 
 /** Outcome of an operator plan override; the admin route maps it 1:1. */
@@ -98,17 +105,56 @@ function stmt(db: D1Like, sql: string, ...binds: unknown[]): D1StatementLike {
   return db.prepare(sql).bind(...binds);
 }
 
+/** The sources whose sequence Inspector allocates itself; the gateway is remote. */
+export type LocalBillingSource = "operator" | "system";
+
 /**
- * The next order number for one workspace's inbox. Operator and system events
- * are minted server-side, so they allocate it here; a concurrent twin lands on
- * the unique key and is refused rather than silently reordered.
+ * Allocate one position of a local source stream by changing its counter row
+ * exactly once. It runs FIRST in the applying batch, so the receipt and every
+ * derived effect are written under the position it allocated, and a batch that
+ * fails rolls the allocation back instead of leaving a gap. The gateway stream
+ * has no counter here: the gateway is its own allocator.
  */
-async function nextSequence(db: D1Like, workspaceId: string): Promise<number> {
+function allocateSequenceStatement(
+  db: D1Like,
+  workspaceId: string,
+  source: LocalBillingSource,
+): D1StatementLike {
+  return stmt(
+    db,
+    `INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence)
+     VALUES (?1, ?2, 2)
+     ON CONFLICT (workspace_id, source) DO UPDATE SET next_sequence = next_sequence + 1`,
+    workspaceId,
+    source,
+  );
+}
+
+/**
+ * The body of an event Inspector authors itself. The applying batch allocates
+ * its sequence, so the envelope carries only what validation reads: the inbox
+ * insert stores `next_sequence - 1` from the counter, never this placeholder.
+ */
+type LocalEventBody = {
+  [T in BillingEventType]: Omit<Extract<BillingEventEnvelope, { type: T }>, "version" | "sequence">;
+}[BillingEventType];
+
+function localEvent(body: LocalEventBody): BillingEventEnvelope {
+  return { ...body, version: BILLING_EVENT_VERSION, sequence: 1 } as BillingEventEnvelope;
+}
+
+/** The stored position of an applied event, for the receipt its writer returns. */
+async function storedSequence(
+  db: D1Like,
+  source: BillingEventSource,
+  sourceEventId: string,
+): Promise<number> {
   const row = await db
-    .prepare(`SELECT COALESCE(MAX(sequence), 0) + 1 AS n FROM billing_events WHERE workspace_id = ?1`)
-    .bind(workspaceId)
-    .first<{ n: number }>();
-  return row?.n ?? 1;
+    .prepare(`SELECT sequence FROM billing_events WHERE source = ?1 AND source_event_id = ?2`)
+    .bind(source, sourceEventId)
+    .first<{ sequence: number }>();
+  if (row === null) throw new Error(`event '${source}/${sourceEventId}' committed without a stored sequence`);
+  return row.sequence;
 }
 
 /**
@@ -401,28 +447,43 @@ function inboxStatement(
   payloadHash: string,
   outcome: "applied" | "ignored_stale" | "deferred",
   nowIso: string,
-  options: { ordered?: boolean; ignoreConflict?: boolean } = {},
+  options: {
+    ordered?: boolean;
+    live?: boolean;
+    ignoreConflict?: boolean;
+    allocatedSequence?: boolean;
+  } = {},
 ): D1StatementLike {
+  const live = `EXISTS (
+          SELECT 1 FROM workspaces w
+           WHERE w.id = ?3 AND w.deleted_at IS NULL)`;
   const where = options.ordered
     ? ` WHERE NOT EXISTS (
           SELECT 1 FROM billing_events
-           WHERE workspace_id = ?3 AND sequence >= ?4)
-        AND EXISTS (
-          SELECT 1 FROM workspaces w
-           WHERE w.id = ?3 AND w.deleted_at IS NULL)`
-    : "";
+           WHERE workspace_id = ?3 AND source = ?1 AND sequence >= ?4)
+       AND ${live}`
+    : options.live === true
+      ? ` WHERE ${live}`
+      : "";
   const conflict = options.ignoreConflict ? " ON CONFLICT DO NOTHING" : "";
+  // A locally authored event has no position until this batch allocates one:
+  // `?4` is NULL and the row takes what the allocation statement just wrote.
+  const sequence =
+    options.allocatedSequence === true
+      ? `COALESCE(?4, (SELECT next_sequence - 1 FROM billing_event_sequence_counters
+                          WHERE workspace_id = ?3 AND source = ?1))`
+      : "?4";
   return stmt(
     db,
     `INSERT INTO billing_events (
        source, source_event_id, workspace_id, sequence, type, occurred_at,
        effective_at, payload, payload_hash, outcome, received_at
      )
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11${where}${conflict}`,
+     SELECT ?1, ?2, ?3, ${sequence}, ?5, ?6, ?7, ?8, ?9, ?10, ?11${where}${conflict}`,
     event.source,
     event.sourceEventId,
     event.workspaceId,
-    event.sequence,
+    options.allocatedSequence === true ? null : event.sequence,
     event.type,
     event.occurredAt,
     event.effectiveAt,
@@ -473,20 +534,55 @@ async function classifyInboxRace(
   db: D1Like,
   event: BillingEventEnvelope,
   payloadHash: string,
+  local = false,
 ): Promise<BillingEventOutcome | null> {
   const existing = await db
-    .prepare(`SELECT payload_hash FROM billing_events WHERE source = ?1 AND source_event_id = ?2`)
+    .prepare(
+      `SELECT payload_hash, sequence FROM billing_events WHERE source = ?1 AND source_event_id = ?2`,
+    )
     .bind(event.source, event.sourceEventId)
-    .first<{ payload_hash: string }>();
+    .first<{ payload_hash: string; sequence: number }>();
   if (existing !== null) {
-    return existing.payload_hash === payloadHash ? { kind: "duplicate" } : { kind: "conflict" };
+    return existing.payload_hash === payloadHash
+      ? { kind: "duplicate", sequence: existing.sequence }
+      : { kind: "conflict" };
   }
+  // A local position comes from the counter, which is never behind the stored
+  // maximum; an absent identity is therefore a lost allocation, not ordering.
+  if (local) return null;
   const order = await db
-    .prepare(`SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM billing_events WHERE workspace_id = ?1`)
-    .bind(event.workspaceId)
+    .prepare(
+      `SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM billing_events
+        WHERE workspace_id = ?1 AND source = ?2`,
+    )
+    .bind(event.workspaceId, event.source)
     .first<{ max_seq: number }>();
   if (event.sequence <= (order?.max_seq ?? 0)) return { kind: "conflict" };
   return null;
+}
+
+/**
+ * Whether the position this attempt allocated now belongs to another delivery:
+ * a competing local writer committed it after our batch was refused. The whole
+ * operator write is then rebuilt on the next position — never acknowledged as
+ * applied, and never reusing the failed attempt's identity.
+ */
+async function lostAllocationRace(
+  db: D1Like,
+  event: BillingEventEnvelope,
+  source: LocalBillingSource,
+): Promise<boolean> {
+  const holder = await db
+    .prepare(
+      `SELECT e.source_event_id AS source_event_id
+         FROM billing_event_sequence_counters c
+         JOIN billing_events e
+           ON e.workspace_id = c.workspace_id AND e.source = c.source
+        WHERE c.workspace_id = ?1 AND c.source = ?2 AND e.sequence = c.next_sequence - 1`,
+    )
+    .bind(event.workspaceId, source)
+    .first<{ source_event_id: string }>();
+  return holder !== null && holder.source_event_id !== event.sourceEventId;
 }
 
 /**
@@ -640,6 +736,7 @@ const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
                WHEN s.payment_status <> 'past_due' OR s.grace_until IS NULL THEN 0
                WHEN (SELECT e.type FROM billing_events e
                       WHERE e.workspace_id = ?1 AND e.outcome = 'applied'
+                        AND e.source = ?9
                         AND e.type IN ('subscription.past_due', 'subscription.recovered')
                         AND json_extract(e.payload, '$.subscriptionRef') = ?4
                       ORDER BY e.sequence DESC LIMIT 1) = 'subscription.past_due' THEN 1
@@ -831,6 +928,7 @@ async function subscriptionTransitionStatements(
           periodStart,
           periodEnd,
           input.carryPaymentAtWrite === true ? 1 : 0,
+          event.source,
         ),
       );
       if (replacement) {
@@ -1180,55 +1278,65 @@ export async function applyBillingEvent(
   const parsed = await parseBillingEvent(input.event);
   if (!parsed.ok) return { kind: "rejected", code: parsed.code, field: parsed.field };
   const event = parsed.event;
+  const local = input.localSource !== undefined;
+  if (local && event.source !== input.localSource) {
+    // A local writer may only mint the source it owns.
+    return { kind: "rejected", code: "source", field: "source" };
+  }
   if (input.allowedSource !== undefined && event.source !== input.allowedSource) {
     // The transport authenticated a principal that may not claim this source.
     return { kind: "rejected", code: "source", field: "source" };
   }
   const nowIso = now.toISOString();
 
+  // Stored identity first, so an exact replay keeps its frozen position: this
+  // is the only path on which a stored version-1 delivery is still answered,
+  // and a receipt carries the position that was actually stored.
   const existing = await db
     .prepare(
-      `SELECT payload_hash FROM billing_events WHERE source = ?1 AND source_event_id = ?2`,
+      `SELECT payload_hash, sequence FROM billing_events WHERE source = ?1 AND source_event_id = ?2`,
     )
     .bind(event.source, event.sourceEventId)
-    .first<{ payload_hash: string }>();
+    .first<{ payload_hash: string; sequence: number }>();
   if (existing !== null) {
     if (existing.payload_hash !== parsed.payloadHash) return { kind: "conflict" };
     await billingProjectionStatement(db, event.workspaceId, nowIso).run();
-    return { kind: "duplicate" };
+    return { kind: "duplicate", sequence: existing.sequence };
   }
+
+  // Version 1 ordered one tenant's events as one stream. Only its stored
+  // replays may still speak it; a new delivery under it would be renumbered by
+  // the source partition, so it is refused before any row exists.
+  if (event.version === 1) return { kind: "rejected", code: "version", field: "version" };
 
   if (!(await workspaceExists(db, event.workspaceId))) {
     return { kind: "refused", reason: `unknown workspace '${event.workspaceId}'` };
   }
 
-  const order = await db
-    .prepare(
-      `SELECT COALESCE(MAX(sequence), 0) AS max_seq,
-              (SELECT 1 FROM billing_events WHERE workspace_id = ?1 AND sequence = ?2) AS occupied
-         FROM billing_events WHERE workspace_id = ?1`,
-    )
-    .bind(event.workspaceId, event.sequence)
-    .first<{ max_seq: number; occupied: number | null }>();
-  if (event.sequence <= (order?.max_seq ?? 0)) {
-    // Recorded once as stale when its slot is free; a replayed slot is already
-    // evidence of another event, so this application writes nothing at all.
-    if (!order?.occupied) {
+  if (!local) {
+    // The ordering decision is scoped to this delivery's own source stream: a
+    // position in another stream neither blocks nor stales it.
+    const order = await db
+      .prepare(
+        `SELECT COALESCE(MAX(sequence), 0) AS max_seq,
+                (SELECT 1 FROM billing_events
+                  WHERE workspace_id = ?1 AND source = ?2 AND sequence = ?3) AS occupied
+           FROM billing_events WHERE workspace_id = ?1 AND source = ?2`,
+      )
+      .bind(event.workspaceId, event.source, event.sequence)
+      .first<{ max_seq: number; occupied: number | null }>();
+    if (event.sequence <= (order?.max_seq ?? 0)) {
+      // A free lower slot is recorded once as stale and changes nothing; an
+      // occupied one already belongs to another delivery, so it is a retryable
+      // conflict rather than a second receipt for the same position.
+      if (order?.occupied) return { kind: "conflict" };
       await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso, {
         ignoreConflict: true,
       }).run();
+      return { kind: "ignored_stale", sequence: event.sequence };
     }
-    return { kind: "ignored_stale", sequence: event.sequence };
   }
 
-  // The ordering decision is fenced at the write: the receipt lands only while
-  // no event at or past this sequence exists, and the guard aborts the batch
-  // when a concurrent writer took that ordering. Nothing below can then commit
-  // an effect without its receipt.
-  const statements: D1StatementLike[] = [
-    inboxStatement(db, event, parsed.payloadHash, "applied", nowIso, { ordered: true }),
-    inboxGuardStatement(db, event),
-  ];
   let transition: D1StatementLike[] | DeferredPeriod | "ignored_stale";
   const catalogStatements: D1StatementLike[] = [];
   const catalogFences: D1StatementLike[] = [];
@@ -1245,30 +1353,15 @@ export async function applyBillingEvent(
   } catch (err) {
     return { kind: "refused", reason: err instanceof Error ? err.message : "the event could not be applied" };
   }
-  if (!Array.isArray(transition) && transition !== "ignored_stale") {
-    // The accepted period's start is the only deferral reason, and the payload
-    // carries it.
-    const dueAt = event.type === "subscription.started" || event.type === "subscription.renewed"
-      ? event.payload.periodStart
-      : nowIso;
-    statements[0] = inboxStatement(db, event, parsed.payloadHash, "deferred", nowIso, { ordered: true });
-    statements.push(
-      ...catalogStatements,
-      ...catalogFences,
-      deferStatement(db, event, dueAt, transition.catalogVersionId),
+  // Only a gateway period transition can be deferred or stale. A local writer
+  // whose event stopped applying is a writer bug, and must not acknowledge a
+  // receipt for an effect it did not write.
+  if (local && !Array.isArray(transition)) {
+    throw new Error(
+      `local ${event.type} did not apply (${transition === "ignored_stale" ? "ignored_stale" : "deferred"})`,
     );
-    try {
-      await db.batch(statements);
-    } catch (err) {
-      const raced = await classifyInboxRace(db, event, parsed.payloadHash);
-      if (raced !== null) return raced;
-      if (!(await workspaceExists(db, event.workspaceId))) {
-        return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
-      }
-      throw err;
-    }
-    return { kind: "deferred", sequence: event.sequence, dueAt };
   }
+
   if (transition === "ignored_stale") {
     await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso, {
       ignoreConflict: true,
@@ -1276,10 +1369,35 @@ export async function applyBillingEvent(
     return { kind: "ignored_stale", sequence: event.sequence };
   }
 
-  statements.push(...catalogStatements);
-  statements.push(...catalogFences);
-  statements.push(...transition);
-  statements.push(billingProjectionStatement(db, event.workspaceId, nowIso));
+  const deferred = !Array.isArray(transition);
+  const dueAt =
+    event.type === "subscription.started" || event.type === "subscription.renewed"
+      ? event.payload.periodStart
+      : nowIso;
+
+  // The ordering decision is fenced at the write: the receipt lands only while
+  // no event at or past this sequence exists in this source stream, and the
+  // guard aborts the batch when a concurrent writer took that ordering. A local
+  // event's position comes from the allocation statement in this same batch, so
+  // the guard rolls the allocation back too. Nothing below can commit an effect
+  // without its receipt.
+  const statements: D1StatementLike[] = [];
+  if (input.localSource !== undefined) {
+    statements.push(allocateSequenceStatement(db, event.workspaceId, input.localSource));
+  }
+  statements.push(
+    inboxStatement(db, event, parsed.payloadHash, deferred ? "deferred" : "applied", nowIso, local
+      ? { live: true, allocatedSequence: true }
+      : { ordered: true }),
+    inboxGuardStatement(db, event),
+    ...catalogStatements,
+    ...catalogFences,
+  );
+  if (Array.isArray(transition)) {
+    statements.push(...transition, billingProjectionStatement(db, event.workspaceId, nowIso));
+  } else {
+    statements.push(deferStatement(db, event, dueAt, transition.catalogVersionId));
+  }
 
   try {
     await db.batch(statements);
@@ -1287,15 +1405,25 @@ export async function applyBillingEvent(
     // Only the exact persisted identity with the same payload hash is a
     // duplicate. A lost ordering or slot is a recoverable conflict, so the
     // sender retries instead of being told a dropped event succeeded.
-    const raced = await classifyInboxRace(db, event, parsed.payloadHash);
+    const raced = await classifyInboxRace(db, event, parsed.payloadHash, local);
     if (raced !== null) return raced;
     if (!(await workspaceExists(db, event.workspaceId))) {
       return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
     }
+    if (input.localSource !== undefined && (await lostAllocationRace(db, event, input.localSource))) {
+      return { kind: "conflict" };
+    }
     throw err;
   }
 
-  return { kind: "applied", sequence: event.sequence, type: event.type };
+  // A local receipt reads back exactly what its own row committed, so a
+  // concurrent allocation can never misreport the position.
+  const sequence = local
+    ? await storedSequence(db, event.source, event.sourceEventId)
+    : event.sequence;
+  return deferred
+    ? { kind: "deferred", sequence, dueAt }
+    : { kind: "applied", sequence, type: event.type };
 }
 
 /**
@@ -1398,7 +1526,6 @@ const SUPERSEDED_SQL = `
   EXISTS (
     SELECT 1 FROM billing_events later
      WHERE later.workspace_id = ?1
-       AND later.sequence > ?2
        AND (
          later.outcome = 'applied'
          OR EXISTS (
@@ -1408,24 +1535,35 @@ const SUPERSEDED_SQL = `
               AND later_d.applied_at IS NOT NULL)
        )
        AND (
+         -- Terminal operator and system decisions are cross-source by
+         -- identity: their authority is not a numeric position shared with the
+         -- deferred delivery's own stream.
          later.type = 'operator.plan_override'
          OR (later.type = 'subscription.expired' AND later.source = 'system')
          OR (
-           later.type IN ('subscription.canceled', 'subscription.expired')
-           AND json_extract(later.payload, '$.subscriptionRef') = ?3
-         )
-         OR (
-           -- A partial refund leaves the subscription in force (it only revokes
-           -- some unused value), so the deferred renewal must still be granted.
-           later.type = 'subscription.refunded'
-           AND json_extract(later.payload, '$.subscriptionRef') = ?3
-           AND json_extract(later.payload, '$.kind') = 'full'
-         )
-         OR (
-           later.type IN ('subscription.started', 'subscription.renewed')
+           -- Everything else compares positions only inside one source stream.
+           later.source = ?5
+           AND later.sequence > ?2
            AND (
-             json_extract(later.payload, '$.subscriptionRef') <> ?3
-             OR json_extract(later.payload, '$.periodStart') >= ?4
+             (
+               later.type IN ('subscription.canceled', 'subscription.expired')
+               AND json_extract(later.payload, '$.subscriptionRef') = ?3
+             )
+             OR (
+               -- A partial refund leaves the subscription in force (it only
+               -- revokes some unused value), so the deferred renewal must still
+               -- be granted.
+               later.type = 'subscription.refunded'
+               AND json_extract(later.payload, '$.subscriptionRef') = ?3
+               AND json_extract(later.payload, '$.kind') = 'full'
+             )
+             OR (
+               later.type IN ('subscription.started', 'subscription.renewed')
+               AND (
+                 json_extract(later.payload, '$.subscriptionRef') <> ?3
+                 OR json_extract(later.payload, '$.periodStart') >= ?4
+               )
+             )
            )
          )
        ))
@@ -1533,7 +1671,7 @@ export async function applyDueBillingEvents(
     // event can match.
     const stillRelevant = await db
       .prepare(`SELECT CASE WHEN ${SUPERSEDED_SQL} THEN 0 ELSE 1 END AS relevant`)
-      .bind(row.workspace_id, row.sequence, row.subscription_ref ?? "", row.due_at)
+      .bind(row.workspace_id, row.sequence, row.subscription_ref ?? "", row.due_at, row.source)
       .first<{ relevant: number }>();
     if ((stillRelevant?.relevant ?? 0) === 0) {
       await stmt(
@@ -1569,7 +1707,7 @@ export async function applyDueBillingEvents(
     if (stored === null) return "none";
 
     const parsed = await parseBillingEvent({
-      version: 1,
+      version: BILLING_EVENT_VERSION,
       source: row.source,
       sourceEventId: row.source_event_id,
       workspaceId: stored.workspace_id,
@@ -1670,7 +1808,7 @@ export async function applyDueBillingEvents(
       // close the deferral as superseded instead of retrying a moot decision.
       const moved = await db
         .prepare(`SELECT CASE WHEN ${SUPERSEDED_SQL} THEN 1 ELSE 0 END AS moved`)
-        .bind(row.workspace_id, row.sequence, row.subscription_ref ?? "", row.due_at)
+        .bind(row.workspace_id, row.sequence, row.subscription_ref ?? "", row.due_at, row.source)
         .first<{ moved: number }>();
       if ((moved?.moved ?? 0) === 1) {
         const marked = await stmt(
@@ -1726,9 +1864,10 @@ export async function applyDueBillingEvents(
  * direct `workspace_subscriptions` update exists outside event application.
  *
  * Success means the override actually applied (or is the exact replay of an
- * applied one). A minted sequence that lost a race to a concurrent writer is a
- * recoverable conflict: the sequence is re-minted and the write retried, never
- * reported as an applied override.
+ * applied one). The position is allocated from the operator counter inside the
+ * applying batch; if a competing writer consumed that position first, the whole
+ * write is rebuilt on the next one — a fresh event identity, never reported as
+ * an applied override.
  */
 export async function applyOperatorPlanOverride(
   db: D1Like,
@@ -1756,12 +1895,10 @@ export async function applyOperatorPlanOverride(
   if (at === undefined) throw new Error(`operator override needs an RFC3339 instant, got '${input.now}'`);
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const event: BillingEventEnvelope = {
-      version: 1,
+    const event = localEvent({
       source: "operator",
       sourceEventId: `operator:${crypto.randomUUID()}`,
       workspaceId: input.workspaceId,
-      sequence: await nextSequence(db, input.workspaceId),
       type: "operator.plan_override",
       occurredAt: at,
       effectiveAt: at,
@@ -1770,14 +1907,18 @@ export async function applyOperatorPlanOverride(
         reason: input.reason ?? `operator plan assignment by ${input.actorLogin}`,
         expiresAt: null,
       },
-    };
+    });
 
-    const outcome = await applyBillingEvent(db, { event, actorLogin: input.actorLogin }, new Date(at));
+    const outcome = await applyBillingEvent(
+      db,
+      { event, actorLogin: input.actorLogin, localSource: "operator" },
+      new Date(at),
+    );
     if (outcome.kind === "applied" || outcome.kind === "duplicate") {
       return { kind: "ok", planId: input.planId };
     }
-    if (outcome.kind === "conflict" || outcome.kind === "ignored_stale") {
-      // The sequence this writer minted was beaten by a concurrent event.
+    if (outcome.kind === "conflict") {
+      // The position this attempt allocated was taken by a competing writer.
       continue;
     }
     if (outcome.kind === "refused") throw new Error(outcome.reason);
@@ -1786,7 +1927,7 @@ export async function applyOperatorPlanOverride(
     }
     throw new Error(`operator plan override was ${outcome.kind}`);
   }
-  throw new Error("operator plan override could not be ordered after two attempts");
+  throw new Error("operator plan override could not allocate a position after two attempts");
 }
 
 /**
@@ -1829,45 +1970,55 @@ export async function applyOperatorCreditGrant(
     return { status: "rejected", reason: `a comp grant needs an RFC3339 instant, got '${input.now}'` };
   }
 
-  const grantId = crypto.randomUUID();
-  const event: BillingEventEnvelope = {
-    version: 1,
-    source: "operator",
-    sourceEventId: `operator:${crypto.randomUUID()}`,
-    workspaceId: input.workspaceId,
-    sequence: await nextSequence(db, input.workspaceId),
-    type: "credit.comp_granted",
-    occurredAt: at,
-    effectiveAt: at,
-    payload: {
-      grantId,
-      amountMicros: input.amountMicros,
-      expiresAt: input.expiresAt,
-      reason: input.reason,
-    },
-  };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    // Every attempt is a complete new write: the failed batch rolled back its
+    // allocation, so retrying reuses neither the grant UUID nor the event
+    // identity nor the audit row of the attempt that lost the position.
+    const grantId = crypto.randomUUID();
+    const event = localEvent({
+      source: "operator",
+      sourceEventId: `operator:${crypto.randomUUID()}`,
+      workspaceId: input.workspaceId,
+      type: "credit.comp_granted",
+      occurredAt: at,
+      effectiveAt: at,
+      payload: {
+        grantId,
+        amountMicros: input.amountMicros,
+        expiresAt: input.expiresAt,
+        reason: input.reason,
+      },
+    });
 
-  let outcome: BillingEventOutcome;
-  try {
-    outcome = await applyBillingEvent(db, { event, actorLogin: input.actorLogin }, new Date(at));
-  } catch (err) {
-    // The grant insert's aggregate guard aborts the batch through this NOT NULL
-    // when the workspace total would leave the safe-integer domain.
-    if (
-      err instanceof Error &&
-      /NOT NULL constraint failed: billing_credit_lots\.remaining_micros/.test(err.message)
-    ) {
-      return {
-        status: "refused",
-        reason: "the grant would push the workspace Credit balance outside the safe-integer domain",
-      };
+    let outcome: BillingEventOutcome;
+    try {
+      outcome = await applyBillingEvent(
+        db,
+        { event, actorLogin: input.actorLogin, localSource: "operator" },
+        new Date(at),
+      );
+    } catch (err) {
+      // The grant insert's aggregate guard aborts the batch through this NOT
+      // NULL when the workspace total would leave the safe-integer domain. No
+      // retry: the balance it refuses is the same on the next attempt.
+      if (
+        err instanceof Error &&
+        /NOT NULL constraint failed: billing_credit_lots\.remaining_micros/.test(err.message)
+      ) {
+        return {
+          status: "refused",
+          reason: "the grant would push the workspace Credit balance outside the safe-integer domain",
+        };
+      }
+      throw err;
     }
-    throw err;
+    if (outcome.kind === "applied") return { status: "applied", grantId };
+    if (outcome.kind === "conflict") continue;
+    if (outcome.kind === "rejected") return { status: "rejected", reason: `${outcome.code}/${outcome.field}` };
+    if (outcome.kind === "refused") return { status: "refused", reason: outcome.reason };
+    return { status: "refused", reason: outcome.kind };
   }
-  if (outcome.kind === "applied") return { status: "applied", grantId };
-  if (outcome.kind === "rejected") return { status: "rejected", reason: `${outcome.code}/${outcome.field}` };
-  if (outcome.kind === "refused") return { status: "refused", reason: outcome.reason };
-  return { status: "refused", reason: outcome.kind };
+  throw new Error("operator comp grant could not allocate a position after two attempts");
 }
 
 /**
@@ -1886,39 +2037,58 @@ export async function workspaceRetirementBillingStatements(
 ): Promise<D1StatementLike[]> {
   const subscription = await readSubscription(db, workspaceId);
   const subscriptionRef = subscription?.subscription_ref ?? workspaceId;
-  const sequence = await nextSequence(db, workspaceId);
-  const event: BillingEventEnvelope = {
-    version: 1,
+  const event = localEvent({
     source: "system",
     sourceEventId: `system:retire:${workspaceId}`,
     workspaceId,
-    sequence,
     type: "subscription.expired",
     occurredAt: normalizeRfc3339(now) ?? now,
     effectiveAt: normalizeRfc3339(now) ?? now,
     payload: { subscriptionRef },
-  };
+  });
   // The contract owns the payload hash; asking it here keeps the retirement
   // row's idempotency identity byte-identical to an intake event's.
   const parsed = await parseBillingEvent(event);
   if (!parsed.ok) throw new Error(`retirement event is not canonical: ${parsed.code}/${parsed.field}`);
+  // A retirement that will not be written (refused, already retired, the same
+  // event already stored, or no subscription left to expire) must not consume a
+  // system position either: the counter advances exactly when the receipt does.
+  const writesEvent = `${RETIREABLE_SQL("?1")}
+          AND NOT EXISTS (
+            SELECT 1 FROM billing_events
+             WHERE source = 'system' AND source_event_id = ?2)
+          AND EXISTS (
+            SELECT 1 FROM workspace_subscriptions
+             WHERE workspace_id = ?1 AND status IN ('active', 'canceled'))`;
 
   return [
+    // The position comes from the system counter inside this batch, so the
+    // receipt below reads `next_sequence - 1` and a failed deletion batch rolls
+    // the allocation back with it — no sequence is consumed and no gap appears.
+    stmt(
+      db,
+      `INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence)
+       SELECT ?1, 'system', 2
+        WHERE ${writesEvent}
+       ON CONFLICT (workspace_id, source) DO UPDATE SET next_sequence = next_sequence + 1
+        WHERE ${writesEvent}`,
+      workspaceId,
+      event.sourceEventId,
+    ),
     stmt(
       db,
       `INSERT INTO billing_events (
          source, source_event_id, workspace_id, sequence, type, occurred_at,
          effective_at, payload, payload_hash, outcome, received_at
        )
-       SELECT 'system', ?2, ?1, ?3, 'subscription.expired', ?4, ?4, ?5, ?6, 'applied', ?4
-        WHERE ${RETIREABLE_SQL("?1")}
-          AND EXISTS (
-            SELECT 1 FROM workspace_subscriptions
-             WHERE workspace_id = ?1 AND status IN ('active', 'canceled'))
+       SELECT 'system', ?2, ?1,
+              (SELECT next_sequence - 1 FROM billing_event_sequence_counters
+                WHERE workspace_id = ?1 AND source = 'system'),
+              'subscription.expired', ?3, ?3, ?4, ?5, 'applied', ?3
+        WHERE ${writesEvent}
        ON CONFLICT DO NOTHING`,
       workspaceId,
       event.sourceEventId,
-      sequence,
       event.occurredAt,
       JSON.stringify(event.payload),
       parsed.payloadHash,

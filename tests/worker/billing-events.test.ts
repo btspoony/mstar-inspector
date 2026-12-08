@@ -8,6 +8,7 @@ import {
   signBillingRequest,
 } from "../../src/worker/billing-gateway";
 import { billingApp } from "../../src/worker/billing-events";
+import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const SECRET = ["billing", "route", "secret", "32-bytes-long", "value"].join("-");
@@ -20,7 +21,7 @@ const WORKSPACE = "default";
 
 function event(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    version: 1,
+    version: BILLING_EVENT_VERSION,
     source: "gateway",
     sourceEventId: "evt-1",
     workspaceId: WORKSPACE,
@@ -190,7 +191,7 @@ describe("the signature gate", () => {
   });
 });
 
-describe("only canonical version-1 events cross the route", () => {
+describe("only canonical events cross the route", () => {
   test("a signed delivery cannot select an internal source", async () => {
     const database = db();
     for (const source of ["system", "operator"]) {
@@ -208,12 +209,21 @@ describe("only canonical version-1 events cross the route", () => {
     ).toEqual({ n: 0 });
   });
 
-  test("a non-version-1 event is rejected without writing", async () => {
+  test("an unknown version is rejected without writing", async () => {
     const database = db();
-    const response = await signedPost(JSON.stringify(event({ version: 2 })), { env: saasEnv(database) });
+    const response = await signedPost(JSON.stringify(event({ version: 3 })), { env: saasEnv(database) });
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ outcome: "rejected", code: "version", field: "version" });
     expect(database.raw.prepare("SELECT COUNT(*) AS n FROM billing_events").get()).toEqual({ n: 0 });
+  });
+
+  test("a previously unseen version-1 delivery is rejected without writing", async () => {
+    const database = db();
+    const response = await signedPost(JSON.stringify(event({ version: 1 })), { env: saasEnv(database) });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ outcome: "rejected", code: "version", field: "version" });
+    expect(database.raw.prepare("SELECT COUNT(*) AS n FROM billing_events").get()).toEqual({ n: 0 });
+    expect(database.raw.prepare("SELECT COUNT(*) AS n FROM billing_credit_lots").get()).toEqual({ n: 0 });
   });
 
   test("an unknown type and an unexpected payload field are rejected", async () => {
@@ -240,7 +250,7 @@ describe("replay, conflict and stale semantics match the store", () => {
 
     const replay = await signedPost(body, { env: saasEnv(database) });
     expect(replay.status).toBe(200);
-    expect(await replay.json()).toEqual({ outcome: "duplicate" });
+    expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 1 });
     expect(database.raw.prepare("SELECT COUNT(*) AS n FROM billing_credit_lots").get()).toEqual({ n: 1 });
   });
 

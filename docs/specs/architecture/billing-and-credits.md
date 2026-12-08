@@ -47,11 +47,11 @@ Rules in `src/store/billing-catalog.ts`:
 
 ### Canonical event contract
 
-`src/contracts/billing.ts` defines version `1` of the envelope:
+`src/contracts/billing.ts` defines version `2` of the envelope and still parses version `1` rows:
 
 ```ts
 type BillingEventEnvelope = {
-  version: 1;
+  version: 1 | 2; // every new event is written as 2
   source: "gateway" | "operator" | "system";
   sourceEventId: string;
   workspaceId: string;
@@ -68,7 +68,8 @@ The closed vocabulary is `subscription.started`, `subscription.renewed`, `subscr
 - Payloads have an exact key set per type. Unknown versions, types, sources, missing or unexpected keys, malformed instants, unsafe money and a fractional `amountCents` are rejected before any write.
 - Optional `catalogVersionId` and `expiresAt` are normalized to `null` before hashing, so the omitted and explicit-null forms are one event. Timestamps are normalized to UTC so their text order is their time order.
 - The payload hash is SHA-256 over the canonical `[type, payload]` JSON. A replay of `(source, sourceEventId)` with the same hash is a no-op; a different hash is `conflict`.
-- `(workspaceId, sequence)` is unique and orders one tenant's events. A sequence at or below the stored maximum is recorded once as `ignored_stale` when its slot is free and changes no entitlement or ledger state; a higher sequence is required to apply. The ordering is re-checked inside the applying batch, and the batch guard proves THIS application inserted the receipt (the preceding insert's own change count), so a receipt stored by a competing delivery can never authorise its effects: the batch aborts whole. A failed insert is classified by reading the stored identity back: only the same source event with the same payload hash is `duplicate`; a lost sequence slot or a different payload is `conflict` (retryable).
+- Version 2 orders one ordered stream per `(workspaceId, source)`: `sequence` is unique and monotonic in allocation order inside that stream, the unique key is `(workspace_id, source, sequence)`, and there is no cross-source numeric order. The gateway allocates its own stream; Inspector allocates `operator` and `system` from `billing_event_sequence_counters` inside the applying batch, so a failed batch rolls the allocation back and leaves no gap, and no local writer reads a workspace-wide maximum. A version-2 delivery must be above its own stream's stored maximum: a lower sequence with a free slot is recorded once as `ignored_stale` and changes no entitlement or ledger state, while a lower (or equal) sequence whose slot is occupied is a retryable `conflict`. The ordering is re-checked inside the applying batch, and the batch guard proves THIS application inserted the receipt (the preceding insert's own change count), so a receipt stored by a competing delivery can never authorise its effects: the batch aborts whole. A failed insert is classified by reading the stored identity back: the same source event with the same payload hash is `duplicate`, whose receipt carries the stored `sequence`; a lost sequence slot or a different payload is `conflict`. Supersession, the dunning-history lookup and the inbox race classification compare positions only within one source stream; an explicit `operator.plan_override` and a system `subscription.expired` remain cross-source terminal decisions whose authority does not depend on a shared number.
+- Version 1 rows are immutable history under the pre-partition `(workspaceId, sequence)` order. An exact version-1 replay of a stored identity returns `duplicate` with its stored sequence; a previously unseen version-1 event is `rejected` with code `version` and writes nothing. No writer emits version 1 any more.
 - `subscription.started` and `subscription.renewed` carry `subscriptionRef`, `planId`, `periodStart`, `periodEnd` and an optional `catalogVersionId`. An explicit id must belong to that plan and cover `periodStart`; otherwise the server resolves the snapshot. Included grants are derived server-side from the pinned snapshot — a gateway event cannot mint an arbitrary included amount.
 - `subscription.refunded` carries `subscriptionRef`, `periodStart`, `refundId`, `kind: "full" | "partial"`, `amountCents` and `cumulativeAmountCents`.
 - `credit.comp_granted` and `operator.plan_override` are operator-source events; their writers live in `src/store/billing-events.ts` and append a platform audit row in the same batch.
@@ -81,6 +82,7 @@ An accepted `subscription.started` or `subscription.renewed` whose `periodStart`
 
 - A sellable plan is one with non-null `included_members` and `monthly_price_cents`, the same predicate the tenant catalog quotes. Unpriced, operator-only and otherwise non-sellable plans are omitted without a snapshot lookup.
 - Every entry carries `currency: "USD"` and the envelope declares `supportedCurrencies: ["USD"]`; only two-decimal currencies may enter the commercial boundary, and the feed never converts or advertises another one. No provider id, tenant id, secret or provider payload appears in the feed.
+- The envelope declares `version: 2` and `sequenceVersion: 2`. `sequenceVersion` is the ordering contract, not the catalog shape: a gateway must not apply the feed — keeping its previous complete snapshot intact and reporting an observable version fault — until both fields read 2, and public delivery stays disabled until Inspector is deployed and every workspace's gateway counter is proven ahead of Inspector's maximum gateway sequence. A version-1 public row still pending at cutover is finished or explicitly resolved, never renumbered.
 - A sellable plan with no covering snapshot, or whose covering snapshot has a null price, fails the whole feed closed with `503 billing_catalog_unavailable`; it is never padded with a fabricated or partial catalog.
 - A request carrying any body byte is refused `400 invalid_contract` before verification. The HMAC input covers neither method nor path, so a captured canonical event body must not be replayable as a GET body. The gate inspects only the declared content length or a bounded number of body chunks; an empty chunk is not EOF, and a body that neither ends nor shows bytes within that bound fails closed instead of being read without limit.
 - Responses carry `cache-control: no-store`, refusals included. Self-hosted answers `404` before any configuration, signature or database work; a missing gateway configuration or DB answers `503 billing_gateway_unconfigured`.
@@ -232,6 +234,7 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 
 - Credits are the only tenant-visible commercial denomination; no tenant billing payload or label renders RP.
 - `billing_catalog_versions`, `billing_events` and `billing_credit_entries` are append-only; UPDATE and DELETE abort.
+- One ordered event stream exists per `(workspaceId, source)`. No reader compares sequences across sources, no stored position is renumbered, and the gateway's counter never lives in this database.
 - `billing_credit_lots.remaining_micros` moves only through the ledger's consumption trigger, its expiry pair, or a refund pair; no writer changes it for any other reason.
 - One grant, one expiry and one consumption entry per identity; a replay creates no second financial effect.
 - One execution has at most one hold, keyed by `execution_token`; only `active` holds subtract from the available balance.
@@ -264,6 +267,7 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `migrations/0143_quota_byok_rate.sql`: `quota_profiles.byok_rate_bps`, `NOT NULL DEFAULT 500 CHECK (0..1500)`.
 - `migrations/0144_billing_deferred_last_attempt.sql`: the retry-attempt column behind the two-bucket due scan.
 - `migrations/0145_billing_command_intent.sql`: the client intent hash and the command lease columns.
+- `migrations/0148_billing_event_sequence_sources.sql`: the rebuilt `billing_events` unique key `(workspace_id, source, sequence)` with its append-only triggers, and `billing_event_sequence_counters` seeded only for the local `operator`/`system` streams.
 
 ## Change obligations
 

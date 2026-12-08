@@ -1,7 +1,7 @@
 {
-  "description": "Semantic digest pin for request-response.json. Both repositories derive a digest from their own copy: request, signature (timestamp, signedInput, expectedSignature) and response (status, contentType, cacheControl, version, generatedAt, supportedCurrencies, plans). The projection excludes the fixture's prose description, object keys are sorted recursively before hashing (formatting does not move the pin), and array order is preserved (it is meaningful).",
+  "description": "Semantic digest pin for request-response.json. Both repositories derive a digest from their own copy: request, signature (timestamp, signedInput, expectedSignature) and response (status, contentType, cacheControl, version, sequenceVersion, generatedAt, supportedCurrencies, plans). The projection excludes the fixture's prose description, object keys are sorted recursively before hashing (formatting does not move the pin), and array order is preserved (it is meaningful).",
   "algorithm": "SHA-256",
   "encoding": "lowercase hex",
-  "canonicalization": "UTF-8 JSON of the semantic projection with object keys sorted recursively and arrays kept in order: request; signature{timestamp,signedInput,expectedSignature}; response{status,contentType,cacheControl,body{version,generatedAt,supportedCurrencies,plans}}",
-  "digest": "5f9ce104f40b877a5d916a0c4223d5203b7ff1bd3f91b903425a2c90dba3b249"
+  "canonicalization": "UTF-8 JSON of the semantic projection with object keys sorted recursively and arrays kept in order: request; signature{timestamp,signedInput,expectedSignature}; response{status,contentType,cacheControl,body{version,sequenceVersion,generatedAt,supportedCurrencies,plans}}",
+  "digest": "bbf410fc321d545a87b9b0a658118dde9a38cba4ad432981a19552fbf311da63"
 }

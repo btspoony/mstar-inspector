@@ -357,13 +357,23 @@ describe("the catalog feed", () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as {
       version: number;
+      sequenceVersion: number;
       generatedAt: string;
       supportedCurrencies: string[];
       plans: Array<Record<string, unknown>>;
     };
 
-    expect(Object.keys(body).sort()).toEqual(["generatedAt", "plans", "supportedCurrencies", "version"]);
-    expect(body.version).toBe(1);
+    expect(Object.keys(body).sort()).toEqual([
+      "generatedAt",
+      "plans",
+      "sequenceVersion",
+      "supportedCurrencies",
+      "version",
+    ]);
+    expect(body.version).toBe(2);
+    // The gateway may only admit this feed once Inspector orders sequences per
+    // (workspace, source) stream.
+    expect(body.sequenceVersion).toBe(2);
     expect(Number.isNaN(Date.parse(body.generatedAt))).toBe(false);
     expect(Math.abs(Date.parse(body.generatedAt) - Date.now())).toBeLessThan(60_000);
     expect(body.supportedCurrencies).toEqual(["USD"]);

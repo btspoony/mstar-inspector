@@ -56,7 +56,8 @@ describe("the shared billing wire fixture", () => {
     expect(fixture.response.status).toBe(200);
     expect(fixture.response.contentType).toBe("application/json");
     expect(fixture.response.cacheControl).toBe("no-store");
-    expect(body.version).toBe(1);
+    expect(body.version).toBe(2);
+    expect(body.sequenceVersion).toBe(2);
     expect(body.supportedCurrencies).toEqual(["USD"]);
     expect(body.plans.length).toBeGreaterThan(0);
     for (const plan of body.plans) {

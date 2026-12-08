@@ -90,7 +90,11 @@ billingCatalogFeedApp.get("/api/billing/gateway/catalog", async (c) => {
 
   return c.json(
     {
-      version: 1,
+      // Version 2 is the source-partitioned sequence contract; `sequenceVersion`
+      // lets the gateway prove this deployment orders per (workspace, source)
+      // before it admits a snapshot or enables public delivery.
+      version: 2,
+      sequenceVersion: 2,
       generatedAt: now.toISOString(),
       supportedCurrencies: ["USD"],
       plans,
