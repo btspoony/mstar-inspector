@@ -477,11 +477,6 @@ function giveUpLine(scope: Scope, workId: string, attempts: number, reason: stri
   return `gave up after ${attempts} attempts (app=${scope.appId}, installation=${scope.installationId}, owner=${scope.owner}, repo=${scope.repo}, pr=${scope.prNumber}, work=${workId}): ${reason}`;
 }
 
-
-function emptySummary(): CheckReconcileSummary {
-  return { examined: 0, completed: 0, unconfirmed: 0, suspended: 0, gaveUp: 0, errors: 0, deferred: 0 };
-}
-
 /**
  * §7.2 owed-Check lane: an accepted trigger whose Check could not be created,
  * concluded or linked leaves one durable obligation. This bounded pass
@@ -854,37 +849,6 @@ async function reconcileRecoveryDebt(
 }
 
 /**
- * Public entry for the owed-Check lane, so a focused caller (or a test) can
- * discharge one batch without running the whole M7 selector.
- */
-export async function reconcileCheckRecoveryOwed(
-  env: ScheduledEnv,
-  deps: CheckReconcileDeps = {},
-): Promise<{ examined: number; resolved: number }> {
-  const log = deps.log ?? defaultCheckReconcileLog;
-  const db = env.DB;
-  if (!db) return { examined: 0, resolved: 0 };
-  const settings = await getReconcileSettings(db);
-  const now = deps.now ?? (() => Date.now());
-  const budget: RunBudget = {
-    settings: settings.values,
-    spent: 0,
-    deadline: now() + settings.values.checkRunBudgetMs,
-    rowSpent: 0,
-    rowActive: false,
-    refused: false,
-    reservedRequests: 0,
-    reservedMs: 0,
-  };
-  const transport = buildTransport(budget, now, deps.fetchImpl);
-  const cache = new Map<string, Promise<CheckCredentialResolution>>();
-  return await reconcileRecoveryDebt(
-    env, db, now, budget, transport, deps.credentials ?? productionCheckCredentials, cache, log,
-    emptySummary(), undefined,
-  );
-}
-
-/**
  * One bounded M7 Check recovery pass. Never throws (the §7.11 composition
  * contract: each cron stage is caught independently — a throw here must never
  * escape into `scheduled`). Returns the per-outcome summary counts.
@@ -933,11 +897,6 @@ export async function reconcileReviewChecks(
     const credentials = deps.credentials ?? productionCheckCredentials;
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
-
-    // Time the ordinary lanes may use: the rest is the due debt's window. A
-    // local DB step (or a slow read) that crosses this hands the pass over
-    // immediately instead of eating the debt's time.
-    const ordinaryUntil = (): number => budget.deadline - budget.reservedMs;
 
     // With a reserved debt window, EVERY ordinary step — not only a request —
     // must yield once the window opens: a local query or a slow re-enable probe

@@ -1175,28 +1175,6 @@ export async function repairCheckPublicationLink(
 }
 
 /**
- * The newest Check row linked to one exact publication, if any. The owed-Check
- * lane uses it to answer "did this retrigger already get its Check?" from the
- * durable link rather than from the debt row's own claim, so a crash between
- * create and resolve can never mint a second run.
- */
-export async function findCheckLinkedToPublication(
-  db: D1Like,
-  publicationId: string,
-): Promise<{ id: string; headSha: string; terminalMs: number | null } | null> {
-  const row = await db
-    .prepare(
-      `SELECT id, head_sha, terminal_ms FROM review_checks
-        WHERE publication_id = ?
-        ORDER BY generation DESC, created_ms DESC, id DESC
-        LIMIT 1`,
-    )
-    .bind(publicationId)
-    .first<{ id: string; head_sha: string; terminal_ms: number | null }>();
-  return row === null ? null : { id: row.id, headSha: row.head_sha, terminalMs: row.terminal_ms };
-}
-
-/**
  * Record the Review Bot that executes this attempt (migration 0126) and answer
  * the id the row now names. Written by `begin` alone, once: the guard
  * `executor_bot_id IS NULL` means a later invocation can never reassign an

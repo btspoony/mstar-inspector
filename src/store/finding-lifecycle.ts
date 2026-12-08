@@ -650,14 +650,6 @@ export async function parkExhaustedPublicationAction(
   return await parkExhaustedAction(db, publicationId, maxAttempts, nowMs);
 }
 
-/** The action states whose claim is still legitimate. Terminal outcomes are
- *  never re-claimed; a lapsed `sending` action is claimable only by a new
- *  recovery claim (lease expiry required), which turns it back into
- *  `discovering` — a possibly-sent action never resumes as a direct send. */
-export const PUBLICATION_RECOVERY_CLAIMABLE_ACTIONS: readonly PublicationActionState[] = [
-  "idle", "discovering", "ready-to-send", "sending",
-];
-
 export type PublicationRecoveryClaim = {
   lease: Lease;
   action: { state: PublicationActionState; generation: number };
