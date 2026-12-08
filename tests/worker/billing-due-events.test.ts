@@ -4,6 +4,7 @@ import "../helpers/cloudflare-workers-mock";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
 import { applyBillingEvent, applyDueBillingEvents } from "../../src/store/billing-events";
 import { defaultSweepLog } from "../../src/worker/sweep";
 import { defaultReconcileLog } from "../../src/worker/lifecycle-reconcile";
@@ -39,7 +40,7 @@ async function deliver(
     db,
     {
       event: {
-        version: 1,
+        version: BILLING_EVENT_VERSION,
         source: event.source ?? "gateway",
         sourceEventId: event.sourceEventId,
         workspaceId: WORKSPACE,

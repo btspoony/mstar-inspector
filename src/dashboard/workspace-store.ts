@@ -509,11 +509,14 @@ export async function listWorkspaceMembershipOptions(
   return rows.results;
 }
 
+type WorkspaceBatchResult = {
+  results: unknown[];
+  meta: { changes: number; last_row_id: number };
+}[];
+
 type WorkspaceStoreWriteD1 = {
   prepare(query: string): WorkspaceStoreStatement;
-  batch(statements: WorkspaceStoreStatement[]): Promise<
-    { results: unknown[]; meta: { changes: number; last_row_id: number } }[]
-  >;
+  batch(statements: WorkspaceStoreStatement[]): Promise<WorkspaceBatchResult>;
 };
 
 const FREE_SLOT_GUARD_SQL = `(SELECT COUNT(*)
@@ -633,6 +636,9 @@ const retirableConditionSql = (workspaceRef: string) => `EXISTS (
            SELECT 1 FROM review_runtime_settings s
             WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ${workspaceRef})`;
 
+/** A retirement that loses the system allocation restarts this many times. */
+const RETIREMENT_ALLOCATION_ATTEMPTS = 3;
+
 /**
  * Retire one workspace as ONE `batch`: cancel the active subscription, drop
  * every membership, revoke the pending invites and retire the live review
@@ -669,40 +675,62 @@ export async function deleteWorkspace(
   // direct subscription writer survives beside event application. The event
   // and its expiry statements carry the same retirable guard, and they are
   // APPENDED after the facts pair below so its result indexes stay stable.
-  const billing =
-    deploymentMode === "saas"
-      ? await workspaceRetirementBillingStatements(db, workspaceId, deletedAt)
-      : [];
-  const results = await db.batch([
-    ...billing,
-    db.prepare(`DELETE FROM workspace_members WHERE workspace_id = ?1 AND ${retirable}`).bind(workspaceId),
-    db
-      .prepare(
-        `UPDATE workspace_invites SET status = 'revoked'
-          WHERE workspace_id = ?1 AND status = 'pending' AND ${retirable}`,
-      )
-      .bind(workspaceId),
-    db
-      .prepare(
-        `UPDATE review_targets SET deleted_at = ?2, updated_at = ?2
-          WHERE workspace_id = ?1 AND deleted_at IS NULL AND ${retirable}`,
-      )
-      .bind(workspaceId, deletedAt),
-    db
-      .prepare(`UPDATE workspaces SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL AND ${retirable}`)
-      .bind(workspaceId, deletedAt),
-    db
-      .prepare(
-        `SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live,
-                EXISTS (SELECT 1 FROM review_runtime_settings s
-                         WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ?1) AS official`,
-      )
-      .bind(workspaceId),
-  ]);
-  if ((results[billing.length + 3]?.meta.changes ?? 0) > 0) return "deleted";
-  const facts = results[billing.length + 4]?.results[0] as { live: number; official: number } | undefined;
-  // Live but not stamped: the official-workspace veto is the only guard the
-  // stamp could have hit.
-  if (facts !== undefined && facts.live === 1 && facts.official === 1) return "official_workspace";
-  return "not_found";
+  //
+  // That allocation compares the system counter it read before the batch, so a
+  // competing writer can take the position first and the batch's sentinel
+  // aborts it. The abort commits nothing, and the receipt identity is
+  // deterministic (`system:retire:<workspaceId>`), so rebuilding the statements
+  // against the fresh counter retries the same retirement. Any other failure is
+  // real and propagates at once.
+  for (let attempt = 1; ; attempt += 1) {
+    const billing =
+      deploymentMode === "saas"
+        ? await workspaceRetirementBillingStatements(db, workspaceId, deletedAt)
+        : [];
+    let results: WorkspaceBatchResult;
+    try {
+      results = await db.batch([
+        ...billing,
+        db.prepare(`DELETE FROM workspace_members WHERE workspace_id = ?1 AND ${retirable}`).bind(workspaceId),
+        db
+          .prepare(
+            `UPDATE workspace_invites SET status = 'revoked'
+              WHERE workspace_id = ?1 AND status = 'pending' AND ${retirable}`,
+          )
+          .bind(workspaceId),
+        db
+          .prepare(
+            `UPDATE review_targets SET deleted_at = ?2, updated_at = ?2
+              WHERE workspace_id = ?1 AND deleted_at IS NULL AND ${retirable}`,
+          )
+          .bind(workspaceId, deletedAt),
+        db
+          .prepare(`UPDATE workspaces SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL AND ${retirable}`)
+          .bind(workspaceId, deletedAt),
+        db
+          .prepare(
+            `SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live,
+                    EXISTS (SELECT 1 FROM review_runtime_settings s
+                             WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ?1) AS official`,
+          )
+          .bind(workspaceId),
+      ]);
+    } catch (err) {
+      if (!(err instanceof Error) || !/billing allocation race/.test(err.message)) throw err;
+      if (attempt >= RETIREMENT_ALLOCATION_ATTEMPTS) {
+        throw new Error(
+          `workspace '${workspaceId}' lost ${attempt} retirement allocation attempts, nothing was retired: ${err.message}`,
+        );
+      }
+      continue;
+    }
+    if ((results[billing.length + 3]?.meta.changes ?? 0) > 0) return "deleted";
+    const facts = results[billing.length + 4]?.results[0] as
+      | { live: number; official: number }
+      | undefined;
+    // Live but not stamped: the official-workspace veto is the only guard the
+    // stamp could have hit.
+    if (facts !== undefined && facts.live === 1 && facts.official === 1) return "official_workspace";
+    return "not_found";
+  }
 }

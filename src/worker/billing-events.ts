@@ -53,7 +53,9 @@ function bodyOf(outcome: BillingEventOutcome): Record<string, unknown> {
     case "deferred":
       return { outcome: "deferred", sequence: outcome.sequence, dueAt: outcome.dueAt };
     case "duplicate":
-      return { outcome: "duplicate" };
+      // The stored receipt's frozen position, so a sender can tell an exact
+      // replay from a reordering without re-reading the inbox.
+      return { outcome: "duplicate", sequence: outcome.sequence };
     case "ignored_stale":
       return { outcome: "ignored_stale", sequence: outcome.sequence };
     case "conflict":

@@ -526,6 +526,75 @@ export async function ensureBillingCatalogSnapshot(
   return catalogVersion(frozen);
 }
 
+/** One public feed entry: a sellable plan and its current frozen snapshot. */
+export type BillingCatalogFeedPlan = {
+  planId: string;
+  name: string;
+  active: boolean;
+  catalogVersionId: string;
+  priceCents: number;
+  currency: "USD";
+  effectiveFrom: string;
+  createdAt: string;
+  includedMembers: number;
+  appsPerWorkspace: number | null;
+  sharedBotAllowed: boolean;
+  includedCreditMicros: number | null;
+  creditsUnlimited: boolean;
+  rpPerCredit: number;
+  byokRateBps: number;
+};
+
+/**
+ * The public gateway catalog feed: the sellable plans, each projected from the
+ * newest immutable snapshot covering `now`. It is deliberately read-only — a
+ * feed read must never create or move commercial authority — so a sellable plan
+ * without a covering snapshot (or whose snapshot lost its price) fails the
+ * whole feed closed rather than publishing a partial or fabricated catalog.
+ */
+export async function readBillingCatalogFeed(
+  db: D1Like,
+  now: Date,
+): Promise<BillingCatalogFeedPlan[]> {
+  const instant = now.toISOString();
+  const rows = await db
+    .prepare(
+      `SELECT id, name FROM plans
+        WHERE included_members IS NOT NULL AND monthly_price_cents IS NOT NULL
+        ORDER BY id`,
+    )
+    .all<{ id: string; name: string }>();
+
+  const plans: BillingCatalogFeedPlan[] = [];
+  for (const row of rows.results) {
+    const snapshot = await coveringSnapshot(db, row.id, instant);
+    if (snapshot === null) {
+      throw new Error(`billing catalog feed has no covering snapshot for '${row.id}'`);
+    }
+    if (snapshot.price_cents === null) {
+      throw new Error(`billing catalog feed snapshot for '${row.id}' has no price`);
+    }
+    plans.push({
+      planId: snapshot.plan_id,
+      name: row.name,
+      active: true,
+      catalogVersionId: snapshot.id,
+      priceCents: snapshot.price_cents,
+      currency: "USD",
+      effectiveFrom: snapshot.effective_from,
+      createdAt: snapshot.created_at,
+      includedMembers: snapshot.included_members,
+      appsPerWorkspace: snapshot.apps_per_workspace,
+      sharedBotAllowed: snapshot.shared_bot_allowed !== 0,
+      includedCreditMicros: snapshot.included_credit_micros,
+      creditsUnlimited: snapshot.credits_unlimited !== 0,
+      rpPerCredit: snapshot.rp_per_credit,
+      byokRateBps: snapshot.byok_rate_bps,
+    });
+  }
+  return plans;
+}
+
 /** One plan as the tenant catalog quotes it: its name plus its frozen terms. */
 export type BillingCatalogQuote = {
   planId: string;

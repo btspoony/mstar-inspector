@@ -61,7 +61,7 @@ async function rejected(
 
 describe("billing contract constants", () => {
   test("the denominations and rate bounds are the published ones", () => {
-    expect(BILLING_EVENT_VERSION).toBe(1);
+    expect(BILLING_EVENT_VERSION).toBe(2);
     expect(CREDIT_MICROS_PER_CREDIT).toBe(1_000_000);
     expect(DEFAULT_BYOK_RATE_BPS).toBe(500);
     expect(BYOK_RATE_MAX_BPS).toBe(1_500);
@@ -127,12 +127,22 @@ describe("parseBillingEvent — optional payload fields", () => {
 
 describe("parseBillingEvent — version, type and envelope closure", () => {
   test("refuses an unknown version and a missing version", async () => {
-    expect(await rejected({ version: 2 })).toEqual({ ok: false, code: "version", field: "version" });
+    expect(await rejected({ version: 3 })).toEqual({ ok: false, code: "version", field: "version" });
     expect(await rejected({}, ["version"])).toEqual({
       ok: false,
       code: "version",
       field: "version",
     });
+  });
+
+  test("accepts the historical version 1 and keeps the parsed version", async () => {
+    const historical = await parsed({ version: 1 });
+    const current = await parsed();
+
+    expect(historical.event.version).toBe(1);
+    expect(current.event.version).toBe(2);
+    // The version is envelope metadata, not payload: both forms hash alike.
+    expect(historical.payloadHash).toBe(current.payloadHash);
   });
 
   test("refuses an unknown or missing type", async () => {

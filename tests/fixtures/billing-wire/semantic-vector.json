@@ -1,0 +1,26 @@
+{
+  "algorithm": "sha256",
+  "scope": [
+    "signature.algorithm",
+    "signature.encoding",
+    "signature.secret",
+    "signature.timestamp",
+    "signature.rawBodyBytes",
+    "signature.signedInput",
+    "signature.expectedSignature",
+    "request.method",
+    "request.path",
+    "request.rawBody",
+    "request.headers.x-billing-timestamp",
+    "request.headers.x-billing-signature",
+    "response.status",
+    "response.contentType",
+    "response.cacheControl",
+    "response.body.generatedAt",
+    "response.body.version",
+    "response.body.sequenceVersion",
+    "response.body.supportedCurrencies",
+    "response.body.plans"
+  ],
+  "semanticDigest": "3638f33afdbb0bbaba6f93eef237b9c4648360d597da4da223e64b729623cb20"
+}

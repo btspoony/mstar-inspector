@@ -13,8 +13,21 @@
  */
 import { normalizeRfc3339 } from "./rfc3339";
 
-/** Bumped when a field's MEANING changes, never for a new event type. */
-export const BILLING_EVENT_VERSION = 1;
+/**
+ * The version every NEW event is written with. It changes when a field's
+ * MEANING changes, never for a new event type.
+ */
+export const BILLING_EVENT_VERSION = 2;
+/**
+ * The versions `parseBillingEvent` accepts. Version 1 is stored history: it
+ * ordered one tenant's events as one stream, and only an exact replay of an
+ * already-stored version-1 delivery may use it.
+ */
+export type BillingEventVersion = 1 | 2;
+
+export function isBillingEventVersion(value: unknown): value is BillingEventVersion {
+  return value === 1 || value === 2;
+}
 
 /** Micro-Credits per Credit. The only commercial denomination is Credits. */
 export const CREDIT_MICROS_PER_CREDIT = 1_000_000;
@@ -131,7 +144,7 @@ export type BillingEventPayload = BillingEventPayloads[BillingEventType];
  */
 export type BillingEventEnvelope = {
   [T in BillingEventType]: {
-    version: typeof BILLING_EVENT_VERSION;
+    version: BillingEventVersion;
     source: BillingEventSource;
     sourceEventId: string;
     workspaceId: string;
@@ -500,7 +513,7 @@ export async function parseBillingEvent(raw: unknown): Promise<BillingEventParse
   }
   if (badKey !== null) return fail("envelope", badKey);
 
-  if (raw.version !== BILLING_EVENT_VERSION) return fail("version", "version");
+  if (!isBillingEventVersion(raw.version)) return fail("version", "version");
 
   const type = raw.type;
   if (typeof type !== "string" || !(BILLING_EVENT_TYPES as readonly string[]).includes(type)) {
@@ -537,7 +550,7 @@ export async function parseBillingEvent(raw: unknown): Promise<BillingEventParse
     ok: true,
     // The switch in `parsePayload` proves `payload` matches `eventType`.
     event: {
-      version: BILLING_EVENT_VERSION,
+      version: raw.version,
       source: source as BillingEventSource,
       sourceEventId: raw.sourceEventId,
       workspaceId: raw.workspaceId,
