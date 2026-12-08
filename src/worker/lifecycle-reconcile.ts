@@ -1,15 +1,26 @@
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
-import { RECONCILE_REQUEST_ESTIMATES, type ReconcileValues } from "../contracts/reconcile-settings";
+import {
+  PUBLICATION_SCAN_RESERVED_PAGES,
+  RECONCILE_REQUEST_ESTIMATES,
+  publicationScanReservationRequests,
+  type ReconcileValues,
+} from "../contracts/reconcile-settings";
 import type { ScheduledEnv } from "./env";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import type { D1Like, D1StatementLike } from "../store/types";
 import { RecoveryBudgetRefused, isBudgetRefusal } from "../contracts/recovery-budget";
 import {
   applyPublishedLifecycle,
+  authorizePublicationRepublish,
+  authorizedDispatchOperation,
+  PHASE_PREPARED_DISPATCH_EVIDENCE,
   captureLineComments,
   claimDegradedTarget,
   claimPublication,
+  claimPublicationRecovery,
+  claimPublicationRepublish,
   deferPublicationRecovery,
+  deferPausedPublication,
   deferResolutionRecovery,
   getPublicationCreatedMs,
   getResolutionRecoveryRow,
@@ -18,16 +29,26 @@ import {
   listResolutionRecovery,
   listSuspendedLifecycleApps,
   LIFECYCLE_BACKOFF_MS,
+  markPublicationAdoptionCandidate,
   markPublicationFailed,
   markPublicationLocalError,
   markPublicationUnknown,
   markResolutionLocalError,
+  parkExhaustedPublicationAction,
   PREPARED_SEND_MIN_AGE_MS,
   readLineBatchState,
   recordLineDiscoveryFailure,
   recordNeedsRecheck,
   resetLineDiscoveryFailures,
+  publicationDispatchFact,
+  readPublication,
+  readPublicationAbsence,
+  recordPublicationActionOutcome,
+  refundPublicationRecoveryClaim,
+  recordPublicationAbsence,
   recordPublicationProof,
+  refundRepublishAuthorization,
+  settlePublicationDispatch,
   recordLineDispatchIntent,
   reenableLifecycleForApps,
   releaseDegradedTarget,
@@ -37,10 +58,13 @@ import {
   suspendPublicationRecovery,
   suspendResolutionRecovery,
   type Lease,
+  type PublicationAbsenceEvidence,
+  type PublicationDispatchState,
   type PublicationRow,
 } from "../store/finding-lifecycle";
+import type { PublicationObservation, PublicationObservationEvidence } from "../pipeline/publication-observation";
 import { createSecretbox } from "../dashboard/secretbox";
-import { createReviewCommenter, PreparedSendRejected, PublicationAuthorityUnavailable, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
+import { createReviewCommenter, dispatchFactOfSendFailure, PreparedSendRejected, PublicationAuthorityUnavailable, PublicationDeadlineSpent, PublicationDispatchDrift, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
 import { sha256Hex } from "../pipeline/review-threads";
 import { settlementStatementIfDischarged } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
@@ -77,8 +101,15 @@ const HOLDER = "lifecycle-reconcile";
  */
 export type ReconcileReviewer = Pick<
   ReviewCommenter,
-  "planReviewUpsert" | "postPreparedReview" | "postPreparedDegraded" | "postLineComments" | "recoverLineComments" | "listDiscussion"
+  | "planReviewUpsert"
+  | "postPreparedReview"
+  | "postPreparedDegraded"
+  | "postLineComments"
+  | "recoverLineComments"
+  | "listDiscussion"
 > & {
+  /** Exact observation is the ONLY discovery authority (recovery §5.3). */
+  observePublication: NonNullable<ReviewCommenter["observePublication"]>;
   resolveFindingThread: NonNullable<ReviewCommenter["resolveFindingThread"]>;
 };
 
@@ -91,6 +122,9 @@ export type ReviewerResolution =
       reviewer: ReconcileReviewer;
       paused: boolean;
       botLogin: string;
+      /** Numeric App id proven by the live identity probe; the observer's
+       *  exact-provenance predicate needs it. */
+      githubAppId: number;
     }
   | {
       kind: "unavailable";
@@ -192,6 +226,7 @@ export const productionReviewerFactory: ReviewerFactory = async ({ db, env, appI
       kind: "ok",
       paused: row.review_enabled === 0,
       botLogin: `${identity.slug}[bot]`,
+      githubAppId: identity.githubAppId,
       reviewer: {
         planReviewUpsert: (input) => commenter.planReviewUpsert(input),
         postPreparedReview: (input) => commenter.postPreparedReview(input),
@@ -199,6 +234,7 @@ export const productionReviewerFactory: ReviewerFactory = async ({ db, env, appI
         postLineComments: (input) => commenter.postLineComments(input),
         recoverLineComments: (input) => commenter.recoverLineComments(input),
         listDiscussion: (input) => commenter.listDiscussion(input),
+        observePublication: (input) => commenter.observePublication!(input),
         resolveFindingThread,
       },
     };
@@ -396,7 +432,12 @@ export async function reconcileReviewLifecycle(
 
     budget.laneCap = budget.settings.lifecyclePublicationLaneMaxRequests;
     const events = createDiagnosticQueue();
-    await reconcilePublications(env, db, now, budget, reviewerFactory, transport, reviewerCache, log, summary, deps.waitUntil, events);
+    // Production runs on the wall clock, so the proof liveness predicate is
+    // left to SQL (`strftime('now')`) and never pre-sampled here. A run that
+    // injected its own clock (replay, frozen-clock tests) must hand that same
+    // clock to the write instead.
+    const proofClock = deps.now === undefined ? undefined : now;
+    await reconcilePublications(env, db, now, budget, reviewerFactory, transport, reviewerCache, log, summary, deps.waitUntil, events, proofClock);
 
     await reconcileLineBatches(db, now, budget, reviewerFactory, env, transport, reviewerCache, log, summary, deps.waitUntil, events);
 
@@ -486,6 +527,7 @@ async function reconcilePublications(
   summary: LifecycleReconcileSummary,
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,
   queue: DiagnosticQueue,
+  proofClock: (() => number) | undefined,
 ): Promise<void> {
   const rows = await listPublicationRecovery(db, now(), budget.settings.lifecycleSelectLimit, budget.settings.lifecycleMaxAttempts);
   for (const row of rows) {
@@ -495,14 +537,44 @@ async function reconcilePublications(
       await applyConfirmedPublication(db, now, budget, row, summary, waitUntil, queue);
       continue;
     }
+    // A budget a crash spent on the final claim leaves nothing the lanes can
+    // admit: park it explicitly (inspectable) instead of a fake `pending` the
+    // selector would surface forever.
+    if (row.triggerArmed === false && row.attempts >= budget.settings.lifecycleMaxAttempts
+        && row.proof === null
+        && await parkExhaustedPublicationAction(db, row.id, budget.settings.lifecycleMaxAttempts, now())) {
+      summary.errors += 1;
+      continue;
+    }
     const scope = row.payload.scope;
-    if (!canSpend(budget, now(), 1, true)) continue;
+    // Reservation, not one request: a discovery claim spends an attempt, so
+    // the whole absence walk plus its stability re-pass (and the target read a
+    // target-bearing publication owes) must fit first. A row that does not fit
+    // is skipped unclaimed and spends nothing (§8.1).
+    if (!canSpend(
+      budget, now(),
+      publicationScanReservationRequests(PUBLICATION_SCAN_RESERVED_PAGES, row.payload.targetCommentId !== null),
+      true,
+    )) continue;
     const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
-    if (row.phase === "prepared") {
-      await sendPreparedPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue);
+    if (resolved.paused) {
+      // Paused App: no claim, no attempt, no mutation. Leaving the row due made
+      // an old paused row take this pass's only slot forever (select_limit 1).
+      await deferPausedPublication(db, {
+        publicationId: row.id,
+        nextAttemptMs: now() + LIFECYCLE_BACKOFF_MS[0]!,
+        reason: "app paused — recovery deferred without an attempt",
+        nowMs: now(),
+      });
+      continue;
+    }
+    if (row.action === "ready-to-send") {
+      await republishStoredPayload(db, now, budget, resolved, row, log, summary, waitUntil, queue, proofClock);
+    } else if (row.phase === "prepared" && row.action === "idle") {
+      await sendPreparedPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue, proofClock);
     } else {
-      await discoverUncertainPublication(db, now, budget, resolved, row, summary, waitUntil, queue);
+      await discoverUncertainPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue, proofClock);
     }
   }
 }
@@ -526,6 +598,13 @@ async function settlementTailStatements(
   return statement === null ? [] : [statement];
 }
 
+/**
+ * Local apply of a CONFIRMED publication. Its failures are NOT discovery
+ * failures: a proven publication must never be parked `local-error` because a
+ * chunk of its local write failed. The retry is bounded by the same attempt
+ * cap and always stays due, so the next pass resumes from the durable proof and
+ * converges — the confirmed selector keeps such rows even past the cap.
+ */
 async function applyConfirmedPublication(
   db: D1Like,
   now: () => number,
@@ -537,6 +616,24 @@ async function applyConfirmedPublication(
 ): Promise<void> {
   const lease = await claimPublication(db, row.id, HOLDER, now(), row.phase);
   if (lease === null) return;
+  await applyProvenPublication(db, now, row, lease, summary, waitUntil, queue);
+}
+
+/**
+ * Apply a row that already carries proof, and treat EVERY failure — a `false`
+ * result or a thrown chunk — as a deferrable apply failure. Proof is durable, so
+ * nothing here may be parked as a discovery exhaustion.
+ */
+async function applyProvenPublication(
+  db: D1Like,
+  now: () => number,
+  row: PublicationRow,
+  lease: Lease,
+  summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
+): Promise<void> {
+  let reason: string | null = null;
   try {
     const at = now();
     const tail = await settlementTailStatements(db, row, at);
@@ -546,10 +643,31 @@ async function applyConfirmedPublication(
       emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "applied");
       return;
     }
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "apply rejected (lease/proof/payload gate)", summary, false);
+    reason = "post-proof apply did not complete";
   } catch (error) {
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, error instanceof Error ? error.message : String(error), summary, false);
+    reason = error instanceof Error ? error.message : String(error);
   }
+  await deferProvenApply(db, now, row, lease, reason, summary);
+}
+
+/**
+ * The apply retry for a row that already carries proof (§6.2 step 7). It is a
+ * separate lane from discovery: `deferPublicationRecovery` keeps the phase
+ * (`confirmed`) and recovery `pending`, schedules its own due time behind the
+ * same bounded backoff, and the confirmed selector surfaces it again whatever
+ * the discovery attempt cap says — so a partial-chunk apply always converges
+ * and never becomes `local-error`.
+ */
+async function deferProvenApply(
+  db: D1Like,
+  now: () => number,
+  row: PublicationRow,
+  lease: Lease,
+  reason: string,
+  summary: LifecycleReconcileSummary,
+): Promise<void> {
+  summary.errors += 1;
+  await deferPublicationRecovery(db, row.id, lease, now() + backoffFor(row.attempts + 1), reason, now());
 }
 
 async function reconcileLineBatches(
@@ -746,6 +864,7 @@ async function sendPreparedPublication(
   summary: LifecycleReconcileSummary,
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,
   queue: DiagnosticQueue,
+  proofClock: (() => number) | undefined,
 ): Promise<void> {
   const scope = row.payload.scope;
   if (resolved.paused) return;
@@ -823,6 +942,8 @@ async function sendPreparedPublication(
       body: row.payload.body,
       publicationId: row.id,
       journalClaim: lease,
+      githubAppId: resolved.githubAppId,
+      appLogin: resolved.botLogin,
       ...(admitted.kind === "check" ? { attemptId: admitted.attemptId } : {}),
     };
     let commentId: number;
@@ -833,18 +954,25 @@ async function sendPreparedPublication(
       const sent = await resolved.reviewer.postPreparedReview(target);
       commentId = sent.commentId;
     }
-    const recorded = await recordPublicationProof(db, row.id, lease, {
-      publicationId: row.id,
-      scope,
-      headSha: row.payload.headSha,
-      kind: row.payload.kind,
-      round: row.payload.round,
-      commentId,
-      bodySha256: row.payload.bodySha256,
-      confirmedMs: now(),
-    });
+    const confirmedAt = now();
+    const recorded = await recordPublicationProof(
+      db,
+      row.id,
+      lease,
+      {
+        publicationId: row.id,
+        scope,
+        headSha: row.payload.headSha,
+        kind: row.payload.kind,
+        round: row.payload.round,
+        commentId,
+        bodySha256: row.payload.bodySha256,
+        confirmedMs: confirmedAt,
+      },
+      { ...(proofClock === undefined ? {} : { atMs: proofClock }) },
+    );
     if (!recorded) {
-      await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "proof persistence rejected the confirmation", summary, true);
+      await settleFailedPublicationAttempt(db, now, budget.settings, row, lease, "proof persistence rejected the confirmation", summary, true);
       return;
     }
     emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "sent");
@@ -855,7 +983,7 @@ async function sendPreparedPublication(
       summary.applied += 1;
       return;
     }
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "post-proof apply did not complete", summary, false);
+    await settleFailedPublicationAttempt(db, now, budget.settings, row, lease, "post-proof apply did not complete", summary, false);
   } catch (error) {
     if (error instanceof PublicationAuthorityUnavailable) {
       const restored = await releaseUnspentPublicationClaim(db, row.id, lease, now());
@@ -905,7 +1033,11 @@ async function sendPreparedPublication(
       emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "budget_refused");
       return;
     }
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, error instanceof Error ? error.message : String(error), summary, true);
+    // Record what the dispatch proved BEFORE the row's own transition: a
+    // completed exchange (a 502 included) is quiescent, a lost response is
+    // possibly-sent, and only the durable fact may later certify absence.
+    await recordDispatchFact(db, row, lease, dispatchFactOfSendFailure(error), now());
+    await settleFailedPublicationAttempt(db, now, budget.settings, row, lease, error instanceof Error ? error.message : String(error), summary, true);
   } finally {
     if (degradedTarget !== null && degradedTargetLease !== null) {
       await releaseDegradedTarget(db, { ...degradedTarget, lease: degradedTargetLease, nowMs: now(), keep: false });
@@ -913,89 +1045,553 @@ async function sendPreparedPublication(
   }
 }
 
+/**
+ * Return the claim of a scan the run budget refused (§8.1): no request was
+ * dispatched by the refused call, so neither the automatic attempt nor the
+ * user trigger unit may be spent, and the row stays due for the next pass.
+ */
+async function refundRefusedPublicationScan(
+  db: D1Like,
+  row: PublicationRow,
+  lease: Lease,
+  reason: string,
+  summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
+  nowMs: number,
+): Promise<void> {
+  const refunded = await refundPublicationRecoveryClaim(db, {
+    publicationId: row.id, lease, reason, nowMs,
+  });
+  if (refunded) summary.errors += 1;
+  emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "budget_refused");
+}
+
+/**
+ * Exact discovery for an uncertain publication (recovery architecture §5
+ * step 3 / §6). The action is claimed through the recovery fence, then the
+ * durable payload identity is observed in full. Only one exact hit is
+ * adoptable: it records the adoption candidate and the proof, then reuses the
+ * existing idempotent apply. Anything else defers and sends nothing — this
+ * slice never authorizes a republish.
+ */
 async function discoverUncertainPublication(
   db: D1Like,
   now: () => number,
   budget: RunBudget,
   resolved: Extract<ReviewerResolution, { kind: "ok" }>,
   row: PublicationRow,
+  log: ReconcileLog,
   summary: LifecycleReconcileSummary,
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,
   queue: DiagnosticQueue,
+  proofClock: (() => number) | undefined,
 ): Promise<void> {
   const scope = row.payload.scope;
   if (!canSpend(budget, now(), DISCOVERY_REQUESTS, true)) return;
-  const lease = await claimPublication(db, row.id, HOLDER, now(), row.phase);
-  if (lease === null) return;
+  // A3: a new comment id may only be claimed as a create when THIS certificate
+  // already authorized a send. `send_authorized_ms` is that durable fact
+  // (written by `authorizePublicationRepublish`, cleared only by a refund that
+  // proves nothing was dispatched or by a fresh certificate); it is INDEPENDENT
+  // of the adoption candidate and of `recovery_action`, so it survives the
+  // candidate write, a failed proof write, a crash and every discovery retry.
+  // The claim is fenced on the selected action generation.
+  const claim = await claimPublicationRecovery(db, {
+    publicationId: row.id,
+    holder: HOLDER,
+    nowMs: now(),
+    expectedActionEpoch: row.actionGeneration,
+  });
+  if (claim === null) return;
+  const lease = claim.lease;
+  // The selector snapshot is a CANDIDATE. Between selection and claim another
+  // holder may have proven or applied this row; only the row read after the
+  // claim decides what this holder does next (§4.3).
+  const current = await readPublication(db, row.id);
+  if (current === null) return;
+  if (current.phase === "failed" || current.phase === "applied" || current.phase === "superseded") return;
+  if (current.proof !== null) {
+    // A proven row needs its local apply, never another observation: applying
+    // under this claim also lands the terminal action for the adoption.
+    await applyProvenPublication(db, now, current, lease, summary, waitUntil, queue);
+    return;
+  }
+  row = current;
+  // A certificate that ALREADY AUTHORIZED a create lets discovery adopt the
+  // comment that create left behind when its response was lost (the
+  // certified-absent target was replaced by a new comment id). A merely
+  // certified (`ready-to-send`), expired or never-authorized row may not claim
+  // a new id: `action='sending'` + `action_success='republished'` is the
+  // durable mark authorization leaves, and a refund clears both.
+  const absence = await readPublicationAbsence(db, row.id);
+  const createAuthorized =
+    row.sendAuthorizedMs !== null &&
+    absence !== null &&
+    authorizedDispatchOperation(absence) === "create";
+  let observation: PublicationObservation;
   try {
-    const discussion = await resolved.reviewer.listDiscussion({
+    observation = await resolved.reviewer.observePublication({
       installationId: scope.installationId,
       owner: scope.owner,
       repo: scope.repo,
       prNumber: scope.prNumber,
-      threads: [],
-      includeOwnPublications: true,
+      githubAppId: resolved.githubAppId,
+      publicationId: row.id,
+      headSha: row.payload.headSha,
+      kind: row.payload.kind,
+      round: row.payload.round,
+      targetCommentId: row.payload.targetCommentId,
+      body: row.payload.body,
+      bodySha256: row.payload.bodySha256,
+      deadlineMs: budget.deadline,
+      ...(createAuthorized ? { authorizedCreate: true } : {}),
     });
-    const hit = discussion.items.find(
-      (item) => item.source === "issue" && item.ownAuthor === true && item.body === row.payload.body,
+  } catch (error) {
+    if (isBudgetRefusal(error)) {
+      await refundRefusedPublicationScan(db, row, lease, "observation refused by the run budget", summary, waitUntil, queue, now());
+      return;
+    }
+    // A read failure proves nothing about the remote effect: stay unconfirmed.
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings, row, lease,
+      `observation failed: ${error instanceof Error ? error.message : String(error)}`,
+      summary, true,
     );
-    if (hit === undefined) {
-      await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "read-only discovery found no exact publication match", summary, true);
+    return;
+  }
+  // A budget refusal is an admission outcome, never a failed attempt (§8.1):
+  // the whole scan (walk + stability re-pass + target/head reads) may not fit
+  // this pass even when one page's reservation did. Return the unit and stay
+  // due. A row that can never fit the ROUND cap is parked with its reason.
+  if ((observation.kind === "unavailable" && observation.reason === "budget-refused")
+      || (observation.kind === "incomplete" && observation.reason === "budget-spent")) {
+    const declaredPages = observation.evidence.declaredPages ?? null;
+    const needed = declaredPages === null
+      ? null
+      : publicationScanReservationRequests(declaredPages, row.payload.targetCommentId !== null);
+    if (needed !== null && needed > budget.settings.lifecycleMaxRequests) {
+      await markPublicationLocalError(
+        db, row.id, lease,
+        giveUpLine(scope, row.id, row.attempts,
+          `scan needs ${needed} requests for ${declaredPages} pages, above the ${budget.settings.lifecycleMaxRequests}-request round cap`),
+        now(),
+      );
+      summary.errors += 1;
       return;
     }
-    const commentId = Number(hit.id);
-    if (!Number.isSafeInteger(commentId) || commentId <= 0) {
-      await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "discovered publication carries an unusable comment id", summary, true);
+    await refundRefusedPublicationScan(db, row, lease, "scan budget refused before completion", summary, waitUntil, queue, now());
+    return;
+  }
+  // Absence is a DECISION, not a failure (§3.2/§5 step 4): it needs a complete
+  // stable walk with zero exact/conflicting candidates AND a durable quiescent
+  // dispatch fact. Anything less stays unconfirmable and sends nothing.
+  if (observation.kind === "absent") {
+    const dispatch = publicationDispatchFact(row);
+    if (dispatch === null) {
+      log.info(
+        { event: "ops_lifecycle_publication_unconfirmed", detail: `publication=${row.id} observation=absent dispatch-unproven` },
+        "absence observation without a quiescent dispatch fact — no certificate, no send",
+      );
+      emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovery_deferred", "dispatch-unproven");
+      await settleFailedPublicationAttempt(
+        db, now, budget.settings, row, lease,
+        "exact discovery observed no publication but the prior dispatch is not proven quiescent",
+        summary, true,
+      );
       return;
     }
-    const recorded = await recordPublicationProof(db, row.id, lease, {
+    const certificate = await absenceCertificateOf(row, lease, claim.action.generation, observation.evidence, dispatch);
+    if (await recordPublicationAbsence(db, row.id, lease, certificate, now())) {
+      log.info(
+        { event: "ops_lifecycle_publication_absence", detail: `publication=${row.id} digest=${certificate.evidenceDigest}` },
+        "authoritative absence certified — one stored-payload republish is now authorized-eligible",
+      );
+      emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovery_deferred", "confirmed-absent");
+      // The certificate is durable and this claim is still live; the send runs
+      // in its own fenced step, so a crash between the two is recoverable by
+      // `republishStoredPayload` on the next pass.
+      await republishStoredPayload(db, now, budget, resolved, row, log, summary, waitUntil, queue, proofClock, lease, false);
+      return;
+    }
+    // The evidence/lease/action moved under this holder: stale, never a send.
+    summary.errors += 1;
+    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "claim_moved");
+    return;
+  }
+  if (observation.kind !== "found") {
+    const detail = `${observation.kind}:${observation.reason}`;
+    log.info(
+      { event: "ops_lifecycle_publication_unconfirmed", detail: `publication=${row.id} observation=${detail}` },
+      "exact discovery did not find this publication — no send, row stays unconfirmable",
+    );
+    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovery_deferred", detail);
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings, row, lease,
+      `exact discovery found no adoptable publication (${detail})`,
+      summary, true,
+    );
+    return;
+  }
+  const candidate = await markPublicationAdoptionCandidate(db, row.id, lease, now());
+  if (!candidate) {
+    // The lease/action moved after the observation: that result is stale and
+    // must not be converted into proof by this holder.
+    summary.errors += 1;
+    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "claim_moved");
+    return;
+  }
+  const confirmedAt = now();
+  const recorded = await recordPublicationProof(
+    db,
+    row.id,
+    lease,
+    {
       publicationId: row.id,
       scope,
       headSha: row.payload.headSha,
       kind: row.payload.kind,
       round: row.payload.round,
-      commentId,
+      commentId: observation.commentId,
       bodySha256: row.payload.bodySha256,
-      confirmedMs: now(),
-    });
-    if (!recorded) {
-      await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "proof persistence rejected the discovered publication", summary, true);
-      return;
-    }
-    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "sent");
-    const at = now();
-    const tail = await settlementTailStatements(db, row, at);
-    const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
-    if (applied) {
-      summary.applied += 1;
-      return;
-    }
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "post-proof apply did not complete", summary, false);
-  } catch (error) {
-    await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, error instanceof Error ? error.message : String(error), summary, true);
+      confirmedMs: confirmedAt,
+    },
+    { ...(proofClock === undefined ? {} : { atMs: proofClock }) },
+  );
+  if (!recorded) {
+    // Remote fact is found, local proof is not: rediscover next pass, never resend.
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings, row, lease,
+      "proof persistence rejected the discovered publication",
+      summary, true,
+    );
+    return;
   }
+  log.info(
+    { event: "ops_lifecycle_publication_adopted", detail: `publication=${row.id} comment=${observation.commentId}` },
+    "exact publication adopted without mutation",
+  );
+  emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "discovered");
+  // Proof is already durable: from here EVERY failure is an apply failure, not
+  // a discovery one, so it takes the proven-apply lane and can never be capped
+  // into local-error.
+  await applyProvenPublication(db, now, row, lease, summary, waitUntil, queue);
+}
+
+/**
+ * Translate the observer's own evidence record into the durable absence
+ * certificate (§3.2). Every field comes from the observation; nothing is
+ * inferred, and the dispatch fact is the one the sender durably recorded.
+ */
+async function absenceCertificateOf(
+  row: PublicationRow,
+  lease: Lease,
+  generation: number,
+  evidence: PublicationObservationEvidence,
+  dispatch: { state: PublicationDispatchState; evidence: string },
+): Promise<PublicationAbsenceEvidence> {
+  const conflictCount = (reasons: readonly string[]): number =>
+    evidence.conflicts.filter((conflict) => reasons.includes(conflict.reason)).length;
+  const digest = await sha256Hex(
+    JSON.stringify([
+      row.id, evidence.scope.owner, evidence.scope.repo, evidence.scope.prNumber,
+      evidence.observedAtMs, evidence.pagesRead, evidence.commentsRead,
+      evidence.headSha, evidence.bodySha256, dispatch.state,
+      evidence.target.state, evidence.target.bodySha256,
+      evidence.exactCandidateIds, evidence.conflicts,
+    ]),
+  );
+  return {
+    publicationId: row.id,
+    scope: row.payload.scope,
+    headSha: row.payload.headSha,
+    kind: row.payload.kind,
+    round: row.payload.round,
+    targetCommentId: row.payload.targetCommentId,
+    bodySha256: row.payload.bodySha256,
+    observationId: `${row.id}:${evidence.observedAtMs}:${evidence.pagesRead}:${evidence.commentsRead}`,
+    observedMs: evidence.observedAtMs,
+    claimEpoch: lease.epoch,
+    actionGeneration: generation,
+    appId: row.payload.scope.appId,
+    provenance: `rest:performed_via_github_app:${evidence.app.githubAppId}`,
+    dispatch,
+    coverage: {
+      pages: evidence.pagesRead,
+      complete: evidence.coverage === "complete",
+      finalCount: evidence.commentsRead,
+      stable: evidence.finalPageStable,
+    },
+    // A create publication has no target to update, so a complete walk
+    // satisfies absence. An update accepts exactly two authoritative target
+    // shapes: the target gone, or the target still holding the VERIFIED
+    // previous round (the observer only reports `previous-round` when its
+    // provenance is our App and its round is this round minus one).
+    targetObservation:
+      row.payload.targetCommentId === null || evidence.target.state === "missing"
+        ? "absent"
+        : evidence.target.state === "previous-round"
+          ? "expected-previous-target"
+          : "present-other",
+    // The certified target CONTENT: the dispatch re-verifies it, so a
+    // same-round in-place rewrite cannot be overwritten by this certificate.
+    targetBodySha256: evidence.target.bodySha256 ?? null,
+    candidates: {
+      exact: evidence.exactCandidateIds.length,
+      samePublicationId: conflictCount(["same-publication-id"]),
+      sameTarget: conflictCount(["target-changed", "target-mismatch"]),
+      newerRound: conflictCount(["newer-round"]),
+      foreignApp: conflictCount(["foreign-app"]),
+    },
+    evidenceDigest: digest,
+  };
+}
+
+/**
+ * The single authorized stored-payload republish (§5 steps 4–7). It consumes a
+ * DURABLE absence certificate and sends the immutable payload verbatim — the
+ * same publication id, body, target, round and digest, with no new row, no
+ * round increment, no model call and no usage write.
+ *
+ * The fence chain is: claim (fresh epoch, certificate still fresh and the row
+ * still quiescent) → authorization (`ready-to-send` → `sending`, digest must
+ * match) → dispatch guard (holder/epoch/expiry re-verified immediately before
+ * the create/update). A lost response becomes `unknown` and the action returns
+ * to discovery; the same action never sends twice.
+ */
+async function republishStoredPayload(
+  db: D1Like,
+  now: () => number,
+  budget: RunBudget,
+  resolved: Extract<ReviewerResolution, { kind: "ok" }>,
+  row: PublicationRow,
+  log: ReconcileLog,
+  summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
+  proofClock: (() => number) | undefined,
+  held?: Lease,
+  rediscoverWhenStale = true,
+): Promise<void> {
+  if (resolved.paused) return;
+  if (!canSpend(budget, now(), SEND_REQUESTS, true)) return;
+  // The certificate is the authorization token AND the operation binding:
+  // without one there is nothing to authorize, and with one the send may only
+  // perform the create/update it certified (recovery §5 step 6).
+  const current = await readPublication(db, row.id);
+  if (current === null || current.action !== "ready-to-send") return;
+  const certificate = await readPublicationAbsence(db, current.id);
+  if (certificate === null) return;
+  // Either this holder still owns the discovery claim that produced the
+  // certificate, or a later pass takes the row under a fresh epoch. The
+  // certificate stays pinned to the generation that observed it; the send
+  // right is granted only under the live lease this holder owns.
+  const lease = held ?? (await claimPublicationRepublish(db, { publicationId: current.id, holder: HOLDER, nowMs: now() }));
+  if (lease === null) {
+    // A stored certificate that is no longer usable (stale, a moved generation
+    // or a lost claim) must not strand the row in `ready-to-send`: fall back to
+    // discovery, which re-observes under its own fence before any new
+    // certificate exists. `rediscoverWhenStale` stops the two steps recursing.
+    if (rediscoverWhenStale) {
+      await discoverUncertainPublication(db, now, budget, resolved, current, log, summary, waitUntil, queue, proofClock);
+    }
+    return;
+  }
+  const authorized = await authorizePublicationRepublish(db, current.id, lease, certificate.evidenceDigest, now());
+  if (authorized === null) {
+    // Evidence, generation or lease moved: refuse, never send.
+    summary.errors += 1;
+    emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "claim_moved");
+    return;
+  }
+  const scope = current.payload.scope;
+  const target = {
+    appId: scope.appId,
+    installationId: scope.installationId,
+    owner: scope.owner,
+    repo: scope.repo,
+    prNumber: scope.prNumber,
+    headSha: current.payload.headSha,
+    round: current.payload.round,
+    targetCommentId: current.payload.targetCommentId,
+    body: current.payload.body,
+    publicationId: current.id,
+    journalClaim: lease,
+    githubAppId: resolved.githubAppId,
+    appLogin: resolved.botLogin,
+    // The ONE operation this certificate authorizes; the sender re-verifies
+    // the head and target shape at dispatch and refuses to swap it.
+    authorizedDispatch: {
+      operation: authorizedDispatchOperation(certificate),
+      evidenceDigest: certificate.evidenceDigest,
+      targetBodySha256: certificate.targetBodySha256,
+    },
+  };
+  let commentId: number;
+  try {
+    if (current.payload.kind === "degraded") {
+      const sent = await resolved.reviewer.postPreparedDegraded(target);
+      commentId = sent.commentId ?? 0;
+    } else {
+      const sent = await resolved.reviewer.postPreparedReview(target);
+      commentId = sent.commentId;
+    }
+  } catch (error) {
+    if (error instanceof PublicationDispatchDrift) {
+      // The certified remote state moved (head, target or operation). The
+      // certificate may not authorize a different operation: drop it and let
+      // discovery re-observe. A refused update (403/404) DID reach GitHub, so
+      // its attempt is charged — only a typed zero-dispatch refusal returns it.
+      const fact = error.dispatched
+        ? dispatchFactOfSendFailure(error)
+        : { state: "zero-dispatch" as const, evidence: error.message };
+      await refundRepublishAuthorization(db, current.id, lease, error.message, now(), {
+        rediscover: true,
+        dispatch: fact,
+        refundAttempts: !error.dispatched,
+      });
+      summary.errors += 1;
+      log.warn(
+        { event: "ops_lifecycle_republish_drift", detail: `publication=${current.id}: ${error.message}` },
+        "certified dispatch state moved — certificate dropped, rediscovery required",
+      );
+      emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "discovery_deferred", "certificate-drift");
+      return;
+    }
+    if (error instanceof PublicationDeadlineSpent || error instanceof PublicationAuthorityUnavailable) {
+      // A typed zero-dispatch stop: no request left the Worker. Refund and
+      // return to a fenced recoverable state, never `unknown`.
+      await refundRepublishAuthorization(db, current.id, lease, error.message, now());
+      log.warn(
+        { event: "ops_lifecycle_republish_refunded", detail: `publication=${current.id}: ${error.message}` },
+        "republish refused before dispatch — attempt refunded, no send",
+      );
+      emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "budget_refused");
+      return;
+    }
+    if (isBudgetRefusal(error)) {
+      await refundRepublishAuthorization(db, current.id, lease, "request budget exhausted before dispatch", now());
+      emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "budget_refused");
+      return;
+    }
+    if (error instanceof PreparedSendRejected) {
+      // A definitive target/authority rejection: zero dispatch, refund, and
+      // the action stays recoverable rather than terminal.
+      await refundRepublishAuthorization(db, current.id, lease, error.message, now());
+      summary.errors += 1;
+      emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "failed", error.message);
+      return;
+    }
+    // Possibly sent: record the dispatch fact, go `unknown`, and require a new
+    // complete discovery before any second send.
+    const fact = dispatchFactOfSendFailure(error);
+    await settlePublicationDispatch(db, current.id, lease, fact, now());
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings, row, lease,
+      `republish response uncertain (${fact.state}): ${error instanceof Error ? error.message : String(error)}`,
+      summary, true,
+    );
+    return;
+  }
+  if (commentId <= 0) {
+    // A response without a usable id is an unprovable publication, not a
+    // success: record it as possibly sent and rediscover.
+    const fact = { state: "completed" as const, evidence: "response carried no usable comment id" };
+    await settlePublicationDispatch(db, current.id, lease, fact, now());
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings, row, lease,
+      "republish returned no usable comment id — proof not recorded, rediscovery required",
+      summary, true,
+    );
+    return;
+  }
+  const confirmedAt = now();
+  const recorded = await recordPublicationProof(
+    db,
+    current.id,
+    lease,
+    {
+      publicationId: current.id,
+      scope,
+      headSha: current.payload.headSha,
+      kind: current.payload.kind,
+      round: current.payload.round,
+      commentId,
+      bodySha256: current.payload.bodySha256,
+      confirmedMs: confirmedAt,
+    },
+    { ...(proofClock === undefined ? {} : { atMs: proofClock }) },
+  );
+  if (!recorded) {
+    // The remote effect exists but proof is not local: stay unconfirmed and
+    // rediscover. Never send again inside this action.
+    await settleFailedPublicationAttempt(
+      db, now, budget.settings, row, lease,
+      "republish proof persistence rejected the confirmed publication",
+      summary, true,
+    );
+    return;
+  }
+  log.info(
+    { event: "ops_lifecycle_publication_republished", detail: `publication=${current.id} comment=${commentId}` },
+    "stored payload republished once under the certified absence",
+  );
+  emitPublicationEvent(queue, db, waitUntil, current.payload, "publication", "sent");
+  await applyProvenPublication(db, now, current, lease, summary, waitUntil, queue);
+}
+
+/** Persist what a failed dispatch proved. The dispatch fact never changes the
+ *  phase/recovery decision that follows, so a store refusal is not escalated:
+ *  the row's own transition already carries the uncertainty. */
+async function recordDispatchFact(
+  db: D1Like,
+  row: PublicationRow,
+  lease: Lease,
+  fact: { state: PublicationDispatchState; evidence: string },
+  nowMs: number,
+): Promise<void> {
+  await settlePublicationDispatch(db, row.id, lease, fact, nowMs);
 }
 
 async function settleFailedPublicationAttempt(
   db: D1Like,
   now: () => number,
-  maxAttempts: number,
+  settings: ReconcileValues,
   row: PublicationRow,
   lease: Lease,
   reason: string,
   summary: LifecycleReconcileSummary,
   uncertain: boolean,
 ): Promise<void> {
-  const attemptsAfter = row.attempts + 1;
+  // The claim already counted this attempt in the row. Re-read it and settle
+  // against the lane's OWN persisted count: a snapshot plus one would charge
+  // two units and compare the user lane against the automatic cap, closing a
+  // retriggered row after its first failure (§8.1/§8.3).
+  const current = await readPublication(db, row.id);
+  if (current === null) {
+    summary.errors += 1;
+    return;
+  }
+  const triggered = current.triggerArmed;
+  const attemptsAfter = triggered ? current.triggerAttempts : current.attempts;
+  const maxAttempts = triggered
+    ? current.triggerMaxAttempts ?? settings.lifecycleTriggerMaxAttempts
+    : settings.lifecycleMaxAttempts;
   if (attemptsAfter >= maxAttempts) {
-    await markPublicationLocalError(db, row.id, lease, giveUpLine(row.payload.scope, row.id, attemptsAfter, reason), now());
+    const giveUp = giveUpLine(current.payload.scope, current.id, attemptsAfter, reason);
+    if (triggered) {
+      // The user lane parks as `blocked`: inspectable, and a new accepted
+      // trigger may re-arm it with its own fresh budget.
+      await recordPublicationActionOutcome(db, current.id, lease, "blocked", giveUp, now());
+    } else {
+      await markPublicationLocalError(db, current.id, lease, giveUp, now());
+    }
     summary.errors += 1;
     return;
   }
   const nextAttemptMs = now() + backoffFor(attemptsAfter);
   const deferred = uncertain
-    ? await markPublicationUnknown(db, row.id, lease, nextAttemptMs, reason, now())
-    : await deferPublicationRecovery(db, row.id, lease, nextAttemptMs, reason, now());
+    ? await markPublicationUnknown(db, current.id, lease, nextAttemptMs, reason, now())
+    : await deferPublicationRecovery(db, current.id, lease, nextAttemptMs, reason, now());
   if (deferred && uncertain) summary.unknown += 1;
   summary.errors += 1;
 }

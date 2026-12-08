@@ -95,15 +95,19 @@ import {
   readLineBatchState,
   recordPublicationProof,
   recordLineDispatchIntent,
+  rearmPublicationFromTrigger,
   releaseDegradedTarget,
   releaseLineDispatch,
   releaseUnspentPublicationClaim,
   readPublication,
+  settlePublicationDispatch,
+  type PublicationTriggerRearmResult,
   selectAssessmentTargets,
   stagePublication,
   type Lease,
   type LineIntent,
   type LifecycleRound,
+  type PublicationDispatchState,
   type PublicationPayload,
   type PublicationRow,
   type VerifiedResolution,
@@ -191,6 +195,20 @@ import {
   type FailureCode,
 } from "../contracts/failure-codes";
 import {
+  RECONCILE_DEFAULTS,
+  publicationTriggerBudgetOf,
+} from "../contracts/reconcile-settings";
+import { getReconcileSettings } from "../dashboard/runtime-config-store";
+import {
+  checkRecoveryOwedId,
+  readCheckRecoveryOwedById,
+  recordCheckRecoveryOwed,
+  resolveCheckRecoveryOwed,
+  upgradeCheckRecoveryOwedTarget,
+  type CheckRecoveryOwedCause,
+  type CheckRecoveryOwedCreateState,
+} from "../store/check-recovery-owed";
+import {
   type AttemptEventInput,
   type AttemptEventName,
   type AttemptEventOutcome,
@@ -204,6 +222,7 @@ import {
   buildPublicationMarker,
   buildRevalidatedSection,
   filterLineCommentFindings,
+  dispatchFactOfSendFailure,
   PreparedSendRejected,
   PublicationAuthorityUnavailable,
   PublicationDeadlineSpent,
@@ -313,7 +332,7 @@ type DiffCaptureDecline = {
  * query finds every occurrence; `last_stage` is the runner's last traced stage,
  * the only structured answer to where a review stopped without a dashboard read. */
 export type ConsumerLogFields = {
-  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed";
+  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed";
   action: string;
   installation_id: number;
   owner: string;
@@ -908,6 +927,340 @@ export async function journalHandoffRow(
   headSha: string,
 ): Promise<{ id: string; phase: PublicationRow["phase"] } | null> {
   return findPublicationJournal(db, { scope, headSha, phases: PUBLICATION_HANDOFF_PHASES });
+}
+
+/**
+ * An explicit user retrigger (§7.1): the mention, or a GitHub Check rerequest
+ * (which keeps its own Check generation rule). Both may re-arm a parked row.
+ */
+export function isExplicitTrigger(payload: ReviewJobPayload): boolean {
+  if (payload.triggered_by === "issue_comment") return payload.comment_id !== undefined;
+  return payload.triggered_by === "check_run" && payload.rerun_check_run_id !== undefined;
+}
+
+/**
+ * The stable identity of one explicit trigger. A rerequest is identified by the
+ * run the user asked to rerun: a redelivery of the same event is the same
+ * trigger, while the next concluded generation is a new one.
+ */
+function triggerIdentityOf(payload: ReviewJobPayload): string {
+  return payload.triggered_by === "check_run"
+    ? `rerun:${payload.rerun_check_run_id}`
+    : `comment:${payload.comment_id}`;
+}
+
+/**
+ * §7.1/§8.3: route ONE explicit user retrigger onto the SAME publication's
+ * bounded recovery action, using the operator's trigger budget/cooldown. No
+ * review, collect, publish, model or usage path is reachable from this helper;
+ * the re-armed action still needs the normal absence-evidence gate before any
+ * send. A non-explicit delivery returns `null` — the automatic lane owns those
+ * rows, and a trigger must not spend its budget on them.
+ */
+export async function rearmPublicationForTrigger(
+  deps: Pick<ProcessDeps, "env" | "log">,
+  payload: ReviewJobPayload,
+  scope: Scope,
+  publicationId: string,
+): Promise<PublicationTriggerRearmResult | null> {
+  if (!isExplicitTrigger(payload)) return null;
+  let budget = publicationTriggerBudgetOf(RECONCILE_DEFAULTS);
+  try {
+    const settings = await getReconcileSettings(deps.env.DB);
+    budget = publicationTriggerBudgetOf(settings.values);
+    if (settings.issue !== null) {
+      deps.log.warn(
+        { ...toBaseFields(payload), event: "review_trigger_budget_degraded" },
+        `trigger budget settings unreadable (${JSON.stringify(settings.issue)}) — using the documented defaults`,
+      );
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    deps.log.warn(
+      { ...toBaseFields(payload), event: "review_trigger_budget_degraded" },
+      `trigger budget settings read failed (${detail}) — using the documented defaults`,
+    );
+  }
+  return await rearmPublicationFromTrigger(deps.env.DB, {
+    publicationId,
+    scope,
+    triggerId: triggerIdentityOf(payload),
+    actor: null,
+    nowMs: Date.now(),
+    maxAttempts: budget.maxAttempts,
+    cooldownMs: budget.cooldownMs,
+  });
+}
+
+/**
+ * §7.1/§7.2: the ONE handoff both trigger kinds share. It links the Check to
+ * the exact publication, routes an explicit mention into the bounded re-arm,
+ * concludes visibly on refusal, and records the durable owed-Check obligation
+ * whenever this delivery cannot itself give the user a truthful Check. An
+ * automatic delivery keeps its old behavior: link + defer, no trigger budget.
+ */
+async function settlePublicationHandoff(input: {
+  deps: ProcessDeps;
+  ref: AttemptRef;
+  payload: ReviewJobPayload;
+  fields: ConsumerLogFields;
+  scope: Scope;
+  sandboxId: string;
+  headSha: string;
+  check: CheckSettlement;
+  publication: { id: string; phase: PublicationRow["phase"]; hasProof?: boolean };
+  checkCreate: { state: CheckRecoveryOwedCreateState; fault: string | null };
+}): Promise<void> {
+  const { deps, ref, payload, fields, scope, sandboxId, headSha, check, publication } = input;
+  const attemptId = ref.attemptId;
+  const nowMs = Date.now();
+  deps.log.info(
+    fields,
+    `publication journal hit (phase ${publication.phase}, id ${publication.id}) — handing off to recovery, ack without a second paid review`,
+  );
+  emitReviewClassified(deps, attemptId, "prepare", {
+    class: "publication_exists",
+    assignment_max_bytes: null,
+    required_bytes: null,
+    claimed_head_sha: payload.head_sha,
+    checked_out_head_sha: headSha,
+  });
+
+  const explicit = isExplicitTrigger(payload);
+  const triggerId = explicit ? triggerIdentityOf(payload) : `delivery:${attemptId}`;
+  const debtId = explicit ? checkRecoveryOwedId(scope.appId, triggerId) : null;
+  const reliableHeadSha = payload.head_sha ?? null;
+  // §7.2: an owed row is the record of what this trigger may retry. It must be
+  // checked BEFORE any re-arm: a different (or unverifiable) target is never
+  // re-armed, and an unreadable row cannot grant that authority either.
+  let debtBlocked = false;
+  if (debtId !== null) {
+    try {
+      const debt = await readCheckRecoveryOwedById(deps.env.DB, debtId);
+      if (debt !== null && owedDebtBlocks(debt, publication.id, headSha, reliableHeadSha)) {
+        debtBlocked = true;
+        deps.log.warn(
+          fields,
+          `owed Check ${debtId} records another target (publication ${debt.publicationId ?? "none"}, head ${debt.headSha?.slice(0, 7) ?? "unknown"}) or has no reliable trigger head — no re-arm; the debt stays open`,
+        );
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      // Without the row we cannot tell "no debt" from "another target": the
+      // handoff must NOT complete silently. A throw keeps the step retryable.
+      throw new Error(
+        `owed Check ${debtId} could not be read before re-arm (${detail}) — no recovery was authorised and the delivery is retried`,
+      );
+    }
+  }
+  let trigger: PublicationTriggerRearmResult | null = null;
+  let triggerFault: string | null = null;
+  if (explicit && !debtBlocked && publication.phase !== "applied") {
+    try {
+      trigger = await rearmPublicationForTrigger(deps, payload, scope, publication.id);
+    } catch (err) {
+      triggerFault = err instanceof Error ? err.message : String(err);
+    }
+    const triggerClass =
+      triggerFault !== null
+        ? "trigger_refused"
+        : trigger!.kind === "armed"
+          ? "trigger_rearmed"
+          : trigger!.kind === "coalesced"
+            ? "trigger_coalesced"
+            : trigger!.kind === "deferred"
+              ? "trigger_deferred"
+              : "trigger_refused";
+    emitReviewClassified(deps, attemptId, "prepare", {
+      class: triggerClass,
+      assignment_max_bytes: null,
+      required_bytes: null,
+      claimed_head_sha: payload.head_sha,
+      checked_out_head_sha: headSha,
+    });
+    if (triggerFault !== null) {
+      deps.log.warn(
+        fields,
+        `publication retrigger re-arm faulted (${triggerFault}) — the obligation is recorded against this trigger, no second review`,
+      );
+    } else {
+      deps.log.info(
+        fields,
+        trigger!.kind === "armed"
+          ? "publication retrigger re-armed one bounded recovery action; no paid review, a send still needs absence evidence"
+          : `publication retrigger ${trigger!.kind}; no paid review started`,
+      );
+    }
+  }
+  const refused = trigger?.kind === "refused" ? trigger : null;
+  const handoffReason =
+    publication.phase === "applied"
+      ? "publication already applied"
+      : refused !== null
+        ? `publication recovery refused (${refused.reason}); no new review was run`
+        : triggerFault !== null
+          ? "publication retrigger could not be armed; no new review was run"
+          : trigger?.kind === "armed"
+            ? "publication retrigger armed"
+            : "publication journal handoff";
+  const nextAttemptMs = trigger?.kind === "deferred" ? trigger.nextMs : nowMs + CHECK_BACKOFF_MS[0]!;
+  // An applied publication is one answer for the publication, not for this
+  // trigger: without a Check of its own the request still owes one.
+  const cause: CheckRecoveryOwedCause | null =
+    !explicit
+      ? null
+      : triggerFault !== null
+        ? "store-fault"
+        : refused !== null
+          ? "refused"
+          : trigger?.kind === "coalesced"
+            ? "coalesced"
+            : check.handle === null
+              ? input.checkCreate.state === "unknown"
+                ? "create-uncertain"
+                : "create-failed"
+              : null;
+
+  let linkRefused = false;
+  // A THROW from the link/handoff write is not a refusal: the assignment never
+  // ran, so the debt below must carry this exact trigger, head, publication and
+  // Check attempt for the recovery lane to replay.
+  let linkFault: string | null = null;
+  if (check.handle !== null) {
+    const handoffFields = {
+      ...fields,
+      sandbox_id: sandboxId,
+      attempt_id: check.handle.attemptId,
+      check_reason: handoffReason,
+    };
+    try {
+      linkRefused = !(await linkCheckPublication(
+        deps.env.DB,
+        check.handle.attemptId,
+        check.handle.lease,
+        publication.id,
+        nowMs,
+      ));
+      if (linkRefused) {
+        deps.log.warn(
+          { ...handoffFields, event: "check_abandon_not_owned" },
+          "publication link refused by the check lease fence — the obligation is recorded and the recovery lane adopts the row",
+        );
+        emitCheckUpdate(deps, attemptId, "abandon", "failed", "publication link refused by the check lease fence");
+      }
+      if (refused !== null || triggerFault !== null) {
+        // A refused retrigger or a failed re-arm is a visible failure, never a
+        // deferral into a recovery nothing armed. The row keeps its
+        // publication link, so late proof can still correct it.
+        await check.abandon(check.handle, handoffReason, {
+          outcome: "local-error",
+          failureDetail: triggerFault === null ? handoffReason : `${handoffReason} (${triggerFault})`,
+        });
+      } else if (
+        !(await deferCheckRecovery(
+          deps.env.DB,
+          check.handle.attemptId,
+          check.handle.lease,
+          { state: "remote-unconfirmed", nextAttemptMs, reason: handoffReason },
+          nowMs,
+        ))
+      ) {
+        deps.log.warn(
+          { ...handoffFields, event: "check_abandon_not_owned" },
+          "claim release refused by the check lease fence — the row keeps its lease and the deadline path concludes it",
+        );
+        emitCheckUpdate(deps, attemptId, "abandon", "failed", "claim release refused by the check lease fence");
+      } else if (!linkRefused) {
+        // The Check is now precisely linked to this trigger's publication and
+        // the recovery lane owns it, so this trigger's obligation is discharged.
+        await resolveCompatibleOwedCheck(
+          deps,
+          fields,
+          checkRecoveryOwedId(scope.appId, triggerId),
+          publication.id,
+          headSha,
+          reliableHeadSha,
+          check.handle.attemptId,
+          nowMs,
+        ).catch(() => false);
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      linkFault = detail;
+      deps.log.warn(
+        { ...handoffFields, event: "check_abandon_failed" },
+        `publication journal handoff faulted (the exact obligation is recorded for the recovery lane): ${detail}`,
+      );
+      emitCheckUpdate(deps, attemptId, "abandon", "failed", detail);
+    }
+  } else {
+    await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists", {
+      attemptId,
+    });
+  }
+
+  const recordDebt = async (
+    debtTriggerId: string,
+    debtCause: CheckRecoveryOwedCause,
+    alert: string,
+  ): Promise<void> => {
+    await recordCheckRecoveryOwed(deps.env.DB, {
+      publicationId: publication.id,
+      triggerId: debtTriggerId,
+      appId: scope.appId,
+      installationId: scope.installationId,
+      owner: scope.owner,
+      repo: scope.repo,
+      prNumber: scope.prNumber,
+      headSha,
+      triggeredBy: payload.triggered_by,
+      action: payload.action,
+      cause: debtCause,
+      createState: check.handle !== null ? "known" : input.checkCreate.state,
+      checkAttemptId: check.handle?.attemptId ?? null,
+      alert,
+      nowMs,
+      nextAttemptMs,
+    });
+    deps.log.warn(
+      fields,
+      `owed Check recorded for ${debtTriggerId} (${debtCause}) — M7 creates/adopts it later; the user request is not silently dropped`,
+    );
+  };
+  if (debtBlocked) {
+    // Nothing is written for a target this trigger does not own or cannot
+    // prove: the existing row (if any) stays exactly as it is.
+  } else if (explicit && triggerFault !== null && linkFault !== null) {
+    // TWO distinct faults: the action debt keeps its own row (priority) and
+    // the link fault is persisted separately, so one can never overwrite the
+    // other's cause or retry path.
+    await recordDebt(
+      triggerId,
+      "store-fault",
+      `trigger ${triggerId} on publication ${publication.id}: the recovery re-arm did not commit (${triggerFault}); no new review was started, and another mention may retry the same stored publication`,
+    );
+    await recordDebt(
+      `${triggerId}:link`,
+      "link-failed",
+      `trigger ${triggerId} on publication ${publication.id}: the Check handoff write also faulted (${linkFault}); Check ${check.handle?.attemptId ?? "attempt"} is recorded for a safe link and no duplicate is created`,
+    );
+  } else if (explicit) {
+    const debtCause: CheckRecoveryOwedCause | null =
+      linkFault !== null ? "link-failed" : linkRefused ? "store-fault" : cause;
+    if (debtCause !== null) {
+      const alert =
+        debtCause === "link-failed"
+          ? `trigger ${triggerId} on publication ${publication.id}: the Check handoff write faulted (${linkFault}); the Check ${check.handle?.attemptId ?? "attempt"} is recorded for recovery and no duplicate is created`
+          : debtCause === "store-fault"
+          ? `trigger ${triggerId} on publication ${publication.id}: the recovery re-arm or Check link did not commit (${triggerFault ?? "link refused"}); no new review was started, and another mention may retry the same stored publication`
+          : debtCause === "refused"
+            ? `trigger ${triggerId} on publication ${publication.id}: publication recovery refused (${refused?.reason ?? "unknown"}); no new review was run`
+            : debtCause === "coalesced"
+              ? `trigger ${triggerId} on publication ${publication.id}: recovery already owns this publication (${trigger?.kind === "coalesced" ? trigger.action : "active"}); the Check is concluded from its proof when it lands`
+              : `trigger ${triggerId} on publication ${publication.id}: no Check could be created for ${headSha.slice(0, 7)} (${debtCause}); publication recovery still ran and no new review was started`;
+      await recordDebt(triggerId, debtCause, alert);
+    }
+  }
 }
 
 async function applyPendingLifecycleJournals(
@@ -1608,6 +1961,27 @@ function refusePublicationPastDeadline(deadlineMs: number): void {
   );
 }
 
+/**
+ * Persist what one publication send durably proved (§7.7 step 8 /
+ * recovery §3.2) — the same facts the recovery lane records, so the first
+ * send's row can later be certified absent instead of staying unprovable. The
+ * fact never changes this caller's own outcome: a store fault is swallowed on
+ * purpose, because no fact only means absence can never be certified for this
+ * row (fail closed, adopt-only).
+ */
+async function recordPublicationDispatch(
+  db: PipelineEnv["DB"],
+  publicationId: string,
+  lease: Lease,
+  fact: { state: PublicationDispatchState; evidence: string },
+): Promise<void> {
+  try {
+    await settlePublicationDispatch(db, publicationId, lease, fact, Date.now());
+  } catch {
+    // No durable fact: recovery stays observation-only for this row.
+  }
+}
+
 async function publishDegradedPublication(input: {
   db: PipelineEnv["DB"];
   commenter: ReviewCommenter;
@@ -1710,10 +2084,20 @@ async function publishDegradedPublication(input: {
         ...(input.checkAttemptId === undefined ? {} : { attemptId: input.checkAttemptId }),
       });
     } catch (err) {
+      // Record what the dispatch proved BEFORE any row transition: a typed
+      // pre-send stop is zero-dispatch, a received response (any status, a 502
+      // included) is completed, and everything else may already have landed.
+      const refusal = (message: string) =>
+        recordPublicationDispatch(input.db, staged.id, lease, {
+          state: "zero-dispatch",
+          evidence: `zero dispatch observed: ${message}`,
+        });
       if (err instanceof PublicationDeadlineSpent) {
+        await refusal(err.message);
         throw new RoundBudgetSpent(`round budget spent: ${err.message}`, "runner");
       }
       if (err instanceof PublicationAuthorityUnavailable) {
+        await refusal(err.message);
         try {
           await releaseUnspentPublicationClaim(input.db, staged.id, lease, Date.now());
         } catch {
@@ -1721,6 +2105,7 @@ async function publishDegradedPublication(input: {
         return { phase: "unknown", publicationId: staged.id };
       }
       if (err instanceof PreparedSendRejected) {
+        await refusal(err.message);
         let publicationClosed = false;
         try {
           publicationClosed = await markPublicationFailed(input.db, staged.id, lease, err.message, Date.now());
@@ -1729,8 +2114,13 @@ async function publishDegradedPublication(input: {
         }
         return { phase: "failed", reason: err.message, publicationClosed };
       }
+      await recordPublicationDispatch(input.db, staged.id, lease, dispatchFactOfSendFailure(err));
       return { phase: "unknown", publicationId: staged.id };
     }
+    await recordPublicationDispatch(input.db, staged.id, lease, {
+      state: "completed",
+      evidence: `HTTP response received (comment ${sent.commentId ?? "none"})`,
+    });
     const proof = {
       publicationId: staged.id,
       scope: input.scope,
@@ -3697,6 +4087,39 @@ async function preparePhase(
       );
     }
   }
+  // §7.1: an explicit mention resolves its exact publication (and gets its
+  // Check at the checked-out head) BEFORE generic review idempotency — the
+  // stored publication is what the user is retrying, not a new review.
+  let checkCreate: { state: CheckRecoveryOwedCreateState; fault: string | null } = {
+    state: check.handle === null ? "not-sent" : "known",
+    fault: null,
+  };
+  if (isExplicitTrigger(payload) && check.handle === null) {
+    try {
+      const begun = await check.begin(lifecycleScope, githubAppId, headSha);
+      checkCreate = { state: begun === null ? "not-sent" : "known", fault: null };
+    } catch (err) {
+      // A throwing begin may have created a remote run: the Check lane must
+      // adopt before creating, so the obligation records uncertainty.
+      checkCreate = { state: "unknown", fault: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  if (isExplicitTrigger(payload)) {
+    const exact = await findPublicationJournal(deps.env.DB, {
+      scope: lifecycleScope,
+      headSha,
+      phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
+      order: "newest",
+    });
+    const publication = exact !== null && exact.phase === "applied" && !exact.hasProof ? null : exact;
+    if (publication !== null) {
+      await settlePublicationHandoff({
+        deps, ref, payload, fields, scope: lifecycleScope, sandboxId, headSha, check,
+        publication, checkCreate,
+      });
+      return { kind: "settled", outcome: { kind: "ok" } };
+    }
+  }
   const done = await kvDoneHit(deps.env.IDEMPOTENCY_KV, kvClaimKey(payload, headSha), fields, deps.log, (detail) =>
     emitStoreFault(deps, attemptId, "idempotency_kv", "read", detail),
   );
@@ -3729,76 +4152,14 @@ async function preparePhase(
   }
   const journalRow = await journalHandoffRow(deps.env.DB, lifecycleScope, headSha);
   if (journalRow !== null) {
-    deps.log.info(
-      fields,
-      `publication journal hit (phase ${journalRow.phase}, id ${journalRow.id}) — handing off to recovery, ack without a second paid review`,
-    );
-    emitReviewClassified(deps, attemptId, "prepare", {
-      class: "publication_exists",
-      assignment_max_bytes: null,
-      required_bytes: null,
-      claimed_head_sha: payload.head_sha,
-      checked_out_head_sha: headSha,
+    await settlePublicationHandoff({
+      deps, ref, payload, fields, scope: lifecycleScope, sandboxId, headSha, check,
+      publication: journalRow,
+      checkCreate,
     });
-    if (check.handle !== null) {
-      const nowMs = Date.now();
-      const handoffFields = {
-        ...fields,
-        sandbox_id: sandboxId,
-        attempt_id: check.handle.attemptId,
-        check_reason: "publication journal handoff",
-      };
-      try {
-        if (
-          !(await linkCheckPublication(
-            deps.env.DB,
-            check.handle.attemptId,
-            check.handle.lease,
-            journalRow.id,
-            nowMs,
-          ))
-        ) {
-          deps.log.warn(
-            { ...handoffFields, event: "check_abandon_not_owned" },
-            "publication link refused by the check lease fence — the row keeps its owner and the deadline path concludes it (publication journal handoff)",
-          );
-          emitCheckUpdate(deps, attemptId, "abandon", "failed", "publication link refused by the check lease fence");
-        }
-        if (
-          !(await deferCheckRecovery(
-            deps.env.DB,
-            check.handle.attemptId,
-            check.handle.lease,
-            {
-              state: "remote-unconfirmed",
-              nextAttemptMs: nowMs + CHECK_BACKOFF_MS[0]!,
-              reason: "publication journal handoff",
-            },
-            nowMs,
-          ))
-        ) {
-          deps.log.warn(
-            { ...handoffFields, event: "check_abandon_not_owned" },
-            "claim release refused by the check lease fence — the row keeps its lease and the deadline path concludes it (publication journal handoff)",
-          );
-          emitCheckUpdate(deps, attemptId, "abandon", "failed", "claim release refused by the check lease fence");
-        }
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        deps.log.warn(
-          { ...handoffFields, event: "check_abandon_failed" },
-          `publication journal handoff faulted (the Check row is left to the recovery lane): ${detail}`,
-        );
-        emitCheckUpdate(deps, attemptId, "abandon", "failed", detail);
-      }
-    } else {
-      await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists", {
-        attemptId,
-      });
-    }
     return { kind: "settled", outcome: { kind: "ok" } };
   }
-  if (supersededClaimReleased) {
+  if (supersededClaimReleased && check.handle === null) {
     await check.begin(lifecycleScope, githubAppId, headSha);
   }
 
@@ -5578,10 +5939,21 @@ async function publishPhase(
       ...(checkAttemptId === undefined ? {} : { attemptId: checkAttemptId }),
     });
   } catch (err) {
+    // Record what the dispatch proved BEFORE any row transition (§7.7 step 8):
+    // a typed pre-send stop is zero-dispatch, a received response is completed,
+    // and everything else may already have landed. A later absence certificate
+    // can only be built from this durable fact.
+    const refusal = (message: string) =>
+      recordPublicationDispatch(deps.env.DB, stagedId, lease, {
+        state: "zero-dispatch",
+        evidence: `zero dispatch observed: ${message}`,
+      });
     if (err instanceof PublicationDeadlineSpent) {
+      await refusal(err.message);
       throw new RoundBudgetSpent(`round budget spent: ${err.message}`, "runner");
     }
     if (err instanceof PublicationAuthorityUnavailable) {
+      await refusal(err.message);
       try {
         await releaseUnspentPublicationClaim(deps.env.DB, stagedId, lease, Date.now());
       } catch (releaseErr) {
@@ -5601,6 +5973,7 @@ async function publishPhase(
       return { kind: "ok" };
     }
     if (err instanceof PreparedSendRejected) {
+      await refusal(err.message);
       let publicationClosed = false;
       try {
         publicationClosed = await markPublicationFailed(deps.env.DB, stagedId, lease, err.message, Date.now());
@@ -5620,8 +5993,13 @@ async function publishPhase(
       );
       return { kind: "ok" };
     }
+    await recordPublicationDispatch(deps.env.DB, stagedId, lease, dispatchFactOfSendFailure(err));
     throw err;
   }
+  await recordPublicationDispatch(deps.env.DB, stagedId, lease, {
+    state: "completed",
+    evidence: `HTTP response received (comment ${sent.commentId})`,
+  });
   const proof = {
     publicationId: stagedId,
     scope: lifecycleScope,
@@ -6111,6 +6489,110 @@ export function failureCodeOf(failure: PhaseFailure): FailureCode {
  * `prepare` checkpoint when one exists: it carries the facts the record no
  * longer repeats (`runnerEffectiveMs`, `changedLines`).
  */
+/**
+ * §7.2: an accepted explicit trigger whose checkout never resolved a head still
+ * owes its operator a visible Check. Record that obligation with the head and
+ * publication left unknown; the owed-Check lane upgrades it to the exact
+ * publication once the PR watermark names both — it never guesses a commit.
+ */
+async function recordUnresolvedHeadDebt(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  failure: PhaseFailure,
+): Promise<void> {
+  if (!isExplicitTrigger(ref.payload)) return;
+  if (failure.class === "unknown" || failure.class === "moved-head") return;
+  if (failure.headSha !== null) return;
+  if (ref.checkClaimSha !== null) return;
+  if (maybeSettlement(deps, ref.attemptId)?.handle != null) return;
+  const scope = scopeOf(ref.payload);
+  if (scope === undefined) return;
+  const triggerId = triggerIdentityOf(ref.payload);
+  const nowMs = Date.now();
+  // Only a head the TRIGGER EVENT itself carried is an identity. The PR
+  // watermark read at settlement time may already be another commit, so it is
+  // never persisted here: an unknown head stays null until a reliable
+  // re-delivery of this exact trigger supplies one.
+  const triggerHeadSha: string | null = ref.payload.head_sha ?? null;
+  // A failed write MUST leave the settlement unmarked and propagate: the step
+  // retries, while a swallowed fault would drop the only operator-visible debt
+  // for an accepted trigger.
+  await recordCheckRecoveryOwed(deps.env.DB, {
+    publicationId: null,
+    triggerId,
+    appId: scope.appId,
+    installationId: scope.installationId,
+    owner: scope.owner,
+    repo: scope.repo,
+    prNumber: scope.prNumber,
+    headSha: triggerHeadSha,
+    triggeredBy: ref.payload.triggered_by,
+    action: ref.payload.action,
+    cause: "head-unresolved",
+    createState: "not-sent",
+    checkAttemptId: null,
+    // Fixed wording only: the failure message is runner/store-derived and may
+    // carry credentials. The class/stage are closed enums and safe to persist.
+    alert:
+      `trigger ${triggerId} on app ${scope.appId} ${scope.owner}/${scope.repo}#${scope.prNumber}: ` +
+      `the review resolved no head (${failure.class}/${failure.stage}); ` +
+      "no Check exists yet and the recovery lane creates it once the PR head and its publication are knowable",
+    nowMs,
+    nextAttemptMs: nowMs + CHECK_BACKOFF_MS[0]!,
+  });
+  deps.log.warn(
+    { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId },
+    `owed Check recorded for ${triggerId}: the accepted trigger resolved no head — the obligation stays operator-visible`,
+  );
+}
+
+/**
+ * May this delivery act for an existing owed row? A recorded target must BE
+ * this handoff's exact pair. A row with no head is only fillable when the
+ * TRIGGER EVENT carried the same head — the checkout alone is not identity.
+ */
+function owedDebtBlocks(
+  debt: { publicationId: string | null; headSha: string | null },
+  publicationId: string,
+  headSha: string,
+  reliableHeadSha: string | null,
+): boolean {
+  if (debt.publicationId !== null && debt.publicationId !== publicationId) return true;
+  if (debt.headSha !== null && debt.headSha !== headSha) return true;
+  if (debt.headSha === null && reliableHeadSha !== headSha) return true;
+  return false;
+}
+
+/**
+ * Resolve an owed row only when the handoff's exact target agrees with what the
+ * debt already records. A null side is filled from this reliable delivery;
+ * a mismatch is never "repaired" by overwriting it.
+ */
+async function resolveCompatibleOwedCheck(
+  deps: ProcessDeps,
+  fields: ConsumerLogFields,
+  debtId: string,
+  publicationId: string,
+  headSha: string,
+  reliableHeadSha: string | null,
+  checkAttemptId: string,
+  nowMs: number,
+): Promise<boolean> {
+  const debt = await readCheckRecoveryOwedById(deps.env.DB, debtId);
+  if (debt === null) return false;
+  if (owedDebtBlocks(debt, publicationId, headSha, reliableHeadSha)) {
+    deps.log.warn(
+      fields,
+      `owed Check ${debtId} records another target (publication ${debt.publicationId ?? "none"}, head ${debt.headSha?.slice(0, 7) ?? "unknown"}) — this delivery neither re-arms nor resolves it`,
+    );
+    return false;
+  }
+  if (debt.publicationId === null || debt.headSha === null) {
+    await upgradeCheckRecoveryOwedTarget(deps.env.DB, debtId, { publicationId, headSha, nowMs });
+  }
+  return await resolveCheckRecoveryOwed(deps.env.DB, debtId, checkAttemptId, nowMs);
+}
+
 export async function settleAttemptFailure(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -6468,6 +6950,7 @@ export async function settleAttemptFailure(
       });
       return { kind: "unknown" };
     }
+    await recordUnresolvedHeadDebt(deps, ref, failure);
     if (paidStateObserved) await releaseLaunch();
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
     await markSettled(["failure-row"]);
@@ -6575,6 +7058,7 @@ export async function settleAttemptFailure(
     });
     return { kind: "unknown" };
   }
+  await recordUnresolvedHeadDebt(deps, ref, failure);
   if (paidStateObserved && durableOutcome) {
     await releaseLaunch();
   }

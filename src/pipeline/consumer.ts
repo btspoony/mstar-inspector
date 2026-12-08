@@ -190,6 +190,7 @@ import {
   enqueueDiagnostic,
   findIncrementBase,
   journalHandoffRow,
+  isExplicitTrigger,
   kvDoneHit,
   payloadIdentityFields,
   settleSkippedRow,
@@ -2099,19 +2100,12 @@ async function processMessage(
           }
         }
         let movedHeadSha: string | null = null;
-        if (earlyReviewed) {
-          const live = await liveHead();
-          if (live === null || live === earlyHeadSha) {
-            deps.log.info(earlyFields, earlyDone ? "KV idempotency hit — ack" : "idempotency hit — ack");
-            await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
-            return finish({ kind: "ok" }, "already_reviewed");
-          }
-          movedHeadSha = live;
-        }
         let earlyJournal: { id: string; phase: PublicationRow["phase"] } | null = null;
+        let earlyJournalFault = false;
         try {
           earlyJournal = await journalHandoffRow(deps.env.DB, lifecycleScope, earlyHeadSha);
         } catch (err) {
+          earlyJournalFault = true;
           const detail = err instanceof Error ? err.message : String(err);
           deps.log.warn(
             earlyFields,
@@ -2123,17 +2117,44 @@ async function processMessage(
             detail,
           });
         }
+        if (earlyReviewed) {
+          const live = await liveHead();
+          // §7.1: an explicit request continues to the checkout so its exact
+          // publication/proof/apply decision runs first. That continuation is
+          // only useful for a publication: a mention may retry one, and a
+          // rerequest continues only when a publication journal is found at
+          // this head. Otherwise the commit is genuinely already reviewed and
+          // the new Check settles skipped without paying for a checkout.
+          // An unreadable journal is NOT "no journal": an explicit rerequest
+          // must continue to the checkout, where the exact lookup runs again
+          // (and a fault there retries) instead of acking the request away.
+          const publicationOwed =
+            isExplicitTrigger(payload) &&
+            (payload.triggered_by === "issue_comment" || earlyJournal !== null || earlyJournalFault);
+          if ((live === null || live === earlyHeadSha) && !publicationOwed) {
+            deps.log.info(earlyFields, earlyDone ? "KV idempotency hit — ack" : "idempotency hit — ack");
+            await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
+            return finish({ kind: "ok" }, "already_reviewed");
+          }
+          if (live !== null && live !== earlyHeadSha) movedHeadSha = live;
+        }
         if (earlyJournal !== null) {
           const live = await liveHead();
           if (live === null || live === earlyHeadSha) {
-            deps.log.info(
-              earlyFields,
-              `publication journal hit (phase ${earlyJournal.phase}, id ${earlyJournal.id}) — handing off to recovery, ack without a second paid review`,
-            );
-            await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists");
-            return finish({ kind: "ok" }, "publication_exists");
+            // §7.1: an explicit mention continues to the checkout-keyed handoff
+            // so its re-arm uses the authoritative head and a real Check; the
+            // same publication still blocks a second paid review there.
+            if (!isExplicitTrigger(payload)) {
+              deps.log.info(
+                earlyFields,
+                `publication journal hit (phase ${earlyJournal.phase}, id ${earlyJournal.id}) — handing off to recovery, ack without a second paid review`,
+              );
+              await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists");
+              return finish({ kind: "ok" }, "publication_exists");
+            }
+          } else {
+            movedHeadSha = live;
           }
-          movedHeadSha = live;
         }
         if (movedHeadSha !== null) {
           const detail = `delivery keyed on ${earlyHeadSha.slice(0, 7)} but the PR head is ${movedHeadSha.slice(0, 7)} — reviewing the live head`;

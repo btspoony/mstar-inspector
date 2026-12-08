@@ -2,17 +2,35 @@ import { RECONCILE_DEFAULTS } from "../../src/contracts/reconcile-settings";
 import { describe, expect, test } from "bun:test";
 import type { MstarReviewFinding, MstarReviewV1 } from "@mstar-harness/engine";
 import {
+  absenceEvidenceIsAuthoritative,
   applyPublishedLifecycle,
+  authorizePublicationRepublish,
   claimPublication,
+  claimPublicationRecovery,
+  clearPublicationActionSuccess,
   countRecheckableFindings,
   hasUnprovenDegradedPublication,
   listPublicationRecovery,
   listResolutionRecovery,
   listSuspendedLifecycleApps,
+  markPublicationAdoptionCandidate,
   markPublicationFailed,
+  markPublicationUnknown,
+  PHASE_PREPARED_DISPATCH_EVIDENCE,
+  PUBLICATION_ABSENCE_MAX_AGE_MS,
+  claimPublicationRepublish,
+  publicationDispatchFact,
+  parkExhaustedPublicationAction,
+  publicationEvidenceOf,
   PUBLICATION_LEASE_MS,
   PUBLICATION_MAX_BYTES,
+  readPublication,
   readPublicationProof,
+  rearmPublicationFromTrigger,
+  refundRepublishAuthorization,
+  settlePublicationDispatch,
+  recordPublicationAbsence,
+  recordPublicationActionOutcome,
   recordPublicationProof,
   releaseUnspentPublicationClaim,
   retryLifecycleWork,
@@ -27,7 +45,9 @@ import {
   type LifecycleRound,
   type LineIntent,
   type Lease,
+  type PublicationAbsenceEvidence,
   type PublicationPayload,
+  type PublicationRecoveryClaim,
   type PublicationProof,
 } from "../../src/store/finding-lifecycle";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
@@ -179,7 +199,7 @@ async function stageClaimProve(db: TestD1, id: string, pay: PublicationPayload, 
   await stagePublication(db, { id, payload: pay, nowMs });
   const lease = await claimPublication(db, id, "consumer", nowMs + 1, "prepared");
   if (lease === null) throw new Error("test setup: claim failed");
-  const recorded = await recordPublicationProof(db, id, lease, proof(id, pay, nowMs + 2));
+  const recorded = await recordPublicationProof(db, id, lease, proof(id, pay, nowMs + 2), { atMs: nowMs + 2 });
   if (!recorded) throw new Error("test setup: proof recording failed");
   return lease;
 }
@@ -187,9 +207,16 @@ async function stageClaimProve(db: TestD1, id: string, pay: PublicationPayload, 
 function publicationRow(db: TestD1, id: string): {
   phase: string; recovery_state: string; attempts: number; holder: string | null;
   lease_epoch: number; proof_json: string | null; applied_ms: number | null; confirmed_ms: number | null;
-  lease_until_ms: number | null; next_attempt_ms: number | null;
+  lease_until_ms: number | null; next_attempt_ms: number | null; last_error: string | null;
+  publication_evidence: string | null; recovery_action: string; action_generation: number;
+  action_reason: string | null; action_success: string | null; dispatch_state: string; trigger_attempts: number;
+  trigger_max_attempts: number | null; trigger_action_armed: number; trigger_current_id: string | null;
+  trigger_last_started_ms: number | null; trigger_next_ms: number | null;
+  action_evidence_digest: string | null; action_evidence_ms: number | null;
+  dispatch_evidence_json: string | null;
+  send_authorized_ms: number | null; adoption_candidate_ms: number | null;
 } {
-  return db.raw.prepare("SELECT phase, recovery_state, attempts, holder, lease_epoch, proof_json, applied_ms, confirmed_ms, lease_until_ms, next_attempt_ms FROM review_publications WHERE id = ?").get(id) as never;
+  return db.raw.prepare("SELECT phase, recovery_state, attempts, holder, lease_epoch, proof_json, applied_ms, confirmed_ms, lease_until_ms, next_attempt_ms, last_error, publication_evidence, recovery_action, action_generation, action_reason, action_success, send_authorized_ms, adoption_candidate_ms, dispatch_state, dispatch_evidence_json, action_evidence_digest, action_evidence_ms, trigger_attempts, trigger_max_attempts, trigger_action_armed, trigger_current_id, trigger_last_started_ms, trigger_next_ms FROM review_publications WHERE id = ?").get(id) as never;
 }
 
 describe("stagePublication (spec §7.7 staging)", () => {
@@ -490,7 +517,7 @@ describe("claimPublication / recordPublicationProof (spec §7.7 step 8)", () => 
     expect(await releaseUnspentPublicationClaim(db, "pub-1", { ...lease, epoch: lease.epoch + 5 }, 3000)).toBe(false);
     expect(publicationRow(db, "pub-1").phase).toBe("sending");
 
-    expect(await recordPublicationProof(db, "pub-1", lease, proof("pub-1", payload(), 3000))).toBe(true);
+    expect(await recordPublicationProof(db, "pub-1", lease, proof("pub-1", payload(), 3000), { atMs: 3000 })).toBe(true);
     expect(await releaseUnspentPublicationClaim(db, "pub-1", lease, 4000)).toBe(false);
     expect(publicationRow(db, "pub-1").phase).toBe("confirmed");
   });
@@ -509,9 +536,64 @@ describe("claimPublication / recordPublicationProof (spec §7.7 step 8)", () => 
     expect(publicationRow(db, "pub-1").phase).toBe("sending");
     expect(publicationRow(db, "pub-1").proof_json).toBeNull();
 
-    expect(await recordPublicationProof(db, "pub-1", lease, p)).toBe(true);
+    expect(await recordPublicationProof(db, "pub-1", lease, p, { atMs: 3000 })).toBe(true);
     expect(publicationRow(db, "pub-1").phase).toBe("confirmed");
     expect(publicationRow(db, "pub-1").confirmed_ms).toBe(3000);
+  });
+
+  test("proof recording refuses once the lease window has closed, writing zero rows", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const lease =
+      (await claimPublication(db, "pub-1", "consumer", 2000, "prepared")) ?? (() => { throw new Error("setup"); })();
+    // The confirmation clock is past the 120s window: no new claimant took the
+    // row, but this holder's right is gone. A candidate recorded before the
+    // window closed must not persist proof after it.
+    const late = lease.untilMs + 1;
+    expect(await recordPublicationProof(db, "pub-1", lease, proof("pub-1", payload(), late), { atMs: late })).toBe(false);
+    expect(publicationRow(db, "pub-1").phase).toBe("sending");
+    expect(publicationRow(db, "pub-1").proof_json).toBeNull();
+  });
+
+  test("a lease expiring inside the current second is refused (SUB-SECOND boundary)", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const lease =
+      (await claimPublication(db, "pub-1", "consumer", 2000, "prepared")) ?? (() => { throw new Error("setup"); })();
+
+    // Pin the lease to a moment inside the CURRENT second. strftime('%s')
+    // truncates to that second's start, so a naive comparison would treat this
+    // as still-live; the conservative predicate must refuse it.
+    const secondStartMs = Math.floor(Date.now() / 1000) * 1000;
+    const expiresInSecondMs = secondStartMs + 900;
+    db.raw
+      .prepare(`UPDATE review_publications SET lease_until_ms = ? WHERE id = 'pub-1'`)
+      .run(expiresInSecondMs);
+
+    // No `atMs`: the database clock branch decides, exactly as production does.
+    expect(
+      await recordPublicationProof(db, "pub-1", { ...lease, untilMs: expiresInSecondMs }, proof("pub-1", payload(), Date.now())),
+    ).toBe(false);
+    expect(publicationRow(db, "pub-1").proof_json).toBeNull();
+    expect(publicationRow(db, "pub-1").phase).toBe("sending");
+  });
+
+  test("the liveness clock is read when the write runs, not when the proof was built", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const lease =
+      (await claimPublication(db, "pub-1", "consumer", 2000, "prepared")) ?? (() => { throw new Error("setup"); })();
+
+    // `confirmedMs` says the proof is old and would have been inside the
+    // window; that value is EVIDENCE, never the liveness authority.
+    const insideWindow = proof("pub-1", payload(), lease.untilMs - 1);
+    let clock = lease.untilMs + 1; // the write queues across the expiry
+    expect(await recordPublicationProof(db, "pub-1", lease, insideWindow, { atMs: () => clock })).toBe(false);
+    expect(publicationRow(db, "pub-1").proof_json).toBeNull();
+
+    clock = lease.untilMs - 1;
+    expect(await recordPublicationProof(db, "pub-1", lease, insideWindow, { atMs: () => clock })).toBe(true);
+    expect(publicationRow(db, "pub-1").phase).toBe("confirmed");
   });
 
   test("readPublicationProof reads by exact scope/SHA, preferring review and the requested id", async () => {
@@ -614,7 +696,7 @@ describe("applyPublishedLifecycle (spec §7.2 state machine + §7.7 step 9)", ()
     const reviews = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
     expect(reviews.n).toBe(0);
 
-    await recordPublicationProof(db, "pub-1", lease, proof("pub-1", pay, 2500));
+    await recordPublicationProof(db, "pub-1", lease, proof("pub-1", pay, 2500), { atMs: 2500 });
 
     expect(await applyPublishedLifecycle(db, "pub-1", { holder: "other", epoch: lease.epoch, untilMs: lease.untilMs }, 3000)).toBe(false);
     expect(await applyPublishedLifecycle(db, "pub-1", { holder: "consumer", epoch: lease.epoch + 1, untilMs: lease.untilMs }, 3000)).toBe(false);
@@ -1324,15 +1406,30 @@ describe("retryLifecycleWork (spec §7.11.1 operator retry)", () => {
     expect(await retryLifecycleWork(db, { scope: SCOPE, publicationId: "pub-1", associationId: "a-1", nowMs: 2000 })).toBe(false);
   });
 
-  test("publication retry resets bookkeeping on a free lease and retains payload/proof/phase/epoch", async () => {
+  test("publication retry reactivates a parked action and retains payload/proof/phase", async () => {
     const db = createSeededTestD1();
     const pay = payload({ lifecycle: lifecycleRound({ seen: [seenEntry("row-1", "f-1")] }) });
     const lease = await stageClaimProve(db, "pub-1", pay, 1000);
 
-    expect(await retryLifecycleWork(db, { scope: SCOPE, publicationId: "pub-1", nowMs: 2000 })).toBe(false);
+    // A live lease is never reset by an operator retry.
+    expect(
+      await retryLifecycleWork(db, {
+        scope: SCOPE,
+        publicationId: "pub-1",
+        nowMs: 2000,
+        operator: { actor: "ops@acme", reason: "manual retry" },
+      }),
+    ).toBe(false);
 
     const before = publicationRow(db, "pub-1");
-    expect(await retryLifecycleWork(db, { scope: SCOPE, publicationId: "pub-1", nowMs: lease.untilMs + 1 })).toBe(true);
+    expect(
+      await retryLifecycleWork(db, {
+        scope: SCOPE,
+        publicationId: "pub-1",
+        nowMs: lease.untilMs + 1,
+        operator: { actor: "ops@acme", reason: "manual retry" },
+      }),
+    ).toBe(true);
     const after = publicationRow(db, "pub-1");
     expect(after.attempts).toBe(0);
     expect(after.recovery_state).toBe("pending");
@@ -1340,6 +1437,101 @@ describe("retryLifecycleWork (spec §7.11.1 operator retry)", () => {
     expect(after.proof_json).not.toBeNull();
     expect(after.lease_epoch).toBe(before.lease_epoch);
     expect(after.applied_ms).toBeNull();
+    // The retry is fenced by a new action generation and carries its reason.
+    expect(after.action_generation).toBe(before.action_generation + 1);
+    expect(after.action_reason).toBe("manual retry");
+    expect(triggerAudit(db, "pub-1")).toMatchObject([
+      { actor: "ops@acme", prior_action: "idle", outcome: "armed", reason: "manual retry" },
+    ]);
+  });
+
+  test("operator retry without an actor and reason is refused", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked',
+                action_reason = 'legacy-exhausted', attempts = 5
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    expect(await retryLifecycleWork(db, { scope: SCOPE, publicationId: "pub-1", nowMs: 2000 })).toBe(false);
+    expect(
+      await retryLifecycleWork(db, {
+        scope: SCOPE,
+        publicationId: "pub-1",
+        nowMs: 2000,
+        operator: { actor: "  ", reason: "manual retry" },
+      }),
+    ).toBe(false);
+    expect(publicationRow(db, "pub-1").recovery_action).toBe("blocked");
+    expect(triggerAudit(db, "pub-1")).toEqual([]);
+  });
+
+  test("operator retry reactivates a blocked row into discovery and the recovery claim takes it", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    // The migrated legacy row: exhausted, parked, with a spent trigger cycle.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked',
+                action_reason = 'legacy-exhausted', attempts = 5,
+                trigger_action_armed = 1, trigger_max_attempts = 2, trigger_attempts = 2
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    expect(
+      await retryLifecycleWork(db, {
+        scope: SCOPE,
+        publicationId: "pub-1",
+        nowMs: 2000,
+        operator: { actor: "ops@acme", reason: "replay the parked publication" },
+      }),
+    ).toBe(true);
+
+    const row = publicationRow(db, "pub-1");
+    expect(row).toMatchObject({
+      recovery_state: "pending",
+      recovery_action: "discovering",
+      attempts: 0,
+      trigger_action_armed: 0,
+    });
+    expect(triggerAudit(db, "pub-1")).toMatchObject([
+      {
+        actor: "ops@acme",
+        prior_recovery_state: "local-error",
+        prior_action: "blocked",
+        prior_reason: "legacy-exhausted",
+        outcome: "armed",
+        reason: "replay the parked publication",
+      },
+    ]);
+
+    // The restored row is what the M8 selector and claim actually resume.
+    expect((await listPublicationRecovery(db, 3000, 10, 5)).map((candidate) => candidate.id)).toEqual(["pub-1"]);
+    const claim = await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 3000 });
+    expect(claim).toMatchObject({ action: { state: "discovering" } });
+  });
+
+  test("operator retry refuses terminal phases", async () => {
+    for (const phase of ["failed", "applied", "superseded"] as const) {
+      const db = createSeededTestD1();
+      await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+      db.raw.prepare(`UPDATE review_publications SET phase = ?, recovery_state = 'pending' WHERE id = 'pub-1'`).run(phase);
+      expect(
+        await retryLifecycleWork(db, {
+          scope: SCOPE,
+          publicationId: "pub-1",
+          nowMs: 2000,
+          operator: { actor: "ops@acme", reason: "manual retry" },
+        }),
+      ).toBe(false);
+      expect(triggerAudit(db, "pub-1")).toEqual([]);
+    }
   });
 
   test("association retry resets queue state but never resurrects needs-recheck/abandoned rows", async () => {
@@ -1464,7 +1656,8 @@ describe("definitive pre-send failure is a durable phase (spec §7.7, P67-QC-010
     expect(row.recovery_state).toBe("pending");
 
     const selected = await listPublicationRecovery(db, 10_000, 10, RECONCILE_DEFAULTS.lifecycleMaxAttempts);
-    expect(selected.map((r) => r.phase)).toEqual(["failed"]);
+    // A terminal phase is never primary-batch work, even with recovery_state reset.
+    expect(selected).toEqual([]);
   });
 
   test("a post-attempt unknown is NOT marked failed — the two states stay distinct", async () => {
@@ -1472,16 +1665,22 @@ describe("definitive pre-send failure is a durable phase (spec §7.7, P67-QC-010
     await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1_000 });
     const lease = await claimPublication(db, "pub-1", "holder", 2_000, "prepared");
     if (lease === null) throw new Error("setup: claim failed");
-    const confirmed = await recordPublicationProof(db, "pub-1", lease, {
-      publicationId: "pub-1",
-      scope: SCOPE,
-      headSha: SHA,
-      kind: "review",
-      round: 1,
-      commentId: 5,
-      bodySha256: payload().bodySha256,
-      confirmedMs: 3_000,
-    });
+    const confirmed = await recordPublicationProof(
+      db,
+      "pub-1",
+      lease,
+      {
+        publicationId: "pub-1",
+        scope: SCOPE,
+        headSha: SHA,
+        kind: "review",
+        round: 1,
+        commentId: 5,
+        bodySha256: payload().bodySha256,
+        confirmedMs: 3_000,
+      },
+      { atMs: 3_000 },
+    );
     expect(confirmed).toBe(true);
     const stale = { holder: "holder", epoch: lease.epoch, untilMs: 0 };
     expect(await markPublicationFailed(db, "pub-1", stale, "late", 4_000)).toBe(false);
@@ -2097,5 +2296,1191 @@ describe("review_threads lookups (EXPLAIN QUERY PLAN)", () => {
     expect(byPublication).toBeDefined();
     expect(plan(db, byFinding!)).toMatch(/SEARCH review_threads USING INDEX idx_thread_live_finding/);
     expect(plan(db, byPublication!)).toMatch(/SEARCH review_threads USING (COVERING )?INDEX idx_thread_publication/);
+  });
+});
+
+function absenceEvidence(overrides: Partial<PublicationAbsenceEvidence> = {}): PublicationAbsenceEvidence {
+  return {
+    publicationId: "pub-1",
+    scope: SCOPE,
+    headSha: SHA,
+    kind: "review",
+    round: 1,
+    targetCommentId: null,
+    bodySha256: "b".repeat(64),
+    observationId: "obs-1",
+    observedMs: 2500,
+    claimEpoch: 1,
+    actionGeneration: 1,
+    appId: APP_ID,
+    provenance: "rest:performed_via_github_app",
+    dispatch: { state: "completed", evidence: "502 completed exchange" },
+    coverage: { pages: 2, complete: true, finalCount: 12, stable: true },
+    targetObservation: "absent",
+    targetBodySha256: null,
+    candidates: { exact: 0, samePublicationId: 0, sameTarget: 0, newerRound: 0, foreignApp: 0 },
+    evidenceDigest: "d".repeat(64),
+    ...overrides,
+  };
+}
+
+function boundEvidence(
+  claim: PublicationRecoveryClaim,
+  overrides: Partial<PublicationAbsenceEvidence> = {},
+): PublicationAbsenceEvidence {
+  return absenceEvidence({
+    claimEpoch: claim.lease.epoch,
+    actionGeneration: claim.action.generation,
+    observedMs: 4500,
+    ...overrides,
+  });
+}
+
+function triggerAudit(db: TestD1, publicationId: string): Array<Record<string, unknown>> {
+  return db.raw
+    .prepare("SELECT * FROM review_publication_trigger_actions WHERE publication_id = ? ORDER BY created_ms, id")
+    .all(publicationId) as Array<Record<string, unknown>>;
+}
+
+/** A publication whose first send may have landed: `phase='unknown'`. */
+async function uncertainPublication(db: TestD1): Promise<void> {
+  await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+  const send = (await claimPublication(db, "pub-1", "consumer", 2000, "prepared"))!;
+  if (!(await markPublicationUnknown(db, "pub-1", send, 60_000, "timeout", 3000))) {
+    throw new Error("test setup: uncertain transition failed");
+  }
+  // The sender recorded a COMPLETED exchange (a 502, say): quiescent, which is
+  // the durable precondition an absence certificate must match (§3.2).
+  db.raw
+    .prepare(`UPDATE review_publications SET dispatch_state = 'completed', dispatch_evidence_json = ? WHERE id = 'pub-1'`)
+    .run("502 completed exchange");
+}
+
+function armCompetitorBeforeBatch(db: TestD1, competitor: () => Promise<void>): D1Like {
+  return {
+    prepare: (query: string) => db.prepare(query),
+    async batch(statements) {
+      await competitor();
+      return db.batch(statements);
+    },
+  };
+}
+
+describe("publication evidence and recovery action fences (recovery architecture §4, §9)", () => {
+  test("evidence is never inferred from phase, local-error or an empty read", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const row = (await readPublication(db, "pub-1"))!;
+    expect(row.phase).toBe("unknown");
+    expect(row.evidence).toBe("unconfirmable");
+    expect(row.action).toBe("idle");
+
+    // A prepared row PROVES zero dispatch (only a claim moves it to sending);
+    // any other phase without a recorded fact proves nothing.
+    expect(publicationDispatchFact({ phase: "prepared", dispatchState: "unknown", dispatchEvidence: null })).toEqual({
+      state: "zero-dispatch",
+      evidence: PHASE_PREPARED_DISPATCH_EVIDENCE,
+    });
+    expect(publicationDispatchFact({ phase: "sending", dispatchState: "unknown", dispatchEvidence: null })).toBeNull();
+    expect(publicationDispatchFact({ phase: "unknown", dispatchState: "possibly-sent", dispatchEvidence: "lost" })).toBeNull();
+
+    expect(publicationEvidenceOf({ proof_json: null, publication_evidence: null })).toBe("unconfirmable");
+    expect(publicationEvidenceOf({ proof_json: '{"commentId":1}', publication_evidence: "confirmed-absent" })).toBe("published");
+    expect(publicationEvidenceOf({ proof_json: null, publication_evidence: "confirmed-absent" })).toBe("confirmed-absent");
+  });
+
+  test("only a complete, quiescent, zero-candidate observation is authoritative absence", () => {
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence())).toBe(true);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ coverage: { pages: 1, complete: false, finalCount: 12, stable: true } }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ coverage: { pages: 2, complete: true, finalCount: 12, stable: false } }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ dispatch: { state: "possibly-sent", evidence: "lease expired" } }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ dispatch: { state: "unknown", evidence: "" } }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ appId: "" }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ claimEpoch: 0 }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ actionGeneration: 0 }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ observedMs: 0 }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ targetObservation: "inaccessible" }))).toBe(false);
+    expect(
+      absenceEvidenceIsAuthoritative(
+        absenceEvidence({ candidates: { exact: 1, samePublicationId: 0, sameTarget: 0, newerRound: 0, foreignApp: 0 } }),
+      ),
+    ).toBe(false);
+    expect(
+      absenceEvidenceIsAuthoritative(
+        absenceEvidence({ candidates: { exact: 0, samePublicationId: 0, sameTarget: 0, newerRound: 1, foreignApp: 0 } }),
+      ),
+    ).toBe(false);
+  });
+
+  test("a recovery claim fenced on a stale action generation resumes nothing", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const first = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-a", nowMs: 2000 }))!;
+    const freeAt = first.lease.untilMs + 1;
+
+    // The selector's generation is the fence: a stale selector never resumes.
+    expect(
+      await claimPublicationRecovery(db, {
+        publicationId: "pub-1",
+        holder: "recovery-stale",
+        nowMs: freeAt,
+        expectedActionEpoch: first.action.generation - 1,
+      }),
+    ).toBeNull();
+    expect(
+      await claimPublicationRecovery(db, {
+        publicationId: "pub-1",
+        holder: "recovery-current",
+        nowMs: freeAt,
+        expectedActionEpoch: first.action.generation,
+      }),
+    ).not.toBeNull();
+  });
+
+  test("recovery claim is one fenced row write: contention blocks, expiry re-claims a new generation", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+
+    const first = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-a", nowMs: 2000 }))!;
+    expect(first).toEqual({
+      lease: { holder: "recovery-a", epoch: 1, untilMs: 2000 + PUBLICATION_LEASE_MS },
+      action: { state: "discovering", generation: 1 },
+    });
+    expect(await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-b", nowMs: 3000 })).toBeNull();
+
+    // The ordinary first-send path refuses a recovery-owned prepared row.
+    expect(await claimPublication(db, "pub-1", "consumer", 3000, "prepared")).toBeNull();
+    expect(publicationRow(db, "pub-1").phase).toBe("prepared");
+
+    const second = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1",
+      holder: "recovery-b",
+      nowMs: 2000 + PUBLICATION_LEASE_MS + 1,
+    }))!;
+    expect(second.lease).toEqual({ holder: "recovery-b", epoch: 2, untilMs: 2000 + 2 * PUBLICATION_LEASE_MS + 1 });
+    expect(second.action).toEqual({ state: "discovering", generation: 2 });
+    expect(publicationRow(db, "pub-1").attempts).toBe(2);
+
+    expect(
+      await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-c", expectedActionEpoch: 1, nowMs: 300_000 }),
+    ).toBeNull();
+  });
+
+  test("absence certification requires the claim fences and the exact row identity", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { publicationId: "pub-other" }), 4500)).toBe(false);
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { scope: { ...SCOPE, owner: "other" } }), 4500)).toBe(false);
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { bodySha256: "c".repeat(64) }), 4500)).toBe(false);
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { round: 2 }), 4500)).toBe(false);
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { claimEpoch: 1 }), 4500)).toBe(false);
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { actionGeneration: 7 }), 4500)).toBe(false);
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { observedMs: 5000 }), 4500)).toBe(false);
+    expect(
+      await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { dispatch: { state: "possibly-sent", evidence: "lost" } }), 4500),
+    ).toBe(false);
+    expect(publicationRow(db, "pub-1").recovery_action).toBe("discovering");
+
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "unknown",
+      recovery_action: "ready-to-send",
+      publication_evidence: "confirmed-absent",
+      dispatch_state: "completed",
+    });
+  });
+
+  test("republish authority keeps the possibly-sent phase and is the only send grant", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(await authorizePublicationRepublish(db, "pub-1", claim.lease, "d".repeat(64), 4500)).toBeNull();
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    expect(await authorizePublicationRepublish(db, "pub-1", claim.lease, "e".repeat(64), 5000)).toBeNull();
+    expect(await authorizePublicationRepublish(db, "pub-1", { ...claim.lease, epoch: claim.lease.epoch + 1 }, "d".repeat(64), 5000)).toBeNull();
+    expect(publicationRow(db, "pub-1").recovery_action).toBe("ready-to-send");
+
+    const authorized = await authorizePublicationRepublish(db, "pub-1", claim.lease, "d".repeat(64), 5000);
+    expect(authorized).toEqual(claim.lease);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "unknown",
+      recovery_action: "sending",
+      action_success: "republished",
+      publication_evidence: "unconfirmable",
+    });
+    expect(await authorizePublicationRepublish(db, "pub-1", claim.lease, "d".repeat(64), 6000)).toBeNull();
+    expect(await claimPublication(db, "pub-1", "consumer", 6000, "prepared")).toBeNull();
+  });
+
+  test("a replaced epoch cannot record or authorize from its stale certificate", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const stale = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-a", nowMs: 4000 }))!;
+    const current = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1",
+      holder: "recovery-b",
+      nowMs: 4000 + PUBLICATION_LEASE_MS + 1,
+    }))!;
+
+    expect(await recordPublicationAbsence(db, "pub-1", stale.lease, boundEvidence(stale, { observedMs: 130_000 }), 130_000)).toBe(false);
+    expect(await recordPublicationAbsence(db, "pub-1", current.lease, boundEvidence(stale, { observedMs: 130_000 }), 130_000)).toBe(false);
+    expect(
+      await recordPublicationAbsence(db, "pub-1", current.lease, boundEvidence(current, { observedMs: 130_000 }), 130_000),
+    ).toBe(true);
+    expect(await authorizePublicationRepublish(db, "pub-1", stale.lease, "d".repeat(64), 131_000)).toBeNull();
+    expect(await authorizePublicationRepublish(db, "pub-1", current.lease, "d".repeat(64), 131_000)).toEqual(current.lease);
+  });
+
+  test("a prepared recovery row leaves the first-send phase before any authorization", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 2000 }))!;
+    expect(
+      await recordPublicationAbsence(
+        db, "pub-1", claim.lease,
+        boundEvidence(claim, {
+          observedMs: 2200,
+          dispatch: { state: "zero-dispatch", evidence: PHASE_PREPARED_DISPATCH_EVIDENCE },
+        }),
+        2500,
+      ),
+    ).toBe(true);
+    // QC1-04/QC3-06: the certificate itself leaves `prepared`, so a writer that
+    // predates the action column cannot first-send this row after a rollback.
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "unknown", recovery_action: "ready-to-send", dispatch_state: "zero-dispatch",
+    });
+
+    expect(await authorizePublicationRepublish(db, "pub-1", claim.lease, "d".repeat(64), 3000)).toEqual(claim.lease);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_action: "sending", action_success: "republished",
+    });
+    expect(await claimPublication(db, "pub-1", "consumer", 4000, "prepared")).toBeNull();
+    // A lapsed authorization is never a plain send either: only the recovery
+    // lane may take it, and it always becomes a fresh discovery (§4.2/§5).
+    expect(await claimPublication(db, "pub-1", "consumer", claim.lease.untilMs + 1, "sending")).toBeNull();
+    expect(
+      await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-2", nowMs: claim.lease.untilMs + 1 }),
+    ).toMatchObject({ action: { state: "discovering" } });
+  });
+
+  test("a republish authorization is not resumable by the first-send path and lapses into discovery", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    expect(await authorizePublicationRepublish(db, "pub-1", claim.lease, "d".repeat(64), 5000)).toEqual(claim.lease);
+    expect(publicationRow(db, "pub-1")).toMatchObject({ phase: "unknown", recovery_action: "sending" });
+
+    expect(await claimPublication(db, "pub-1", "consumer", 6000, "prepared")).toBeNull();
+    expect(await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-2", nowMs: 6000 })).toBeNull();
+
+    const reclaimed = await claimPublicationRecovery(db, {
+      publicationId: "pub-1", holder: "recovery-2", nowMs: claim.lease.untilMs + 1,
+    });
+    expect(reclaimed?.action).toEqual({ state: "discovering", generation: claim.action.generation + 1 });
+    expect(await claimPublication(db, "pub-1", "consumer", claim.lease.untilMs + 2, "prepared")).toBeNull();
+  });
+
+  test("absence and outcome transitions refuse an expired lease", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(
+      await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim, { observedMs: 4500 }), claim.lease.untilMs + 1),
+    ).toBe(false);
+    expect(await recordPublicationActionOutcome(db, "pub-1", claim.lease, "blocked", "expired", claim.lease.untilMs + 1)).toBe(false);
+    expect(publicationRow(db, "pub-1")).toMatchObject({ recovery_action: "discovering", recovery_state: "pending" });
+  });
+
+  test("a blocked outcome parks and releases; a proven outcome hands apply the lease", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const lease = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 2000 }))!.lease;
+
+    expect(await recordPublicationActionOutcome(db, "pub-1", lease, "adopted", "no proof yet", 3000)).toBe(false);
+    expect(await recordPublicationActionOutcome(db, "pub-1", { ...lease, holder: "other" }, "blocked", "stale", 3000)).toBe(false);
+    expect(await recordPublicationActionOutcome(db, "pub-1", lease, "blocked", "ambiguous evidence", 3000)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "prepared", recovery_state: "local-error", recovery_action: "blocked",
+      action_reason: "ambiguous evidence", action_success: null, trigger_action_armed: 0,
+      holder: null, lease_until_ms: null,
+    });
+    expect(await recordPublicationActionOutcome(db, "pub-1", lease, "blocked", "replayed", 4000)).toBe(false);
+
+    await stagePublication(db, { id: "pub-2", payload: payload({ headSha: SHA2 }), nowMs: 1000 });
+    const adoptedLease = (await claimPublicationRecovery(db, { publicationId: "pub-2", holder: "recovery", nowMs: 2000 }))!.lease;
+    expect(await recordPublicationProof(db, "pub-2", adoptedLease, proof("pub-2", payload({ headSha: SHA2 }), 3000), { atMs: 3000 })).toBe(true);
+    expect(await recordPublicationActionOutcome(db, "pub-2", adoptedLease, "adopted", "exact remote publication", 3500)).toBe(true);
+    expect(publicationRow(db, "pub-2")).toMatchObject({
+      phase: "confirmed", recovery_action: "applying", action_success: "adopted",
+      action_reason: "exact remote publication", holder: "recovery",
+    });
+    expect(publicationRow(db, "pub-2").lease_until_ms).not.toBeNull();
+
+    expect(await applyPublishedLifecycle(db, "pub-2", adoptedLease, 4000)).toBe(true);
+    expect(publicationRow(db, "pub-2")).toMatchObject({
+      phase: "applied", recovery_action: "adopted", recovery_state: "done", holder: null,
+    });
+    expect(await recordPublicationActionOutcome(db, "pub-2", adoptedLease, "republished", "terminal replay", 5000)).toBe(false);
+  });
+
+  test("a pre-proof adoption candidate survives a crash and lands at apply", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", claim.lease, 4500)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "unknown", recovery_action: "discovering", action_success: null, proof_json: null,
+      adoption_candidate_ms: 4500,
+    });
+
+    // Crash right after proof: no action-outcome call happens.
+    expect(await recordPublicationProof(db, "pub-1", claim.lease, proof("pub-1", payload(), 4600), { atMs: 4600 })).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({ phase: "confirmed", recovery_action: "discovering" });
+
+    // The apply lane claims the confirmed row after the recovery lease lapses.
+    const applyLease = (await claimPublication(db, "pub-1", "apply", claim.lease.untilMs + 1, "confirmed"))!;
+    expect(await applyPublishedLifecycle(db, "pub-1", applyLease, claim.lease.untilMs + 2)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "applied", recovery_action: "adopted", recovery_state: "done", trigger_action_armed: 0,
+    });
+  });
+
+  test("an adoption candidate survives a crash re-claim beside the send outcome", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const first = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", first.lease, 4500)).toBe(true);
+
+    // Crash before proof: the claim lapses, and a new claim must keep the candidate.
+    const second = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1", holder: "recovery-2", nowMs: first.lease.untilMs + 1,
+    }))!;
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_action: "discovering", action_success: null, adoption_candidate_ms: 4500,
+    });
+
+    // The pre-send authorization and its pending outcome are NOT overwritten:
+    // the candidate is a second, independent fact (the apply lane prefers it).
+    db.raw
+      .prepare("UPDATE review_publications SET action_success = 'republished', send_authorized_ms = 4000 WHERE id = 'pub-1'")
+      .run();
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", second.lease, second.lease.untilMs - 1)).toBe(true);
+    const after = publicationRow(db, "pub-1");
+    expect(after).toMatchObject({
+      action_success: "republished",
+      send_authorized_ms: 4000,
+      adoption_candidate_ms: second.lease.untilMs - 1,
+    });
+
+    // Idempotent re-validation under the same claim.
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", second.lease, second.lease.untilMs - 1)).toBe(true);
+    expect(publicationRow(db, "pub-1").adoption_candidate_ms).toBe(second.lease.untilMs - 1);
+  });
+
+  test("an authorized create keeps its claim after a candidate write and a failed proof (A3)", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const discovery = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", discovery.lease, boundEvidence(discovery), 4500)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const sender = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 5000 }))!;
+    expect(await authorizePublicationRepublish(db, "pub-1", sender, "d".repeat(64), 5500)).toEqual(sender);
+
+    // After the send, discovery claims the row again (action -> discovering)
+    // and finds the comment the create left behind; the proof write then fails
+    // (its own lease window closed).
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const rediscovery = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1", holder: "recovery-next", nowMs: sender.untilMs + 1,
+    }))!;
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", rediscovery.lease, 5600)).toBe(true);
+    expect(
+      await recordPublicationProof(db, "pub-1", rediscovery.lease, proof("pub-1", payload(), 5700), {
+        atMs: rediscovery.lease.untilMs + 1,
+      }),
+    ).toBe(false);
+
+    const row = publicationRow(db, "pub-1");
+    expect(row).toMatchObject({
+      action_success: "republished",
+      send_authorized_ms: 5500,
+      adoption_candidate_ms: 5600,
+      proof_json: null,
+    });
+    // The next discovery claim still sees the authorized create.
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const next = await claimPublicationRecovery(db, {
+      publicationId: "pub-1", holder: "recovery-later", nowMs: rediscovery.lease.untilMs + 1,
+    });
+    expect(next).not.toBeNull();
+    expect(await readPublication(db, "pub-1")).toMatchObject({ sendAuthorizedMs: 5500, adoptionCandidateMs: 5600 });
+  });
+
+  test("an exhausted trigger cycle left by a crash is parked by a trigger and refuses", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'pending', recovery_action = 'discovering',
+                trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2,
+                trigger_current_id = 'old', attempts = 5
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-crash", actor: "user",
+        nowMs: 3000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "refused", reason: "trigger-budget" });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked", action_reason: "trigger-budget",
+      trigger_action_armed: 0,
+    });
+    const audit = triggerAudit(db, "pub-1");
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ outcome: "refused", reason: "trigger-budget" });
+  });
+
+  test("a republish candidate can be fenced clear on a definite non-send", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    expect(await authorizePublicationRepublish(db, "pub-1", claim.lease, "d".repeat(64), 5000)).toEqual(claim.lease);
+    expect(publicationRow(db, "pub-1").action_success).toBe("republished");
+
+    expect(await clearPublicationActionSuccess(db, "pub-1", claim.lease, "zero-dispatch refusal", 5500)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({ recovery_action: "sending", action_success: null });
+    expect(await clearPublicationActionSuccess(db, "pub-1", claim.lease, "replayed", 6000)).toBe(false);
+  });
+
+  test("a parked row inside its trigger cooldown defers visibly", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked', trigger_next_ms = 65000
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    const deferred = await rearmPublicationFromTrigger(db, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-1", actor: "user-1",
+      nowMs: 5000, maxAttempts: 2, cooldownMs: 60_000,
+    });
+    expect(deferred).toEqual({ kind: "deferred", nextMs: 65_000, reason: "cooldown" });
+    expect(triggerAudit(db, "pub-1")[0]).toMatchObject({ outcome: "deferred", reason: "cooldown", next_ms: 65_000 });
+  });
+
+  test("user trigger re-arms a blocked row without erasing automatic history", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked', publication_evidence = 'unconfirmable',
+                attempts = 4, last_error = 'auto cap', action_reason = 'ambiguous evidence'
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    const armed = await rearmPublicationFromTrigger(db, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-1", actor: "user-1",
+      nowMs: 5000, maxAttempts: 2, cooldownMs: 60_000,
+    });
+    expect(armed).toEqual({ kind: "armed", generation: 1 });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "pending", recovery_action: "discovering", attempts: 4, last_error: "auto cap",
+      publication_evidence: "unconfirmable", action_generation: 1, action_reason: "ambiguous evidence",
+      trigger_attempts: 0, trigger_max_attempts: 2, trigger_action_armed: 1, trigger_current_id: "trigger-1",
+      trigger_last_started_ms: 5000, trigger_next_ms: 65_000,
+    });
+    expect(triggerAudit(db, "pub-1")).toHaveLength(1);
+    expect(triggerAudit(db, "pub-1")[0]).toMatchObject({
+      trigger_id: "trigger-1", actor: "user-1", prior_evidence: "unconfirmable",
+      prior_recovery_state: "local-error", prior_action: "blocked",
+      prior_reason: "ambiguous evidence", action_generation: 1, outcome: "armed", created_ms: 5000,
+    });
+
+    // Active ownership outranks the cooldown: the second mention joins the
+    // admitted cycle instead of being told to wait (§8.3).
+    const second = await rearmPublicationFromTrigger(db, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-2", actor: "user-2",
+      nowMs: 6000, maxAttempts: 2, cooldownMs: 60_000,
+    });
+    expect(second).toEqual({ kind: "coalesced", action: "discovering", generation: 1 });
+    expect(publicationRow(db, "pub-1").trigger_attempts).toBe(0);
+
+
+    const coalesced = await rearmPublicationFromTrigger(db, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-3", actor: "user-3",
+      nowMs: 70_000, maxAttempts: 2, cooldownMs: 60_000,
+    });
+    expect(coalesced.kind).toBe("coalesced");
+    expect(publicationRow(db, "pub-1").trigger_attempts).toBe(0);
+
+    // A redelivered trigger replays its original outcome, not a new decision.
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-1", actor: "user-1",
+        nowMs: 80_000, maxAttempts: 2, cooldownMs: 60_000,
+      }),
+    ).toEqual({ kind: "armed", generation: 1 });
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-2", actor: "user-2",
+        nowMs: 80_000, maxAttempts: 2, cooldownMs: 60_000,
+      }),
+    ).toEqual({ kind: "coalesced", action: "discovering", generation: 1 });
+    expect(publicationRow(db, "pub-1").trigger_attempts).toBe(0);
+    expect(triggerAudit(db, "pub-1")).toHaveLength(3);
+  });
+
+  test("a losing trigger competitor cannot forge an armed audit", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked', attempts = 2
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    const racing = armCompetitorBeforeBatch(db, async () => {
+      const winner = await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-a", actor: "winner",
+        nowMs: 5000, maxAttempts: 3, cooldownMs: 0,
+      });
+      expect(winner).toEqual({ kind: "armed", generation: 1 });
+    });
+    const loser = await rearmPublicationFromTrigger(racing, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-b", actor: "loser",
+      nowMs: 5000, maxAttempts: 3, cooldownMs: 0,
+    });
+
+    expect(loser.kind).toBe("coalesced");
+    const audit = triggerAudit(db, "pub-1");
+    expect(audit).toHaveLength(2);
+    expect(audit.find((row) => row.trigger_id === "trigger-a")).toMatchObject({ outcome: "armed" });
+    expect(audit.find((row) => row.trigger_id === "trigger-b")).toMatchObject({ outcome: "coalesced", reason: "contended" });
+    expect(publicationRow(db, "pub-1").trigger_current_id).toBe("trigger-a");
+
+    // A later redelivery of the losing trigger replays its recorded outcome
+    // even when the row is armable again; it can never turn into `armed`.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked',
+                trigger_action_armed = 0, trigger_next_ms = NULL
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-b", actor: "loser",
+        nowMs: 90_000, maxAttempts: 3, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "coalesced", action: "blocked", generation: 0 });
+
+    // The SAME trigger delivered twice concurrently: the loser must replay the
+    // winner's saved `armed`, not report `coalesced` and later become armed.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked',
+                trigger_action_armed = 0, trigger_next_ms = NULL, trigger_attempts = 0
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    const sameId = armCompetitorBeforeBatch(db, async () => {
+      const winner = await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-same", actor: "winner",
+        nowMs: 70_000, maxAttempts: 3, cooldownMs: 0,
+      });
+      expect(winner).toEqual({ kind: "armed", generation: 2 });
+    });
+    const duplicate = await rearmPublicationFromTrigger(sameId, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-same", actor: "loser",
+      nowMs: 70_000, maxAttempts: 3, cooldownMs: 0,
+    });
+    expect(duplicate).toEqual({ kind: "armed", generation: 2 });
+    expect(triggerAudit(db, "pub-1").filter((row) => row.trigger_id === "trigger-same")).toHaveLength(1);
+  });
+
+  test("a re-armed action past the automatic cap stays selectable only within its trigger budget", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked',
+                publication_evidence = 'unconfirmable', attempts = 5
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    expect(await listPublicationRecovery(db, 2000, 10, 5)).toHaveLength(0);
+
+    // An automatic action at the cap whose final claim crashed is surfaced ONCE
+    // so M8 can park it explicitly; it never becomes ordinary work again.
+    db.raw.prepare("UPDATE review_publications SET recovery_state = 'pending', recovery_action = 'discovering' WHERE id = 'pub-1'").run();
+    expect(await listPublicationRecovery(db, 2500, 10, 5)).toHaveLength(1);
+    expect(await parkExhaustedPublicationAction(db, "pub-1", 5, 2500)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked", action_reason: "attempt-budget",
+    });
+    expect(await listPublicationRecovery(db, 2600, 10, 5)).toHaveLength(0);
+
+    db.raw.prepare("UPDATE review_publications SET recovery_state = 'local-error', recovery_action = 'blocked' WHERE id = 'pub-1'").run();
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-cap", actor: "user",
+        nowMs: 3000, maxAttempts: 2, cooldownMs: 60_000,
+      }),
+    ).toEqual({ kind: "armed", generation: 1 });
+    expect(publicationRow(db, "pub-1").attempts).toBe(5);
+    expect(await listPublicationRecovery(db, 3000, 10, 5)).toHaveLength(1);
+
+    const firstClaim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(publicationRow(db, "pub-1").trigger_attempts).toBe(1);
+    expect(await listPublicationRecovery(db, firstClaim.lease.untilMs + 1, 10, 5)).toHaveLength(1);
+
+    const secondClaim = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1", holder: "recovery", nowMs: firstClaim.lease.untilMs + 2,
+    }))!;
+    expect(publicationRow(db, "pub-1").trigger_attempts).toBe(2);
+    // The trigger budget is spent. The selector surfaces the crashed row once
+    // so the claim can park it; it never becomes ordinary work again.
+    expect(await listPublicationRecovery(db, secondClaim.lease.untilMs + 1, 10, 5)).toHaveLength(1);
+    expect(
+      await claimPublicationRecovery(db, {
+        publicationId: "pub-1", holder: "recovery", nowMs: secondClaim.lease.untilMs + 2,
+      }),
+    ).toBeNull();
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked",
+      action_reason: "trigger-budget", trigger_action_armed: 0, holder: null,
+    });
+    expect(await listPublicationRecovery(db, secondClaim.lease.untilMs + 3, 10, 5)).toHaveLength(0);
+  });
+
+  test("a proven exhausted cycle is never parked; trigger and recovery claim still apply", async () => {
+    const db = createSeededTestD1();
+    const published = await stageClaimProve(db, "pub-1", payload(), 1000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET attempts = 5, trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2,
+                recovery_action = 'sending', action_success = 'republished', holder = NULL, lease_until_ms = NULL
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    // Trigger path: apply is owed, so this coalesces instead of parking.
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-proof", actor: "user",
+        nowMs: 200_000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "coalesced", action: "sending", generation: 0 });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "confirmed", recovery_state: "pending", recovery_action: "sending",
+      action_success: "republished", trigger_action_armed: 0,
+    });
+    expect(publicationRow(db, "pub-1").proof_json).not.toBeNull();
+    const triggerApply = (await claimPublication(db, "pub-1", "apply", 200_001, "confirmed"))!;
+    expect(await applyPublishedLifecycle(db, "pub-1", triggerApply, 200_002)).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "applied", recovery_action: "republished", recovery_state: "done",
+    });
+
+    // Recovery-claim path: the trigger budget guard does not block a confirmed
+    // publication with proof, so the recovery lane can still apply it.
+    await stageClaimProve(db, "pub-2", payload({ headSha: SHA2 }), 1000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET attempts = 5, trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2,
+                recovery_action = 'sending', action_success = 'republished', holder = NULL, lease_until_ms = NULL
+          WHERE id = 'pub-2'`,
+      )
+      .run();
+    const recovery = await claimPublicationRecovery(db, { publicationId: "pub-2", holder: "recovery", nowMs: 200_000 });
+    expect(recovery).not.toBeNull();
+    expect(publicationRow(db, "pub-2")).toMatchObject({
+      phase: "confirmed", recovery_action: "discovering", recovery_state: "pending",
+    });
+    expect(await applyPublishedLifecycle(db, "pub-2", recovery!.lease, 200_001)).toBe(true);
+    expect(publicationRow(db, "pub-2")).toMatchObject({
+      phase: "applied", recovery_action: "republished", recovery_state: "done",
+    });
+  });
+
+  test("a same-trigger audit interleaved across lease expiry blocks the park", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'pending', recovery_action = 'discovering',
+                trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2,
+                attempts = 5, holder = 'old', lease_until_ms = 2000
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    // The lease has already expired at the pre-read; before the park batch a
+    // concurrent delivery records `coalesced` under the same trigger key.
+    const interleaved = armCompetitorBeforeBatch(db, async () => {
+      db.raw
+        .prepare(
+          `INSERT INTO review_publication_trigger_actions
+             (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+              prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+           VALUES (?, 'pub-1', 'trigger-park', 'loser', 'unconfirmable', 'pending', 'discovering',
+                   NULL, 0, 'coalesced', 'contended', NULL, 4000)`,
+        )
+        .run("pub-1:trigger-park");
+    });
+    const result = await rearmPublicationFromTrigger(interleaved, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-park", actor: "retry",
+      nowMs: 5000, maxAttempts: 2, cooldownMs: 0,
+    });
+
+    expect(result).toEqual({ kind: "coalesced", action: "discovering", generation: 0 });
+    // The park wrote zero rows: the row keeps its armed/pending state.
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "pending", recovery_action: "discovering",
+      trigger_action_armed: 1, holder: "old", action_reason: null,
+    });
+    expect(triggerAudit(db, "pub-1")).toHaveLength(1);
+  });
+
+  test("a same-trigger audit blocks the proven-cycle clearArmed change", async () => {
+    const db = createSeededTestD1();
+    await stageClaimProve(db, "pub-1", payload(), 1000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET attempts = 5, trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2,
+                recovery_action = 'sending', action_success = 'republished', holder = NULL, lease_until_ms = NULL
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    const interleaved = armCompetitorBeforeBatch(db, async () => {
+      db.raw
+        .prepare(
+          `INSERT INTO review_publication_trigger_actions
+             (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+              prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+           VALUES (?, 'pub-1', 'trigger-clear', 'loser', 'published', 'pending', 'sending',
+                   NULL, 0, 'coalesced', 'apply-owned', NULL, 4000)`,
+        )
+        .run("pub-1:trigger-clear");
+    });
+    const result = await rearmPublicationFromTrigger(interleaved, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-clear", actor: "retry",
+      nowMs: 5000, maxAttempts: 2, cooldownMs: 0,
+    });
+
+    expect(result).toEqual({ kind: "coalesced", action: "sending", generation: 0 });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "confirmed", recovery_state: "pending", trigger_action_armed: 1,
+    });
+    expect(triggerAudit(db, "pub-1")).toHaveLength(1);
+  });
+
+  test("an interleaved coalesced audit for the same trigger blocks arming", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked', attempts = 2
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    // The interleaving happens after this trigger's audit pre-read and before
+    // its armed update: a concurrent loser saves `coalesced` under the same key.
+    const interleaved = armCompetitorBeforeBatch(db, async () => {
+      db.raw
+        .prepare(
+          `INSERT INTO review_publication_trigger_actions
+             (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+              prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+           VALUES (?, 'pub-1', 'trigger-x', 'loser', 'unconfirmable', 'local-error', 'blocked',
+                   'ambiguous evidence', 0, 'coalesced', 'contended', NULL, 4000)`,
+        )
+        .run("pub-1:trigger-x");
+    });
+    const result = await rearmPublicationFromTrigger(interleaved, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-x", actor: "retry",
+      nowMs: 5000, maxAttempts: 3, cooldownMs: 0,
+    });
+
+    // The update refuses on the existing audit; the trigger replays coalesced
+    // and the row never arms.
+    expect(result).toEqual({ kind: "coalesced", action: "blocked", generation: 0 });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked",
+      action_generation: 0, trigger_action_armed: 0,
+    });
+    expect(triggerAudit(db, "pub-1")).toHaveLength(1);
+  });
+
+  test("a proof landing during the park batch re-decides to apply-owned, not refused", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'pending', recovery_action = 'discovering',
+                trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2, attempts = 5
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    const proofRace = {
+      prepare: (query: string) => db.prepare(query),
+      async batch(statements: D1StatementLike[]) {
+        db.raw
+          .prepare(
+            `UPDATE review_publications
+                SET phase = 'confirmed', proof_json = '{"publicationId":"pub-1"}',
+                    recovery_state = 'pending', updated_ms = 2500
+              WHERE id = 'pub-1'`,
+          )
+          .run();
+        return db.batch(statements);
+      },
+    };
+    const result = await rearmPublicationFromTrigger(proofRace, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "t-proof-race", actor: "user",
+      nowMs: 3000, maxAttempts: 2, cooldownMs: 0,
+    });
+
+    expect(result.kind).toBe("coalesced");
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "confirmed", recovery_state: "pending", trigger_action_armed: 0,
+    });
+    const audit = triggerAudit(db, "pub-1").find((row) => row.trigger_id === "t-proof-race");
+    expect(audit).toMatchObject({ outcome: "coalesced", reason: "apply-owned" });
+
+    const applyLease = (await claimPublication(db, "pub-1", "apply", 4000, "confirmed"))!;
+    expect(await applyPublishedLifecycle(db, "pub-1", applyLease, 4001)).toBe(true);
+    expect(publicationRow(db, "pub-1").phase).toBe("applied");
+  });
+
+  test("an interrupted park+audit transaction leaves the row un-parked and unaudited", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'pending', recovery_action = 'discovering',
+                trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2, attempts = 5
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    const failing = {
+      prepare: (query: string) => db.prepare(query),
+      async batch(statements: D1StatementLike[]) {
+        return db.batch([...statements, db.prepare("INSERT INTO missing_table (x) VALUES (1)")]);
+      },
+    };
+    await expect(
+      rearmPublicationFromTrigger(failing, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-fail", actor: "user",
+        nowMs: 3000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).rejects.toThrow();
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "pending", recovery_action: "discovering", trigger_action_armed: 1,
+    });
+    expect(triggerAudit(db, "pub-1")).toHaveLength(0);
+  });
+
+  test("a confirmed publication with proof is selectable for apply at the automatic cap", async () => {
+    const db = createSeededTestD1();
+    const lease = await stageClaimProve(db, "pub-1", payload(), 1000);
+    db.raw.prepare("UPDATE review_publications SET attempts = 5 WHERE id = 'pub-1'").run();
+    const selected = await listPublicationRecovery(db, lease.untilMs + 1, 10, 5);
+    expect(selected).toHaveLength(1);
+    expect(selected[0]).toMatchObject({ phase: "confirmed", evidence: "published" });
+  });
+
+  test("user trigger refuses terminal, suspended, foreign-scope and exhausted rows", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: { ...SCOPE, owner: "other" }, triggerId: "t-1", actor: "user",
+        nowMs: 5000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "refused", reason: "scope-mismatch" });
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "missing", scope: SCOPE, triggerId: "t-2", actor: "user",
+        nowMs: 5000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "refused", reason: "unknown-publication" });
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-3", actor: "user",
+        nowMs: 5000, maxAttempts: 2, cooldownMs: 0,
+      }).then((result) => result.kind),
+    ).toBe("coalesced");
+
+    db.raw.prepare("UPDATE review_publications SET phase = 'failed', recovery_state = 'local-error', recovery_action = 'blocked' WHERE id = 'pub-1'").run();
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-4", actor: "user",
+        nowMs: 6000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "refused", reason: "terminal-phase" });
+
+    db.raw.prepare("UPDATE review_publications SET phase = 'unknown', recovery_state = 'suspended' WHERE id = 'pub-1'").run();
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-5", actor: "user",
+        nowMs: 7000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "refused", reason: "suspended" });
+
+    db.raw
+      .prepare("UPDATE review_publications SET recovery_state = 'local-error', trigger_attempts = 2, trigger_next_ms = NULL WHERE id = 'pub-1'")
+      .run();
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-6", actor: "user",
+        nowMs: 8000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "refused", reason: "trigger-budget" });
+    expect(
+      await rearmPublicationFromTrigger(db, {
+        publicationId: "pub-1", scope: SCOPE, triggerId: "t-6", actor: "user",
+        nowMs: 9000, maxAttempts: 2, cooldownMs: 0,
+      }),
+    ).toEqual({ kind: "refused", reason: "trigger-budget" });
+  });
+});
+
+describe("conditional republish fences (recovery §5 steps 4–5)", () => {
+  test("absence needs the DURABLE dispatch fact, not a caller's claim", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    // Wipe the sender's record: the observation alone proves nothing.
+    db.raw.prepare(`UPDATE review_publications SET dispatch_state = 'unknown', dispatch_evidence_json = NULL WHERE id = 'pub-1'`).run();
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(false);
+    expect(publicationRow(db, "pub-1").recovery_action).toBe("discovering");
+
+    db.raw.prepare(`UPDATE review_publications SET dispatch_state = 'completed', dispatch_evidence_json = ? WHERE id = 'pub-1'`).run("502 completed exchange");
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+  });
+
+  test("expected-previous-target is authoritative only for an update's verified target", () => {
+    const update = absenceEvidence({
+      targetObservation: "expected-previous-target",
+      targetCommentId: 7,
+      targetBodySha256: "e".repeat(64),
+    });
+    expect(absenceEvidenceIsAuthoritative(update)).toBe(true);
+    // The certified target CONTENT is part of the authority: an update
+    // certificate without the observed target body proves nothing.
+    expect(absenceEvidenceIsAuthoritative({ ...update, targetBodySha256: null })).toBe(false);
+    // A create publication has no target version to verify.
+    expect(absenceEvidenceIsAuthoritative({ ...update, targetCommentId: null })).toBe(false);
+    // Anything else at the target still refuses.
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ targetObservation: "present-other", targetCommentId: 7 }))).toBe(false);
+    expect(absenceEvidenceIsAuthoritative(absenceEvidence({ targetObservation: "inaccessible" }))).toBe(false);
+  });
+
+  test("a possibly-sent dispatch can never be certified absent", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    db.raw
+      .prepare(`UPDATE review_publications SET dispatch_state = 'possibly-sent', dispatch_evidence_json = 'no response' WHERE id = 'pub-1'`)
+      .run();
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(
+      await recordPublicationAbsence(
+        db, "pub-1", claim.lease,
+        boundEvidence(claim, { dispatch: { state: "possibly-sent", evidence: "no response" } }),
+        4500,
+      ),
+    ).toBe(false);
+    expect(publicationRow(db, "pub-1").action_evidence_digest).toBeNull();
+  });
+
+  test("a certificate moves a prepared row out of the first-send phase (QC1-04/QC3-06 rollback gate)", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(publicationRow(db, "pub-1").phase).toBe("prepared");
+
+    expect(
+      await recordPublicationAbsence(
+        db, "pub-1", claim.lease,
+        boundEvidence(claim, {
+          observedMs: 4500,
+          dispatch: { state: "zero-dispatch", evidence: PHASE_PREPARED_DISPATCH_EVIDENCE },
+        }),
+        4500,
+      ),
+    ).toBe(true);
+
+    // The old writer's first-send lane: every `prepared` pending row with a
+    // free lease. A certified row must be invisible to it...
+    const certified = publicationRow(db, "pub-1");
+    expect(certified).toMatchObject({
+      phase: "unknown",
+      recovery_action: "ready-to-send",
+      dispatch_state: "zero-dispatch",
+    });
+    expect(
+      db.raw
+        .prepare(
+          `SELECT id FROM review_publications
+            WHERE phase = 'prepared' AND recovery_state = 'pending'
+              AND (lease_until_ms IS NULL OR lease_until_ms <= ?)`,
+        )
+        .all(5000),
+    ).toEqual([]);
+    // ...and the old claim (which predates the action column) takes nothing.
+    expect(await claimPublication(db, "pub-1", "consumer", 5000, "prepared")).toBeNull();
+    // The certified quiescence is durable, so discovery can still re-certify.
+    expect(publicationDispatchFact((await readPublication(db, "pub-1"))!)).toMatchObject({ state: "zero-dispatch" });
+  });
+
+  test("the republish claim refuses a stale certificate and a moved generation", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+
+    // Fresh: one claim takes the row under a new epoch.
+    const fresh = await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 4600 });
+    expect(fresh).toMatchObject({ holder: "sender", epoch: claim.lease.epoch + 1 });
+    expect(publicationRow(db, "pub-1").recovery_action).toBe("ready-to-send");
+
+    // Stale: past the freshness window nothing is claimed.
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    expect(
+      await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender-2", nowMs: 4500 + PUBLICATION_ABSENCE_MAX_AGE_MS + 1 }),
+    ).toBeNull();
+  });
+
+  test("the send authority is granted only against its own certificate digest", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const digest = publicationRow(db, "pub-1").action_evidence_digest!;
+    const lease = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 4600 }))!;
+
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, "e".repeat(64), 4700)).toBeNull();
+    expect(await authorizePublicationRepublish(db, "pub-1", { ...lease, epoch: lease.epoch + 1 }, digest, 4700)).toBeNull();
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, digest, 4700)).toEqual(lease);
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_action: "sending", action_success: "republished", publication_evidence: "unconfirmable",
+    });
+  });
+
+  test("a typed zero-dispatch refund refunds the attempt and keeps the row un-sendable as a first send", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const digest = publicationRow(db, "pub-1").action_evidence_digest!;
+    const lease = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 4600 }))!;
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, digest, 4700)).toEqual(lease);
+    const before = publicationRow(db, "pub-1");
+
+    expect(await refundRepublishAuthorization(db, "pub-1", lease, "claim lost before dispatch", 4800)).toBe(true);
+    const after = publicationRow(db, "pub-1");
+    expect(after).toMatchObject({
+      recovery_action: "ready-to-send", action_success: null,
+      dispatch_state: "zero-dispatch", holder: null, lease_until_ms: null,
+    });
+    expect(after.attempts).toBe(before.attempts - 1);
+    expect(after.phase).toBe(before.phase);
+    expect(after.proof_json).toBeNull();
+    expect(after.last_error).toContain("claim lost before dispatch");
+
+    // The first-send path cannot take it, and the refund is not repeatable.
+    expect(await claimPublication(db, "pub-1", "consumer", 4900, "prepared")).toBeNull();
+    expect(await claimPublication(db, "pub-1", "consumer", 4900, "unknown")).toBeNull();
+    expect(await refundRepublishAuthorization(db, "pub-1", lease, "again", 4900)).toBe(false);
+  });
+
+  test("a DISPATCHED drift never refunds the attempt: only a zero-dispatch refusal does", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+    expect(await recordPublicationAbsence(db, "pub-1", claim.lease, boundEvidence(claim), 4500)).toBe(true);
+    // The operator's explicit retry armed its own budget before the sender claimed.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET holder = NULL, lease_until_ms = NULL,
+                trigger_action_armed = 1, trigger_attempts = 0, trigger_max_attempts = 2
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+    const digest = publicationRow(db, "pub-1").action_evidence_digest!;
+    const lease = (await claimPublicationRepublish(db, { publicationId: "pub-1", holder: "sender", nowMs: 4600 }))!;
+    expect(await authorizePublicationRepublish(db, "pub-1", lease, digest, 4700)).toEqual(lease);
+    const before = publicationRow(db, "pub-1");
+    expect(before.trigger_attempts).toBe(1);
+
+    expect(await refundRepublishAuthorization(db, "pub-1", lease, "HTTP 404: the target is gone", 4800, {
+      rediscover: true,
+      dispatch: { state: "completed", evidence: "HTTP 404: the target is gone" },
+      refundAttempts: false,
+    })).toBe(true);
+    const after = publicationRow(db, "pub-1");
+    // The certificate is still dropped — the send reached GitHub and changed state.
+    expect(after).toMatchObject({
+      recovery_action: "discovering", action_success: null,
+      dispatch_state: "completed", holder: null, lease_until_ms: null,
+    });
+    expect(after.action_evidence_digest).toBeNull();
+    // But the dispatched work is charged: the retry budget must accrue.
+    expect(after.attempts).toBe(before.attempts);
+    expect(after.trigger_attempts).toBe(before.trigger_attempts);
+  });
+
+  test("a confirmable dispatch fact is recorded only under the live claim", async () => {
+    const db = createSeededTestD1();
+    await uncertainPublication(db);
+    const claim = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery", nowMs: 4000 }))!;
+
+    expect(
+      await settlePublicationDispatch(db, "pub-1", { ...claim.lease, epoch: claim.lease.epoch + 1 }, { state: "completed", evidence: "lost" }, 4500),
+    ).toBe(false);
+    expect(
+      await settlePublicationDispatch(db, "pub-1", claim.lease, { state: "completed", evidence: "HTTP 502" }, 4500),
+    ).toBe(true);
+    expect(publicationRow(db, "pub-1")).toMatchObject({ dispatch_state: "completed", dispatch_evidence_json: "HTTP 502" });
   });
 });

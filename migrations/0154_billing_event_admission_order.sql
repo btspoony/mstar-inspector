@@ -1,4 +1,4 @@
--- 0150_billing_event_admission_order.sql — the transaction-serialized order in
+-- 0154_billing_event_admission_order.sql — the transaction-serialized order in
 -- which accepted events committed.
 --
 -- Version 2 partitions `sequence` by source, so cross-source supersession needs
@@ -20,7 +20,7 @@
 -- per workspace, so their existing `(workspace_id, sequence)` IS the remembered
 -- supersession order. The backfill restores exactly that order — never
 -- `received_at`, which reorders events by the clock their sender happened to
--- stamp. `billing_events.version` (0148) records each row's envelope version, so
+-- stamp. `billing_events.version` (0152) records each row's envelope version, so
 -- a database that already holds a version-2 row cannot be ordered this way: the
 -- backfill refuses instead of guessing a mixed order. Finish the v1→v2 cutover
 -- (a v1-only history) before applying this migration.
@@ -32,7 +32,7 @@ CREATE TABLE billing_event_admission_order (
   UNIQUE (source, source_event_id)
 );
 
--- The stored envelope version is the authoritative signal: 0148 copies history
+-- The stored envelope version is the authoritative signal: 0152 copies history
 -- as version 1 and every live writer names its parsed version, so any row with
 -- version <> 1 means version-2 events were already accepted and their history
 -- cannot be reconstructed by one workspace stream. The guard inserts one
@@ -44,7 +44,7 @@ WHEN NEW.source = 'version-2-history'
 BEGIN
   SELECT RAISE(
     ABORT,
-    'billing_events already holds version-2 rows: finish the v1-to-v2 cutover before 0150_billing_event_admission_order'
+    'billing_events already holds version-2 rows: finish the v1-to-v2 cutover before 0154_billing_event_admission_order'
   );
 END;
 

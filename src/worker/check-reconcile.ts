@@ -1,17 +1,27 @@
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
-import { RECONCILE_REQUEST_ESTIMATES, type ReconcileValues } from "../contracts/reconcile-settings";
+import {
+  RECONCILE_REQUEST_ESTIMATES,
+  checkLanesMustRotate,
+  checkOwedLaneReserve,
+  publicationTriggerBudgetOf,
+  type ReconcileValues,
+} from "../contracts/reconcile-settings";
 import type { ScheduledEnv } from "./env";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { clearCheckOwed, clearConcludedCheckOwed, deferCheckWithOwed } from "../pipeline/review-attempt";
+import { readCheckLaneRotation, writeCheckLaneRotation, type CheckLane } from "../store/check-lane-rotation";
 import type { D1Like } from "../store/types";
 import {
   attachCheckRunId,
-  CHECK_NAME,
   CHECK_BACKOFF_MS,
+  CHECK_NAME,
+  CHECK_RECOVERY_LEASE_MS,
   checkSuspensionKindOf,
   checkSuspensionReason,
   claimCheckRecovery,
+  deferCheckRecovery,
   dropCheckCorrection,
+  linkCheckPublication,
   type CheckAttempt,
   type CheckConclusion,
   type CheckRemote,
@@ -25,6 +35,7 @@ import {
   readPublishedReview,
   readTerminalDispatch,
   recordCheckObservation,
+  repairCheckPublicationLink,
   reenableChecksForApps,
   releaseCheckClaim,
   releaseExpiredCheckClaim,
@@ -59,10 +70,16 @@ import {
   enqueueDiagnostic,
   type DiagnosticQueue,
 } from "../pipeline/review-attempt-execution";
-import { findPublicationJournal, PUBLICATION_PROOF_WAIT_PHASES } from "../store/finding-lifecycle";
+import {
+  findPublicationJournal,
+  PUBLICATION_HANDOFF_PHASES,
+  PUBLICATION_PROOF_WAIT_PHASES,
+  rearmPublicationFromTrigger,
+} from "../store/finding-lifecycle";
 import {
   CHECK_SUMMARIES,
   CheckRequestNotDispatched,
+  createCheckLifecycle,
   decideConclusion,
   isRequestNotDispatched,
   readCheckExecutor,
@@ -81,6 +98,14 @@ import { createSecretbox } from "../dashboard/secretbox";
 import { getCheckBudgets } from "../dashboard/runtime-config-store";
 import { sha256Hex } from "../pipeline/review-threads";
 import type { ReconcileTransport } from "./lifecycle-reconcile";
+import {
+  bindCheckRecoveryOwedCheckAttempt,
+  listCheckRecoveryOwed,
+  markCheckRecoveryOwedAttempt,
+  recordCheckRecoveryOwedRetry,
+  resolveCheckRecoveryOwed,
+  upgradeCheckRecoveryOwedTarget,
+} from "../store/check-recovery-owed";
 
 
 export type CheckReconcileSummary = {
@@ -388,13 +413,29 @@ type RunBudget = {
   rowSpent: number;
   rowActive: boolean;
   refused: boolean;
+  /** Requests/time held for the owed lane while ordinary lanes run. */
+  reservedRequests: number;
+  reservedMs: number;
 };
 
 function canSpend(budget: RunBudget, nowMs: number, cost: number, rowScoped: boolean): boolean {
-  if (budget.spent + cost > budget.settings.checkMaxRequests) return false;
-  if (nowMs >= budget.deadline) return false;
+  if (budget.spent + cost > budget.settings.checkMaxRequests - budget.reservedRequests) return false;
+  if (nowMs + budget.reservedMs >= budget.deadline) return false;
   if (rowScoped && budget.rowActive && budget.rowSpent + cost > budget.settings.checkRowMaxRequests) return false;
   return true;
+}
+
+/**
+ * True when an ordinary lane must hand the round over: the debt's reserved
+ * window has opened. `reservedMs` is 0 for owed and for rotating passes, so
+ * this never cuts a pass that owns the whole round.
+ *
+ * shortcut: one non-interruptible local DB statement can still overrun the
+ * window; every step BOUNDARY yields, a single statement cannot be preempted.
+ * Upgrade if a slow statement must be hard-bounded (needs a statement deadline).
+ */
+function outOfOrdinaryTime(budget: RunBudget, nowMs: number): boolean {
+  return budget.reservedMs > 0 && nowMs >= budget.deadline - budget.reservedMs;
 }
 
 function reserve(budget: RunBudget, cost: number): void {
@@ -403,7 +444,11 @@ function reserve(budget: RunBudget, cost: number): void {
 }
 
 function buildTransport(budget: RunBudget, now: () => number, fetchImpl: typeof fetch = fetch): CheckTransport {
-  const boundMs = (): number => Math.max(1, Math.min(budget.settings.checkPerRequestMs, budget.deadline - now()));
+  // A request started by an ordinary lane must also FINISH before the owed
+  // lane's reserved window: the timeout is clamped to that boundary, not only
+  // to the round deadline.
+  const usableDeadline = (): number => budget.deadline - budget.reservedMs;
+  const boundMs = (): number => Math.max(1, Math.min(budget.settings.checkPerRequestMs, usableDeadline() - now()));
   return {
     boundMs,
     fetchImpl: (input, init) => {
@@ -432,6 +477,376 @@ function giveUpLine(scope: Scope, workId: string, attempts: number, reason: stri
   return `gave up after ${attempts} attempts (app=${scope.appId}, installation=${scope.installationId}, owner=${scope.owner}, repo=${scope.repo}, pr=${scope.prNumber}, work=${workId}): ${reason}`;
 }
 
+/**
+ * §7.2 owed-Check lane: an accepted trigger whose Check could not be created,
+ * concluded or linked leaves one durable obligation. This bounded pass
+ * discharges it at the authoritative head. Duplicate safety comes from durable
+ * facts, never from this pass's own memory: an existing Check linked to the
+ * publication resolves the row outright, and a known attempt id resolves it
+ * too, so the mint happens at most once per obligation.
+ */
+/**
+ * The exact target of a debt whose head WAS known when it settled: the
+ * publication journal at that exact head names the row. There is no watermark
+ * fallback — a later PR head may belong to another commit and must never be
+ * used to guess this trigger's target.
+ */
+async function resolveOwedCheckTarget(
+  db: D1Like,
+  scope: Scope,
+  headSha: string,
+): Promise<{ publicationId: string } | null> {
+  const journal = await findPublicationJournal(db, {
+    scope,
+    headSha,
+    phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
+    order: "newest",
+  });
+  return journal === null ? null : { publicationId: journal.id };
+}
+
+async function reconcileRecoveryDebt(
+  env: ScheduledEnv,
+  db: D1Like,
+  now: () => number,
+  budget: RunBudget,
+  transport: CheckTransport,
+  credentials: CheckCredentialFactory,
+  cache: Map<string, Promise<CheckCredentialResolution>>,
+  log: CheckReconcileLog,
+  summary: CheckReconcileSummary,
+  updateBudgetMs: number | undefined,
+): Promise<{ examined: number; resolved: number }> {
+  const out = { examined: 0, resolved: 0 };
+  const debts = await listCheckRecoveryOwed(db, now(), budget.settings.checkSelectLimit);
+  for (const debt of debts) {
+    budget.rowSpent = 0;
+    budget.refused = false;
+    budget.rowActive = true;
+    out.examined += 1;
+    try {
+      const nowMs = now();
+      const retryAt = (): number => now() + backoffFor(debt.attempts + 1);
+
+      // §7.2: a debt advances only from the identity that was knowable when
+      // its trigger settled. A head unknown THEN is never inferred from a later
+      // watermark (it may be another commit): only a reliable re-delivery of
+      // this exact trigger can upgrade it.
+      let publicationId = debt.publicationId;
+      const headSha = debt.headSha;
+      if (headSha === null) {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "not-sent",
+          alert:
+            `check recovery owed: trigger ${debt.triggerId} settled before its head was knowable — ` +
+            "no later watermark is used to guess the target; only a reliable re-delivery of this trigger can create the Check (operator action required)",
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      if (publicationId === null) {
+        const exact = await resolveOwedCheckTarget(db, {
+          appId: debt.appId,
+          installationId: debt.installationId,
+          owner: debt.owner,
+          repo: debt.repo,
+          prNumber: debt.prNumber,
+        }, headSha);
+        if (exact === null) {
+          await markCheckRecoveryOwedAttempt(db, debt.id, {
+            createState: "not-sent",
+            alert:
+              `check recovery owed: the exact publication at ${headSha.slice(0, 7)} is not journaled yet ` +
+              `for ${debt.owner}/${debt.repo}#${debt.prNumber} (trigger ${debt.triggerId}) — no Check is created on a guessed target`,
+            nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+            nowMs: now(),
+          });
+          continue;
+        }
+        publicationId = exact.publicationId;
+        await upgradeCheckRecoveryOwedTarget(db, debt.id, { publicationId, headSha, nowMs: now() });
+      }
+
+      // §7.2: the action the user requested is re-executed FIRST, idempotently
+      // through its own audit, before any Check work. A link fault has no
+      // action debt of its own (a double fault is stored as a sibling row).
+      if (debt.cause !== "link-failed" && publicationId !== null) {
+        const triggerBudget = publicationTriggerBudgetOf(budget.settings);
+        try {
+          const retried = await rearmPublicationFromTrigger(db, {
+            publicationId,
+            scope: {
+              appId: debt.appId,
+              installationId: debt.installationId,
+              owner: debt.owner,
+              repo: debt.repo,
+              prNumber: debt.prNumber,
+            },
+            triggerId: debt.triggerId,
+            actor: null,
+            nowMs: now(),
+            maxAttempts: triggerBudget.maxAttempts,
+            cooldownMs: triggerBudget.cooldownMs,
+          });
+          if (debt.cause === "store-fault") {
+            await recordCheckRecoveryOwedRetry(db, debt.id, {
+              cause: retried.kind === "refused" ? "refused" : "coalesced",
+              alert:
+                retried.kind === "refused"
+                  ? `check recovery owed: trigger re-arm retry refused (${retried.reason}); no new review was run`
+                  : retried.kind === "deferred"
+                    ? `check recovery owed: trigger re-arm retry cools down until ${retried.nextMs}`
+                    : `check recovery owed: trigger re-arm retry ${retried.kind}; the Check is still owed`,
+              nextAttemptMs: retried.kind === "deferred" ? retried.nextMs : retryAt(),
+              nowMs: now(),
+            });
+          }
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (debt.cause === "store-fault") {
+            await recordCheckRecoveryOwedRetry(db, debt.id, {
+              cause: "store-fault",
+              alert: `check recovery owed: trigger re-arm retry failed (${detail}) — it will be retried`,
+              nextAttemptMs: retryAt(),
+              nowMs: now(),
+            }).catch(() => false);
+          } else {
+            await markCheckRecoveryOwedAttempt(db, debt.id, {
+              createState: "not-sent",
+              alert: `check recovery owed: trigger re-arm retry failed (${detail}) — the action debt is retried before any Check`,
+              nextAttemptMs: retryAt(),
+              nowMs: now(),
+            }).catch(() => false);
+          }
+          // The ACTION debt survives: a pass without a persisted retry outcome
+          // must never fall through to a Check resolution or mint.
+          continue;
+        }
+      }
+
+      // Discharge is proven by THIS debt's own Check identity, never by "some
+      // Check is linked to the publication": another trigger's Check cannot
+      // answer this trigger.
+      if (debt.checkAttemptId !== null) {
+        const own = await getCheckAttempt(db, debt.checkAttemptId);
+        // No row yet means the crash landed before the claim: the persisted id
+        // is still claimable, and the create below reuses it unchanged.
+        if (own === null) {
+          // fall through to the claim with the exact persisted identity
+        } else {
+          const exactLinked = own.publicationId === publicationId && own.identity.headSha === headSha;
+          // A terminal row with no link may be repaired only when its head is
+          // the exact one this debt resolved to.
+          const repairable =
+            !exactLinked &&
+            own.publicationId === null &&
+            own.identity.headSha === headSha &&
+            own.terminalMs !== null;
+          if (exactLinked || repairable) {
+            let resumed = own;
+            if (repairable) {
+              if (!(await repairCheckPublicationLink(db, own.identity.attemptId, publicationId, headSha, nowMs))) {
+                await markCheckRecoveryOwedAttempt(db, debt.id, {
+                  createState: "known",
+                  alert: `check recovery owed: recorded Check ${own.identity.attemptId} could not be linked to ${publicationId} at ${headSha.slice(0, 7)} — the debt stays visible; operator action required`,
+                  nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+                  nowMs: now(),
+                });
+                continue;
+              }
+              resumed = (await getCheckAttempt(db, own.identity.attemptId)) ?? own;
+            }
+            // The durable correction-owed state IS the Check row's own
+            // correction columns. A terminal row (whose proof may contradict
+            // it) goes through the existing proof-based terminal path, whose
+            // tri-state separates "decided" from "could not decide"; a row
+            // whose correction is already pending resumes that correction. The
+            // debt closes only after a definite decision and no pending
+            // correction — a crash anywhere replays through this branch.
+            let undetermined = false;
+            if (resumed.terminalMs !== null) {
+              const outcome = await reopenTerminalCheck(
+                env, db, now, budget, transport, credentials, cache, resumed, log, summary,
+                updateBudgetMs, checkEventContext(db, undefined),
+              );
+              undetermined = outcome === "undetermined";
+            } else if (resumed.correctionDesired !== null) {
+              await reconcileCheckAttempt(
+                env, db, now, budget, transport, credentials, cache, resumed, log, summary,
+                updateBudgetMs, true, checkEventContext(db, undefined),
+              );
+            }
+            if (undetermined) {
+              await markCheckRecoveryOwedAttempt(db, debt.id, {
+                createState: "known",
+                alert: `check recovery owed: recorded Check ${resumed.identity.attemptId} could not decide its late correction (proof/gate/App read unavailable) — the debt stays due and the same row is retried`,
+                nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+                nowMs: now(),
+              });
+              continue;
+            }
+            const after = await getCheckAttempt(db, resumed.identity.attemptId);
+            if (
+              after !== null &&
+              (after.correctionDesired !== null ||
+                (resumed.terminalMs !== null && after.terminalMs === null))
+            ) {
+              // Still a pending correction, or the resume did not conclude:
+              // never clear the obligation on a half state.
+              await markCheckRecoveryOwedAttempt(db, debt.id, {
+                createState: "known",
+                alert:
+                  after.correctionDesired !== null
+                    ? `check recovery owed: recorded Check ${resumed.identity.attemptId} still owes a correction after the resume — the debt stays due and the same row is retried`
+                    : `check recovery owed: recorded Check ${resumed.identity.attemptId} was reopened but its conclusion is not durable yet — the debt stays due and the same row is retried`,
+                nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+                nowMs: now(),
+              });
+              continue;
+            }
+            if (await resolveCheckRecoveryOwed(db, debt.id, resumed.identity.attemptId, nowMs)) out.resolved += 1;
+            continue;
+          }
+          if (own.terminalMs !== null) {
+            // Unlinked terminal on another head/publication: never rewritten.
+            await markCheckRecoveryOwedAttempt(db, debt.id, {
+              createState: "known",
+              alert: `check recovery owed: recorded Check ${own.identity.attemptId} ended without a provable publication link (publication ${own.publicationId ?? "none"}, head ${own.identity.headSha.slice(0, 7)}) — the debt stays visible; operator action required to repair or replace it`,
+              nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+              nowMs: now(),
+            });
+            continue;
+          }
+          // Still unlinked and live: adopt it below by its exact identity.
+        }
+      }
+
+      // Keep going: later debts may be dischargeable from local facts alone.
+      if (!canSpend(budget, now(), CREDENTIAL_REQUESTS + 2, true)) continue;
+      const scope: Scope = {
+        appId: debt.appId,
+        installationId: debt.installationId,
+        owner: debt.owner,
+        repo: debt.repo,
+        prNumber: debt.prNumber,
+      };
+      const resolution = await credentialsForPair(
+        db, env, scope, now, budget, transport, credentials, cache, log, summary, updateBudgetMs,
+      );
+      if (resolution.kind !== "ok") {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "not-sent",
+          alert: `check recovery owed: ${UNAVAILABLE_REASON_TEXT[resolution.reason]} — no Check created yet; the publication recovery is unaffected`,
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      const routing = await checkRoutingRow(db, debt.appId, debt.installationId);
+      if (routing === null) {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "not-sent",
+          alert: "check recovery owed: no App routing row — no Check created",
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      if (!canSpend(budget, now(), 2, true)) continue;
+      const lifecycle = createCheckLifecycle({
+        db,
+        nowMs: now,
+        getAdapter: (candidate) =>
+          candidate.appId === scope.appId && candidate.installationId === scope.installationId
+            ? resolution.adapter
+            : null,
+        // Creation needs no gate; the Check lane's own next pass reads it.
+        getCheckGate: async () => null,
+      });
+      // Persist the identity BEFORE the remote create: a crash after the run is
+      // created (and possibly linked/released) replays this exact row.
+      const plannedAttemptId = debt.checkAttemptId ?? crypto.randomUUID();
+      if (debt.checkAttemptId === null) {
+        await bindCheckRecoveryOwedCheckAttempt(db, debt.id, {
+          checkAttemptId: plannedAttemptId,
+          publicationId,
+          headSha,
+          nowMs: now(),
+        });
+      }
+      let handle: { attemptId: string; lease: Lease } | null = null;
+      try {
+        handle = await lifecycle.begin({
+          scope,
+          githubAppId: routing.github_app_id,
+          headSha,
+          triggeredBy: debt.triggeredBy,
+          action: debt.action,
+          attemptId: plannedAttemptId,
+          executionDeadlineMs: now() + CHECK_RECOVERY_LEASE_MS,
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "unknown",
+          alert: `check recovery owed: Check create faulted (${detail}) — a remote run may exist; the next pass adopts before creating`,
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      if (handle === null) {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: debt.checkAttemptId === null ? "not-sent" : "sending",
+          alert:
+            debt.checkAttemptId === null
+              ? "check recovery owed: the Check lane refused the mint (no claim) — retrying on its backoff"
+              : `check recovery owed: recorded Check ${plannedAttemptId} is not adoptable yet — the Check lane concludes it`,
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      const mintedAt = now();
+      if (!(await linkCheckPublication(db, handle.attemptId, handle.lease, publicationId, mintedAt))) {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "known",
+          checkAttemptId: handle.attemptId,
+          alert: "check recovery owed: the Check exists but its publication link was fenced off — the Check lane adopts it by id",
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      await deferCheckRecovery(
+        db,
+        handle.attemptId,
+        handle.lease,
+        {
+          state: "pending",
+          nextAttemptMs: now() + CHECK_BACKOFF_MS[0]!,
+          reason: "check created from trigger recovery debt",
+        },
+        now(),
+      );
+      if (await resolveCheckRecoveryOwed(db, debt.id, handle.attemptId, now())) out.resolved += 1;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const last = CHECK_BACKOFF_MS[CHECK_BACKOFF_MS.length - 1]!;
+      await markCheckRecoveryOwedAttempt(db, debt.id, {
+        createState: "unknown",
+        alert: `check recovery owed: reconcile fault (${detail})`,
+        nextAttemptMs: now() + last,
+        nowMs: now(),
+      }).catch(() => false);
+      log.warn({ event: "ops_check_recovery_owed_failed", detail: `${debt.id}: ${detail}` }, "owed-Check reconciliation failed — the debt stays due");
+    } finally {
+      budget.rowActive = false;
+    }
+  }
+  return out;
+}
 
 /**
  * One bounded M7 Check recovery pass. Never throws (the §7.11 composition
@@ -475,37 +890,110 @@ export async function reconcileReviewChecks(
       rowSpent: 0,
       rowActive: false,
       refused: false,
+      reservedRequests: 0,
+      reservedMs: 0,
     };
     const transport = buildTransport(budget, now, deps.fetchImpl);
     const credentials = deps.credentials ?? productionCheckCredentials;
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
 
-    await reenableHealthyAppChecks(env, db, now, budget, credentials, transport, log, checkBudgets.updateMs);
-
-    await clearConcludedCheckOwed(db).catch(() => {});
-    const rows = await listCheckReconcileBatch(db, now(), budget.settings.checkMaxAttempts, budget.settings.checkSelectLimit);
-    for (const row of rows) {
-      summary.examined += 1;
-      budget.rowSpent = 0;
-      budget.refused = false;
-      budget.rowActive = true;
-      try {
-        await reconcileCheckAttempt(env, db, now, budget, transport, credentials, credentialCache, row, log, summary, checkBudgets.updateMs, false, events);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        summary.errors += 1;
-        log.warn(
-          {
-            event: "ops_check_reconcile_row_failed",
-            detail: `${row.identity.attemptId}: ${detail}`,
-          },
-          "check reconcile row failed — row left to its next due time",
-        );
-        emitCheckEvent(events, row.identity.attemptId, "row_failed", NO_CHECK_FACT, { detail });
-      } finally {
-        budget.rowActive = false;
+    // With a reserved debt window, EVERY ordinary step — not only a request —
+    // must yield once the window opens: a local query or a slow re-enable probe
+    // otherwise eats the debt's time.
+    const ordinaryOpen = (): boolean => !outOfOrdinaryTime(budget, now());
+    const runOrdinary = async (): Promise<void> => {
+      if (!ordinaryOpen()) return;
+      await reenableHealthyAppChecks(env, db, now, budget, credentials, transport, log, checkBudgets.updateMs);
+      if (!ordinaryOpen()) return;
+      await clearConcludedCheckOwed(db).catch(() => {});
+      if (!ordinaryOpen()) return;
+      const rows = await listCheckReconcileBatch(db, now(), budget.settings.checkMaxAttempts, budget.settings.checkSelectLimit);
+      for (const row of rows) {
+        if (!ordinaryOpen()) break;
+        summary.examined += 1;
+        budget.rowSpent = 0;
+        budget.refused = false;
+        budget.rowActive = true;
+        try {
+          await reconcileCheckAttempt(env, db, now, budget, transport, credentials, credentialCache, row, log, summary, checkBudgets.updateMs, false, events);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          summary.errors += 1;
+          log.warn(
+            {
+              event: "ops_check_reconcile_row_failed",
+              detail: `${row.identity.attemptId}: ${detail}`,
+            },
+            "check reconcile row failed — row left to its next due time",
+          );
+          emitCheckEvent(events, row.identity.attemptId, "row_failed", NO_CHECK_FACT, { detail });
+        } finally {
+          budget.rowActive = false;
+        }
       }
+    };
+    const runOwed = async (): Promise<void> => {
+      // The owed lane owns whatever the ordinary lanes left alone.
+      budget.reservedRequests = 0;
+      budget.reservedMs = 0;
+      try {
+        await reconcileRecoveryDebt(
+          env, db, now, budget, transport, credentials, credentialCache, log,
+          summary, checkBudgets.updateMs,
+        );
+      } catch (error) {
+        log.warn(
+          { event: "ops_check_recovery_owed_failed", detail: error instanceof Error ? error.message : String(error) },
+          "owed-Check lane failed — its debts stay due",
+        );
+      }
+    };
+
+    const dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
+    if (dueDebt && checkLanesMustRotate(settings.values)) {
+      // The round cannot fund a cold row AND a debt: serve one lane per pass
+      // and alternate, so neither a persistent backlog nor a steady ordinary
+      // stream can starve the other. When the debt's time share is the whole
+      // run, the SAME rotation applies with the whole round given to the first
+      // lane: a cursor of `owed` gives ordinary the entire pass (so a persistent
+      // backlog cannot lock ordinary out), anything else gives owed the pass.
+      const owedOwnsTheClock = checkOwedLaneReserve(settings.values).ms >= settings.values.checkRunBudgetMs;
+      const last = await readCheckLaneRotation(db);
+      const first: CheckLane = owedOwnsTheClock
+        ? last === "owed" ? "ordinary" : "owed"
+        : last === "ordinary" ? "owed" : "ordinary";
+      if (first === "ordinary") {
+        budget.reservedRequests = 0;
+        budget.reservedMs = 0;
+        await runOrdinary();
+        await runOwed();
+      } else {
+        // With the debt owning the clock the whole pass belongs to owed: its
+        // floor is the entire round, and ordinary gets no window afterwards.
+        if (owedOwnsTheClock) {
+          budget.reservedRequests = settings.values.checkMaxRequests;
+          budget.reservedMs = settings.values.checkRunBudgetMs;
+        }
+        await runOwed();
+        if (owedOwnsTheClock) {
+          budget.reservedRequests = settings.values.checkMaxRequests;
+          budget.reservedMs = settings.values.checkRunBudgetMs;
+        }
+        await runOrdinary();
+      }
+      await writeCheckLaneRotation(db, first);
+    } else {
+      // Carve the owed lane's floor out before any ordinary work runs: a busy
+      // ordinary batch must never leave a due debt unprocessed every pass. No
+      // due debt means no share is held back, so ordinary work keeps the round.
+      if (dueDebt) {
+        const owedReserve = checkOwedLaneReserve(settings.values);
+        budget.reservedRequests = owedReserve.requests;
+        budget.reservedMs = owedReserve.ms;
+      }
+      await runOrdinary();
+      await runOwed();
     }
 
     log.info({ event: "ops_check_reconcile", ...summary }, "check reconcile pass complete");
@@ -530,6 +1018,7 @@ async function reenableHealthyAppChecks(
   log: CheckReconcileLog,
   updateBudgetMs: number | undefined,
 ): Promise<void> {
+  if (outOfOrdinaryTime(budget, now())) return;
   const { results: suspended } = await db
     // shortcut: tenant-bypass — bounded reconciliation scan selecting ids only;
     // no tenant-facing field. Upgrade: tenant-filter it once check
@@ -561,6 +1050,7 @@ async function reenableHealthyAppChecks(
 
   const candidates: { appId: string; installationId: number; currentFingerprint: string | null }[] = [];
   for (const pair of suspended) {
+    if (outOfOrdinaryTime(budget, now())) return;
     const routing = await checkRoutingRow(db, pair.app_id, pair.installation_id);
     const currentFingerprint = routing === null ? null : await sha256Hex(routing.private_key_enc);
     candidates.push({
@@ -584,6 +1074,7 @@ async function reenableHealthyAppChecks(
 
   const confirmed: { appId: string; installationId: number }[] = [];
   for (const pair of resumable) {
+    if (outOfOrdinaryTime(budget, now())) break;
     const probe = await reenableProbe(db, env, pair, now, budget, transport, credentials, updateBudgetMs);
     if (probe.kind === "resume") confirmed.push(pair);
     else if (probe.kind === "resuspend") {
@@ -669,6 +1160,8 @@ async function reenableProbe(
   }
 }
 
+type TerminalCorrectionOutcome = "decided" | "reopened" | "undetermined";
+
 async function reopenTerminalCheck(
   env: ScheduledEnv,
   db: D1Like,
@@ -682,19 +1175,34 @@ async function reopenTerminalCheck(
   summary: CheckReconcileSummary,
   updateBudgetMs: number | undefined,
   events: CheckEventContext,
-): Promise<void> {
+): Promise<TerminalCorrectionOutcome> {
   const attemptId = row.identity.attemptId;
   const scope = row.identity.scope;
   const publicationId = row.publicationId;
-  if (publicationId === null) return;
+  // No publication: the terminal conclusion is the whole answer, decided.
+  if (publicationId === null) return "decided";
   const proofRead = await readProof(db, row.identity, publicationId);
-  if (proofRead.kind !== "read") return;
-  if ((await pairUnusableReason(db, scope)) !== null) return;
+  // A read fault is NOT "nothing to correct"; the caller must keep the debt.
+  if (proofRead.kind === "unreadable") return "undetermined";
+  // No proof yet / a proof for another row: nothing can contradict the row.
+  if (proofRead.kind !== "read") return "decided";
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
+  let unusable: CheckCredentialReason | null;
+  try {
+    unusable = await pairUnusableReason(db, scope);
+  } catch {
+    return "undetermined";
+  }
+  // Proof was read but no conclusion was decided: an App that cannot act right
+  // now is NOT "nothing to correct". Keep the obligation until the App can.
+  if (unusable !== null) return "undetermined";
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
   const [gateRead, reviewRead] = await Promise.all([
     readRecoveryGate(db, scope),
     readRecoveryReview(db, row.identity, publicationId),
   ]);
-  if (gateRead.kind !== "read" || reviewRead.kind !== "read") return;
+  if (gateRead.kind !== "read" || reviewRead.kind !== "read") return "undetermined";
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
   const owed = decideConclusion({
     proof: proofRead.proof,
     outcome: "expired",
@@ -702,7 +1210,22 @@ async function reopenTerminalCheck(
     review: reviewRead.value,
     executor: await readCheckExecutor(db, scope, row.executorBotId),
   });
-  if (!(await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now()))) return;
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
+  const reopenedNow = await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now());
+  // Either result may need another read to act on; past the window this pass
+  // leaves it undetermined (the lease expires, the terminal row stays).
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
+  if (!reopenedNow) {
+    // The CAS can refuse because the row no longer carries the unconfirmed
+    // failure this correction targets: if it already concludes what the proof
+    // decides, there is nothing to correct (decided); anything else is a
+    // state we could not judge.
+    const current = await getCheckAttempt(db, attemptId).catch(() => null);
+    if (current !== null && current.terminalMs !== null && current.desired === owed.desired) {
+      return "decided";
+    }
+    return "undetermined";
+  }
   log.info(
     { event: "ops_check_terminal_correction_reopened", attempt_id: attemptId, publication_id: publicationId },
     "terminal Check reopened for its own publication's confirmed outcome — one revision",
@@ -714,11 +1237,12 @@ async function reopenTerminalCheck(
     conclusion_unproven: null,
   });
   const reopened = await getCheckAttempt(db, attemptId);
-  if (reopened === null) return;
+  if (reopened === null) return "undetermined";
   await reconcileCheckAttempt(
     env, db, now, budget, transport, credentials, credentialCache, reopened, log, summary, updateBudgetMs,
     true, events,
   );
+  return "reopened";
 }
 
 async function reconcileCheckAttempt(
@@ -739,6 +1263,7 @@ async function reconcileCheckAttempt(
   const attemptId = row.identity.attemptId;
   const scope = row.identity.scope;
 
+  if (outOfOrdinaryTime(budget, now())) return;
   if (row.terminalMs !== null) {
     await reopenTerminalCheck(env, db, now, budget, transport, credentials, credentialCache, row, log, summary, updateBudgetMs, events);
     return;
@@ -751,24 +1276,31 @@ async function reconcileCheckAttempt(
   let proofPublicationId: string | null = row.publicationId;
   const beforeDeadline = now() < row.executionDeadlineMs;
   const pending = await probePendingPublication(db, row);
+  if (outOfOrdinaryTime(budget, now())) return;
   if (pending.kind === "proven") proofPublicationId = pending.publicationId;
   else if (pending.kind === "pending" && proofPublicationId === null) {
     proofPublicationId = pending.publicationId;
   }
   if (!isCorrection && beforeDeadline && row.desired !== "neutral") {
     const unusable = await pairUnusableReason(db, scope);
+    if (outOfOrdinaryTime(budget, now())) return;
     if (unusable !== null) {
       await suspendUnusablePair(db, scope, unusable, undefined, now, log, summary);
       return;
     }
-    const waiting =
+    const pendingWait =
       waitIsTerminal(pending, proofPublicationId) ||
       pending.kind === "pending" ||
-      pending.kind === "unknown" ||
-      (await readProof(db, row.identity, proofPublicationId)).kind !== "read";
+      pending.kind === "unknown";
+    const proofRead = pendingWait ? null : await readProof(db, row.identity, proofPublicationId);
+    if (outOfOrdinaryTime(budget, now())) return;
+    const waiting = pendingWait || proofRead === null || proofRead.kind !== "read";
     if (waiting) {
       const waitingLease = await claimCheckRecovery(db, attemptId, HOLDER, now(), budget.settings.checkMaxAttempts);
       if (waitingLease === null) return;
+      // No send follows a proof wait; a claim won past the window is simply
+      // left to expire rather than doing one more local write.
+      if (outOfOrdinaryTime(budget, now())) return;
       const nextAttemptMs = Math.min(now() + CHECK_BACKOFF_MS[0]!, row.executionDeadlineMs);
       const rearmed = await deferCheckWithOwed(db, {
         checkAttemptId: attemptId,
@@ -794,18 +1326,29 @@ async function reconcileCheckAttempt(
     }
   }
 
+  if (outOfOrdinaryTime(budget, now())) return;
   const resolved = await credentialsForPair(db, env, scope, now, budget, transport, credentials, credentialCache, log, summary, updateBudgetMs);
   if (resolved.kind !== "ok") return;
+  // Do not claim a row whose work would land inside the debt's window.
+  if (outOfOrdinaryTime(budget, now())) return;
 
   const claimed = await claimCheckRecovery(db, attemptId, HOLDER, now(), budget.settings.checkMaxAttempts);
   if (claimed === null) return;
+  // Nothing has been sent or concluded; a claim that landed past the ordinary
+  // window is left to its lease rather than starting a mutation.
+  if (outOfOrdinaryTime(budget, now())) return;
   const lease: Lease = claimed;
 
   const owned = await getCheckOwnership(db, attemptId, lease, now());
   if (owned === null) return;
+  // Past the claim, every further read must yield to the debt window: returning
+  // stops all later reads/mutations, the lease simply expires (no extension,
+  // no deferral), and the row stays due for the next pass.
+  if (outOfOrdinaryTime(budget, now())) return;
 
   const current = await getCheckAttempt(db, attemptId);
   if (current === null) return;
+  if (outOfOrdinaryTime(budget, now())) return;
   const attemptsBefore = current.attempts;
 
   const owedDesired =
@@ -840,11 +1383,13 @@ async function reconcileCheckAttempt(
 
   const proofSourceId = proofPublicationId ?? owned.publicationId;
   const proofRead = await readProof(db, owned.identity, proofSourceId);
+  if (outOfOrdinaryTime(budget, now())) return;
   const proof = proofRead.kind === "read" ? proofRead.proof : null;
   const [gateRead, reviewRead] = await Promise.all([
     readRecoveryGate(db, scope),
     readRecoveryReview(db, owned.identity, proof?.publicationId ?? null),
   ]);
+  if (outOfOrdinaryTime(budget, now())) return;
   if (
     isCorrection &&
     (gateRead.kind !== "read" || reviewRead.kind !== "read" || proofRead.kind === "unreadable")
@@ -870,6 +1415,7 @@ async function reconcileCheckAttempt(
   // answers `null` for it — the documented omission — so the sentence stays out
   // instead of printing "unknown".
   const executor = await readCheckExecutor(db, scope, owned.executorBotId);
+  if (outOfOrdinaryTime(budget, now())) return;
   const stopDerived = proof === null && owned.desired === "in_progress";
   let stopSnapshot: StopEvidenceSnapshot | null = null;
   let conclusion: CheckConclusion;
@@ -880,6 +1426,9 @@ async function reconcileCheckAttempt(
       failure_status: owned.terminalFailureStatus,
       conclusion_unproven: null,
     }, events);
+    // Stop evidence is the last read this pass may START: past the debt window
+    // the intent stays unfrozen (nothing was derived yet) and the lease expires.
+    if (outOfOrdinaryTime(budget, now())) return;
     if (evidence.kind === "unreadable") {
       // Unvalidated evidence is not absence: leave the intent unfrozen and let
       // the recovery lane retry rather than freeze a generic conclusion.
@@ -899,6 +1448,9 @@ async function reconcileCheckAttempt(
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
     if (current.correctionDispatchedMs !== null) {
       await dropCheckCorrection(db, attemptId, lease, now());
+      // The row is already recoverable (`pending`, due). A release would be a
+      // new write; past the window the lease is simply left to expire.
+      if (outOfOrdinaryTime(budget, now())) return;
       await releaseCheckClaim(db, attemptId, lease, now());
       log.info(
         {
@@ -919,7 +1471,12 @@ async function reconcileCheckAttempt(
       });
       return;
     }
-    if (!(await replaceCheckCorrection(db, attemptId, lease, conclusion, now()))) {
+    if (outOfOrdinaryTime(budget, now())) return;
+    const replaced = await replaceCheckCorrection(db, attemptId, lease, conclusion, now());
+    // A failed CAS would normally be judged by another read; past the window the
+    // outcome stays undetermined and nothing else is written.
+    if (outOfOrdinaryTime(budget, now())) return;
+    if (!replaced) {
       await releaseCheckClaim(db, attemptId, lease, now());
       return;
     }
@@ -964,6 +1521,7 @@ async function reconcileCheckAttempt(
   if (stopDerived) {
     // The intent is derived from stop evidence: freeze it only while that
     // exact evidence is unchanged, so a rival launch or a late fact wins.
+    if (outOfOrdinaryTime(budget, now())) return;
     intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
       db,
       attemptId,
@@ -974,6 +1532,9 @@ async function reconcileCheckAttempt(
       stopSnapshot,
       { recovery: true },
     );
+    // A frozen intent is durable and recoverable: stop here rather than judging
+    // it or starting another read inside the debt's window.
+    if (outOfOrdinaryTime(budget, now())) return;
     if (!intentFrozen) {
       // The storage boundary refused: the evidence changed between the read and
       // the freeze. Re-evaluate under the SAME recovery lease; an unreadable
@@ -984,6 +1545,7 @@ async function reconcileCheckAttempt(
         failure_status: owned.terminalFailureStatus,
         conclusion_unproven: null,
       }, events);
+      if (outOfOrdinaryTime(budget, now())) return;
       if (late.kind === "read") {
         conclusion = terminalConclusion(owned, proof, gate, review, executor, late.stop);
         intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
@@ -996,12 +1558,16 @@ async function reconcileCheckAttempt(
           late.snapshot,
           { recovery: true },
         );
+        if (outOfOrdinaryTime(budget, now())) return;
       }
     }
   } else {
+    if (outOfOrdinaryTime(budget, now())) return;
     intentFrozen = await setCheckDesired(db, attemptId, lease, conclusion, intentPublicationId, now(), { recovery: true });
+    if (outOfOrdinaryTime(budget, now())) return;
   }
   const intent = await getCheckOwnership(db, attemptId, lease, now());
+  if (outOfOrdinaryTime(budget, now())) return;
   if (intent === null) return;
   if (intent.desired === "in_progress") {
     await releaseCheckClaim(db, attemptId, lease, now());

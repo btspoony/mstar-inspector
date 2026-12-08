@@ -555,6 +555,8 @@ export async function claimAttempt(
      * rerun behavior — a fresh attempt may supersede a concluded one.
      */
     noTerminal?: boolean;
+    /** Preallocated identity: claim THIS id, or report it busy when it exists. */
+    attemptId?: string;
   },
 ): Promise<ClaimAttemptResult> {
   if (input.holder.length === 0) {
@@ -582,7 +584,13 @@ export async function claimAttempt(
       .first<ReviewCheckRow>();
     return active === null ? { kind: "absent" } : { kind: "busy", attempt: attemptOf(active) };
   }
-  const attemptId = crypto.randomUUID();
+  const attemptId = input.attemptId ?? crypto.randomUUID();
+  // An identity the caller persisted before its remote create is never minted a
+  // second time: report the existing row so the caller adopts it (or waits).
+  if (input.attemptId !== undefined) {
+    const existing = await getCheckAttempt(db, input.attemptId);
+    if (existing !== null) return { kind: "busy", attempt: existing };
+  }
 
   const provenPublication = `(
     SELECT COUNT(*) FROM review_checks
@@ -1140,6 +1148,30 @@ export async function linkCheckPublication(
   nowMs: CheckClock,
 ): Promise<boolean> {
   return runFenced(db, id, lease, `publication_id = COALESCE(?, publication_id)`, [publicationId], nowMs);
+}
+
+/**
+ * Repair a hand-off link a faulted/crashed pass never committed. Safe by
+ * construction: only a row with NO publication yet and the EXACT expected head
+ * may be filled, so an existing (or different) association is never rewritten.
+ * A terminal row has no lease, which is why this is not `linkCheckPublication`.
+ */
+export async function repairCheckPublicationLink(
+  db: D1Like,
+  id: string,
+  publicationId: string,
+  expectedHeadSha: string,
+  nowMs: number,
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_checks
+          SET publication_id = ?, updated_ms = ?
+        WHERE id = ? AND publication_id IS NULL AND head_sha = ?`,
+    )
+    .bind(publicationId, nowMs, id, expectedHeadSha)
+    .run();
+  return written.meta.changes === 1;
 }
 
 /**

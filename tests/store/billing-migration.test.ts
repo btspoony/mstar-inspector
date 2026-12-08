@@ -658,8 +658,8 @@ describe("0145 upgrades an existing command journal without touching its rows", 
   });
 });
 
-describe("0148 partitions the inbox sequence by source", () => {
-  const SEQUENCE_MIGRATION = "0148_billing_event_sequence_sources.sql";
+describe("0152 partitions the inbox sequence by source", () => {
+  const SEQUENCE_MIGRATION = "0152_billing_event_sequence_sources.sql";
 
   /** The schema as it stood before the source-partition rebuild, from the real files. */
   function preSequence(): TestD1 {
@@ -844,7 +844,7 @@ describe("0148 partitions the inbox sequence by source", () => {
 
   test("a counter is positive and exists only for a local source", () => {
     const database = db();
-    // 0 is the allocation-race sentinel the 0150 trigger names; the column
+    // 0 is the allocation-race sentinel the 0154 trigger names; the column
     // CHECK still refuses every other out-of-domain value.
     expect(() =>
       database.raw
@@ -870,8 +870,8 @@ describe("0148 partitions the inbox sequence by source", () => {
   });
 });
 
-describe("0150 admission order is the commit order", () => {
-  const ADMISSION_MIGRATION = "0150_billing_event_admission_order.sql";
+describe("0154 admission order is the commit order", () => {
+  const ADMISSION_MIGRATION = "0154_billing_event_admission_order.sql";
 
   /** The schema as it stood before the admission log, from the real files. */
   function preAdmission(): TestD1 {
@@ -879,7 +879,7 @@ describe("0150 admission order is the commit order", () => {
     applyMigration(
       database,
       migrationsAfter(0).filter(
-        (name) => migrationNumber(name) <= migrationNumber("0148_billing_event_sequence_sources.sql"),
+        (name) => migrationNumber(name) <= migrationNumber("0152_billing_event_sequence_sources.sql"),
       ),
     );
     return wrapDb(database);
@@ -997,8 +997,8 @@ describe("0150 admission order is the commit order", () => {
   });
 });
 
-describe("0149 records a full refund of a not-yet-active period", () => {
-  const REFUND_MIGRATION = "0149_billing_period_refunds.sql";
+describe("0153 records a full refund of a not-yet-active period", () => {
+  const REFUND_MIGRATION = "0153_billing_period_refunds.sql";
 
   function columns(database: TestD1, table: string): string[] {
     return (database.raw.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(

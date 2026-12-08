@@ -1,4 +1,4 @@
--- 0149_billing_period_refunds.sql — a full refund of a period that has not
+-- 0153_billing_period_refunds.sql — a full refund of a period that has not
 -- started yet is an accepted fiscal fact, not stale evidence.
 --
 -- A future period is admitted as a deferral and only becomes the live period

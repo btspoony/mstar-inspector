@@ -269,8 +269,8 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `migrations/0143_quota_byok_rate.sql`: `quota_profiles.byok_rate_bps`, `NOT NULL DEFAULT 500 CHECK (0..1500)`.
 - `migrations/0144_billing_deferred_last_attempt.sql`: the retry-attempt column behind the two-bucket due scan.
 - `migrations/0145_billing_command_intent.sql`: the client intent hash and the command lease columns.
-- `migrations/0148_billing_event_sequence_sources.sql`: the rebuilt `billing_events` unique key `(workspace_id, source, sequence)` and stored `version` column (`1 | 2`, history copied as 1) with its append-only triggers, and `billing_event_sequence_counters` seeded only for the local `operator`/`system` streams.
-- `migrations/0150_billing_event_admission_order.sql`: `billing_event_admission_order` (the transaction-serialized admission ordinal, with a fail-closed version-1-only backfill) and the `billing allocation race` sentinel trigger.
+- `migrations/0152_billing_event_sequence_sources.sql`: the rebuilt `billing_events` unique key `(workspace_id, source, sequence)` and stored `version` column (`1 | 2`, history copied as 1) with its append-only triggers, and `billing_event_sequence_counters` seeded only for the local `operator`/`system` streams.
+- `migrations/0154_billing_event_admission_order.sql`: `billing_event_admission_order` (the transaction-serialized admission ordinal, with a fail-closed version-1-only backfill) and the `billing allocation race` sentinel trigger.
 
 ## Change obligations
 

@@ -112,6 +112,8 @@ export const zhCNAdmin: AdminDictionary = {
         lifecyclePublicationLaneMaxRequests: "生命周期发布通道请求数",
         lifecycleSelectLimit: "生命周期每次选择行数",
         lifecycleMaxAttempts: "生命周期最大尝试次数",
+        lifecycleTriggerMaxAttempts: "每个发布显式重试次数",
+        lifecycleTriggerCooldownMs: "显式重试冷却（毫秒）",
         checkMaxRequests: "Check 每轮请求数",
         checkRunBudgetMs: "Check 整轮预算（毫秒）",
         checkPerRequestMs: "Check 单请求超时（毫秒）",

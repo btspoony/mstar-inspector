@@ -1,4 +1,4 @@
--- 0148_billing_event_sequence_sources.sql — one ordered event stream per
+-- 0152_billing_event_sequence_sources.sql — one ordered event stream per
 -- `(workspace_id, source)`.
 --
 -- Version 1 ordered one tenant's events as ONE numbered stream. That made the
