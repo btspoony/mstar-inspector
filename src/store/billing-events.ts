@@ -120,19 +120,27 @@ export type LocalBillingSource = "operator" | "system";
  * derived effect are written under the position it allocated, and a batch that
  * fails rolls the allocation back instead of leaving a gap. The gateway stream
  * has no counter here: the gateway is its own allocator.
+ *
+ * The update only lands while the counter still holds the value this attempt
+ * read. A competing allocation therefore changes zero rows, and the sentinel
+ * below turns that into the one retryable contention — never a silent second
+ * position and never a business error mistaken for one.
  */
 function allocateSequenceStatement(
   db: D1Like,
   workspaceId: string,
   source: LocalBillingSource,
+  expectedNext: number,
 ): D1StatementLike {
   return stmt(
     db,
     `INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence)
      VALUES (?1, ?2, 2)
-     ON CONFLICT (workspace_id, source) DO UPDATE SET next_sequence = next_sequence + 1`,
+     ON CONFLICT (workspace_id, source) DO UPDATE SET next_sequence = next_sequence + 1
+      WHERE next_sequence = ?3`,
     workspaceId,
     source,
+    expectedNext,
   );
 }
 
@@ -593,7 +601,8 @@ async function nextAllocationPosition(
 /**
  * The one-row change sentinel for the allocation above: a zero-change
  * allocation aborts the batch before any receipt can claim a position the
- * counter did not hand out. The NULL `next_sequence` cannot commit.
+ * counter did not hand out. `0` is illegal and the 0150 trigger names it
+ * `billing allocation race`, which is the only store failure that retries.
  */
 function allocationGuardStatement(
   db: D1Like,
@@ -603,9 +612,25 @@ function allocationGuardStatement(
   return stmt(
     db,
     `INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence)
-     SELECT ?1, ?2, NULL WHERE changes() = 0`,
+     SELECT ?1, ?2, 0 WHERE changes() = 0`,
     workspaceId,
     source,
+  );
+}
+
+/**
+ * The admission-order row this applying batch records. The database assigns the
+ * ordinal inside the batch, so it is the commit order accepted events actually
+ * took — the only cross-source order the supersession rule trusts.
+ */
+function admissionStatement(db: D1Like, event: BillingEventEnvelope): D1StatementLike {
+  return stmt(
+    db,
+    `INSERT INTO billing_event_admission_order (source, source_event_id, workspace_id)
+     VALUES (?1, ?2, ?3)`,
+    event.source,
+    event.sourceEventId,
+    event.workspaceId,
   );
 }
 
@@ -1430,13 +1455,14 @@ export async function applyBillingEvent(
       ? null
       : await nextAllocationPosition(db, event.workspaceId, input.localSource);
   const statements: D1StatementLike[] = [];
-  if (input.localSource !== undefined) {
+  if (input.localSource !== undefined && openingPosition !== null) {
     statements.push(
-      allocateSequenceStatement(db, event.workspaceId, input.localSource),
+      allocateSequenceStatement(db, event.workspaceId, input.localSource, openingPosition),
       allocationGuardStatement(db, event.workspaceId, input.localSource),
     );
   }
   statements.push(
+    admissionStatement(db, event),
     inboxStatement(db, event, parsed.payloadHash, deferred ? "deferred" : "applied", nowIso, local
       ? { live: true, allocatedSequence: true }
       : { ordered: true }),
@@ -1461,13 +1487,14 @@ export async function applyBillingEvent(
     if (!(await workspaceExists(db, event.workspaceId))) {
       return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
     }
-    // A refused batch leaves the counter where the attempt found it. Only a
-    // competing allocation can move that watermark, so a business refusal is
-    // surfaced as itself instead of being retried as a lost race.
+    // The allocation statement is a compare-and-set and its zero-row sentinel
+    // names `billing allocation race`: that contention is the ONLY retryable
+    // failure. A business refusal, a fence or a storage fault is the caller's
+    // answer even when another writer advanced a counter meanwhile.
     if (
       input.localSource !== undefined &&
-      openingPosition !== null &&
-      (await nextAllocationPosition(db, event.workspaceId, input.localSource)) > openingPosition
+      err instanceof Error &&
+      /billing allocation race/.test(err.message)
     ) {
       return { kind: "conflict" };
     }
@@ -1536,7 +1563,7 @@ export const BILLING_DUE_ROW_CAP = 100;
  */
 const dueBucketSql = (condition: string) => `
       SELECT d.source, d.source_event_id, d.workspace_id, d.due_at,
-              d.catalog_version_id, e.payload, e.sequence, e.received_at,
+              d.catalog_version_id, e.payload, e.sequence,
               json_extract(e.payload, '$.subscriptionRef') AS subscription_ref
          FROM billing_deferred_events d
          JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
@@ -1578,11 +1605,11 @@ export type ApplyDueBillingEventsResult = {
  * deferral row's `applied_at` is the evidence that this decision took effect.
  * Otherwise an older deferral could overwrite the newer one it lands behind.
  *
- * `?3` is the deferred event's `subscriptionRef`, `?4` its `periodStart`, `?5`
- * its source and `?7` the instant its own receipt was admitted. Positions are
- * compared only inside that source (`later.source = ?5 AND later.sequence > ?2`);
- * an operator override or system retirement is compared by ADMISSION time
- * instead, because its authority is not a number shared with this stream.
+ * `?3` is the deferred event's `subscriptionRef`, `?4` its `periodStart`, and
+ * `?5`/`?6` its source and source event id. Positions are compared only inside
+ * that source (`later.source = ?5 AND later.sequence > ?2`); an operator
+ * override or system retirement is compared by its ADMISSION ORDINAL instead,
+ * because its authority is not a number shared with this stream.
  */
 const SUPERSEDED_SQL = `
   EXISTS (
@@ -1601,12 +1628,27 @@ const SUPERSEDED_SQL = `
          -- only when it was ADMITTED after this deferral: a decision the
          -- operator took before the tenant bought the period did not displace
          -- it, and an arbitrary older override must not cancel a later sale.
+         -- The admission ordinal is assigned inside the applying batch, so it
+         -- is commit order rather than a caller clock.
          (
            (
              later.type = 'operator.plan_override'
              OR (later.type = 'subscription.expired' AND later.source = 'system')
            )
-           AND later.received_at > ?7
+           AND (
+             SELECT later_admission.ordinal
+               FROM billing_event_admission_order later_admission
+              WHERE later_admission.source = later.source
+                AND later_admission.source_event_id = later.source_event_id
+           ) > COALESCE(
+             (
+               SELECT deferred_admission.ordinal
+                 FROM billing_event_admission_order deferred_admission
+                WHERE deferred_admission.source = ?5
+                  AND deferred_admission.source_event_id = ?6
+             ),
+             0
+           )
          )
          OR (
            -- Everything else compares positions only inside one source stream.
@@ -1656,7 +1698,6 @@ function deferredFenceStatement(
     source_event_id: string;
     workspace_id: string;
     sequence: number;
-    received_at: string;
     due_at: string;
     subscription_ref: string | null;
   },
@@ -1674,7 +1715,6 @@ function deferredFenceStatement(
       row.due_at,
       row.source,
       row.source_event_id,
-      row.received_at,
     ],
   });
 }
@@ -1704,7 +1744,6 @@ export async function applyDueBillingEvents(
     catalog_version_id: string | null;
     payload: string;
     sequence: number;
-    received_at: string;
     subscription_ref: string | null;
   };
   /** What one row's application decided, so the scan can count it. */
@@ -1756,7 +1795,6 @@ export async function applyDueBillingEvents(
         row.due_at,
         row.source,
         row.source_event_id,
-        row.received_at,
       )
       .first<{ relevant: number }>();
     if ((stillRelevant?.relevant ?? 0) === 0) {
@@ -1901,7 +1939,6 @@ export async function applyDueBillingEvents(
           row.due_at,
           row.source,
           row.source_event_id,
-          row.received_at,
         )
         .first<{ moved: number }>();
       if ((moved?.moved ?? 0) === 1) {
@@ -2145,6 +2182,7 @@ export async function workspaceRetirementBillingStatements(
   // row's idempotency identity byte-identical to an intake event's.
   const parsed = await parseBillingEvent(event);
   if (!parsed.ok) throw new Error(`retirement event is not canonical: ${parsed.code}/${parsed.field}`);
+  const expectedNext = await nextAllocationPosition(db, workspaceId, "system");
   // A retirement that will not be written (refused, already retired, the same
   // event already stored, or no subscription left to expire) must not consume a
   // system position either: the counter advances exactly when the receipt does.
@@ -2166,9 +2204,10 @@ export async function workspaceRetirementBillingStatements(
        SELECT ?1, 'system', 2
         WHERE ${writesEvent}
        ON CONFLICT (workspace_id, source) DO UPDATE SET next_sequence = next_sequence + 1
-        WHERE ${writesEvent}`,
+        WHERE ${writesEvent} AND next_sequence = ?3`,
       workspaceId,
       event.sourceEventId,
+      expectedNext,
     ),
     // One-row sentinel for the allocation: a zero-change allocation aborts the
     // batch instead of letting the receipt claim a position the counter did not
@@ -2177,7 +2216,17 @@ export async function workspaceRetirementBillingStatements(
     stmt(
       db,
       `INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence)
-       SELECT ?1, 'system', NULL WHERE changes() = 0 AND ${writesEvent}`,
+       SELECT ?1, 'system', 0 WHERE changes() = 0 AND ${writesEvent}`,
+      workspaceId,
+      event.sourceEventId,
+    ),
+    // The admission ordinal goes in only for a retirement that is writing its
+    // event: `writesEvent` still sees an absent receipt here, and a receipt
+    // that lands nowhere aborts the batch and takes this row with it.
+    stmt(
+      db,
+      `INSERT INTO billing_event_admission_order (source, source_event_id, workspace_id)
+       SELECT 'system', ?2, ?1 WHERE ${writesEvent}`,
       workspaceId,
       event.sourceEventId,
     ),

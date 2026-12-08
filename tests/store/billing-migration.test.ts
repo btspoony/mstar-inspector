@@ -842,10 +842,19 @@ describe("0148 partitions the inbox sequence by source", () => {
 
   test("a counter is positive and exists only for a local source", () => {
     const database = db();
+    // 0 is the allocation-race sentinel the 0150 trigger names; the column
+    // CHECK still refuses every other out-of-domain value.
     expect(() =>
       database.raw
         .prepare(
           "INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence) VALUES (?, 'operator', 0)",
+        )
+        .run(WORKSPACE),
+    ).toThrow(/billing allocation race/);
+    expect(() =>
+      database.raw
+        .prepare(
+          "INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence) VALUES (?, 'operator', -1)",
         )
         .run(WORKSPACE),
     ).toThrow(/CHECK/);
@@ -853,6 +862,105 @@ describe("0148 partitions the inbox sequence by source", () => {
       database.raw
         .prepare(
           "INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence) VALUES (?, 'gateway', 2)",
+        )
+        .run(WORKSPACE),
+    ).toThrow(/CHECK/);
+  });
+});
+
+describe("0150 admission order is the commit order", () => {
+  const ADMISSION_MIGRATION = "0150_billing_event_admission_order.sql";
+
+  /** The schema as it stood before the admission log, from the real files. */
+  function preAdmission(): TestD1 {
+    const database = new Database(":memory:");
+    applyMigration(
+      database,
+      migrationsAfter(0).filter(
+        (name) => migrationNumber(name) <= migrationNumber("0148_billing_event_sequence_sources.sql"),
+      ),
+    );
+    return wrapDb(database);
+  }
+
+  function seedEvent(
+    database: TestD1,
+    source: string,
+    sourceEventId: string,
+    sequence: number,
+    receivedAt: string,
+  ): void {
+    database.raw
+      .prepare(
+        `INSERT INTO billing_events (
+           source, source_event_id, workspace_id, sequence, type, occurred_at,
+           effective_at, payload, payload_hash, outcome, received_at
+         ) VALUES (?, ?, ?, ?, 'subscription.started', ?, ?, '{}', ?, 'applied', ?)`,
+      )
+      .run(source, sourceEventId, WORKSPACE, sequence, AT, AT, `hash-${sourceEventId}`, receivedAt);
+  }
+
+  test("existing rows are seeded in their stored received_at order", () => {
+    const database = preAdmission();
+    seedEvent(database, "gateway", "evt-late", 3, "2026-12-03T00:00:00.000Z");
+    seedEvent(database, "operator", "evt-early", 1, "2026-12-01T00:00:00.000Z");
+    seedEvent(database, "system", "evt-mid", 2, "2026-12-02T00:00:00.000Z");
+
+    applyMigration(database.raw, [ADMISSION_MIGRATION]);
+
+    expect(columns(database, "billing_event_admission_order")).toEqual([
+      "ordinal",
+      "source",
+      "source_event_id",
+      "workspace_id",
+    ]);
+    expect(
+      database.raw
+        .query("SELECT source_event_id FROM billing_event_admission_order ORDER BY ordinal")
+        .all(),
+    ).toEqual([
+      { source_event_id: "evt-early" },
+      { source_event_id: "evt-mid" },
+      { source_event_id: "evt-late" },
+    ]);
+    // Every stored event received exactly one admission row.
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_event_admission_order").get(),
+    ).toEqual({ n: 3 });
+  });
+
+  test("one admission row per source event, and new ordinals follow the stored maximum", () => {
+    const database = db();
+    const insert = database.raw.prepare(
+      "INSERT INTO billing_event_admission_order (source, source_event_id, workspace_id) VALUES (?, ?, ?)",
+    );
+    insert.run("gateway", "evt-1", WORKSPACE);
+    insert.run("operator", "evt-1", WORKSPACE);
+    // The same event identity under one source is one admission.
+    expect(() => insert.run("gateway", "evt-1", WORKSPACE)).toThrow(/UNIQUE/);
+
+    const ordinals = database.raw
+      .query<{ ordinal: number }, []>(
+        "SELECT ordinal FROM billing_event_admission_order ORDER BY ordinal",
+      )
+      .all();
+    expect(ordinals).toHaveLength(2);
+    expect(ordinals[0]!.ordinal).toBeLessThan(ordinals[1]!.ordinal);
+  });
+
+  test("the allocation sentinel names the race, and the counter still refuses overflow", () => {
+    const database = db();
+    expect(() =>
+      database.raw
+        .prepare(
+          "INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence) VALUES (?, 'operator', 0)",
+        )
+        .run(WORKSPACE),
+    ).toThrow(/billing allocation race/);
+    expect(() =>
+      database.raw
+        .prepare(
+          "INSERT INTO billing_event_sequence_counters (workspace_id, source, next_sequence) VALUES (?, 'operator', 9007199254740992)",
         )
         .run(WORKSPACE),
     ).toThrow(/CHECK/);
