@@ -1012,15 +1012,15 @@ describe("0149 records a full refund of a not-yet-active period", () => {
     );
   }
 
-  function seedEvent(database: TestD1, sourceEventId: string): void {
+  function seedEvent(database: TestD1, sourceEventId: string, sequence = 1): void {
     database.raw
       .prepare(
         `INSERT INTO billing_events (
            source, source_event_id, workspace_id, sequence, version, type, occurred_at,
            effective_at, payload, payload_hash, outcome, received_at
-         ) VALUES ('gateway', ?, ?, 1, 2, 'subscription.refunded', ?, ?, '{}', ?, 'applied', ?)`,
+         ) VALUES ('gateway', ?, ?, ?, 2, 'subscription.refunded', ?, ?, '{}', ?, 'applied', ?)`,
       )
-      .run(sourceEventId, WORKSPACE, AT, AT, `hash-${sourceEventId}`, AT);
+      .run(sourceEventId, WORKSPACE, sequence, AT, AT, `hash-${sourceEventId}`, AT);
   }
 
   function seedRefund(database: TestD1, overrides: { refundId?: string; eventId?: string } = {}): void {
@@ -1059,8 +1059,17 @@ describe("0149 records a full refund of a not-yet-active period", () => {
 
     seedEvent(database, "evt-refund");
     seedRefund(database);
-    // The same business refund of the same period cannot be recorded twice.
+    // The same transport identity cannot be recorded twice — the primary key.
     expect(() => seedRefund(database)).toThrow(/UNIQUE constraint failed/);
+
+    // A DIFFERENT valid inbox identity carrying the same business refund of the
+    // same period is refused by the four-column identity, not by the inbox key:
+    // each insert below is a distinct row of `billing_events`.
+    seedEvent(database, "evt-refund-other", 2);
+    expect(() => seedRefund(database, { eventId: "evt-refund-other" })).toThrow(
+      /UNIQUE constraint failed: billing_period_refunds\.workspace_id, billing_period_refunds\.subscription_ref, billing_period_refunds\.period_start, billing_period_refunds\.refund_id/,
+    );
+    expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_period_refunds").get()).toEqual({ n: 1 });
   });
 
   test("only a full refund has a defined outcome, and the rows are append-only", () => {

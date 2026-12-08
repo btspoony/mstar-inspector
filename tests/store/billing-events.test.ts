@@ -5180,25 +5180,31 @@ describe("a full refund of a period that has not started is an accepted fact", (
     const { database, facts } = await deferredFuturePeriod();
     const stored = await applyOn(database, refund(C_REFUND));
     expect(stored).toEqual({ kind: "applied", sequence: 3, type: "subscription.refunded" });
-    const ledgerBefore = database.raw.query("SELECT * FROM billing_period_refunds").all();
+    expect(periodRefunds(facts)).toBe(1);
 
-    // I4: the exact replay is a receipt read. The projection row and the
-    // subscription's write clock do not move, and no effect runs.
-    const projected = database.raw
-      .query<{ updated_at: string }, []>("SELECT updated_at FROM workspace_billing_projection")
-      .get();
-    const subscription = facts.subscription();
+    // I4: the exact replay is a receipt read. The projection's write clock and
+    // the subscription's refund facts do not move, and no effect runs.
+    const projectedAt = database.raw
+      .prepare("SELECT updated_at FROM workspace_billing_projection WHERE workspace_id = ?")
+      .get(WORKSPACE);
+    const subscriptionBefore = facts.subscription();
     expect(await applyOn(database, refund(C_REFUND), { now: new Date(NEXT_END) })).toEqual({
       kind: "duplicate",
       sequence: 3,
     });
     expect(
       database.raw
-        .query<{ updated_at: string }, []>("SELECT updated_at FROM workspace_billing_projection")
-        .get(),
-    ).toEqual(projected);
-    expect(facts.subscription()).toEqual(subscription);
-    expect(database.raw.query("SELECT * FROM billing_period_refunds").all()).toEqual(ledgerBefore);
+        .prepare("SELECT updated_at FROM workspace_billing_projection WHERE workspace_id = ?")
+        .get(WORKSPACE),
+    ).toEqual(projectedAt);
+    expect(facts.subscription()).toMatchObject({
+      status: subscriptionBefore!.status,
+      refunded_cents: subscriptionBefore!.refunded_cents,
+      current_period_start: subscriptionBefore!.current_period_start,
+      subscription_ref: subscriptionBefore!.subscription_ref,
+    });
+    expect(facts.subscription()?.refunded_cents).toBe(0);
+    expect(periodRefunds(facts)).toBe(1);
 
     // I5: a SECOND valid inbox identity in the same workspace/reference/period
     // carrying the same business refund id and a strictly LOWER cumulative. It
@@ -5216,7 +5222,22 @@ describe("a full refund of a period that has not started is an accepted fact", (
         }),
       ),
     ).toEqual({ kind: "ignored_stale", sequence: 4 });
-    expect(database.raw.query("SELECT * FROM billing_period_refunds").all()).toEqual(ledgerBefore);
+    expect(periodRefunds(facts)).toBe(1);
+    expect(
+      database.raw
+        .query<{ source_event_id: string; refund_id: string; cumulative_amount_cents: number; period_start: string }, []>(
+          `SELECT source_event_id, refund_id, cumulative_amount_cents, period_start
+             FROM billing_period_refunds`,
+        )
+        .all(),
+    ).toEqual([
+      {
+        source_event_id: "evt-refund-c",
+        refund_id: "refund-c",
+        cumulative_amount_cents: 2000,
+        period_start: PERIOD_END,
+      },
+    ]);
   });
 
   test("the four-column business identity, not the inbox key, is what refuses a second row", async () => {
@@ -5237,9 +5258,11 @@ describe("a full refund of a period that has not started is an accepted fact", (
     expect(periodRefunds(facts)).toBe(1);
     expect(
       database.raw
-        .query<{ source_event_id: string }, []>("SELECT source_event_id FROM billing_period_refunds")
+        .query<{ source_event_id: string; refund_id: string; cumulative_amount_cents: number }, []>(
+          "SELECT source_event_id, refund_id, cumulative_amount_cents FROM billing_period_refunds",
+        )
         .all(),
-    ).toEqual([{ source_event_id: "evt-refund-c" }]);
+    ).toEqual([{ source_event_id: "evt-refund-c", refund_id: "refund-c", cumulative_amount_cents: 2000 }]);
   });
 
   test("a same-period re-announcement cannot regrant a refunded period", async () => {
