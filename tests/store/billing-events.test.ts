@@ -5103,6 +5103,36 @@ describe("a full refund of a period that has not started is an accepted fact", (
     return { database, facts, before: await liveBalance(database) };
   }
 
+  /** A second, still-open deferral of the future period C. */
+  function seedOpenSibling(database: TestD1, sequence = 5): void {
+    database.raw
+      .prepare(
+        `INSERT INTO billing_events (
+           source, source_event_id, workspace_id, sequence, version, type, occurred_at,
+           effective_at, payload, payload_hash, outcome, received_at
+         ) VALUES ('gateway', 'evt-early-sibling', ?, ?, 2, 'subscription.renewed', ?, ?, ?, 'hash-early-sibling', 'deferred', ?)`,
+      )
+      .run(
+        WORKSPACE,
+        sequence,
+        AT,
+        PERIOD_END,
+        JSON.stringify({
+          subscriptionRef: "sub-1",
+          planId: "pro",
+          periodStart: PERIOD_END,
+          periodEnd: NEXT_END,
+        }),
+        AT,
+      );
+    database.raw
+      .prepare(
+        `INSERT INTO billing_deferred_events (source, source_event_id, workspace_id, due_at)
+         VALUES ('gateway', 'evt-early-sibling', ?, ?)`,
+      )
+      .run(WORKSPACE, PERIOD_END);
+  }
+
   const periodRefunds = (facts: ReturnType<typeof factsOf>): number =>
     facts.count("SELECT COUNT(*) AS n FROM billing_period_refunds");
 
@@ -5146,21 +5176,70 @@ describe("a full refund of a period that has not started is an accepted fact", (
     expect(await liveBalance(database)).toEqual(before);
   });
 
-  test("the exact replay is a duplicate and a lower cumulative replay is stale", async () => {
+  test("the exact replay is a duplicate and a strictly lower cumulative replay is stale", async () => {
     const { database, facts } = await deferredFuturePeriod();
-    await applyOn(database, refund(C_REFUND));
+    const stored = await applyOn(database, refund(C_REFUND));
+    expect(stored).toEqual({ kind: "applied", sequence: 3, type: "subscription.refunded" });
+    const ledgerBefore = database.raw.query("SELECT * FROM billing_period_refunds").all();
 
-    expect(await applyOn(database, refund(C_REFUND))).toEqual({ kind: "duplicate", sequence: 3 });
+    // I4: the exact replay is a receipt read. The projection row and the
+    // subscription's write clock do not move, and no effect runs.
+    const projected = database.raw
+      .query<{ updated_at: string }, []>("SELECT updated_at FROM workspace_billing_projection")
+      .get();
+    const subscription = facts.subscription();
+    expect(await applyOn(database, refund(C_REFUND), { now: new Date(NEXT_END) })).toEqual({
+      kind: "duplicate",
+      sequence: 3,
+    });
+    expect(
+      database.raw
+        .query<{ updated_at: string }, []>("SELECT updated_at FROM workspace_billing_projection")
+        .get(),
+    ).toEqual(projected);
+    expect(facts.subscription()).toEqual(subscription);
+    expect(database.raw.query("SELECT * FROM billing_period_refunds").all()).toEqual(ledgerBefore);
 
-    // A distinct delivery carrying the same business refund describes a state
-    // the ledger already recorded: no second effect, no second row.
+    // I5: a SECOND valid inbox identity in the same workspace/reference/period
+    // carrying the same business refund id and a strictly LOWER cumulative. It
+    // is a new delivery (no primary-key collision) that the four-column business
+    // identity already recorded, so the row set must not grow.
     expect(
       await applyOn(
         database,
-        refund({ ...C_REFUND, sourceEventId: "evt-refund-c-again", sequence: 4 }),
+        refund({
+          ...C_REFUND,
+          sourceEventId: "evt-refund-c-lower",
+          sequence: 4,
+          amountCents: 1000,
+          cumulativeAmountCents: 1000,
+        }),
       ),
     ).toEqual({ kind: "ignored_stale", sequence: 4 });
+    expect(database.raw.query("SELECT * FROM billing_period_refunds").all()).toEqual(ledgerBefore);
+  });
+
+  test("the four-column business identity, not the inbox key, is what refuses a second row", async () => {
+    const { database, facts } = await deferredFuturePeriod();
+    await applyOn(database, refund(C_REFUND));
+
+    // Two deliveries of the same business refund of the same period under
+    // different transport identities: the unique identity is what makes the
+    // second insert inert, and the branch's cumulative check is what answers
+    // it without a write.
+    const second = refund({
+      ...C_REFUND,
+      sourceEventId: "evt-refund-c-other-transport",
+      sequence: 4,
+    });
+    expect(await applyOn(database, second)).toEqual({ kind: "ignored_stale", sequence: 4 });
+
     expect(periodRefunds(facts)).toBe(1);
+    expect(
+      database.raw
+        .query<{ source_event_id: string }, []>("SELECT source_event_id FROM billing_period_refunds")
+        .all(),
+    ).toEqual([{ source_event_id: "evt-refund-c" }]);
   });
 
   test("a same-period re-announcement cannot regrant a refunded period", async () => {
@@ -5285,6 +5364,161 @@ describe("a full refund of a period that has not started is an accepted fact", (
 
     expect(facts.inbox().find((row) => row.source_event_id === "evt-reannounce")?.outcome).toBe("ignored_stale");
     expect(facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)).toBe(false);
+    expect(await liveBalance(database)).toEqual(before);
+  });
+
+  test("a sibling deferral keeping the period open does not divert the refund from the live branch", async () => {
+    const { database, facts } = await deferredFuturePeriod();
+    // Activation applies the period, so C is live.
+    await applyDueBillingEvents(database, new Date(PERIOD_END));
+    expect(facts.subscription()).toMatchObject({ current_period_start: PERIOD_END, status: "active" });
+
+    // A second, still-open deferral of the SAME period — the sibling the C1
+    // scenario leaves behind when it is not the row activation applied.
+    seedOpenSibling(database);
+
+    const liveLot = `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`;
+
+    // The open sibling must not be read as "this period is still only a
+    // promise": the refund is the ordinary refund of what the tenant holds.
+    expect(await applyOn(database, refund({ ...C_REFUND, sequence: 6 }), { now: new Date(PERIOD_END) })).toEqual({
+      kind: "applied",
+      sequence: 6,
+      type: "subscription.refunded",
+    });
+
+    expect(periodRefunds(facts)).toBe(0);
+    expect(facts.subscription()).toMatchObject({ status: "refunded", refunded_cents: 2000 });
+    expect(facts.lots().find((lot) => lot.id === liveLot)?.remaining_micros).toBe(0);
+    expect((await liveBalance(database)).balanceMicros).toBe(0);
+
+    // The sibling is superseded by the refund it now names, not left retrying.
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toMatchObject({ status: "refunded" });
+  });
+
+  test("a fence lost to activation retries into the live refund and expires the lot", async () => {
+    const { database, facts } = await deferredFuturePeriod();
+    const liveLot = `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`;
+
+    // Activation commits before the refund's batch AND a second admission of
+    // the same period is still open afterwards, so "a deferral is open" alone
+    // would let the stale branch commit against a period the tenant now holds.
+    const racing = raceBeforeBatch(database, async () => {
+      await applyDueBillingEvents(database, new Date(PERIOD_END));
+      seedOpenSibling(database, 9);
+    });
+
+    expect(
+      await applyOn(racing, refund({ ...C_REFUND, sequence: 10 }), { now: new Date(PERIOD_END) }),
+    ).toEqual({ kind: "applied", sequence: 10, type: "subscription.refunded" });
+
+    // Retried as the live refund: terminal status, the full cumulative, C's lot
+    // expired — not a recorded future fact.
+    expect(periodRefunds(facts)).toBe(0);
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      status: "refunded",
+      refunded_cents: 2000,
+    });
+    expect(facts.lots().find((lot) => lot.id === liveLot)?.remaining_micros).toBe(0);
+    expect(facts.entries().filter((entry) => entry.kind === "expire").length).toBeGreaterThan(0);
+    expect((await liveBalance(database)).balanceMicros).toBe(0);
+
+    // The stale sibling cannot revive the refunded period either.
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toMatchObject({ status: "refunded", refunded_cents: 2000 });
+    expect(facts.lots().find((lot) => lot.id === liveLot)?.remaining_micros).toBe(0);
+  });
+
+  test("a full refund of C does not supersede the deferral of D", async () => {
+    const { database, facts } = await deferredFuturePeriod();
+    // A second future period D, announced and deferred too.
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-early-d",
+          type: "subscription.renewed",
+          sequence: 3,
+          periodStart: NEXT_END,
+          periodEnd: "2027-03-05T00:00:00.000Z",
+        }),
+      ),
+    ).toEqual({ kind: "deferred", sequence: 3, dueAt: NEXT_END });
+
+    // Refund C only.
+    expect(await applyOn(database, refund({ ...C_REFUND, sequence: 4 }))).toEqual({
+      kind: "applied",
+      sequence: 4,
+      type: "subscription.refunded",
+    });
+    expect(
+      database.raw
+        .query<{ source_event_id: string; superseded_at: string | null }, []>(
+          "SELECT source_event_id, superseded_at FROM billing_deferred_events ORDER BY source_event_id",
+        )
+        .all(),
+    ).toEqual([
+      { source_event_id: "evt-early", superseded_at: AT },
+      { source_event_id: "evt-early-d", superseded_at: null },
+    ]);
+
+    // D still activates on its own due instant; C never does.
+    expect(await applyDueBillingEvents(database, new Date(NEXT_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()?.current_period_start).toBe(NEXT_END);
+    expect(facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)).toBe(false);
+    expect(
+      facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${NEXT_END}`)?.remaining_micros,
+    ).toBe(INCLUDED_MICROS);
+  });
+
+  test("a refund committed before a future announcement's batch leaves no open deferral", async () => {
+    const { database, facts, before } = await deferredFuturePeriod();
+    // I3: the announcement is prepared while nothing records the period as
+    // refunded; the refund commits before its batch. The write-clock fence fires
+    // even though the period is still in the future.
+    const racing = raceBeforeBatch(database, () => applyOn(database, refund(C_REFUND)));
+
+    expect(
+      await applyOn(
+        racing,
+        started({
+          sourceEventId: "evt-late-announce",
+          type: "subscription.renewed",
+          sequence: 4,
+          periodStart: PERIOD_END,
+          periodEnd: NEXT_END,
+        }),
+        { now: new Date(Date.parse(AT) + 60_000) },
+      ),
+    ).toEqual({ kind: "ignored_stale", sequence: 4 });
+
+    // The announcement is recorded as stale evidence and schedules nothing.
+    expect(facts.inbox().find((row) => row.source_event_id === "evt-late-announce")?.outcome).toBe(
+      "ignored_stale",
+    );
+    expect(
+      database.raw
+        .query<{ source_event_id: string }, []>("SELECT source_event_id FROM billing_deferred_events")
+        .all(),
+    ).toEqual([{ source_event_id: "evt-early" }]);
+    expect(facts.subscription()?.current_period_start).toBe(AT);
     expect(await liveBalance(database)).toEqual(before);
   });
 

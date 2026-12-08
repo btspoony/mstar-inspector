@@ -898,6 +898,20 @@ const OPEN_DEFERRAL_SQL = `EXISTS (
      AND d.applied_at IS NULL AND d.superseded_at IS NULL
      AND json_extract(e.payload, '$.subscriptionRef') = ?3)`;
 
+/** Whether this exact period is the tenant's live period right now. */
+async function periodIsLive(
+  db: D1Like,
+  workspaceId: string,
+  subscriptionRef: string,
+  periodStart: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT CASE WHEN ${LIVE_PERIOD_SQL} THEN 1 ELSE 0 END AS live`)
+    .bind(workspaceId, periodStart, subscriptionRef)
+    .first<{ live: number }>();
+  return (row?.live ?? 0) === 1;
+}
+
 /** Whether this exact future period still has an open deferral. */
 async function openDeferralExists(
   db: D1Like,
@@ -911,6 +925,15 @@ async function openDeferralExists(
     .first<{ open: number }>();
   return (row?.open ?? 0) === 1;
 }
+
+/**
+ * Whether this period is the tenant's live period right now. A full refund of a
+ * period that has come live is the ordinary refund of what the tenant holds,
+ * never a recorded future fact.
+ */
+const LIVE_PERIOD_SQL = `EXISTS (
+  SELECT 1 FROM workspace_subscriptions s
+   WHERE s.workspace_id = ?1 AND s.subscription_ref = ?3 AND s.current_period_start = ?2)`;
 
 /** The cumulative a full refund already recorded for this exact period, if any. */
 async function recordedPeriodRefundCents(
@@ -949,7 +972,11 @@ function deferredPeriodRefundStatements(
       id: `period-refund-fence:${refundId}`,
       workspaceId: event.workspaceId,
       nowIso,
-      conditionSql: `NOT (${OPEN_DEFERRAL_SQL})`,
+      // Two facts must still hold at the write clock: a deferral of this period
+      // is open, so the sale is still a promise, and the period is NOT the live
+      // one. A sibling deferral may keep this open after activation applied
+      // another, so the live check is what routes that case to the live refund.
+      conditionSql: `NOT (${OPEN_DEFERRAL_SQL}) OR ${LIVE_PERIOD_SQL}`,
       binds: [event.workspaceId, periodStart, subscriptionRef],
     }),
     stmt(
@@ -1063,6 +1090,19 @@ async function subscriptionTransitionStatements(
           now,
           catalogStatements,
           catalogFences,
+        );
+        // The read above is a preparation read. A full refund of this exact
+        // period that commits since is its terminal fact, so the deferral must
+        // not be scheduled either: the fence aborts the batch whole and the
+        // retry records the announcement as stale.
+        catalogFences.push(
+          ledgerFence(db, {
+            id: `period-refund-announce:${event.source}:${event.sourceEventId}`,
+            workspaceId: event.workspaceId,
+            nowIso,
+            conditionSql: periodRefundedSql("?1", "?2", "?3"),
+            binds: [event.workspaceId, subscriptionRef, periodStart],
+          }),
         );
         return { kind: "deferred", catalogVersionId: snapshot.id };
       }
@@ -1533,7 +1573,21 @@ export async function applyBillingEvent(
     .first<{ payload_hash: string; sequence: number }>();
   if (existing !== null) {
     if (existing.payload_hash !== parsed.payloadHash) return { kind: "conflict" };
-    await billingProjectionStatement(db, event.workspaceId, nowIso).run();
+    // A recorded period refund changed no subscription fact and wrote no
+    // projection, so its replay has nothing to repair: it is a receipt read,
+    // not a write.
+    const periodRefundReplay =
+      event.type === "subscription.refunded" &&
+      (await db
+        .prepare(
+          `SELECT 1 AS present FROM billing_period_refunds
+            WHERE source = ?1 AND source_event_id = ?2`,
+        )
+        .bind(event.source, event.sourceEventId)
+        .first<{ present: number }>()) !== null;
+    if (!periodRefundReplay) {
+      await billingProjectionStatement(db, event.workspaceId, nowIso).run();
+    }
     return { kind: "duplicate", sequence: existing.sequence };
   }
 
@@ -1685,12 +1739,18 @@ export async function applyBillingEvent(
       if (
         attempt === 0 &&
         refundPayload !== null &&
-        !(await openDeferralExists(
+        (!(await openDeferralExists(
           db,
           event.workspaceId,
           refundPayload.subscriptionRef,
           refundPayload.periodStart,
-        ))
+        )) ||
+          (await periodIsLive(
+            db,
+            event.workspaceId,
+            refundPayload.subscriptionRef,
+            refundPayload.periodStart,
+          )))
       ) {
         prepared = await prepare();
         if (prepared.kind === "stale") return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
@@ -1897,10 +1957,21 @@ const SUPERSEDED_SQL = `
              OR (
                -- A partial refund leaves the subscription in force (it only
                -- revokes some unused value), so the deferred renewal must still
-               -- be granted.
+               -- be granted. A full refund is one of two different facts: one a
+               -- future period recorded as given back — that is that period's
+               -- own fact and may not cancel a different future period — and
+               -- one that closed the live subscription, after which every
+               -- future period of that reference is moot.
                later.type = 'subscription.refunded'
                AND json_extract(later.payload, '$.subscriptionRef') = ?3
                AND json_extract(later.payload, '$.kind') = 'full'
+               AND (
+                 NOT EXISTS (
+                   SELECT 1 FROM billing_period_refunds r
+                    WHERE r.source = later.source
+                      AND r.source_event_id = later.source_event_id)
+                 OR json_extract(later.payload, '$.periodStart') = ?4
+               )
              )
              OR (
                later.type IN ('subscription.started', 'subscription.renewed')
