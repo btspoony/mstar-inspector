@@ -1036,9 +1036,14 @@ describe("0153 records a full refund of a not-yet-active period", () => {
 
   test("the migration applies to a fresh database and sorts before the admission order", () => {
     const chain = migrationsAfter(0);
-    expect(chain.indexOf(REFUND_MIGRATION)).toBeLessThan(
-      chain.indexOf("0154_billing_event_admission_order.sql"),
-    );
+    const admission = "0154_billing_event_admission_order.sql";
+    // Presence first: `preAdmission()` cuts at the admission migration, so a
+    // refund file missing from the chain would leave 0154 upgrading a schema
+    // this test never applies, whatever the index comparison says.
+    expect(chain).toContain("0152_billing_event_sequence_sources.sql");
+    expect(chain).toContain(REFUND_MIGRATION);
+    expect(chain).toContain(admission);
+    expect(chain[chain.indexOf(admission) - 1]).toBe(REFUND_MIGRATION);
     expect(columns(createMigratedTestD1(), "billing_period_refunds")).toEqual([
       "source",
       "source_event_id",
