@@ -777,18 +777,17 @@ const SUBSCRIPTION_REANNOUNCE_SQL = `
  * different-reference replacement is still allowed, which is exactly how a
  * subscription swapped at the same instant is recorded.
  *
- * The payment state the new period starts with is `current`/NULL for a fresh
- * sale. `?8 = 1` derives it from the state that is live AT THE WRITE instead: a
- * deferred renewal applied while an unrecovered `past_due` is still in force
- * keeps that status and its pinned grace deadline, because a period boundary
- * does not settle a payment problem — and a payment event committed after the
- * scan's preparation must not be reverted by this upsert.
+ * The payment state the new period starts with is derived from the row that is
+ * live AT THE WRITE, in this same batch: an unrecovered `past_due` of the same
+ * subscription keeps its status and its EXACT pinned grace deadline, because a
+ * period boundary does not settle a payment problem and no later delivery must
+ * be needed to restore the admission state. Any other live state — none, a
+ * replacement naming another `subscriptionRef`, an inactive row, `current`, or
+ * a `past_due` without a grace deadline — starts `current`/NULL.
  *
- * The carried fact must belong to THIS sale: the live row has to be `active`
- * and name the incoming `subscriptionRef`. A replacement (or a row for another
- * subscription) starts `current` with no inherited grace; a historical
- * `past_due` of the same reference is not evidence of an unrecovered payment
- * problem on a different live subscription.
+ * The live row is the whole authority: an unrecovered payment problem is
+ * exactly that row's state, so the inbox is not consulted (an earlier event
+ * lookup can both race the row and misread the surviving state).
  */
 const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
   INSERT INTO workspace_subscriptions (
@@ -802,17 +801,10 @@ const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
          0
     FROM (
       SELECT CASE
-               WHEN ?8 = 0 THEN 0
                WHEN s.status <> 'active' THEN 0
                WHEN s.subscription_ref IS NULL OR s.subscription_ref <> ?4 THEN 0
                WHEN s.payment_status <> 'past_due' OR s.grace_until IS NULL THEN 0
-               WHEN (SELECT e.type FROM billing_events e
-                      WHERE e.workspace_id = ?1 AND e.outcome = 'applied'
-                        AND e.source = ?9
-                        AND e.type IN ('subscription.past_due', 'subscription.recovered')
-                        AND json_extract(e.payload, '$.subscriptionRef') = ?4
-                      ORDER BY e.sequence DESC LIMIT 1) = 'subscription.past_due' THEN 1
-               ELSE 0
+               ELSE 1
              END AS carry,
              s.grace_until
         FROM (SELECT 1) AS one
@@ -885,7 +877,6 @@ async function subscriptionTransitionStatements(
   event: BillingEventEnvelope,
   input: {
     actorLogin?: string;
-    carryPaymentAtWrite?: boolean;
     catalogVersionId?: string | null;
     auditId?: string;
   },
@@ -1004,8 +995,6 @@ async function subscriptionTransitionStatements(
           snapshot.id,
           periodStart,
           periodEnd,
-          input.carryPaymentAtWrite === true ? 1 : 0,
-          event.source,
         ),
       );
       if (replacement) {
@@ -1851,9 +1840,9 @@ export async function applyDueBillingEvents(
 
     const event = parsed.event;
     // The payment state this activation carries is derived INSIDE its write
-    // batch (`carryPaymentAtWrite`), so a `past_due` or `recovered` committed
-    // after this scan's reads can neither be reverted nor reinstated by a
-    // renewal prepared from stale evidence.
+    // batch from the live row, exactly like immediate intake, so a `past_due` or
+    // `recovered` committed after this scan's reads can neither be reverted nor
+    // reinstated by a renewal prepared from stale evidence.
     let transition: D1StatementLike[] | DeferredPeriod | "ignored_stale";
     const catalogStatements: D1StatementLike[] = [];
     const catalogFences: D1StatementLike[] = [];
@@ -1861,7 +1850,7 @@ export async function applyDueBillingEvents(
       transition = await subscriptionTransitionStatements(
         db,
         event,
-        { carryPaymentAtWrite: true, catalogVersionId: row.catalog_version_id },
+        { catalogVersionId: row.catalog_version_id },
         now,
         nowIso,
         catalogStatements,

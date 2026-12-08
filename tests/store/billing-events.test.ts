@@ -13,6 +13,11 @@ import { setWorkspacePlan } from "../../src/admin/workspaces";
 import { deleteWorkspace } from "../../src/dashboard/workspace-store";
 import { quoteBillingPlan } from "../../src/store/billing-catalog";
 import { creditDebitStatements, expireCreditLots, readCreditBalance } from "../../src/store/billing-credits";
+import {
+  creditEntitlementRefusal,
+  creditEntitlementSql,
+  readActiveSubscription,
+} from "../../src/store/billing-entitlement";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import {
   readWorkspaceBillingProjection,
@@ -177,6 +182,42 @@ type InboxFacts = { source_event_id: string; sequence: number; outcome: string }
 type AuditFacts = { action: string; detail_json: string | null };
 
 /** The stored facts, so a refusal can be proven to have written nothing. */
+/**
+ * The admission decision for one pinned period at `at`, from BOTH the read rule
+ * and the write-batch SQL predicate, so a durable boundary cannot silently
+ * disagree about a preserved dunning deadline.
+ */
+async function admissionAt(
+  database: TestD1,
+  pins: { periodStart: string; subscriptionRef: string; catalogVersionId: string },
+  at: string,
+): Promise<{ read: string | null; sql: number }> {
+  const read = creditEntitlementRefusal(await readActiveSubscription(database, WORKSPACE), pins, at);
+  const expression = creditEntitlementSql({
+    workspace: "?1",
+    at: "?2",
+    freePlan: "?3",
+    periodStart: "?4",
+    subscriptionRef: "?5",
+    catalogVersionId: "?6",
+  });
+  const row = database.raw
+    .query<{ admitted: number }, [string, string, string, string, string, string]>(
+      `SELECT ${expression} AS admitted`,
+    )
+    .get(WORKSPACE, at, "free", pins.periodStart, pins.subscriptionRef, pins.catalogVersionId);
+  return { read, sql: row?.admitted ?? 0 };
+}
+
+/** The catalog snapshot the live subscription row is pinned to. */
+function liveCatalogId(database: TestD1): string {
+  return database.raw
+    .query<{ catalog_version_id: string }, [string]>(
+      "SELECT catalog_version_id FROM workspace_subscriptions WHERE workspace_id = ?",
+    )
+    .get(WORKSPACE)!.catalog_version_id;
+}
+
 function factsOf(db: TestD1): {
   subscription(): SubscriptionFacts | null;
   lots(): LotFacts[];
@@ -627,8 +668,9 @@ describe("the subscription state machine derives grants and revocations", () => 
         grace_until: B_GRACE_UNTIL,
       });
 
-      // C pays. The consumer's own `renewed` transition clears the payment
-      // status — the behaviour the gateway's correction exists to answer.
+      // C pays while B is still unrecovered. The period boundary carries the
+      // dunning forward in the SAME batch — no follow-up delivery is needed to
+      // keep the admission state.
       expect(
         await applyOn(
           database,
@@ -643,23 +685,11 @@ describe("the subscription state machine derives grants and revocations", () => 
           { now: new Date(C_PAID_AT) },
         ),
       ).toMatchObject({ kind: "applied" });
-      expect(facts.subscription()).toMatchObject({ payment_status: "current", grace_until: null });
-
-      // The gateway's correction re-asserts B with the dunning instant it holds.
-      expect(
-        await applyOn(
-          database,
-          gatewayEvent({
-            sourceEventId: "evt-correction-b",
-            sequence: 4,
-            type: "subscription.past_due",
-            occurredAt: C_PAID_AT,
-            effectiveAt: B_DUNNED_AT,
-            payload: { subscriptionRef: "sub-1" },
-          }),
-          { now: new Date(C_PAID_AT) },
-        ),
-      ).toMatchObject({ kind: "applied" });
+      expect(facts.subscription()).toMatchObject({
+        current_period_start: C_START,
+        payment_status: "past_due",
+        grace_until: B_GRACE_UNTIL,
+      });
     }
 
     test("paying C leaves B dunned with its ORIGINAL grace deadline", async () => {
@@ -675,12 +705,85 @@ describe("the subscription state machine derives grants and revocations", () => 
       expect(facts.lots().map((lot) => lot.id)).toContain(`subscription:${WORKSPACE}:sub-1:${C_START}`);
     });
 
+    test("C's period does not lift the expired dunning: admission stays refused", async () => {
+      const database = withGrace(db());
+      const facts = factsOf(database);
+      await dunnedThenCPaid(database);
+
+      // B's 48-hour grace ended on 2027-01-08; C paid on 2027-02-07.
+      const pins = {
+        periodStart: C_START,
+        subscriptionRef: "sub-1",
+        catalogVersionId: liveCatalogId(database),
+      };
+      expect(await admissionAt(database, pins, C_PAID_AT)).toEqual({
+        read: "not-entitled",
+        sql: 0,
+      });
+      // Judging it changed nothing: the durable state is still B's dunning.
+      expect(facts.subscription()).toMatchObject({
+        payment_status: "past_due",
+        grace_until: B_GRACE_UNTIL,
+      });
+    });
+
+    test("a dunning still inside its grace admits the newly pinned period", async () => {
+      const database = withGrace(db());
+      const facts = factsOf(database);
+      await applyOn(database, started());
+      // B is dunned the day before C pays, so C lands inside the 48-hour grace.
+      const DUNNED_LATE = "2027-02-06T00:00:00.000Z";
+      const LATE_GRACE = "2027-02-08T00:00:00.000Z";
+      await applyOn(
+        database,
+        gatewayEvent({
+          sourceEventId: "evt-past-due-late",
+          sequence: 2,
+          type: "subscription.past_due",
+          occurredAt: DUNNED_LATE,
+          effectiveAt: DUNNED_LATE,
+          payload: { subscriptionRef: "sub-1" },
+        }),
+        { now: new Date(DUNNED_LATE) },
+      );
+      await applyOn(
+        database,
+        gatewayEvent({
+          sourceEventId: "evt-renewed-c",
+          sequence: 3,
+          type: "subscription.renewed",
+          occurredAt: C_PAID_AT,
+          effectiveAt: C_START,
+          payload: { subscriptionRef: "sub-1", planId: "pro", periodStart: C_START, periodEnd: C_END },
+        }),
+        { now: new Date(C_PAID_AT) },
+      );
+
+      expect(facts.subscription()).toMatchObject({
+        current_period_start: C_START,
+        payment_status: "past_due",
+        grace_until: LATE_GRACE,
+      });
+      const pins = {
+        periodStart: C_START,
+        subscriptionRef: "sub-1",
+        catalogVersionId: liveCatalogId(database),
+      };
+      expect(await admissionAt(database, pins, C_PAID_AT)).toEqual({ read: null, sql: 1 });
+      // Equality with the deadline denies on both paths.
+      expect(await admissionAt(database, pins, LATE_GRACE)).toEqual({
+        read: "not-entitled",
+        sql: 0,
+      });
+    });
+
     test("a second payment while B stays dunned cannot move the deadline", async () => {
       const database = withGrace(db());
       const facts = factsOf(database);
       await dunnedThenCPaid(database);
 
       // A further correction from a later payment repeats the same instant.
+      expect(facts.subscription()).toMatchObject({ grace_until: B_GRACE_UNTIL });
       await applyOn(
         database,
         gatewayEvent({
@@ -790,7 +893,11 @@ describe("the subscription state machine derives grants and revocations", () => 
         }),
         { now: new Date(C_PAID_AT) },
       );
-      expect(facts.subscription()).toMatchObject({ payment_status: "current", grace_until: null });
+      // The renewal carries the dunning in force: day 5's deadline.
+      expect(facts.subscription()).toMatchObject({
+        payment_status: "past_due",
+        grace_until: "2027-01-07T00:00:00.000Z",
+      });
 
       await applyOn(
         database,
@@ -1466,6 +1573,56 @@ describe("a future renewal is deferred, not dropped", () => {
     expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
       INCLUDED_MICROS,
     );
+  });
+
+  test("a deferred activation at an already-expired grace keeps admission refused", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('billing.past_due_grace_hours', '48', ?)",
+      )
+      .run(AT);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    // Dunned well before the boundary: 2026-12-05 + 48h = 2026-12-07.
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 3 }));
+    const grace = facts.subscription()?.grace_until;
+    expect(grace).toBe("2026-12-07T00:00:00.000Z");
+
+    // The activation happens after that grace expired, and preserves it.
+    const activation = "2027-01-05T00:00:00.000Z";
+    expect(await applyDueBillingEvents(database, new Date(activation))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      payment_status: "past_due",
+      grace_until: grace,
+    });
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+      INCLUDED_MICROS,
+    );
+
+    // The activation's own lot does not admit a reservation past the deadline.
+    const pins = {
+      periodStart: PERIOD_END,
+      subscriptionRef: "sub-1",
+      catalogVersionId: liveCatalogId(database),
+    };
+    expect(await admissionAt(database, pins, activation)).toEqual({ read: "not-entitled", sql: 0 });
   });
 
   test("a recovered past_due lets the deferred renewal start current", async () => {
