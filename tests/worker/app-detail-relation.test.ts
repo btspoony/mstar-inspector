@@ -376,6 +376,17 @@ describe("GET /api/apps/:appId — can_edit_chain states the install fact", () =
 
     const member = (await (await get(db, TENANT_DETAIL, "mallory")).json()) as Record<string, unknown>;
     expect(member.can_edit_chain).toBe(false);
+
+    // The ordinary save repairs the legacy row the chain's foreign key needs…
+    expect(await createReviewBotsStore(db).replaceInstallChain({
+      appId: APP_ID, workspaceId: TENANT_WS, botIds: [APP_ID], confirmInstallation: false,
+    })).toBe("ok");
+
+    // …and once the only installation is removed the claim is dead, the sweep
+    // retires the repaired row, and the capability goes with it.
+    await createReviewBotsStore(db).markInstallationRemoved(APP_ID, 8801);
+    const afterRemoval = (await (await get(db, TENANT_DETAIL, "carol")).json()) as Record<string, unknown>;
+    expect(afterRemoval.can_edit_chain).toBe(false);
   });
 });
 

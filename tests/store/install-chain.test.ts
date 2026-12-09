@@ -178,6 +178,38 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     db.raw.close();
   });
 
+  test("a claim-only install is swept when its installation is removed", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedWorkspace(db, "claimant");
+    seedApp(db, "app-1");
+    seedBot(db, "bot-a", "provider", "shared");
+    db.raw.run("INSERT INTO app_workspaces (app_id, workspace_id) VALUES ('app-1', 'provider')");
+    seedInstall(db, "app-1", "provider");
+    seedClaim(db, "app-1", "claimant", seedWorkspaceMember(db, "claimant", "claimer", "owner"));
+    const store = createReviewBotsStore(db);
+
+    // The ordinary save repairs the legacy row so the chain's foreign key holds.
+    expect(await store.replaceInstallChain({
+      appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
+    })).toBe("ok");
+
+    await store.markInstallationRemoved("app-1", 1);
+
+    expect(chainOf(db, "app-1", "claimant")).toEqual([]);
+    expect(db.raw
+      .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = 'app-1' AND workspace_id = 'claimant'")
+      .get()).toBeNull();
+    // The owning workspace's state is not an orphan and stands.
+    expect(db.raw
+      .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = 'app-1' AND workspace_id = 'provider'")
+      .get()).not.toBeNull();
+    expect(await store.replaceInstallChain({
+      appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
+    })).toBe("not_installer");
+    db.raw.close();
+  });
+
   test("a bot neither shared nor owned by the installer is refused and writes nothing", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
