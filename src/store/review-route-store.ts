@@ -2711,7 +2711,10 @@ function adoptionExpirySql(alias: string, nowBind: string): string {
                  WHERE el.attempt_id = ${alias}.attempt_id AND el.state = 'persisted')
     AND ${alias}.deadline_ms IS NOT NULL AND ${alias}.deadline_ms <= ${nowBind}
     AND NOT EXISTS (SELECT 1 FROM review_refusal_pending erp WHERE erp.attempt_id = ${alias}.attempt_id)
-    AND ${alias}.foreign_publication_id IS NULL
+    AND (${alias}.foreign_publication_id IS NULL
+         OR EXISTS (SELECT 1 FROM review_publications fp
+                     WHERE fp.id = ${alias}.foreign_publication_id
+                       AND fp.phase IN ('failed', 'superseded')))
     AND NOT EXISTS (
       SELECT 1 FROM review_publications ep
        WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
@@ -2920,7 +2923,10 @@ function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: strin
     AND json_extract(${h}.adoption_fence, '$.owner') = 'adoption'
     AND json_extract(${h}.adoption_fence, '$.until') = ${tokenBind}
     AND ${h}.settled_ms IS NULL AND ${h}.settlement_dead_letter IS NULL
-    AND ${h}.foreign_publication_id IS NULL
+    AND (${h}.foreign_publication_id IS NULL
+         OR EXISTS (SELECT 1 FROM review_publications fp
+                     WHERE fp.id = ${h}.foreign_publication_id
+                       AND fp.phase IN ('failed', 'superseded')))
     AND NOT EXISTS (SELECT 1 FROM review_refusal_pending egp WHERE egp.attempt_id = ${h}.attempt_id)
     AND EXISTS (SELECT 1 FROM review_launches el
                  WHERE el.attempt_id = ${h}.attempt_id AND el.state = 'persisted')
