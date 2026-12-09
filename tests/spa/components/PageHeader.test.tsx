@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PageHeader } from "../../../src/spa/components/PageHeader";
 import { MetricBand } from "../../../src/spa/components/MetricBand";
+import { StatusBadge } from "../../../src/design-system/patterns/status-badge";
 
 const render = (props: Parameters<typeof PageHeader>[0]) =>
   renderToStaticMarkup(createElement(PageHeader, props));
@@ -29,12 +30,15 @@ describe("PageHeader", () => {
   test("actions sit beside the title, above the subtitle", () => {
     const html = render({
       title: "Apps",
-      actions: createElement("button", { type: "submit" }, "Create App"),
+      actions: [
+        createElement(StatusBadge, { key: "status", tone: "success" }, "Active"),
+        createElement(StatusBadge, { key: "origin", tone: "accent" }, "Installed"),
+      ],
       description: "One per repository",
     });
-    expect(html).toContain('<button type="submit">Create App</button>');
-    expect(html.indexOf("</h1>")).toBeLessThan(html.indexOf("Create App"));
-    expect(html.indexOf("Create App")).toBeLessThan(html.indexOf("One per repository"));
+    expect(html.indexOf("</h1>")).toBeLessThan(html.indexOf("Active"));
+    expect(html.indexOf("Active")).toBeLessThan(html.indexOf("Installed"));
+    expect(html.indexOf("Installed")).toBeLessThan(html.indexOf("One per repository"));
   });
 
   test("back-link slot renders above the title", () => {

@@ -1,6 +1,7 @@
 ---
 module: dashboard Apps/Bots surfaces (SPA and Worker)
 date: 2026-11-28
+last_updated: 2026-12-09
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
@@ -83,10 +84,14 @@ Three different subjects authorize three different operations, and collapsing th
 | Operation | Subject checked | Where |
 | --- | --- | --- |
 | Creator routes and fields, App-wide policy | App's owning workspace + owner/admin | `canManageApp` (`src/dashboard/index.ts:2020`), creator projection (`:2609-2650`) |
-| Chain rewrite | the install state's own workspace + owner/admin | `replaceInstallChain`'s own install row (`src/dashboard/apps-store.ts:1807-1817`), `chainCapabilityOf` (`src/dashboard/index.ts:5145-5147`) |
+| Chain rewrite | the install state's own workspace + owner/admin | `liveInstallerSql` (`src/dashboard/apps-store.ts`) shared by the ordinary write and `chainCapabilityOf` (`src/dashboard/index.ts`) |
 | Bot configuration | the bot's owning workspace + owner/admin, bound to the target id | `requireBotWrite` (`src/dashboard/app-config-store.ts:993-1010`), `botWriteAuthority` (`src/dashboard/apps-store.ts:3089-3105`) |
 
 A rendering choice may *mirror* one of these — a member sees no chain controls, a consumer sees no provider block — but the check is always on the request path, and the face is verified by **absence** in tests, not by disabled controls. The delivery log is the instructive exception: it is member-readable and workspace-narrowed while its summary stays manager-only, which is why the rule is "each read states its own gate", not "the page has one gate".
+
+An installer is not synonymous with the legacy `app_installations` row. Repository claims and installation bindings are independent install surfaces, so the capability read and ordinary chain write share `liveInstallerSql`; a retained target alone never qualifies. The retention question is separate: `orphanInstallStateSql` decides whether an existing row may survive, and its repository-claim arm must require the same live installation as the authorization predicate. Otherwise repairing the legacy row during a claim-only save turns a removed claim into permanent installer authority after the sweep. Owner state and independently live installations remain valid retention reasons.
+
+An ordinary chain rewrite may be empty, including removal of the last bot; installation confirmation is the distinct operation that requires a nonempty ready selection. The UI states the empty chain as unavailable without disabling the manager's ability to repair it.
 
 ## Why
 
@@ -98,4 +103,5 @@ Each mechanism fails in a different direction when expressed by the wrong one. P
 - Absence of creator/consumer-only facts in the narrower payloads, across surfaces: `tests/spa/app-detail-creator-face.test.tsx`, `tests/spa/bot-detail-faces.test.tsx`, `tests/worker/app-permission-matrix.test.ts`.
 - The archive predicate at every site, and the restore pair: `tests/store/review-bots-archived-migration.test.ts`, `tests/worker/select-review-bot-archived.test.ts`, `tests/worker/bot-profile-pricing-archive.test.ts`, `tests/store/install-chain.test.ts`.
 - The one RP domain and its charge-time refusal: `tests/worker/rp-domain.test.ts`, `tests/worker/rp-domain-relay.test.ts`, `tests/worker/apps-store.test.ts`.
+- Installer capability/write alignment and removal-after-repair revocation: `tests/worker/app-detail-relation.test.ts`, `tests/worker/app-chain-route.test.ts`, `tests/store/install-chain.test.ts`.
 - Credits rendering and the no-`RP` scanner: `tests/spa/app-bot-ux-contract.test.tsx`, `tests/i18n/i18n.test.ts`.

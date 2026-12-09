@@ -81,6 +81,7 @@ import {
   type BotScope,
   type BotScopedRow,
   type BotWriteOutcome,
+  liveInstallerSql,
   resolveAddRepositoryApp,
   resolveDefaultApp,
   setAppScope,
@@ -3266,7 +3267,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       targetsStore.listLiveForBotInWorkspaceStatement(workspaceId, appRow.id),
       workspaceReviewDefaultsStatement(member.db, workspaceId),
       member.db
-        .prepare(`SELECT 1 AS present FROM app_installations WHERE github_app_id = ?1 AND workspace_id = ?2`)
+        .prepare(`SELECT 1 AS present WHERE ${liveInstallerSql("?1", "?2")}`)
         .bind(appRow.id, workspaceId),
       workspaceQuotaProfileWithPlansStatement(member.db, workspaceId, month.month, now.toISOString()),
       store.repoClaimsByAppStatement(appRow.id),

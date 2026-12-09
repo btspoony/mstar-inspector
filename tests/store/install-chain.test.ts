@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { isServedChainProduct } from "../../src/contracts/rp-limits";
 
@@ -35,6 +35,31 @@ function seedInstall(db: TestD1, appId: string, workspaceId: string): void {
   db.raw
     .prepare("INSERT OR REPLACE INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, ?)")
     .run(appId, workspaceId, TS);
+}
+
+/** A repository claim for `workspaceId`; `removed` retires its installation. */
+function seedClaim(
+  db: TestD1,
+  appId: string,
+  workspaceId: string,
+  claimer: string,
+  opts: { removed?: boolean } = {},
+): void {
+  if (opts.removed === true) {
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+         VALUES (?, ?, 1, 'acme', ?, ?)`,
+      )
+      .run(`${appId}-claim`, appId, TS, TS);
+  }
+  db.raw
+    .prepare(
+      `INSERT INTO installation_repo_claims
+         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+       VALUES (?, 1, 1, ?, 'acme', 'one', ?, ?)`,
+    )
+    .run(appId, workspaceId, claimer, TS);
 }
 
 function chainOf(db: TestD1, appId: string, workspaceId: string): Array<{ position: number; bot_id: string }> {
@@ -116,6 +141,72 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
       await store.replaceInstallChain({ appId: "app-1", workspaceId: "stranger", botIds: ["bot-a"] }),
     ).toBe("not_installer");
     expect(chainOf(db, "app-1", "provider")).toEqual([]);
+    db.raw.close();
+  });
+
+  test("a live repository claim mounts the chain without a legacy install row", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedWorkspace(db, "claimant");
+    seedApp(db, "app-1");
+    seedBot(db, "bot-a", "provider", "shared");
+    seedClaim(db, "app-1", "claimant", seedWorkspaceMember(db, "claimant", "claimer", "owner"));
+
+    expect(await createReviewBotsStore(db).replaceInstallChain({
+      appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
+    })).toBe("ok");
+    expect(chainOf(db, "app-1", "claimant")).toEqual([{ position: 1, bot_id: "bot-a" }]);
+    // The write repairs the legacy state the chain's foreign key needs.
+    expect(db.raw
+      .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = 'app-1' AND workspace_id = 'claimant'")
+      .get()).not.toBeNull();
+    db.raw.close();
+  });
+
+  test("a claim whose installation was removed is not an installer", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedWorkspace(db, "claimant");
+    seedApp(db, "app-1");
+    seedBot(db, "bot-a", "provider", "shared");
+    seedClaim(db, "app-1", "claimant", seedWorkspaceMember(db, "claimant", "claimer", "owner"), { removed: true });
+
+    expect(await createReviewBotsStore(db).replaceInstallChain({
+      appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
+    })).toBe("not_installer");
+    expect(chainOf(db, "app-1", "claimant")).toEqual([]);
+    db.raw.close();
+  });
+
+  test("a claim-only install is swept when its installation is removed", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedWorkspace(db, "claimant");
+    seedApp(db, "app-1");
+    seedBot(db, "bot-a", "provider", "shared");
+    db.raw.run("INSERT INTO app_workspaces (app_id, workspace_id) VALUES ('app-1', 'provider')");
+    seedInstall(db, "app-1", "provider");
+    seedClaim(db, "app-1", "claimant", seedWorkspaceMember(db, "claimant", "claimer", "owner"));
+    const store = createReviewBotsStore(db);
+
+    // The ordinary save repairs the legacy row so the chain's foreign key holds.
+    expect(await store.replaceInstallChain({
+      appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
+    })).toBe("ok");
+
+    await store.markInstallationRemoved("app-1", 1);
+
+    expect(chainOf(db, "app-1", "claimant")).toEqual([]);
+    expect(db.raw
+      .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = 'app-1' AND workspace_id = 'claimant'")
+      .get()).toBeNull();
+    // The owning workspace's state is not an orphan and stands.
+    expect(db.raw
+      .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = 'app-1' AND workspace_id = 'provider'")
+      .get()).not.toBeNull();
+    expect(await store.replaceInstallChain({
+      appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
+    })).toBe("not_installer");
     db.raw.close();
   });
 

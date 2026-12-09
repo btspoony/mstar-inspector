@@ -3537,9 +3537,12 @@ describe("repo claims (migration 0131)", () => {
     expect(db.raw.query("SELECT workspace_id FROM app_installations").all()).toEqual([{ workspace_id: OWNER }]);
   });
 
-  test("a repo-only claim survives reconcile after the installation disappears from GitHub", async () => {
-    // The claim batch creates the consumer's install state and chain; a later
-    // reconcile that no longer sees the installation must not sweep them away.
+  test("a repo-only claim loses its install state when reconcile retires the installation", async () => {
+    // The claim batch creates the consumer's install state and chain. Once a
+    // reconcile no longer sees the installation, the claim keeps no live
+    // installation to vouch for that state: it is an orphan and sweeps with its
+    // chain. The claim row and its workspace stay; the App's own workspace keeps
+    // the state `createApp` wrote.
     const { db, store } = repoClaimsWorld();
     const consumer = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
     const stamp = await store.currentTimestamp();
@@ -3558,19 +3561,17 @@ describe("repo claims (migration 0131)", () => {
     await store.reconcileInstallations("app-repo", [], stamp);
 
     expect(
-      db.raw.query("SELECT github_app_id, workspace_id FROM app_installations WHERE workspace_id = ?").all(OTHER),
-    ).toEqual([{ github_app_id: "app-repo", workspace_id: OTHER }]);
-    expect(chainRows(db, OTHER)).toEqual([{ position: 1, bot_id: "app-repo" }]);
-    expect(claimRows(db)).toHaveLength(1);
-
-    // Retiring the claiming workspace ends the survival reason: the state and
-    // its chain are orphans now.
-    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [OTHER]);
-    await store.reconcileInstallations("app-repo", [], stamp);
-    expect(
       db.raw.query("SELECT 1 AS present FROM app_installations WHERE workspace_id = ?").all(OTHER),
     ).toEqual([]);
     expect(chainRows(db, OTHER)).toEqual([]);
+    // Neither the claim nor the claiming workspace is what the sweep retires.
+    expect(claimRows(db).map((row) => row.workspace_id)).toEqual([OTHER]);
+    expect(db.raw.query("SELECT deleted_at FROM workspaces WHERE id = ?").get(OTHER)).toEqual({ deleted_at: null });
+    // The own workspace's state and chain stand: ownership is its own reason.
+    expect(
+      db.raw.query("SELECT github_app_id, workspace_id FROM app_installations WHERE workspace_id = ?").all(OWNER),
+    ).toEqual([{ github_app_id: "app-repo", workspace_id: OWNER }]);
+    expect(chainRows(db, OWNER)).toEqual([{ position: 1, bot_id: "app-repo" }]);
   });
 
   test("a shared App turning owned mid-flow refuses the claim and writes nothing", async () => {

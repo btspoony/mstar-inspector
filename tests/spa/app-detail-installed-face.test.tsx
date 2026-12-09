@@ -12,7 +12,7 @@ import {
   type SettingsPayload,
   type SettingsReadOnlyPayload,
 } from "../../src/spa/pages/data";
-import { AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
+import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
 import { installDom, withMarkup } from "./dom";
 
 const WORKSPACE_ID = "ws_0123456789abcdefghijkl";
@@ -324,9 +324,27 @@ describe("installed face — manager", () => {
     expect(markup).not.toContain("1.34 Credits ·");
   });
 
-  test("no chain mounted reads the dash, never 0.00 Credits", () => {
-    const empty = renderFace({ ...managerPayload(), chain: [] }, "installed");
+  test("a pending installation does not replace the authorized chain surface", async () => {
+    const pending = renderFace({ ...managerPayload(), chain: [] }, "installed");
+    await withMarkup(pending, (container) => {
+      // The pending row still explains the bind, but it is no longer the only
+      // thing rendered: the manager keeps the add entry and the empty warning.
+      expect(container.textContent).toContain(t("en", "apps.chain.pendingBind"));
+      expect(container.querySelector('[data-slot="app-chain-add"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]')?.getAttribute("data-tone")).toBe(
+        "warn",
+      );
+    });
+  });
+
+  test("no chain mounted reads the dash, never 0.00 Credits, and an unavailable warning tag", async () => {
+    const empty = renderFace({ ...managerPayload(), chain: [], pending_installations: [] }, "installed");
     expect(empty).not.toContain("0.00 Credits");
+    await withMarkup(empty, (container) => {
+      const badge = container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]');
+      expect(badge?.getAttribute("data-tone")).toBe("warn");
+      expect(badge?.textContent).toBe(t("en", "apps.chain.empty"));
+    });
   });
 
   test("the install/bind block shows the bound account with its state", () => {
@@ -458,6 +476,7 @@ describe("installed face — manager", () => {
       const section = container.querySelector('[data-slot="installed-chain"]');
       expect(section).not.toBeNull();
       // The add affordance lives in the section header, not in a chip row below.
+      // Its right-edge position is measured in the Task 2 visual capture.
       const header = section!.firstElementChild!;
       expect(header.querySelector("summary")?.textContent).toBe("Add bot");
       // The accessible controls, counted: exactly one move/remove affordance
@@ -480,6 +499,13 @@ describe("installed face — manager", () => {
       expect(container.querySelector('[aria-label="Add Extra Bot"]')).not.toBeNull();
       expect(container.querySelector('[aria-label="Add Studio Reviewer"]')).toBeNull();
     });
+    // No candidate does not erase the manager's entrance: it stays, with the
+    // reason the list is empty.
+    const noCandidates = renderFace(managerPayload(), null, []);
+    await withMarkup(noCandidates, (container) => {
+      expect(container.querySelector('[data-slot="app-chain-add"]')).not.toBeNull();
+      expect(container.textContent).toContain(t("en", "appDetail.installed.noMountable"));
+    });
   });
 
   test("the mount chooser rows carry the same identity: name, description, muted id", async () => {
@@ -491,6 +517,21 @@ describe("installed face — manager", () => {
       expect(add?.textContent).toContain("Extra Bot");
       expect(add?.textContent).toContain("Reviews the extras.");
       expect(add?.textContent).toContain("bot-extra");
+    });
+  });
+
+  test("an unbroken long bot name stays a rendered candidate", async () => {
+    const longName = "EnterpriseComplianceSecurityReviewer".repeat(4);
+    const longDescription = "ReviewsEveryPushAgainstTheWorkspacePolicyBundle".repeat(3);
+    const html = renderFace(managerPayload(), null, [
+      { id: "bot-long", name: longName, description: longDescription },
+    ]);
+    await withMarkup(html, (container) => {
+      const add = container.querySelector(`[aria-label="Add ${longName}"]`);
+      expect(add).not.toBeNull();
+      expect(add?.textContent).toContain(longName);
+      expect(add?.textContent).toContain(longDescription);
+      expect(add?.textContent).toContain("bot-long");
     });
   });
 
@@ -877,6 +918,7 @@ describe("the installed chain's write path", () => {
       sent,
       labelled,
       click,
+      container,
       reloads: () => reloads,
       text: () => container.textContent ?? "",
       async close() {
@@ -921,23 +963,29 @@ describe("the installed chain's write path", () => {
     await surface.close();
   });
 
-  test("removing a bot rewrites the order without it; the LAST row cannot be removed", async () => {
+  test("removing a bot rewrites the order without it; the LAST row is removable too", async () => {
     const surface = await mountEditor({ canEditChain: true });
     await surface.click(surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!);
     const patch = surface.sent.find((request) => request.method === "PATCH");
     expect(patch?.body).toEqual({ botIds: ["bot-b"] });
     await surface.close();
 
-    // D27: one row left — its remove control is present but disabled.
+    // One row left: removing it is an ordinary edit that empties the chain;
+    // only installation confirmation requires a nonempty selection.
     const single = await mountEditor({ canEditChain: true, chain: [EDITOR_CHAIN[0]!] });
     const remove = single.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
-    expect(remove.hasAttribute("disabled")).toBe(true);
+    expect(remove.hasAttribute("disabled")).toBe(false);
+    await single.click(remove);
+    expect(single.sent.find((request) => request.method === "PATCH")?.body).toEqual({ botIds: [] });
     await single.close();
   });
 
-  test("an EMPTY chain still offers the add affordance to a manager", async () => {
+  test("an EMPTY chain still offers the add affordance to a manager and states it is unavailable", async () => {
     const surface = await mountEditor({ canEditChain: true, chain: [], mountableBots: [{ id: "bot-c", name: "Gamma" }] });
     expect(surface.text()).toContain(t("en", "apps.chain.empty"));
+    expect(
+      surface.container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]')?.getAttribute("data-tone"),
+    ).toBe("warn");
     await surface.click(surface.labelled(t("en", "apps.chain.addNamed", { bot: "Gamma" }))[0]!);
     const patch = surface.sent.find((request) => request.method === "PATCH");
     // The FIRST bot: an empty list becomes one id.
@@ -982,5 +1030,138 @@ describe("the installed chain's write path", () => {
     await act(async () => root.unmount());
     globalThis.fetch = realFetch;
     cleanup();
+  });
+});
+
+describe("installed face — the mountable read", () => {
+  const BOOT = { locale: "en" as const, login: "mallory", name: "Mallory" };
+  const MOUNTABLE_PAYLOAD = {
+    workspace_id: WORKSPACE_ID,
+    plan_monthly_rp: null,
+    rp_per_credit: 500,
+    bots: [
+      {
+        id: "bot-extra",
+        name: "Extra Bot",
+        description: "Reviews the extras.",
+        workspace_id: WORKSPACE_ID,
+        workspace_name: "Acme",
+        owned: true,
+        can_manage: true,
+        scope: "owned",
+        multiplier: 1,
+        month_used_rp: 0,
+        effective_ceiling: null,
+        archived: false,
+      },
+    ],
+  };
+
+  test("loading and failure are distinct, and a scoped retry loads the candidates", async () => {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/app-demo");
+    const realFetch = globalThis.fetch;
+    const firstRead = Promise.withResolvers<never>();
+    let reviewBotsCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/apps/app-demo")) {
+        return Response.json({
+          ...managerPayload(),
+          installation: null,
+          pending_installations: [],
+        });
+      }
+      if (url.endsWith("/api/review-bots")) {
+        reviewBotsCalls += 1;
+        if (reviewBotsCalls === 1) await firstRead.promise;
+        return Response.json(MOUNTABLE_PAYLOAD);
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }) as typeof fetch;
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const flush = async () => {
+      for (let round = 0; round < 6; round += 1) await act(async () => {});
+    };
+    const panel = () => container.querySelector('[data-slot="app-chain-add"]');
+    try {
+      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "app-demo" })));
+      await flush();
+      expect(container.textContent).toContain(t("en", "appDetail.installed.chainTitle"));
+      expect(reviewBotsCalls).toBe(1);
+      // The first read has not answered: a loading state, never "nothing to add".
+      expect(panel()?.textContent).toContain(t("en", "common.loading"));
+      expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.noMountable"));
+
+      await act(async () => firstRead.reject(new Error("offline")));
+      await flush();
+      expect(panel()?.textContent).toContain(t("en", "appDetail.installed.mountableFailed"));
+      expect(panel()?.textContent).not.toContain(t("en", "common.loading"));
+      const retry = [...(panel()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+      expect(retry).toBeDefined();
+
+      await act(async () => retry!.click());
+      await flush();
+      expect(reviewBotsCalls).toBe(2);
+      expect(panel()?.textContent).toContain("Extra Bot");
+      expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
+      expect(panel()?.textContent).not.toContain(t("en", "common.loading"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("a schema-invalid fresh answer is refetched by retry, never reused from cache", async () => {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/app-demo");
+    const realFetch = globalThis.fetch;
+    let reviewBotsCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/apps/app-demo")) {
+        return Response.json({ ...managerPayload(), installation: null, pending_installations: [] });
+      }
+      if (url.endsWith("/api/review-bots")) {
+        reviewBotsCalls += 1;
+        // A 200 whose body fails the shared schema: the raw answer is cached,
+        // so only a forced retry can reach the network again.
+        return reviewBotsCalls === 1
+          ? Response.json({ workspace_id: WORKSPACE_ID })
+          : Response.json(MOUNTABLE_PAYLOAD);
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }) as typeof fetch;
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const flush = async () => {
+      for (let round = 0; round < 6; round += 1) await act(async () => {});
+    };
+    const panel = () => container.querySelector('[data-slot="app-chain-add"]');
+    try {
+      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "app-demo" })));
+      await flush();
+      expect(reviewBotsCalls).toBe(1);
+      expect(panel()?.textContent).toContain(t("en", "appDetail.installed.mountableFailed"));
+
+      const retry = [...(panel()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+      await act(async () => retry!.click());
+      await flush();
+      expect(reviewBotsCalls).toBe(2);
+      expect(panel()?.textContent).toContain("Extra Bot");
+      expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
   });
 });

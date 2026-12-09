@@ -863,6 +863,17 @@ function installationConnectedSql(app: string, workspace: string): string {
                        WHERE c.app_id = ${app} AND c.workspace_id = ${workspace} AND i.removed_at IS NULL))`;
 }
 
+/**
+ * The live installer fact the App-detail capability and the ordinary chain
+ * write both read: a legacy install row, a live installation binding, or this
+ * workspace's live repository claim. A target alone is none of them.
+ */
+export function liveInstallerSql(app: string, workspace: string): string {
+  return `(EXISTS (SELECT 1 FROM app_installations s
+                    WHERE s.github_app_id = ${app} AND s.workspace_id = ${workspace})
+           OR ${installationConnectedSql(app, workspace)})`;
+}
+
 function confirmationScopeSql(app: string, workspace: string, actor: string): string {
   return `CASE
     WHEN NOT EXISTS (SELECT 1 FROM workspace_members wm
@@ -1090,12 +1101,15 @@ function installChainForCreatedStates(
 }
 /**
  * An install state survives while its workspace OWNS the App, holds a live
- * bound installation of it, or claims at least one of its repositories. Absent
- * all three it is an orphan. The three `NOT EXISTS` read as "none of …": an
- * owner's state, written by `createApp` with zero physical installations, is
- * legal; a consumer's state bound to another workspace's shared App is legal;
- * and a repo-only consumer — which the claim batch creates and a reconcile must
- * never sweep — survives on its `installation_repo_claims` rows alone.
+ * bound installation of it, or claims its repositories through a live
+ * installation of it. Absent all three it is an orphan. The three `NOT EXISTS`
+ * read as "none of …": an owner's state, written by `createApp` with zero
+ * physical installations, is legal; a consumer's state bound to another
+ * workspace's shared App is legal; and a repo-only consumer — which the claim
+ * batch creates and a reconcile must never sweep — survives on its live
+ * `installation_repo_claims` rows alone. A claim whose installation is gone is
+ * as dead as a removed binding: keeping it would preserve installer authority
+ * forever after the ordinary save repaired the legacy row.
  * Exported so the sweep below and the split-integrity report delete and count by
  * ONE predicate.
  */
@@ -1107,9 +1121,12 @@ export function orphanInstallStateSql(s: string): string {
                         AND i.bound_workspace_id = ${s}.workspace_id
                         AND i.removed_at IS NULL)
      AND NOT EXISTS (SELECT 1 FROM installation_repo_claims c
-                      JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
+                       LEFT JOIN github_app_installations i
+                         ON i.app_id = c.app_id AND i.installation_id = c.installation_id
+                       JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
                       WHERE c.app_id = ${s}.github_app_id
-                        AND c.workspace_id = ${s}.workspace_id)`;
+                        AND c.workspace_id = ${s}.workspace_id
+                        AND i.removed_at IS NULL)`;
 }
 
 
@@ -2758,7 +2775,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         if (!await isWorkspaceManager(db, input.workspaceId, input.actorUserId)) return "not_manager";
       }
       const own = await db
-        .prepare(`SELECT 1 AS present FROM app_installations WHERE github_app_id = ?1 AND workspace_id = ?2`)
+        .prepare(`SELECT 1 AS present WHERE ${liveInstallerSql("?1", "?2")}`)
         .bind(input.appId, input.workspaceId)
         .first<{ present: number }>();
       if (own === null) return "not_installer";
@@ -2789,6 +2806,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       )) = json(?3)`;
       try {
         const results = await db.batch([
+          ...(input.confirmInstallation
+            ? []
+            : [installStateInsert(
+                db, input.appId, input.workspaceId, ` AND ${liveInstallerSql("?1", "?2")}`,
+              )]),
           ...(scopeProbe === null ? [] : [scopeProbe]),
           db
             .prepare("DELETE FROM app_install_chain_guard WHERE github_app_id = ?1 AND workspace_id = ?2")

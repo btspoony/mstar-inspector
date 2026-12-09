@@ -244,6 +244,8 @@ export const en = {
       metricSpend: "Used this month",
       chainTitle: "Mounted bots",
       addBot: "Add bot",
+      noMountable: "No other bots are available to mount right now.",
+      mountableFailed: "Could not load the bots available to mount.",
       archivedSkipped: "Archived — skipped",
     },
 
@@ -592,7 +594,7 @@ export const en = {
     installReturnHint: "After installing on GitHub, return here to claim if not redirected automatically.",
     chain: {
       empty: "This App mounts no bot yet.",
-      pendingBind: "The bot chain appears once the installation is bound to this workspace.",
+      pendingBind: "Another installation is still pending. The bot chain in this workspace is unaffected.",
       title: "Bot chain",
       copy: "Runs the first available bot in order.",
       columnPosition: "Order",
