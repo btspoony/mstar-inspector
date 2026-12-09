@@ -1226,15 +1226,37 @@ describe("SandboxV1 absolute exec deadline", () => {
     expect(result.stdout.toString()).toBe("");
   });
 
-  test("the probe-only clock spends the last seconds and refuses only a spent window", () => {
-    // Four seconds left: INSIDE the paid process's kill reserve, still usable.
-    const inside = Math.floor(Date.now() / 1000) + 4;
-    const ran = Bun.spawnSync(["/bin/sh", "-c", EXEC_PROBE_DEADLINE_WRAPPER, "mstar-probe", String(inside), "printf ok"]);
+  test("the probe-only clock runs in the final second and refuses a window it can prove spent", () => {
+    // The container clock decides what it can prove: GNU `date` answers epoch
+    // milliseconds, a whole-second clock cannot express a sub-second window.
+    const clock = Bun.spawnSync(["/bin/sh", "-c", "date +%s%3N 2>/dev/null"]).stdout.toString().trim();
+    const millisecondClock = /^\d{13}$/.test(clock);
+
+    // 800 ms left: inside the paid process's kill reserve and inside the final
+    // second. The host admitted it, so the probe starts and answers.
+    const inside = Date.now() + 800;
+    const ran = Bun.spawnSync([
+      "/bin/sh",
+      "-c",
+      EXEC_PROBE_DEADLINE_WRAPPER,
+      "mstar-probe",
+      String(inside),
+      "printf ok",
+    ]);
     expect(ran.stdout.toString()).toBe("ok");
     expect(ran.exitCode).toBe(0);
 
-    const past = Math.floor(Date.now() / 1000) - 1;
-    const refused = Bun.spawnSync(["/bin/sh", "-c", EXEC_PROBE_DEADLINE_WRAPPER, "mstar-probe", String(past), "printf ok"]);
+    // A window the clock can PROVE spent always refuses in the wrapper itself,
+    // with the sentinel the paid wrapper also uses.
+    const past = Date.now() - (millisecondClock ? 1 : 2_000);
+    const refused = Bun.spawnSync([
+      "/bin/sh",
+      "-c",
+      EXEC_PROBE_DEADLINE_WRAPPER,
+      "mstar-probe",
+      String(past),
+      "printf ok",
+    ]);
     expect(refused.exitCode).toBe(125);
     expect(refused.stdout.toString()).toBe("");
     expect(refused.stderr.toString()).toContain(EXEC_DEADLINE_REFUSED_SENTINEL);

@@ -2192,7 +2192,14 @@ function pause(ms: number): Promise<void> {
 }
 
 /** What the paid step hands on; a recovered result also reports what it omitted. */
-type PaidRun = { stdout: string; stderr: string; exitCode: number; omittedFindings?: number };
+type PaidRun = {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  omittedFindings?: number;
+  /** This run was reconstructed from process evidence, not a live reply. */
+  recovered?: true;
+};
 
 type PaidRecovery = { kind: "recovered"; run: PaidRun } | { kind: "unknown"; cause: string };
 
@@ -2262,7 +2269,10 @@ async function recoverPaidRun(
       // A non-zero exit is classified by the caller exactly as the normal path
       // classifies it (124 included) and needs no result document.
       if (exitCode !== 0) {
-        return { kind: "recovered", run: { stdout: "", stderr: observation.stderrTail ?? "", exitCode } };
+        return {
+          kind: "recovered",
+          run: { stdout: "", stderr: observation.stderrTail ?? "", exitCode, recovered: true },
+        };
       }
       return collectRecoveredResult(sandbox, marker, observe, deadlineEpochMs);
     }
@@ -2346,10 +2356,10 @@ async function collectRecoveredResult(
   } else {
     return { kind: "unknown", cause: "the process published a result document the review parser refused" };
   }
-  // The COMPLETE paid result this step hands on, wrapper included: a result that
-  // cannot cross the Workflow step budget stays unknown rather than being
-  // truncated into a "successful" review. (The step wrapper itself is a few
-  // hundred bytes — far below the safety margin reserved here.)
+  // EARLY guard on the document alone: a payload that cannot fit even with no
+  // side documents is refused without reading them. The ACTUAL execution (with
+  // the recheck/report documents and the omitted count attached) is measured
+  // once it exists, before anything is persisted.
   const stepBytes = serializedBytes({
     run: { stdout, exitCode: 0 },
     recheck: null,
@@ -2359,7 +2369,7 @@ async function collectRecoveredResult(
   if (stepBytes > STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES) {
     return {
       kind: "unknown",
-      cause: `the recovered result is ${stepBytes} bytes, above the review step budget`,
+      cause: `the recovered document is ${stepBytes} bytes, above the review step budget`,
     };
   }
   return {
@@ -2368,6 +2378,7 @@ async function collectRecoveredResult(
       stdout,
       stderr: "",
       exitCode: 0,
+      recovered: true,
       ...(omittedFindings === undefined ? {} : { omittedFindings }),
     },
   };
@@ -2999,6 +3010,20 @@ export async function runReviewAttempt(input: {
     // count it dropped must survive collection so publication still states it.
     ...(run.omittedFindings === undefined ? {} : { omitted_findings: run.omittedFindings }),
   };
+  // A RECOVERED result must fit the ACTUAL serialized execution — the exact
+  // shape `encodeExecution` persists, now carrying the post-runner side
+  // documents and the omitted count. The early guard could only measure the
+  // document alone, so a document that fit there together with a near-bound
+  // recheck/report record would otherwise be persisted (and returned) as a
+  // success larger than the step budget.
+  if (run.recovered === true) {
+    const executionBytes = stepEncoder.encode(encodeExecution(execution)).byteLength;
+    if (executionBytes > STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES) {
+      throw new PaidExecReplyLostError(
+        `the paid execution is ${executionBytes} bytes, above the review step budget — the recovered result is not persisted`,
+      );
+    }
+  }
   let recorded = false;
   try {
     const completedAtMs = Date.now();

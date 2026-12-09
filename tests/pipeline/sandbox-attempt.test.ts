@@ -921,28 +921,50 @@ describe("SandboxV1 process observation gate", () => {
     expect(container.ran[0]).toContain(`dir=/tmp/mstar-process/${ATTEMPT_A}`);
   });
 
-  test("a probe and a probe-only read use the last seconds; the paid exec keeps its reserve", async () => {
+  test("a probe and a probe-only read use the FINAL second; the paid exec keeps its reserve", async () => {
     const container = makeContainer(true);
     const sandbox = makeDo(container);
     container.marker = MARKER_A;
     container.probeStdout = ["boot=boot-a", "pid=99", "started=1700000000000", "state=running"].join("\n") + "\n";
-    // Four seconds left is INSIDE the paid process's 5 s kill reserve.
-    const insideReserve = (): number => Date.now() + 4_000;
+    // 700 ms left: inside the paid process's kill reserve AND inside the final
+    // second, so only a probe-only admission can answer it.
+    const finalSecond = (): number => Date.now() + 700;
 
-    expect(await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: insideReserve() })).toMatchObject({
+    expect(await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: finalSecond() })).toMatchObject({
       state: "running",
       pid: 99,
     });
     expect(
       await sandbox.runMarked(MARKER_A, shellCommand("cat result"), {
-        deadlineEpochMs: insideReserve(),
+        deadlineEpochMs: finalSecond(),
         probeOnly: true,
       }),
     ).toMatchObject({ kind: "ran" });
     // The PAID exec in the same window still refuses, so its kill reserve stands.
     expect(
-      await sandbox.runMarked(MARKER_A, shellCommand("cat result"), { deadlineEpochMs: insideReserve() }),
+      await sandbox.runMarked(MARKER_A, shellCommand("cat result"), { deadlineEpochMs: finalSecond() }),
     ).toMatchObject({ kind: "deadline-spent" });
+  });
+
+  test("a zero or spent deadline issues no probe work at all", async () => {
+    const container = makeContainer(true);
+    const sandbox = makeDo(container);
+    container.marker = MARKER_A;
+
+    expect((await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: Date.now() })).state).toBe(
+      "unavailable",
+    );
+    expect((await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: Date.now() - 1 })).state).toBe(
+      "unavailable",
+    );
+    expect(
+      await sandbox.runMarked(MARKER_A, shellCommand("cat result"), {
+        deadlineEpochMs: Date.now(),
+        probeOnly: true,
+      }),
+    ).toMatchObject({ kind: "deadline-spent" });
+    expect(container.markerReads).toBe(0);
+    expect(container.ran).toEqual([]);
   });
 
   test("a spent deadline reads no marker and runs no probe", async () => {

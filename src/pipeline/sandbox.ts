@@ -600,24 +600,36 @@ export const EXEC_DEADLINE_EVIDENCE_WRAPPER = [
 ].join("; ");
 
 /**
- * The minimal in-container window a probe-only exec needs to start, run and be
- * killed: the marker read and the process probe answer in milliseconds, so the
- * paid process's whole 5 s kill reserve would refuse them for no benefit.
+ * How long a probe-only exec may outlive the caller's deadline before the host
+ * abandons its drain: the wrapper's own `timeout --kill-after` needs a moment
+ * to reap the probe, and nothing else is granted.
  */
-export const PROBE_MIN_WINDOW_MS = 1_000;
+export const PROBE_KILL_GRACE_MS = 1_000;
 
 /**
  * The same clock for a PROBE-ONLY command: no kill reserve is subtracted, so
- * the read may spend the caller's whole remaining window and still answer in
- * the last seconds before the deadline. `timeout` kills it one second past the
- * deadline and the host-side await bounds it too; the same refusal sentinel
- * marks a window too short to start in.
+ * the read may spend the caller's WHOLE remaining window — a positive fraction
+ * of a second included — and still answer in the last moments before the
+ * deadline. The window is millisecond-precise here because whole seconds would
+ * throw away the final second; `timeout` then kills the probe one second past
+ * that window and the host-side await bounds it too. Only a spent deadline
+ * refuses, with the same sentinel the paid wrapper uses.
  */
 export const EXEC_PROBE_DEADLINE_WRAPPER = [
-  "deadline_s=$1; shift 1",
-  "remaining=$((deadline_s - $(date +%s)))",
-  `if [ "$remaining" -le 0 ]; then echo ${EXEC_DEADLINE_REFUSED_SENTINEL} >&2; exit 125; fi`,
-  'exec timeout --kill-after=1 "$remaining" /bin/sh -lc "$1"',
+  "deadline_ms=$1; shift 1",
+  "now_ms=$(date +%s%3N 2>/dev/null)",
+  'case "$now_ms" in *[!0-9]*|"") now_ms="";; esac',
+  // Only a plausible epoch-millisecond value is a clock: BSD `date` expands
+  // `%3N` into a 19-digit number that is not epoch ms, so anything outside this
+  // band falls back to whole seconds (which can overestimate the window by
+  // under one second — the safe direction — and still refuses a spent one).
+  'if [ -z "$now_ms" ] || [ "$now_ms" -lt 1000000000000 ] || [ "$now_ms" -gt 9999999999999 ]; then ' +
+    'now_ms=$(($(date +%s) * 1000)); fi',
+  "remaining_ms=$((deadline_ms - now_ms))",
+  `if [ "$remaining_ms" -le 0 ]; then echo ${EXEC_DEADLINE_REFUSED_SENTINEL} >&2; exit 125; fi`,
+  "secs=$(( (remaining_ms + 999) / 1000 ))",
+  'if [ "$secs" -lt 1 ]; then secs=1; fi',
+  'exec timeout --kill-after=1 "$secs" /bin/sh -lc "$1"',
 ].join("; ");
 
 /** Returned tail bytes a probe carries; a caller needing more reads the marker path. */
@@ -1018,8 +1030,9 @@ export class SandboxV1 extends DurableObject {
       if (!container.running) return { kind: "not-running" };
       const deadlineEpochMs =
         opts?.deadlineEpochMs ?? Date.now() + normalizedTimeoutMs(opts?.timeout);
-      // A probe may spend the whole window; the paid exec keeps its kill reserve.
-      const reserveMs = opts?.probeOnly === true ? PROBE_MIN_WINDOW_MS : KILL_GRACE_MS;
+      // A probe may spend the whole window — any positive remainder, the final
+      // second included; the paid exec keeps its kill reserve.
+      const reserveMs = opts?.probeOnly === true ? 0 : KILL_GRACE_MS;
       if (deadlineEpochMs - Date.now() <= reserveMs) {
         return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
       }
@@ -1075,10 +1088,10 @@ export class SandboxV1 extends DurableObject {
       }
       if (!container.running) return UNAVAILABLE_OBSERVATION;
       const deadlineEpochMs = opts.deadlineEpochMs;
-      if (!(deadlineEpochMs - Date.now() > PROBE_MIN_WINDOW_MS)) return UNAVAILABLE_OBSERVATION;
+      if (!(deadlineEpochMs > Date.now())) return UNAVAILABLE_OBSERVATION;
       const proof = await this.readMarker(container, deadlineEpochMs);
       if (proof.kind !== "bytes" || proof.text !== marker) return UNAVAILABLE_OBSERVATION;
-      if (!(deadlineEpochMs - Date.now() > PROBE_MIN_WINDOW_MS)) return UNAVAILABLE_OBSERVATION;
+      if (!(deadlineEpochMs > Date.now())) return UNAVAILABLE_OBSERVATION;
       // Redaction must see a WHOLE secret, so the probe reads the 4 KiB tail
       // plus an overlap of the longest caller-supplied value (raw or escaped),
       // clamped to the per-env-value bound a credential actually travels in,
@@ -1217,9 +1230,10 @@ export class SandboxV1 extends DurableObject {
     const stdinPayload = prepared === undefined ? this.assertBounds(command, opts) : prepared.stdin;
     const deadlineMs = opts?.deadlineEpochMs;
     const probeOnly = opts?.probeOnly === true;
-    // A probe keeps the whole remaining window; the paid exec keeps its kill
-    // reserve so `timeout --kill-after` can still reap the child.
-    const reserveMs = probeOnly ? PROBE_MIN_WINDOW_MS : KILL_GRACE_MS;
+    // A probe keeps the whole remaining window (any positive remainder, the
+    // final second included); the paid exec keeps its kill reserve so
+    // `timeout --kill-after` can still reap the child.
+    const reserveMs = probeOnly ? 0 : KILL_GRACE_MS;
     if (deadlineMs !== undefined && deadlineMs - Date.now() <= reserveMs) {
       return {
         kind: "deadline-spent",
@@ -1239,7 +1253,7 @@ export class SandboxV1 extends DurableObject {
             command,
           ]
         : probeOnly
-          ? ["/bin/sh", "-c", EXEC_PROBE_DEADLINE_WRAPPER, "mstar-probe", String(Math.floor(deadlineMs / 1000)), command]
+          ? ["/bin/sh", "-c", EXEC_PROBE_DEADLINE_WRAPPER, "mstar-probe", String(deadlineMs), command]
           : evidenceDir === null
             ? [
                 "/bin/sh",
@@ -1312,7 +1326,9 @@ export class SandboxV1 extends DurableObject {
       }
     }
     const output =
-      deadlineMs === undefined ? await drained : await boundedAwait(drained, deadlineMs + KILL_GRACE_MS);
+      deadlineMs === undefined
+        ? await drained
+        : await boundedAwait(drained, deadlineMs + (probeOnly ? PROBE_KILL_GRACE_MS : KILL_GRACE_MS));
     if (output === AWAIT_EXPIRED) {
       return {
         kind: "reply-lost",

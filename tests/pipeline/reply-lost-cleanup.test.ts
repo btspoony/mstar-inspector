@@ -517,6 +517,48 @@ describe("a lost paid reply is recovered from the same attempt's process evidenc
     expect(body).not.toContain("bbb");
   });
 
+  test("a recovered document that only fits WITH its side documents stays unknown", async () => {
+    // The report seat's near-bound document: every field at its character budget.
+    const report = {
+      schema: "mstar.report/v1",
+      headSha: SHA,
+      overview: "o".repeat(1_500),
+      linkedIssueAc: "a".repeat(3_000),
+      verified: "v".repeat(3_000),
+      rejected: "r".repeat(3_000),
+      planToFix: "p".repeat(6_000),
+    };
+    const stdout = JSON.stringify({ ...VALID_OUTPUT, summary_md: "s".repeat(910_000) });
+    const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
+    const bytesOf = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+    // Fixture sensitivity: the document alone passes the EARLY guard, while the
+    // ACTUAL execution (same shape `encodeExecution` persists) does not.
+    expect(bytesOf({ run: { stdout, exitCode: 0 }, recheck: null, report: null, appliedProvider: null })).toBeLessThan(
+      limit,
+    );
+    expect(
+      bytesOf({ run: { stdout, exitCode: 0 }, recheck: null, report, appliedProvider: null }),
+    ).toBeGreaterThan(limit);
+
+    const run = await losePaidReply((h) => {
+      h.sandbox.prBodyExitCode = 0; // the report seat's context exists, so the report is read
+      h.sandbox.reportFileContent = JSON.stringify(report);
+      h.sandbox.observations = [exited(0)];
+      publishResult(h, stdout);
+    });
+    const outcome = await reviewAttempt(run.deps, run.ref, run.prepared);
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      failure: { class: "unknown", code: "review.paid.reply_lost" },
+    });
+    if (!("failure" in outcome)) throw new Error("expected the classified unknown");
+    // The FINAL guard names the execution, so the early document guard is not
+    // what refused it.
+    expect(outcome.failure.message).toMatch(/paid execution is \d+ bytes, above the review step budget/);
+    // Nothing was persisted as a successful result.
+    expect((await readReviewLaunch(run.db as never, ATTEMPT_ID))?.state).toBe("launched");
+  });
+
   test("a valid envelope past the step limit is normalized before it leaves the step", async () => {
     const findings: ReviewOutput["findings"] = Array.from({ length: 60 }, (_, index) => ({
       mergeClass: "should-fix",
