@@ -1,7 +1,7 @@
 ---
 module: dashboard Apps/Bots surfaces (SPA and Worker)
 date: 2026-11-28
-last_updated: 2026-12-09
+last_updated: 2026-12-10
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
@@ -93,6 +93,10 @@ An installer is not synonymous with the legacy `app_installations` row. Reposito
 
 An ordinary chain rewrite may be empty, including removal of the last bot; installation confirmation is the distinct operation that requires a nonempty ready selection. The UI states the empty chain as unavailable without disabling the manager's ability to repair it.
 
+A design system is not only its token and component layers. Its pattern faces also define interaction contracts. Before composing a new control, identify the existing workflow with the same decision shape and inherit its search, selection, confirmation, dismissal and focus behavior. The App chain add dialog is the fixed-App variant of the Add Repository dialog; bot removal is the destructive confirmation variant already used for members and App operations. Only after that UX match should implementation choose which `Dialog`, `Button`, card and list primitives carry it. A visually similar component with a different interaction contract is not reuse, and an absent component is not permission to invent a new pattern.
+
+Dialog accessibility is part of that contract. Return focus to the invoking control on an unwritten dismissal when it remains usable, use a stable fallback after the target is removed or disabled, and include consequential warnings in the dialog's accessible description. Native button activation owns Enter/Space behavior; a hand-written key handler that toggles on every `keydown` makes a held Space perform repeated actions.
+
 ## Why
 
 Each mechanism fails in a different direction when expressed by the wrong one. Permission-derived faces flip identity mid-session. URL-derived faces open a page the viewer cannot use. Hidden-but-served data leaks through the response. A retirement predicate enforced in one reader produces half-retired resources that are more confusing than either state. A write bound reused on read converts correct data into a load error. Two units with per-surface conversion disagree on the same month. An authorization rule expressed by rendering disappears the moment a client crafts the request. Stating each as its own fact, with one owner and one home, keeps a rendering change from silently editing a contract.
@@ -104,4 +108,5 @@ Each mechanism fails in a different direction when expressed by the wrong one. P
 - The archive predicate at every site, and the restore pair: `tests/store/review-bots-archived-migration.test.ts`, `tests/worker/select-review-bot-archived.test.ts`, `tests/worker/bot-profile-pricing-archive.test.ts`, `tests/store/install-chain.test.ts`.
 - The one RP domain and its charge-time refusal: `tests/worker/rp-domain.test.ts`, `tests/worker/rp-domain-relay.test.ts`, `tests/worker/apps-store.test.ts`.
 - Installer capability/write alignment and removal-after-repair revocation: `tests/worker/app-detail-relation.test.ts`, `tests/worker/app-chain-route.test.ts`, `tests/store/install-chain.test.ts`.
+- Dialog decision-shape reuse, confirmation-only removal and keyboard/focus behavior: `tests/spa/app-detail-installed-face.test.tsx`; approved reference `src/design-system/prototypes/app-chain-dialogs.html`.
 - Credits rendering and the no-`RP` scanner: `tests/spa/app-bot-ux-contract.test.tsx`, `tests/i18n/i18n.test.ts`.

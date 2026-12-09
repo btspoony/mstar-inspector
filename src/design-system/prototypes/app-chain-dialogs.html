@@ -1,0 +1,1513 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="stylesheet" href="../../spa/styles/tokens.css" />
+<!--
+  App bot-chain UX prototype — header action + two centered dialogs.
+
+  Status: approved reference. Implemented by the installed App chain; the
+  feature spec remains the behavioral contract.
+
+  UX SOURCES (no new interaction language is introduced):
+    1. Page shell, page header, metric band, chain table, StatusBadge and row
+       actions: `src/spa/pages/AppDetailPage.tsx` InstalledAppFace /
+       InstalledChainSection, `src/spa/components/PageHeader.tsx`,
+       `src/spa/components/MetricBand.tsx`, `src/spa/pages/PageNotice.tsx`.
+       Shapes and sizes read the generated `src/spa/styles/tokens.css`.
+    2. "添加机器人" is the TargetsPage section-header action exactly:
+       `src/spa/pages/TargetsPage.tsx` renders a default (md, 40px) Button with
+       the primary variant beside the section title. The old details/summary
+       panel is intentionally replaced; it is not part of this proposal.
+    3. Add dialog shell: `src/design-system/prototypes/add-repository.html`
+       `.dialog-panel` / `.dlg-header` / `.search-box` / `.popover` /
+       `.popover-head` / `.popover-empty` / `.dlg-footer` and the real
+       `DialogContent` geometry from `src/design-system/primitives/dialog.tsx`
+       (centered, 32rem max width, container radius, default border,
+       `surface-scrim`, `shadow-pop`, close X, 24px padding, 16px gap).
+       Search behaviour follows `add-repository.fixture.json`: open on focus,
+       ArrowUp/ArrowDown/Enter, Escape closes the list first, outside
+       pointer-down closes it. The one deliberate layout difference is that
+       the list sits in the dialog flow instead of floating: the fixed-App
+       dialog is much shorter than the 2-step repository dialog, so a 304px
+       floating layer would cover its footer. The list keeps the same raised
+       surface, border, head, empty face and 304px scroll cap; the dialog grows
+       with the list instead of hiding its actions.
+    4. Option cards reuse the Step-1 selectable card from
+       `add-repository.html` (`.app-card`, `.radio-dot`, card radius/border/
+       hover/selected tone). The App is already fixed, so the Step-1 app cards
+       and the 1/2 step badges are dropped: the same card face is the option
+       face of the Step-2 combobox.
+    5. Remove confirmation reuses the MembersPage destructive-confirmation
+       recipe: `src/spa/pages/MembersPage.tsx` renders a Dialog with
+       DialogHeader/DialogFooter, an outline cancel and a destructive confirm
+       (same pattern as TargetOpsZone). Only the requested object copy and an
+       extra warn line differ.
+    6. Empty chain keeps `StatusBadge tone="warn"` with `apps.chain.empty`
+       ("该应用还没有挂载机器人。"), already implemented.
+
+  RECORDED GAPS (not invented here):
+    - The shipped add panel receives only `mountableBots` (mounted bots are
+      subtracted by the parent), so "已挂载" rows are a contract change this
+      prototype proposes: the dialog needs the full Bot inventory, not just
+      mountable ones.
+    - No shipped component covers a single-App Bot picker. The assigned
+      composition (Step-1 card + Step-2 search/popover shell) is the fixed-App
+      variant requested by the design contract, not a new pattern.
+
+  Every colour, radius, spacing, type, motion and elevation value below reads a
+  semantic/component token from tokens.css. Dark is the console default; light
+  activates via `data-theme="light"`. The page is offline: the only external
+  reference is the local generated tokens stylesheet.
+-->
+<title>机器人链对话框原型 — Morning Star Inspector</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--surface-page);
+    color: var(--text-primary);
+    font-family: var(--typo-copy-14-family);
+    font-size: var(--typo-copy-14-size);
+    line-height: var(--typo-copy-14-line);
+    -webkit-font-smoothing: antialiased;
+  }
+  body.dialog-open { overflow: hidden; }
+  .hidden { display: none !important; }
+  .muted { color: var(--text-muted); }
+  .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  button, input { font: inherit; }
+  button { color: inherit; }
+  a { color: inherit; }
+
+  /* ---------- Prototype control bar ---------- */
+  .shell {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface-page);
+  }
+  .proto-bar {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-3);
+    padding: var(--spacing-2) var(--spacing-4);
+    background: var(--surface-shell);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .proto-bar-left,
+  .proto-bar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--spacing-2);
+    min-width: 0;
+  }
+  .proto-title {
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+    color: var(--text-secondary);
+  }
+  .scenario-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-control);
+    background: var(--surface-inset);
+    border: 1px solid var(--border-subtle);
+  }
+  .scenario-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    padding: var(--spacing-1) var(--spacing-2);
+    border-radius: var(--radius-control);
+    font-family: inherit;
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  }
+  .scenario-btn[aria-pressed="true"] {
+    background: var(--surface-card);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-card);
+  }
+
+  /* ---------- Buttons & pills ---------- */
+  .btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-1);
+    height: var(--control-h-md);
+    padding: 0 var(--spacing-4);
+    border-radius: var(--button-radius);
+    border: 1px solid transparent;
+    font-family: var(--typo-button-14-family);
+    font-size: var(--typo-button-14-size);
+    font-weight: var(--typo-button-14-weight);
+    line-height: var(--typo-button-14-line);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--duration-base) var(--ease-in-out), border-color var(--duration-base) var(--ease-in-out), color var(--duration-base) var(--ease-in-out);
+  }
+  .btn-sm {
+    height: var(--control-h-sm);
+    padding: var(--button-padding-sm);
+  }
+  .btn-primary {
+    background: var(--button-primary-bg);
+    color: var(--button-primary-fg);
+    border-color: var(--button-primary-border);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--button-primary-hover-bg);
+    border-color: var(--button-primary-hover-bg);
+  }
+  .btn-outline {
+    background: var(--surface-page);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+  .btn-outline:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--surface-overlay);
+  }
+  .btn-danger {
+    background: var(--tone-danger-solid);
+    color: var(--on-brand);
+    border-color: var(--tone-danger-solid);
+  }
+  .btn:disabled {
+    background: var(--button-disabled-bg);
+    color: var(--button-disabled-fg);
+    border-color: var(--button-disabled-border);
+    cursor: not-allowed;
+  }
+  .btn:focus-visible,
+  .scenario-btn:focus-visible,
+  .bot-card:focus-visible,
+  .icon-btn:focus-visible,
+  .btn-ghost-sm:focus-visible,
+  .dlg-close:focus-visible,
+  .chain-bot a:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 var(--spacing-2);
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--tone-neutral-border);
+    background: var(--tone-neutral-bg);
+    color: var(--tone-neutral-fg);
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .pill-accent {
+    background: var(--tone-accent-bg);
+    border-color: var(--tone-accent-border);
+    color: var(--tone-accent-fg);
+  }
+  .pill-success {
+    background: var(--tone-success-bg);
+    border-color: var(--tone-success-border);
+    color: var(--tone-success-fg);
+  }
+  .pill-warn {
+    background: var(--tone-warn-bg);
+    border-color: var(--tone-warn-border);
+    color: var(--tone-warn-fg);
+  }
+  .pill-neutral {
+    background: var(--tone-neutral-bg);
+    border-color: var(--tone-neutral-border);
+    color: var(--tone-neutral-fg);
+  }
+
+  /* ---------- Shell / sidebar ---------- */
+  .canvas {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .sidebar {
+    width: 200px;
+    flex-shrink: 0;
+    padding: var(--spacing-3);
+    background: var(--surface-shell);
+    border-right: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-1);
+    user-select: none;
+  }
+  .sidebar-brand {
+    padding: var(--spacing-2);
+    font-size: var(--typo-label-14-size);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .sidebar-nav {
+    margin-top: var(--spacing-2);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sidebar-item {
+    padding: var(--spacing-2);
+    border-radius: var(--radius-control);
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+  .sidebar-item.active {
+    background: var(--tone-accent-bg);
+    color: var(--tone-accent-fg);
+    font-weight: var(--typo-label-12-weight);
+  }
+  .main-bg {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    max-width: 1024px;
+    margin: 0 auto;
+    padding: var(--spacing-6);
+  }
+
+  /* ---------- Page header (PageHeader primitive) ---------- */
+  .page-header {
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface-shell);
+    margin-bottom: var(--spacing-6);
+  }
+  .page-header-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--spacing-4);
+    padding: var(--spacing-6) var(--spacing-6) var(--spacing-4);
+  }
+  .page-header h1 {
+    margin: 0;
+    font-size: var(--typo-heading-24-size);
+    line-height: var(--typo-heading-24-line);
+    font-weight: var(--typo-heading-24-weight);
+    letter-spacing: var(--typo-heading-24-tracking);
+  }
+  .page-header-sub {
+    margin: var(--spacing-1) 0 0;
+    font-size: var(--typo-label-12-size);
+    line-height: var(--typo-label-12-line);
+    font-weight: var(--typo-label-12-weight);
+    color: var(--text-muted);
+  }
+  .page-header-sub .mono {
+    font-family: var(--typo-mono-13-family);
+    font-variant-numeric: tabular-nums;
+  }
+  .page-header-actions {
+    margin-left: auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--spacing-2);
+  }
+  .metric-band {
+    display: flex;
+    align-items: stretch;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .metric {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--spacing-1);
+    padding: var(--spacing-3) var(--spacing-2);
+    text-align: center;
+  }
+  .metric + .metric { border-left: 1px solid var(--border-subtle); }
+  .metric-key {
+    font-size: var(--typo-label-12-size);
+    line-height: var(--typo-label-12-line);
+    font-weight: var(--typo-label-12-weight);
+    color: var(--text-faint);
+    text-transform: uppercase;
+    overflow-wrap: anywhere;
+  }
+  .metric-value {
+    font-size: var(--typo-heading-20-size);
+    line-height: var(--typo-heading-20-line);
+    font-weight: var(--typo-heading-20-weight);
+    letter-spacing: var(--typo-heading-20-tracking);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- Installed chain section ---------- */
+  .chain-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-3);
+    padding-top: var(--spacing-4);
+    border-bottom: 1px solid var(--border-subtle);
+    padding-bottom: var(--spacing-4);
+  }
+  .chain-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--spacing-2) var(--spacing-3);
+  }
+  .chain-head-text {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-1);
+    min-width: 0;
+  }
+  .chain-head h2 {
+    margin: 0;
+    font-size: var(--typo-heading-16-size);
+    line-height: var(--typo-heading-16-line);
+    letter-spacing: var(--typo-heading-16-tracking);
+    font-weight: var(--typo-heading-16-weight);
+    color: var(--text-primary);
+  }
+  .chain-head p {
+    margin: 0;
+    font-size: var(--typo-label-12-size);
+    line-height: var(--typo-label-12-line);
+    letter-spacing: var(--typo-label-12-tracking);
+    font-weight: var(--typo-label-12-weight);
+    color: var(--text-muted);
+  }
+  .chain-head .btn { margin-left: auto; }
+  .chain-empty { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2); }
+
+  .chain-table {
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-container);
+    background: var(--surface-card);
+    overflow: hidden;
+  }
+  .chain-scroll { overflow-x: auto; }
+  .chain-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 9rem 7rem 8rem;
+    align-items: center;
+    gap: var(--spacing-3);
+    min-width: 38rem;
+    padding: var(--spacing-2) var(--spacing-3);
+  }
+  .chain-head-row {
+    border-bottom: 1px solid var(--border-default);
+    background: var(--surface-raised);
+    font-size: var(--typo-label-12-size);
+    line-height: var(--typo-label-12-line);
+    font-weight: var(--typo-label-12-weight);
+    color: var(--text-muted);
+  }
+  .chain-item { border-bottom: 1px solid var(--border-subtle); }
+  .chain-item:last-child { border-bottom: 0; }
+  .chain-item summary {
+    list-style: none;
+    cursor: pointer;
+  }
+  .chain-item summary::-webkit-details-marker { display: none; }
+  .chain-item summary:hover { background: var(--surface-overlay); }
+  .chain-bot {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    min-width: 0;
+  }
+  .chain-chevron {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+    transition: transform var(--duration-fast) var(--ease-out);
+  }
+  .chain-item[open] .chain-chevron { transform: rotate(90deg); }
+  .chain-bot a {
+    font-weight: 600;
+    color: var(--text-primary);
+    text-decoration: none;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .chain-bot a:hover { text-decoration: underline; }
+  .row-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-1);
+  }
+  .btn-ghost-sm {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--control-h-sm);
+    min-width: var(--control-h-sm);
+    padding: 0 var(--spacing-2);
+    border: 1px solid transparent;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: var(--typo-button-12-size);
+    line-height: 1;
+    cursor: pointer;
+    transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  }
+  .btn-ghost-sm:hover:not(:disabled) {
+    background: var(--surface-overlay);
+    color: var(--text-primary);
+  }
+  .btn-ghost-sm:disabled {
+    color: var(--text-faint);
+    cursor: not-allowed;
+  }
+  .chain-detail {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: var(--spacing-1) var(--spacing-4);
+    margin: 0;
+    padding: 0 var(--spacing-3) var(--spacing-3) calc(var(--spacing-3) + 24px);
+    font-size: var(--typo-copy-14-size);
+    line-height: var(--typo-copy-14-line);
+  }
+  .chain-detail dt { color: var(--text-muted); }
+  .chain-detail dd { margin: 0; overflow-wrap: anywhere; }
+  .chain-detail .mono {
+    font-family: var(--typo-mono-13-family);
+    color: var(--text-muted);
+  }
+
+  /* ---------- Modal shell (DialogContent) ---------- */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--spacing-4);
+    background: var(--surface-scrim);
+  }
+  .dialog-panel {
+    position: relative;
+    width: 100%;
+    max-width: 512px;
+    max-height: calc(100vh - var(--spacing-8));
+    overflow-y: auto;
+    padding: var(--spacing-6);
+    border-radius: var(--radius-container);
+    background: var(--surface-page);
+    border: 1px solid var(--border-default);
+    box-shadow: var(--shadow-pop);
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-4);
+  }
+  .dlg-close {
+    position: absolute;
+    top: var(--spacing-4);
+    right: var(--spacing-4);
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-control);
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .dlg-close:hover { background: var(--surface-inset); color: var(--text-primary); }
+  .dlg-header {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-1);
+    padding-right: var(--spacing-6);
+  }
+  .dlg-header h2 {
+    margin: 0;
+    font-size: var(--typo-heading-16-size);
+    line-height: var(--typo-heading-16-line);
+    font-weight: var(--typo-heading-16-weight);
+    color: var(--text-primary);
+  }
+  .dlg-header p {
+    margin: 0;
+    font-size: var(--typo-label-12-size);
+    line-height: 1.5;
+    color: var(--text-muted);
+  }
+
+  /* ---------- Combobox (add-repository Step 2) ---------- */
+  .combobox { position: relative; }
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    height: var(--field-height);
+    padding: var(--field-padding);
+    border-radius: var(--field-radius);
+    background: var(--field-bg);
+    border: 1px solid var(--field-border);
+    transition: border-color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
+  }
+  .search-box:focus-within {
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 2px var(--surface-page), 0 0 0 4px var(--focus-ring);
+  }
+  .search-icon { flex-shrink: 0; color: var(--text-faint); }
+  .search-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--field-fg);
+    font-family: inherit;
+    font-size: var(--typo-copy-14-size);
+  }
+  .search-input::placeholder { color: var(--field-placeholder); }
+  .icon-btn {
+    appearance: none;
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .icon-btn.clear-btn { background: var(--surface-inset); }
+  .icon-btn:hover { color: var(--text-primary); }
+  .chevron { transition: transform var(--duration-fast) var(--ease-out); }
+  .chevron[data-open="true"] { transform: rotate(180deg); }
+
+  .popover {
+    position: relative;
+    margin-top: 6px;
+    background: var(--surface-raised);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-container);
+    box-shadow: var(--shadow-pop);
+    overflow: hidden;
+  }
+  .popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-2);
+    padding: var(--spacing-2) var(--spacing-3);
+    background: var(--surface-card);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: var(--typo-label-12-size);
+    line-height: var(--typo-label-12-line);
+    color: var(--text-muted);
+  }
+  .popover-head strong { color: var(--text-primary); font-weight: 500; }
+  .popover-head-hint { color: var(--text-faint); }
+  .popover-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-1);
+    padding: var(--spacing-2);
+    max-height: 304px;
+    overflow-y: auto;
+  }
+  .popover-empty {
+    padding: var(--spacing-6) var(--spacing-4);
+    text-align: center;
+    font-size: var(--typo-label-12-size);
+    line-height: var(--typo-label-12-line);
+    color: var(--text-muted);
+  }
+  .popover-empty strong { color: var(--text-primary); font-weight: 500; }
+  .popover-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--spacing-3);
+    padding: var(--spacing-6) var(--spacing-4);
+    text-align: center;
+    font-size: var(--typo-label-12-size);
+    line-height: var(--typo-label-12-line);
+    color: var(--text-muted);
+  }
+  .popover-state p { margin: 0; }
+
+  /* ---------- Selectable option card (add-repository Step 1) ---------- */
+  .bot-card {
+    appearance: none;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-2);
+    padding: var(--spacing-2) var(--spacing-3);
+    text-align: left;
+    background: var(--surface-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-control);
+    cursor: pointer;
+    transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
+  }
+  .bot-card:hover:not(:disabled) {
+    background: var(--surface-inset);
+    border-color: var(--border-strong);
+  }
+  .bot-card[data-active="true"]:not(:disabled) {
+    background: var(--surface-overlay);
+    border-color: var(--border-strong);
+  }
+  .bot-card[aria-selected="true"] {
+    background: var(--tone-accent-bg);
+    border-color: var(--tone-accent-border);
+  }
+  .bot-card[data-mounted="true"] {
+    background: var(--surface-inset);
+    cursor: not-allowed;
+    opacity: 0.62;
+  }
+  .bot-card-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 1px;
+  }
+  .bot-card-name {
+    font-size: var(--typo-label-14-size);
+    line-height: var(--typo-label-14-line);
+    font-weight: var(--typo-label-14-weight);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+  .bot-card-meta {
+    font-size: var(--typo-label-12-size);
+    line-height: var(--typo-label-12-line);
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+  .bot-card-id {
+    font-family: var(--typo-mono-13-family);
+    font-size: var(--typo-mono-13-size);
+    line-height: var(--typo-mono-13-line);
+    color: var(--text-faint);
+    overflow-wrap: anywhere;
+  }
+  .radio-dot {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    border-radius: var(--radius-pill);
+    border: 1.5px solid var(--border-strong);
+    background: transparent;
+    color: var(--on-brand);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .radio-dot svg { opacity: 0; }
+  .radio-dot[data-checked="true"] {
+    border-color: var(--tone-accent-solid);
+    background: var(--tone-accent-solid);
+  }
+  .radio-dot[data-checked="true"] svg { opacity: 1; }
+  .bot-mounted-pill { flex-shrink: 0; }
+
+  /* ---------- Dialog footer / warn note ---------- */
+  .dlg-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--spacing-2);
+    padding-top: var(--spacing-3);
+    border-top: 1px solid var(--border-subtle);
+  }
+  .warn-note {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--spacing-2);
+    margin: 0;
+    padding: var(--spacing-2) var(--spacing-3);
+    border-radius: var(--radius-control);
+    border: 1px solid var(--tone-warn-border);
+    background: var(--tone-warn-bg);
+    color: var(--tone-warn-fg);
+    font-size: var(--typo-label-12-size);
+    line-height: 1.5;
+  }
+  .warn-note svg { flex-shrink: 0; margin-top: 1px; }
+
+  .scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+  .scroll::-webkit-scrollbar-track { background: transparent; }
+  .scroll::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: var(--radius-pill); }
+
+  @media (max-width: 767.98px) {
+    .sidebar { display: none; }
+    .main-bg { padding: var(--spacing-4); }
+    .page-header-top { padding: var(--spacing-4) var(--spacing-4) var(--spacing-3); }
+  }
+  @media (max-width: 420px) {
+    .proto-bar { padding: var(--spacing-2) var(--spacing-3); }
+    .proto-title { display: none; }
+    .main-bg { padding: var(--spacing-3); }
+    .dialog-panel { padding: var(--spacing-4); gap: var(--spacing-3); }
+    .dlg-close { top: var(--spacing-3); right: var(--spacing-3); }
+    .chain-head .btn { height: var(--control-h-sm); }
+    .page-header-top { padding: var(--spacing-3); }
+    .metric { padding: var(--spacing-2) var(--spacing-1); }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Prototype control bar (not product UI) -->
+  <div class="proto-bar">
+    <div class="proto-bar-left">
+      <span class="pill pill-accent">交互原型稿</span>
+      <span class="proto-title">应用机器人链 · 添加 / 移除确认对话框</span>
+    </div>
+    <div class="proto-bar-right">
+      <div class="scenario-tabs" role="group" aria-label="可挂载机器人场景">
+        <button type="button" class="scenario-btn" data-scenario="ok" aria-pressed="true">正常</button>
+        <button type="button" class="scenario-btn" data-scenario="loading" aria-pressed="false">加载中</button>
+        <button type="button" class="scenario-btn" data-scenario="error" aria-pressed="false">加载失败</button>
+        <button type="button" class="scenario-btn" data-scenario="none" aria-pressed="false">无候选</button>
+      </div>
+      <button id="reset-demo" type="button" class="btn btn-outline btn-sm">重置演示</button>
+      <button id="theme-toggle" type="button" class="btn btn-outline btn-sm">
+        <span id="theme-label">浅色模式</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="canvas">
+    <aside class="sidebar" aria-hidden="true">
+      <div class="sidebar-brand">Morning Star Inspector</div>
+      <div class="sidebar-nav">
+        <div class="sidebar-item">仓库</div>
+        <div class="sidebar-item active">应用</div>
+        <div class="sidebar-item">机器人</div>
+        <div class="sidebar-item">成员</div>
+        <div class="sidebar-item">设置</div>
+      </div>
+    </aside>
+
+    <main class="main-bg">
+      <header class="page-header" data-slot="page-header">
+        <div class="page-header-top">
+          <div>
+            <h1 data-slot="page-header-title">Wood's Inspector</h1>
+            <p class="page-header-sub">
+              创建者 btspoony · GitHub App ID <span class="mono">170871484</span>
+            </p>
+          </div>
+          <div class="page-header-actions" data-slot="page-header-actions">
+            <span class="pill pill-success">活跃</span>
+            <span class="pill pill-accent">已安装</span>
+          </div>
+        </div>
+        <div class="metric-band" data-slot="metric-band">
+          <div class="metric">
+            <span class="metric-key">已挂载的机器人</span>
+            <span class="metric-value" id="metric-count">2</span>
+          </div>
+          <div class="metric">
+            <span class="metric-key">本月已用</span>
+            <span class="metric-value" id="metric-spend">2.42 Credits</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="chain-section" data-slot="installed-chain">
+        <div class="chain-head">
+          <div class="chain-head-text">
+            <h2>挂载的机器人</h2>
+            <p>按顺序选用第一个可用的机器人执行评审。</p>
+          </div>
+          <button id="open-add" type="button" class="btn btn-primary" data-slot="app-chain-add">添加机器人</button>
+        </div>
+        <div id="chain-body"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Add bot dialog (fixed-App variant of the Add Repository dialog) -->
+  <div id="add-backdrop" class="modal-backdrop hidden">
+    <div id="add-panel" class="dialog-panel" role="dialog" aria-modal="true" aria-labelledby="add-title" aria-describedby="add-desc" data-slot="dialog-content">
+      <button type="button" class="dlg-close" data-close-add aria-label="关闭">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+      <div class="dlg-header">
+        <h2 id="add-title">添加机器人</h2>
+        <p id="add-desc">选择要挂载到此应用的机器人。按顺序选用第一个可用的机器人执行评审。</p>
+      </div>
+
+      <div class="combobox" id="bot-combobox" data-slot="bot-combobox">
+        <div class="search-box">
+          <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+          </svg>
+          <input id="bot-search" class="search-input" type="text" autocomplete="off"
+            role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="bot-popover"
+            aria-label="搜索机器人" placeholder="搜索机器人（名称、提供方或 ID）…" />
+          <button id="clear-search" type="button" class="icon-btn clear-btn hidden" aria-label="清除搜索">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+          <button id="toggle-dropdown" type="button" class="icon-btn" aria-label="展开机器人列表">
+            <svg id="chevron-icon" class="chevron" data-open="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </div>
+
+        <div id="bot-popover" class="popover" role="listbox" aria-label="可挂载的机器人" data-slot="bot-combobox-popover">
+          <div id="bot-popover-head" class="popover-head"></div>
+          <div id="bot-list" class="popover-list scroll"></div>
+        </div>
+      </div>
+
+      <div class="dlg-footer">
+        <button id="btn-add-cancel" type="button" class="btn btn-outline btn-sm">取消</button>
+        <button id="btn-add-submit" type="button" class="btn btn-primary btn-sm" disabled>添加</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Remove bot confirmation (MembersPage destructive-confirmation variant) -->
+  <div id="confirm-backdrop" class="modal-backdrop hidden">
+    <div id="confirm-panel" class="dialog-panel" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-desc" data-slot="confirm-remove">
+      <button type="button" class="dlg-close" data-close-confirm aria-label="关闭">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+      <div class="dlg-header">
+        <h2 id="confirm-title">移除机器人？</h2>
+        <p id="confirm-desc"></p>
+      </div>
+      <p id="confirm-warn" class="warn-note hidden">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+        <span>移除后，此应用将没有可用机器人，评审会暂停。</span>
+      </p>
+      <div class="dlg-footer">
+        <button id="btn-confirm-cancel" type="button" class="btn btn-outline">取消</button>
+        <button id="btn-remove-confirm" type="button" class="btn btn-danger">移除机器人</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const BOTS = [
+    {
+      id: "bot-studio-reviewer",
+      name: "Studio Reviewer",
+      provider: "Default",
+      description: "工作区自有的默认评审机器人。",
+      owned: true,
+      multiplier: 1,
+      monthUsedRp: 1240,
+      ceilingRp: null,
+    },
+    {
+      id: "bot-security-auditor",
+      name: "Security Auditor",
+      provider: "Official",
+      description: "聚焦安全问题的共享评审机器人。",
+      owned: false,
+      multiplier: 2,
+      monthUsedRp: 1180,
+      ceilingRp: 5000000,
+    },
+    {
+      id: "bot-docs-auditor",
+      name: "Docs Auditor",
+      provider: "Official",
+      description: "检查文档与注释质量的共享机器人。",
+      owned: false,
+      multiplier: 1,
+      monthUsedRp: 0,
+      ceilingRp: 3000000,
+    },
+    {
+      id: "bot-release-gate",
+      name: "Release Gate",
+      provider: "Default",
+      description: "在发布前执行检查的自有机器人。",
+      owned: true,
+      multiplier: 1,
+      monthUsedRp: 0,
+      ceilingRp: null,
+    },
+    {
+      id: "bot-triage",
+      name: "Triage Assistant",
+      provider: "acme-org",
+      description: "为拉取请求分类的共享机器人。",
+      owned: false,
+      multiplier: 3,
+      monthUsedRp: 0,
+      ceilingRp: 8000000,
+    },
+  ];
+
+  const INITIAL_CHAIN = ["bot-studio-reviewer", "bot-security-auditor"];
+  const RP_PER_CREDIT = 1000;
+
+  const state = {
+    chain: [...INITIAL_CHAIN],
+    scenario: "ok",
+    query: "",
+    selectedId: null,
+    activeIndex: -1,
+    popoverOpen: false,
+    removeId: null,
+    returnFocus: null,
+  };
+  let addBackdropPressed = false;
+
+  const $ = (selector) => document.querySelector(selector);
+  const addBackdrop = $("#add-backdrop");
+  const addPanel = $("#add-panel");
+  const confirmBackdrop = $("#confirm-backdrop");
+  const confirmPanel = $("#confirm-panel");
+  const chainBody = $("#chain-body");
+  const searchInput = $("#bot-search");
+  const botPopover = $("#bot-popover");
+  const botList = $("#bot-list");
+  const botPopoverHead = $("#bot-popover-head");
+  const addSubmit = $("#btn-add-submit");
+  const confirmWarn = $("#confirm-warn");
+
+  const escapeHtml = (value) =>
+    String(value).replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    })[char]);
+
+  const botOf = (id) => BOTS.find((bot) => bot.id === id);
+  const isMounted = (id) => state.chain.includes(id);
+  const formatCredits = (rp) => `${(rp / RP_PER_CREDIT).toFixed(2)} Credits`;
+
+  function visibleBots() {
+    const needle = state.query.trim().toLowerCase();
+    if (needle === "") return BOTS;
+    return BOTS.filter((bot) =>
+      `${bot.name} ${bot.provider} ${bot.id}`.toLowerCase().includes(needle),
+    );
+  }
+
+  function enabledVisibleBots() {
+    return visibleBots().filter((bot) => !isMounted(bot.id));
+  }
+
+  function renderMetrics() {
+    const totalRp = state.chain.reduce((sum, id) => {
+      const bot = botOf(id);
+      return sum + (bot ? bot.monthUsedRp : 0);
+    }, 0);
+    $("#metric-count").textContent = String(state.chain.length);
+    $("#metric-spend").textContent = state.chain.length === 0 ? "—" : formatCredits(totalRp);
+  }
+
+  function chainRows() {
+    return state.chain.map((id, index) => {
+      const bot = botOf(id);
+      if (!bot) return "";
+      const ceiling = bot.owned
+        ? "不限（自有机器人）"
+        : bot.ceilingRp === null
+          ? "不限"
+          : formatCredits(bot.ceilingRp);
+      return `
+        <details class="chain-item" data-bot-id="${escapeHtml(bot.id)}">
+          <summary class="chain-grid chain-row">
+            <span class="chain-bot">
+              <svg class="chain-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+              <a href="#${escapeHtml(bot.id)}" data-bot-link>${escapeHtml(bot.name)}</a>
+            </span>
+            <span class="truncate muted">${escapeHtml(bot.provider)}</span>
+            <span class="num">${formatCredits(bot.monthUsedRp)}</span>
+            <span class="row-actions" data-actions>
+              <button type="button" class="btn-ghost-sm" data-move="up" ${index === 0 ? "disabled" : ""} aria-label="将「${escapeHtml(bot.name)}」前移">↑</button>
+              <button type="button" class="btn-ghost-sm" data-move="down" ${index === state.chain.length - 1 ? "disabled" : ""} aria-label="将「${escapeHtml(bot.name)}」后移">↓</button>
+              <button type="button" class="btn-ghost-sm" data-remove aria-label="将「${escapeHtml(bot.name)}」移出链">✕</button>
+            </span>
+          </summary>
+          <dl class="chain-detail">
+            <dt>顺序</dt><dd class="tabular">${index + 1}</dd>
+            <dt>机器人 ID</dt><dd class="mono">${escapeHtml(bot.id)}</dd>
+            <dt>描述</dt><dd>${escapeHtml(bot.description)}</dd>
+            <dt>来源</dt><dd>${bot.owned ? "自有" : "共享"}</dd>
+            <dt>倍率</dt><dd class="tabular">×${bot.multiplier}</dd>
+            <dt>每月上限</dt><dd class="tabular">${ceiling}</dd>
+          </dl>
+        </details>
+      `;
+    }).join("");
+  }
+
+  function renderChain() {
+    if (state.chain.length === 0) {
+      chainBody.innerHTML = `
+        <div class="chain-empty">
+          <span class="pill pill-warn" data-slot="status-badge" data-tone="warn">该应用还没有挂载机器人。</span>
+        </div>
+      `;
+    } else {
+      chainBody.innerHTML = `
+        <div class="chain-table">
+          <div class="chain-scroll">
+            <div class="chain-grid chain-head-row" role="presentation">
+              <span>机器人</span>
+              <span>提供方</span>
+              <span class="num">本月已用</span>
+              <span aria-hidden="true"></span>
+            </div>
+            ${chainRows()}
+          </div>
+        </div>
+      `;
+    }
+    renderMetrics();
+  }
+
+  function scrollActiveIntoView() {
+    const active = botList.querySelector('[data-active="true"]');
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function renderBots() {
+    $("#clear-search").classList.toggle("hidden", state.query.length === 0);
+    botPopover.classList.toggle("hidden", !state.popoverOpen);
+    searchInput.setAttribute("aria-expanded", String(state.popoverOpen));
+    $("#chevron-icon").dataset.open = String(state.popoverOpen);
+
+    if (state.scenario === "loading") {
+      botList.setAttribute("aria-busy", "true");
+      botPopoverHead.innerHTML = `<span class="tabular">可挂载的机器人</span>`;
+      botList.innerHTML = `<div class="popover-empty">加载中…</div>`;
+      addSubmit.disabled = true;
+      return;
+    }
+
+    botList.removeAttribute("aria-busy");
+
+    if (state.scenario === "error") {
+      botPopoverHead.innerHTML = `<span class="tabular">可挂载的机器人</span>`;
+      botList.innerHTML = `
+        <div class="popover-state">
+          <p>无法加载可挂载的机器人。</p>
+          <button type="button" class="btn btn-outline btn-sm" data-retry>重试</button>
+        </div>
+      `;
+      addSubmit.disabled = true;
+      return;
+    }
+
+    if (state.scenario === "none") {
+      botPopoverHead.innerHTML = `<span class="tabular">可挂载的机器人</span>`;
+      botList.innerHTML = `<div class="popover-empty">当前没有其他可挂载的机器人。</div>`;
+      addSubmit.disabled = true;
+      return;
+    }
+
+    const bots = visibleBots();
+    const mountedCount = BOTS.filter((bot) => isMounted(bot.id)).length;
+    const header = state.query.trim() === ""
+      ? `<span class="tabular"><strong>${bots.length}</strong> 个机器人 · ${mountedCount} 个已挂载</span>`
+      : `<span class="tabular">匹配 <strong>${bots.length}</strong> 个机器人</span>`;
+    botPopoverHead.innerHTML = `${header}<span class="popover-head-hint">点击卡片选择 · Esc 收起</span>`;
+
+    if (bots.length === 0) {
+      botList.innerHTML = `<div class="popover-empty">没有匹配“<strong>${escapeHtml(state.query.trim())}</strong>”的机器人</div>`;
+      addSubmit.disabled = true;
+      return;
+    }
+
+    const enabled = enabledVisibleBots();
+    if (state.activeIndex >= enabled.length) state.activeIndex = enabled.length - 1;
+    let enabledIndex = 0;
+    botList.innerHTML = bots.map((bot) => {
+      const mounted = isMounted(bot.id);
+      const selected = state.selectedId === bot.id;
+      const active = !mounted && enabledIndex === state.activeIndex;
+      if (!mounted) enabledIndex += 1;
+      const trailing = mounted
+        ? `<span class="pill pill-neutral bot-mounted-pill">已挂载</span>`
+        : `<span class="radio-dot" data-checked="${selected}" aria-hidden="true">
+             <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+           </span>`;
+      return `
+        <button type="button" class="bot-card" role="option" data-slot="bot-option"
+          data-bot-id="${escapeHtml(bot.id)}"
+          data-mounted="${mounted}"
+          aria-selected="${selected}"
+          data-active="${active}"
+          ${mounted ? 'disabled aria-disabled="true"' : ""}>
+          <span class="bot-card-text">
+            <span class="bot-card-name">${escapeHtml(bot.name)}</span>
+            <span class="bot-card-meta">提供方 · ${escapeHtml(bot.provider)}</span>
+            <span class="bot-card-id">${escapeHtml(bot.id)}</span>
+          </span>
+          ${trailing}
+        </button>
+      `;
+    }).join("");
+
+    addSubmit.disabled = state.selectedId === null;
+  }
+
+  function setScenario(value) {
+    state.scenario = value;
+    document.querySelectorAll("[data-scenario]").forEach((button) => {
+      button.setAttribute("aria-pressed", String(button.dataset.scenario === value));
+    });
+  }
+
+  function syncBodyLock() {
+    const open =
+      !addBackdrop.classList.contains("hidden") ||
+      !confirmBackdrop.classList.contains("hidden");
+    document.body.classList.toggle("dialog-open", open);
+  }
+
+  function openAdd(trigger) {
+    state.returnFocus = trigger || document.activeElement;
+    state.query = "";
+    state.selectedId = null;
+    state.activeIndex = -1;
+    state.popoverOpen = true;
+    searchInput.value = "";
+    addBackdrop.classList.remove("hidden");
+    renderBots();
+    syncBodyLock();
+    searchInput.focus();
+  }
+
+  function closeAdd() {
+    state.popoverOpen = false;
+    addBackdrop.classList.add("hidden");
+    syncBodyLock();
+    const target = state.returnFocus;
+    if (target && target.isConnected) target.focus();
+  }
+
+  function openConfirm(id, trigger) {
+    const bot = botOf(id);
+    if (!bot) return;
+    state.removeId = id;
+    state.returnFocus = trigger || document.activeElement;
+    $("#confirm-desc").textContent =
+      `将「${bot.name}」从此应用的机器人链移除。此操作不会删除机器人本身。`;
+    confirmWarn.classList.toggle("hidden", state.chain.length > 1);
+    confirmBackdrop.classList.remove("hidden");
+    syncBodyLock();
+    $("#btn-confirm-cancel").focus();
+  }
+
+  function closeConfirm() {
+    confirmBackdrop.classList.add("hidden");
+    state.removeId = null;
+    syncBodyLock();
+    const target = state.returnFocus;
+    if (target && target.isConnected) {
+      target.focus();
+    } else {
+      $("#open-add").focus();
+    }
+  }
+
+  function moveBot(id, direction) {
+    const from = state.chain.indexOf(id);
+    const to = direction === "up" ? from - 1 : from + 1;
+    if (from < 0 || to < 0 || to >= state.chain.length) return;
+    [state.chain[from], state.chain[to]] = [state.chain[to], state.chain[from]];
+    renderChain();
+  }
+
+  function trapFocus(event, panel) {
+    if (event.key !== "Tab") return;
+    const nodes = [...panel.querySelectorAll('button:not([disabled]), input:not([disabled]), a[href]')]
+      .filter((node) => node.getClientRects().length > 0);
+    if (nodes.length === 0) return;
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  /* ---------- Chain events ---------- */
+  chainBody.addEventListener("click", (event) => {
+    const actions = event.target.closest("[data-actions]");
+    if (actions) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const moveButton = event.target.closest("[data-move]");
+    if (moveButton) {
+      const item = moveButton.closest(".chain-item");
+      if (item) moveBot(item.dataset.botId, moveButton.dataset.move);
+      return;
+    }
+    const removeButton = event.target.closest("[data-remove]");
+    if (removeButton) {
+      const item = removeButton.closest(".chain-item");
+      if (item) openConfirm(item.dataset.botId, removeButton);
+      return;
+    }
+    const link = event.target.closest("[data-bot-link]");
+    if (link) event.preventDefault();
+  });
+
+  /* ---------- Add dialog events ---------- */
+  $("#open-add").addEventListener("click", (event) => openAdd(event.currentTarget));
+
+  document.querySelectorAll("[data-close-add]").forEach((button) => {
+    button.addEventListener("click", closeAdd);
+  });
+  $("#btn-add-cancel").addEventListener("click", closeAdd);
+
+  addBackdrop.addEventListener("pointerdown", (event) => {
+    // A click that starts inside the panel can land on the backdrop after the
+    // list closes and the centered panel shrinks; only a backdrop-origin press
+    // is a dismiss.
+    addBackdropPressed = event.target === addBackdrop;
+  });
+
+  addBackdrop.addEventListener("click", (event) => {
+    if (event.target === addBackdrop && addBackdropPressed) closeAdd();
+    addBackdropPressed = false;
+  });
+
+  addPanel.addEventListener("keydown", (event) => trapFocus(event, addPanel));
+
+  searchInput.addEventListener("input", () => {
+    state.query = searchInput.value;
+    state.activeIndex = -1;
+    state.popoverOpen = true;
+    renderBots();
+  });
+
+  searchInput.addEventListener("focus", () => {
+    if (!state.popoverOpen) {
+      state.popoverOpen = true;
+      renderBots();
+    }
+  });
+
+  searchInput.addEventListener("click", () => {
+    if (!state.popoverOpen) {
+      state.popoverOpen = true;
+      renderBots();
+    }
+  });
+
+  searchInput.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!state.popoverOpen) {
+        state.popoverOpen = true;
+        renderBots();
+      }
+      const enabled = enabledVisibleBots();
+      if (enabled.length === 0) return;
+      if (event.key === "ArrowDown") {
+        state.activeIndex = (state.activeIndex + 1) % enabled.length;
+      } else {
+        state.activeIndex = state.activeIndex < 0
+          ? enabled.length - 1
+          : (state.activeIndex - 1 + enabled.length) % enabled.length;
+      }
+      renderBots();
+      scrollActiveIntoView();
+      return;
+    }
+    if (event.key === "Enter") {
+      if (!state.popoverOpen) {
+        event.preventDefault();
+        state.popoverOpen = true;
+        renderBots();
+        return;
+      }
+      const enabled = enabledVisibleBots();
+      const bot = enabled[state.activeIndex];
+      if (!bot) return;
+      event.preventDefault();
+      state.selectedId = bot.id;
+      state.activeIndex = -1;
+      renderBots();
+    }
+  });
+
+  $("#clear-search").addEventListener("click", () => {
+    searchInput.value = "";
+    state.query = "";
+    state.activeIndex = -1;
+    state.popoverOpen = true;
+    renderBots();
+    searchInput.focus();
+  });
+
+  $("#toggle-dropdown").addEventListener("click", () => {
+    state.popoverOpen = !state.popoverOpen;
+    renderBots();
+    if (state.popoverOpen) searchInput.focus();
+  });
+
+  botList.addEventListener("click", (event) => {
+    const retry = event.target.closest("[data-retry]");
+    if (retry) {
+      setScenario("ok");
+      renderBots();
+      searchInput.focus();
+      return;
+    }
+    const card = event.target.closest(".bot-card");
+    if (!card || card.disabled) return;
+    state.selectedId = card.dataset.botId;
+    state.activeIndex = -1;
+    renderBots();
+  });
+
+  addSubmit.addEventListener("click", () => {
+    if (state.selectedId === null) return;
+    if (!isMounted(state.selectedId)) state.chain.push(state.selectedId);
+    closeAdd();
+    renderChain();
+  });
+
+  /* ---------- Confirm dialog events ---------- */
+  document.querySelectorAll("[data-close-confirm]").forEach((button) => {
+    button.addEventListener("click", closeConfirm);
+  });
+  $("#btn-confirm-cancel").addEventListener("click", closeConfirm);
+
+  confirmBackdrop.addEventListener("click", (event) => {
+    if (event.target === confirmBackdrop) closeConfirm();
+  });
+
+  confirmPanel.addEventListener("keydown", (event) => trapFocus(event, confirmPanel));
+
+  $("#btn-remove-confirm").addEventListener("click", () => {
+    const id = state.removeId;
+    if (id !== null) state.chain = state.chain.filter((botId) => botId !== id);
+    closeConfirm();
+    renderChain();
+  });
+
+  /* ---------- Global dialog keys ---------- */
+  document.addEventListener("pointerdown", (event) => {
+    if (!state.popoverOpen) return;
+    if (addBackdrop.classList.contains("hidden")) return;
+    if ($("#bot-combobox").contains(event.target)) return;
+    // The footer and close affordances already end the dialog; closing the list
+    // first would re-center the panel between pointerdown and click.
+    if (event.target.closest(".dlg-footer, .dlg-close")) return;
+    state.popoverOpen = false;
+    renderBots();
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const addOpen = !addBackdrop.classList.contains("hidden");
+    const confirmOpen = !confirmBackdrop.classList.contains("hidden");
+    if (confirmOpen) {
+      event.preventDefault();
+      closeConfirm();
+      return;
+    }
+    if (addOpen && state.popoverOpen) {
+      event.preventDefault();
+      state.popoverOpen = false;
+      renderBots();
+      return;
+    }
+    if (addOpen) {
+      event.preventDefault();
+      closeAdd();
+    }
+  });
+
+  /* ---------- Prototype controls ---------- */
+  document.querySelectorAll("[data-scenario]").forEach((button) => {
+    button.addEventListener("click", () => {
+      setScenario(button.dataset.scenario);
+      if (!addBackdrop.classList.contains("hidden")) renderBots();
+    });
+  });
+
+  $("#theme-toggle").addEventListener("click", () => {
+    const root = document.documentElement;
+    const next = root.dataset.theme === "light" ? "dark" : "light";
+    root.dataset.theme = next;
+    $("#theme-label").textContent = next === "light" ? "深色模式" : "浅色模式";
+  });
+
+  $("#reset-demo").addEventListener("click", (event) => {
+    state.chain = [...INITIAL_CHAIN];
+    state.removeId = null;
+    state.selectedId = null;
+    state.query = "";
+    state.activeIndex = -1;
+    state.popoverOpen = false;
+    addBackdrop.classList.add("hidden");
+    confirmBackdrop.classList.add("hidden");
+    searchInput.value = "";
+    setScenario("ok");
+    syncBodyLock();
+    renderChain();
+    event.currentTarget.focus();
+  });
+
+  renderChain();
+})();
+</script>
+</body>
+</html>

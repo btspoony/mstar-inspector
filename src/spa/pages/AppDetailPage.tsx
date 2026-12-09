@@ -1,5 +1,15 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ChevronRight } from "lucide-react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { AlertTriangle, ArrowLeft, Check, ChevronDown, ChevronRight, Search, X } from "lucide-react";
 import { t } from "../../i18n";
 import { PageHeader } from "@/components/PageHeader";
 import { MetricBand, type Metric } from "@/components/MetricBand";
@@ -64,8 +74,13 @@ import type { PendingAction } from "./SettingsPage";
 const ContinueInstallationCta = lazy(() =>
   import("./AppInstallationFlow").then((module) => ({ default: module.ContinueInstallationCta })),
 );
-type MountableBot = { id: string; name: string; description?: string | null };
-export type MountableBotsStatus = "loading" | "ok" | "error";
+/** One row of the complete usable-bot inventory the add dialog filters. */
+type UsableBotOption = {
+  id: string;
+  name: string;
+  provider: string;
+};
+export type UsableBotsStatus = "loading" | "ok" | "error";
 /**
  * Page wayfinding link back to the Apps list. The href is the page's own API
  * base, derived here so the rendered link is the real target on both the
@@ -139,28 +154,32 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
   const base = apiBase();
   const [payload, setPayload] = useState<SettingsPayload | null>(null);
   const loadSequence = useRef(0);
-  const [mountable, setMountable] = useState<MountableBot[]>([]);
-  const [mountableStatus, setMountableStatus] = useState<MountableBotsStatus>("loading");
-  const mountableSequence = useRef(0);
-  const loadMountable = useCallback(async (force = false): Promise<void> => {
-    const sequence = ++mountableSequence.current;
-    setMountableStatus("loading");
+  const [usableBots, setUsableBots] = useState<UsableBotOption[]>([]);
+  const [usableBotsStatus, setUsableBotsStatus] = useState<UsableBotsStatus>("loading");
+  const usableBotsSequence = useRef(0);
+  const loadUsableInventory = useCallback(async (force = false): Promise<void> => {
+    const sequence = ++usableBotsSequence.current;
+    setUsableBotsStatus("loading");
     try {
       const loaded = await loadUsableBots(base, force ? { force: true } : undefined);
-      if (sequence !== mountableSequence.current) return;
-      setMountable(
+      if (sequence !== usableBotsSequence.current) return;
+      setUsableBots(
         loaded.bots
           .filter((bot) => !bot.archived)
-          .map((bot) => ({ id: bot.id, name: bot.name, description: bot.description })),
+          .map((bot) => ({
+            id: bot.id,
+            name: bot.name,
+            provider: bot.workspace_name,
+          })),
       );
-      setMountableStatus("ok");
+      setUsableBotsStatus("ok");
     } catch {
-      if (sequence === mountableSequence.current) setMountableStatus("error");
+      if (sequence === usableBotsSequence.current) setUsableBotsStatus("error");
     }
   }, [base]);
-  const retryMountable = useCallback(() => {
-    void loadMountable(true);
-  }, [loadMountable]);
+  const retryUsableBots = useCallback(() => {
+    void loadUsableInventory(true);
+  }, [loadUsableInventory]);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const cancelledRef = useRef(false);
@@ -197,22 +216,22 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     [base, appId, locale],
   );
   const refreshedRef = useRef(false);
-  // The mountable Bots exist for the installed face's chain editor, so the read
-  // waits for that face instead of running on every App detail mount.
+  // The usable-bot inventory exists for the installed face's add dialog, so the
+  // read waits for that face instead of running on every App detail mount.
   const installedFace =
     payload !== null && appDetailFace(payload.viewer_relation, from) === "installed";
   useEffect(() => {
     if (!installedFace) {
-      mountableSequence.current += 1;
-      setMountable([]);
-      setMountableStatus("loading");
+      usableBotsSequence.current += 1;
+      setUsableBots([]);
+      setUsableBotsStatus("loading");
       return;
     }
-    void loadMountable();
+    void loadUsableInventory();
     return () => {
-      mountableSequence.current += 1;
+      usableBotsSequence.current += 1;
     };
-  }, [installedFace, loadMountable]);
+  }, [installedFace, loadUsableInventory]);
   useEffect(() => {
     cancelledRef.current = false;
     void load();
@@ -264,9 +283,9 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
           notice={notice}
           search={search}
           from={from}
-          mountable={mountable}
-          mountableStatus={mountableStatus}
-          onRetryMountable={retryMountable}
+          usableBots={usableBots}
+          usableBotsStatus={usableBotsStatus}
+          onRetryUsableBots={retryUsableBots}
           onReload={load}
           onSearch={commitSearch}
         />
@@ -331,9 +350,9 @@ export function InstalledChainSection({
   appId,
   chain,
   canEditChain,
-  mountableBots,
-  mountableStatus = "ok",
-  onRetryMountable,
+  usableBots,
+  usableBotsStatus = "ok",
+  onRetryUsableBots,
   rpPerCredit,
   onReordered,
 }: {
@@ -341,13 +360,21 @@ export function InstalledChainSection({
   appId: string;
   chain: readonly AppChainEntry[];
   canEditChain: boolean;
-  mountableBots: readonly MountableBot[];
-  mountableStatus?: MountableBotsStatus;
-  onRetryMountable?: () => void;
+  usableBots: readonly UsableBotOption[];
+  usableBotsStatus?: UsableBotsStatus;
+  onRetryUsableBots?: () => void;
   rpPerCredit?: number;
   onReordered: () => Promise<unknown>;
 }) {
   const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, chain, onReordered);
+  const [addOpen, setAddOpen] = useState(false);
+  const [removalId, setRemovalId] = useState<string | null>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
+  const sectionTitleRef = useRef<HTMLHeadingElement>(null);
+  const removalTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const removalConfirmedRef = useRef(false);
+  const mountedIds = new Set(chain.map((row) => row.bot_id));
+  const removal = removalId === null ? null : (chain.find((row) => row.bot_id === removalId) ?? null);
   const rowGrid = canEditChain
     ? "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_7rem_auto]"
     : "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_7rem]";
@@ -358,7 +385,11 @@ export function InstalledChainSection({
     >
       <div className="relative flex flex-wrap items-start justify-between gap-x-3.5 gap-y-2">
         <div className="flex flex-col gap-1">
-          <h2 className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)">
+          <h2
+            ref={sectionTitleRef}
+            tabIndex={-1}
+            className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary) focus:outline-none"
+          >
             {t(locale, "appDetail.installed.chainTitle")}
           </h2>
           <p className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
@@ -367,52 +398,18 @@ export function InstalledChainSection({
         </div>
         {canEditChain ? (
           <div className="ml-auto flex justify-end">
-            <details data-slot="app-chain-add" className="text-right">
-              <summary className="cursor-pointer text-sm text-muted-foreground">
-                {t(locale, "appDetail.installed.addBot")}
-              </summary>
-              <div className="absolute top-full right-0 z-50 mt-1.5 flex w-max max-w-[min(100%,calc(100vw-2rem))] flex-wrap justify-end gap-2 rounded-lg border border-(--border-strong) bg-(--surface-raised) p-3 shadow-(--shadow-pop)">
-                {mountableStatus === "loading" ? (
-                  <p className="text-sm text-muted-foreground">{t(locale, "common.loading")}</p>
-                ) : mountableStatus === "error" ? (
-                  <div className="flex flex-col items-end gap-2 text-right">
-                    <p className="text-sm text-muted-foreground">
-                      {t(locale, "appDetail.installed.mountableFailed")}
-                    </p>
-                    <Button type="button" variant="secondary" size="sm" onClick={onRetryMountable}>
-                      {t(locale, "common.retry")}
-                    </Button>
-                  </div>
-                ) : mountableBots.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">
-                    {t(locale, "appDetail.installed.noMountable")}
-                  </p>
-                ) : (
-                  mountableBots.map((bot) => (
-                    <Button
-                      key={bot.id}
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy}
-                      className="h-auto min-w-0 max-w-full flex-wrap justify-start gap-1.5 whitespace-normal text-left"
-                      aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
-                      onClick={() => add(bot.id)}
-                    >
-                      <span className="min-w-0 max-w-full [overflow-wrap:anywhere]">+ {bot.name}</span>
-                      {bot.description ? (
-                        <span className="min-w-0 max-w-full text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                          {bot.description}
-                        </span>
-                      ) : null}
-                      <span className="min-w-0 max-w-full font-mono text-xs break-all text-muted-foreground">
-                        {bot.id}
-                      </span>
-                    </Button>
-                  ))
-                )}
-              </div>
-            </details>
+            <Button
+              ref={addButtonRef}
+              data-slot="app-chain-add"
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (busy) return;
+                setAddOpen(true);
+              }}
+            >
+              {t(locale, "appDetail.installed.addBot")}
+            </Button>
           </div>
         ) : null}
       </div>
@@ -495,7 +492,12 @@ export function InstalledChainSection({
                             size="sm"
                             disabled={busy}
                             aria-label={t(locale, "apps.chain.removeBot", { bot: row.name })}
-                            onClick={() => remove(row.bot_id)}
+                            onClick={(event) => {
+                              if (busy) return;
+                              removalTriggerRef.current = event.currentTarget;
+                              removalConfirmedRef.current = false;
+                              setRemovalId(row.bot_id);
+                            }}
                           >
                             ✕
                           </Button>
@@ -531,7 +533,425 @@ export function InstalledChainSection({
           </ul>
         </div>
       )}
+      {canEditChain ? (
+        <>
+          <AddBotDialog
+            locale={locale}
+            open={addOpen}
+            onOpenChange={setAddOpen}
+            bots={usableBots}
+            mountedIds={mountedIds}
+            status={usableBotsStatus}
+            busy={busy}
+            returnFocusRef={addButtonRef}
+            returnFallbackRef={sectionTitleRef}
+            onRetry={onRetryUsableBots}
+            onAdd={add}
+          />
+          <Dialog
+            open={removal !== null}
+            onOpenChange={(open) => {
+              if (!open) setRemovalId(null);
+            }}
+          >
+            <DialogContent
+              onCloseAutoFocus={(event) => {
+                event.preventDefault();
+                const trigger = removalTriggerRef.current;
+                const unwritten =
+                  !removalConfirmedRef.current &&
+                  trigger !== null &&
+                  trigger.isConnected &&
+                  !trigger.disabled;
+                // An unwritten dismissal returns to the row control; a confirmed
+                // removal (or a vanished/disabled trigger) falls back to the
+                // stable section title.
+                if (unwritten) trigger.focus();
+                else sectionTitleRef.current?.focus();
+                removalTriggerRef.current = null;
+                removalConfirmedRef.current = false;
+              }}
+            >
+              {removal === null ? null : (
+                <>
+                  <DialogHeader>
+                    <DialogTitle>{t(locale, "appDetail.installed.removeTitle")}</DialogTitle>
+                    <DialogDescription>
+                      {t(locale, "appDetail.installed.removeBody", { bot: removal.name })}
+                      {chain.length === 1 ? (
+                        <span className="mt-2 flex items-start gap-2 text-(--tone-warn-fg)">
+                          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                          <span>{t(locale, "appDetail.installed.removeWarn")}</span>
+                        </span>
+                      ) : null}
+                    </DialogDescription>
+                  </DialogHeader>
+                  <DialogFooter>
+                    <DialogClose asChild>
+                      <Button variant="outline" disabled={busy}>
+                        {t(locale, "common.cancel")}
+                      </Button>
+                    </DialogClose>
+                    <Button
+                      variant="destructive"
+                      disabled={busy}
+                      onClick={() => {
+                        if (busy) return;
+                        const botId = removal.bot_id;
+                        removalConfirmedRef.current = true;
+                        setRemovalId(null);
+                        remove(botId);
+                      }}
+                    >
+                      {t(locale, "appDetail.installed.removeConfirm")}
+                    </Button>
+                  </DialogFooter>
+                </>
+              )}
+            </DialogContent>
+          </Dialog>
+        </>
+      ) : null}
     </section>
+  );
+}
+/**
+ * The page-local add-bot dialog: the fixed-App variant of the Add Repository
+ * dialog. The search/list sits in the dialog flow (not a floating layer), and
+ * the complete usable inventory marks already-mounted rows disabled.
+ */
+function AddBotDialog({
+  locale,
+  open,
+  onOpenChange,
+  bots,
+  mountedIds,
+  status,
+  busy,
+  returnFocusRef,
+  returnFallbackRef,
+  onRetry,
+  onAdd,
+}: {
+  locale: SpaBoot["locale"];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  bots: readonly UsableBotOption[];
+  mountedIds: ReadonlySet<string>;
+  status: UsableBotsStatus;
+  busy: boolean;
+  returnFocusRef: { current: HTMLButtonElement | null };
+  returnFallbackRef: { current: HTMLHeadingElement | null };
+  onRetry?: () => void;
+  onAdd: (botId: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const [listOpen, setListOpen] = useState(true);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const listId = useId();
+
+  useEffect(() => {
+    if (!open) return;
+    setQuery("");
+    setSelectedId(null);
+    setActiveIndex(-1);
+    setListOpen(true);
+  }, [open]);
+
+  // A pointer-down outside the combobox collapses the list, exactly like the
+  // add-repository popover; the footer and close affordances end the dialog.
+  useEffect(() => {
+    if (!open || !listOpen) return;
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target as Element | null;
+      if (rootRef.current?.contains(target)) return;
+      if (target?.closest('[data-slot="dialog-footer"], [data-slot="dialog-close"]')) return;
+      setListOpen(false);
+      setActiveIndex(-1);
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [open, listOpen]);
+
+  const matches = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (needle === "") return bots;
+    return bots.filter((bot) =>
+      `${bot.name} ${bot.provider} ${bot.id}`.toLowerCase().includes(needle),
+    );
+  }, [bots, query]);
+  const enabled = matches.filter((bot) => !mountedIds.has(bot.id));
+  const activeBotId = activeIndex >= 0 ? enabled[activeIndex]?.id : undefined;
+  const mountedCount = bots.filter((bot) => mountedIds.has(bot.id)).length;
+  const selectedBot = selectedId === null ? undefined : enabled.find((bot) => bot.id === selectedId);
+
+  // A query that hides the selected bot drops the selection: Add can never
+  // submit a row the user cannot see.
+  useEffect(() => {
+    if (selectedId !== null && !matches.some((bot) => bot.id === selectedId)) setSelectedId(null);
+  }, [matches, selectedId]);
+
+  useEffect(() => {
+    if (!listOpen || activeBotId === undefined) return;
+    document.getElementById(`${listId}-option-${activeBotId}`)?.scrollIntoView({ block: "nearest" });
+  }, [activeBotId, listId, listOpen]);
+
+  const head =
+    status === "ok"
+      ? query.trim() === ""
+        ? t(locale, "appDetail.installed.listCount", { count: matches.length, mounted: mountedCount })
+        : t(locale, "appDetail.installed.listMatch", { count: matches.length })
+      : t(locale, "appDetail.installed.listLabel");
+
+  function toggleList(button: HTMLButtonElement): void {
+    const next = !listOpen;
+    setListOpen(next);
+    if (next) inputRef.current?.focus();
+    else button.focus();
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className="overflow-y-auto"
+        style={{ maxHeight: "calc(100svh - var(--spacing-8))" }}
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          inputRef.current?.focus();
+        }}
+        onEscapeKeyDown={(event) => {
+          if (!listOpen) return;
+          event.preventDefault();
+          setListOpen(false);
+          setActiveIndex(-1);
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          // A confirmed add starts a chain PATCH that disables its own
+          // trigger; the section title stays a usable target.
+          const trigger = returnFocusRef.current;
+          if (trigger !== null && !trigger.disabled) trigger.focus();
+          else returnFallbackRef.current?.focus();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{t(locale, "appDetail.installed.addDialogTitle")}</DialogTitle>
+          <DialogDescription>{t(locale, "appDetail.installed.addDialogDescription")}</DialogDescription>
+        </DialogHeader>
+        <div ref={rootRef} className="flex flex-col gap-2" data-slot="bot-combobox">
+          <div className="flex h-(--field-height) items-center gap-2 rounded-sm border border-(--field-border) bg-(--field-bg) px-3 focus-within:border-(--focus-ring) focus-within:ring-2 focus-within:ring-(--focus-ring)">
+            <Search className="size-4 shrink-0 text-(--text-faint)" aria-hidden="true" />
+            <input
+              ref={inputRef}
+              data-slot="bot-search"
+              type="text"
+              autoComplete="off"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-haspopup="listbox"
+              aria-expanded={listOpen}
+              aria-controls={listOpen ? listId : undefined}
+              aria-activedescendant={
+                listOpen && activeBotId !== undefined ? `${listId}-option-${activeBotId}` : undefined
+              }
+              aria-label={t(locale, "appDetail.installed.searchLabel")}
+              placeholder={t(locale, "appDetail.installed.searchPlaceholder")}
+              value={query}
+              className="min-w-0 flex-1 border-0 bg-transparent text-sm text-(--field-fg) outline-none placeholder:text-(--field-placeholder)"
+              onFocus={() => setListOpen(true)}
+              onClick={() => setListOpen(true)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setActiveIndex(-1);
+                setListOpen(true);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setListOpen(true);
+                  if (enabled.length === 0) return;
+                  const step = event.key === "ArrowDown" ? 1 : -1;
+                  setActiveIndex((index) =>
+                    index < 0
+                      ? step === 1
+                        ? 0
+                        : enabled.length - 1
+                      : (index + step + enabled.length) % enabled.length,
+                  );
+                  return;
+                }
+                if (event.key !== "Enter") return;
+                if (!listOpen) {
+                  event.preventDefault();
+                  setListOpen(true);
+                  return;
+                }
+                if (busy) return;
+                const bot = enabled[activeIndex];
+                if (bot === undefined) return;
+                event.preventDefault();
+                setSelectedId(bot.id);
+                setActiveIndex(-1);
+              }}
+            />
+            {query.length === 0 ? null : (
+              <button
+                type="button"
+                aria-label={t(locale, "appDetail.installed.clearSearch")}
+                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-(--surface-inset) text-(--text-muted) hover:text-(--text-primary)"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  setQuery("");
+                  setActiveIndex(-1);
+                  setListOpen(true);
+                  inputRef.current?.focus();
+                }}
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            )}
+            {/* Native button activation supplies Enter/Space; a hand-written
+                key handler would toggle again on long-press key auto-repeat. */}
+            <button
+              type="button"
+              aria-label={t(locale, "appDetail.installed.toggleList")}
+              aria-expanded={listOpen}
+              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-transparent text-(--text-muted) hover:text-(--text-primary)"
+              onClick={(event) => toggleList(event.currentTarget)}
+            >
+              <ChevronDown
+                className={`size-3.5 transition-transform duration-(--duration-fast) ease-(--ease-out) ${listOpen ? "rotate-180" : ""}`}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+
+          {listOpen ? (
+            <div
+              id={listId}
+              data-slot="bot-combobox-popover"
+              role="listbox"
+              aria-label={t(locale, "appDetail.installed.listLabel")}
+              className="flex max-h-[19rem] flex-col overflow-hidden rounded-sm border border-(--border-default) bg-(--surface-raised) shadow-(--shadow-pop)"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-(--border-subtle) px-3 py-2 text-xs text-(--text-muted)">
+                <span className="tabular-nums">{head}</span>
+                <span>{t(locale, "appDetail.installed.listHint")}</span>
+              </div>
+              <div className="overflow-y-auto p-1" aria-busy={status === "loading"}>
+                {status === "loading" ? (
+                  <p className="p-4 text-sm text-muted-foreground">{t(locale, "common.loading")}</p>
+                ) : status === "error" ? (
+                  <div className="flex flex-col items-start gap-2 p-4">
+                    <p className="text-sm text-muted-foreground">
+                      {t(locale, "appDetail.installed.mountableFailed")}
+                    </p>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        inputRef.current?.focus();
+                        onRetry?.();
+                      }}
+                    >
+                      {t(locale, "common.retry")}
+                    </Button>
+                  </div>
+                ) : bots.length === 0 ? (
+                  <p className="p-4 text-sm text-muted-foreground">
+                    {t(locale, "appDetail.installed.noMountable")}
+                  </p>
+                ) : matches.length === 0 ? (
+                  <p className="p-4 text-sm text-muted-foreground">
+                    {t(locale, "appDetail.installed.noResult", { query: query.trim() })}
+                  </p>
+                ) : (
+                  matches.map((bot) => {
+                    const mounted = mountedIds.has(bot.id);
+                    const selected = selectedId === bot.id;
+                    return (
+                      <button
+                        key={bot.id}
+                        id={`${listId}-option-${bot.id}`}
+                        type="button"
+                        role="option"
+                        data-slot="bot-option"
+                        data-bot-id={bot.id}
+                        data-mounted={String(mounted)}
+                        aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
+                        aria-selected={selected}
+                        aria-disabled={mounted || busy || undefined}
+                        disabled={mounted || busy}
+                        className={`flex w-full items-center justify-between gap-2 rounded-sm border px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60 ${
+                          selected
+                            ? "border-(--tone-accent-border) bg-(--tone-accent-bg)"
+                            : activeBotId === bot.id
+                              ? "border-(--border-strong) bg-(--surface-inset)"
+                              : "border-(--border-default) bg-(--surface-card) hover:border-(--border-strong) hover:bg-(--surface-inset)"
+                        }`}
+                        onClick={() => {
+                          if (mounted || busy) return;
+                          setSelectedId(bot.id);
+                          setActiveIndex(-1);
+                        }}
+                      >
+                        <span className="flex min-w-0 flex-col">
+                          <span className="text-sm font-medium text-(--text-primary) [overflow-wrap:anywhere]">
+                            {bot.name}
+                          </span>
+                          <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                            {t(locale, "apps.chain.columnProvider")} · {bot.provider}
+                          </span>
+                          <span className="font-mono text-xs break-all text-muted-foreground">
+                            {bot.id}
+                          </span>
+                        </span>
+                        {mounted ? (
+                          <StatusBadge tone="neutral">{t(locale, "appDetail.installed.mounted")}</StatusBadge>
+                        ) : (
+                          <span
+                            aria-hidden="true"
+                            className={`inline-flex size-4 shrink-0 items-center justify-center rounded-full ${
+                              selected
+                                ? "border border-(--tone-accent-solid) bg-(--tone-accent-solid) text-(--on-brand)"
+                                : "border border-(--border-strong) bg-transparent"
+                            }`}
+                          >
+                            {selected ? <Check className="size-2.5" strokeWidth={3} /> : null}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
+        <DialogFooter className="border-t border-(--border-subtle) pt-3">
+          <DialogClose asChild>
+            <Button variant="outline" size="sm">
+              {t(locale, "common.cancel")}
+            </Button>
+          </DialogClose>
+          <Button
+            size="sm"
+            disabled={selectedBot === undefined || status !== "ok" || busy}
+            onClick={() => {
+              if (selectedBot === undefined || busy) return;
+              onAdd(selectedBot.id);
+              onOpenChange(false);
+            }}
+          >
+            {t(locale, "appDetail.installed.confirmAdd")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 /**
@@ -582,18 +1002,18 @@ export function InstalledAppFace({
   appId,
   payload,
   notice,
-  mountable = [],
-  mountableStatus = "ok",
-  onRetryMountable,
+  usableBots = [],
+  usableBotsStatus = "ok",
+  onRetryUsableBots,
   onReload,
 }: {
   locale: SpaBoot["locale"];
   appId: string;
   payload: SettingsPayload;
   notice: { kind: NoticeKind; message: string } | null;
-  mountable?: MountableBot[];
-  mountableStatus?: MountableBotsStatus;
-  onRetryMountable?: () => void;
+  usableBots?: UsableBotOption[];
+  usableBotsStatus?: UsableBotsStatus;
+  onRetryUsableBots?: () => void;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   const pill = appStatusPill(locale, payload.app);
@@ -672,9 +1092,9 @@ export function InstalledAppFace({
         appId={appId}
         chain={chain}
         canEditChain={payload.can_edit_chain}
-        mountableBots={mountable.filter((bot) => !chain.some((row) => row.bot_id === bot.id))}
-        mountableStatus={mountableStatus}
-        onRetryMountable={onRetryMountable}
+        usableBots={usableBots}
+        usableBotsStatus={usableBotsStatus}
+        onRetryUsableBots={onRetryUsableBots}
         rpPerCredit={payload.rp_per_credit}
         onReordered={() => onReload({ background: true })}
       />
@@ -818,9 +1238,9 @@ export function AppDetailView({
   notice,
   search,
   from = null,
-  mountable = [],
-  mountableStatus = "ok",
-  onRetryMountable,
+  usableBots = [],
+  usableBotsStatus = "ok",
+  onRetryUsableBots,
   onReload,
   onSearch,
 }: {
@@ -830,9 +1250,9 @@ export function AppDetailView({
   notice: { kind: NoticeKind; message: string } | null;
   search: AppDetailSearch;
   from?: AppDetailFrom | null;
-  mountable?: MountableBot[];
-  mountableStatus?: MountableBotsStatus;
-  onRetryMountable?: () => void;
+  usableBots?: UsableBotOption[];
+  usableBotsStatus?: UsableBotsStatus;
+  onRetryUsableBots?: () => void;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   onSearch: (next: AppDetailSearch) => void;
 }) {
@@ -844,9 +1264,9 @@ export function AppDetailView({
         appId={appId}
         payload={payload}
         notice={notice}
-        mountable={mountable}
-        mountableStatus={mountableStatus}
-        onRetryMountable={onRetryMountable}
+        usableBots={usableBots}
+        usableBotsStatus={usableBotsStatus}
+        onRetryUsableBots={onRetryUsableBots}
         onReload={onReload}
       />
     );
