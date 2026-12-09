@@ -91,10 +91,29 @@ export type AttemptHandoff = {
   adoption: AdoptionSnapshotRow | null;
   /** The persisted-adoption lane's due instant, or null. */
   adoptionNextAttemptMs: number | null;
+  /** The exclusive host that currently owns this attempt's adoption, or null. */
+  adoptionFence: AdoptionFence | null;
 };
 
 /** What the handoff row keeps of the adoption snapshot. */
 export type AdoptionSnapshotRow = { json: string; version: number };
+
+/** Who owns one attempt's adoption right now, and until when. */
+export type AdoptionFence = { owner: string; untilMs: number | null };
+
+function parseAdoptionFence(raw: string | null): AdoptionFence | null {
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw) as { owner?: unknown; until?: unknown };
+    return {
+      owner: typeof parsed.owner === "string" ? parsed.owner : "",
+      untilMs: typeof parsed.until === "number" ? parsed.until : null,
+    };
+  } catch {
+    // An unreadable fence is an expired one: nobody can prove ownership.
+    return { owner: "", untilMs: 0 };
+  }
+}
 
 /**
  * The stable identity of one queue message. A redelivery carries the same body,
@@ -203,6 +222,7 @@ type HandoffRow = {
   settle_attempt_ms: number | null;
   workflow_input_json?: string | null;
   adoption_next_attempt_ms?: number | null;
+  adoption_fence?: string | null;
 };
 
 function toHandoff(row: HandoffRow): AttemptHandoff {
@@ -228,6 +248,7 @@ function toHandoff(row: HandoffRow): AttemptHandoff {
     knownStop: toKnownStop(storedKnownStop),
     adoption: row.workflow_input_json == null ? null : { json: row.workflow_input_json, version: 1 },
     adoptionNextAttemptMs: row.adoption_next_attempt_ms ?? null,
+    adoptionFence: parseAdoptionFence(row.adoption_fence ?? null),
     reviewedHeadSha: typeof reviewedHead === "string" && reviewedHead !== "" ? reviewedHead : null,
   };
 }
@@ -607,7 +628,7 @@ export async function listLateObservedFailures(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
          FROM review_attempt_handoffs h
          JOIN review_failures f ON f.id = h.attempt_id
         WHERE json_extract(h.payload_json, '$.${OBSERVATION_KEY}.message') IS NOT NULL
@@ -646,7 +667,7 @@ export async function syncSettledFailureRow(
 export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence
          FROM review_attempt_handoffs WHERE delivery_key = ?`,
     )
     .bind(deliveryKey)
@@ -662,7 +683,7 @@ export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promi
 export async function readAttemptHandoffByAttempt(db: D1Like, attemptId: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence
          FROM review_attempt_handoffs WHERE attempt_id = ?`,
     )
     .bind(attemptId)
@@ -1948,7 +1969,7 @@ export async function listIncompleteSettlements(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms, h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
+      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms, h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
          FROM review_attempt_handoffs h
          LEFT JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE h.settled_ms IS NULL AND h.settling_ms IS NOT NULL AND h.settling_ms <= ?
@@ -2041,7 +2062,7 @@ export async function listUnpublishedLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
          FROM review_attempt_handoffs h
         WHERE ${unpublishedOwnershipSql("h", "?1")}
         ORDER BY h.deadline_ms, h.delivery_key
@@ -2184,7 +2205,7 @@ export async function listLostReplyLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
          FROM review_attempt_handoffs h
          JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE l.state = 'launched' AND l.result_outcome IS NULL
@@ -2215,7 +2236,7 @@ export async function listHandoffsForRecovery(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence
          FROM review_attempt_handoffs
         WHERE state IN ('owed', 'ambiguous') AND updated_ms <= ?
         ORDER BY updated_ms
@@ -2539,7 +2560,7 @@ export async function listAdoptionSettlements(
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
               h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms,
-              h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
+              h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
          FROM review_attempt_handoffs h
         WHERE h.settled_ms IS NULL
           AND h.settlement_dead_letter IS NULL
@@ -2551,10 +2572,11 @@ export async function listAdoptionSettlements(
           AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
                            WHERE value IN ('skip', 'publication'))
           AND ${adoptionJournalBlockedSql("h")}
+          AND ${adoptionFenceFreeSql("h", "adoption", "?3")}
         ORDER BY h.adoption_next_attempt_ms, h.delivery_key
         LIMIT ?2`,
     )
-    .bind(input.dueBeforeMs, input.limit)
+    .bind(input.dueBeforeMs, input.limit, input.dueBeforeMs)
     .all<HandoffRow>();
   return rows.results.map(toHandoff);
 }
@@ -2571,15 +2593,24 @@ export async function claimAdoption(
 ): Promise<boolean> {
   const written = await db
     .prepare(
-      `UPDATE review_attempt_handoffs SET adoption_next_attempt_ms = ?, updated_ms = ?
+      `UPDATE review_attempt_handoffs
+          SET adoption_next_attempt_ms = ?, adoption_fence = ?, updated_ms = ?
         WHERE attempt_id = ? AND adoption_next_attempt_ms = ?
           AND settled_ms IS NULL AND settlement_dead_letter IS NULL
           AND ${adoptionOwnedSql("review_attempt_handoffs")}
           AND ${adoptionJournalBlockedSql("review_attempt_handoffs")}
+          AND ${adoptionFenceFreeSql("review_attempt_handoffs", "adoption", "?6")}
           AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
                            WHERE value IN ('skip', 'publication'))`,
     )
-    .bind(input.nextAttemptMs, input.nowMs, input.attemptId, input.dueMs)
+    .bind(
+      input.nextAttemptMs,
+      adoptionFenceJson("adoption", input.nextAttemptMs),
+      input.nowMs,
+      input.attemptId,
+      input.dueMs,
+      input.nowMs,
+    )
     .run();
   return written.meta.changes === 1;
 }
@@ -2598,6 +2629,73 @@ export async function advanceAdoption(
                            WHERE value IN ('skip', 'publication'))`,
     )
     .bind(input.dueMs, input.nowMs, input.attemptId)
+    .run();
+  return written.meta.changes === 1;
+}
+
+/**
+ * The adoption fence is free: absent, expired, or already held by the asking
+ * owner. A LIVE Workflow's unexpired fence blocks the scheduled lane, and a
+ * scheduled claim can never overwrite it.
+ */
+function adoptionFenceFreeSql(alias: string, owner: "adoption" | "live", bind: string): string {
+  const ownerValue = owner === "adoption" ? "adoption" : "";
+  return `(${alias}.adoption_fence IS NULL
+    OR COALESCE(json_extract(${alias}.adoption_fence, '$.until'), 0) <= ${bind}
+    ${ownerValue === "" ? "" : `OR json_extract(${alias}.adoption_fence, '$.owner') = '${ownerValue}'`})`;
+}
+
+/** The live owner's lease: its own post-runner reserve past the frozen deadline. */
+export function adoptionFenceJson(owner: string, untilMs: number | null): string {
+  return JSON.stringify(untilMs === null ? { owner } : { owner, until: untilMs });
+}
+
+/**
+ * Take the adoption fence for THIS attempt (the live Workflow). Absent, expired
+ * or already-own fences are acquirable; a scheduled owner blocks. `false` means
+ * another host owns the lane right now.
+ */
+export async function acquireAdoptionFence(
+  db: D1Like,
+  input: { attemptId: string; owner: string; untilMs: number | null; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs SET adoption_fence = ?, updated_ms = ?
+        WHERE attempt_id = ?
+          AND (adoption_fence IS NULL
+               OR json_extract(adoption_fence, '$.owner') = ?
+               OR COALESCE(json_extract(adoption_fence, '$.until'), 0) <= ?)`,
+    )
+    .bind(
+      adoptionFenceJson(input.owner, input.untilMs),
+      input.nowMs,
+      input.attemptId,
+      input.owner,
+      input.nowMs,
+    )
+    .run();
+  if (written.meta.changes === 1) return true;
+  // No handoff row means no route record exists, so no scheduled lane can ever
+  // address this attempt: the live host is the only possible owner.
+  const row = await db
+    .prepare(`SELECT 1 AS present FROM review_attempt_handoffs WHERE attempt_id = ?`)
+    .bind(input.attemptId)
+    .first<{ present: number }>();
+  return row === null;
+}
+
+/** Clear the fence for its OWNER only: a successor's fence is never erased. */
+export async function releaseAdoptionFence(
+  db: D1Like,
+  input: { attemptId: string; owner: string; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs SET adoption_fence = NULL, updated_ms = ?
+        WHERE attempt_id = ? AND json_extract(adoption_fence, '$.owner') = ?`,
+    )
+    .bind(input.nowMs, input.attemptId, input.owner)
     .run();
   return written.meta.changes === 1;
 }

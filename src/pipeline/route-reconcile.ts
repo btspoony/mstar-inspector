@@ -724,6 +724,37 @@ async function settlementRefusal(
   return !(await canReplaySettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed, "failure-row"] }));
 }
 
+/** The attempt's own journal phase, for an effect receipt (never a guess). */
+async function attemptPublicationPhase(env: ReviewRouteEnv, attemptId: string): Promise<string | null> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT phase FROM review_publications
+        WHERE COALESCE(json_extract(payload_json, '$.admittedAttemptId'),
+                       json_extract(payload_json, '$.attemptId')) = ?
+        ORDER BY created_ms DESC LIMIT 1`,
+    )
+      .bind(attemptId)
+      .first<{ phase: string }>();
+    return row?.phase ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the settlement's own record exists — the only proof of `failure-row`. */
+async function attemptHasFailureRow(env: ReviewRouteEnv, attemptId: string): Promise<boolean> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT 1 AS present FROM review_failures WHERE id = ? OR track_id = ? LIMIT 1`,
+    )
+      .bind(attemptId, attemptId)
+      .first<{ present: number }>();
+    return row !== null;
+  } catch {
+    return false;
+  }
+}
+
 /** The adoption lane's quiet period: the same window every other lane waits. */
 const ADOPTION_RETRY_MS = HANDOFF_RECOVERY_AFTER_MS;
 
@@ -763,7 +794,8 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       if (!claimed) continue;
       const snapshot = decodeWorkflowInput(snapshotJson, {
         attemptId: handoff.attemptId,
-        headSha: handoff.payload.head_sha ?? null,
+        payload: handoff.payload,
+        deadlineMs: handoff.deadlineMs,
       });
       if (snapshot === null) {
         // Fail closed: an unreadable or mismatched input is NEVER guessed. The
@@ -792,38 +824,55 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         continue;
       }
       if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
+        // A journal that appeared after the CAS owns the outcome: the terminal
+        // settlement must not write failure effects over a publication.
+        if ((await attemptPublicationPhase(env, handoff.attemptId)) !== null) {
+          emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+            lane: "adoption",
+            landed: [],
+            reason: "publication-appeared",
+          });
+          continue;
+        }
         // The frozen clock has run out: the existing failure settlement owns the
         // attempt now. Nothing here extends the deadline or re-enters the paid
         // step.
-        const failure = phaseFailureRecord(
-          {
-            phase: "publish",
-            stage: "pipeline",
-            headSha: snapshot.prepared.headSha,
-            runnerReturned: true,
-            tier: ref.level,
-            budgetMs: 0,
-            changedLines: null,
-            sendAttemptPublicationId: null,
-          },
-          new Error("the adoption window closed before a publication journal existed"),
-        );
-        if (failure !== null) {
+        // An EXPLICIT, classifiable failure: a plain Error would classify as
+        // null and silently leave the row owed with its due time advanced. The
+        // closed `failure` class with a publish code is what the settlement can
+        // record, conclude and clean up.
+        const failure = {
+          class: "failure" as const,
+          phase: "publish" as const,
+          stage: "pipeline" as const,
+          headSha: snapshot.prepared.headSha,
+          runnerReturned: true,
+          message: "the adoption window closed before a publication journal existed",
+          code: "review.publish.deadline_spent" as const,
+          sendAttemptPublicationId: null,
+        };
+        try {
           await settleAttemptFailureResult(deps, ref, failure, snapshot.prepared, { adoptPersisted: false });
+        } finally {
           await cleanupAttempt(deps, ref);
-          emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
-            lane: "adoption",
-            landed: ["failure-row"],
-            reason: "adoption-window-closed",
-          });
         }
+        const failureLanded = await attemptHasFailureRow(env, handoff.attemptId);
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: failureLanded ? ["failure-row"] : [],
+          reason: "adoption-window-closed",
+        });
         continue;
       }
       const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared);
+      // Effects are only what a DURABLE receipt proves: an `ok`/unknown without
+      // a confirmed journal staged nothing this pass, so it lands no effect.
+      const journalPhase = await attemptPublicationPhase(env, handoff.attemptId);
+      const published = journalPhase === "confirmed" || journalPhase === "applied";
       emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
         lane: "adoption",
-        landed: conclusion.discharge.discharged ? ["publication"] : [],
-        reason: conclusion.discharge.discharged ? "discharged" : conclusion.discharge.reason,
+        landed: published && conclusion.outcome.kind !== "unknown" ? ["publication"] : [],
+        reason: published ? "publication-confirmed" : conclusion.discharge.discharged ? "nothing-staged" : conclusion.discharge.reason,
       });
       if (conclusion.outcome.kind === "unknown") {
         // Still adoptable: keep it owed, under its own due time.

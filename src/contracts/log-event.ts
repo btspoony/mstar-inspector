@@ -233,11 +233,12 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
       "operator",
       "publication-recovery",
       "check-reconciler",
+      "adoption-lane",
     ],
     // Why a delivered publication is not a concluded settlement: proof or the
     // lifecycle apply is owed to the publication lane, or the Check obligation
     // is the reconciler's.
-    discharge: ["proof-owed", "apply-owed", "recovery-owed", "check-owed"],
+    discharge: ["not-dispatchable", "recovery-held", "proof-owed", "apply-owed", "check-owed"],
   },
   workflow_review_classified: {
     class: [

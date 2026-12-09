@@ -1010,3 +1010,10 @@ by the scheduled route host: same journal resolution, same `collect`/`publish`, 
 call. A definitive pre-send rejection remains that publication's conclusion; a transient fault only
 re-arms the lane. Rows written before this column existed keep the old behavior and cannot be
 reconstructed.
+
+### Adoption ownership fence
+
+The scheduled lane and a running Workflow cannot both collect one attempt: `adoption_fence` (owner +
+expiry) is acquired by CAS before any read or staging, and the same predicate gates the selector and
+the claim. A live owner wins; an expired owner is replaceable; clearing only ever affects the caller's
+own ownership. A live host that loses the fence hands off without publishing or concluding a Check.

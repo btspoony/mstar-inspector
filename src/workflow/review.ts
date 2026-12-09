@@ -11,6 +11,7 @@ import {
   hydrateAttemptHost,
 } from "../pipeline/consumer";
 import {
+  boundedBestEffort,
   cleanupAttempt,
   collectAttempt,
   prepareAttempt,
@@ -47,6 +48,7 @@ import {
   sealedSecretValues,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
+import { redactExactSecrets } from "../pipeline/redact";
 import { RESULT_READ_NONCE_PLACEHOLDER } from "../pipeline/gitops";
 import type { SandboxStopReason, SandboxTeardownObservation } from "../pipeline/sandbox";
 import {
@@ -65,8 +67,10 @@ import {
   STEP_RESULT_SAFETY_BYTES,
 } from "../review-budget";
 import {
+  acquireAdoptionFence,
   beginAttemptSettlement,
   deliveryKeyOf,
+  releaseAdoptionFence,
   reserveAttemptHandoff,
   storeWorkflowInput,
   markSuccessorDelivered,
@@ -99,6 +103,9 @@ export class PhaseFailed extends Error {
 const DIAGNOSTIC_TOTAL_MAX_BYTES = 256 * 1024;
 /** Best-effort prepare-path write budget when the handoff leaves the step result. */
 const PREPARE_DIAGNOSTIC_BUDGET_MS = 2_000;
+
+/** The sealed set is a diagnostic aid: a slow read is withheld, never awaited. */
+const SECRETS_READ_BUDGET_MS = 500;
 
 /** Bounded adoption passes: the settle-failure step's own retry limit is one less. */
 const SETTLEMENT_ADOPTION_PASSES = 2;
@@ -613,6 +620,8 @@ function stepEventInput(
   name: string,
   attempt: number | null,
   data: Record<string, unknown> = {},
+  /** Exact credentials the writer must redact against — a TOP-LEVEL field. */
+  secrets?: readonly string[],
 ): AttemptEventInput {
   return {
     source: "workflow",
@@ -621,6 +630,7 @@ function stepEventInput(
     delivery_key: deliveryKeyOf(ref.payload),
     workflow_instance: ref.attemptId,
     data: { step: name, step_attempt: attempt, ...data },
+    ...(secrets === undefined ? {} : { secrets }),
   };
 }
 
@@ -915,20 +925,36 @@ async function tracedStep<T>(
     if (secretsRead) return;
     secretsRead = true;
     try {
-      stepSecrets = await sealedSecretValues(deps, ref.attemptId);
+      // Bounded: a slow key/D1 read must never delay the paid callback or a
+      // fixed-fact event. A timeout is the same "cannot be opened" answer.
+      const read = await boundedBestEffort(sealedSecretValues(deps, ref.attemptId), SECRETS_READ_BUDGET_MS);
+      stepSecrets = read === null ? null : read.value;
     } catch {
       stepSecrets = null;
     }
   };
   const submitFailed = (attempt: number | null, err: unknown, message?: string): void => {
-    const detail = message ?? (err instanceof Error ? err.message : String(err));
+    const raw = message ?? (err instanceof Error ? err.message : String(err));
+    const rawClass = errorClassOf(err) ?? null;
+    // Producer-side EXACT redaction first (the writer's own pass is shape-first),
+    // then the bound. Without a usable sealed set nothing derived is written.
+    const exact = stepSecrets === null ? null : redactExactSecrets(raw, stepSecrets);
+    const exactClass =
+      stepSecrets === null || rawClass === null ? null : redactExactSecrets(rawClass, stepSecrets);
     submitWorkflowEvents(deps, ref, [
-      stepEventInput(ref, "workflow_step_failed", name, attempt, {
-        error_class: errorClassOf(err) ?? null,
-        ...(stepSecrets === null
-          ? { detail: "withheld: the sealed credential set could not be opened" }
-          : { detail: boundRecordedText(detail), secrets: stepSecrets }),
-      }),
+      stepEventInput(
+        ref,
+        "workflow_step_failed",
+        name,
+        attempt,
+        {
+          error_class: exactClass,
+          ...(exact === null
+            ? { detail: "withheld: the sealed credential set could not be opened" }
+            : { detail: boundRecordedText(exact) }),
+        },
+        stepSecrets ?? undefined,
+      ),
     ]);
   };
 
@@ -1031,7 +1057,7 @@ async function persistAdoptionInput(
   if (json === null) {
     throw new Error("the adoption input exceeds its documented bound — refusing the paid step");
   }
-  if (decodeWorkflowInput(json, { attemptId: ref.attemptId, headSha: prepared.headSha }) === null) {
+  if (decodeWorkflowInput(json, { attemptId: ref.attemptId, payload: ref.payload, deadlineMs: ref.deadlineMs }) === null) {
     throw new Error("the adoption input did not round-trip — refusing the paid step");
   }
   const nowMs = Date.now();
@@ -1047,7 +1073,17 @@ async function persistAdoptionInput(
   } catch {
     throw new Error("the adoption input could not be stored — refusing the paid step");
   }
-  if (stored === "stored" || stored === "unchanged") return;
+  if (stored === "stored" || stored === "unchanged") {
+    // The live host OWNS the adoption right until its own frozen deadline: the
+    // scheduled lane may not race a running Workflow for the same attempt.
+    await acquireAdoptionFence(deps.env.DB, {
+      attemptId: ref.attemptId,
+      owner: ref.attemptId,
+      untilMs: ref.deadlineMs,
+      nowMs: Date.now(),
+    });
+    return;
+  }
   if (stored === "missing") {
     // No handoff row means no route row, so nothing could ever adopt this
     // attempt. That is the state the record exists to prevent: refuse the paid
@@ -1447,6 +1483,13 @@ export async function runReviewAttemptWorkflow(
       );
     }
   } finally {
+    // The live host's adoption right ends with its own instance; a successor
+    // host (the scheduled lane) may then take the attempt by CAS.
+    await releaseAdoptionFence(deps.env.DB, {
+      attemptId: ref.attemptId,
+      owner: ref.attemptId,
+      nowMs: Date.now(),
+    }).catch(() => false);
     try {
       await tracedStep<{ cleaned: true }>(
         deps,

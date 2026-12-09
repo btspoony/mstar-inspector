@@ -48,6 +48,8 @@ import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, cla
 import {
   claimAdoption,
   advanceAdoption,
+  acquireAdoptionFence,
+  releaseAdoptionFence,
   deliveryKeyOf,
   listIncompleteSettlements,
   recordSettlementAttempt,
@@ -4124,7 +4126,11 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
 
       const { deps: replay } = await makeDeps({ db });
       replay.checks = recorder.checks;
-      expect(await settleAttemptFailure(replay, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+      // The journal is `applied`: the publication is done, but nothing here can
+      // prove the Check discharged, so the replay reports owed instead of ok.
+      expect(await settleAttemptFailure(replay, ref, platformFailure(prepared), prepared)).toEqual({
+        kind: "unknown",
+      });
 
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
       // The first conclusion stands, and the replay does not even reach a Check:
@@ -4458,7 +4464,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     /** A persisted attempt whose immutable adoption input is on its handoff row. */
     async function adoptableAttempt(recorder: AdoptionRecorder, dueMs: number) {
       const base = await persistedAttempt(recorder);
-      const payload = makePayload();
+      // ONE payload: the handoff row and the snapshot must name the same
+      // identity, or the authoritative-row validation refuses the snapshot.
+      const payload = base.ref.payload;
       await reserveAttemptHandoff(base.db as never, {
         deliveryKey: deliveryKeyOf(payload),
         attemptId: ATTEMPT_ID,
@@ -4466,7 +4474,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         nowMs: Date.now() - 120_000,
         createdMs: Date.now() - 120_000,
         enqueuedMs: 0,
-        deadlineMs: Date.now() + 600_000,
+        // The frozen deadline is part of the attempt's identity: the handoff row
+        // must carry the same instant the snapshot names.
+        deadlineMs: base.ref.deadlineMs,
       });
       const json = encodeWorkflowInput(base.ref, base.prepared);
       if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
@@ -4524,7 +4534,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(failureRows(db)).toHaveLength(0);
       // The fault re-armed the lane; the next pass adopts.
       db.raw
-        .prepare("UPDATE review_attempt_handoffs SET adoption_next_attempt_ms = ? WHERE attempt_id = ?")
+        .prepare(
+          "UPDATE review_attempt_handoffs SET adoption_next_attempt_ms = ?, adoption_fence = NULL WHERE attempt_id = ?",
+        )
         .run(now - 1, ATTEMPT_ID);
       await reconcileReviewRoute({ ...(env as object), DB: db as never } as never, now + 1_000);
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
@@ -4615,6 +4627,65 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           nowMs: due,
         }),
       ).toBe(true);
+    });
+
+    test("the adoption fence admits one host: live blocks the selector and the CAS, a stale one expires", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const liveUntil = Date.now() + 60_000;
+      expect(
+        await acquireAdoptionFence(db as never, {
+          attemptId: ATTEMPT_ID,
+          owner: ATTEMPT_ID,
+          untilMs: liveUntil,
+          nowMs: Date.now(),
+        }),
+      ).toBe(true);
+      // A live Workflow's unexpired fence blocks the scheduled lane entirely.
+      expect(await listAdoptionSettlements(db as never, { dueBeforeMs: Date.now() + 1_000, limit: 10 })).toEqual([]);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      expect(
+        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
+      ).toBe(false);
+      // A release from ANOTHER owner never clears it.
+      expect(await releaseAdoptionFence(db as never, { attemptId: ATTEMPT_ID, owner: "adoption", nowMs: Date.now() })).toBe(false);
+      expect(
+        (db.raw.prepare("SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+          adoption_fence: string | null;
+        }).adoption_fence,
+      ).not.toBeNull();
+      // Expiry is what makes it replaceable.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+        .run(JSON.stringify({ owner: ATTEMPT_ID, until: Date.now() - 1 }), ATTEMPT_ID);
+      expect(await listAdoptionSettlements(db as never, { dueBeforeMs: Date.now() + 60_000, limit: 10 })).toHaveLength(1);
+      expect(
+        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: Date.now() }),
+      ).toBe(true);
+      // The claim took the fence for the scheduled owner.
+      expect(
+        (db.raw.prepare("SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+          adoption_fence: string;
+        }).adoption_fence,
+      ).toContain('"adoption"');
+      void payload;
+    });
+
+    test("a live collect that cannot own the lane hands off without publishing or concluding", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // A scheduled host owns this attempt right now.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+        .run(JSON.stringify({ owner: "adoption", until: Date.now() + 60_000 }), ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      deps.checks = recorder.checks;
+      const step = await collectAttempt(deps, ref, prepared);
+      expect(step.kind).toBe("settled");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
     });
 
     test("a typed publish failure is classified by the existing settlement, not retried forever", async () => {
@@ -4914,7 +4985,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         phase: "review",
         launch: "persisted",
         disposition: "owed",
-        owner: "incomplete-settlement",
+        // A snapshot-backed result is the SCHEDULED adoption lane's, not the
+        // generic incomplete lane's (QC3-05 ownership).
+        owner: "adoption-lane",
         head_sha: SHA,
       });
       // No workflow_settlement_finished claiming a completed settlement.

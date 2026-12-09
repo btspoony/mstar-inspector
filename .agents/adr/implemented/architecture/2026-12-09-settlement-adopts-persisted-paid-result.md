@@ -56,3 +56,14 @@ owns those rows through a compare-and-swap on `adoption_next_attempt_ms`, reusin
 resolution, `collectAttempt` and `publishAttempt`; it never prepares, reviews or resolves a runner
 config. `settle_attempt_ms` stays untouched, generic replay is fenced out of this shape, and at the
 frozen deadline the existing failure settlement (not an extension) concludes it.
+
+## Addendum 3 — one owner, and no invented success
+
+Adoption is exclusive: `adoption_fence` (owner + expiry) is taken by CAS by the live collect entry and
+by the scheduled claim, and the selector/claim/live-entry share one free-fence predicate. A live owner
+blocks the scheduled lane; a stale owner is replaceable; release clears only its own owner.
+
+A journal phase is not a success by itself: `applied` is owed to the Check reconciler until the Check's
+discharge is durable, and `failed` is owed to the publication lane until its terminal mark and
+settlement are. Route events emit effects only from durable receipts (a `confirmed`/`applied` journal,
+a recorded failure row), never from a delivery acknowledgement.

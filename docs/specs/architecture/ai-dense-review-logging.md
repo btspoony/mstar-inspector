@@ -464,7 +464,7 @@ A change to the envelope keys, an enum, an event in the catalog, a bound, the re
 - `workflow_settlement_unobserved` carries the settlement's OWN fence: `launch` is
   `persisted` | `unpayable` | `payable` | `unreadable` | `absent` | `abandoned` (absent and
   abandoned are distinct states with different selectors), `owner` adds `publication-recovery` and
-  `check-reconciler`, and `discharge` (`proof-owed` | `apply-owed` | `recovery-held` | `check-owed`)
+  `check-reconciler`, and `discharge` (`not-dispatchable` | `recovery-held` | `proof-owed` | `apply-owed` | `check-owed`)
   says why a delivered publication is not a concluded settlement. No failure message is stored.
 - `workflow_platform_boundary_failed` never stores the platform's message. `platform_error_class`
   is the exact-redacted class when it is a bare `SomethingError` token and the fixed `other`

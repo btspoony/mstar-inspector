@@ -702,3 +702,22 @@ it.
 Compatibility: historical rows have both columns NULL and keep the old behavior. They cannot
 reconstruct the prepared attempt — the Workflow checkpoint is not durable state — so the scheduled
 host never guesses one; only the live instance can still adopt them.
+
+### Exclusive adoption ownership and terminal rules
+
+`review_attempt_handoffs.adoption_fence` names the host that owns one attempt's adoption right now
+(JSON `{owner, until}`): the live Workflow (`owner` = the attempt id, `until` = its frozen deadline) or
+the scheduled lane (`owner` = `adoption`, `until` = its retry instant). The selector, the CAS and the
+live collect entry share ONE predicate: the fence is free when it is absent, expired, or already held
+by the asking owner. A live owner blocks the scheduled lane entirely; a stale owner is replaceable by
+CAS; a release only clears its own owner. The live collect entry acquires before it reads or stages,
+and a live host that cannot acquire hands off — it publishes nothing and concludes no Check.
+
+Terminal rules: `applied` is NOT a silent success — it is owed to the Check reconciler until the Check's
+own discharge is durable. A `failed` journal is owed to the publication lane until its terminal mark
+and settlement are durable. An expired journal-free row settles through an explicitly classifiable
+`failure`/`publish` record and cleanup, never a plain `Error` (which classifies as null); a journal
+that appeared since the CAS keeps its own recovery and receives no failure effects.
+
+Effects are emitted from durable receipts only: the route reports `publication` when the attempt's
+journal is `confirmed`/`applied`, and `failure-row` only when the settlement's record exists.
