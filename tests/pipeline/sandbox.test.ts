@@ -163,7 +163,6 @@ const {
   PROCESS_EVIDENCE_WRAPPER,
   PROCESS_LOG_MAX_BYTES,
   PROCESS_PROBE_WRAPPER,
-  PROCESS_RESULT_MAX_BYTES,
   PROCESS_TAIL_MAX_BYTES,
   EXEC_DEADLINE_REFUSED_SENTINEL,
   DEFAULT_EXEC_TIMEOUT_MS,
@@ -175,6 +174,9 @@ const {
   boundResultSummary,
 } = await import("../../src/pipeline/sandbox");
 const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+// The launcher's result cap is shared with the recovery read, so it lives beside
+// the audited in-image reads (./gitops) rather than in the container module.
+const { PROCESS_RESULT_MAX_BYTES } = await import("../../src/pipeline/gitops");
 import type { ResultSummary, ReviewSandbox } from "../../src/pipeline/sandbox";
 import { parseReviewOutput } from "../../src/review/schema";
 import type { ReviewOutput } from "../../src/review/schema";

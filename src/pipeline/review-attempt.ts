@@ -26,7 +26,13 @@ import {
   deferCheckRecovery,
   type Lease as CheckLease,
 } from "../store/review-checks";
-import { parseBudgetExhaustedSignal, type BudgetExhaustedOutcome } from "../review/schema";
+import {
+  capFindings,
+  clampFindingSizes,
+  parseBudgetExhaustedSignal,
+  parseReviewOutput,
+  type BudgetExhaustedOutcome,
+} from "../review/schema";
 import {
   isRecheckStatusReason,
   RECHECK_OUTPUT_PATH,
@@ -53,13 +59,21 @@ import {
   readRecheckStatusCommand,
   readReportCommand,
   readTokenUsageCommand,
+  processResultReadCommand,
   RUNNER_INPUT_PATH,
   RUNNER_PATH,
   runnerCommand,
   writeJsonCommand,
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
-import type { DestroyOutcome, ExecObserve, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
+import type {
+  DestroyOutcome,
+  ExecObserve,
+  MarkedRun,
+  RetentionProof,
+  ReviewSandbox,
+  SandboxObservation,
+} from "./sandbox";
 import {
   enqueueSandboxDiagnostics,
   observeSandbox,
@@ -2123,7 +2137,15 @@ async function runPaidCommand(
       throw new ContainerLostAfterClaimError(
         `the attempt container was lost after its launch was claimed (${read.kind}) — the paid exec was never sent`,
       );
-    case "reply-lost":
+    case "reply-lost": {
+      const recovery = await recoverPaidRun(sandbox, marker, observe, opts?.deadlineEpochMs);
+      if (recovery.kind === "recovered") {
+        log.info(
+          { ...fields, exit_code: recovery.run.exitCode },
+          "paid exec reply lost — the same attempt's process evidence answered",
+        );
+        return recovery.run;
+      }
       log.warn(
         read.cause === undefined
           ? { ...fields }
@@ -2131,12 +2153,138 @@ async function runPaidCommand(
         "paid exec reply lost — the process may still be running",
       );
       throw new PaidExecReplyLostError(
-        `the paid exec was issued and its reply was lost${lostReplyCause(read)} — the process may still be running`,
+        `the paid exec was issued and its reply was lost${lostReplyCause(read)} — ${recovery.cause}`,
         read.cause,
       );
+    }
     default:
       return noMarkedOutcome(read);
   }
+}
+
+/** How long one observation lane waits between probes; the attempt deadline still ends it. */
+const RECOVERY_POLL_MS = 500;
+
+function pause(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+}
+
+type PaidRecovery =
+  | { kind: "recovered"; run: { stdout: string; stderr: string; exitCode: number } }
+  | { kind: "unknown"; cause: string };
+
+/**
+ * Follow the paid process that outlived its reply (ADR sandbox-observation).
+ * The paid call already ran on the container this attempt claimed, so the ONE
+ * thing that can still answer is that attempt's own process evidence: probe it
+ * immediately, then at `RECOVERY_POLL_MS` until it exits or the SAME absolute
+ * deadline is spent. No second paid command is issued here, and no fresh
+ * deadline is derived — a probe that cannot answer in this window leaves the
+ * outcome unknown exactly as a lost reply always did.
+ */
+async function recoverPaidRun(
+  sandbox: ReviewSandbox,
+  marker: string,
+  observe: ExecObserve,
+  deadlineEpochMs: number | undefined,
+): Promise<PaidRecovery> {
+  if (deadlineEpochMs === undefined) return { kind: "unknown", cause: "the attempt carries no exec deadline" };
+  for (;;) {
+    if (deadlineEpochMs - Date.now() <= 0) {
+      return { kind: "unknown", cause: "the exec deadline was spent while the process was still unobserved" };
+    }
+    let observation: SandboxObservation;
+    try {
+      observation = await sandbox.observeProcess(marker, observe.attemptId, {
+        deadlineEpochMs,
+        redact: observe.redact,
+      });
+    } catch (err) {
+      const detail = redactExactSecrets(redactSecrets(err instanceof Error ? err.message : String(err)), observe.redact);
+      return { kind: "unknown", cause: `the process could not be observed (${detail})` };
+    }
+    if (observation.state === "lost") {
+      return { kind: "unknown", cause: "the process disappeared without publishing an exit code" };
+    }
+    if (observation.state === "unavailable") {
+      // The probe refuses a marker, directory or boot identity it cannot vouch
+      // for — including a REPLACED boot, so a reused PID never inherits this
+      // attempt. Nothing about the paid child may be concluded from that.
+      return { kind: "unknown", cause: "the process evidence could not be read for this attempt" };
+    }
+    if (observation.state === "exited") {
+      const exitCode = observation.exitCode;
+      if (exitCode === null) return { kind: "unknown", cause: "the process exit published no exit code" };
+      // A non-zero exit is classified by the caller exactly as the normal path
+      // classifies it (124 included) and needs no result document.
+      if (exitCode !== 0) {
+        return { kind: "recovered", run: { stdout: "", stderr: observation.stderrTail ?? "", exitCode } };
+      }
+      return collectRecoveredResult(sandbox, marker, observe.attemptId, deadlineEpochMs);
+    }
+    await pause(Math.min(RECOVERY_POLL_MS, Math.max(0, deadlineEpochMs - Date.now())));
+  }
+}
+
+/**
+ * Reconstruct the paid result from this attempt's COMPLETE result document.
+ * Exit code 0 alone is never a result: the launcher publishes the child's
+ * byte-exact stdout as `<dir>/result` (or `result.overflow` instead of a cut
+ * document), and only a document the review parser accepts — normalized the
+ * way the collect path normalizes it — becomes the run. An absent, over-cap,
+ * unreadable or unparsable document stays unknown, and a bounded observation
+ * tail is never read here.
+ *
+ * The document is this launch's by ORDERING, not by inspection: the probe
+ * answers `exited` only for a directory whose PID, start time and boot it could
+ * vouch for (a replaced boot is `unavailable`), the launcher CLEARS the
+ * directory before writing this launch's PID, and it publishes the exit code
+ * only AFTER moving the document into place. A file left by an earlier process
+ * therefore neither survives the launch nor precedes the exit it answers.
+ */
+async function collectRecoveredResult(
+  sandbox: ReviewSandbox,
+  marker: string,
+  attemptId: string,
+  deadlineEpochMs: number,
+): Promise<PaidRecovery> {
+  const command = processResultReadCommand(attemptId);
+  const openedAtMs = Date.now();
+  let read: MarkedRun;
+  try {
+    read = await sandbox.runMarked(marker, command, { deadlineEpochMs });
+  } catch (err) {
+    return {
+      kind: "unknown",
+      cause: `the result document could not be read (${execCause(err, openedAtMs, execSensitiveValues(command))})`,
+    };
+  }
+  if (read.kind !== "ran" || read.exitCode !== 0) {
+    return { kind: "unknown", cause: "the result document could not be read for this attempt" };
+  }
+  const document = parseBoundedRead(read.stdout, true);
+  if (document.text === null) {
+    return { kind: "unknown", cause: `the process published no complete result (${document.failure})` };
+  }
+  const envelope = parseReviewOutput(document.text);
+  if (envelope.ok) {
+    // shortcut: the cap runs HERE because a >1 MiB raw document cannot cross the
+    // step boundary, so the collect path's own cap reports zero omitted and its
+    // "+N more findings omitted" footer loses that count; upgrade when the step
+    // transport can carry an uncapped envelope.
+    const capped = capFindings(clampFindingSizes(envelope.output));
+    const normalized =
+      envelope.coverage === null ? capped.output : { ...capped.output, coverage: envelope.coverage };
+    return { kind: "recovered", run: { stdout: JSON.stringify(normalized), stderr: "", exitCode: 0 } };
+  }
+  // A run that signalled budget exhaustion exits 0 with its own document, and
+  // the caller's existing classifier reads that document off stdout.
+  if (parseBudgetExhaustedSignal(document.text).ok) {
+    return { kind: "recovered", run: { stdout: document.text, stderr: "", exitCode: 0 } };
+  }
+  return { kind: "unknown", cause: "the process published a result document the review parser refused" };
 }
 
 function noMarkedOutcome(outcome: never): never {

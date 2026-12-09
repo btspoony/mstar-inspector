@@ -454,6 +454,51 @@ export function readTokenUsageCommand(): ShellCommand {
   );
 }
 
+/** Attempt-scoped process evidence root; one directory per attempt, never shared. */
+export const PROCESS_DIR_ROOT = "/tmp/mstar-process";
+
+/**
+ * Hard cap on the persisted `<dir>/result` document — the child's COMPLETE raw
+ * stdout, the artefact a recovery reads instead of a diagnostic tail.
+ *
+ * The review SCHEMA has no raw length limit: `summary_md` and finding bodies
+ * are truncated by `capFindings` / `clampFindingSizes` only AFTER parsing, and
+ * the Worker's 1 MiB non-stream step ceiling applies to the normalized result
+ * that crosses the step boundary — not to the runner's raw envelope. A raw
+ * document past this cap is therefore not "an illegal envelope": it is a
+ * document the recovery cannot transport, so the launcher publishes
+ * `<dir>/result.overflow` instead of a truncated one (a cut envelope could
+ * parse as a smaller but "successful" review). 8 MiB is a deliberate invariant
+ * ceiling ~8x the step limit, sized so a valid oversized envelope survives
+ * long enough for recovery to normalize it.
+ */
+export const PROCESS_RESULT_MAX_BYTES = 8 * 1024 * 1024;
+
+/** The attempt's own evidence directory. Attempt ids are caller text: keep them in it. */
+export function processEvidenceDir(attemptId: string): string {
+  const safe = attemptId.replace(/[^A-Za-z0-9_-]/g, "_");
+  return `${PROCESS_DIR_ROOT}/${safe === "" ? "attempt" : safe}`;
+}
+
+/**
+ * Bounded read of the attempt's COMPLETE result document — the artefact a
+ * caller reads after a lost reply, in the same transport as `readReportCommand`
+ * (existence probe → absent flag, `head -c` byte bound → overflow flag). The
+ * launcher publishes `result.overflow` INSTEAD of an over-cap document, so a
+ * missing `result` reads as absent: either way the document is uncollectible
+ * and must never be mistaken for a shorter, valid one.
+ *
+ * It lives beside the other audited reads (and the evidence path contract) so
+ * the attempt module can read it without linking the container Durable Object.
+ */
+export function processResultReadCommand(attemptId: string): ShellCommand {
+  const path = `${processEvidenceDir(attemptId)}/result`;
+  return shellCommand(
+    `if [ -e '${path}' ]; then ${boundedFileReadCommand(path, PROCESS_RESULT_MAX_BYTES)}; ` +
+      `else printf '\\n${BOUNDED_READ_ABSENT_FLAG}\\n'; fi`,
+  );
+}
+
 /** Main-flow commands in execution order (clone → sha → diff → numstat). */
 export function buildGitOpsCommands(input: GitOpsInput): GitOpsCommands {
   return {

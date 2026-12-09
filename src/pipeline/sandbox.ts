@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
 import { REDACTED, redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
+import { PROCESS_RESULT_MAX_BYTES, processEvidenceDir } from "./gitops";
 import { shellCommand, type ShellCommand } from "./shell-command";
 import {
   FACT_MAX_ENTRIES,
@@ -576,9 +577,6 @@ export const EXEC_DEADLINE_EVIDENCE_WRAPPER = [
   'exec timeout --kill-after=$grace_s "$((remaining - grace_s))" /bin/sh -c "$launch" mstar-evidence "$dir" "$cmd" "$max" "$cap"',
 ].join("; ");
 
-/** Attempt-scoped process evidence root; one directory per attempt, never shared. */
-const PROCESS_DIR_ROOT = "/tmp/mstar-process";
-
 /** Returned tail bytes a probe carries; a caller needing more reads the marker path. */
 export const PROCESS_TAIL_MAX_BYTES = 4 * 1024;
 
@@ -586,26 +584,9 @@ export const PROCESS_TAIL_MAX_BYTES = 4 * 1024;
 export const PROCESS_LOG_MAX_BYTES = 256 * 1024;
 
 /**
- * Hard cap on the persisted `<dir>/result` document — the child's COMPLETE raw
- * stdout, the artefact a recovery reads instead of a diagnostic tail.
- *
- * The review SCHEMA has no raw length limit: `summary_md` and finding bodies
- * are truncated by `capFindings` / `clampFindingSizes` only AFTER parsing, and
- * the Worker's 1 MiB non-stream step ceiling applies to the normalized result
- * that crosses the step boundary — not to the runner's raw envelope. A raw
- * document past this cap is therefore not "an illegal envelope": it is a
- * document the recovery cannot transport, so the launcher publishes
- * `<dir>/result.overflow` instead of a truncated one (a cut envelope could
- * parse as a smaller but "successful" review). 8 MiB is a deliberate invariant
- * ceiling ~8x the step limit, sized so a valid oversized envelope survives
- * long enough for Task 2 to normalize it.
- */
-export const PROCESS_RESULT_MAX_BYTES = 8 * 1024 * 1024;
-
-/**
  * The paid exec's launcher (ADR sandbox-observation). `$1` = evidence
  * directory, `$2` = the command, `$3` = the diagnostic-log bound, `$4` = the
- * result-document cap.
+ * result-document cap (`PROCESS_RESULT_MAX_BYTES`, `./gitops`).
  *
  * The child's streams reach the caller through `tee -p` — byte-exact, so the
  * paid stdout result envelope is unchanged — while the same bytes reach
@@ -709,12 +690,6 @@ export const PROCESS_PROBE_WRAPPER = [
  */
 function processProbeCommand(dir: string, maxBytes: number): ShellCommand {
   return shellCommand(`dir=${dir}; max=${maxBytes}\n${PROCESS_PROBE_WRAPPER}`);
-}
-
-/** The attempt's own evidence directory. Attempt ids are caller text: keep them in it. */
-function processEvidenceDir(attemptId: string): string {
-  const safe = attemptId.replace(/[^A-Za-z0-9_-]/g, "_");
-  return `${PROCESS_DIR_ROOT}/${safe === "" ? "attempt" : safe}`;
 }
 
 /** One probe document. `null` means the evidence contradicts itself. */
