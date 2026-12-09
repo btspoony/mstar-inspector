@@ -1419,6 +1419,10 @@ function genericSnapshotSql(alias: string): string {
     OR ${expiryRecoverableSql(alias)}
     OR (${alias}.workflow_input_json IS NOT NULL
         AND ${alias}.state IN ('owed', 'failed')
+        AND NOT EXISTS (SELECT 1 FROM review_failures expiry_row
+                         WHERE expiry_row.id = ${alias}.attempt_id
+                           AND expiry_row.track_id = ${alias}.attempt_id
+                           AND expiry_row.error_code = 'review.publish.deadline_spent')
         -- The expiry-only rules (exact code, no sibling sub-records) live in
         -- expiryRecoverableSql. An ordinary settlement of a refusal round owns
         -- its own sub-records, so they must not disqualify it here.

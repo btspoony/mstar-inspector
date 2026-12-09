@@ -44,6 +44,7 @@ import {
   type TransientFacts,
   type PublishDischarge,
   type SettlementFence,
+  settlementFenceOf,
   diagnosticSanitizer,
   sealedSecretValues,
 } from "../pipeline/review-attempt-execution";
@@ -1170,6 +1171,7 @@ export async function runReviewAttemptWorkflow(
     await readAttemptEventClock(deps.env.DB, ref.attemptId, deliveryKeyOf(ref.payload)),
   );
   const cleanup: CleanupInput = {};
+  let handedOff = false;
   let prepared: PreparedAttempt | null = null;
   let inPhase: AttemptPhase = "prepare";
   /**
@@ -1355,7 +1357,27 @@ export async function runReviewAttemptWorkflow(
     const collected = await tracedStep<CollectStep>(deps, ref, step, "collect", () =>
       collectAttempt(deps, ref, handoff),
     );
-    if (collected.kind === "settled") return;
+    if (collected.kind === "settled") {
+      if (collected.discharge !== undefined && !collected.discharge.discharged) {
+        handedOff = true;
+        await recordSettlementUnobserved(deps, ref, "collect", null, {
+          class: "unknown",
+          phase: "collect",
+          stage: "pipeline",
+          headSha: handoff.headSha,
+          runnerReturned: true,
+          containerStateUnknown: false,
+          message: "collection handed the attempt to its current owner",
+          code: "review.internal.unclassified",
+        }, {
+          fence: settlementFenceOf({ state: "persisted", claimedAtMs: 1, launchedAtMs: 2, persistedAtMs: 3, execution: { run: { stdout: "", stderr: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null }, checkOwedMs: null }),
+          errorClass: null,
+          discharge: collected.discharge,
+        });
+        return;
+      }
+      return;
+    }
     if (collected.kind === "failed") throw new PhaseFailed(collected.failure);
     inPhase = "publish";
     const published = await tracedStep<PublishResult | PhaseFailureStep>(
@@ -1557,7 +1579,7 @@ export async function runReviewAttemptWorkflow(
         "cleanup",
         { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
         async () => {
-          await cleanupAttempt(deps, ref, cleanup);
+          if (!handedOff) await cleanupAttempt(deps, ref, cleanup);
           return { cleaned: true };
         },
       );

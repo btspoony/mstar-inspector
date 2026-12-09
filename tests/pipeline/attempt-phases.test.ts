@@ -1253,7 +1253,11 @@ describe("a first publication past the frozen instant", () => {
       },
     };
 
-    expect(await collectAttempt(collecting, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "degraded" } });
+    expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+      kind: "settled",
+      outcome: { kind: "degraded" },
+      discharge: { discharged: false, owner: "incomplete-settlement", reason: "recovery-held" },
+    });
 
     // The recovery-owned attempt wins on contention: no Check conclusion, no
     // staged publication, no degraded claim, and its handoff stays untouched.
@@ -1328,7 +1332,11 @@ describe("a first publication past the frozen instant", () => {
         terminalized += 1;
       },
     };
-    expect(await collectAttempt(collecting, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "degraded" } });
+    expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+      kind: "settled",
+      outcome: { kind: "degraded" },
+      discharge: { discharged: false, owner: "incomplete-settlement", reason: "recovery-held" },
+    });
 
     // No Check conclusion, no publication effect, no `degraded` claim.
     expect(terminalized).toBe(0);

@@ -5473,7 +5473,11 @@ async function collectPhase(
       "another host owns this attempt's adoption right now — collection hands off without publishing or concluding",
     );
     // OWED, not ok: the scheduled adoption/publication owner must still finish.
-    return { kind: "settled", outcome: { kind: "unknown" } };
+    return {
+      kind: "settled",
+      outcome: { kind: "unknown" },
+      discharge: { discharged: false, owner: "adoption-lane", reason: "recovery-held" },
+    };
   }
   const commenter = requireCommenter(deps, payload);
   const check = await settlementFor(deps, ref, prepared.headSha);
@@ -5702,7 +5706,11 @@ async function collectPhase(
         },
         { phase: "collect" },
       );
-      return { kind: "settled", outcome: { kind: "degraded" } };
+      return {
+        kind: "settled",
+        outcome: { kind: "degraded" },
+        discharge: { discharged: false, owner: "incomplete-settlement", reason: "recovery-held" },
+      };
     }
     if (degradedOutcome.phase === "failed") {
       await check?.terminalize(null, "degraded-not-posted");
@@ -6022,8 +6030,11 @@ async function collectPhase(
         discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
       };
     }
-    await check?.terminalize(null, "pre-publication-failure");
-    return { kind: "settled", outcome: { kind: "ok" } };
+    return {
+      kind: "settled",
+      outcome: { kind: "unknown" },
+      discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
+    };
   }
   const stagedId = staged.id;
   return {
