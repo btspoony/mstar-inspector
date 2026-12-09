@@ -347,34 +347,46 @@ export function InstalledChainSection({
             {t(locale, "apps.chain.copy")}
           </p>
         </div>
-        {canEditChain && mountableBots.length > 0 ? (
-          <details data-slot="app-chain-add">
-            <summary className="cursor-pointer text-sm text-muted-foreground">
-              {t(locale, "appDetail.installed.addBot")}
-            </summary>
-            <div className="mt-2 flex flex-wrap justify-end gap-2">
-              {mountableBots.map((bot) => (
-                <Button
-                  key={bot.id}
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
-                  onClick={() => add(bot.id)}
-                >
-                  + {bot.name}
-                  {bot.description ? <span className="text-xs text-muted-foreground">{bot.description}</span> : null}
-                  <span className="font-mono text-xs text-muted-foreground">{bot.id}</span>
-                </Button>
-              ))}
-            </div>
-          </details>
+        {canEditChain ? (
+          <div className="ml-auto flex justify-end">
+            <details data-slot="app-chain-add">
+              <summary className="cursor-pointer text-sm text-muted-foreground">
+                {t(locale, "appDetail.installed.addBot")}
+              </summary>
+              <div className="mt-2 flex flex-wrap justify-end gap-2">
+                {mountableBots.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    {t(locale, "appDetail.installed.noMountable")}
+                  </p>
+                ) : (
+                  mountableBots.map((bot) => (
+                    <Button
+                      key={bot.id}
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
+                      onClick={() => add(bot.id)}
+                    >
+                      + {bot.name}
+                      {bot.description ? (
+                        <span className="text-xs text-muted-foreground">{bot.description}</span>
+                      ) : null}
+                      <span className="font-mono text-xs text-muted-foreground">{bot.id}</span>
+                    </Button>
+                  ))
+                )}
+              </div>
+            </details>
+          </div>
         ) : null}
       </div>
       <NoticeRegion notice={notice} />
       {chain.length === 0 ? (
-        <p className="py-3 text-sm text-muted-foreground">{t(locale, "apps.chain.empty")}</p>
+        <div>
+          <StatusBadge tone="warn">{t(locale, "apps.chain.empty")}</StatusBadge>
+        </div>
       ) : (
         <div className="overflow-x-auto rounded-md border border-(--border-default)">
           <div
@@ -447,7 +459,7 @@ export function InstalledChainSection({
                             type="button"
                             variant="ghost"
                             size="sm"
-                            disabled={busy || chain.length === 1}
+                            disabled={busy}
                             aria-label={t(locale, "apps.chain.removeBot", { bot: row.name })}
                             onClick={() => remove(row.bot_id)}
                           >

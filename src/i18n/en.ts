@@ -244,6 +244,7 @@ export const en = {
       metricSpend: "Used this month",
       chainTitle: "Mounted bots",
       addBot: "Add bot",
+      noMountable: "No other bots are available to mount right now.",
       archivedSkipped: "Archived — skipped",
     },
 

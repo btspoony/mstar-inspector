@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PageHeader } from "../../../src/spa/components/PageHeader";
 import { MetricBand } from "../../../src/spa/components/MetricBand";
+import { StatusBadge } from "../../../src/design-system/patterns/status-badge";
 
 const render = (props: Parameters<typeof PageHeader>[0]) =>
   renderToStaticMarkup(createElement(PageHeader, props));
@@ -26,15 +27,26 @@ describe("PageHeader", () => {
     expect(html.indexOf("<h1")).toBeLessThan(html.indexOf("Visible to members"));
   });
 
-  test("actions sit beside the title, above the subtitle", () => {
+  test("actions sit beside the title, above the subtitle, grouped so tags cannot drift apart", () => {
     const html = render({
       title: "Apps",
-      actions: createElement("button", { type: "submit" }, "Create App"),
+      actions: [
+        createElement(StatusBadge, { key: "status", tone: "success" }, "Active"),
+        createElement(StatusBadge, { key: "origin", tone: "accent" }, "Installed"),
+      ],
       description: "One per repository",
     });
-    expect(html).toContain('<button type="submit">Create App</button>');
-    expect(html.indexOf("</h1>")).toBeLessThan(html.indexOf("Create App"));
-    expect(html.indexOf("Create App")).toBeLessThan(html.indexOf("One per repository"));
+    // Both tags share one flex group inside the title row; each is not its own
+    // row child, which is what let wrapping split them across lines.
+    const groupStart = html.indexOf('data-slot="page-header-actions"');
+    const group = html.slice(groupStart, html.indexOf("</div>", groupStart));
+    expect(groupStart).toBeGreaterThan(html.indexOf("</h1>"));
+    expect(group).toContain("flex");
+    expect(group).toContain("flex-wrap");
+    expect(group).toContain("Active");
+    expect(group).toContain("Installed");
+    expect(html.indexOf("Active")).toBeLessThan(html.indexOf("One per repository"));
+    expect(html.indexOf("Installed")).toBeLessThan(html.indexOf("One per repository"));
   });
 
   test("back-link slot renders above the title", () => {

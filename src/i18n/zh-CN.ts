@@ -217,6 +217,7 @@ export const zhCN: WorkspaceDictionary = {
       metricSpend: "本月已用",
       chainTitle: "挂载的机器人",
       addBot: "添加机器人",
+      noMountable: "当前没有其他可挂载的机器人。",
       archivedSkipped: "已归档——跳过",
     },
     backToApps: "返回应用",

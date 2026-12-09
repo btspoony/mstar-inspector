@@ -324,9 +324,14 @@ describe("installed face — manager", () => {
     expect(markup).not.toContain("1.34 Credits ·");
   });
 
-  test("no chain mounted reads the dash, never 0.00 Credits", () => {
-    const empty = renderFace({ ...managerPayload(), chain: [] }, "installed");
+  test("no chain mounted reads the dash, never 0.00 Credits, and an unavailable warning tag", async () => {
+    const empty = renderFace({ ...managerPayload(), chain: [], pending_installations: [] }, "installed");
     expect(empty).not.toContain("0.00 Credits");
+    await withMarkup(empty, (container) => {
+      const badge = container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]');
+      expect(badge?.getAttribute("data-tone")).toBe("warn");
+      expect(badge?.textContent).toBe(t("en", "apps.chain.empty"));
+    });
   });
 
   test("the install/bind block shows the bound account with its state", () => {
@@ -457,9 +462,11 @@ describe("installed face — manager", () => {
     await withMarkup(markup, (container) => {
       const section = container.querySelector('[data-slot="installed-chain"]');
       expect(section).not.toBeNull();
-      // The add affordance lives in the section header, not in a chip row below.
+      // The add affordance lives in the section header, not in a chip row below,
+      // and it is the header's last child — the far right of the row.
       const header = section!.firstElementChild!;
       expect(header.querySelector("summary")?.textContent).toBe("Add bot");
+      expect(header.lastElementChild?.querySelector('[data-slot="app-chain-add"]')).not.toBeNull();
       // The accessible controls, counted: exactly one move/remove affordance
       // per bot per action — any duplicated reorder surface would double them.
       const controls = (verb: string) =>
@@ -479,6 +486,13 @@ describe("installed face — manager", () => {
       // The add list offers only the unmounted bot.
       expect(container.querySelector('[aria-label="Add Extra Bot"]')).not.toBeNull();
       expect(container.querySelector('[aria-label="Add Studio Reviewer"]')).toBeNull();
+    });
+    // No candidate does not erase the manager's entrance: it stays, with the
+    // reason the list is empty.
+    const noCandidates = renderFace(managerPayload(), null, []);
+    await withMarkup(noCandidates, (container) => {
+      expect(container.querySelector('[data-slot="app-chain-add"]')).not.toBeNull();
+      expect(container.textContent).toContain(t("en", "appDetail.installed.noMountable"));
     });
   });
 
@@ -877,6 +891,7 @@ describe("the installed chain's write path", () => {
       sent,
       labelled,
       click,
+      container,
       reloads: () => reloads,
       text: () => container.textContent ?? "",
       async close() {
@@ -921,23 +936,29 @@ describe("the installed chain's write path", () => {
     await surface.close();
   });
 
-  test("removing a bot rewrites the order without it; the LAST row cannot be removed", async () => {
+  test("removing a bot rewrites the order without it; the LAST row is removable too", async () => {
     const surface = await mountEditor({ canEditChain: true });
     await surface.click(surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!);
     const patch = surface.sent.find((request) => request.method === "PATCH");
     expect(patch?.body).toEqual({ botIds: ["bot-b"] });
     await surface.close();
 
-    // D27: one row left — its remove control is present but disabled.
+    // One row left: removing it is an ordinary edit that empties the chain;
+    // only installation confirmation requires a nonempty selection.
     const single = await mountEditor({ canEditChain: true, chain: [EDITOR_CHAIN[0]!] });
     const remove = single.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
-    expect(remove.hasAttribute("disabled")).toBe(true);
+    expect(remove.hasAttribute("disabled")).toBe(false);
+    await single.click(remove);
+    expect(single.sent.find((request) => request.method === "PATCH")?.body).toEqual({ botIds: [] });
     await single.close();
   });
 
-  test("an EMPTY chain still offers the add affordance to a manager", async () => {
+  test("an EMPTY chain still offers the add affordance to a manager and states it is unavailable", async () => {
     const surface = await mountEditor({ canEditChain: true, chain: [], mountableBots: [{ id: "bot-c", name: "Gamma" }] });
     expect(surface.text()).toContain(t("en", "apps.chain.empty"));
+    expect(
+      surface.container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]')?.getAttribute("data-tone"),
+    ).toBe("warn");
     await surface.click(surface.labelled(t("en", "apps.chain.addNamed", { bot: "Gamma" }))[0]!);
     const patch = surface.sent.find((request) => request.method === "PATCH");
     // The FIRST bot: an empty list becomes one id.

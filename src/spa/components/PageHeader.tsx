@@ -28,7 +28,14 @@ export function PageHeader({
             >
               {title}
             </h1>
-            {actions}
+            {actions ? (
+              <div
+                data-slot="page-header-actions"
+                className="flex shrink-0 flex-wrap items-center justify-end gap-2"
+              >
+                {actions}
+              </div>
+            ) : null}
           </div>
           {description ? (
             <p
