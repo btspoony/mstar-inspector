@@ -18,6 +18,8 @@ import {
   reviewAttempt,
   readDurablePaid,
   settleAttemptFailureResult,
+  encodeWorkflowInput,
+  decodeWorkflowInput,
   phaseFailureRecord,
   failureCodeOf,
   errorClassOf,
@@ -65,6 +67,8 @@ import {
 import {
   beginAttemptSettlement,
   deliveryKeyOf,
+  reserveAttemptHandoff,
+  storeWorkflowInput,
   markSuccessorDelivered,
   readAttemptHandoff,
   recordSuccessorIntent,
@@ -98,6 +102,9 @@ const PREPARE_DIAGNOSTIC_BUDGET_MS = 2_000;
 
 /** Bounded adoption passes: the settle-failure step's own retry limit is one less. */
 const SETTLEMENT_ADOPTION_PASSES = 2;
+
+/** The scheduled adoption lane's first quiet period, mirroring the route's. */
+const SETTLEMENT_ADOPTION_QUIET_MS = 60_000;
 
 /** Recorded diagnostics + an explicit statement of what was dropped to fit. */
 type DiagnosticHandoff = {
@@ -987,6 +994,69 @@ async function tracedStep<T>(
   }
 }
 
+
+/**
+ * The immutable adoption input, written ONCE before the paid step. A persisted
+ * result whose instance is gone can then still be collected by the scheduled
+ * host instead of being reported as a failed review.
+ *
+ * A snapshot that cannot be encoded, does not round-trip, cannot be stored or
+ * would redefine an attempt's existing input REFUSES the paid step: paying for
+ * a result nobody can publish is the fault this record exists to prevent.
+ */
+/**
+ * The attempt's own route row. Admission writes it before the instance exists;
+ * a host that replays or constructs the instance directly must still own it,
+ * because the adoption snapshot lives there. Idempotent by delivery key.
+ */
+async function ensureHandoffRow(deps: ProcessDeps, ref: AttemptRef): Promise<void> {
+  const nowMs = Date.now();
+  await reserveAttemptHandoff(deps.env.DB, {
+    deliveryKey: deliveryKeyOf(ref.payload),
+    attemptId: ref.attemptId,
+    payload: ref.payload,
+    nowMs,
+    createdMs: nowMs,
+    enqueuedMs: null,
+    deadlineMs: ref.deadlineMs,
+  });
+}
+
+async function persistAdoptionInput(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  prepared: PreparedAttempt,
+): Promise<void> {
+  const json = encodeWorkflowInput(ref, prepared);
+  if (json === null) {
+    throw new Error("the adoption input exceeds its documented bound — refusing the paid step");
+  }
+  if (decodeWorkflowInput(json, { attemptId: ref.attemptId, headSha: prepared.headSha }) === null) {
+    throw new Error("the adoption input did not round-trip — refusing the paid step");
+  }
+  const nowMs = Date.now();
+  let stored: Awaited<ReturnType<typeof storeWorkflowInput>>;
+  try {
+    stored = await storeWorkflowInput(deps.env.DB, {
+      attemptId: ref.attemptId,
+      deliveryKey: deliveryKeyOf(ref.payload),
+      json,
+      dueMs: nowMs + SETTLEMENT_ADOPTION_QUIET_MS,
+      nowMs,
+    });
+  } catch {
+    throw new Error("the adoption input could not be stored — refusing the paid step");
+  }
+  if (stored === "stored" || stored === "unchanged") return;
+  if (stored === "missing") {
+    // No handoff row means no route row, so nothing could ever adopt this
+    // attempt. That is the state the record exists to prevent: refuse the paid
+    // step instead of paying for a result nobody can publish.
+    throw new Error("the attempt has no handoff row — the adoption input cannot be stored");
+  }
+  throw new Error("the adoption input already stored for this attempt differs — refusing to redefine it");
+}
+
 /**
  * Compose the attempt's five phases as durable steps. Exported (not only a
  * method) so the whole route can be driven with a step double: the phases are
@@ -1035,6 +1105,7 @@ export async function runReviewAttemptWorkflow(
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
       return;
     }
+    await ensureHandoffRow(deps, ref);
     const step1 = await tracedStep<PhaseStepResult<PrepareStep> | PrepareStep>(
       deps,
       ref,
@@ -1065,6 +1136,9 @@ export async function runReviewAttemptWorkflow(
             throw err;
           }
           const outcome = await prepareAttempt(deps, ref);
+          // The adoption input is durable BEFORE any paid work: a later host can
+          // collect the result even if this instance dies after the paid step.
+          if (outcome.kind === "prepared") await persistAdoptionInput(deps, ref, outcome.prepared);
           // The recorded step result is the durable handoff: a replay reuses it.
           return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
         } catch (err) {

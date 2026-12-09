@@ -472,3 +472,8 @@ A change to the envelope keys, an enum, an event in the catalog, a bound, the re
   by a later boundary row; the two are independent receipts.
 - Every one of these single-row diagnostics is written with an EXACT receipt (`RETURNING event`):
   a `log_budget_exhausted` cut marker is not the event and never counts as proof it landed.
+
+`reconcile_settlement_replayed.lane` also carries `adoption` for the scheduled persisted-adoption lane:
+`landed` is `["publication"]` when that pass discharged the publication, empty when it refused a
+journal or an invalid snapshot, and `["failure-row"]` when the adoption window closed and the existing
+failure settlement took the attempt. No new event name is introduced by that lane.

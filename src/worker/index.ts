@@ -1316,6 +1316,9 @@ export default {
         IDEMPOTENCY_KV: routeKv,
         log: defaultSweepLog,
         waitUntil,
+        // The persisted-adoption lane needs the same pipeline bindings the
+        // consumer uses; it builds its own deps and never prepares or pays.
+        pipeline: env as never,
       });
     } catch (error) {
       defaultSweepLog.warn(

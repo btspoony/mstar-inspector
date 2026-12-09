@@ -87,7 +87,14 @@ export type AttemptHandoff = {
   observation: AttemptObservation | null;
   knownStop: KnownStop | null;
   reviewedHeadSha: string | null;
+  /** The immutable adoption input written before the paid step, or null. */
+  adoption: AdoptionSnapshotRow | null;
+  /** The persisted-adoption lane's due instant, or null. */
+  adoptionNextAttemptMs: number | null;
 };
+
+/** What the handoff row keeps of the adoption snapshot. */
+export type AdoptionSnapshotRow = { json: string; version: number };
 
 /**
  * The stable identity of one queue message. A redelivery carries the same body,
@@ -194,6 +201,8 @@ type HandoffRow = {
   settling_ms: number | null;
   settlement_dead_letter: SettlementDeadLetter | null;
   settle_attempt_ms: number | null;
+  workflow_input_json?: string | null;
+  adoption_next_attempt_ms?: number | null;
 };
 
 function toHandoff(row: HandoffRow): AttemptHandoff {
@@ -217,6 +226,8 @@ function toHandoff(row: HandoffRow): AttemptHandoff {
     settlementDeadLetter: row.settlement_dead_letter,
     observation: toObservation(raw),
     knownStop: toKnownStop(storedKnownStop),
+    adoption: row.workflow_input_json == null ? null : { json: row.workflow_input_json, version: 1 },
+    adoptionNextAttemptMs: row.adoption_next_attempt_ms ?? null,
     reviewedHeadSha: typeof reviewedHead === "string" && reviewedHead !== "" ? reviewedHead : null,
   };
 }
@@ -596,7 +607,7 @@ export async function listLateObservedFailures(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
          FROM review_attempt_handoffs h
          JOIN review_failures f ON f.id = h.attempt_id
         WHERE json_extract(h.payload_json, '$.${OBSERVATION_KEY}.message') IS NOT NULL
@@ -635,7 +646,7 @@ export async function syncSettledFailureRow(
 export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms
          FROM review_attempt_handoffs WHERE delivery_key = ?`,
     )
     .bind(deliveryKey)
@@ -651,7 +662,7 @@ export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promi
 export async function readAttemptHandoffByAttempt(db: D1Like, attemptId: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms
          FROM review_attempt_handoffs WHERE attempt_id = ?`,
     )
     .bind(attemptId)
@@ -1354,6 +1365,35 @@ function noLandedPublicationSql(alias: string): string {
   )`;
 }
 
+/**
+ * A persisted result that OWNS its adoption input. The scheduled adoption lane
+ * is its only owner: generic failure replay must not record a failure, abandon
+ * the delivery, take a settlement stamp or dead-letter it, because the review
+ * can still be published from the snapshot without paying again.
+ */
+function snapshotBackedSql(alias: string): string {
+  return `NOT (${adoptionOwnedSql(alias)})`;
+}
+
+/**
+ * The exact shape the adoption lane owns: a persisted result, an adoption input,
+ * and NO settlement of its own in flight. A pending refusal is excluded on
+ * purpose — that round refused to publish, and its own settlement (row, Check,
+ * recheck accounting) must finish before anything could adopt it.
+ */
+function adoptionOwnedSql(alias: string): string {
+  return `${alias}.workflow_input_json IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM review_launches sl
+       WHERE sl.attempt_id = ${alias}.attempt_id AND sl.state = 'persisted'
+    )
+    AND NOT EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = ${alias}.attempt_id)
+    AND NOT EXISTS (
+      SELECT 1 FROM review_failures f
+       WHERE f.id = ${alias}.attempt_id OR f.track_id = ${alias}.attempt_id
+    )`;
+}
+
 /** One row's own shape: still open, no completed settlement and no named dead letter. */
 function settlementOpenSql(alias: string): string {
   return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL`;
@@ -1378,7 +1418,8 @@ function replayEligibleSql(alias: string): string {
       SELECT 1 FROM review_launches l
        WHERE l.attempt_id = ${alias}.attempt_id AND l.state NOT IN ('failed', 'persisted')
     )
-    AND ${ownJournalAntiJoinSql(alias)}`;
+    AND ${ownJournalAntiJoinSql(alias)}
+    AND ${snapshotBackedSql(alias)}`;
 }
 const REPLAY_ELIGIBLE_SQL = replayEligibleSql("review_attempt_handoffs");
 /**
@@ -1907,7 +1948,7 @@ export async function listIncompleteSettlements(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms, h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
+      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms, h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
          FROM review_attempt_handoffs h
          LEFT JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE h.settled_ms IS NULL AND h.settling_ms IS NOT NULL AND h.settling_ms <= ?
@@ -1918,6 +1959,7 @@ export async function listIncompleteSettlements(
           )
           AND ${noLandedPublicationSql("h")}
           AND ${ownJournalAntiJoinSql("h")}
+          AND ${snapshotBackedSql("h")}
         ORDER BY (h.settle_attempt_ms IS NOT NULL), COALESCE(h.settle_attempt_ms, h.settling_ms), h.delivery_key
         LIMIT ?`,
     )
@@ -1999,7 +2041,7 @@ export async function listUnpublishedLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
          FROM review_attempt_handoffs h
         WHERE ${unpublishedOwnershipSql("h", "?1")}
         ORDER BY h.deadline_ms, h.delivery_key
@@ -2029,6 +2071,7 @@ function unpublishedOwnershipSql(alias: string, nowBind: string): string {
     AND EXISTS (SELECT 1 FROM review_launches l WHERE l.attempt_id = ${alias}.attempt_id AND l.state = 'persisted')
     AND ${alias}.deadline_ms IS NOT NULL AND ${alias}.deadline_ms <= ${nowBind}
     AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'skip')
+    AND ${snapshotBackedSql(alias)}
     AND NOT EXISTS (
       SELECT 1 FROM review_publications p
        WHERE (
@@ -2141,7 +2184,7 @@ export async function listLostReplyLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
          FROM review_attempt_handoffs h
          JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE l.state = 'launched' AND l.result_outcome IS NULL
@@ -2172,7 +2215,7 @@ export async function listHandoffsForRecovery(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms
          FROM review_attempt_handoffs
         WHERE state IN ('owed', 'ambiguous') AND updated_ms <= ?
         ORDER BY updated_ms
@@ -2413,4 +2456,148 @@ export async function closeCommentClaim(db: D1Like, payload: ReviewJobPayload): 
     )
     .bind(Date.now(), payload.installation_id, payload.owner, payload.repo, payload.pr_number, payload.comment_id)
     .run();
+}
+
+/** The adoption input a handoff row keeps, if any. */
+export type StoredWorkflowInput = { json: string; attemptId: string; deliveryKey: string };
+
+/**
+ * Persist the immutable adoption input for one attempt, ONCE. A replay that
+ * presents the same bytes is idempotent; a DIFFERENT value for an attempt that
+ * already stored one is a refusal (`"conflict"`), because the prepared attempt
+ * is the input every later adoption collects from — redefining it would let a
+ * replay change what gets published.
+ */
+export async function storeWorkflowInput(
+  db: D1Like,
+  input: { attemptId: string; deliveryKey: string; json: string; dueMs: number; nowMs: number },
+): Promise<"stored" | "unchanged" | "conflict" | "missing"> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET workflow_input_json = ?, adoption_next_attempt_ms = ?, updated_ms = ?
+        WHERE attempt_id = ? AND delivery_key = ? AND workflow_input_json IS NULL`,
+    )
+    .bind(input.json, input.dueMs, input.nowMs, input.attemptId, input.deliveryKey)
+    .run();
+  if (written.meta.changes === 1) return "stored";
+  const row = await db
+    .prepare(
+      `SELECT workflow_input_json FROM review_attempt_handoffs
+        WHERE attempt_id = ? AND delivery_key = ?`,
+    )
+    .bind(input.attemptId, input.deliveryKey)
+    .first<{ workflow_input_json: string | null }>();
+  if (row === null) return "missing";
+  if (row.workflow_input_json === null) return "missing";
+  return row.workflow_input_json === input.json ? "unchanged" : "conflict";
+}
+
+/** The stored adoption input for one attempt, or null. */
+export async function readWorkflowInput(db: D1Like, attemptId: string): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT workflow_input_json FROM review_attempt_handoffs WHERE attempt_id = ?`)
+    .bind(attemptId)
+    .first<{ workflow_input_json: string | null }>();
+  return row?.workflow_input_json ?? null;
+}
+
+/**
+ * A journal that has ALREADY MOVED PAST the adoption lane. `prepared` is still
+ * adoptable (the lane sends it under its own lease); `sending`, `unknown`,
+ * `confirmed` and `applied` belong to publication/Check recovery, and a
+ * terminal `failed`/`superseded` row means nothing is left to send. Selecting
+ * any of those would re-enter a lane that can only report "held" forever.
+ */
+function adoptionJournalBlockedSql(alias: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM review_publications p
+     WHERE p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+       AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+       AND p.owner = json_extract(${alias}.payload_json, '$.owner')
+       AND p.repo = json_extract(${alias}.payload_json, '$.repo')
+       AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+       AND COALESCE(
+         json_extract(p.payload_json, '$.admittedAttemptId'),
+         json_extract(p.payload_json, '$.attemptId')
+       ) = ${alias}.attempt_id
+       AND p.phase IN ('sending', 'unknown', 'confirmed', 'applied')
+  )`;
+}
+
+/**
+ * Persisted attempts that own an adoption input and are due for the adoption
+ * lane: quiet long enough, still open, no named dead letter, no landed
+ * publication or skip, and a `persisted` launch. Fairness mirrors the settlement
+ * lane: rows already attempted sort behind fresh ones, oldest first.
+ */
+export async function listAdoptionSettlements(
+  db: D1Like,
+  input: { dueBeforeMs: number; limit: number },
+): Promise<AttemptHandoff[]> {
+  const rows = await db
+    .prepare(
+      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms,
+              h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms
+         FROM review_attempt_handoffs h
+        WHERE h.settled_ms IS NULL
+          AND h.settlement_dead_letter IS NULL
+          AND h.settle_attempt_ms IS NULL
+          AND h.workflow_input_json IS NOT NULL
+          AND h.adoption_next_attempt_ms IS NOT NULL
+          AND h.adoption_next_attempt_ms <= ?1
+          AND ${adoptionOwnedSql("h")}
+          AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
+                           WHERE value IN ('skip', 'publication'))
+          AND ${adoptionJournalBlockedSql("h")}
+        ORDER BY h.adoption_next_attempt_ms, h.delivery_key
+        LIMIT ?2`,
+    )
+    .bind(input.dueBeforeMs, input.limit)
+    .all<HandoffRow>();
+  return rows.results.map(toHandoff);
+}
+
+/**
+ * Take the adoption due instant by compare-and-swap: exactly one host may work
+ * a row per due value. `settle_attempt_ms` is deliberately untouched — that
+ * column means generic settlement recovery and would withdraw the row from the
+ * publication lane.
+ */
+export async function claimAdoption(
+  db: D1Like,
+  input: { attemptId: string; dueMs: number; nextAttemptMs: number; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs SET adoption_next_attempt_ms = ?, updated_ms = ?
+        WHERE attempt_id = ? AND adoption_next_attempt_ms = ?
+          AND settled_ms IS NULL AND settlement_dead_letter IS NULL
+          AND ${adoptionOwnedSql("review_attempt_handoffs")}
+          AND ${adoptionJournalBlockedSql("review_attempt_handoffs")}
+          AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
+                           WHERE value IN ('skip', 'publication'))`,
+    )
+    .bind(input.nextAttemptMs, input.nowMs, input.attemptId, input.dueMs)
+    .run();
+  return written.meta.changes === 1;
+}
+
+/** Re-arm the lane after a fault that leaves the result adoptable. */
+export async function advanceAdoption(
+  db: D1Like,
+  input: { attemptId: string; dueMs: number; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs SET adoption_next_attempt_ms = ?, updated_ms = ?
+        WHERE attempt_id = ? AND adoption_next_attempt_ms IS NOT NULL
+          AND settled_ms IS NULL AND settlement_dead_letter IS NULL
+          AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
+                           WHERE value IN ('skip', 'publication'))`,
+    )
+    .bind(input.dueMs, input.nowMs, input.attemptId)
+    .run();
+  return written.meta.changes === 1;
 }

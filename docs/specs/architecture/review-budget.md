@@ -669,3 +669,36 @@ tier table, the per-tier floors, the saturation point or the refusal vocabulary 
 - A persisted result whose publication never started and whose adoption faults on every pass keeps the
   documented crash-window lane (the unpublished selector) — that lane's failure is the deliberate
   terminal decision, not a generic replay of a caught read fault.
+
+## The persisted-adoption lane (QC3-05 decision)
+
+A paid result can be durable while its Workflow instance is gone. `collect` needs the prepared attempt,
+which existed only in the step's recorded result, so the live path writes it down ONCE: the prepare
+step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_input_json` (bounded by the
+prepare step-result bound) and arms `adoption_next_attempt_ms`, both BEFORE the paid step. A snapshot
+that cannot be encoded, does not round-trip, cannot be stored or would redefine an existing input
+REFUSES the paid step.
+
+`reconcileReviewRoute` runs the adoption family before the generic lanes:
+
+- Selection needs a `persisted` launch, a stored snapshot, a due
+  `adoption_next_attempt_ms <= now`, no landed `skip`/`publication` effect, and no journal past
+  `prepared` (`sending`/`unknown`/`confirmed`/`applied` belong to publication/Check recovery).
+- Ownership is a compare-and-swap on `adoption_next_attempt_ms`; `settle_attempt_ms` is untouched, so
+  the publication and Check lanes keep their authority. A CAS loser does no work.
+- The lane builds its own deps (`createProcessDeps` + `hydrateAttemptHost`) and calls the SAME journal
+  resolution, `collectAttempt` and `publishAttempt` the live settlement uses. It never prepares,
+  reviews or resolves a runner config, so it cannot pay again.
+- A fault before any journal re-arms the due time and keeps the result adoptable; a TYPED
+  collect/publish failure goes through the existing failure settlement. At/after the attempt's frozen
+  deadline the existing failure classification and `cleanupAttempt` own it — the clock is never
+  extended.
+
+Generic isolation: a snapshot-backed persisted attempt with no refusal, no failure record and no
+landed effect is excluded from `listIncompleteSettlements`, `replayEligibleSql`,
+`listUnpublishedLaunchSettlements` and their write guards, so generic failure replay can never consume
+it.
+
+Compatibility: historical rows have both columns NULL and keep the old behavior. They cannot
+reconstruct the prepared attempt — the Workflow checkpoint is not durable state — so the scheduled
+host never guesses one; only the live instance can still adopt them.

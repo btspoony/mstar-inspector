@@ -275,6 +275,8 @@ import {
   INLINE_RESOLVE_BUDGET_MS,
   POST_RUNNER_READ_BUDGET_MS,
   runnerTimeoutMs,
+  STEP_RESULT_MAX_BYTES,
+  STEP_RESULT_SAFETY_BYTES,
   parseNumstatSize,
   requestRunnerBudget,
 } from "../review-budget";
@@ -6942,6 +6944,123 @@ async function readLaunchFence(
     }
   }
   return { launch: null, unreadable: true };
+}
+
+/**
+ * The immutable adoption input: the Workflow's own prepared attempt, written
+ * down once so a persisted result can still be collected AFTER its instance is
+ * gone. It carries no RunnerConfig, credential, token or container handle —
+ * those stay in the attempt's sealed/launch rows, and adoption re-reads only
+ * what collect already needs.
+ */
+export type WorkflowInputSnapshot = {
+  version: typeof WORKFLOW_INPUT_VERSION;
+  ref: AttemptRef;
+  prepared: PreparedAttempt;
+};
+
+export const WORKFLOW_INPUT_VERSION = 1;
+/**
+ * The snapshot is bounded exactly like the prepare step result it duplicates:
+ * a prepared attempt that fits its step fits its snapshot, so the bound refuses
+ * only a value the platform would already have refused.
+ */
+export const WORKFLOW_INPUT_MAX_BYTES = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
+
+/** Serialize the snapshot, or null when it cannot be stored within its bound. */
+export function encodeWorkflowInput(ref: AttemptRef, prepared: PreparedAttempt): string | null {
+  let json: string;
+  try {
+    json = JSON.stringify({ version: WORKFLOW_INPUT_VERSION, ref, prepared });
+  } catch {
+    return null;
+  }
+  return new TextEncoder().encode(json).byteLength <= WORKFLOW_INPUT_MAX_BYTES ? json : null;
+}
+
+/**
+ * Decode and VALIDATE a stored snapshot against the attempt it claims to be.
+ * Anything that does not round-trip to the same attempt, head and version is a
+ * refusal: adoption never guesses an input.
+ */
+export function decodeWorkflowInput(
+  json: string,
+  expect: { attemptId: string; headSha: string | null },
+): WorkflowInputSnapshot | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const candidate = parsed as Partial<WorkflowInputSnapshot>;
+  if (candidate.version !== WORKFLOW_INPUT_VERSION) return null;
+  if (typeof candidate.ref !== "object" || candidate.ref === null) return null;
+  if (typeof candidate.prepared !== "object" || candidate.prepared === null) return null;
+  if (candidate.ref.attemptId !== expect.attemptId) return null;
+  const snapshotHead = candidate.prepared.headSha;
+  if (typeof snapshotHead !== "string" || snapshotHead === "") return null;
+  if (expect.headSha !== null && snapshotHead !== expect.headSha) return null;
+  if (candidate.ref.payload?.head_sha != null && candidate.ref.payload.head_sha !== snapshotHead) {
+    // A snapshot whose frozen head disagrees with its own payload is corrupt.
+    return null;
+  }
+  // The structural fields collect reads: a corrupt snapshot must be refused
+  // HERE, never discovered halfway through building a publication.
+  const prepared = candidate.prepared;
+  if (typeof prepared.diffText !== "string") return null;
+  if (!Array.isArray(prepared.targets)) return null;
+  if (!Array.isArray(prepared.catalogExcluded)) return null;
+  if (!Array.isArray(prepared.budgetExcluded)) return null;
+  if (typeof prepared.runnerDeadlineMs !== "number") return null;
+  if (typeof candidate.ref.attemptId !== "string") return null;
+  if (typeof candidate.ref.payload !== "object" || candidate.ref.payload === null) return null;
+  return { version: WORKFLOW_INPUT_VERSION, ref: candidate.ref, prepared: candidate.prepared };
+}
+
+/**
+ * The scheduled host's adoption entry: the SAME journal resolution, collect and
+ * publish the live settlement uses. It never prepares, reviews or resolves a
+ * runner config, so it cannot pay again.
+ */
+export async function adoptStoredResult(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  prepared: PreparedAttempt,
+): Promise<SettlementConclusion> {
+  const adopted = await adoptPersistedResult(deps, ref, prepared);
+  if (adopted.outcome !== null) {
+    return {
+      outcome: adopted.outcome,
+      adopted: true,
+      fence: settlementFenceOf({
+        state: "persisted",
+        claimedAtMs: 0,
+        launchedAtMs: 0,
+        persistedAtMs: 0,
+        execution: { run: { stdout: "", stderr: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null },
+        checkOwedMs: null,
+      }),
+      errorClass: null,
+      discharge: adopted.discharge,
+      adoptionRetryable: adopted.retryable,
+    };
+  }
+  if (adopted.failure !== null) {
+    // A TYPED collect/publish failure is a classification, not a transient
+    // fault: the existing settlement owns it (row, Check, claim stamp). Only an
+    // untyped fault keeps the result adoptable for a later pass.
+    return await settleAttemptFailureResult(deps, ref, adopted.failure, prepared, { adoptPersisted: false });
+  }
+  return {
+    outcome: { kind: "unknown" },
+    adopted: true,
+    fence: settlementFenceOf("unreadable"),
+    errorClass: null,
+    discharge: adopted.discharge,
+    adoptionRetryable: adopted.retryable,
+  };
 }
 
 /** What one settlement concluded, and the facts its boundary needs to state it. */

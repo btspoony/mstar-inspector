@@ -1,10 +1,23 @@
 import type { D1Database, D1PreparedStatement, D1Result, KVNamespace, Queue } from "@cloudflare/workers-types";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import type { ReviewJobPayload } from "../contracts/review-job";
+import type { createProcessDeps } from "./consumer";
 import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
-import { createDiagnosticQueue, enqueueDiagnostic, payloadIdentityFields } from "./review-attempt-execution";
+import {
+  adoptStoredResult,
+  cleanupAttempt,
+  createDiagnosticQueue,
+  decodeWorkflowInput,
+  enqueueDiagnostic,
+  payloadIdentityFields,
+  phaseFailureRecord,
+  settleAttemptFailureResult,
+  type AttemptRef,
+  type PipelineEnv,
+  type ProcessDeps,
+} from "./review-attempt-execution";
 import { readAttemptEventClock } from "./sandbox-observer";
 import type { ConsumerLogFields, DiagnosticQueue } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
@@ -40,6 +53,9 @@ import {
   readRecheckDuty,
   recheckRowExists,
   listOwedSuccessors,
+  listAdoptionSettlements,
+  claimAdoption,
+  advanceAdoption,
   listUnpublishedLaunchSettlements,
   markSuccessorDelivered,
   recordSettlementAttempt,
@@ -184,6 +200,17 @@ export type ReviewRouteEnv = {
    * port serves both without casting at either call site.
    */
   log?: { info?(fields: ReviewRouteLogFields, msg: string): void };
+  /**
+   * The pipeline bindings the persisted-adoption lane builds its own deps from.
+   * Absent in a caller that cannot pay or publish (tests of other lanes): the
+   * adoption family then does nothing and leaves every row to the next host
+   * that can.
+   */
+  pipeline?: PipelineEnv;
+  /** The Check settlement factory, when the host has one. */
+  checks?: ProcessDeps["checks"];
+  /** Host-supplied deps overrides (the sandbox handle factory), when any. */
+  overrides?: Parameters<typeof createProcessDeps>[2];
   /**
    * The scheduled invocation's lifetime hook: a diagnostic write that outlives
    * this pass still finishes. Never awaited on the lane.
@@ -697,6 +724,123 @@ async function settlementRefusal(
   return !(await canReplaySettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed, "failure-row"] }));
 }
 
+/** The adoption lane's quiet period: the same window every other lane waits. */
+const ADOPTION_RETRY_MS = HANDOFF_RECOVERY_AFTER_MS;
+
+/**
+ * The persisted-adoption family: a durable paid result whose Workflow instance
+ * is gone is COLLECTED and PUBLISHED here, from the immutable snapshot its live
+ * path wrote before the paid step. It never prepares, reviews or resolves a
+ * runner config, so no paid work is replayed.
+ *
+ * Ownership is a compare-and-swap on `adoption_next_attempt_ms`; the generic
+ * settlement stamp stays untouched, so the publication and Check lanes keep
+ * their authority. A CAS loser does no work. A fault before any journal exists
+ * re-arms the due time and keeps the result adoptable; at/after the attempt's
+ * frozen deadline the lane settles through the existing failure classification
+ * and cleanup, without extending the clock.
+ */
+async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Promise<void> {
+  if (env.pipeline === undefined) return;
+  let candidates: Awaited<ReturnType<typeof listAdoptionSettlements>>;
+  try {
+    candidates = await listAdoptionSettlements(env.DB, { dueBeforeMs: nowMs, limit: ROUTE_RECOVERY_LIMIT });
+  } catch {
+    return;
+  }
+  for (const handoff of candidates) {
+    const dueMs = handoff.adoptionNextAttemptMs;
+    const snapshotJson = handoff.adoption?.json ?? null;
+    if (dueMs === null || snapshotJson === null) continue;
+    try {
+      const claimed = await claimAdoption(env.DB, {
+        attemptId: handoff.attemptId,
+        dueMs,
+        nextAttemptMs: nowMs + ADOPTION_RETRY_MS,
+        nowMs,
+      });
+      // A CAS loser does no adoption work: the winner owns this due instant.
+      if (!claimed) continue;
+      const snapshot = decodeWorkflowInput(snapshotJson, {
+        attemptId: handoff.attemptId,
+        headSha: handoff.payload.head_sha ?? null,
+      });
+      if (snapshot === null) {
+        // Fail closed: an unreadable or mismatched input is NEVER guessed. The
+        // due time was already advanced, so the row retries quietly instead of
+        // publishing something the snapshot does not name.
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "snapshot-invalid",
+        });
+        continue;
+      }
+      // Loaded lazily: the consumer graph reaches the sandbox binding, and the
+      // route module must stay importable by every caller that does not adopt.
+      const { createProcessDeps, hydrateAttemptHost } = await import("./consumer");
+      const deps = createProcessDeps(
+        env.pipeline,
+        env.log as never,
+        env.overrides ?? {},
+        env.waitUntil === undefined ? undefined : { waitUntil: env.waitUntil },
+      );
+      if (env.checks !== undefined) deps.checks = env.checks;
+      const ref: AttemptRef = { ...snapshot.ref, attemptId: handoff.attemptId };
+      if ((await hydrateAttemptHost(handoff.payload, deps)) === "paused") {
+        await advanceAdoption(env.DB, { attemptId: handoff.attemptId, dueMs: nowMs + ADOPTION_RETRY_MS, nowMs });
+        continue;
+      }
+      if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
+        // The frozen clock has run out: the existing failure settlement owns the
+        // attempt now. Nothing here extends the deadline or re-enters the paid
+        // step.
+        const failure = phaseFailureRecord(
+          {
+            phase: "publish",
+            stage: "pipeline",
+            headSha: snapshot.prepared.headSha,
+            runnerReturned: true,
+            tier: ref.level,
+            budgetMs: 0,
+            changedLines: null,
+            sendAttemptPublicationId: null,
+          },
+          new Error("the adoption window closed before a publication journal existed"),
+        );
+        if (failure !== null) {
+          await settleAttemptFailureResult(deps, ref, failure, snapshot.prepared, { adoptPersisted: false });
+          await cleanupAttempt(deps, ref);
+          emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+            lane: "adoption",
+            landed: ["failure-row"],
+            reason: "adoption-window-closed",
+          });
+        }
+        continue;
+      }
+      const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared);
+      emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+        lane: "adoption",
+        landed: conclusion.discharge.discharged ? ["publication"] : [],
+        reason: conclusion.discharge.discharged ? "discharged" : conclusion.discharge.reason,
+      });
+      if (conclusion.outcome.kind === "unknown") {
+        // Still adoptable: keep it owed, under its own due time.
+        await advanceAdoption(env.DB, { attemptId: handoff.attemptId, dueMs: nowMs + ADOPTION_RETRY_MS, nowMs });
+        continue;
+      }
+      await cleanupAttempt(deps, ref);
+    } catch {
+      // A transient fault is never a terminal decision: the result stays
+      // adoptable and the next pass retries it.
+      await advanceAdoption(env.DB, { attemptId: handoff.attemptId, dueMs: nowMs + ADOPTION_RETRY_MS, nowMs }).catch(
+        () => undefined,
+      );
+    }
+  }
+}
+
 /**
  * Deliver what the route owes. Per-row faults are isolated: one bad row never
  * stops the pass, and the row stays owed for the next one.
@@ -722,6 +866,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     } catch {
     }
   }
+  await adoptPersistedSettlements(env, nowMs);
   for (const handoff of await listIncompleteSettlements(env.DB, {
     settlingBeforeMs: nowMs - HANDOFF_RECOVERY_AFTER_MS,
     limit: ROUTE_RECOVERY_LIMIT,

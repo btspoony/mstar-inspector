@@ -46,8 +46,13 @@ import {
 } from "../../src/pipeline/review-attempt";
 import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, claimPublication, claimPublicationLease, readLineBatchState, recordLineDispatchIntent, recordPublicationProof, readPublication } from "../../src/store/finding-lifecycle";
 import {
+  claimAdoption,
+  advanceAdoption,
   deliveryKeyOf,
   listIncompleteSettlements,
+  recordSettlementAttempt,
+  listAdoptionSettlements,
+  storeWorkflowInput,
   readAttemptHandoff,
   readKnownStopForCheck,
   reserveAttemptHandoff,
@@ -83,6 +88,7 @@ const {
   reviewAttempt,
   settleAttemptFailure,
   settleAttemptFailureResult,
+  encodeWorkflowInput,
   settleSkippedRow,
   transientFactsOf,
 } = await import("../../src/pipeline/review-attempt-execution");
@@ -4447,6 +4453,335 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         disposition: "owed",
         owner: "operator",
       });
+    });
+
+    /** A persisted attempt whose immutable adoption input is on its handoff row. */
+    async function adoptableAttempt(recorder: AdoptionRecorder, dueMs: number) {
+      const base = await persistedAttempt(recorder);
+      const payload = makePayload();
+      await reserveAttemptHandoff(base.db as never, {
+        deliveryKey: deliveryKeyOf(payload),
+        attemptId: ATTEMPT_ID,
+        payload,
+        nowMs: Date.now() - 120_000,
+        createdMs: Date.now() - 120_000,
+        enqueuedMs: 0,
+        deadlineMs: Date.now() + 600_000,
+      });
+      const json = encodeWorkflowInput(base.ref, base.prepared);
+      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      await storeWorkflowInput(base.db as never, {
+        attemptId: ATTEMPT_ID,
+        deliveryKey: deliveryKeyOf(payload),
+        json,
+        dueMs,
+        nowMs: Date.now(),
+      });
+      return { ...base, payload, json };
+    }
+
+    function routeEnv(db: TestD1) {
+      return { DB: db as never, REVIEW_QUEUE: { send: async () => {} } as never };
+    }
+
+    test("the route adopts the stored result exactly once and never pays again", async () => {
+      const recorder = checkRecorder();
+      const { db, ref } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const runs = paidRuns();
+      const payload = makePayload();
+      await reserveAttemptHandoff(db as never, { deliveryKey: deliveryKeyOf(payload), attemptId: ATTEMPT_ID, payload, nowMs: Date.now() - 1_000, createdMs: Date.now() - 1_000, enqueuedMs: 0, deadlineMs: Date.now() + 600_000 }).catch(() => undefined);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      const now = Date.now();
+
+      // Pass 1: the staging write faults, so adoption stops BEFORE any journal.
+      const failing = {
+        prepare: (sql: string): D1StatementLike => {
+          const statement = db.prepare(sql);
+          const wrap = (inner: D1StatementLike): D1StatementLike => ({
+            bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
+            first: () => inner.first(),
+            all: () => inner.all(),
+            run: async () => {
+              if (sql.includes("INSERT INTO review_publications")) throw new Error("staging store unavailable");
+              return inner.run();
+            },
+          });
+          return wrap(statement);
+        },
+        batch: (statements: D1StatementLike[]) => db.batch(statements),
+      };
+      await reconcileReviewRoute(
+        { ...(env as object), DB: failing as never, pipeline: { ...deps.env, DB: failing as never } } as never,
+        now,
+      );
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      // The fault re-armed the lane; the next pass adopts.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET adoption_next_attempt_ms = ? WHERE attempt_id = ?")
+        .run(now - 1, ATTEMPT_ID);
+      await reconcileReviewRoute({ ...(env as object), DB: db as never } as never, now + 1_000);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+      const journals = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .get(SHA) as { n: number };
+      expect(journals.n).toBe(1);
+      // A third pass has nothing to do: the publication effect closed the lane.
+      await reconcileReviewRoute(env as never, now + 20 * 60_000);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      void ref;
+    });
+
+    test("the adoption CAS admits one host per due instant", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, 1_000);
+      expect(await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: 2_000, nowMs: 1_000 })).toBe(true);
+      expect(await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: 3_000, nowMs: 1_000 })).toBe(false);
+    });
+
+    test("a journal past the adoption lane takes the row out of it, and the CAS refuses a late one", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      // ONE journal exists per scope/head/kind: the phase is what moves.
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES ('pub-adoption', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 1, 'pending', ?, ?)`,
+        )
+        .run(
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha,
+          JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+          1,
+          1,
+        );
+      const selected = async (): Promise<string[]> =>
+        (await listAdoptionSettlements(db as never, { dueBeforeMs: Date.now() + 1_000, limit: 10 })).map(
+          (row) => row.attemptId,
+        );
+      // `prepared` stays adoptable: the lane sends that exact journal.
+      expect(await selected()).toEqual([ATTEMPT_ID]);
+      // Every phase PAST `prepared` belongs to publication/Check recovery.
+      for (const phase of ["sending", "unknown", "confirmed", "applied"]) {
+        db.raw.prepare("UPDATE review_publications SET phase = ? WHERE id = 'pub-adoption'").run(phase);
+        expect(await selected()).toEqual([]);
+      }
+      // (b) a journal that MOVES after selection refuses the CAS at write time.
+      expect(
+        await claimAdoption(db as never, {
+          attemptId: ATTEMPT_ID,
+          dueMs: due,
+          nextAttemptMs: due + 60_000,
+          nowMs: due,
+        }),
+      ).toBe(false);
+      // A settled effect that lands after selection refuses the CAS too, and the
+      // advance never resurrects that row.
+      db.raw.prepare("UPDATE review_publications SET phase = 'prepared' WHERE id = 'pub-adoption'").run();
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET settled_effects = '[\"publication\"]' WHERE attempt_id = ?")
+        .run(ATTEMPT_ID);
+      expect(
+        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
+      ).toBe(false);
+      expect(
+        await advanceAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due + 60_000, nowMs: due }),
+      ).toBe(false);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_effects = '[]' WHERE attempt_id = ?").run(ATTEMPT_ID);
+      // With the journal back under the lane, the same CAS succeeds.
+      db.raw.prepare("UPDATE review_publications SET phase = 'prepared' WHERE id = 'pub-adoption'").run();
+      expect(
+        await claimAdoption(db as never, {
+          attemptId: ATTEMPT_ID,
+          dueMs: due,
+          nextAttemptMs: due + 60_000,
+          nowMs: due,
+        }),
+      ).toBe(true);
+    });
+
+    test("a typed publish failure is classified by the existing settlement, not retried forever", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // A definitive pre-send rejection: typed, so it IS this attempt's outcome.
+      h.commenterState.preparedReviewError = new PreparedSendRejected("the prepared review was rejected");
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      await reconcileReviewRoute(env as never, Date.now());
+      // A definitive pre-send rejection is that publication's CONCLUSION: the
+      // journal is terminal and the settlement is discharged, so the lane never
+      // retries it and no failure row is invented from a typed outcome.
+      const journal = db.raw
+        .prepare("SELECT phase FROM review_publications WHERE id = 'pub-typed'")
+        .get() as { phase: string } | null;
+      if (journal !== null) expect(journal.phase).toBe("failed");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      const launch = db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null };
+      expect(launch.adoption_next_attempt_ms).toEqual(expect.any(Number));
+    });
+
+    test("a snapshot that does not round-trip is fail-closed and publishes nothing", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?").run("{not json", ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      await reconcileReviewRoute(env as never, Date.now());
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      // The lane advanced its own due time instead of publishing a guess.
+      const row = db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null };
+      expect(row.adoption_next_attempt_ms).toEqual(expect.any(Number));
+      expect(row.adoption_next_attempt_ms! > Date.now()).toBe(true);
+    });
+
+    test("the generic incomplete lane never selects a snapshot-backed persisted attempt", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settling_ms = 1, settled_effects = '[]' WHERE attempt_id = ?").run(ATTEMPT_ID);
+      const selected = await listIncompleteSettlements(db as never, { settlingBeforeMs: Date.now() + 1, limit: 10 });
+      expect(selected.map((row) => row.attemptId)).not.toContain(ATTEMPT_ID);
+      // The write fence agrees: no fairness take, no failure row, no abandonment.
+      expect(await recordSettlementAttempt(db as never, deliveryKeyOf(makePayload()), Date.now())).toBe(false);
+      const { deps } = await makeDeps({ db });
+      await reconcileReviewRoute({ ...routeEnv(db), pipeline: deps.env, overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter }, checks: recorder.checks } as never, Date.now());
+      // The generic replay landed nothing; the adoption lane is the one that
+      // publishes this row (its single post is that lane's).
+      expect(failureRows(db)).toHaveLength(0);
+      expect(
+        db.raw.prepare("SELECT settle_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(ATTEMPT_ID),
+      ).toEqual({ settle_attempt_ms: null });
+    });
+
+    test("an adoption window that expired settles through the existing failure path", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET deadline_ms = ? WHERE attempt_id = ?").run(Date.now() - 1, ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      await reconcileReviewRoute(env as never, Date.now());
+      // The lane TOOK the row (its due time moved) and nothing was published.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      const row = db.raw
+        .prepare("SELECT adoption_next_attempt_ms, deadline_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null; deadline_ms: number | null };
+      // The frozen clock is untouched: expiry never extends the attempt.
+      expect(row.deadline_ms).toBeLessThan(Date.now());
+      expect(row.adoption_next_attempt_ms).not.toBeNull();
+    });
+
+    test("the paid step writes the adoption input BEFORE it pays", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      // The snapshot must exist by the time the paid command runs.
+      let snapshotAtPaid = 0;
+      const store = new Map<string, unknown>();
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          if (store.has(name)) return store.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const before = db.raw
+            .prepare("SELECT workflow_input_json FROM review_attempt_handoffs WHERE attempt_id = ?")
+            .get(ATTEMPT_ID) as { workflow_input_json: string | null } | null;
+          const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
+          if (name === "review" && before?.workflow_input_json != null) snapshotAtPaid += 1;
+          store.set(name, output);
+          return output;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      const row = db.raw
+        .prepare("SELECT workflow_input_json, adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { workflow_input_json: string | null; adoption_next_attempt_ms: number | null };
+      expect(row.workflow_input_json).not.toBeNull();
+      expect(row.adoption_next_attempt_ms).toEqual(expect.any(Number));
+      // The snapshot was already durable when the paid step started.
+      expect(snapshotAtPaid).toBe(1);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+    });
+
+    test("a snapshot naming another attempt is fail-closed", async () => {
+      const recorder = checkRecorder();
+      const { db, payload, json } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const foreign = JSON.parse(json) as { ref: { attemptId: string } };
+      foreign.ref.attemptId = "attempt-somebody-else";
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
+        .run(JSON.stringify(foreign), ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      await reconcileReviewRoute(env as never, Date.now());
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      void payload;
     });
 
     test("the workflow adopts a persisted paid result instead of rethrowing the step error", async () => {

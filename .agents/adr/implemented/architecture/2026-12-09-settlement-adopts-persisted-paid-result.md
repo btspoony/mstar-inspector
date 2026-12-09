@@ -46,3 +46,13 @@ The same gap appeared at settlement's end: an `unknown` settlement returned `{ s
 - Adoption resolves the attempt's journal in ANY phase: `prepared` is sent, advanced phases keep their
   publication ID. A transient pre-journal fault hands the step back to its own bounded retry; the
   route's generic replay never terminalizes an adoption-capable persisted result.
+
+## Addendum 2 — the scheduled host adopts (QC3-05)
+
+The live step chain was the only adoption path, so a persisted result whose instance died had none.
+The Workflow now writes its prepared attempt to `review_attempt_handoffs.workflow_input_json` (and arms
+`adoption_next_attempt_ms`) BEFORE the paid step, refusing to pay when it cannot. `reconcileReviewRoute`
+owns those rows through a compare-and-swap on `adoption_next_attempt_ms`, reusing the same journal
+resolution, `collectAttempt` and `publishAttempt`; it never prepares, reviews or resolves a runner
+config. `settle_attempt_ms` stays untouched, generic replay is fenced out of this shape, and at the
+frozen deadline the existing failure settlement (not an extension) concludes it.

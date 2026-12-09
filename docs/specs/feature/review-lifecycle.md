@@ -1001,3 +1001,12 @@ obligations to recovery — never a second candidate and never a proof-less `pre
 
 An unreadable launch fence (store fault or a decode refusal, after one bounded re-read) settles
 `unknown` with launch `unreadable`: nothing is published, concluded or released.
+
+### Scheduled adoption of a persisted result
+
+Before the paid step, the prepare step stores the immutable adoption input (`workflow_input_json`) and
+arms `adoption_next_attempt_ms`. A persisted result whose instance died is then collected and published
+by the scheduled route host: same journal resolution, same `collect`/`publish`, no prepare and no paid
+call. A definitive pre-send rejection remains that publication's conclusion; a transient fault only
+re-arms the lane. Rows written before this column existed keep the old behavior and cannot be
+reconstructed.

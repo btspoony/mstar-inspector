@@ -411,7 +411,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
       "deferred_recovery",
     ],
   },
-  reconcile_settlement_replayed: { lane: ["incomplete", "unpublished"] },
+  reconcile_settlement_replayed: { lane: ["incomplete", "unpublished", "adoption"] },
   log_budget_exhausted: { cut: ["events", "chunks", "backfill", "handoff"] },
   reconcile_publication_finished: {
     lane: ["publication", "line"],
