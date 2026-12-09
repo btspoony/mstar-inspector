@@ -54,6 +54,9 @@ import {
   recheckRowExists,
   listOwedSuccessors,
   listAdoptionSettlements,
+  listSettledCleanups,
+  claimSettlementCleanup,
+  finishSettlementCleanup,
   claimAdoption,
   advanceAdoption,
   listUnpublishedLaunchSettlements,
@@ -886,6 +889,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
           // never send again and never stamp a new failure over the journal.
           const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
             adoptionToken: { owner: "adoption", untilMs: claimToken },
+            finalizeOnly: true,
           });
           if (!conclusion.discharge.discharged) {
             await advanceAdoption(env.DB, {
@@ -989,6 +993,55 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
  * Deliver what the route owes. Per-row faults are isolated: one bad row never
  * stops the pass, and the row stays owed for the next one.
  */
+async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promise<void> {
+  for (const handoff of await listSettledCleanups(env.DB, { dueBeforeMs: nowMs, limit: ROUTE_RECOVERY_LIMIT })) {
+    try {
+      const dueMs = handoff.cleanupDueMs;
+      if (dueMs === null) continue;
+      const nextAttemptMs = nowMs + HANDOFF_RECOVERY_AFTER_MS;
+      if (!(await claimSettlementCleanup(env.DB, { attemptId: handoff.attemptId, dueMs, nextAttemptMs, nowMs }))) continue;
+      // Lazy: keep the sandbox binding out of callers that only reconcile rows.
+      const { createProcessDeps } = await import("./consumer");
+      if (env.pipeline === undefined) continue;
+      const deps = createProcessDeps(
+        env.pipeline,
+        env.log as never,
+        env.overrides ?? {},
+        env.waitUntil === undefined ? undefined : { waitUntil: env.waitUntil },
+      );
+      if (env.checks !== undefined) deps.checks = env.checks;
+      if (handoff.adoption === null) continue;
+      const decoded = decodeWorkflowInput(handoff.adoption.json, {
+        attemptId: handoff.attemptId,
+        payload: handoff.payload,
+        deadlineMs: handoff.deadlineMs,
+        reviewedHeadSha: handoff.reviewedHeadSha,
+      });
+      if (decoded === null) continue;
+      const ref: AttemptRef = {
+        ...decoded.ref,
+        attemptId: handoff.attemptId,
+        payload: handoff.payload,
+        inflight: {
+          key: {
+            installation_id: handoff.payload.installation_id,
+            owner: handoff.payload.owner,
+            repo: handoff.payload.repo,
+            pr_number: handoff.payload.pr_number,
+            workspace_id: decoded.ref.inflight?.key.workspace_id ?? "default",
+          },
+          attemptId: handoff.attemptId,
+          ttlSeconds: decoded.ref.inflight?.ttlSeconds ?? 900,
+        },
+      };
+      await cleanupAttempt(deps, ref, { headSha: handoff.reviewedHeadSha });
+      await finishSettlementCleanup(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs });
+    } catch {
+      // The due instant remains durable; a later pass retries teardown.
+    }
+  }
+}
+
 export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now()): Promise<void> {
   env.eventQueue = createDiagnosticQueue();
   const queue = env.REVIEW_QUEUE;
@@ -1010,6 +1063,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     } catch {
     }
   }
+  await cleanupSettledAttempts(env, nowMs);
   await adoptPersistedSettlements(env, nowMs);
   for (const handoff of await listIncompleteSettlements(env.DB, {
     settlingBeforeMs: nowMs - HANDOFF_RECOVERY_AFTER_MS,

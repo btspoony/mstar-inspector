@@ -4413,7 +4413,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
 
       await runReviewAttemptWorkflow(faulting, ref, step, async () => {});
 
-      expect(settleResults).toEqual([{ settled: false, settlement: "owed" }]);
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
       expect(failureRows(db)).toHaveLength(0);
       expect(unobservedEvent(db)).toMatchObject({
@@ -4426,7 +4426,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       });
       // The step reports owed, so the workflow never claims a concluded
       // settlement: the durable disposition above IS the record.
-      expect(settleResults).toEqual([{ settled: false, settlement: "owed" }]);
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
     });
 
     test("an unreadable persisted result reaches the owed diagnostic without a publication", async () => {
@@ -5532,7 +5532,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       await runReviewAttemptWorkflow(deps, ref, step, async () => {});
 
       // The adoption branch ran, concluded nothing, and is reported as owed.
-      expect(settleResults).toEqual([{ settled: false, settlement: "owed" }]);
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
       expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
       expect(failureRows(db)).toHaveLength(0);

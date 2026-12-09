@@ -1473,7 +1473,7 @@ export async function runReviewAttemptWorkflow(
     }
     /** This invocation's settlement passes: the first one may hand back to the retry. */
     let settlementAttempt = 0;
-    await tracedStep<{ settled: boolean; settlement: "concluded" | "owed" }>(
+    const settlementResult = await tracedStep<{ settled: boolean; settlement: "concluded" | "owed"; cleanupHeld?: boolean }>(
       deps,
       ref,
       step,
@@ -1551,15 +1551,22 @@ export async function runReviewAttemptWorkflow(
         // that reached none. Its handoff (`settling_ms`, written above) is the
         // recovery lane's entry, and the owed row names that lane.
         const handoffOwner = settlement.discharge.discharged ? null : settlement.discharge.owner;
-        if (handoffOwner !== null && settlement.fence.owner !== "operator") settlementOwed = true;
+        if (outcome.kind === "unknown"
+          ? settlement.fence.owner !== "operator"
+          : handoffOwner !== null && settlement.fence.owner !== "operator") settlementOwed = true;
         await recordSettlementUnobserved(deps, ref, "settle-failure", ctx.attempt, settledFailure, {
           fence: settlement.fence,
           errorClass: settlement.errorClass,
           discharge: settlement.discharge,
         });
-        return { settled: false, settlement: "owed" as const };
+        return {
+          settled: false,
+          settlement: "owed" as const,
+          ...(settlementOwed ? { cleanupHeld: true } : {}),
+        };
       },
     );
+    settlementOwed = settlementOwed || settlementResult.cleanupHeld === true;
     if (moved !== null) {
       await tracedStep<{ recorded: true }>(
         deps,

@@ -1090,6 +1090,7 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(steps.find((step) => step.name === "settle-failure")!.result).toEqual({
       settled: false,
       settlement: "owed",
+      cleanupHeld: true,
     });
     // One durable, correlated disposition: attempt, Workflow, step, Check key
     // and launch fence, plus the owning recovery lane.

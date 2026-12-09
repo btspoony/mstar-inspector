@@ -5415,7 +5415,16 @@ async function finalizeRejectedPublication(
     return { discharged: false, owner: "publication-recovery", reason: "recovery-held" };
   }
   const settled = await readHandoffSettledMs(deps.env.DB, ref.attemptId);
-  if (settled === null) return { discharged: false, owner: "publication-recovery", reason: "recovery-held" };
+  if (settled === null) {
+    if (checkAttemptId !== undefined) {
+      const open = await deps.env.DB
+        .prepare(`SELECT 1 AS present FROM review_checks WHERE id = ? AND terminal_ms IS NULL`)
+        .bind(checkAttemptId)
+        .first<{ present: number }>();
+      if (open !== null) return { discharged: false, owner: "check-reconciler", reason: "check-owed" };
+    }
+    return { discharged: false, owner: "publication-recovery", reason: "recovery-held" };
+  }
   if (checkAttemptId !== undefined) {
     const open = await deps.env.DB
       .prepare(`SELECT 1 AS present FROM review_checks WHERE id = ? AND terminal_ms IS NULL`)
@@ -6937,7 +6946,7 @@ async function adoptPersistedResult(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
-  options: { liveOwnership?: boolean; adoptionToken?: { owner: string; untilMs: number | null } } = {},
+  options: { liveOwnership?: boolean; adoptionToken?: { owner: string; untilMs: number | null }; finalizeOnly?: boolean } = {},
 ): Promise<AdoptionStep> {
   const fields = attemptFields(ref.payload, ref.level, ref.attemptId, prepared.headSha);
   // Diagnostics are a durable surface too: exact secrets first, then shapes,
@@ -7025,7 +7034,9 @@ async function adoptPersistedResult(
       }
       // The mark landed but the settlement did not: DO the remaining work here
       // instead of naming a lane that would only repeat it.
-      const check = await settlementFor(deps, ref, prepared.headSha);
+      const check = options.finalizeOnly === true
+        ? undefined
+        : await settlementFor(deps, ref, prepared.headSha);
       const discharge = await finalizeRejectedPublication(
         deps,
         ref,
@@ -7279,11 +7290,12 @@ export async function adoptStoredResult(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
-  options: { adoptionToken?: { owner: string; untilMs: number | null } } = {},
+  options: { adoptionToken?: { owner: string; untilMs: number | null }; finalizeOnly?: boolean } = {},
 ): Promise<SettlementConclusion> {
   // The scheduled lane CLAIMED the fence for this due instant: it is the holder.
   const adopted = await adoptPersistedResult(deps, ref, prepared, {
     liveOwnership: false,
+    finalizeOnly: options.finalizeOnly,
     ...(options.adoptionToken === undefined ? {} : { adoptionToken: options.adoptionToken }),
   });
   if (adopted.outcome !== null) {

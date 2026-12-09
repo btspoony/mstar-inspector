@@ -93,6 +93,8 @@ export type AttemptHandoff = {
   adoptionNextAttemptMs: number | null;
   /** The exclusive host that currently owns this attempt's adoption, or null. */
   adoptionFence: AdoptionFence | null;
+  /** Teardown remains due after durable settlement, or null once completed. */
+  cleanupDueMs: number | null;
 };
 
 /** What the handoff row keeps of the adoption snapshot. */
@@ -223,6 +225,7 @@ type HandoffRow = {
   workflow_input_json?: string | null;
   adoption_next_attempt_ms?: number | null;
   adoption_fence?: string | null;
+  cleanup_due_ms?: number | null;
 };
 
 function toHandoff(row: HandoffRow): AttemptHandoff {
@@ -249,6 +252,7 @@ function toHandoff(row: HandoffRow): AttemptHandoff {
     adoption: row.workflow_input_json == null ? null : { json: row.workflow_input_json, version: 1 },
     adoptionNextAttemptMs: row.adoption_next_attempt_ms ?? null,
     adoptionFence: parseAdoptionFence(row.adoption_fence ?? null),
+    cleanupDueMs: row.cleanup_due_ms ?? null,
     reviewedHeadSha: typeof reviewedHead === "string" && reviewedHead !== "" ? reviewedHead : null,
   };
 }
@@ -628,7 +632,7 @@ export async function listLateObservedFailures(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence, h.cleanup_due_ms
          FROM review_attempt_handoffs h
          JOIN review_failures f ON f.id = h.attempt_id
         WHERE json_extract(h.payload_json, '$.${OBSERVATION_KEY}.message') IS NOT NULL
@@ -667,7 +671,7 @@ export async function syncSettledFailureRow(
 export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence, cleanup_due_ms
          FROM review_attempt_handoffs WHERE delivery_key = ?`,
     )
     .bind(deliveryKey)
@@ -683,7 +687,7 @@ export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promi
 export async function readAttemptHandoffByAttempt(db: D1Like, attemptId: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence, cleanup_due_ms
          FROM review_attempt_handoffs WHERE attempt_id = ?`,
     )
     .bind(attemptId)
@@ -1465,6 +1469,58 @@ function adoptionOwnedSql(alias: string): string {
     )`;
 }
 
+/** Completed settlements whose teardown/admission release is still owed. */
+export async function listSettledCleanups(
+  db: D1Like,
+  input: { dueBeforeMs: number; limit: number },
+): Promise<AttemptHandoff[]> {
+  const rows = await db
+    .prepare(
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms,
+              settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms,
+              workflow_input_json, adoption_next_attempt_ms, adoption_fence, cleanup_due_ms
+         FROM review_attempt_handoffs
+        WHERE settled_ms IS NOT NULL AND cleanup_due_ms IS NOT NULL AND cleanup_due_ms <= ?
+        ORDER BY cleanup_due_ms, delivery_key
+        LIMIT ?`,
+    )
+    .bind(input.dueBeforeMs, input.limit)
+    .all<HandoffRow>();
+  return rows.results.map(toHandoff);
+}
+
+/** Take one cleanup due instant; a later pass retries a faulted teardown. */
+export async function claimSettlementCleanup(
+  db: D1Like,
+  input: { attemptId: string; dueMs: number; nextAttemptMs: number; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET cleanup_due_ms = ?, updated_ms = ?
+        WHERE attempt_id = ? AND settled_ms IS NOT NULL AND cleanup_due_ms = ?`,
+    )
+    .bind(input.nextAttemptMs, input.nowMs, input.attemptId, input.dueMs)
+    .run();
+  return written.meta.changes === 1;
+}
+
+/** Clear only the exact cleanup lease this host took. */
+export async function finishSettlementCleanup(
+  db: D1Like,
+  input: { attemptId: string; expectedDueMs: number; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET cleanup_due_ms = NULL, updated_ms = ?
+        WHERE attempt_id = ? AND settled_ms IS NOT NULL AND cleanup_due_ms = ?`,
+    )
+    .bind(input.nowMs, input.attemptId, input.expectedDueMs)
+    .run();
+  return written.meta.changes === 1;
+}
+
 /** One row's own shape: still open, no completed settlement and no named dead letter. */
 function settlementOpenSql(alias: string): string {
   return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL`;
@@ -1704,7 +1760,7 @@ export async function settleAttemptIfDischarged(
 ): Promise<boolean> {
   const mark = await settlementStatementForEffects(db, input, nowMs, { returningSettled: true });
   if (mark === null) return false;
-  const result = await mark.run<{ settled_ms: number | null }>();
+  const result = await mark.run<{ settled_ms: number | null; cleanup_due_ms: number | null }>();
   return result.results[0]?.settled_ms != null;
 }
 
@@ -1920,11 +1976,27 @@ function settlementStatement(
                   )
                ) THEN ?
                ELSE NULL
+             END,
+             cleanup_due_ms = CASE
+               WHEN NOT EXISTS (
+                 SELECT 1 FROM json_each(?) req
+                  WHERE req.value NOT IN (
+                    SELECT value FROM json_each(COALESCE(settled_effects, '[]')) WHERE value <> 'check'
+                    UNION
+                    SELECT value FROM json_each(?) WHERE value <> 'check'
+                    UNION
+                    SELECT 'check' WHERE ${CHECK_REMOTE_OBSERVED_SQL}
+                  )
+               ) THEN ?
+               ELSE cleanup_due_ms
              END
-        WHERE (${whereSql}) AND settled_ms IS NULL AND settlement_dead_letter IS NULL${options.returningSettled === true ? " RETURNING settled_ms" : ""}`,
+        WHERE (${whereSql}) AND settled_ms IS NULL AND settlement_dead_letter IS NULL${options.returningSettled === true ? " RETURNING settled_ms, cleanup_due_ms" : ""}`,
     )
     .bind(
       JSON.stringify(landed),
+      JSON.stringify(required),
+      JSON.stringify(landed),
+      nowMs,
       JSON.stringify(required),
       JSON.stringify(landed),
       nowMs,
@@ -2022,7 +2094,7 @@ export async function listIncompleteSettlements(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms, h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
+      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms, h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence, h.cleanup_due_ms
          FROM review_attempt_handoffs h
          LEFT JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE h.settled_ms IS NULL AND h.settling_ms IS NOT NULL AND h.settling_ms <= ?
@@ -2115,7 +2187,7 @@ export async function listUnpublishedLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence, h.cleanup_due_ms
          FROM review_attempt_handoffs h
         WHERE ${unpublishedOwnershipSql("h", "?1")}
         ORDER BY h.deadline_ms, h.delivery_key
@@ -2259,7 +2331,7 @@ export async function listLostReplyLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence, h.cleanup_due_ms
          FROM review_attempt_handoffs h
          JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE l.state = 'launched' AND l.result_outcome IS NULL
@@ -2290,7 +2362,7 @@ export async function listHandoffsForRecovery(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms, workflow_input_json, adoption_next_attempt_ms, adoption_fence, cleanup_due_ms
          FROM review_attempt_handoffs
         WHERE state IN ('owed', 'ambiguous') AND updated_ms <= ?
         ORDER BY updated_ms
@@ -2600,6 +2672,18 @@ function adoptionJournalBlockedSql(alias: string): string {
     )`;
 }
 
+function adoptionExpirySql(alias: string, nowBind: string): string {
+  return `(${alias}.workflow_input_json IS NOT NULL
+    AND EXISTS (SELECT 1 FROM review_launches el
+                 WHERE el.attempt_id = ${alias}.attempt_id AND el.state = 'persisted')
+    AND ${alias}.deadline_ms IS NOT NULL AND ${alias}.deadline_ms <= ${nowBind}
+    AND NOT EXISTS (
+      SELECT 1 FROM review_publications ep
+       WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
+                      json_extract(ep.payload_json, '$.attemptId')) = ${alias}.attempt_id
+    ))`;
+}
+
 function failedJournalFinalizationSql(alias: string): string {
   return `EXISTS (
     SELECT 1 FROM review_publications p
@@ -2630,7 +2714,7 @@ export async function listAdoptionSettlements(
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
               h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms,
-              h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence
+              h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json, h.adoption_next_attempt_ms, h.adoption_fence, h.cleanup_due_ms
          FROM review_attempt_handoffs h
         WHERE h.settled_ms IS NULL
           AND h.settlement_dead_letter IS NULL
@@ -2638,7 +2722,9 @@ export async function listAdoptionSettlements(
           AND h.workflow_input_json IS NOT NULL
           AND h.adoption_next_attempt_ms IS NOT NULL
           AND h.adoption_next_attempt_ms <= ?1
-          AND ${adoptionOwnedSql("h")}
+          AND ((${adoptionOwnedSql("h")})
+               OR ${failedJournalFinalizationSql("h")}
+               OR ${adoptionExpirySql("h", "?1")})
           AND (NOT EXISTS (SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
                            WHERE value IN ('skip', 'publication'))
                OR ${failedJournalFinalizationSql("h")})
@@ -2668,7 +2754,9 @@ export async function claimAdoption(
           SET adoption_next_attempt_ms = ?, adoption_fence = ?, updated_ms = ?
         WHERE attempt_id = ? AND adoption_next_attempt_ms = ?
           AND settled_ms IS NULL AND settlement_dead_letter IS NULL
-          AND ${adoptionOwnedSql("review_attempt_handoffs")}
+          AND ((${adoptionOwnedSql("review_attempt_handoffs")})
+               OR ${failedJournalFinalizationSql("review_attempt_handoffs")}
+               OR ${adoptionExpirySql("review_attempt_handoffs", "?6")})
           AND ${adoptionJournalBlockedSql("review_attempt_handoffs")}
           AND ${adoptionFenceFreeSql("review_attempt_handoffs", "adoption", "?6")}
           AND (NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
@@ -2699,6 +2787,9 @@ export async function advanceAdoption(
           AND json_extract(adoption_fence, '$.owner') = 'adoption'
           AND json_extract(adoption_fence, '$.until') = ?
           AND settled_ms IS NULL AND settlement_dead_letter IS NULL
+          AND ((${adoptionOwnedSql("review_attempt_handoffs")})
+               OR ${failedJournalFinalizationSql("review_attempt_handoffs")}
+               OR ${adoptionExpirySql("review_attempt_handoffs", "?4")})
           AND (NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
                            WHERE value IN ('skip', 'publication'))
                OR ${failedJournalFinalizationSql("review_attempt_handoffs")})`,
