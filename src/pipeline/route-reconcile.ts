@@ -1031,8 +1031,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
 async function settleAppliedForeignLosers(env: ReviewRouteEnv, nowMs: number): Promise<void> {
   for (const handoff of await listAppliedForeignLosers(env.DB, ROUTE_RECOVERY_LIMIT)) {
     try {
-      const winnerId = handoff.foreignPublicationId;
-      if (winnerId === null) continue;
+      const winnerId = handoff.appliedPublicationId;
       const settled = await settleForeignPublicationLoser(env.DB, {
         attemptId: handoff.attemptId,
         deliveryKey: handoff.deliveryKey,
