@@ -480,6 +480,9 @@ export function processEvidenceDir(attemptId: string): string {
   return `${PROCESS_DIR_ROOT}/${safe === "" ? "attempt" : safe}`;
 }
 
+/** A launch nonce the read may interpolate: uuid-shaped, no shell metacharacters. */
+const LAUNCH_NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
 /**
  * Bounded read of the attempt's COMPLETE result document — the artefact a
  * caller reads after a lost reply, in the same transport as `readReportCommand`
@@ -488,13 +491,21 @@ export function processEvidenceDir(attemptId: string): string {
  * missing `result` reads as absent: either way the document is uncollectible
  * and must never be mistaken for a shorter, valid one.
  *
+ * The read is ALSO bound to this launch: the evidence directory must still
+ * carry `launchNonce`, checked inside the SAME shell invocation as the read, so
+ * a directory left by an earlier launch (or replaced between the observation
+ * and this read) answers the absent flag instead of its old document.
+ *
  * It lives beside the other audited reads (and the evidence path contract) so
  * the attempt module can read it without linking the container Durable Object.
  */
-export function processResultReadCommand(attemptId: string): ShellCommand {
-  const path = `${processEvidenceDir(attemptId)}/result`;
+export function processResultReadCommand(attemptId: string, launchNonce: string): ShellCommand {
+  assertShellSafe(launchNonce, LAUNCH_NONCE_RE, "launch nonce");
+  const dir = processEvidenceDir(attemptId);
+  const path = `${dir}/result`;
   return shellCommand(
-    `if [ -e '${path}' ]; then ${boundedFileReadCommand(path, PROCESS_RESULT_MAX_BYTES)}; ` +
+    `if [ -s '${dir}/launch-nonce' ] && [ "$(cat '${dir}/launch-nonce')" = '${launchNonce}' ] && [ -e '${path}' ]; ` +
+      `then ${boundedFileReadCommand(path, PROCESS_RESULT_MAX_BYTES)}; ` +
       `else printf '\\n${BOUNDED_READ_ABSENT_FLAG}\\n'; fi`,
   );
 }

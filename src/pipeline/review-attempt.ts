@@ -16,8 +16,14 @@ import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
 import { encodeCredentialPayload, type CredentialPools } from "../../packages/shared/src/credential-payload";
 import { LEGACY_BUILTIN_RUNTIME_IDS, providerEnvName, runtimeProviderId } from "./provider-catalog";
-import { redactDocument, redactExactSecrets, redactSecrets } from "./redact";
-import { EXEC_TIMEOUT_GIT_MS, POST_RUNNER_READ_TIMEOUT_MS, type RunnerBudgetAnchor } from "../review-budget";
+import { redactDocument, redactExactSecrets, redactReviewOutput, redactReviewOutputExact, redactSecrets } from "./redact";
+import {
+  EXEC_TIMEOUT_GIT_MS,
+  POST_RUNNER_READ_TIMEOUT_MS,
+  STEP_RESULT_MAX_BYTES,
+  STEP_RESULT_SAFETY_BYTES,
+  type RunnerBudgetAnchor,
+} from "../review-budget";
 import type { FailureStage } from "../store/failure-store";
 import type { D1Like, D1StatementLike } from "../store/types";
 import {
@@ -29,6 +35,7 @@ import {
 import {
   capFindings,
   clampFindingSizes,
+  dropRedactedSuggestions,
   parseBudgetExhaustedSignal,
   parseReviewOutput,
   type BudgetExhaustedOutcome,
@@ -991,6 +998,7 @@ function encodeExecution(execution: ReviewAttemptExecution): string {
       execution.recheck === null ? null : { ...execution.recheck, rejected: [...execution.recheck.rejected] },
     report: execution.report,
     appliedProvider: execution.appliedProvider,
+    ...(execution.omitted_findings === undefined ? {} : { omitted_findings: execution.omitted_findings }),
   });
 }
 
@@ -1005,6 +1013,7 @@ function decodeExecution(attemptId: string, json: string): ReviewAttemptExecutio
         recheck?: (Omit<RecheckRead, "rejected"> & { rejected: string[] }) | null;
         report?: ReportDoc | null;
         appliedProvider?: string | null;
+        omitted_findings?: unknown;
       }))
     | null;
   if (typeof stored?.run?.exitCode !== "number" || typeof stored.run.stdout !== "string") {
@@ -1013,12 +1022,17 @@ function decodeExecution(attemptId: string, json: string): ReviewAttemptExecutio
       "review.internal.unclassified",
     );
   }
+  const omitted =
+    typeof stored.omitted_findings === "number" && Number.isInteger(stored.omitted_findings) && stored.omitted_findings > 0
+      ? stored.omitted_findings
+      : undefined;
   return {
     run: { stdout: stored.run.stdout, stderr: "", exitCode: stored.run.exitCode },
     recheck:
       stored.recheck == null ? null : { ...stored.recheck, rejected: new Set(stored.recheck.rejected) },
     report: stored.report ?? null,
     appliedProvider: stored.appliedProvider ?? null,
+    ...(omitted === undefined ? {} : { omitted_findings: omitted }),
   };
 }
 
@@ -1089,6 +1103,12 @@ export type ReviewAttemptExecution = {
   recheck: RecheckRead | null;
   report: ReportDoc | null;
   appliedProvider: string | null;
+  /**
+   * Findings the RECOVERY cap dropped before the result crossed the step
+   * boundary. Absent (the normal path) means no pre-collection omission; the
+   * collect path's own cap reports its own count beside this one.
+   */
+  omitted_findings?: number;
 };
 
 /**
@@ -2123,7 +2143,7 @@ async function runPaidCommand(
   log: AttemptLog,
   fields: AttemptLogFields,
   observe: ExecObserve,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+): Promise<PaidRun> {
   const read = await markedCommand(sandbox, marker, command, opts, observe);
   switch (read.kind) {
     case "ran":
@@ -2171,9 +2191,16 @@ function pause(ms: number): Promise<void> {
   return promise;
 }
 
-type PaidRecovery =
-  | { kind: "recovered"; run: { stdout: string; stderr: string; exitCode: number } }
-  | { kind: "unknown"; cause: string };
+/** What the paid step hands on; a recovered result also reports what it omitted. */
+type PaidRun = { stdout: string; stderr: string; exitCode: number; omittedFindings?: number };
+
+type PaidRecovery = { kind: "recovered"; run: PaidRun } | { kind: "unknown"; cause: string };
+
+const stepEncoder = new TextEncoder();
+
+function serializedBytes(value: unknown): number {
+  return stepEncoder.encode(JSON.stringify(value)).byteLength;
+}
 
 /**
  * Follow the paid process that outlived its reply (ADR sandbox-observation).
@@ -2183,6 +2210,11 @@ type PaidRecovery =
  * deadline is spent. No second paid command is issued here, and no fresh
  * deadline is derived — a probe that cannot answer in this window leaves the
  * outcome unknown exactly as a lost reply always did.
+ *
+ * This launch's NONCE gates every answer: a directory left by an earlier launch
+ * can hold a same-boot PID, start time and exit code that look internally
+ * consistent, so an observation that does not carry the nonce minted for THIS
+ * paid call — including one that carries none — is never evidence about it.
  */
 async function recoverPaidRun(
   sandbox: ReviewSandbox,
@@ -2190,6 +2222,10 @@ async function recoverPaidRun(
   observe: ExecObserve,
   deadlineEpochMs: number | undefined,
 ): Promise<PaidRecovery> {
+  const launchNonce = observe.launchNonce;
+  if (launchNonce === undefined || launchNonce === "") {
+    return { kind: "unknown", cause: "this paid call carries no launch nonce — its evidence cannot be attributed" };
+  }
   if (deadlineEpochMs === undefined) return { kind: "unknown", cause: "the attempt carries no exec deadline" };
   for (;;) {
     if (deadlineEpochMs - Date.now() <= 0) {
@@ -2205,14 +2241,20 @@ async function recoverPaidRun(
       const detail = redactExactSecrets(redactSecrets(err instanceof Error ? err.message : String(err)), observe.redact);
       return { kind: "unknown", cause: `the process could not be observed (${detail})` };
     }
-    if (observation.state === "lost") {
-      return { kind: "unknown", cause: "the process disappeared without publishing an exit code" };
-    }
     if (observation.state === "unavailable") {
       // The probe refuses a marker, directory or boot identity it cannot vouch
       // for — including a REPLACED boot, so a reused PID never inherits this
       // attempt. Nothing about the paid child may be concluded from that.
       return { kind: "unknown", cause: "the process evidence could not be read for this attempt" };
+    }
+    if (observation.launchNonce !== launchNonce) {
+      return {
+        kind: "unknown",
+        cause: "the process evidence belongs to another launch (launch nonce mismatch)",
+      };
+    }
+    if (observation.state === "lost") {
+      return { kind: "unknown", cause: "the process disappeared without publishing an exit code" };
     }
     if (observation.state === "exited") {
       const exitCode = observation.exitCode;
@@ -2222,7 +2264,7 @@ async function recoverPaidRun(
       if (exitCode !== 0) {
         return { kind: "recovered", run: { stdout: "", stderr: observation.stderrTail ?? "", exitCode } };
       }
-      return collectRecoveredResult(sandbox, marker, observe.attemptId, deadlineEpochMs);
+      return collectRecoveredResult(sandbox, marker, observe, deadlineEpochMs);
     }
     await pause(Math.min(RECOVERY_POLL_MS, Math.max(0, deadlineEpochMs - Date.now())));
   }
@@ -2232,29 +2274,31 @@ async function recoverPaidRun(
  * Reconstruct the paid result from this attempt's COMPLETE result document.
  * Exit code 0 alone is never a result: the launcher publishes the child's
  * byte-exact stdout as `<dir>/result` (or `result.overflow` instead of a cut
- * document), and only a document the review parser accepts — normalized the
- * way the collect path normalizes it — becomes the run. An absent, over-cap,
- * unreadable or unparsable document stays unknown, and a bounded observation
- * tail is never read here.
+ * document), and only a document the review parser accepts — normalized in the
+ * collect path's own order — becomes the run. An absent, over-cap, unreadable
+ * or unparsable document stays unknown, and a bounded observation tail is never
+ * read here.
  *
- * The document is this launch's by ORDERING, not by inspection: the probe
- * answers `exited` only for a directory whose PID, start time and boot it could
- * vouch for (a replaced boot is `unavailable`), the launcher CLEARS the
- * directory before writing this launch's PID, and it publishes the exit code
- * only AFTER moving the document into place. A file left by an earlier process
- * therefore neither survives the launch nor precedes the exit it answers.
+ * Ownership is proven twice: the observation that reached `exited` carried this
+ * launch's nonce, and the read itself re-checks the recorded nonce inside the
+ * same shell invocation, so a directory replaced between the two answers absent
+ * instead of an earlier launch's document.
  */
 async function collectRecoveredResult(
   sandbox: ReviewSandbox,
   marker: string,
-  attemptId: string,
+  observe: ExecObserve,
   deadlineEpochMs: number,
 ): Promise<PaidRecovery> {
-  const command = processResultReadCommand(attemptId);
+  const launchNonce = observe.launchNonce;
+  if (launchNonce === undefined || launchNonce === "") {
+    return { kind: "unknown", cause: "this paid call carries no launch nonce — its result cannot be attributed" };
+  }
+  const command = processResultReadCommand(observe.attemptId, launchNonce);
   const openedAtMs = Date.now();
   let read: MarkedRun;
   try {
-    read = await sandbox.runMarked(marker, command, { deadlineEpochMs });
+    read = await sandbox.runMarked(marker, command, { deadlineEpochMs, probeOnly: true });
   } catch (err) {
     return {
       kind: "unknown",
@@ -2269,22 +2313,64 @@ async function collectRecoveredResult(
     return { kind: "unknown", cause: `the process published no complete result (${document.failure})` };
   }
   const envelope = parseReviewOutput(document.text);
+  const budgetSignal = envelope.ok ? { ok: false as const } : parseBudgetExhaustedSignal(document.text);
+  let stdout: string;
+  let omittedFindings: number | undefined;
   if (envelope.ok) {
-    // shortcut: the cap runs HERE because a >1 MiB raw document cannot cross the
-    // step boundary, so the collect path's own cap reports zero omitted and its
-    // "+N more findings omitted" footer loses that count; upgrade when the step
-    // transport can carry an uncapped envelope.
-    const capped = capFindings(clampFindingSizes(envelope.output));
+    // The collect path's OWN safety order, so a recovered document is never
+    // sanitized less than an uninterrupted one: shape redaction, the caller's
+    // exact secret values, then whole redacted-suggestion removal — and only
+    // then the size clamp and merge-class cap. Capping first would cut a body
+    // before its credential-bearing suggestion could be dropped, publishing a
+    // surviving suggestion prefix the normal path removes entirely.
+    const redacted = redactReviewOutputExact(redactReviewOutput(envelope.output), observe.redact);
+    const suggestionsDropped = {
+      ...redacted,
+      findings: redacted.findings.map((finding) => ({
+        ...finding,
+        body: dropRedactedSuggestions(finding.body),
+      })),
+    };
+    const capped = capFindings(clampFindingSizes(suggestionsDropped));
     const normalized =
       envelope.coverage === null ? capped.output : { ...capped.output, coverage: envelope.coverage };
-    return { kind: "recovered", run: { stdout: JSON.stringify(normalized), stderr: "", exitCode: 0 } };
+    stdout = JSON.stringify(normalized);
+    // The cap here is what keeps a >1 MiB raw document transportable; the count
+    // it dropped rides the execution so publication still states it (the collect
+    // path's second cap can no longer see those findings).
+    omittedFindings = capped.omitted;
+  } else if (budgetSignal.ok) {
+    // A run that signalled budget exhaustion exits 0 with its own document, and
+    // the caller's existing classifier reads that document off stdout.
+    stdout = document.text;
+  } else {
+    return { kind: "unknown", cause: "the process published a result document the review parser refused" };
   }
-  // A run that signalled budget exhaustion exits 0 with its own document, and
-  // the caller's existing classifier reads that document off stdout.
-  if (parseBudgetExhaustedSignal(document.text).ok) {
-    return { kind: "recovered", run: { stdout: document.text, stderr: "", exitCode: 0 } };
+  // The COMPLETE paid result this step hands on, wrapper included: a result that
+  // cannot cross the Workflow step budget stays unknown rather than being
+  // truncated into a "successful" review. (The step wrapper itself is a few
+  // hundred bytes — far below the safety margin reserved here.)
+  const stepBytes = serializedBytes({
+    run: { stdout, exitCode: 0 },
+    recheck: null,
+    report: null,
+    appliedProvider: null,
+  });
+  if (stepBytes > STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES) {
+    return {
+      kind: "unknown",
+      cause: `the recovered result is ${stepBytes} bytes, above the review step budget`,
+    };
   }
-  return { kind: "unknown", cause: "the process published a result document the review parser refused" };
+  return {
+    kind: "recovered",
+    run: {
+      stdout,
+      stderr: "",
+      exitCode: 0,
+      ...(omittedFindings === undefined ? {} : { omittedFindings }),
+    },
+  };
 }
 
 function noMarkedOutcome(outcome: never): never {
@@ -2754,7 +2840,11 @@ export async function runReviewAttempt(input: {
     throw capStop("runner declined after the launch claim — the deadline was spent by the claim");
   }
   progress.runnerStartedAt = Date.now();
-  let run: { stdout: string; stderr: string; exitCode: number };
+  // Minted BEFORE the paid exec and written into the attempt's evidence by the
+  // launcher, so recovery can prove an observation and a document belong to
+  // THIS launch rather than to a directory an earlier process left behind.
+  const launchNonce = crypto.randomUUID();
+  let run: PaidRun;
   try {
     run = await runPaidCommand(
       sandbox,
@@ -2768,7 +2858,7 @@ export async function runReviewAttempt(input: {
       },
       deps.log,
       fields,
-      { attemptId, redact: progress.secretValues },
+      { attemptId, redact: progress.secretValues, launchNonce },
     );
   } catch (err) {
     if (err instanceof ContainerLostAfterClaimError) {
@@ -2905,6 +2995,9 @@ export async function runReviewAttempt(input: {
     recheck: recheckRedaction.value,
     report: reportRedaction.value,
     appliedProvider: providerRedaction.value,
+    // A recovered result was already capped to cross the step boundary; the
+    // count it dropped must survive collection so publication still states it.
+    ...(run.omittedFindings === undefined ? {} : { omitted_findings: run.omittedFindings }),
   };
   let recorded = false;
   try {

@@ -48,7 +48,7 @@ import {
 } from "../pipeline/sandbox-observer";
 import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
-import { POST_RUNNER_READ_BUDGET_MS } from "../review-budget";
+import { POST_RUNNER_READ_BUDGET_MS, STEP_RESULT_MAX_BYTES, STEP_RESULT_SAFETY_BYTES } from "../review-budget";
 import {
   beginAttemptSettlement,
   deliveryKeyOf,
@@ -78,9 +78,6 @@ export class PhaseFailed extends Error {
   }
 }
 
-/** Cloudflare's non-stream Workflow step result limit; keep explicit headroom. */
-const STEP_RESULT_MAX_BYTES = 1_048_576;
-const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
 /** Aggregate diagnostic bytes one step result may carry. */
 const DIAGNOSTIC_TOTAL_MAX_BYTES = 256 * 1024;
 /** Best-effort prepare-path write budget when the handoff leaves the step result. */

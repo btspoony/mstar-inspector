@@ -3,11 +3,18 @@ import { describe, expect, test } from "bun:test";
 import "../helpers/cloudflare-workers-mock";
 
 import { createConsumerHarness, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
-import { registerGitOpsCommands, RUNNER_CMDS, SHA, VALID_OUTPUT } from "../helpers/consumer-fixtures";
+import {
+  registerGitOpsCommands,
+  RUNNER_CMDS,
+  SHA,
+  VALID_OUTPUT,
+  type ScriptedObservation,
+} from "../helpers/consumer-fixtures";
+import { PROCESS_DIR_ROOT } from "../../src/pipeline/gitops";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import type { TestD1 } from "../store/helpers";
-import type { SandboxObservation, ReviewSandbox } from "../../src/pipeline/sandbox";
+import type { ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { AttemptRef, PreparedAttempt, ProcessDeps } from "../../src/pipeline/review-attempt-execution";
 import type { ReviewOutput } from "../../src/review/schema";
 import { FINDINGS_MAX, FINDING_BODY_MAX, parseReviewOutput } from "../../src/review/schema";
@@ -19,8 +26,8 @@ const { cleanupAttempt } = await import("../../src/pipeline/review-attempt-execu
 const { priorAttemptStopEvidence } = await import("../../src/pipeline/consumer");
 const { acquireInflight } = await import("../../src/store/inflight-store");
 const { attemptSandboxId, claimReviewAttempt, readReviewLaunch } = await import("../../src/pipeline/review-attempt");
-const { prepareAttempt, reviewAttempt } = await import("../../src/pipeline/review-attempt-execution");
-const { processResultReadCommand } = await import("../../src/pipeline/gitops");
+const { prepareAttempt, reviewAttempt, collectAttempt } = await import("../../src/pipeline/review-attempt-execution");
+const { readPublication } = await import("../../src/store/finding-lifecycle");
 
 const ATTEMPT_ID = "attempt-reply-lost-0001";
 
@@ -200,14 +207,9 @@ describe("the guard still refuses unproven stops", () => {
   });
 });
 
-/**
- * The evidence-read command is pure, so it is built ONCE here: the fake answers
- * exactly the command the recovery issues, and a builder change fails the cases
- * instead of silently answering a different read.
- */
-const RESULT_READ = processResultReadCommand(ATTEMPT_ID);
-/** Cloudflare Workflows' non-stream step-return ceiling. */
-const STEP_LIMIT_BYTES = 1024 * 1024;
+/** Cloudflare Workflows' non-stream step-return ceiling and its reserved headroom. */
+const STEP_RESULT_MAX_BYTES = 1_048_576;
+const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
 
 type RecoveryHarness = {
   h: ConsumerHarness;
@@ -217,8 +219,8 @@ type RecoveryHarness = {
   prepared: PreparedAttempt;
 };
 
-function exited(exitCode: number, overrides: Partial<SandboxObservation> = {}): SandboxObservation {
-  return {
+function exited(exitCode: number, overrides: Partial<ScriptedObservation> = {}): ScriptedObservation {
+  const base: ScriptedObservation = {
     state: "exited",
     pid: 4_242,
     bootId: "boot-0001",
@@ -227,11 +229,12 @@ function exited(exitCode: number, overrides: Partial<SandboxObservation> = {}): 
     stdoutTail: null,
     stderrTail: null,
     complete: true,
-    ...overrides,
   };
+  return Object.assign(base, overrides);
 }
 
-const RUNNING: SandboxObservation = {
+/** A still-running process: the paid child has not published an exit code yet. */
+const RUNNING: ScriptedObservation = {
   state: "running",
   pid: 4_242,
   bootId: "boot-0001",
@@ -244,11 +247,12 @@ const RUNNING: SandboxObservation = {
 
 /** What the launcher's bounded read reports for the attempt's `result` document. */
 function publishResult(h: ConsumerHarness, document: string, flag: "0" | "1" = "0"): void {
-  h.sandbox.extra.set(RESULT_READ, () => ({ stdout: `${document}\n${flag}`, stderr: "", exitCode: 0 }));
+  h.sandbox.processResult = { content: document, flag, exitCode: 0 };
 }
 
 function resultReads(h: ConsumerHarness): number {
-  return h.sandbox.calls.filter((call) => call.cmd === RESULT_READ).length;
+  return h.sandbox.calls.filter((call) => call.cmd.includes(`${PROCESS_DIR_ROOT}/`) && call.cmd.includes("/result"))
+    .length;
 }
 
 function paidCalls(h: ConsumerHarness): number {
@@ -269,6 +273,15 @@ async function losePaidReply(script: (h: ConsumerHarness) => void): Promise<Reco
   if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
   // The phase boundary is data: the review step reads only the handoff.
   return { h, deps, db, ref, prepared: JSON.parse(JSON.stringify(step.prepared)) as PreparedAttempt };
+}
+
+/** Collect the paid result and return the body the publication is staged with. */
+async function publishedBody(run: RecoveryHarness): Promise<string> {
+  const collected = await collectAttempt(run.deps, run.ref, run.prepared);
+  if (collected.kind !== "collected") throw new Error(`collect did not stage a publication: ${collected.kind}`);
+  const staged = await readPublication(run.db as never, collected.collected.publicationId);
+  if (staged === null) throw new Error("the staged publication row is missing");
+  return staged.payload.body;
 }
 
 describe("a lost paid reply is recovered from the same attempt's process evidence", () => {
@@ -411,6 +424,99 @@ describe("a lost paid reply is recovered from the same attempt's process evidenc
     expect(paidCalls(run.h)).toBe(1);
   });
 
+  test("same-boot evidence from an earlier launch never answers for this paid call", async () => {
+    const run = await losePaidReply((h) => {
+      // A stale directory can hold a same-boot PID, start and an exit code that
+      // look internally consistent; only the nonce says whose launch it is.
+      h.sandbox.observations = [exited(0, { launchNonce: "nonce-from-an-earlier-launch" })];
+      publishResult(h, JSON.stringify(VALID_OUTPUT));
+    });
+
+    expect(await reviewAttempt(run.deps, run.ref, run.prepared)).toMatchObject({
+      kind: "failed",
+      failure: { class: "unknown", code: "review.paid.reply_lost" },
+    });
+    // The old document is never even read.
+    expect(resultReads(run.h)).toBe(0);
+    expect(paidCalls(run.h)).toBe(1);
+  });
+
+  test("evidence that records no launch nonce cannot answer for this paid call", async () => {
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [exited(0, { launchNonce: null })];
+      publishResult(h, JSON.stringify(VALID_OUTPUT));
+    });
+
+    expect(await reviewAttempt(run.deps, run.ref, run.prepared)).toMatchObject({
+      kind: "failed",
+      failure: { class: "unknown", code: "review.paid.reply_lost" },
+    });
+    expect(resultReads(run.h)).toBe(0);
+    expect(paidCalls(run.h)).toBe(1);
+  });
+
+  test("a valid envelope whose own fields exceed the step budget stays unknown", async () => {
+    // Valid under the 8 MiB raw cap and unchanged by cap/clamp (no findings), so
+    // only the measured step-result bound can refuse it.
+    const raw = JSON.stringify({ ...VALID_OUTPUT, summary_md: "s".repeat(1_100_000) });
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [exited(0)];
+      publishResult(h, raw);
+    });
+
+    expect(await reviewAttempt(run.deps, run.ref, run.prepared)).toMatchObject({
+      kind: "failed",
+      failure: { class: "unknown", code: "review.paid.reply_lost" },
+    });
+    expect(paidCalls(run.h)).toBe(1);
+    expect(resultReads(run.h)).toBe(1);
+  });
+
+  test("a recovered publication states the findings the recovery cap dropped", async () => {
+    const findings: ReviewOutput["findings"] = Array.from({ length: 60 }, (_, index) => ({
+      mergeClass: "should-fix",
+      file_path: "src/auth.ts",
+      line_start: 21,
+      line_end: 21,
+      title: `finding ${index}`,
+      body: `body ${index}`,
+    }));
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [exited(0)];
+      publishResult(h, JSON.stringify({ ...VALID_OUTPUT, findings }));
+    });
+
+    expect(await reviewAttempt(run.deps, run.ref, run.prepared)).toMatchObject({ state: "persisted" });
+    const body = await publishedBody(run);
+    // 60 raw findings, the recovery cap keeps FINDINGS_MAX and reports the rest.
+    expect(body).toContain(`(+${60 - FINDINGS_MAX} more findings omitted)`);
+  });
+
+  test("a recovered result is sanitized in the collect path's order, so no credential prefix survives", async () => {
+    // "sk-test" is the harness runner key, i.e. one of the attempt's sealed
+    // exact secret values. The first finding's suggestion fence crosses the body
+    // clamp boundary with the credential INSIDE it; the second puts the
+    // credential itself across that boundary, so truncating before redaction
+    // would publish a prefix of it.
+    const straddling = `${"x".repeat(1_990)}sk-test${"y".repeat(500)}`;
+    const inSuggestion = `${"a".repeat(1_900)}\n\`\`\`suggestion\n${"b".repeat(300)} sk-test\n\`\`\``;
+    const findings: ReviewOutput["findings"] = [
+      { mergeClass: "should-fix", file_path: "src/auth.ts", title: "suggestion", body: inSuggestion },
+      { mergeClass: "should-fix", file_path: "src/auth.ts", title: "straddling", body: straddling },
+    ];
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [exited(0)];
+      publishResult(h, JSON.stringify({ ...VALID_OUTPUT, findings }));
+    });
+
+    expect(await reviewAttempt(run.deps, run.ref, run.prepared)).toMatchObject({ state: "persisted" });
+    const body = await publishedBody(run);
+    expect(body).not.toContain("sk-test");
+    expect(body).not.toContain("sk-t");
+    expect(body).not.toContain("```suggestion");
+    expect(body).not.toContain("bbb");
+  });
+
   test("a valid envelope past the step limit is normalized before it leaves the step", async () => {
     const findings: ReviewOutput["findings"] = Array.from({ length: 60 }, (_, index) => ({
       mergeClass: "should-fix",
@@ -421,7 +527,7 @@ describe("a lost paid reply is recovered from the same attempt's process evidenc
       body: "x".repeat(20_000),
     }));
     const raw = JSON.stringify({ ...VALID_OUTPUT, findings });
-    expect(new TextEncoder().encode(raw).byteLength).toBeGreaterThan(STEP_LIMIT_BYTES);
+    expect(new TextEncoder().encode(raw).byteLength).toBeGreaterThan(STEP_RESULT_MAX_BYTES);
 
     const run = await losePaidReply((h) => {
       h.sandbox.observations = [exited(0)];
@@ -432,7 +538,9 @@ describe("a lost paid reply is recovered from the same attempt's process evidenc
     const row = await readReviewLaunch(run.db as never, ATTEMPT_ID);
     if (row?.state !== "persisted") throw new Error(`the launch row is ${row?.state}, not persisted`);
     const stdout = row.execution.run.stdout;
-    expect(new TextEncoder().encode(stdout).byteLength).toBeLessThan(STEP_LIMIT_BYTES);
+    expect(new TextEncoder().encode(stdout).byteLength).toBeLessThan(
+      STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES,
+    );
     const parsed = parseReviewOutput(stdout);
     if (!parsed.ok) throw new Error(`the recovered envelope lost its schema: ${parsed.error}`);
     expect(parsed.output.findings).toHaveLength(FINDINGS_MAX);

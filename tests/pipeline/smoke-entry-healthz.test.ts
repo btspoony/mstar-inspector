@@ -26,6 +26,7 @@ function sandboxSink(): { binding: SandboxBinding; sink: Sink } {
       pid: null,
       bootId: null,
       startedAt: null,
+      launchNonce: null,
       exitCode: null,
       stdoutTail: null,
       stderrTail: null,

@@ -1,6 +1,6 @@
 
 import { describe, expect, jest, mock, spyOn, test, type Mock } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFrozenClock } from "../helpers/clock";
@@ -160,6 +160,7 @@ const {
   SandboxV1,
   getSandbox,
   EXEC_DEADLINE_WRAPPER,
+  EXEC_PROBE_DEADLINE_WRAPPER,
   PROCESS_EVIDENCE_WRAPPER,
   PROCESS_LOG_MAX_BYTES,
   PROCESS_PROBE_WRAPPER,
@@ -176,7 +177,12 @@ const {
 const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
 // The launcher's result cap is shared with the recovery read, so it lives beside
 // the audited in-image reads (./gitops) rather than in the container module.
-const { PROCESS_RESULT_MAX_BYTES } = await import("../../src/pipeline/gitops");
+const {
+  BOUNDED_READ_ABSENT_FLAG,
+  PROCESS_DIR_ROOT,
+  PROCESS_RESULT_MAX_BYTES,
+  processResultReadCommand,
+} = await import("../../src/pipeline/gitops");
 import type { ResultSummary, ReviewSandbox } from "../../src/pipeline/sandbox";
 import { parseReviewOutput } from "../../src/review/schema";
 import type { ReviewOutput } from "../../src/review/schema";
@@ -193,6 +199,7 @@ const NO_OBSERVATION: ReviewSandbox["observeProcess"] = async () => ({
   pid: null,
   bootId: null,
   startedAt: null,
+  launchNonce: null,
   exitCode: null,
   stdoutTail: null,
   stderrTail: null,
@@ -1217,6 +1224,20 @@ describe("SandboxV1 absolute exec deadline", () => {
     const result = Bun.spawnSync(["/bin/sh", "-c", EXEC_DEADLINE_WRAPPER, "mstar-deadline", String(past), "5000", "echo ran"]);
     expect(result.exitCode).toBe(125);
     expect(result.stdout.toString()).toBe("");
+  });
+
+  test("the probe-only clock spends the last seconds and refuses only a spent window", () => {
+    // Four seconds left: INSIDE the paid process's kill reserve, still usable.
+    const inside = Math.floor(Date.now() / 1000) + 4;
+    const ran = Bun.spawnSync(["/bin/sh", "-c", EXEC_PROBE_DEADLINE_WRAPPER, "mstar-probe", String(inside), "printf ok"]);
+    expect(ran.stdout.toString()).toBe("ok");
+    expect(ran.exitCode).toBe(0);
+
+    const past = Math.floor(Date.now() / 1000) - 1;
+    const refused = Bun.spawnSync(["/bin/sh", "-c", EXEC_PROBE_DEADLINE_WRAPPER, "mstar-probe", String(past), "printf ok"]);
+    expect(refused.exitCode).toBe(125);
+    expect(refused.stdout.toString()).toBe("");
+    expect(refused.stderr.toString()).toContain(EXEC_DEADLINE_REFUSED_SENTINEL);
   });
 });
 
@@ -3285,6 +3306,7 @@ describe("SandboxV1 process observation", () => {
       pid: 4242,
       bootId: "boot-a",
       startedAt: 1_700_000_000_000,
+      launchNonce: null,
       exitCode: null,
       stdoutTail: "seat 1 done\n",
       stderrTail: "",
@@ -3309,6 +3331,7 @@ describe("SandboxV1 process observation", () => {
       pid: 4242,
       bootId: "boot-a",
       startedAt: 1_700_000_000_001,
+      launchNonce: null,
       exitCode: 0,
       stdoutTail: '{"schema":"mstar.review/v1"}',
       stderrTail: "warn\n",
@@ -3331,6 +3354,7 @@ describe("SandboxV1 process observation", () => {
       pid: 4242,
       bootId: "boot-a",
       startedAt: 1_700_000_000_002,
+      launchNonce: null,
       exitCode: null,
       stdoutTail: "half a line",
       stderrTail: null,
@@ -3349,6 +3373,7 @@ describe("SandboxV1 process observation", () => {
       pid: null,
       bootId: null,
       startedAt: null,
+      launchNonce: null,
       exitCode: null,
       stdoutTail: null,
       stderrTail: null,
@@ -3452,8 +3477,8 @@ describe("SandboxV1 process observation", () => {
 });
 
 describe("SandboxV1 process evidence launch", () => {
-  /** The launcher's argv contract: $1 dir, $2 command, $3 log bound, $4 result cap. */
-  const launcher = (dir: string, command: string, max: number, cap: number): string[] => [
+  /** The launcher's argv contract: $1 dir, $2 command, $3 log bound, $4 result cap, $5 launch nonce. */
+  const launcher = (dir: string, command: string, max: number, cap: number, nonce = "nonce-launch-1"): string[] => [
     "/bin/sh",
     "-c",
     PROCESS_EVIDENCE_WRAPPER,
@@ -3462,6 +3487,7 @@ describe("SandboxV1 process evidence launch", () => {
     command,
     String(max),
     String(cap),
+    nonce,
   ];
 
   test("the launcher streams the child's bytes and publishes PID, start, logs, result and an atomic exit code", () => {
@@ -3486,6 +3512,8 @@ describe("SandboxV1 process evidence launch", () => {
       expect(readFileSync(join(dir, "stderr"), "utf8")).toBe("err-line");
       expect(readFileSync(join(dir, "result"), "utf8")).toBe("out-line");
       expect(readFileSync(join(dir, "exit"), "utf8")).toBe("7");
+      // The launch identity this evidence belongs to.
+      expect(readFileSync(join(dir, "launch-nonce"), "utf8")).toBe("nonce-launch-1");
       expect(Number(readFileSync(join(dir, "pid"), "utf8"))).toBeGreaterThan(0);
       expect(Number(readFileSync(join(dir, "started"), "utf8"))).toBeGreaterThan(0);
       // Every published fact is renamed into place; no partial file remains.
@@ -3708,5 +3736,34 @@ describe("SandboxV1 process evidence launch", () => {
     ]);
     expect(result.exitCode).toBe(4);
     expect(result.stdout.toString()).toBe("");
+  });
+
+  test("the recovery read returns a document only for the launch that wrote it", () => {
+    const attempt = `read-${crypto.randomUUID()}`;
+    const dir = join(PROCESS_DIR_ROOT, attempt);
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(join(dir, "launch-nonce"), "nonce-this-launch");
+      writeFileSync(join(dir, "result"), "the-document");
+      // `<content>\n<flag>`, with the platform's `wc -c` padding trimmed — the
+      // same normalization the production reader applies.
+      const read = (nonce: string): { text: string; flag: string } => {
+        const out = Bun.spawnSync(["/bin/sh", "-c", processResultReadCommand(attempt, nonce)])
+          .stdout.toString()
+          .trimEnd();
+        const at = out.lastIndexOf("\n");
+        return { text: out.slice(0, at), flag: out.slice(at + 1).trim() };
+      };
+
+      // This launch's nonce: the complete document plus the "fits" flag.
+      expect(read("nonce-this-launch")).toEqual({ text: "the-document", flag: "0" });
+      // Another launch's nonce, and a directory that records none: the absent
+      // flag, never the document an earlier process left behind.
+      expect(read("nonce-another-launch")).toEqual({ text: "", flag: BOUNDED_READ_ABSENT_FLAG });
+      rmSync(join(dir, "launch-nonce"));
+      expect(read("nonce-this-launch")).toEqual({ text: "", flag: BOUNDED_READ_ABSENT_FLAG });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

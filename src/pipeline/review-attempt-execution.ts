@@ -5644,7 +5644,9 @@ async function collectPhase(
   const publicationMarker = buildPublicationMarker({ publicationId, headSha, kind: "review" });
   const preparedBody = buildPreparedReviewBody({
     output,
-    omittedFindings: capped.omitted,
+    // A recovered result was capped before it crossed the step boundary, so the
+    // count dropped THERE is added to the cap this path applied.
+    omittedFindings: capped.omitted + (execution.omitted_findings ?? 0),
     round,
     headSha,
     publicationMarker,

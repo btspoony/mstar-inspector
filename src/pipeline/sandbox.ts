@@ -59,6 +59,13 @@ type CommandOpts = {
   timeout?: number;
   deadlineEpochMs?: number;
   stdin?: string;
+  /**
+   * A read-only probe (marker read, process probe, result read). It spends the
+   * caller's whole remaining window instead of the paid process's kill reserve,
+   * because a probe is short, bounded host-side, and answers exactly the last
+   * seconds a still-running child is most likely to exit in.
+   */
+  probeOnly?: boolean;
 };
 
 type ExecDeadlineSpent = { kind: "deadline-spent"; remainingMs: number } & ExecStreamed;
@@ -143,6 +150,14 @@ export type SandboxObservation = {
   /** Epoch milliseconds, recorded by the launcher inside the container. */
   startedAt: number | null;
   exitCode: number | null;
+  /**
+   * The per-launch nonce this evidence carries, or `null` when no launcher
+   * recorded one. It is minted by the caller BEFORE the paid exec and written
+   * into the evidence by the launcher itself, so a directory left by an earlier
+   * launch can only carry ITS nonce — which is how a consumer refuses stale
+   * evidence whose PID, start and exit still look internally consistent.
+   */
+  launchNonce: string | null;
   stdoutTail: string | null;
   stderrTail: string | null;
   /**
@@ -162,6 +177,13 @@ export type ExecObserve = {
   attemptId: string;
   /** Exact secret values removed before any line reaches a log (SEC-01). */
   redact: readonly string[];
+  /**
+   * The nonce of THIS launch, written into the attempt's evidence by the
+   * launcher before the child starts. A consumer that recovers from this
+   * evidence must require the observation to return exactly this value: absent
+   * or foreign evidence belongs to another launch.
+   */
+  launchNonce?: string;
 };
 
 /**
@@ -568,13 +590,34 @@ export const EXEC_DEADLINE_WRAPPER = [
  * The same clock, for a paid command that must leave process evidence behind.
  * `$1` deadline seconds, `$2` grace ms, `$3` evidence directory, `$4` the
  * launcher script, `$5` the persisted-log byte bound, `$6` the result-document
- * cap, `$7` the command — the command stays LAST so the argv keeps the sink
- * where every probe expects it.
+ * cap, `$7` this launch's nonce, `$8` the command — the command stays LAST so
+ * the argv keeps the sink where every probe expects it.
  */
 export const EXEC_DEADLINE_EVIDENCE_WRAPPER = [
-  "deadline_s=$1; grace_ms=$2; dir=$3; launch=$4; max=$5; cap=$6; cmd=$7",
+  "deadline_s=$1; grace_ms=$2; dir=$3; launch=$4; max=$5; cap=$6; nonce=$7; cmd=$8",
   ...EXEC_DEADLINE_CLOCK,
-  'exec timeout --kill-after=$grace_s "$((remaining - grace_s))" /bin/sh -c "$launch" mstar-evidence "$dir" "$cmd" "$max" "$cap"',
+  'exec timeout --kill-after=$grace_s "$((remaining - grace_s))" /bin/sh -c "$launch" mstar-evidence "$dir" "$cmd" "$max" "$cap" "$nonce"',
+].join("; ");
+
+/**
+ * The minimal in-container window a probe-only exec needs to start, run and be
+ * killed: the marker read and the process probe answer in milliseconds, so the
+ * paid process's whole 5 s kill reserve would refuse them for no benefit.
+ */
+export const PROBE_MIN_WINDOW_MS = 1_000;
+
+/**
+ * The same clock for a PROBE-ONLY command: no kill reserve is subtracted, so
+ * the read may spend the caller's whole remaining window and still answer in
+ * the last seconds before the deadline. `timeout` kills it one second past the
+ * deadline and the host-side await bounds it too; the same refusal sentinel
+ * marks a window too short to start in.
+ */
+export const EXEC_PROBE_DEADLINE_WRAPPER = [
+  "deadline_s=$1; shift 1",
+  "remaining=$((deadline_s - $(date +%s)))",
+  `if [ "$remaining" -le 0 ]; then echo ${EXEC_DEADLINE_REFUSED_SENTINEL} >&2; exit 125; fi`,
+  'exec timeout --kill-after=1 "$remaining" /bin/sh -lc "$1"',
 ].join("; ");
 
 /** Returned tail bytes a probe carries; a caller needing more reads the marker path. */
@@ -586,13 +629,17 @@ export const PROCESS_LOG_MAX_BYTES = 256 * 1024;
 /**
  * The paid exec's launcher (ADR sandbox-observation). `$1` = evidence
  * directory, `$2` = the command, `$3` = the diagnostic-log bound, `$4` = the
- * result-document cap (`PROCESS_RESULT_MAX_BYTES`, `./gitops`).
+ * result-document cap (`PROCESS_RESULT_MAX_BYTES`, `./gitops`), `$5` = this
+ * launch's nonce.
  *
  * The child's streams reach the caller through `tee -p` — byte-exact, so the
  * paid stdout result envelope is unchanged — while the same bytes reach
  * attempt-scoped evidence next to the PID, the container boot identity, the
- * start time and an atomically published exit code:
+ * start time, the launch nonce and an atomically published exit code:
  *
+ * - `<dir>/launch-nonce`: written AFTER the stale-file clear and BEFORE the
+ *   child starts, so a directory an earlier launch left behind can only ever
+ *   carry that earlier launch's nonce.
  * - `<dir>/stdout`, `<dir>/stderr`: byte-exact DIAGNOSTIC logs, written by a
  *   `bounded` copier that cuts each log to its newest half while the child
  *   runs (and once more at EOF, so a fast exit is bounded too). It copies
@@ -611,7 +658,7 @@ export const PROCESS_LOG_MAX_BYTES = 256 * 1024;
  * Exported so the suite can execute the exact launcher the container runs.
  */
 export const PROCESS_EVIDENCE_WRAPPER = [
-  'dir=$1; cmd=$2; max=$3; cap=$4; half=$((max / 2)); over=$((cap + 1))',
+  'dir=$1; cmd=$2; max=$3; cap=$4; nonce=$5; half=$((max / 2)); over=$((cap + 1))',
   'umask 077',
   'mkdir -p "$dir" || exit 126',
   'boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)',
@@ -619,7 +666,10 @@ export const PROCESS_EVIDENCE_WRAPPER = [
   'ms=$(date +%s%3N 2>/dev/null)',
   'case "$ms" in *[!0-9]*|"") ms=$(($(date +%s) * 1000));; esac',
   'printf %s "$ms" > "$dir/started"',
-  'rm -f "$dir/exit" "$dir/pid" "$dir/stdout" "$dir/stderr" "$dir/result" "$dir/result.overflow" "$dir"/out.fifo "$dir"/err.fifo "$dir"/out.evidence.fifo "$dir"/err.evidence.fifo "$dir"/out.result.fifo',
+  'rm -f "$dir/exit" "$dir/pid" "$dir/launch-nonce" "$dir/stdout" "$dir/stderr" "$dir/result" "$dir/result.overflow" "$dir"/out.fifo "$dir"/err.fifo "$dir"/out.evidence.fifo "$dir"/err.evidence.fifo "$dir"/out.result.fifo',
+  // The launch identity is written BEFORE the child starts: a directory left by
+  // an earlier launch is cleared here and can never answer with this nonce.
+  'if [ -n "$nonce" ]; then printf %s "$nonce" > "$dir/launch-nonce"; fi',
   // A `tee` that cannot tolerate a closed downstream pipe would die on EPIPE,
   // orphan the child's FIFO and kill the paid process. GNU/BSD `-p` keeps
   // writing the remaining sinks; the probe keeps a stricter platform honest.
@@ -666,7 +716,9 @@ export const PROCESS_EVIDENCE_WRAPPER = [
  * The probe body: one read of the same evidence, in the same closed vocabulary.
  * Exit codes name WHY evidence is unusable (4 directory/PID/start, 5 boot
  * identity, 6 a boot that is not the one the evidence was recorded on), so the
- * caller maps them to `unavailable` instead of guessing a state.
+ * caller maps them to `unavailable` instead of guessing a state. The recorded
+ * launch nonce rides the answer unchanged (or is absent): the caller owns the
+ * comparison, because only it knows which launch it is asking about.
  *
  * Exported so the suite can execute the exact probe the container runs.
  */
@@ -679,6 +731,7 @@ export const PROCESS_PROBE_WRAPPER = [
   'pid=$(cat "$dir/pid" 2>/dev/null) || exit 4',
   'started=$(cat "$dir/started" 2>/dev/null) || exit 4',
   `printf 'boot=%s\\npid=%s\\nstarted=%s\\n' "$boot" "$pid" "$started"`,
+  'if [ -s "$dir/launch-nonce" ]; then printf "nonce=%s\\n" "$(cat "$dir/launch-nonce")"; fi',
   `if [ -f "$dir/exit" ]; then printf 'exit=%s\\n' "$(cat "$dir/exit")"; elif kill -0 "$pid" 2>/dev/null; then printf 'state=running\\n'; else printf 'state=lost\\n'; fi`,
   `if [ -f "$dir/stdout" ]; then printf 'out=%s\\n' "$(tail -c "$max" "$dir/stdout" | base64 | tr -d '\\n')"; fi`,
   `if [ -f "$dir/stderr" ]; then printf 'err=%s\\n' "$(tail -c "$max" "$dir/stderr" | base64 | tr -d '\\n')"; fi`,
@@ -697,6 +750,7 @@ type ProbedProcess = {
   bootId: string;
   pid: number;
   startedAt: number;
+  launchNonce: string | null;
   exitCode: number | null;
   state: "running" | "lost" | null;
   stdout: string | null;
@@ -741,6 +795,7 @@ function parseProbe(stdout: string): ProbedProcess | null {
     bootId,
     pid,
     startedAt,
+    launchNonce: fields.get("nonce") ?? null,
     exitCode,
     state: rawState ?? null,
     stdout: decodeProbedTail(fields.get("out")),
@@ -758,6 +813,7 @@ const UNAVAILABLE_OBSERVATION: SandboxObservation = Object.freeze({
   bootId: null,
   startedAt: null,
   exitCode: null,
+  launchNonce: null,
   stdoutTail: null,
   stderrTail: null,
   complete: false,
@@ -962,13 +1018,15 @@ export class SandboxV1 extends DurableObject {
       if (!container.running) return { kind: "not-running" };
       const deadlineEpochMs =
         opts?.deadlineEpochMs ?? Date.now() + normalizedTimeoutMs(opts?.timeout);
-      if (deadlineEpochMs - Date.now() <= KILL_GRACE_MS) {
+      // A probe may spend the whole window; the paid exec keeps its kill reserve.
+      const reserveMs = opts?.probeOnly === true ? PROBE_MIN_WINDOW_MS : KILL_GRACE_MS;
+      if (deadlineEpochMs - Date.now() <= reserveMs) {
         return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
       }
       const proof = await this.readMarker(container, deadlineEpochMs);
       if (proof.kind === "unreadable") return { kind: "marker-unreadable" };
       if (proof.kind !== "bytes" || proof.text !== marker) return { kind: "marker-mismatch" };
-      if (deadlineEpochMs - Date.now() <= KILL_GRACE_MS) {
+      if (deadlineEpochMs - Date.now() <= reserveMs) {
         return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
       }
       const openedAtMs = Date.now();
@@ -996,6 +1054,11 @@ export class SandboxV1 extends DurableObject {
    * container, no matching marker, no directory, an unreadable boot identity
    * or a boot that is not the one the evidence was recorded on (a reused PID
    * never inherits an old attempt).
+   *
+   * The probe is PROBE-ONLY: it keeps the caller's full remaining window
+   * instead of the paid process's kill reserve, so a child that is still
+   * running four seconds before the deadline is still observed (and its exit
+   * still collected) rather than declared unknown five seconds early.
    */
   async observeProcess(
     marker: string,
@@ -1012,10 +1075,10 @@ export class SandboxV1 extends DurableObject {
       }
       if (!container.running) return UNAVAILABLE_OBSERVATION;
       const deadlineEpochMs = opts.deadlineEpochMs;
-      if (!(deadlineEpochMs - Date.now() > KILL_GRACE_MS)) return UNAVAILABLE_OBSERVATION;
+      if (!(deadlineEpochMs - Date.now() > PROBE_MIN_WINDOW_MS)) return UNAVAILABLE_OBSERVATION;
       const proof = await this.readMarker(container, deadlineEpochMs);
       if (proof.kind !== "bytes" || proof.text !== marker) return UNAVAILABLE_OBSERVATION;
-      if (!(deadlineEpochMs - Date.now() > KILL_GRACE_MS)) return UNAVAILABLE_OBSERVATION;
+      if (!(deadlineEpochMs - Date.now() > PROBE_MIN_WINDOW_MS)) return UNAVAILABLE_OBSERVATION;
       // Redaction must see a WHOLE secret, so the probe reads the 4 KiB tail
       // plus an overlap of the longest caller-supplied value (raw or escaped),
       // clamped to the per-env-value bound a credential actually travels in,
@@ -1033,7 +1096,7 @@ export class SandboxV1 extends DurableObject {
           this.execCommand(
             container,
             processProbeCommand(processEvidenceDir(attemptId), PROCESS_TAIL_MAX_BYTES + overlap),
-            { deadlineEpochMs },
+            { deadlineEpochMs, probeOnly: true },
           ),
           deadlineEpochMs,
         );
@@ -1054,6 +1117,7 @@ export class SandboxV1 extends DurableObject {
         bootId: probed.bootId,
         startedAt: probed.startedAt,
         exitCode: probed.exitCode,
+        launchNonce: probed.launchNonce,
         stdoutTail: probed.stdout === null ? null : redactTail(probed.stdout),
         stderrTail: probed.stderr === null ? null : redactTail(probed.stderr),
         complete: state === "exited",
@@ -1096,7 +1160,7 @@ export class SandboxV1 extends DurableObject {
   ): Promise<{ kind: "bytes"; text: string } | { kind: "absent" } | { kind: "unreadable" }> {
     try {
       const read = await boundedAwait(
-        this.execCommand(container, MARKER_READ_COMMAND, { deadlineEpochMs }),
+        this.execCommand(container, MARKER_READ_COMMAND, { deadlineEpochMs, probeOnly: true }),
         deadlineEpochMs,
       );
       if (read === AWAIT_EXPIRED || "kind" in read) return { kind: "unreadable" };
@@ -1152,7 +1216,11 @@ export class SandboxV1 extends DurableObject {
   ): Promise<{ stdout: string; stderr: string; exitCode: number } | ExecDeadlineSpent | ExecReplyLost> {
     const stdinPayload = prepared === undefined ? this.assertBounds(command, opts) : prepared.stdin;
     const deadlineMs = opts?.deadlineEpochMs;
-    if (deadlineMs !== undefined && deadlineMs - Date.now() <= KILL_GRACE_MS) {
+    const probeOnly = opts?.probeOnly === true;
+    // A probe keeps the whole remaining window; the paid exec keeps its kill
+    // reserve so `timeout --kill-after` can still reap the child.
+    const reserveMs = probeOnly ? PROBE_MIN_WINDOW_MS : KILL_GRACE_MS;
+    if (deadlineMs !== undefined && deadlineMs - Date.now() <= reserveMs) {
       return {
         kind: "deadline-spent",
         remainingMs: deadlineMs - Date.now(),
@@ -1170,29 +1238,32 @@ export class SandboxV1 extends DurableObject {
             "-lc",
             command,
           ]
-        : evidenceDir === null
-          ? [
-              "/bin/sh",
-              "-c",
-              EXEC_DEADLINE_WRAPPER,
-              "mstar-deadline",
-              String(Math.floor(deadlineMs / 1000)),
-              String(KILL_GRACE_MS),
-              command,
-            ]
-          : [
-              "/bin/sh",
-              "-c",
-              EXEC_DEADLINE_EVIDENCE_WRAPPER,
-              "mstar-deadline",
-              String(Math.floor(deadlineMs / 1000)),
-              String(KILL_GRACE_MS),
-              evidenceDir,
-              PROCESS_EVIDENCE_WRAPPER,
-              String(PROCESS_LOG_MAX_BYTES),
-              String(PROCESS_RESULT_MAX_BYTES),
-              command,
-            ];
+        : probeOnly
+          ? ["/bin/sh", "-c", EXEC_PROBE_DEADLINE_WRAPPER, "mstar-probe", String(Math.floor(deadlineMs / 1000)), command]
+          : evidenceDir === null
+            ? [
+                "/bin/sh",
+                "-c",
+                EXEC_DEADLINE_WRAPPER,
+                "mstar-deadline",
+                String(Math.floor(deadlineMs / 1000)),
+                String(KILL_GRACE_MS),
+                command,
+              ]
+            : [
+                "/bin/sh",
+                "-c",
+                EXEC_DEADLINE_EVIDENCE_WRAPPER,
+                "mstar-deadline",
+                String(Math.floor(deadlineMs / 1000)),
+                String(KILL_GRACE_MS),
+                evidenceDir,
+                PROCESS_EVIDENCE_WRAPPER,
+                String(PROCESS_LOG_MAX_BYTES),
+                String(PROCESS_RESULT_MAX_BYTES),
+                observe?.launchNonce ?? "",
+                command,
+              ];
     // `container.exec` itself can stall (readiness, supervisor). With an
     // absolute deadline the call is bounded host-side too, so a wedged platform
     // RPC cannot hold the DO's exclusive gate past the attempt's own instant.
