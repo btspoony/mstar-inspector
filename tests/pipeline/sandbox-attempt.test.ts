@@ -841,7 +841,7 @@ describe("SandboxV1 process observation gate", () => {
     const container = makeContainer(false);
     const sandbox = makeDo(container);
 
-    expect(await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).toEqual({
+    expect(await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).toEqual({
       state: "unavailable",
       pid: null,
       bootId: null,
@@ -860,7 +860,7 @@ describe("SandboxV1 process observation gate", () => {
     const sandbox = makeDo(container);
     container.marker = attemptMarker(ATTEMPT_B);
 
-    expect((await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
+    expect((await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
       "unavailable",
     );
     expect(container.startCalls).toBe(0);
@@ -874,7 +874,7 @@ describe("SandboxV1 process observation gate", () => {
     storage.set("attempt-revoked", true);
     const sandbox = makeDo(container, storage);
 
-    expect((await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
+    expect((await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
       "unavailable",
     );
     expect(container.startCalls).toBe(0);
@@ -888,7 +888,7 @@ describe("SandboxV1 process observation gate", () => {
     container.marker = MARKER_A;
     container.probeExit = 6;
 
-    expect((await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
+    expect((await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
       "unavailable",
     );
     expect(container.startCalls).toBe(0);
@@ -901,7 +901,7 @@ describe("SandboxV1 process observation gate", () => {
     container.marker = MARKER_A;
     container.probeStdout = ["boot=boot-a", "pid=99", "started=1700000000000", "state=running", "out="].join("\n") + "\n";
 
-    expect(await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).toEqual({
+    expect(await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).toEqual({
       state: "running",
       pid: 99,
       bootId: "boot-a",
@@ -923,7 +923,7 @@ describe("SandboxV1 process observation gate", () => {
     container.marker = MARKER_A;
 
     expect(
-      (await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: Date.now() - 1 })).state,
+      (await sandbox.observeProcess(MARKER_A, ATTEMPT_A, { deadlineEpochMs: Date.now() - 1 })).state,
     ).toBe("unavailable");
     expect(container.markerReads).toBe(0);
     expect(container.ran).toEqual([]);

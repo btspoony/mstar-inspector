@@ -479,14 +479,14 @@ export type ReviewSandbox = {
   ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   runMarked(marker: string, command: ShellCommand, opts?: CommandOpts, observe?: ExecObserve): Promise<MarkedRun>;
   /**
-   * Read-only probe of this attempt's paid process. Optional like `revoke`:
-   * a double or a proxy that cannot observe says so by omitting it, and a
-   * caller treats the absence as `unavailable` — never as "stopped".
+   * Read-only probe of this attempt's paid process. Every implementation and
+   * proxy MUST answer it: a consumer holding the normal wrapped sandbox has to
+   * be able to observe the attempt it just lost the reply from.
    */
-  observeProcess?(
+  observeProcess(
     marker: string,
     attemptId: string,
-    opts: { deadlineEpochMs: number },
+    opts: { deadlineEpochMs: number; redact?: readonly string[] },
   ): Promise<SandboxObservation>;
   destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome>;
   destroy(): Promise<void>;
@@ -566,13 +566,14 @@ export const EXEC_DEADLINE_WRAPPER = [
 /**
  * The same clock, for a paid command that must leave process evidence behind.
  * `$1` deadline seconds, `$2` grace ms, `$3` evidence directory, `$4` the
- * launcher script, `$5` the persisted-log byte bound, `$6` the command — the
- * command stays LAST so the argv keeps the sink where every probe expects it.
+ * launcher script, `$5` the persisted-log byte bound, `$6` the result-document
+ * cap, `$7` the command — the command stays LAST so the argv keeps the sink
+ * where every probe expects it.
  */
 export const EXEC_DEADLINE_EVIDENCE_WRAPPER = [
-  "deadline_s=$1; grace_ms=$2; dir=$3; launch=$4; max=$5; cmd=$6",
+  "deadline_s=$1; grace_ms=$2; dir=$3; launch=$4; max=$5; cap=$6; cmd=$7",
   ...EXEC_DEADLINE_CLOCK,
-  'exec timeout --kill-after=$grace_s "$((remaining - grace_s))" /bin/sh -c "$launch" mstar-evidence "$dir" "$cmd" "$max"',
+  'exec timeout --kill-after=$grace_s "$((remaining - grace_s))" /bin/sh -c "$launch" mstar-evidence "$dir" "$cmd" "$max" "$cap"',
 ].join("; ");
 
 /** Attempt-scoped process evidence root; one directory per attempt, never shared. */
@@ -581,28 +582,48 @@ const PROCESS_DIR_ROOT = "/tmp/mstar-process";
 /** Returned tail bytes a probe carries; a caller needing more reads the marker path. */
 export const PROCESS_TAIL_MAX_BYTES = 4 * 1024;
 
-/** Persisted-log bound: the trim loop rewrites a log down to half when it outgrows this. */
+/** Persisted diagnostic-log bound; the writer rewrites a log to half when it outgrows this. */
 export const PROCESS_LOG_MAX_BYTES = 256 * 1024;
 
 /**
+ * Hard cap on the persisted `<dir>/result` document — the child's COMPLETE
+ * stdout, the artefact a recovery reads instead of a diagnostic tail. The
+ * largest legal review envelope is ~130 KiB (50 findings at the schema's
+ * per-finding budgets), so this matches the platform's 1 MiB non-stream limit
+ * with ~8x headroom. A stream past it is not a legal envelope: the launcher
+ * leaves `<dir>/result.overflow` instead of a truncated document, because a
+ * cut envelope could parse as a smaller but "successful" review.
+ */
+export const PROCESS_RESULT_MAX_BYTES = 1_048_576;
+
+/**
  * The paid exec's launcher (ADR sandbox-observation). `$1` = evidence
- * directory, `$2` = the command, `$3` = the persisted-log bound.
+ * directory, `$2` = the command, `$3` = the diagnostic-log bound, `$4` = the
+ * result-document cap.
  *
- * The child's streams reach the caller through `tee` — byte-exact, so the paid
- * stdout result envelope is unchanged — while the same bytes land in
- * attempt-scoped logs next to the PID, the container boot identity, the start
- * time and an atomically published exit code. The child keeps the caller's
- * stdin (credential transport) because it runs in the FOREGROUND: a
- * backgrounded child would be handed /dev/null by a POSIX shell.
+ * The child's streams reach the caller through `tee -p` — byte-exact, so the
+ * paid stdout result envelope is unchanged — while the same bytes reach
+ * attempt-scoped evidence next to the PID, the container boot identity, the
+ * start time and an atomically published exit code:
  *
- * `shortcut:` the trim loop rewrites a log in place between appends, so bytes
- * written inside its window are lost from the persisted tail; upgrade to a
- * rotating writer if the persisted tail ever becomes forensically load-bearing.
+ * - `<dir>/stdout`, `<dir>/stderr`: bounded DIAGNOSTIC logs, written by a
+ *   `bounded` copier that cuts each log to its newest half while the child
+ *   runs (and once more at EOF, so a fast exit is bounded too).
+ * - `<dir>/result`: the COMPLETE stdout document (byte-exact, capped). If it
+ *   would exceed the cap, `<dir>/result.overflow` is published instead and no
+ *   `result` exists — never a silently truncated document.
+ *
+ * `tee -p` is what decouples evidence from the caller: when the downstream
+ * reader disappears, EPIPE on that pipe is tolerated and both evidence sinks
+ * keep receiving the child's output, so the paid child is never killed by a
+ * lost reply (the failure this protocol exists to survive). The child keeps
+ * the caller's stdin (credential transport) because it runs in the FOREGROUND:
+ * a backgrounded child would be handed /dev/null by a POSIX shell.
  *
  * Exported so the suite can execute the exact launcher the container runs.
  */
 export const PROCESS_EVIDENCE_WRAPPER = [
-  'dir=$1; cmd=$2; max=$3; interval=${4:-2}; half=$((max / 2))',
+  'dir=$1; cmd=$2; max=$3; cap=$4; half=$((max / 2)); over=$((cap + 1))',
   'umask 077',
   'mkdir -p "$dir" || exit 126',
   'boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)',
@@ -610,17 +631,48 @@ export const PROCESS_EVIDENCE_WRAPPER = [
   'ms=$(date +%s%3N 2>/dev/null)',
   'case "$ms" in *[!0-9]*|"") ms=$(($(date +%s) * 1000));; esac',
   'printf %s "$ms" > "$dir/started"',
-  'rm -f "$dir/exit" "$dir/pid" "$dir/out.fifo" "$dir/err.fifo"',
-  ': > "$dir/stdout"; : > "$dir/stderr"',
-  'mkfifo "$dir/out.fifo" "$dir/err.fifo" || exit 126',
-  'tee -a "$dir/stdout" < "$dir/out.fifo" &',
+  'rm -f "$dir/exit" "$dir/pid" "$dir/stdout" "$dir/stderr" "$dir/result" "$dir/result.overflow" "$dir"/out.fifo "$dir"/err.fifo "$dir"/out.evidence.fifo "$dir"/err.evidence.fifo "$dir"/out.result.fifo',
+  // A `tee` that cannot tolerate a closed downstream pipe would die on EPIPE,
+  // orphan the child's FIFO and kill the paid process. GNU/BSD `-p` keeps
+  // writing the remaining sinks; the probe keeps a stricter platform honest.
+  'tee_p=-p',
+  'tee $tee_p /dev/null </dev/null >/dev/null 2>&1 || tee_p=',
+  'mkfifo "$dir/out.fifo" "$dir/err.fifo" "$dir/out.evidence.fifo" "$dir/err.evidence.fifo" "$dir/out.result.fifo" || exit 126',
+  // The ONLY writer of one diagnostic log: it appends and cuts in the same
+  // synchronous step, so no window can lose bytes and a fast exit still bounds.
+  // The running counter is a character count; the exact `wc -c` check fires at
+  // the bound, so a multi-byte log may overshoot by the UTF-8 factor until that
+  // check and the EOF cut.
+  'bounded() {',
+  '  f=$1; lim=$2; half=$((lim / 2)); size=0',
+  '  : > "$f"',
+  '  while IFS= read -r line || [ -n "$line" ]; do',
+  '    if [ "${#line}" -gt "$lim" ]; then line=$(printf %s "$line" | tail -c "$lim"); fi',
+  "    printf '%s\\n' \"$line\" >> \"$f\"",
+  '    size=$((size + ${#line} + 1))',
+  '    if [ "$size" -ge "$lim" ]; then',
+  '      n=$(wc -c < "$f" 2>/dev/null) || { size=0; continue; }',
+  '      if [ "$n" -gt "$lim" ]; then tail -c "$half" "$f" > "$f.part" && mv "$f.part" "$f"; size=$half; else size=$n; fi',
+  '    fi',
+  '  done',
+  '  n=$(wc -c < "$f" 2>/dev/null) || return 0',
+  '  if [ "$n" -gt "$lim" ]; then tail -c "$half" "$f" > "$f.part" && mv "$f.part" "$f"; fi',
+  '}',
+  'head -c "$over" < "$dir/out.result.fifo" > "$dir/result.part" &',
+  'res_head=$!',
+  'bounded "$dir/stdout" "$max" < "$dir/out.evidence.fifo" >/dev/null &',
+  'out_copy=$!',
+  'bounded "$dir/stderr" "$max" < "$dir/err.evidence.fifo" >/dev/null &',
+  'err_copy=$!',
+  'tee $tee_p "$dir/out.evidence.fifo" "$dir/out.result.fifo" < "$dir/out.fifo" &',
   'out_tee=$!',
-  'tee -a "$dir/stderr" >&2 < "$dir/err.fifo" &',
+  'tee $tee_p "$dir/err.evidence.fifo" >&2 < "$dir/err.fifo" &',
   'err_tee=$!',
-  '( while :; do sleep "$interval"; alive=$(cat "$dir/pid" 2>/dev/null); if [ -z "$alive" ] || ! kill -0 "$alive" 2>/dev/null; then exit 0; fi; for f in "$dir/stdout" "$dir/stderr"; do n=$(wc -c < "$f" 2>/dev/null) || continue; if [ "$n" -gt "$max" ]; then tail -c "$half" "$f" > "$f.trim" && cat "$f.trim" > "$f" && rm -f "$f.trim"; fi; done; done ) >/dev/null 2>&1 &',
   `/bin/sh -c 'd=$2; printf %s $$ > "$d/pid.part" && mv "$d/pid.part" "$d/pid"; exec /bin/sh -lc "$1"' mstar-child "$cmd" "$dir" > "$dir/out.fifo" 2> "$dir/err.fifo"`,
   'code=$?',
-  'wait "$out_tee" "$err_tee"',
+  'wait "$out_tee" "$err_tee" "$out_copy" "$err_copy" "$res_head"',
+  'rs=$(wc -c < "$dir/result.part" | tr -d " ")',
+  'if [ "$rs" -gt "$cap" ]; then rm -f "$dir/result.part"; printf %s "$rs" > "$dir/result.overflow"; else mv "$dir/result.part" "$dir/result"; fi',
   'printf %s "$code" > "$dir/exit.part" && mv "$dir/exit.part" "$dir/exit"',
   'exit "$code"',
 ].join("\n");
@@ -771,6 +823,22 @@ function tailByBytes(text: string, maxBytes: number): string {
   const bytes = utf8Encoder.encode(text);
   if (bytes.byteLength <= maxBytes) return text;
   return utf8.decode(bytes.slice(bytes.byteLength - maxBytes)).replace(/^\uFFFD+/, "");
+}
+
+/**
+ * Every exact secret plus its JSON-escaped form: a prefixed or
+ * writer-truncated diagnostic may carry either, and we cannot know which parse
+ * boundary it crossed.
+ */
+function exactSecretForms(values: readonly string[]): string[] {
+  const forms: string[] = [];
+  for (const value of values) {
+    if (value === "") continue;
+    forms.push(value);
+    const escaped = JSON.stringify(value).slice(1, -1);
+    if (escaped !== "" && escaped !== value) forms.push(escaped);
+  }
+  return forms;
 }
 
 async function writeExecStdin(stream: WritableStream | null, payload: Uint8Array): Promise<void> {
@@ -953,7 +1021,7 @@ export class SandboxV1 extends DurableObject {
   async observeProcess(
     marker: string,
     attemptId: string,
-    opts: { deadlineEpochMs: number },
+    opts: { deadlineEpochMs: number; redact?: readonly string[] },
   ): Promise<SandboxObservation> {
     return this.exclusive(async () => {
       if (this.revoked) return UNAVAILABLE_OBSERVATION;
@@ -984,16 +1052,19 @@ export class SandboxV1 extends DurableObject {
       if (probed === null) return UNAVAILABLE_OBSERVATION;
       const state: SandboxProcessState =
         probed.exitCode !== null ? "exited" : probed.state === "running" ? "running" : "lost";
+      // Exact secrets FIRST (the caller's own credential values carry no
+      // recognisable shape), then the canonical shape pass.
+      const exactValues = exactSecretForms(opts.redact ?? []);
+      const redactTail = (text: string): string =>
+        tailByBytes(redactSecrets(redactExactSecrets(text, exactValues)), PROCESS_TAIL_MAX_BYTES);
       return {
         state,
         pid: probed.pid,
         bootId: probed.bootId,
         startedAt: probed.startedAt,
         exitCode: probed.exitCode,
-        stdoutTail:
-          probed.stdout === null ? null : tailByBytes(redactSecrets(probed.stdout), PROCESS_TAIL_MAX_BYTES),
-        stderrTail:
-          probed.stderr === null ? null : tailByBytes(redactSecrets(probed.stderr), PROCESS_TAIL_MAX_BYTES),
+        stdoutTail: probed.stdout === null ? null : redactTail(probed.stdout),
+        stderrTail: probed.stderr === null ? null : redactTail(probed.stderr),
         complete: state === "exited",
       };
     });
@@ -1128,6 +1199,7 @@ export class SandboxV1 extends DurableObject {
               evidenceDir,
               PROCESS_EVIDENCE_WRAPPER,
               String(PROCESS_LOG_MAX_BYTES),
+              String(PROCESS_RESULT_MAX_BYTES),
               command,
             ];
     // `container.exec` itself can stall (readiness, supervisor). With an
@@ -1248,13 +1320,7 @@ export class SandboxV1 extends DurableObject {
     // Both the raw and the JSON-escaped form of every exact secret: a prefixed
     // or writer-truncated diagnostic may carry either, and we cannot know which
     // parse boundary it crossed.
-    const exactValues: string[] = [];
-    for (const value of observe.redact) {
-      if (value === "") continue;
-      exactValues.push(value);
-      const escaped = JSON.stringify(value).slice(1, -1);
-      if (escaped !== "" && escaped !== value) exactValues.push(escaped);
-    }
+    const exactValues = exactSecretForms(observe.redact);
 
     // The paid exec's evidence is maintained as bytes arrive (never awaited
     // inside the readers): byte counts, the redacted stdout tail, milestones,

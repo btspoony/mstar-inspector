@@ -222,6 +222,7 @@ function clockSpendingSandbox(needle: string, spentMs: number, clock: { now: num
       provision: h.fakeSandbox.provision,
       runMarked: h.fakeSandbox.runMarked,
       destroyMarked: h.fakeSandbox.destroyMarked,
+      observeProcess: h.fakeSandbox.observeProcess,
     }),
   };
 }
@@ -1970,6 +1971,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       await consumer(h.makeBatch(makePayload()));
@@ -2016,6 +2018,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2057,6 +2060,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2101,6 +2105,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2163,6 +2168,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2192,6 +2198,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       const realStringify = JSON.stringify;
@@ -2257,6 +2264,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2338,6 +2346,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       await expect(consumer(h.makeBatch(makePayload()))).resolves.toBeUndefined();
@@ -2381,6 +2390,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       await expect(consumer(h.makeBatch(makePayload()))).resolves.toBeUndefined();
@@ -6792,6 +6802,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
         provision: h.fakeSandbox.provision,
         runMarked: h.fakeSandbox.runMarked,
         destroyMarked: h.fakeSandbox.destroyMarked,
+        observeProcess: h.fakeSandbox.observeProcess,
       }),
       createAppCommenter: () => commenterWithChecks(adapter),
     });

@@ -492,6 +492,7 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
     },
 
     destroyMarked: (marker, retention) => handle.destroyMarked(marker, retention),
+    observeProcess: (marker, attemptId, opts) => handle.observeProcess(marker, attemptId, opts),
     destroy: () => handle.destroy(),
     ...(handle.revoke === undefined ? {} : { revoke: () => handle.revoke!() }),
   };

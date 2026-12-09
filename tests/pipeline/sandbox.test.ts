@@ -160,10 +160,10 @@ const {
   SandboxV1,
   getSandbox,
   EXEC_DEADLINE_WRAPPER,
-  EXEC_DEADLINE_EVIDENCE_WRAPPER,
   PROCESS_EVIDENCE_WRAPPER,
   PROCESS_LOG_MAX_BYTES,
   PROCESS_PROBE_WRAPPER,
+  PROCESS_RESULT_MAX_BYTES,
   PROCESS_TAIL_MAX_BYTES,
   EXEC_DEADLINE_REFUSED_SENTINEL,
   DEFAULT_EXEC_TIMEOUT_MS,
@@ -179,6 +179,21 @@ import type { ResultSummary, ReviewSandbox } from "../../src/pipeline/sandbox";
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 const MARKER = "mstar.review-attempt/v1:abc\n";
+
+/**
+ * The observation double a `ReviewSandbox` literal answers: this slot has no
+ * process evidence. Observation behaviour is asserted against the real DO.
+ */
+const NO_OBSERVATION: ReviewSandbox["observeProcess"] = async () => ({
+  state: "unavailable",
+  pid: null,
+  bootId: null,
+  startedAt: null,
+  exitCode: null,
+  stdoutTail: null,
+  stderrTail: null,
+  complete: false,
+});
 
 /** Default: a slot that is already running — `runCommand` never starts one. */
 function makeDo(running = true): { sandbox: ReviewSandbox; container: FakeContainer } {
@@ -913,6 +928,7 @@ describe("getSandbox", () => {
       runCommand: async () => ({ stdout: "out", stderr: "", exitCode: 0 }),
       runMarked: async () => ({ kind: "ran", stdout: "out", stderr: "", exitCode: 0 }),
       destroyMarked: async () => "destroyed",
+      observeProcess: NO_OBSERVATION,
       destroy: async () => {},
     };
     const binding = { getByName(name: string): ReviewSandbox { names.push(name); return stub; } };
@@ -2745,6 +2761,7 @@ describe("SandboxV1 paid exec observer", () => {
           runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
           runMarked: async () => read,
           destroyMarked: async () => "destroyed",
+          observeProcess: NO_OBSERVATION,
           destroy: async () => {},
         },
         {
@@ -2812,6 +2829,7 @@ describe("SandboxV1 paid exec observer", () => {
           runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
           runMarked: async () => read,
           destroyMarked: async () => "destroyed",
+          observeProcess: NO_OBSERVATION,
           destroy: async () => {},
         },
         {
@@ -3236,9 +3254,17 @@ describe("SandboxV1 process observation", () => {
     });
   }
 
-  async function observe(deadlineEpochMs = Date.now() + 60_000) {
+  async function observe(opts: { deadlineEpochMs?: number; redact?: readonly string[] } = {}) {
     const { sandbox, container } = makeDo(true);
-    return { sandbox, container, observe: () => sandbox.observeProcess!(ATTEMPT_MARKER, "att-1", { deadlineEpochMs }) };
+    return {
+      sandbox,
+      container,
+      observe: () =>
+        sandbox.observeProcess(ATTEMPT_MARKER, "att-1", {
+          deadlineEpochMs: opts.deadlineEpochMs ?? Date.now() + 60_000,
+          ...(opts.redact === undefined ? {} : { redact: opts.redact }),
+        }),
+    };
   }
 
   test("a live process on the recorded boot is running and never starts a container", async () => {
@@ -3354,10 +3380,25 @@ describe("SandboxV1 process observation", () => {
     expect(observed.stderrTail).toBe("token [REDACTED]\n");
   });
 
+  test("an unshaped exact credential never survives in a returned tail", async () => {
+    reset();
+    markerBytes = ATTEMPT_MARKER;
+    const credential = "providerkey9a1fbc";
+    const { container, observe: run } = await observe({ redact: [credential] });
+    installProbe(container, () => ({
+      stdout: `boot=boot-a\npid=4242\nstarted=1700000000005\nstate=running\nout=${b64("")}\nerr=${b64(`token ${credential} rejected\n`)}\n`,
+      exitCode: 0,
+    }));
+
+    const observed = await run();
+    expect(observed.stderrTail).not.toContain(credential);
+    expect(observed.stderrTail).toBe("token [REDACTED] rejected\n");
+  });
+
   test("a spent deadline reads nothing at all: observation gets no budget of its own", async () => {
     reset();
     markerBytes = ATTEMPT_MARKER;
-    const { observe: run } = await observe(Date.now() - 1);
+    const { observe: run } = await observe({ deadlineEpochMs: Date.now() - 1 });
 
     expect((await run()).state).toBe("unavailable");
     expect(execCalls).toEqual([]);
@@ -3367,7 +3408,7 @@ describe("SandboxV1 process observation", () => {
     reset();
     markerBytes = ATTEMPT_MARKER;
     const stopped = makeDo(false);
-    expect((await stopped.sandbox.observeProcess!(ATTEMPT_MARKER, "att-1", { deadlineEpochMs: Date.now() + 60_000 })).state).toBe(
+    expect((await stopped.sandbox.observeProcess(ATTEMPT_MARKER, "att-1", { deadlineEpochMs: Date.now() + 60_000 })).state).toBe(
       "unavailable",
     );
     expect(startCalls).toEqual([]);
@@ -3375,7 +3416,7 @@ describe("SandboxV1 process observation", () => {
 
     markerBytes = "mstar.review-attempt/v1:someone-else\n";
     const live = makeDo(true);
-    expect((await live.sandbox.observeProcess!(ATTEMPT_MARKER, "att-1", { deadlineEpochMs: Date.now() + 60_000 })).state).toBe(
+    expect((await live.sandbox.observeProcess(ATTEMPT_MARKER, "att-1", { deadlineEpochMs: Date.now() + 60_000 })).state).toBe(
       "unavailable",
     );
     expect(startCalls).toEqual([]);
@@ -3385,100 +3426,147 @@ describe("SandboxV1 process observation", () => {
 });
 
 describe("SandboxV1 process evidence launch", () => {
-  test("the paid exec launches through the evidence wrapper with this attempt's own directory", async () => {
-    reset();
-    const { sandbox, container } = makeDo(true);
-    markerBytes = MARKER;
-    container.exec = mock(async (cmd: string[]) => {
-      execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return { stdin: null, output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }) };
-      }
-      return {
-        stdin: null,
-        stdout: new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(encoder.encode('{"schema":"mstar.review/v1"}'));
-            controller.close();
-          },
-        }),
-        stderr: new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.close();
-          },
-        }),
-        exitCode: Promise.resolve(0),
-        output: () => Promise.reject(new Error("the paid exec streams")),
-      };
-    });
+  /** The launcher's argv contract: $1 dir, $2 command, $3 log bound, $4 result cap. */
+  const launcher = (dir: string, command: string, max: number, cap: number): string[] => [
+    "/bin/sh",
+    "-c",
+    PROCESS_EVIDENCE_WRAPPER,
+    "mstar-evidence",
+    dir,
+    command,
+    String(max),
+    String(cap),
+  ];
 
-    const read = await sandbox.runMarked(
-      MARKER,
-      shellCommand("bun runner.ts"),
-      { deadlineEpochMs: Date.now() + 60_000 },
-      { attemptId: "att-1", redact: [] },
-    );
-    if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
-    // The stdout result envelope is the child's own bytes, unchanged.
-    expect(read.stdout).toBe('{"schema":"mstar.review/v1"}');
-
-    const paid = execCalls.find((call) => call.cmd.at(-1) === "bun runner.ts")!;
-    expect(paid.cmd[2]).toBe(EXEC_DEADLINE_EVIDENCE_WRAPPER);
-    expect(paid.cmd[6]).toBe("/tmp/mstar-process/att-1");
-    expect(paid.cmd[7]).toBe(PROCESS_EVIDENCE_WRAPPER);
-    expect(paid.cmd[8]).toBe(String(PROCESS_LOG_MAX_BYTES));
-  });
-
-  test("the launcher streams the child's bytes and publishes PID, start, logs and an atomic exit code", () => {
+  test("the launcher streams the child's bytes and publishes PID, start, logs, result and an atomic exit code", () => {
     const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-"));
     try {
-      const result = Bun.spawnSync([
-        "/bin/sh",
-        "-c",
-        PROCESS_EVIDENCE_WRAPPER,
-        "mstar-evidence",
-        dir,
-        "printf 'out-line'; printf 'err-line' >&2; exit 7",
-        String(PROCESS_LOG_MAX_BYTES),
-      ]);
+      const result = Bun.spawnSync(
+        launcher(
+          dir,
+          "printf 'out-line'; printf 'err-line' >&2; exit 7",
+          PROCESS_LOG_MAX_BYTES,
+          PROCESS_RESULT_MAX_BYTES,
+        ),
+      );
 
       // Byte-exact pass-through: the paid result envelope rides stdout.
       expect(result.exitCode).toBe(7);
       expect(result.stdout.toString()).toBe("out-line");
       expect(result.stderr.toString()).toBe("err-line");
 
-      expect(readFileSync(join(dir, "stdout"), "utf8")).toBe("out-line");
-      expect(readFileSync(join(dir, "stderr"), "utf8")).toBe("err-line");
+      // The diagnostic logs are line-oriented; the result document is not.
+      expect(readFileSync(join(dir, "stdout"), "utf8")).toBe("out-line\n");
+      expect(readFileSync(join(dir, "stderr"), "utf8")).toBe("err-line\n");
+      expect(readFileSync(join(dir, "result"), "utf8")).toBe("out-line");
       expect(readFileSync(join(dir, "exit"), "utf8")).toBe("7");
       expect(Number(readFileSync(join(dir, "pid"), "utf8"))).toBeGreaterThan(0);
       expect(Number(readFileSync(join(dir, "started"), "utf8"))).toBeGreaterThan(0);
       // Every published fact is renamed into place; no partial file remains.
-      expect(readdirSync(dir).filter((name) => name.endsWith(".part") || name.endsWith(".trim"))).toEqual([]);
+      expect(readdirSync(dir).filter((name) => name.endsWith(".part"))).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("the persisted logs are trimmed to their bound while the full stream reaches the caller", () => {
-    const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-bound-"));
+  test("a fast burst leaves a bounded log while the caller and the result document get every byte", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-burst-"));
     try {
-      const result = Bun.spawnSync([
-        "/bin/sh",
-        "-c",
-        PROCESS_EVIDENCE_WRAPPER,
-        "mstar-evidence",
-        dir,
-        "i=0; while [ $i -lt 200 ]; do printf 'line-%03d-xxxxxxxx\\n' \"$i\"; i=$((i+1)); done; printf END; sleep 0.6",
-        "1024",
-        "0.1",
-      ]);
+      // No sleeps: the child outruns any periodic sweep, so the bound must be
+      // enforced BY the writer, not after it.
+      const result = Bun.spawnSync(
+        launcher(
+          dir,
+          "i=0; while [ $i -lt 2000 ]; do printf 'row-%04d-xxxxxxxx\\n' \"$i\"; i=$((i+1)); done; printf END",
+          1024,
+          PROCESS_RESULT_MAX_BYTES,
+        ),
+      );
 
-      // Backpressure is untouched: every byte still reached the caller.
-      expect(result.stdout.toString()).toContain("line-000-xxxxxxxx");
+      expect(result.stdout.toString().startsWith("row-0000-xxxxxxxx\n")).toBe(true);
+      expect(result.stdout.toString().endsWith("END")).toBe(true);
+
+      const log = readFileSync(join(dir, "stdout"), "utf8");
+      expect(Buffer.byteLength(log, "utf8")).toBeLessThanOrEqual(1024);
+      // The NEWEST bytes survive the bound; the oldest are what got cut.
+      expect(log.endsWith("END\n")).toBe(true);
+
+      const document = readFileSync(join(dir, "result"));
+      expect(document.length).toBe(Buffer.byteLength(result.stdout.toString(), "utf8"));
+      expect(document.toString("utf8").endsWith("END")).toBe(true);
+      expect(readFileSync(join(dir, "exit"), "utf8")).toBe("0");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("sustained output stays bounded across many writes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-sustained-"));
+    try {
+      const result = Bun.spawnSync(
+        launcher(
+          dir,
+          "i=0; while [ $i -lt 120 ]; do printf 'tick-%03d-yyyyyyyy\\n' \"$i\"; i=$((i+1)); sleep 0.01; done; printf END",
+          1024,
+          PROCESS_RESULT_MAX_BYTES,
+        ),
+      );
+
       expect(result.stdout.toString().endsWith("END")).toBe(true);
       const log = readFileSync(join(dir, "stdout"), "utf8");
       expect(Buffer.byteLength(log, "utf8")).toBeLessThanOrEqual(1024);
-      expect(log.endsWith("END")).toBe(true);
+      expect(log.endsWith("END\n")).toBe(true);
+      expect(readFileSync(join(dir, "result"), "utf8").endsWith("END")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a lost downstream reader cannot kill the child, and its evidence still lands", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-lost-"));
+    try {
+      const proc = Bun.spawn(
+        launcher(
+          dir,
+          'i=0; while [ $i -lt 20 ]; do echo "line-$i"; i=$((i+1)); sleep 0.05; done; echo DONE',
+          PROCESS_LOG_MAX_BYTES,
+          PROCESS_RESULT_MAX_BYTES,
+        ),
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      // The lost reply: the consumer of the child's output disappears.
+      await proc.stdout.cancel();
+      await proc.stderr.cancel();
+
+      expect(await proc.exited).toBe(0);
+      // The child ran to completion AFTER the disconnect, not a SIGPIPE death.
+      expect(readFileSync(join(dir, "exit"), "utf8")).toBe("0");
+      expect(readFileSync(join(dir, "stdout"), "utf8")).toContain("line-19\n");
+      expect(readFileSync(join(dir, "stdout"), "utf8")).toContain("DONE");
+      expect(readFileSync(join(dir, "result"), "utf8")).toContain("DONE");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a stream past the result cap is marked uncollectible instead of truncated", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-overflow-"));
+    try {
+      const result = Bun.spawnSync(
+        launcher(
+          dir,
+          "i=0; while [ $i -lt 40 ]; do printf xxxxxxxxxx; i=$((i+1)); done; printf END",
+          PROCESS_LOG_MAX_BYTES,
+          100,
+        ),
+      );
+
+      // The caller's stream is still complete and byte-exact.
+      expect(result.stdout.toString().endsWith("END")).toBe(true);
+      // The DOCUMENT is not: no `result`, an explicit overflow fact instead.
+      expect(readdirSync(dir)).not.toContain("result");
+      expect(Number(readFileSync(join(dir, "result.overflow"), "utf8"))).toBe(101);
+      expect(readFileSync(join(dir, "exit"), "utf8")).toBe("0");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

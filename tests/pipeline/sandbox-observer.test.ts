@@ -18,6 +18,43 @@ const MARKER = "mstar.review-attempt/v1:attempt-observer\n";
 // sha256("test"): a real 64-hex worker digest, not a repeated character.
 const RESULT_SHA256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
+describe("observeSandbox", () => {
+  test("the wrapped sandbox exposes observation and forwards it, secrets included", async () => {
+    const seen: Array<{ marker: string; attemptId: string; deadlineEpochMs: number; redact: readonly string[] | undefined }> =
+      [];
+    const observed = observeSandbox(
+      handleOf({
+        observeProcess: async (marker, attemptId, opts) => {
+          seen.push({ marker, attemptId, deadlineEpochMs: opts.deadlineEpochMs, redact: opts.redact });
+          return {
+            state: "exited",
+            pid: 4242,
+            bootId: "boot-a",
+            startedAt: 1_700_000_000_000,
+            exitCode: 0,
+            stdoutTail: "tail",
+            stderrTail: null,
+            complete: true,
+          };
+        },
+      }),
+      { attemptId: "attempt-1", progress: progressOf(["cred-1"]) },
+    );
+
+    expect(await observed.observeProcess(MARKER, "attempt-1", { deadlineEpochMs: 99, redact: ["cred-1"] })).toEqual({
+      state: "exited",
+      pid: 4242,
+      bootId: "boot-a",
+      startedAt: 1_700_000_000_000,
+      exitCode: 0,
+      stdoutTail: "tail",
+      stderrTail: null,
+      complete: true,
+    });
+    expect(seen).toEqual([{ marker: MARKER, attemptId: "attempt-1", deadlineEpochMs: 99, redact: ["cred-1"] }]);
+  });
+});
+
 function progressOf(secretValues: string[] = []): ReviewAttemptProgress {
   return {
     failureStage: "sandbox",
@@ -33,6 +70,16 @@ function handleOf(overrides: Partial<ReviewSandbox> = {}): ReviewSandbox {
     runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
     runMarked: async () => ({ kind: "ran", stdout: "", stderr: "", exitCode: 0 }),
     destroyMarked: async () => "destroyed",
+    observeProcess: async () => ({
+      state: "unavailable",
+      pid: null,
+      bootId: null,
+      startedAt: null,
+      exitCode: null,
+      stdoutTail: null,
+      stderrTail: null,
+      complete: false,
+    }),
     destroy: async () => {},
     ...overrides,
   };

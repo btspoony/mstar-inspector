@@ -11,6 +11,7 @@ import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createAppConfigStore } from "../../src/dashboard/app-config-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { sk, fakePem } from "../helpers/fake-secrets";
+import { OBSERVE_UNAVAILABLE } from "../helpers/consumer-fixtures";
 import type { CommenterEnv, InstallationTokenGrant, ReviewCommenter, TokenInput } from "../../src/pipeline/comment";
 import type { ConsumerLog, ConsumerLogFields, PipelineEnv } from "../../src/pipeline/consumer";
 
@@ -96,6 +97,7 @@ const fakeSandbox = {
     return "destroyed" as const;
   }),
   destroy: mock(async () => {}),
+  observeProcess: OBSERVE_UNAVAILABLE,
 };
 
 import "../helpers/cloudflare-workers-mock";

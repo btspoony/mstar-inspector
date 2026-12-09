@@ -27,6 +27,7 @@ import {
   writeJsonCommand,
 } from "../../src/pipeline/gitops";
 import type { GitOpsCommands } from "../../src/pipeline/gitops";
+import type { ReviewSandbox } from "../../src/pipeline/sandbox";
 import { APPLIED_MODEL_PATH, REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import { RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
 import { REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
@@ -642,6 +643,21 @@ function answerCommand(cmd: string, opts: unknown, state: FakeSandboxState): Exe
 }
 
 /**
+ * The observation double every sandbox double shares: a slot with NO process
+ * evidence. Cases that assert observation behaviour drive the real DO.
+ */
+export const OBSERVE_UNAVAILABLE: ReviewSandbox["observeProcess"] = async () => ({
+  state: "unavailable",
+  pid: null,
+  bootId: null,
+  startedAt: null,
+  exitCode: null,
+  stdoutTail: null,
+  stderrTail: null,
+  complete: false,
+});
+
+/**
  * The marker RPCs over a sandbox's own `runCommand`/`destroy` — the shape an
  * attempt-owned sandbox must answer. A case that needs a refusal sets the
  * state knobs instead of replacing these.
@@ -660,6 +676,7 @@ export function markerGate(sandbox: {
       await sandbox.destroy();
       return "destroyed" as const;
     },
+    observeProcess: OBSERVE_UNAVAILABLE,
   };
 }
 
@@ -703,6 +720,7 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
       state.destroyCalls += 1;
       if (state.destroyError !== undefined) throw state.destroyError;
     }),
+    observeProcess: OBSERVE_UNAVAILABLE,
   };
   return sandbox;
 }

@@ -10,6 +10,7 @@ import { getSandboxImage } from "../../src/contracts/sandbox-images";
 import { MODEL_LIMITS } from "../../src/contracts/provider-model-limits.generated";
 import { PROVIDER_CATALOG } from "../../src/contracts/provider-catalog.generated";
 import { sk, fakePem } from "../helpers/fake-secrets";
+import { OBSERVE_UNAVAILABLE } from "../helpers/consumer-fixtures";
 import { withFrozenClock } from "../helpers/clock";
 import { inlineWorkflowStarter } from "../helpers/workflow-route";
 import type { CommenterEnv, InstallationTokenGrant, ReviewCommenter, TokenInput } from "../../src/pipeline/comment";
@@ -150,6 +151,7 @@ const fakeSandbox = {
     return "destroyed" as const;
   }),
   destroy: mock(async () => {}),
+  observeProcess: OBSERVE_UNAVAILABLE,
 };
 
 import "../helpers/cloudflare-workers-mock";
