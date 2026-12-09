@@ -682,11 +682,17 @@ export const PROCESS_EVIDENCE_WRAPPER = [
   // happen in the same synchronous step — no window can lose bytes and a fast
   // exit is still bounded. The file peaks at its bound plus ONE chunk between
   // a write and its trim, and settles at half the bound.
+  //
+  // `conv=notrunc` is REQUIRED: some dd implementations (uutils coreutils,
+  // shipped by Ubuntu 26.04) truncate a regular-file stdout to the bytes of the
+  // current copy, so the loop's final zero-byte read at EOF would erase the
+  // whole log. POSIX `notrunc` keeps the append-only semantics on GNU, uutils
+  // and BSD dd alike.
   'bounded() {',
   '  f=$1; lim=$2; half=$((lim / 2)); have=0',
   '  : > "$f"',
   '  while :; do',
-  '    dd bs=65536 count=1 2>/dev/null >> "$f"',
+  '    dd bs=65536 count=1 conv=notrunc 2>/dev/null >> "$f"',
   '    n=$(wc -c < "$f" 2>/dev/null) || break',
   '    if [ "$n" -eq "$have" ]; then break; fi',
   '    have=$n',
