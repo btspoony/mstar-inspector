@@ -880,7 +880,29 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
         // A journal that appeared after the CAS owns the outcome: the terminal
         // settlement must not write failure effects over a publication.
-        if ((await attemptPublicationPhase(env, handoff.attemptId)) !== null) {
+        const journalPhase = await attemptPublicationPhase(env, handoff.attemptId);
+        if (journalPhase === "failed") {
+          // Terminal rejection: finish its remaining Check/handoff obligations,
+          // never send again and never stamp a new failure over the journal.
+          const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
+            adoptionToken: { owner: "adoption", untilMs: claimToken },
+          });
+          if (!conclusion.discharge.discharged) {
+            await advanceAdoption(env.DB, {
+              attemptId: handoff.attemptId,
+              dueMs: nowMs + ADOPTION_RETRY_MS,
+              expectedNextAttemptMs: claimToken,
+              nowMs,
+            });
+            continue;
+          }
+          const finalized = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+          if (finalized?.settledMs != null) await cleanupAttempt(deps, ref);
+          continue;
+        }
+        // Any non-failed journal that appeared after the CAS owns the outcome:
+        // a terminal settlement must not write failure effects over a publication.
+        if (journalPhase !== null && journalPhase !== "failed") {
           emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
             lane: "adoption",
             landed: [],
@@ -888,6 +910,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
           });
           continue;
         }
+        if (journalPhase !== null) continue;
         // The frozen clock has run out: the existing failure settlement owns the
         // attempt now. Nothing here extends the deadline or re-enters the paid
         // step.

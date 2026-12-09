@@ -1172,6 +1172,7 @@ export async function runReviewAttemptWorkflow(
   );
   const cleanup: CleanupInput = {};
   let handedOff = false;
+  let settlementOwed = false;
   let prepared: PreparedAttempt | null = null;
   let inPhase: AttemptPhase = "prepare";
   /**
@@ -1370,7 +1371,14 @@ export async function runReviewAttemptWorkflow(
           message: "collection handed the attempt to its current owner",
           code: "review.internal.unclassified",
         }, {
-          fence: settlementFenceOf({ state: "persisted", claimedAtMs: 1, launchedAtMs: 2, persistedAtMs: 3, execution: { run: { stdout: "", stderr: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null }, checkOwedMs: null }),
+          fence: settlementFenceOf(reviewOutcome.state === "persisted" ? {
+            state: "persisted",
+            claimedAtMs: 0,
+            launchedAtMs: 0,
+            persistedAtMs: reviewOutcome.persistedAtMs,
+            execution: { run: { stdout: "", stderr: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null },
+            checkOwedMs: null,
+          } : null),
           errorClass: null,
           discharge: collected.discharge,
         });
@@ -1542,6 +1550,8 @@ export async function runReviewAttemptWorkflow(
         // whose proof/lifecycle/Check effects are still owed, or a conclusion
         // that reached none. Its handoff (`settling_ms`, written above) is the
         // recovery lane's entry, and the owed row names that lane.
+        const handoffOwner = settlement.discharge.discharged ? null : settlement.discharge.owner;
+        if (handoffOwner !== null && settlement.fence.owner !== "operator") settlementOwed = true;
         await recordSettlementUnobserved(deps, ref, "settle-failure", ctx.attempt, settledFailure, {
           fence: settlement.fence,
           errorClass: settlement.errorClass,
@@ -1572,15 +1582,16 @@ export async function runReviewAttemptWorkflow(
       nowMs: Date.now(),
     }).catch(() => false);
     try {
-      await tracedStep<{ cleaned: true }>(
+      await tracedStep<{ cleaned: boolean; skipped: boolean }>(
         deps,
         ref,
         step,
         "cleanup",
         { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
         async () => {
-          if (!handedOff) await cleanupAttempt(deps, ref, cleanup);
-          return { cleaned: true };
+          if (handedOff || settlementOwed) return { cleaned: false, skipped: true };
+          await cleanupAttempt(deps, ref, cleanup);
+          return { cleaned: true, skipped: false };
         },
       );
     } finally {

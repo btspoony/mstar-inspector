@@ -1529,6 +1529,7 @@ export async function settlementStatementForEffects(
   db: D1Like,
   input: AttemptSettlementInput,
   nowMs: number,
+  options: { returningSettled?: boolean } = {},
 ): Promise<D1StatementLike | null> {
   const plan = await settlementPlan(db, input);
   if (plan === null) return null;
@@ -1538,7 +1539,7 @@ export async function settlementStatementForEffects(
   const whereSql = `attempt_id = ?${
     input.replayEligible ? ` AND ${REPLAY_ELIGIBLE_SQL}` : " AND settle_attempt_ms IS NULL"
   }`;
-  return settlementStatement(db, whereSql, [input.attemptId], plan.landed, plan.required, nowMs);
+  return settlementStatement(db, whereSql, [input.attemptId], plan.landed, plan.required, nowMs, options);
 }
 
 /**
@@ -1701,9 +1702,10 @@ export async function settleAttemptIfDischarged(
   input: AttemptSettlementInput,
   nowMs: number,
 ): Promise<boolean> {
-  const mark = await settlementStatementForEffects(db, input, nowMs);
+  const mark = await settlementStatementForEffects(db, input, nowMs, { returningSettled: true });
   if (mark === null) return false;
-  return (await mark.run()).meta.changes === 1;
+  const result = await mark.run<{ settled_ms: number | null }>();
+  return result.results[0]?.settled_ms != null;
 }
 
 /**
@@ -1892,6 +1894,7 @@ function settlementStatement(
   landed: readonly SettlementEffect[],
   required: readonly SettlementEffect[],
   nowMs: number,
+  options: { returningSettled?: boolean } = {},
 ): D1StatementLike {
   return db
     .prepare(
@@ -1918,7 +1921,7 @@ function settlementStatement(
                ) THEN ?
                ELSE NULL
              END
-        WHERE (${whereSql}) AND settled_ms IS NULL AND settlement_dead_letter IS NULL`,
+        WHERE (${whereSql}) AND settled_ms IS NULL AND settlement_dead_letter IS NULL${options.returningSettled === true ? " RETURNING settled_ms" : ""}`,
     )
     .bind(
       JSON.stringify(landed),
@@ -2143,6 +2146,7 @@ function unpublishedOwnershipSql(alias: string, nowBind: string): string {
     AND ${alias}.deadline_ms IS NOT NULL AND ${alias}.deadline_ms <= ${nowBind}
     AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'skip')
     AND ${snapshotBackedSql(alias)}
+    AND (${genericSnapshotSql(alias)})
     AND NOT EXISTS (
       SELECT 1 FROM review_publications p
        WHERE (
@@ -2596,6 +2600,22 @@ function adoptionJournalBlockedSql(alias: string): string {
     )`;
 }
 
+function failedJournalFinalizationSql(alias: string): string {
+  return `EXISTS (
+    SELECT 1 FROM review_publications p
+     WHERE p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+       AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+       AND p.owner = json_extract(${alias}.payload_json, '$.owner')
+       AND p.repo = json_extract(${alias}.payload_json, '$.repo')
+       AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+       AND COALESCE(
+         json_extract(p.payload_json, '$.admittedAttemptId'),
+         json_extract(p.payload_json, '$.attemptId')
+       ) = ${alias}.attempt_id
+       AND p.phase = 'failed'
+  )`;
+}
+
 /**
  * Persisted attempts that own an adoption input and are due for the adoption
  * lane: quiet long enough, still open, no named dead letter, no landed
@@ -2619,8 +2639,9 @@ export async function listAdoptionSettlements(
           AND h.adoption_next_attempt_ms IS NOT NULL
           AND h.adoption_next_attempt_ms <= ?1
           AND ${adoptionOwnedSql("h")}
-          AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
+          AND (NOT EXISTS (SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
                            WHERE value IN ('skip', 'publication'))
+               OR ${failedJournalFinalizationSql("h")})
           AND ${adoptionJournalBlockedSql("h")}
           AND ${adoptionFenceFreeSql("h", "adoption", "?3")}
         ORDER BY h.adoption_next_attempt_ms, h.delivery_key
@@ -2650,8 +2671,9 @@ export async function claimAdoption(
           AND ${adoptionOwnedSql("review_attempt_handoffs")}
           AND ${adoptionJournalBlockedSql("review_attempt_handoffs")}
           AND ${adoptionFenceFreeSql("review_attempt_handoffs", "adoption", "?6")}
-          AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
-                           WHERE value IN ('skip', 'publication'))`,
+          AND (NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
+                           WHERE value IN ('skip', 'publication'))
+               OR ${failedJournalFinalizationSql("review_attempt_handoffs")})`,
     )
     .bind(
       input.nextAttemptMs,
@@ -2677,8 +2699,9 @@ export async function advanceAdoption(
           AND json_extract(adoption_fence, '$.owner') = 'adoption'
           AND json_extract(adoption_fence, '$.until') = ?
           AND settled_ms IS NULL AND settlement_dead_letter IS NULL
-          AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
-                           WHERE value IN ('skip', 'publication'))`,
+          AND (NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
+                           WHERE value IN ('skip', 'publication'))
+               OR ${failedJournalFinalizationSql("review_attempt_handoffs")})`,
     )
     .bind(
       input.dueMs,
