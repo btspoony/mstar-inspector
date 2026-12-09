@@ -1474,6 +1474,27 @@ function adoptionOwnedSql(alias: string): string {
     )`;
 }
 
+/** Open losing handoffs whose observed foreign winner has already applied. */
+export async function listAppliedForeignLosers(db: D1Like, limit: number): Promise<AttemptHandoff[]> {
+  const rows = await db
+    .prepare(
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms,
+              settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms,
+              workflow_input_json, adoption_next_attempt_ms, adoption_fence, cleanup_due_ms,
+              foreign_publication_id
+         FROM review_attempt_handoffs h
+        WHERE h.settled_ms IS NULL AND h.settlement_dead_letter IS NULL
+          AND h.foreign_publication_id IS NOT NULL
+          AND EXISTS (SELECT 1 FROM review_publications p
+                       WHERE p.id = h.foreign_publication_id AND p.phase = 'applied')
+        ORDER BY h.created_ms, h.delivery_key
+        LIMIT ?`,
+    )
+    .bind(limit)
+    .all<HandoffRow>();
+  return rows.results.map(toHandoff);
+}
+
 /** Completed settlements whose teardown/admission release is still owed. */
 export async function listSettledCleanups(
   db: D1Like,
@@ -2735,6 +2756,18 @@ function adoptionExpirySql(alias: string, nowBind: string): string {
                      WHERE fp.id = ${alias}.foreign_publication_id
                        AND fp.phase IN ('failed', 'superseded')))
     AND NOT EXISTS (
+      SELECT 1 FROM review_publications unknown_fp
+       WHERE unknown_fp.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+         AND unknown_fp.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+         AND unknown_fp.owner = json_extract(${alias}.payload_json, '$.owner')
+         AND unknown_fp.repo = json_extract(${alias}.payload_json, '$.repo')
+         AND unknown_fp.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+         AND unknown_fp.kind IN ('review', 'degraded')
+         AND unknown_fp.phase NOT IN ('failed', 'superseded')
+         AND COALESCE(json_extract(unknown_fp.payload_json, '$.admittedAttemptId'),
+                      json_extract(unknown_fp.payload_json, '$.attemptId')) <> ${alias}.attempt_id
+    )
+    AND NOT EXISTS (
       SELECT 1 FROM review_publications ep
        WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
                       json_extract(ep.payload_json, '$.attemptId')) = ${alias}.attempt_id
@@ -2949,6 +2982,16 @@ function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: strin
     AND NOT EXISTS (SELECT 1 FROM review_refusal_pending egp WHERE egp.attempt_id = ${h}.attempt_id)
     AND EXISTS (SELECT 1 FROM review_launches el
                  WHERE el.attempt_id = ${h}.attempt_id AND el.state = 'persisted')
+    AND NOT EXISTS (SELECT 1 FROM review_publications unknown_fp
+                     WHERE unknown_fp.app_id = json_extract(${h}.payload_json, '$.botRef.appId')
+                       AND unknown_fp.installation_id = json_extract(${h}.payload_json, '$.installation_id')
+                       AND unknown_fp.owner = json_extract(${h}.payload_json, '$.owner')
+                       AND unknown_fp.repo = json_extract(${h}.payload_json, '$.repo')
+                       AND unknown_fp.pr_number = json_extract(${h}.payload_json, '$.pr_number')
+                       AND unknown_fp.kind IN ('review', 'degraded')
+                       AND unknown_fp.phase NOT IN ('failed', 'superseded')
+                       AND COALESCE(json_extract(unknown_fp.payload_json, '$.admittedAttemptId'),
+                                    json_extract(unknown_fp.payload_json, '$.attemptId')) <> ${h}.attempt_id)
     AND NOT EXISTS (SELECT 1 FROM review_publications ep
                      WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
                                     json_extract(ep.payload_json, '$.attemptId')) = ${h}.attempt_id)

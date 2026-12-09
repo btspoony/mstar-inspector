@@ -55,6 +55,7 @@ import {
   listOwedSuccessors,
   listAdoptionSettlements,
   listSettledCleanups,
+  listAppliedForeignLosers,
   claimSettlementCleanup,
   finishSettlementCleanupStatement,
   settleForeignPublicationLoser,
@@ -925,20 +926,6 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
         if (handoff.foreignPublicationId !== null) {
           const winner = await readPublicationPhase(env, handoff.foreignPublicationId);
-          if (winner === "applied") {
-            await settleForeignPublicationLoser(env.DB, {
-              attemptId: handoff.attemptId,
-              deliveryKey: handoff.deliveryKey,
-              publicationId: handoff.foreignPublicationId,
-              nowMs,
-            });
-            emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
-              lane: "adoption",
-              landed: ["skip"],
-              reason: "foreign-publication-applied",
-            });
-            continue;
-          }
           if (winner === null || winner === "prepared" || winner === "sending" || winner === "unknown" || winner === "confirmed") {
             emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
               lane: "adoption",
@@ -1039,6 +1026,29 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
  * Deliver what the route owes. Per-row faults are isolated: one bad row never
  * stops the pass, and the row stays owed for the next one.
  */
+async function settleAppliedForeignLosers(env: ReviewRouteEnv, nowMs: number): Promise<void> {
+  for (const handoff of await listAppliedForeignLosers(env.DB, ROUTE_RECOVERY_LIMIT)) {
+    try {
+      const winnerId = handoff.foreignPublicationId;
+      if (winnerId === null) continue;
+      const settled = await settleForeignPublicationLoser(env.DB, {
+        attemptId: handoff.attemptId,
+        deliveryKey: handoff.deliveryKey,
+        publicationId: winnerId,
+        nowMs,
+      });
+      if (!settled) continue;
+      emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+        lane: "adoption",
+        landed: ["skip"],
+        reason: "foreign-publication-applied",
+      });
+    } catch {
+      // The open pin remains selectable until the guarded skip lands.
+    }
+  }
+}
+
 async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promise<void> {
   for (const handoff of await listSettledCleanups(env.DB, { dueBeforeMs: nowMs, limit: ROUTE_RECOVERY_LIMIT })) {
     try {
@@ -1056,6 +1066,8 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
         env.waitUntil === undefined ? undefined : { waitUntil: env.waitUntil },
       );
       if (env.checks !== undefined) deps.checks = env.checks;
+      const finalizeRecheck = await ensureRecheckAccounting(env, handoff, nowMs, false);
+      if (finalizeRecheck !== null) await finalizeRecheck();
       if (handoff.adoption === null) continue;
       const decoded = decodeWorkflowInput(handoff.adoption.json, {
         attemptId: handoff.attemptId,
@@ -1089,7 +1101,7 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
         ] as D1PreparedStatement[]);
         if ((finished[2]?.meta.changes ?? 0) !== 1) {
           emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
-            lane: "cleanup",
+            lane: "incomplete",
             landed: [],
             reason: "accounting-still-owed",
           });
@@ -1122,6 +1134,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     } catch {
     }
   }
+  await settleAppliedForeignLosers(env, nowMs);
   await cleanupSettledAttempts(env, nowMs);
   await adoptPersistedSettlements(env, nowMs);
   for (const handoff of await listIncompleteSettlements(env.DB, {
