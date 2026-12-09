@@ -1,7 +1,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
-import { redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
+import { REDACTED, redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import { shellCommand, type ShellCommand } from "./shell-command";
 import {
@@ -586,15 +586,21 @@ export const PROCESS_TAIL_MAX_BYTES = 4 * 1024;
 export const PROCESS_LOG_MAX_BYTES = 256 * 1024;
 
 /**
- * Hard cap on the persisted `<dir>/result` document — the child's COMPLETE
- * stdout, the artefact a recovery reads instead of a diagnostic tail. The
- * largest legal review envelope is ~130 KiB (50 findings at the schema's
- * per-finding budgets), so this matches the platform's 1 MiB non-stream limit
- * with ~8x headroom. A stream past it is not a legal envelope: the launcher
- * leaves `<dir>/result.overflow` instead of a truncated document, because a
- * cut envelope could parse as a smaller but "successful" review.
+ * Hard cap on the persisted `<dir>/result` document — the child's COMPLETE raw
+ * stdout, the artefact a recovery reads instead of a diagnostic tail.
+ *
+ * The review SCHEMA has no raw length limit: `summary_md` and finding bodies
+ * are truncated by `capFindings` / `clampFindingSizes` only AFTER parsing, and
+ * the Worker's 1 MiB non-stream step ceiling applies to the normalized result
+ * that crosses the step boundary — not to the runner's raw envelope. A raw
+ * document past this cap is therefore not "an illegal envelope": it is a
+ * document the recovery cannot transport, so the launcher publishes
+ * `<dir>/result.overflow` instead of a truncated one (a cut envelope could
+ * parse as a smaller but "successful" review). 8 MiB is a deliberate invariant
+ * ceiling ~8x the step limit, sized so a valid oversized envelope survives
+ * long enough for Task 2 to normalize it.
  */
-export const PROCESS_RESULT_MAX_BYTES = 1_048_576;
+export const PROCESS_RESULT_MAX_BYTES = 8 * 1024 * 1024;
 
 /**
  * The paid exec's launcher (ADR sandbox-observation). `$1` = evidence
@@ -606,9 +612,10 @@ export const PROCESS_RESULT_MAX_BYTES = 1_048_576;
  * attempt-scoped evidence next to the PID, the container boot identity, the
  * start time and an atomically published exit code:
  *
- * - `<dir>/stdout`, `<dir>/stderr`: bounded DIAGNOSTIC logs, written by a
+ * - `<dir>/stdout`, `<dir>/stderr`: byte-exact DIAGNOSTIC logs, written by a
  *   `bounded` copier that cuts each log to its newest half while the child
- *   runs (and once more at EOF, so a fast exit is bounded too).
+ *   runs (and once more at EOF, so a fast exit is bounded too). It copies
+ *   chunks, so an unterminated multi-megabyte document is never buffered.
  * - `<dir>/result`: the COMPLETE stdout document (byte-exact, capped). If it
  *   would exceed the cap, `<dir>/result.overflow` is published instead and no
  *   `result` exists — never a silently truncated document.
@@ -638,25 +645,21 @@ export const PROCESS_EVIDENCE_WRAPPER = [
   'tee_p=-p',
   'tee $tee_p /dev/null </dev/null >/dev/null 2>&1 || tee_p=',
   'mkfifo "$dir/out.fifo" "$dir/err.fifo" "$dir/out.evidence.fifo" "$dir/err.evidence.fifo" "$dir/out.result.fifo" || exit 126',
-  // The ONLY writer of one diagnostic log: it appends and cuts in the same
-  // synchronous step, so no window can lose bytes and a fast exit still bounds.
-  // The running counter is a character count; the exact `wc -c` check fires at
-  // the bound, so a multi-byte log may overshoot by the UTF-8 factor until that
-  // check and the EOF cut.
+  // The ONLY writer of one diagnostic log. It copies fixed byte CHUNKS (never a
+  // buffered line), so a multi-megabyte unterminated document costs one 64 KiB
+  // buffer, bytes reach the log while the child runs, and appending + cutting
+  // happen in the same synchronous step — no window can lose bytes and a fast
+  // exit is still bounded.
   'bounded() {',
-  '  f=$1; lim=$2; half=$((lim / 2)); size=0',
+  '  f=$1; lim=$2; half=$((lim / 2)); have=0',
   '  : > "$f"',
-  '  while IFS= read -r line || [ -n "$line" ]; do',
-  '    if [ "${#line}" -gt "$lim" ]; then line=$(printf %s "$line" | tail -c "$lim"); fi',
-  "    printf '%s\\n' \"$line\" >> \"$f\"",
-  '    size=$((size + ${#line} + 1))',
-  '    if [ "$size" -ge "$lim" ]; then',
-  '      n=$(wc -c < "$f" 2>/dev/null) || { size=0; continue; }',
-  '      if [ "$n" -gt "$lim" ]; then tail -c "$half" "$f" > "$f.part" && mv "$f.part" "$f"; size=$half; else size=$n; fi',
-  '    fi',
+  '  while :; do',
+  '    dd bs=65536 count=1 2>/dev/null >> "$f"',
+  '    n=$(wc -c < "$f" 2>/dev/null) || break',
+  '    if [ "$n" -eq "$have" ]; then break; fi',
+  '    have=$n',
+  '    if [ "$have" -gt "$lim" ]; then tail -c "$half" "$f" > "$f.part" && mv "$f.part" "$f"; have=$half; fi',
   '  done',
-  '  n=$(wc -c < "$f" 2>/dev/null) || return 0',
-  '  if [ "$n" -gt "$lim" ]; then tail -c "$half" "$f" > "$f.part" && mv "$f.part" "$f"; fi',
   '}',
   'head -c "$over" < "$dir/out.result.fifo" > "$dir/result.part" &',
   'res_head=$!',
@@ -1037,12 +1040,25 @@ export class SandboxV1 extends DurableObject {
       const proof = await this.readMarker(container, deadlineEpochMs);
       if (proof.kind !== "bytes" || proof.text !== marker) return UNAVAILABLE_OBSERVATION;
       if (!(deadlineEpochMs - Date.now() > KILL_GRACE_MS)) return UNAVAILABLE_OBSERVATION;
+      // Redaction must see a WHOLE secret, so the probe reads the 4 KiB tail
+      // plus an overlap of the longest caller-supplied value (raw or escaped),
+      // clamped to the per-env-value bound a credential actually travels in,
+      // plus one redaction marker. Worst case the probe reads ~12 KiB; the
+      // returned tail is still cut to 4 KiB after redaction.
+      const exactValues = exactSecretForms(opts.redact ?? []);
+      const overlap =
+        Math.min(
+          exactValues.reduce((longest, value) => Math.max(longest, value.length), 0),
+          MAX_EXEC_ENV_VALUE_BYTES,
+        ) + REDACTED.length;
       let probed: ProbedProcess | null = null;
       try {
         const read = await boundedAwait(
-          this.execCommand(container, processProbeCommand(processEvidenceDir(attemptId), PROCESS_TAIL_MAX_BYTES), {
-            deadlineEpochMs,
-          }),
+          this.execCommand(
+            container,
+            processProbeCommand(processEvidenceDir(attemptId), PROCESS_TAIL_MAX_BYTES + overlap),
+            { deadlineEpochMs },
+          ),
           deadlineEpochMs,
         );
         if (read !== AWAIT_EXPIRED && !("kind" in read) && read.exitCode === 0) probed = parseProbe(read.stdout);
@@ -1053,8 +1069,7 @@ export class SandboxV1 extends DurableObject {
       const state: SandboxProcessState =
         probed.exitCode !== null ? "exited" : probed.state === "running" ? "running" : "lost";
       // Exact secrets FIRST (the caller's own credential values carry no
-      // recognisable shape), then the canonical shape pass.
-      const exactValues = exactSecretForms(opts.redact ?? []);
+      // recognisable shape), then the canonical shape pass, then the bound.
       const redactTail = (text: string): string =>
         tailByBytes(redactSecrets(redactExactSecrets(text, exactValues)), PROCESS_TAIL_MAX_BYTES);
       return {

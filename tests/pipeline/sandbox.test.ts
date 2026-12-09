@@ -1,6 +1,6 @@
 
 import { describe, expect, jest, mock, spyOn, test, type Mock } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFrozenClock } from "../helpers/clock";
@@ -3288,7 +3288,7 @@ describe("SandboxV1 process observation", () => {
     });
     expect(startCalls).toEqual([]);
     // The probe reads THIS attempt's own directory, never a shared one.
-    expect(execCalls.at(-1)!.cmd.at(-1)).toContain(`dir=${ATTEMPT_DIR}; max=${PROCESS_TAIL_MAX_BYTES}`);
+    expect(execCalls.at(-1)!.cmd.at(-1)).toContain(`dir=${ATTEMPT_DIR};`);
   });
 
   test("a recorded exit code is exited and complete, whatever the tails hold", async () => {
@@ -3395,6 +3395,28 @@ describe("SandboxV1 process observation", () => {
     expect(observed.stderrTail).toBe("token [REDACTED] rejected\n");
   });
 
+  test("a credential straddling the tail boundary is redacted, never half-returned", async () => {
+    reset();
+    markerBytes = ATTEMPT_MARKER;
+    const credential = "boundarycredential9f3a2b7c";
+    // The log's last 4096 bytes start INSIDE the credential (16 chars before
+    // its end fall outside the plain tail), so a tail read without overlap
+    // would return the credential's suffix.
+    const log = `${"x".repeat(4_000)}${credential}${"y".repeat(PROCESS_TAIL_MAX_BYTES - 10)}`;
+    const retain = PROCESS_TAIL_MAX_BYTES + credential.length + "[REDACTED]".length;
+    const { container, observe: run } = await observe({ redact: [credential] });
+    installProbe(container, () => ({
+      stdout: `boot=boot-a\npid=7\nstarted=1700000000006\nstate=running\nout=${b64(log.slice(log.length - retain))}\n`,
+      exitCode: 0,
+    }));
+
+    const tail = (await run()).stdoutTail!;
+    expect(Buffer.byteLength(tail, "utf8")).toBeLessThanOrEqual(PROCESS_TAIL_MAX_BYTES);
+    expect(tail).not.toContain(credential);
+    expect(tail).not.toContain(credential.slice(0, 10));
+    expect(tail).not.toContain(credential.slice(-10));
+  });
+
   test("a spent deadline reads nothing at all: observation gets no budget of its own", async () => {
     reset();
     markerBytes = ATTEMPT_MARKER;
@@ -3455,9 +3477,9 @@ describe("SandboxV1 process evidence launch", () => {
       expect(result.stdout.toString()).toBe("out-line");
       expect(result.stderr.toString()).toBe("err-line");
 
-      // The diagnostic logs are line-oriented; the result document is not.
-      expect(readFileSync(join(dir, "stdout"), "utf8")).toBe("out-line\n");
-      expect(readFileSync(join(dir, "stderr"), "utf8")).toBe("err-line\n");
+      // Both logs are byte-exact copies of the child's streams.
+      expect(readFileSync(join(dir, "stdout"), "utf8")).toBe("out-line");
+      expect(readFileSync(join(dir, "stderr"), "utf8")).toBe("err-line");
       expect(readFileSync(join(dir, "result"), "utf8")).toBe("out-line");
       expect(readFileSync(join(dir, "exit"), "utf8")).toBe("7");
       expect(Number(readFileSync(join(dir, "pid"), "utf8"))).toBeGreaterThan(0);
@@ -3489,7 +3511,7 @@ describe("SandboxV1 process evidence launch", () => {
       const log = readFileSync(join(dir, "stdout"), "utf8");
       expect(Buffer.byteLength(log, "utf8")).toBeLessThanOrEqual(1024);
       // The NEWEST bytes survive the bound; the oldest are what got cut.
-      expect(log.endsWith("END\n")).toBe(true);
+      expect(log.endsWith("END")).toBe(true);
 
       const document = readFileSync(join(dir, "result"));
       expect(document.length).toBe(Buffer.byteLength(result.stdout.toString(), "utf8"));
@@ -3515,7 +3537,7 @@ describe("SandboxV1 process evidence launch", () => {
       expect(result.stdout.toString().endsWith("END")).toBe(true);
       const log = readFileSync(join(dir, "stdout"), "utf8");
       expect(Buffer.byteLength(log, "utf8")).toBeLessThanOrEqual(1024);
-      expect(log.endsWith("END\n")).toBe(true);
+      expect(log.endsWith("END")).toBe(true);
       expect(readFileSync(join(dir, "result"), "utf8").endsWith("END")).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -3567,6 +3589,81 @@ describe("SandboxV1 process evidence launch", () => {
       expect(readdirSync(dir)).not.toContain("result");
       expect(Number(readFileSync(join(dir, "result.overflow"), "utf8"))).toBe(101);
       expect(readFileSync(join(dir, "exit"), "utf8")).toBe("0");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an unterminated multi-megabyte line is bounded live and complete afterwards", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-nonl-"));
+    try {
+      // 300 KB with NO newline, then a pause, then the tail: the log must be
+      // bounded WHILE the child runs (no whole-line buffering anywhere).
+      const proc = Bun.spawn(
+        launcher(
+          dir,
+          "head -c 300000 /dev/zero | tr '\\0' x; sleep 0.7; printf END",
+          1024,
+          PROCESS_RESULT_MAX_BYTES,
+        ),
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      let observedWhileRunning: number | null = null;
+      // A real subprocess writes the file, so fake timers cannot drive it; the
+      // loop exits on the FIRST non-empty read (typically one or two 25 ms
+      // ticks) instead of waiting out a fixed delay.
+      for (let tick = 0; tick < 80 && observedWhileRunning === null; tick += 1) {
+        await Bun.sleep(25);
+        const log = join(dir, "stdout");
+        if (existsSync(log)) {
+          const size = readFileSync(log).length;
+          if (size > 0) observedWhileRunning = size;
+        }
+      }
+      expect(await proc.exited).toBe(0);
+      expect(observedWhileRunning).not.toBeNull();
+      // During the run the persisted evidence was already bounded and non-empty.
+      expect(observedWhileRunning!).toBeGreaterThan(0);
+      expect(observedWhileRunning!).toBeLessThanOrEqual(1024);
+
+      const log = readFileSync(join(dir, "stdout"), "utf8");
+      expect(Buffer.byteLength(log, "utf8")).toBeLessThanOrEqual(1024);
+      expect(log.endsWith("END")).toBe(true);
+      // After exit the COMPLETE document is there, byte-exact.
+      const document = readFileSync(join(dir, "result"), "utf8");
+      expect(document.length).toBe(300_003);
+      expect(document.startsWith("x")).toBe(true);
+      expect(document.endsWith("END")).toBe(true);
+      expect(readFileSync(join(dir, "exit"), "utf8")).toBe("0");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a valid envelope past the Worker step limit is persisted whole, not marked overflow", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-bigenvelope-"));
+    try {
+      // The schema has no raw length limit (bodies are clamped only after
+      // parse), so a >1 MiB valid envelope must survive a lost reply.
+      const bodyBytes = 1_200_000;
+      const result = Bun.spawnSync(
+        launcher(
+          dir,
+          `printf '{"schema":"mstar.review/v1","summary_md":"'; head -c ${bodyBytes} /dev/zero | tr '\\0' z; printf '"}'`,
+          PROCESS_LOG_MAX_BYTES,
+          PROCESS_RESULT_MAX_BYTES,
+        ),
+      );
+
+      expect(result.exitCode).toBe(0);
+      const document = readFileSync(join(dir, "result"), "utf8");
+      expect(Buffer.byteLength(document, "utf8")).toBeGreaterThan(1_048_576);
+      expect(document).toBe(result.stdout.toString());
+      expect(document.endsWith('"}')).toBe(true);
+      expect(readdirSync(dir)).not.toContain("result.overflow");
+      // The diagnostic log stays bounded while carrying the newest bytes.
+      expect(readFileSync(join(dir, "stdout")).length).toBeLessThanOrEqual(PROCESS_LOG_MAX_BYTES);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
