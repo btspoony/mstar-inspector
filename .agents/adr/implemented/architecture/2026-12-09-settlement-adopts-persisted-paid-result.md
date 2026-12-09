@@ -1,0 +1,35 @@
+# ADR: A settlement adopts a persisted paid result and states an owed disposition
+
+Status: implemented — the settlement reads the launch row before failure classification, publishes a durable paid result through collect/publish, and records an owed disposition with its real recovery owner instead of claiming completion
+Spec: docs/specs/feature/review-lifecycle.md § 7.7 Publication journal, complete payload and crash recovery
+
+## Problem
+
+A Workflow platform failure can arrive after the paid review callback completed and the paid result is already durable. Settlement previously classified that failure from the step's throw: a `persisted` launch row reached the generic class branch, so a valid, already-paid result could be recorded as a failure (failure row, failed Check) or left `unknown` with no durable disposition. The result existed and nothing was owed to the provider, yet the attempt's records said otherwise.
+
+The same gap appeared at settlement's end: an `unknown` settlement returned `{ settled: true }` while the handoff kept `settling_ms` set and `settled_ms` NULL, with no failure row and no recovery fact. That shape is the ops-console recurrence: it is indistinguishable both from a completed settlement and from an unexplained inflight hold.
+
+## Decision
+
+1. **Read the paid-state fence before classifying.** `settleAttemptFailureResult` reads the launch row first. When the failing phase is `review`, the record's class is `failure`, the prepared handoff is available, and `launchVerdict` answers `persisted`, the settlement adopts the result instead of classifying the platform error.
+2. **Adoption uses the ordinary phases.** It resumes this attempt's already-staged prepared publication when one exists (`stagedPublicationFor`, matched on the same App/installation/owner/repo/PR scope, head, kind and admitted attempt); otherwise it calls `collectAttempt` and `publishAttempt`. It issues no paid call and adds no second publication, credential or Check-conclusion path: the outcome is the collect/publish outcome, so the Check converges from the published review.
+3. **Mere row presence is not success.** A non-`failure` class or a missing prepared handoff never enters adoption. A `persisted` row whose stored execution cannot be read back makes the launch read itself throw — the step then settles `unknown`, never a success. Inside the adopted branch, a failed journal resume, collection or publication that throws returns `unknown`; a typed failure it produces is handed back to the ordinary classification. `settleGateRefusal` opts out (`adoptPersisted: false`) because its refusal already concluded the collect phase and re-entering adoption would collect the same row twice.
+4. **An adoption that ran but did not conclude is owed, not settled.** `settled: true` requires a concluded outcome. When the settlement's outcome remains `unknown`, the `settle-failure` step writes `workflow_settlement_unobserved` (paid-state fence, `disposition: "owed"`, `owner`), returns `{ settled: false, settlement: "owed" }`, and still records `workflow_settlement_finished` with `kind` `unknown` as the conclusion it reached. Its step result never claims completion.
+5. **The owner is the lane that selects the state.** `settlementOwnerOf` maps a `persisted` row and `review.container.lost_after_claim` to `incomplete-settlement`, `review.paid.reply_lost` to `lost-reply-sweep`, and a `payable`, `unreadable` or `review.container.lost_before_paid` fence to `operator`, because no automatic lane selects those. An operator-owned disposition is also escalated on the error channel, since the durable row is not enough on its own.
+
+## Alternatives considered
+
+- **Let the platform failure stand and settle it through the generic class branch.** Rejected: it records a failure and concludes the Check for work that was paid and published; a valid result is lost or must be reviewed again, and the user is told a completed review failed.
+- **Re-run the paid review step.** Rejected: the at-most-once decision forbids a second paid launch for one attempt, and the durable result already exists.
+- **Give settlement its own publication routine.** Rejected: it duplicates the journal, proof, round and line-comment logic, and two paths could publish the same result under different ownership.
+- **Return `{ settled: true }` for an unknown settlement and let the recovery lane infer it.** Rejected: the handoff then reads as a completed settlement with an unexplained inflight hold, and the step result asserts a completion that did not happen.
+- **Name `incomplete-settlement` for every owed settlement.** Rejected: the lost-reply sweep and the incomplete lane select different launch states, and a `provisioned`, `abandoned` or unreadable fence is selected by neither. A label must name a selector that actually reaches the state.
+
+## Consequences
+
+- A platform failure after a persisted paid review publishes that review without a second paid call, without a failure row and without a failed Check.
+- A persisted row that cannot be read back stays unresolved; it is never adopted as success and never writes a failure row.
+- Replaying the settlement resumes the same staged journal and is idempotent: the publication lands once, and a terminal Check refuses a second conclusion.
+- An `unknown` settlement is durably owed with the fence and owner an operator or lane needs, and the `settle-failure` step no longer reports `settled: true`.
+- Adoption is tested before the class order in the linked section; every record that is not a `review`-phase `failure` over a `persisted` fence reaches that order unchanged.
+- The diagnostic events are defined in `docs/specs/architecture/ai-dense-review-logging.md` § Event catalog: `workflow_settlement_unobserved` states the owed disposition, and `workflow_pre_return_checkpoint` / `workflow_platform_boundary_failed` state the paid step's boundary.

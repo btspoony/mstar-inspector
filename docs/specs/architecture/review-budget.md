@@ -64,6 +64,19 @@ At the 20-minute default and the 10 000 ms terminalize default the reserve is
 254 000 ms and the cutoff is 946 000 ms. The tier table below is unchanged: every
 tier maximum fits inside the cutoff at each supported terminalize value.
 
+The paid `review` step's platform timeout is derived from the same ledger:
+`timeout = max(1, runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) − now)`,
+where `attemptPostRunnerReserveMs` is `postRunnerReserveMs` with the delivery's
+live `terminalizeMs` — the same value that attempt's own Check writes use,
+falling back together to `CHECK_TERMINALIZE_DEFAULT`. The timeout therefore
+covers the runner's deadline plus the COMPLETE post-runner reserve (bounded
+reads, inline resolution, Check begin hook, Worker tail slack and Check
+terminalize), never the 90 000 ms read window alone. A narrower step timeout
+would kill the pre-return checkpoint, the diagnostic handoff and the
+publication/Check tail the reserve exists to fund. A deadline already spent
+leaves the step its 1 ms minimum; the paid-entry ladder still refuses to start
+work past the cutoff.
+
 The paid exec is started with the remaining time to its anchored instant
 (`min(tier request, cutoff − anchor)`) and the sandbox's own timeout kills a hung
 child there. That bound is taken at the LAST possible instant — after the
@@ -588,7 +601,7 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
 ## Where it lives
 
 - `src/review-budget.ts` — the cap's read and structured warn, the derivation, constants and types
-  above.
+  above, and `attemptPostRunnerReserveMs`, the full-reserve helper the paid review step's timeout uses.
 - `src/dashboard/runtime-config-store.ts` — the `review.attempt.duration_cap_ms` row's parse, the
   absent-row default and the degraded answer.
 - `src/pipeline/consumer.ts` — freezes `deadlineMs` on the delivery's handoff row at admission, extends
