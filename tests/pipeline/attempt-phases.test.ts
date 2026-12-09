@@ -5027,7 +5027,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
       // A definitive pre-send rejection: typed, so it IS this attempt's outcome.
+      // Restored afterwards: the harness is shared by every test in this file.
       h.commenterState.preparedReviewError = new PreparedSendRejected("the prepared review was rejected");
+      try {
       const { deps } = await makeDeps({ db });
       const env = {
         ...routeEnv(db),
@@ -5048,6 +5050,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
         .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null };
       expect(launch.adoption_next_attempt_ms).toEqual(expect.any(Number));
+      } finally {
+        h.commenterState.preparedReviewError = undefined;
+      }
     });
 
     test("a snapshot that does not round-trip is fail-closed and publishes nothing", async () => {

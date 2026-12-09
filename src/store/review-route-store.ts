@@ -1397,6 +1397,29 @@ function snapshotBackedSql(alias: string): string {
 }
 
 /**
+ * "This row carries no adoption snapshot". The generic lanes qualify a snapshot
+ * row ONLY through `expiryRecoverableSql`: ownership alone is not enough, so a
+ * different failure code or a sub-record id can never reopen adoption.
+ */
+function hasNoSnapshotSql(alias: string): string {
+  return `${alias}.workflow_input_json IS NULL`;
+}
+
+/**
+ * A snapshot row the GENERIC lane may still finish: a refusal round it owns
+ * (the refusal is pending, or its own recheck record is open) or the exact
+ * expiry shape. Ownership alone is never enough, so a different failure code or
+ * a sub-record id cannot reopen adoption.
+ */
+function genericSnapshotSql(alias: string): string {
+  return `(${hasNoSnapshotSql(alias)}
+    OR NOT (${adoptionOwnedSql(alias)})
+    OR ${expiryRecoverableSql(alias)}
+    OR (${alias}.workflow_input_json IS NOT NULL
+        AND EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = ${alias}.attempt_id)))`;
+}
+
+/**
  * The ONE deliberate terminal-expiry recovery exception: an adoption row whose
  * guarded batch already recorded `review.publish.deadline_spent` (keyed by the
  * attempt) but could not mark the settlement, still started (`settling_ms`), has
@@ -1408,7 +1431,9 @@ function expiryRecoverableSql(alias: string): string {
     AND ${alias}.settling_ms IS NOT NULL
     AND ${alias}.settled_ms IS NULL
     AND EXISTS (SELECT 1 FROM review_failures ef
-                 WHERE ef.id = ${alias}.attempt_id AND ef.error_code = 'review.publish.deadline_spent')
+                 WHERE ef.id = ${alias}.attempt_id
+                   AND ef.track_id = ${alias}.attempt_id
+                   AND ef.error_code = 'review.publish.deadline_spent')
     AND NOT EXISTS (SELECT 1 FROM review_publications ep
                      WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
                                     json_extract(ep.payload_json, '$.attemptId')) = ${alias}.attempt_id)
@@ -1460,7 +1485,7 @@ function replayEligibleSql(alias: string): string {
        WHERE l.attempt_id = ${alias}.attempt_id AND l.state NOT IN ('failed', 'persisted')
     )
     AND ${ownJournalAntiJoinSql(alias)}
-    AND (${snapshotBackedSql(alias)} OR ${expiryRecoverableSql(alias)})`;
+    AND (${genericSnapshotSql(alias)})`;
 }
 const REPLAY_ELIGIBLE_SQL = replayEligibleSql("review_attempt_handoffs");
 /**
@@ -2000,7 +2025,7 @@ export async function listIncompleteSettlements(
           )
           AND ${noLandedPublicationSql("h")}
           AND ${ownJournalAntiJoinSql("h")}
-          AND (${snapshotBackedSql("h")} OR ${expiryRecoverableSql("h")})
+          AND (${genericSnapshotSql("h")})
         ORDER BY (h.settle_attempt_ms IS NOT NULL), COALESCE(h.settle_attempt_ms, h.settling_ms), h.delivery_key
         LIMIT ?`,
     )
@@ -2809,4 +2834,25 @@ export async function landAdoptionExpiryFailure(
     inserted: (results[0]?.meta.changes ?? 0) === 1,
     marked: (results[1]?.meta.changes ?? 0) === 1,
   };
+}
+
+/** The current adoption fence, for a caller that must prove its own token. */
+export async function readAdoptionFence(
+  db: D1Like,
+  attemptId: string,
+): Promise<{ owner: string; untilMs: number | null } | null> {
+  const row = await db
+    .prepare(`SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?`)
+    .bind(attemptId)
+    .first<{ adoption_fence: string | null }>();
+  if (row === null || row.adoption_fence === null) return null;
+  try {
+    const parsed = JSON.parse(row.adoption_fence) as { owner?: unknown; until?: unknown };
+    return {
+      owner: typeof parsed.owner === "string" ? parsed.owner : "",
+      untilMs: typeof parsed.until === "number" ? parsed.until : null,
+    };
+  } catch {
+    return { owner: "", untilMs: 0 };
+  }
 }

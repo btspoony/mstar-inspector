@@ -5385,6 +5385,43 @@ async function readHandoffSettledMs(db: ProcessDeps["env"]["DB"], attemptId: str
   return row?.settled_ms ?? null;
 }
 
+/**
+ * Finish a definitively rejected pre-send publication: conclude the Check on
+ * the JOURNAL's identity, record the publication effect, and report what is
+ * actually durable. The same helper serves the live publish phase and an
+ * adoption replay that finds a `failed` journal with no settlement yet.
+ */
+async function finalizeRejectedPublication(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  check: CheckSettlement | undefined,
+  checkAttemptId: string | undefined,
+  stagedId: string,
+  publicationClosed: boolean,
+): Promise<PublishDischarge> {
+  if (publicationClosed) await check?.terminalize(stagedId, "pre-publication-failure");
+  await settleAttemptPublication(deps, ref.attemptId, attemptFields(ref.payload, ref.level, ref.attemptId, null), publicationClosed ? ["publication"] : []);
+  let journalFailed = false;
+  try {
+    journalFailed = (await readPublication(deps.env.DB, stagedId))?.phase === "failed";
+  } catch {
+    journalFailed = false;
+  }
+  if (!publicationClosed || !journalFailed) {
+    return { discharged: false, owner: "publication-recovery", reason: "recovery-held" };
+  }
+  const settled = await readHandoffSettledMs(deps.env.DB, ref.attemptId);
+  if (settled === null) return { discharged: false, owner: "publication-recovery", reason: "recovery-held" };
+  if (checkAttemptId !== undefined) {
+    const open = await deps.env.DB
+      .prepare(`SELECT 1 AS present FROM review_checks WHERE id = ? AND terminal_ms IS NULL`)
+      .bind(checkAttemptId)
+      .first<{ present: number }>();
+    if (open !== null) return { discharged: false, owner: "check-reconciler", reason: "check-owed" };
+  }
+  return { discharged: true };
+}
+
 /** Whether one journal row is THIS attempt's own staged publication. */
 async function publicationBelongsToAttempt(
   db: ProcessDeps["env"]["DB"],
@@ -6990,12 +7027,24 @@ async function adoptPersistedResult(
       };
     }
     if (staged.phase === "failed") {
-      // The send was refused, but a journal can be `failed` while its terminal
-      // mark or settlement write did not land: the publication lane owns both.
+      if (settledMs !== null) {
+        return { outcome: { kind: "ok" }, failure: null, discharge: { discharged: true }, retryable: false };
+      }
+      // The mark landed but the settlement did not: DO the remaining work here
+      // instead of naming a lane that would only repeat it.
+      const check = await settlementFor(deps, ref, prepared.headSha);
+      const discharge = await finalizeRejectedPublication(
+        deps,
+        ref,
+        check,
+        check?.handle?.attemptId ?? (await ownedCheckAttemptId(deps, ref.attemptId)),
+        staged.id,
+        true,
+      );
       return {
-        outcome: { kind: "unknown" },
+        outcome: discharge.discharged ? { kind: "ok" } : { kind: "unknown" },
         failure: null,
-        discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
+        discharge,
         retryable: false,
       };
     }
@@ -7199,7 +7248,11 @@ export function decodeWorkflowInput(
     if (expect.reviewedHeadSha == null || snapshotHead !== expect.reviewedHeadSha) return null;
   }
   if (typeof candidate.ref.deadlineMs !== "number") return null;
-  if (expect.deadlineMs !== null && candidate.ref.deadlineMs !== expect.deadlineMs) {
+  if (expect.deadlineMs === null) {
+    // No authoritative deadline means the row cannot name the attempt.
+    return null;
+  }
+  if (candidate.ref.deadlineMs !== expect.deadlineMs) {
     // The frozen deadline is part of the attempt's identity, not a hint.
     return null;
   }

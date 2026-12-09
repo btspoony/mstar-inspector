@@ -48,7 +48,7 @@ import {
   sealedSecretValues,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
-import { redactExactSecrets } from "../pipeline/redact";
+import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import { RESULT_READ_NONCE_PLACEHOLDER } from "../pipeline/gitops";
 import type { SandboxStopReason, SandboxTeardownObservation } from "../pipeline/sandbox";
 import {
@@ -966,8 +966,9 @@ async function tracedStep<T>(
     // pass is shape-first), then the bound. Until a USABLE exact set exists —
     // unknown or unavailable — nothing derived is written at all.
     const usable = secretsState === "ready" && stepSecrets !== null;
-    const exact = usable ? redactExactSecrets(raw, stepSecrets!) : null;
-    const exactClass = usable && rawClass !== null ? redactExactSecrets(rawClass, stepSecrets!) : null;
+    const exact = usable ? redactSecrets(redactExactSecrets(raw, stepSecrets!)) : null;
+    const exactClass =
+      usable && rawClass !== null ? redactSecrets(redactExactSecrets(rawClass, stepSecrets!)) : null;
     submitWorkflowEvents(deps, ref, [
       stepEventInput(
         ref,
