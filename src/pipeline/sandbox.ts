@@ -121,6 +121,38 @@ export type DestroyOutcome = "destroyed" | "stopped" | "unknown";
 export { ContainerNotRunningError } from "./sandbox-errors";
 
 /**
+ * The closed observation vocabulary of ONE attempt's paid process:
+ * `running` (the recorded PID answers on the recorded boot), `exited` (an exit
+ * code was atomically published), `lost` (the process is gone with no exit
+ * code) and `unavailable` (the marker, container, evidence directory or boot
+ * identity could not be read).
+ */
+export type SandboxProcessState = "running" | "exited" | "lost" | "unavailable";
+
+/**
+ * What a probe of an attempt's process evidence says. Every field the evidence
+ * does not answer stays `null`: a missing exit code is never synthesized as
+ * zero or success, and a replaced boot never inherits a reused PID. Log tails
+ * are bounded and redacted before they leave the Durable Object.
+ */
+export type SandboxObservation = {
+  state: SandboxProcessState;
+  pid: number | null;
+  bootId: string | null;
+  /** Epoch milliseconds, recorded by the launcher inside the container. */
+  startedAt: number | null;
+  exitCode: number | null;
+  stdoutTail: string | null;
+  stderrTail: string | null;
+  /**
+   * The OUTCOME is established (an exit code was recorded). `running` may still
+   * produce evidence and `lost`/`unavailable` have no outcome, so those are
+   * never complete; a tail cut at its byte bound does not change this flag.
+   */
+  complete: boolean;
+};
+
+/**
  * Structured correlation and redaction for the ONE paid exec. Only
  * `runPaidCommand` supplies it: a non-paid command keeps the buffered path.
  */
@@ -446,6 +478,16 @@ export type ReviewSandbox = {
     opts?: CommandOpts,
   ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   runMarked(marker: string, command: ShellCommand, opts?: CommandOpts, observe?: ExecObserve): Promise<MarkedRun>;
+  /**
+   * Read-only probe of this attempt's paid process. Optional like `revoke`:
+   * a double or a proxy that cannot observe says so by omitting it, and a
+   * caller treats the absence as `unavailable` — never as "stopped".
+   */
+  observeProcess?(
+    marker: string,
+    attemptId: string,
+    opts: { deadlineEpochMs: number },
+  ): Promise<SandboxObservation>;
   destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome>;
   destroy(): Promise<void>;
   revoke?(): Promise<{ revoked: boolean; running: boolean }>;
@@ -482,6 +524,18 @@ const KILL_GRACE_MS = 5_000;
 export const EXEC_DEADLINE_REFUSED_SENTINEL = "mstar-deadline-refused";
 
 /**
+ * The clock both wrappers evaluate in the container, so nothing derived from it
+ * can drift between them.
+ */
+const EXEC_DEADLINE_CLOCK = [
+  "grace_s=$((grace_ms / 1000))",
+  "remaining=$((deadline_s - $(date +%s) - 1))",
+  `if [ "$remaining" -le "$grace_s" ]; then echo ${EXEC_DEADLINE_REFUSED_SENTINEL} >&2; exit 125; fi`,
+  "remaining=$((deadline_s - $(date +%s) - 1))",
+  `if [ "$remaining" -le "$grace_s" ]; then echo ${EXEC_DEADLINE_REFUSED_SENTINEL} >&2; exit 125; fi`,
+];
+
+/**
  * The in-container deadline evaluation, run by the container's own shell:
  * `$1` = the absolute deadline in Unix SECONDS, `$2` = the SIGKILL grace in ms,
  * `$3` = the command. `container.exec`'s relative timeout restarts when the
@@ -505,13 +559,178 @@ export const EXEC_DEADLINE_REFUSED_SENTINEL = "mstar-deadline-refused";
  */
 export const EXEC_DEADLINE_WRAPPER = [
   "deadline_s=$1; grace_ms=$2; shift 2",
-  "grace_s=$((grace_ms / 1000))",
-  "remaining=$((deadline_s - $(date +%s) - 1))",
-  `if [ "$remaining" -le "$grace_s" ]; then echo ${EXEC_DEADLINE_REFUSED_SENTINEL} >&2; exit 125; fi`,
-  "remaining=$((deadline_s - $(date +%s) - 1))",
-  `if [ "$remaining" -le "$grace_s" ]; then echo ${EXEC_DEADLINE_REFUSED_SENTINEL} >&2; exit 125; fi`,
+  ...EXEC_DEADLINE_CLOCK,
   'exec timeout --kill-after=$grace_s "$((remaining - grace_s))" /bin/sh -lc "$1"',
 ].join("; ");
+
+/**
+ * The same clock, for a paid command that must leave process evidence behind.
+ * `$1` deadline seconds, `$2` grace ms, `$3` evidence directory, `$4` the
+ * launcher script, `$5` the persisted-log byte bound, `$6` the command — the
+ * command stays LAST so the argv keeps the sink where every probe expects it.
+ */
+export const EXEC_DEADLINE_EVIDENCE_WRAPPER = [
+  "deadline_s=$1; grace_ms=$2; dir=$3; launch=$4; max=$5; cmd=$6",
+  ...EXEC_DEADLINE_CLOCK,
+  'exec timeout --kill-after=$grace_s "$((remaining - grace_s))" /bin/sh -c "$launch" mstar-evidence "$dir" "$cmd" "$max"',
+].join("; ");
+
+/** Attempt-scoped process evidence root; one directory per attempt, never shared. */
+const PROCESS_DIR_ROOT = "/tmp/mstar-process";
+
+/** Returned tail bytes a probe carries; a caller needing more reads the marker path. */
+export const PROCESS_TAIL_MAX_BYTES = 4 * 1024;
+
+/** Persisted-log bound: the trim loop rewrites a log down to half when it outgrows this. */
+export const PROCESS_LOG_MAX_BYTES = 256 * 1024;
+
+/**
+ * The paid exec's launcher (ADR sandbox-observation). `$1` = evidence
+ * directory, `$2` = the command, `$3` = the persisted-log bound.
+ *
+ * The child's streams reach the caller through `tee` — byte-exact, so the paid
+ * stdout result envelope is unchanged — while the same bytes land in
+ * attempt-scoped logs next to the PID, the container boot identity, the start
+ * time and an atomically published exit code. The child keeps the caller's
+ * stdin (credential transport) because it runs in the FOREGROUND: a
+ * backgrounded child would be handed /dev/null by a POSIX shell.
+ *
+ * `shortcut:` the trim loop rewrites a log in place between appends, so bytes
+ * written inside its window are lost from the persisted tail; upgrade to a
+ * rotating writer if the persisted tail ever becomes forensically load-bearing.
+ *
+ * Exported so the suite can execute the exact launcher the container runs.
+ */
+export const PROCESS_EVIDENCE_WRAPPER = [
+  'dir=$1; cmd=$2; max=$3; interval=${4:-2}; half=$((max / 2))',
+  'umask 077',
+  'mkdir -p "$dir" || exit 126',
+  'boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)',
+  'if [ -n "$boot" ]; then printf %s "$boot" > "$dir/boot"; fi',
+  'ms=$(date +%s%3N 2>/dev/null)',
+  'case "$ms" in *[!0-9]*|"") ms=$(($(date +%s) * 1000));; esac',
+  'printf %s "$ms" > "$dir/started"',
+  'rm -f "$dir/exit" "$dir/pid" "$dir/out.fifo" "$dir/err.fifo"',
+  ': > "$dir/stdout"; : > "$dir/stderr"',
+  'mkfifo "$dir/out.fifo" "$dir/err.fifo" || exit 126',
+  'tee -a "$dir/stdout" < "$dir/out.fifo" &',
+  'out_tee=$!',
+  'tee -a "$dir/stderr" >&2 < "$dir/err.fifo" &',
+  'err_tee=$!',
+  '( while :; do sleep "$interval"; alive=$(cat "$dir/pid" 2>/dev/null); if [ -z "$alive" ] || ! kill -0 "$alive" 2>/dev/null; then exit 0; fi; for f in "$dir/stdout" "$dir/stderr"; do n=$(wc -c < "$f" 2>/dev/null) || continue; if [ "$n" -gt "$max" ]; then tail -c "$half" "$f" > "$f.trim" && cat "$f.trim" > "$f" && rm -f "$f.trim"; fi; done; done ) >/dev/null 2>&1 &',
+  `/bin/sh -c 'd=$2; printf %s $$ > "$d/pid.part" && mv "$d/pid.part" "$d/pid"; exec /bin/sh -lc "$1"' mstar-child "$cmd" "$dir" > "$dir/out.fifo" 2> "$dir/err.fifo"`,
+  'code=$?',
+  'wait "$out_tee" "$err_tee"',
+  'printf %s "$code" > "$dir/exit.part" && mv "$dir/exit.part" "$dir/exit"',
+  'exit "$code"',
+].join("\n");
+
+/**
+ * The probe body: one read of the same evidence, in the same closed vocabulary.
+ * Exit codes name WHY evidence is unusable (4 directory/PID/start, 5 boot
+ * identity, 6 a boot that is not the one the evidence was recorded on), so the
+ * caller maps them to `unavailable` instead of guessing a state.
+ *
+ * Exported so the suite can execute the exact probe the container runs.
+ */
+export const PROCESS_PROBE_WRAPPER = [
+  '[ -d "$dir" ] || exit 4',
+  'boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || exit 5',
+  '[ -n "$boot" ] || exit 5',
+  'rec=$(cat "$dir/boot" 2>/dev/null) || exit 5',
+  '[ "$rec" = "$boot" ] || exit 6',
+  'pid=$(cat "$dir/pid" 2>/dev/null) || exit 4',
+  'started=$(cat "$dir/started" 2>/dev/null) || exit 4',
+  `printf 'boot=%s\\npid=%s\\nstarted=%s\\n' "$boot" "$pid" "$started"`,
+  `if [ -f "$dir/exit" ]; then printf 'exit=%s\\n' "$(cat "$dir/exit")"; elif kill -0 "$pid" 2>/dev/null; then printf 'state=running\\n'; else printf 'state=lost\\n'; fi`,
+  `if [ -f "$dir/stdout" ]; then printf 'out=%s\\n' "$(tail -c "$max" "$dir/stdout" | base64 | tr -d '\\n')"; fi`,
+  `if [ -f "$dir/stderr" ]; then printf 'err=%s\\n' "$(tail -c "$max" "$dir/stderr" | base64 | tr -d '\\n')"; fi`,
+].join("\n");
+
+/**
+ * The probe command, with both values sanitized to `[A-Za-z0-9_/.-]` by
+ * `processEvidenceDir`, so they need no shell quoting here.
+ */
+function processProbeCommand(dir: string, maxBytes: number): ShellCommand {
+  return shellCommand(`dir=${dir}; max=${maxBytes}\n${PROCESS_PROBE_WRAPPER}`);
+}
+
+/** The attempt's own evidence directory. Attempt ids are caller text: keep them in it. */
+function processEvidenceDir(attemptId: string): string {
+  const safe = attemptId.replace(/[^A-Za-z0-9_-]/g, "_");
+  return `${PROCESS_DIR_ROOT}/${safe === "" ? "attempt" : safe}`;
+}
+
+/** One probe document. `null` means the evidence contradicts itself. */
+type ProbedProcess = {
+  bootId: string;
+  pid: number;
+  startedAt: number;
+  exitCode: number | null;
+  state: "running" | "lost" | null;
+  stdout: string | null;
+  stderr: string | null;
+};
+
+/** Base64 log bytes back to text; `null` only when the probe omitted the field. */
+function decodeProbedTail(encoded: string | undefined): string | null {
+  if (encoded === undefined) return null;
+  try {
+    const binary = atob(encoded);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return utf8.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function parseProbe(stdout: string): ProbedProcess | null {
+  const fields = new Map<string, string>();
+  for (const line of stdout.split("\n")) {
+    const at = line.indexOf("=");
+    if (at <= 0) continue;
+    const key = line.slice(0, at);
+    if (!fields.has(key)) fields.set(key, line.slice(at + 1));
+  }
+  const bootId = fields.get("boot");
+  const pid = Number(fields.get("pid"));
+  const startedAt = Number(fields.get("started"));
+  const rawExit = fields.get("exit");
+  const rawState = fields.get("state");
+  if (bootId === undefined || bootId === "") return null;
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (!Number.isInteger(startedAt) || startedAt <= 0) return null;
+  const exitCode = rawExit === undefined ? null : Number(rawExit);
+  if (exitCode !== null && (!Number.isInteger(exitCode) || exitCode < 0)) return null;
+  if (rawState !== undefined && rawState !== "running" && rawState !== "lost") return null;
+  // No exit code AND no liveness answer: the evidence cannot state an outcome.
+  if (exitCode === null && rawState === undefined) return null;
+  return {
+    bootId,
+    pid,
+    startedAt,
+    exitCode,
+    state: rawState ?? null,
+    stdout: decodeProbedTail(fields.get("out")),
+    stderr: decodeProbedTail(fields.get("err")),
+  };
+}
+
+/**
+ * The one "no evidence" answer. Frozen: it is handed to callers as-is, and
+ * nothing may turn an unreadable probe into a state the evidence did not state.
+ */
+const UNAVAILABLE_OBSERVATION: SandboxObservation = Object.freeze({
+  state: "unavailable",
+  pid: null,
+  bootId: null,
+  startedAt: null,
+  exitCode: null,
+  stdoutTail: null,
+  stderrTail: null,
+  complete: false,
+});
 
 function normalizedTimeoutMs(requested: number | undefined): number {
   const ms = requested ?? DEFAULT_EXEC_TIMEOUT_MS;
@@ -546,6 +765,13 @@ const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 
 const utf8 = new TextDecoder();
 const utf8Encoder = new TextEncoder();
+
+/** The last `maxBytes` bytes of `text`, never a broken code point at the cut. */
+function tailByBytes(text: string, maxBytes: number): string {
+  const bytes = utf8Encoder.encode(text);
+  if (bytes.byteLength <= maxBytes) return text;
+  return utf8.decode(bytes.slice(bytes.byteLength - maxBytes)).replace(/^\uFFFD+/, "");
+}
 
 async function writeExecStdin(stream: WritableStream | null, payload: Uint8Array): Promise<void> {
   if (stream === null) throw new Error("the container exec opened no stdin stream");
@@ -712,6 +938,67 @@ export class SandboxV1 extends DurableObject {
     });
   }
 
+  /**
+   * Read-only observation of this attempt's paid process (ADR
+   * sandbox-observation). Probe-only, like `runMarked`: it never starts a
+   * container and never touches the runner. The caller's absolute deadline is
+   * the ONE budget — the marker proof, the probe and the tail reads all share
+   * it, and none of them gets a bound of its own.
+   *
+   * `unavailable` is the answer whenever the evidence cannot speak: no
+   * container, no matching marker, no directory, an unreadable boot identity
+   * or a boot that is not the one the evidence was recorded on (a reused PID
+   * never inherits an old attempt).
+   */
+  async observeProcess(
+    marker: string,
+    attemptId: string,
+    opts: { deadlineEpochMs: number },
+  ): Promise<SandboxObservation> {
+    return this.exclusive(async () => {
+      if (this.revoked) return UNAVAILABLE_OBSERVATION;
+      let container: Container;
+      try {
+        container = this.container;
+      } catch {
+        return UNAVAILABLE_OBSERVATION;
+      }
+      if (!container.running) return UNAVAILABLE_OBSERVATION;
+      const deadlineEpochMs = opts.deadlineEpochMs;
+      if (!(deadlineEpochMs - Date.now() > KILL_GRACE_MS)) return UNAVAILABLE_OBSERVATION;
+      const proof = await this.readMarker(container, deadlineEpochMs);
+      if (proof.kind !== "bytes" || proof.text !== marker) return UNAVAILABLE_OBSERVATION;
+      if (!(deadlineEpochMs - Date.now() > KILL_GRACE_MS)) return UNAVAILABLE_OBSERVATION;
+      let probed: ProbedProcess | null = null;
+      try {
+        const read = await boundedAwait(
+          this.execCommand(container, processProbeCommand(processEvidenceDir(attemptId), PROCESS_TAIL_MAX_BYTES), {
+            deadlineEpochMs,
+          }),
+          deadlineEpochMs,
+        );
+        if (read !== AWAIT_EXPIRED && !("kind" in read) && read.exitCode === 0) probed = parseProbe(read.stdout);
+      } catch {
+        return UNAVAILABLE_OBSERVATION;
+      }
+      if (probed === null) return UNAVAILABLE_OBSERVATION;
+      const state: SandboxProcessState =
+        probed.exitCode !== null ? "exited" : probed.state === "running" ? "running" : "lost";
+      return {
+        state,
+        pid: probed.pid,
+        bootId: probed.bootId,
+        startedAt: probed.startedAt,
+        exitCode: probed.exitCode,
+        stdoutTail:
+          probed.stdout === null ? null : tailByBytes(redactSecrets(probed.stdout), PROCESS_TAIL_MAX_BYTES),
+        stderrTail:
+          probed.stderr === null ? null : tailByBytes(redactSecrets(probed.stderr), PROCESS_TAIL_MAX_BYTES),
+        complete: state === "exited",
+      };
+    });
+  }
+
   async destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome> {
     if (!isRetentionProof(retention)) return "unknown";
     return this.exclusive(async () => {
@@ -810,6 +1097,7 @@ export class SandboxV1 extends DurableObject {
         ...(observe === undefined ? {} : { evidence: null }),
       };
     }
+    const evidenceDir = observe === undefined ? null : processEvidenceDir(observe.attemptId);
     const argv =
       deadlineMs === undefined
         ? [
@@ -820,15 +1108,28 @@ export class SandboxV1 extends DurableObject {
             "-lc",
             command,
           ]
-        : [
-            "/bin/sh",
-            "-c",
-            EXEC_DEADLINE_WRAPPER,
-            "mstar-deadline",
-            String(Math.floor(deadlineMs / 1000)),
-            String(KILL_GRACE_MS),
-            command,
-          ];
+        : evidenceDir === null
+          ? [
+              "/bin/sh",
+              "-c",
+              EXEC_DEADLINE_WRAPPER,
+              "mstar-deadline",
+              String(Math.floor(deadlineMs / 1000)),
+              String(KILL_GRACE_MS),
+              command,
+            ]
+          : [
+              "/bin/sh",
+              "-c",
+              EXEC_DEADLINE_EVIDENCE_WRAPPER,
+              "mstar-deadline",
+              String(Math.floor(deadlineMs / 1000)),
+              String(KILL_GRACE_MS),
+              evidenceDir,
+              PROCESS_EVIDENCE_WRAPPER,
+              String(PROCESS_LOG_MAX_BYTES),
+              command,
+            ];
     // `container.exec` itself can stall (readiness, supervisor). With an
     // absolute deadline the call is bounded host-side too, so a wedged platform
     // RPC cannot hold the DO's exclusive gate past the attempt's own instant.
@@ -1005,11 +1306,6 @@ export class SandboxV1 extends DurableObject {
       facts[FACT_MAX_ENTRIES - 1] = { fact: "truncated", line: `${factsDropped} dropped` };
     };
 
-    const tailByBytes = (text: string, maxBytes: number): string => {
-      const bytes = utf8Encoder.encode(text);
-      if (bytes.byteLength <= maxBytes) return text;
-      return utf8.decode(bytes.slice(bytes.byteLength - maxBytes)).replace(/^\uFFFD+/, "");
-    };
     /**
      * The last `limit` bytes of the joined segments, with the ORIGINAL bytes
      * those stored bytes represent. A segment whose redaction changed its text

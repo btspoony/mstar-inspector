@@ -42,6 +42,9 @@ type MarkerContainer = {
   ran: string[];
   markerWrites: number;
   markerReads: number;
+  /** What the process-evidence probe answers (the launch evidence's reader). */
+  probeExit: number;
+  probeStdout: string;
   execRejects: boolean;
   slow: Promise<void> | undefined;
   onMarkerRead: (() => void) | undefined;
@@ -64,6 +67,8 @@ function makeContainer(running = false): MarkerContainer {
     ran: [],
     markerWrites: 0,
     markerReads: 0,
+    probeExit: 0,
+    probeStdout: "",
     execRejects: false,
     slow: undefined,
     onMarkerRead: undefined,
@@ -93,6 +98,10 @@ function makeContainer(running = false): MarkerContainer {
         const served = container.marker === null ? answer("", 3) : answer(container.marker, 0);
         container.onMarkerRead?.();
         return served;
+      }
+      if (command.includes("/tmp/mstar-process/")) {
+        container.ran.push(command);
+        return answer(container.probeStdout, container.probeExit);
       }
       if (container.slow !== undefined && command.includes("slow")) await container.slow;
       if (container.execRejects) throw new Error("container exec reply lost");
@@ -821,5 +830,102 @@ describe("SandboxV1 marker gate", () => {
 
     expect(await sandbox.destroyMarked(MARKER_A, RETAINED)).toBe("destroyed");
     expect(container.destroyed).toBe(true);
+  });
+});
+
+describe("SandboxV1 process observation gate", () => {
+  const MARKER_A = attemptMarker(ATTEMPT_A);
+  const DEADLINE = (): number => Date.now() + 60_000;
+
+  test("a stopped slot is unavailable and starts nothing", async () => {
+    const container = makeContainer(false);
+    const sandbox = makeDo(container);
+
+    expect(await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).toEqual({
+      state: "unavailable",
+      pid: null,
+      bootId: null,
+      startedAt: null,
+      exitCode: null,
+      stdoutTail: null,
+      stderrTail: null,
+      complete: false,
+    });
+    expect(container.startCalls).toBe(0);
+    expect(container.ran).toEqual([]);
+  });
+
+  test("a foreign marker reads no evidence at all, and still starts nothing", async () => {
+    const container = makeContainer(true);
+    const sandbox = makeDo(container);
+    container.marker = attemptMarker(ATTEMPT_B);
+
+    expect((await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
+      "unavailable",
+    );
+    expect(container.startCalls).toBe(0);
+    expect(container.ran).toEqual([]);
+    expect(container.markerReads).toBe(1);
+  });
+
+  test("a retired slot answers from the durable fence, without touching the container", async () => {
+    const container = makeContainer(true);
+    const storage = storageDouble();
+    storage.set("attempt-revoked", true);
+    const sandbox = makeDo(container, storage);
+
+    expect((await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
+      "unavailable",
+    );
+    expect(container.startCalls).toBe(0);
+    expect(container.markerReads).toBe(0);
+    expect(container.ran).toEqual([]);
+  });
+
+  test("a probe that cannot prove the boot is unavailable: a reused PID is never the same process", async () => {
+    const container = makeContainer(true);
+    const sandbox = makeDo(container);
+    container.marker = MARKER_A;
+    container.probeExit = 6;
+
+    expect((await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).state).toBe(
+      "unavailable",
+    );
+    expect(container.startCalls).toBe(0);
+    expect(container.ran).toHaveLength(1);
+  });
+
+  test("a live process is reported as running from its own evidence", async () => {
+    const container = makeContainer(true);
+    const sandbox = makeDo(container);
+    container.marker = MARKER_A;
+    container.probeStdout = ["boot=boot-a", "pid=99", "started=1700000000000", "state=running", "out="].join("\n") + "\n";
+
+    expect(await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: DEADLINE() })).toEqual({
+      state: "running",
+      pid: 99,
+      bootId: "boot-a",
+      startedAt: 1_700_000_000_000,
+      exitCode: null,
+      stdoutTail: "",
+      stderrTail: null,
+      complete: false,
+    });
+    expect(container.startCalls).toBe(0);
+    // The observation issued ONE probe, in the attempt's own directory.
+    expect(container.ran).toHaveLength(1);
+    expect(container.ran[0]).toContain(`dir=/tmp/mstar-process/${ATTEMPT_A}`);
+  });
+
+  test("a spent deadline reads no marker and runs no probe", async () => {
+    const container = makeContainer(true);
+    const sandbox = makeDo(container);
+    container.marker = MARKER_A;
+
+    expect(
+      (await sandbox.observeProcess!(MARKER_A, ATTEMPT_A, { deadlineEpochMs: Date.now() - 1 })).state,
+    ).toBe("unavailable");
+    expect(container.markerReads).toBe(0);
+    expect(container.ran).toEqual([]);
   });
 });
