@@ -629,8 +629,8 @@ describe("collection refuses an unproven container", () => {
     // container whose paid state was never observed. Two independent paths to
     // the same veto: the unreadable `launched` row alone, and the workflow's
     // derived `unproven` flag.
-    expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown" });
-    expect(await cleanupAttempt(deps, ref, { headSha: SHA, unproven: true })).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown", released: false });
+    expect(await cleanupAttempt(deps, ref, { headSha: SHA, unproven: true })).toEqual({ retention: "unknown", released: false });
     // The wired handle WOULD destroy this container, so a cleanup that reached
     // it is observable: zero attempts is the veto, not a failed resolution.
     expect(destroyAttempts).toBe(0);

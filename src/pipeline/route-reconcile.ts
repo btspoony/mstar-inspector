@@ -15,6 +15,7 @@ import {
   phaseFailureRecord,
   settleAttemptFailureResult,
   type AttemptRef,
+  type CleanupRef,
   type PipelineEnv,
   type ProcessDeps,
 } from "./review-attempt-execution";
@@ -1050,6 +1051,39 @@ async function settleAppliedForeignLosers(env: ReviewRouteEnv, nowMs: number): P
   }
 }
 
+/**
+ * The teardown identity a settled row still carries when its adoption snapshot
+ * was never written (an attempt settled after a prepare-phase failure, say).
+ * The authoritative handoff payload names the PR, its admission row and the
+ * attempt; the snapshot's extra fields are paid-step state cleanup never reads.
+ * An incomplete payload is not guessed: null keeps the cleanup lease due so a
+ * later pass retries, and teardown never runs on an identity nobody proved.
+ */
+function cleanupIdentityOf(handoff: AttemptHandoff): CleanupRef | null {
+  const { payload, attemptId } = handoff;
+  if (attemptId === "") return null;
+  if (typeof payload.installation_id !== "number" || typeof payload.pr_number !== "number") return null;
+  if (typeof payload.owner !== "string" || payload.owner === "") return null;
+  if (typeof payload.repo !== "string" || payload.repo === "") return null;
+  return {
+    attemptId,
+    payload,
+    inflight: {
+      key: {
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        // Scopes acquisition only; the release matches the PR tuple and the
+        // attempt id.
+        workspace_id: "default",
+      },
+      attemptId,
+      ttlSeconds: 900,
+    },
+  };
+}
+
 async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promise<void> {
   for (const handoff of await listSettledCleanups(env.DB, { dueBeforeMs: nowMs, limit: ROUTE_RECOVERY_LIMIT })) {
     try {
@@ -1069,44 +1103,54 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
       if (env.checks !== undefined) deps.checks = env.checks;
       const finalizeRecheck = await ensureRecheckAccounting(env, handoff, nowMs, false);
       if (finalizeRecheck !== null) await finalizeRecheck();
-      if (handoff.adoption === null) continue;
-      const decoded = decodeWorkflowInput(handoff.adoption.json, {
-        attemptId: handoff.attemptId,
-        payload: handoff.payload,
-        deadlineMs: handoff.deadlineMs,
-        reviewedHeadSha: handoff.reviewedHeadSha,
-      });
-      if (decoded === null) continue;
-      const ref: AttemptRef = {
-        ...decoded.ref,
-        attemptId: handoff.attemptId,
-        payload: handoff.payload,
-        inflight: {
-          key: {
-            installation_id: handoff.payload.installation_id,
-            owner: handoff.payload.owner,
-            repo: handoff.payload.repo,
-            pr_number: handoff.payload.pr_number,
-            workspace_id: decoded.ref.inflight?.key.workspace_id ?? "default",
-          },
+      // A snapshot-less row still has an authoritative teardown identity; a row
+      // whose stored snapshot does not decode is never guessed.
+      let ref: CleanupRef | null;
+      if (handoff.adoption === null) {
+        ref = cleanupIdentityOf(handoff);
+      } else {
+        const decoded = decodeWorkflowInput(handoff.adoption.json, {
           attemptId: handoff.attemptId,
-          ttlSeconds: decoded.ref.inflight?.ttlSeconds ?? 900,
-        },
-      };
+          payload: handoff.payload,
+          deadlineMs: handoff.deadlineMs,
+          reviewedHeadSha: handoff.reviewedHeadSha,
+        });
+        ref =
+          decoded === null
+            ? null
+            : {
+                ...decoded.ref,
+                attemptId: handoff.attemptId,
+                payload: handoff.payload,
+                inflight: {
+                  key: {
+                    installation_id: handoff.payload.installation_id,
+                    owner: handoff.payload.owner,
+                    repo: handoff.payload.repo,
+                    pr_number: handoff.payload.pr_number,
+                    workspace_id: decoded.ref.inflight?.key.workspace_id ?? "default",
+                  },
+                  attemptId: handoff.attemptId,
+                  ttlSeconds: decoded.ref.inflight?.ttlSeconds ?? 900,
+                },
+              };
+      }
+      // No identity, no teardown: the due instant stays durable.
+      if (ref === null) continue;
       const cleaned = await cleanupAttempt(deps, ref, { headSha: handoff.reviewedHeadSha, settledCleanup: true });
-      if (cleaned.released) {
-        const finished = await env.DB.batch([
-          clearRecheckDutyStatement(env.DB, handoff.attemptId, false),
-          clearRefusalPendingStatement(env.DB, handoff.attemptId, false),
-          finishSettlementCleanupStatement(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs }),
-        ] as D1PreparedStatement[]);
-        if ((finished[2]?.meta.changes ?? 0) !== 1) {
-          emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
-            lane: "incomplete",
-            landed: [],
-            reason: "accounting-still-owed",
-          });
-        }
+      // An unproven teardown KEEPS the lease: the next pass retries it.
+      if (!cleaned.released) continue;
+      const finished = await env.DB.batch([
+        clearRecheckDutyStatement(env.DB, handoff.attemptId, false),
+        clearRefusalPendingStatement(env.DB, handoff.attemptId, false),
+        finishSettlementCleanupStatement(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs }),
+      ] as D1PreparedStatement[]);
+      if ((finished[2]?.meta.changes ?? 0) !== 1) {
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "incomplete",
+          landed: [],
+          reason: "accounting-still-owed",
+        });
       }
     } catch {
       // The due instant remains durable; a later pass retries teardown.

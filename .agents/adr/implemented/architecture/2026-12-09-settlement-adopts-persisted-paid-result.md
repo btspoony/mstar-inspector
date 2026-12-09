@@ -81,8 +81,8 @@ any `failure-row` effect follow that receipt alone.
 Owed, not ok: a denied collect entry or a same-attempt staging loser returns an owed disposition naming
 its real owner. A pre-send rejection discharges only with a durable terminal journal plus durable
 Check/handoff effects. `applied`/`failed` are read together with the handoff's `settled_ms`. The snapshot
-is validated against the authoritative handoff (including `reviewedHeadSha` when the payload has no
-head), and cleanup identity comes from that row, never from snapshot nesting. Diagnostics withhold all
+is validated against the authoritative handoff (the handoff's `reviewedHeadSha` whenever it exists,
+the payload head otherwise), and cleanup identity comes from that row, never from snapshot nesting. Diagnostics withhold all
 derived text until a usable exact set is loaded, and the producer applies exact redaction before any
 bound.
 

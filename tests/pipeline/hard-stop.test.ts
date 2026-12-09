@@ -232,7 +232,7 @@ describe("the paid exec at the frozen deadline", () => {
 
       // A `launched` row is the veto cleanup reads for itself: no proof that
       // nothing paid could be lost, so the slot is left alone.
-      expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown" });
+      expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown", released: false });
       expect(h.sandbox.destroyCalls).toBe(0);
     });
   });
@@ -493,7 +493,7 @@ describe("the launch claim is part of the attempt's clock", () => {
         kind: "budget-exhausted",
       });
       expect(failureRows(db)).toHaveLength(1);
-      expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "retained" });
+      expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "retained", released: true });
       expect(h.sandbox.destroyCalls).toBe(1);
     });
   });
@@ -604,7 +604,7 @@ describe("a container-side deadline refusal is a confirmed stop", () => {
         kind: "budget-exhausted",
       });
       expect(failureRows(db)).toHaveLength(1);
-      expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "retained" });
+      expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "retained", released: true });
       expect(h.sandbox.destroyCalls).toBe(1);
     });
   });

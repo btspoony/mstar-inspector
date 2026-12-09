@@ -29,7 +29,7 @@ export const ATTEMPT_EVENT_SOURCES = Object.freeze([
 export type AttemptEventSource = (typeof ATTEMPT_EVENT_SOURCES)[number];
 
 /**
- * The catalog's 52 unique names. `side_store_fault`, `consumer_settings_degraded`
+ * The catalog's 53 unique names. `side_store_fault`, `consumer_settings_degraded`
  * and `check_update_finished` have more than one `source`; the emit point picks
  * it, the name is stored once.
  *

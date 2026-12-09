@@ -2515,6 +2515,16 @@ export type RunnerConfig = {
   customProviders: readonly CustomProviderConsumerConfig[] | undefined;
 };
 
+/**
+ * What teardown reads from an attempt: the PR it holds admission for, the
+ * container it may own and the logging level. A settled row whose adoption
+ * snapshot was never written has no paid `AttemptRef`; its cleanup identity
+ * comes from the authoritative handoff row instead.
+ */
+export type CleanupRef = Pick<AttemptRef, "attemptId" | "payload" | "inflight"> & {
+  level?: ReviewLevel;
+};
+
 export type AttemptPhase = "prepare" | "review" | "collect" | "publish";
 
 type PhaseFailureBase = {
@@ -7286,9 +7296,9 @@ export function decodeWorkflowInput(
     payload: ReviewJobPayload;
     deadlineMs: number | null;
     /**
-     * The handoff's authoritative reviewed head. Required when the payload
-     * carries no head (an `issue_comment` delivery): the snapshot must name the
-     * SAME commit the attempt actually reviewed, never one of its own choosing.
+     * The handoff's authoritative reviewed head. When recorded it is the
+     * identity, whatever the payload says (an event head can go stale while the
+     * checkout reviews the live one); otherwise the payload head stands.
      */
     reviewedHeadSha?: string | null;
   },
@@ -7320,10 +7330,16 @@ export function decodeWorkflowInput(
   if (!same(snapshotPayload.repo, expect.payload.repo)) return null;
   if (!same(snapshotPayload.pr_number, expect.payload.pr_number)) return null;
   if (!same(snapshotPayload.head_sha ?? null, expect.payload.head_sha ?? null)) return null;
-  if (expect.payload.head_sha != null && snapshotHead !== expect.payload.head_sha) return null;
-  if (expect.payload.head_sha == null) {
-    // No payload head: the reviewed head is the only authority there is.
-    if (expect.reviewedHeadSha == null || snapshotHead !== expect.reviewedHeadSha) return null;
+  // The reviewed head the prepare phase recorded on the authoritative row is
+  // the authority: a delivery whose payload head went stale still checked out
+  // (and snapshotted) the head the attempt actually reviewed. Without that
+  // record the payload head is the only identity there is, and when neither
+  // exists nothing names the commit.
+  const reviewedHead = expect.reviewedHeadSha ?? null;
+  if (reviewedHead !== null) {
+    if (snapshotHead !== reviewedHead) return null;
+  } else if (expect.payload.head_sha == null || snapshotHead !== expect.payload.head_sha) {
+    return null;
   }
   if (typeof candidate.ref.deadlineMs !== "number") return null;
   if (expect.deadlineMs === null) {
@@ -7334,7 +7350,6 @@ export function decodeWorkflowInput(
     // The frozen deadline is part of the attempt's identity, not a hint.
     return null;
   }
-  if (snapshotPayload.head_sha != null && snapshotPayload.head_sha !== snapshotHead) return null;
   // The structural fields collect reads: a corrupt snapshot must be refused
   // HERE, never discovered halfway through building a publication.
   const prepared = candidate.prepared;
@@ -7365,18 +7380,16 @@ export async function adoptStoredResult(
     finalizeOnly: options.finalizeOnly,
     ...(options.adoptionToken === undefined ? {} : { adoptionToken: options.adoptionToken }),
   });
+  // The launch row is THIS adoption's own read: the fence it states, and the
+  // persisted instant it reports, come from that row — never a synthetic one.
+  const { launch, unreadable } = await readLaunchFence(deps, ref.attemptId);
   if (adopted.outcome !== null) {
+    const fence = settlementFenceOf(unreadable ? "unreadable" : launch);
     return {
       outcome: adopted.outcome,
       adopted: true,
-      fence: settlementFenceOf({
-        state: "persisted",
-        claimedAtMs: 0,
-        launchedAtMs: 0,
-        persistedAtMs: 0,
-        execution: { run: { stdout: "", stderr: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null },
-        checkOwedMs: null,
-      }),
+      fence,
+      persistedAtMs: fence.persistedAtMs,
       errorClass: null,
       discharge: adopted.discharge,
       adoptionRetryable: adopted.retryable,
@@ -7392,6 +7405,7 @@ export async function adoptStoredResult(
     outcome: { kind: "unknown" },
     adopted: true,
     fence: settlementFenceOf("unreadable"),
+    persistedAtMs: null,
     errorClass: null,
     discharge: adopted.discharge,
     adoptionRetryable: adopted.retryable,
@@ -7405,6 +7419,11 @@ export type SettlementConclusion = {
   adopted: boolean;
   /** The launch fence this settlement itself read (never a second decode). */
   fence: SettlementFence;
+  /**
+   * The paid result's persisted instant as the fence read it, or null when no
+   * launch row proved one. The owed diagnostic states THIS, never epoch 0.
+   */
+  persistedAtMs: number | null;
   /** The sanitized failure class, or null when nothing could be proven clean. */
   errorClass: string | null;
   /** What the delivery discharged; `discharged: false` means work is still owed. */
@@ -7485,6 +7504,7 @@ export async function settleAttemptFailureResult(
       outcome: { kind: "unknown" },
       adopted: false,
       fence,
+      persistedAtMs: fence.persistedAtMs,
       errorClass: null,
       discharge: { discharged: true },
       adoptionRetryable: false,
@@ -7509,6 +7529,7 @@ export async function settleAttemptFailureResult(
         outcome: adopted.outcome,
         adopted: true,
         fence,
+        persistedAtMs: fence.persistedAtMs,
         errorClass: null,
         discharge: adopted.discharge,
         adoptionRetryable: retryable,
@@ -7521,6 +7542,7 @@ export async function settleAttemptFailureResult(
         outcome: settled.outcome,
         adopted: false,
         fence,
+        persistedAtMs: fence.persistedAtMs,
         errorClass: settled.errorClass,
         discharge: adopted.discharge,
         adoptionRetryable: retryable,
@@ -7532,6 +7554,7 @@ export async function settleAttemptFailureResult(
     outcome: settled.outcome,
     adopted: false,
     fence,
+    persistedAtMs: fence.persistedAtMs,
     errorClass: settled.errorClass,
     discharge: { discharged: true },
     adoptionRetryable: retryable,
@@ -8132,12 +8155,14 @@ export type CleanupInput = {
 
 export async function cleanupAttempt(
   deps: ProcessDeps,
-  ref: AttemptRef,
+  ref: CleanupRef,
   input: CleanupInput = {},
 ): Promise<CleanupOutcome> {
   const { payload, attemptId, inflight } = ref;
   const sandboxId = attemptSandboxId(attemptId);
-  const fields = attemptFields(payload, ref.level, attemptId, input.headSha ?? null);
+  // A snapshot-less settled row has no recorded level; its log fields then
+  // carry the payload identity alone.
+  const fields = ref.level === undefined ? undefined : attemptFields(payload, ref.level, attemptId, input.headSha ?? null);
   const baseFields: ConsumerLogFields | undefined = undefined;
   // Financial terminal cleanup: a retry whose policy is exhausted, or one that
   // exits before `prepareAttempt` runs, must not leave this attempt's Credits

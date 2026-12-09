@@ -836,6 +836,8 @@ async function recordSettlementUnobserved(
   failure: PhaseFailure,
   facts: {
     fence: SettlementFence;
+    /** The launch's own persisted instant the settlement read, or null. */
+    persistedAtMs: number | null;
     errorClass: string | null;
     discharge: PublishDischarge;
   },
@@ -867,7 +869,7 @@ async function recordSettlementUnobserved(
               error_class: facts.errorClass,
               launch: fence.launch,
               launch_detail: fence.code,
-              persisted_at_ms: fence.persistedAtMs,
+              persisted_at_ms: facts.persistedAtMs,
               disposition: "owed",
               owner,
               ...(discharge === null ? {} : { discharge: discharge.reason }),
@@ -1379,6 +1381,7 @@ export async function runReviewAttemptWorkflow(
             execution: { run: { stdout: "", stderr: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null },
             checkOwedMs: null,
           } : null),
+          persistedAtMs: reviewOutcome.state === "persisted" ? reviewOutcome.persistedAtMs : null,
           errorClass: null,
           discharge: collected.discharge,
         });
@@ -1551,11 +1554,14 @@ export async function runReviewAttemptWorkflow(
         // that reached none. Its handoff (`settling_ms`, written above) is the
         // recovery lane's entry, and the owed row names that lane.
         const handoffOwner = settlement.discharge.discharged ? null : settlement.discharge.owner;
-        if (outcome.kind === "unknown"
-          ? settlement.fence.owner !== "operator"
-          : handoffOwner !== null && settlement.fence.owner !== "operator") settlementOwed = true;
+        // Every unobserved outcome stays owed, operator-owned included: the row that
+        // declares the attempt owed must not tear its own launch down.
+        if (outcome.kind === "unknown" || (handoffOwner !== null && settlement.fence.owner !== "operator")) {
+          settlementOwed = true;
+        }
         await recordSettlementUnobserved(deps, ref, "settle-failure", ctx.attempt, settledFailure, {
           fence: settlement.fence,
+          persistedAtMs: settlement.persistedAtMs,
           errorClass: settlement.errorClass,
           discharge: settlement.discharge,
         });
@@ -1596,7 +1602,12 @@ export async function runReviewAttemptWorkflow(
         "cleanup",
         { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
         async () => {
-          if (handedOff || settlementOwed) return { cleaned: false, skipped: true };
+          // An owed settlement keeps its launch for the lane that owns it, but a
+          // lost paid reply is stopped HERE: the child may still run and no later
+          // lane can prove a stop, so the stop-proof teardown is never held.
+          if (handedOff || (settlementOwed && cleanup.stopPaidChild !== true)) {
+            return { cleaned: false, skipped: true };
+          }
           await cleanupAttempt(deps, ref, cleanup);
           return { cleaned: true, skipped: false };
         },

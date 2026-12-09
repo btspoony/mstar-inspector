@@ -81,6 +81,7 @@ import type {
 const { phaseFailureRecord } = await import("../../src/pipeline/review-attempt-execution");
 const { AttemptUnknownError } = await import("../../src/pipeline/review-attempt");
 const {
+  adoptStoredResult,
   cleanupAttempt,
   collectAttempt,
   createCheckSettlement,
@@ -1502,13 +1503,13 @@ describe("an unreadable activation fact is unknown, never a review failure", () 
     expect(concluded).toEqual([]);
     const failures = db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures").get() as { n: number };
     expect(failures.n).toBe(0);
-    // The launch row still proves `no-paid-work`, so cleanup releases capacity
-    // and fences the slot: an unknown outcome holds nothing when D1 shows that
-    // nothing paid could be lost (design D6, "behaviour change to note").
-    expect(h.sandbox.destroyCalls).toBe(1);
+    // An unobserved outcome is owed: cleanup is HELD whatever the fence owner,
+    // so the launch keeps the state the owed disposition names and the
+    // admission row stays until an operator settles it.
+    expect(h.sandbox.destroyCalls).toBe(0);
     const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight").all() as Array<{ attempt_id: string }>;
-    expect(inflight).toEqual([]);
-    expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).not.toBe("failed");
+    expect(inflight).toHaveLength(1);
+    expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("provisioned");
   });
 });
 
@@ -4465,13 +4466,11 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         },
       });
 
-      // Cleanup re-reads the same fence and fails closed, so the instance ends
-      // in error — but the owed disposition was written BEFORE it.
-      await expect(runReviewAttemptWorkflow(deps, ref, step, async () => {})).rejects.toThrow(
-        /recorded result cannot be read back/,
-      );
+      // The owed disposition is written, and cleanup is HELD: the unreadable
+      // fence is never re-read to tear anything down.
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
 
-      expect(settleResults).toEqual([{ settled: false, settlement: "owed" }]);
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
       expect(failureRows(db)).toHaveLength(0);
       expect(recorder.terminalized).toHaveLength(0);
@@ -5566,6 +5565,46 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     });
 
+    test("a delivery whose payload head went stale pays once and snapshots the reviewed head", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      // The webhook's head is stale; the checkout lands on the live head.
+      const payload = makePayload({ head_sha: "f".repeat(40) });
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const runs = paidRuns();
+
+      await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+
+      // The reviewed head is the round-trip authority: the stale payload head
+      // does not refuse the paid step, and the attempt pays exactly once.
+      expect(paidRuns()).toBe(runs + 1);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      const row = db.raw
+        .prepare(
+          `SELECT workflow_input_json, json_extract(payload_json, '$.reviewedHeadSha') AS reviewed
+             FROM review_attempt_handoffs WHERE attempt_id = ?`,
+        )
+        .get(ATTEMPT_ID) as { workflow_input_json: string | null; reviewed: string | null };
+      expect(row.reviewed).toBe(SHA);
+      expect(row.workflow_input_json).not.toBeNull();
+    });
+
     test("a snapshot naming another attempt is fail-closed", async () => {
       const recorder = checkRecorder();
       const { db, payload, json } = await adoptableAttempt(recorder, Date.now() - 1_000);
@@ -5711,6 +5750,10 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         )
         .get(ATTEMPT_ID) as { data_json: string } | null;
       expect(row).not.toBeNull();
+      const launchRow = db.raw
+        .prepare("SELECT persisted_at_ms FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { persisted_at_ms: number | null };
+      expect(launchRow.persisted_at_ms).toEqual(expect.any(Number));
       expect(JSON.parse(row!.data_json)).toMatchObject({
         step: "settle-failure",
         step_attempt: 1,
@@ -5721,6 +5764,8 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         // generic incomplete lane's (QC3-05 ownership).
         owner: "adoption-lane",
         head_sha: SHA,
+        // The owed row joins the launch row's own persisted instant.
+        persisted_at_ms: launchRow.persisted_at_ms,
       });
       // No workflow_settlement_finished claiming a completed settlement.
       const finished = db.raw
@@ -5729,6 +5774,80 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         )
         .all(ATTEMPT_ID) as Array<{ data_json: string }>;
       expect(finished.some((event) => JSON.parse(event.data_json).kind === "unknown")).toBe(true);
+    });
+
+    test("the scheduled adoption conclusion states the launch's own persisted instant", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const { deps } = await makeDeps({ db });
+      deps.checks = recorder.checks;
+      const launch = db.raw
+        .prepare("SELECT persisted_at_ms FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { persisted_at_ms: number | null };
+      expect(launch.persisted_at_ms).toEqual(expect.any(Number));
+
+      const conclusion = await adoptStoredResult(deps, ref, prepared);
+
+      // The fence and the reported instant both come from the launch row this
+      // adoption read — never a synthetic epoch 0.
+      expect(conclusion.fence).toMatchObject({ launch: "persisted", persistedAtMs: launch.persisted_at_ms });
+      expect(conclusion.persistedAtMs).toBe(launch.persisted_at_ms);
+    });
+
+    test("an operator-owned unknown settlement holds cleanup in every fence state", async () => {
+      // Each shape is an operator-owned fence no automatic lane selects; the
+      // settlement declares the attempt owed, so its own finally-cleanup must not
+      // abandon the launch or tear the container down.
+      const shapes = [
+        { name: "payable", state: "provisioned", sql: "UPDATE review_launches SET state = 'provisioned' WHERE attempt_id = ?", binds: [] as number[] },
+        {
+        name: "unreadable",
+        state: "persisted",
+        sql: "UPDATE review_launches SET state = 'persisted', launched_at_ms = ?, persisted_at_ms = ?, result_outcome = 'persisted', result_json = 'not json' WHERE attempt_id = ?",
+        binds: [Date.now(), Date.now()],
+      },
+        {
+          name: "paid-unknown",
+          state: "launched",
+          sql: "UPDATE review_launches SET state = 'launched', launched_at_ms = ? WHERE attempt_id = ?",
+          binds: [Date.now()],
+        },
+      ];
+      for (const shape of shapes) {
+        const { deps, db } = await makeDeps();
+        const payload = makePayload();
+        registerGitOpsCommands(h.sandbox, payload);
+        h.sandbox.resolvedSha = SHA;
+        const cleanupResults: unknown[] = [];
+        const base = inlineWorkflowStep();
+        const baseDo = base.do.bind(base) as (
+          name: string,
+          configOrCallback: unknown,
+          maybeCallback?: unknown,
+        ) => Promise<unknown>;
+        const step = {
+          ...base,
+          do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+            if (name === "review") {
+              // The paid result is not readable: the settlement must stay owed.
+              throw new AttemptUnknownError("the launch row is not payable", "review.internal.unclassified");
+            }
+            const output = await baseDo(name, configOrCallback, maybeCallback);
+            if (name === "prepare") db.raw.prepare(shape.sql).run(...shape.binds, ATTEMPT_ID);
+            if (name === "cleanup") cleanupResults.push(output);
+            return output;
+          },
+        } as unknown as WorkflowStep;
+
+        await runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {});
+
+        expect(cleanupResults).toEqual([{ cleaned: false, skipped: true }]);
+        const launch = db.raw.prepare("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+          state: string;
+        };
+        expect(launch.state).toBe(shape.state);
+        expect(h.sandbox.destroyCalls).toBe(0);
+      }
     });
   });
 

@@ -748,8 +748,9 @@ when that receipt exists; a lost guard leaves the row (and its container) to its
   the Check/handoff effects are durable; a refused mark stays owed to the publication lane.
 - An `applied`/`failed` journal is consulted together with the handoff's own `settled_ms`, never on
   phase alone: `ok` requires a durable completion fact.
-- The snapshot is validated against the AUTHORITATIVE row: payload identity, frozen deadline, and —
-  when the payload carries no head (`issue_comment`) — the handoff's `reviewedHeadSha`. Cleanup's
+- The snapshot is validated against the AUTHORITATIVE row: payload identity, frozen deadline, and the
+  handoff's `reviewedHeadSha` whenever it exists (the payload head otherwise) — a delivery whose event
+  head went stale still reviews, and snapshots, the head the checkout landed on. Cleanup's
   inflight identity is rebuilt from the handoff payload and attempt id, never from snapshot nesting; an
   unverifiable identity refuses with no side effects.
 - Diagnostics are withheld, not guessed: until a USABLE exact credential set is loaded (the read is
