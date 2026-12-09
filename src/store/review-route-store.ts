@@ -2752,12 +2752,18 @@ export async function landAdoptionExpiryFailure(
       WHERE ${adoptionExpiryGuardSql("h", "?", "?")})`;
   const insert = settlementFailureRowStatement(db, input.failure, input.attemptId, {
     guard,
-    binds: [input.attemptId, input.expectedNextAttemptMs],
+    // attempt bind + the claim token twice (next-due and fence-until).
+    binds: [input.attemptId, input.expectedNextAttemptMs, input.expectedNextAttemptMs],
   });
   const mark = settlementStatement(
     db,
     `attempt_id = ? AND ${adoptionExpiryGuardSql("review_attempt_handoffs", "?", "?")}`,
-    [input.attemptId, String(input.expectedNextAttemptMs)],
+    [
+      input.attemptId,
+      input.attemptId,
+      String(input.expectedNextAttemptMs),
+      String(input.expectedNextAttemptMs),
+    ],
     plan.landed,
     plan.required,
     input.nowMs,

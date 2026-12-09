@@ -799,6 +799,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         attemptId: handoff.attemptId,
         payload: handoff.payload,
         deadlineMs: handoff.deadlineMs,
+        reviewedHeadSha: handoff.reviewedHeadSha,
       });
       if (snapshot === null) {
         // Fail closed: an unreadable or mismatched input is NEVER guessed. The
@@ -821,7 +822,32 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         env.waitUntil === undefined ? undefined : { waitUntil: env.waitUntil },
       );
       if (env.checks !== undefined) deps.checks = env.checks;
-      const ref: AttemptRef = { ...snapshot.ref, attemptId: handoff.attemptId };
+      // Identity comes from the AUTHORITATIVE row, never from snapshot nesting:
+      // the handoff payload names the delivery, and the attempt id is the
+      // stored one. An unverifiable identity refuses (no side effects).
+      const authoritative = { ...snapshot.ref, attemptId: handoff.attemptId, payload: handoff.payload };
+      if (authoritative.inflight?.attemptId !== undefined && authoritative.inflight.attemptId !== handoff.attemptId) {
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "identity-mismatch",
+        });
+        continue;
+      }
+      const ref: AttemptRef = {
+        ...authoritative,
+        inflight: {
+          key: {
+            installation_id: handoff.payload.installation_id,
+            owner: handoff.payload.owner,
+            repo: handoff.payload.repo,
+            pr_number: handoff.payload.pr_number,
+            workspace_id: authoritative.inflight?.key.workspace_id ?? "default",
+          },
+          attemptId: handoff.attemptId,
+          ttlSeconds: authoritative.inflight?.ttlSeconds ?? 900,
+        },
+      };
       if ((await hydrateAttemptHost(handoff.payload, deps)) === "paused") {
         await advanceAdoption(env.DB, {
           attemptId: handoff.attemptId,

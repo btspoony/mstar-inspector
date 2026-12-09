@@ -740,7 +740,9 @@ async function recordPlatformBoundaryFailure(
   facts: BoundaryFacts,
   err: unknown,
 ): Promise<void> {
-  const sanitize = await diagnosticSanitizer(deps, ref.attemptId);
+  const read = await boundedBestEffort(diagnosticSanitizer(deps, ref.attemptId), SECRETS_READ_BUDGET_MS);
+  const sanitize =
+    read === null ? (_text: string): string | null => null : read.value;
   const platformClass = sanitize(errorClassOf(err) ?? "unknown");
   /**
    * Only a bare class NAME may be persisted. The raw platform class is free
@@ -919,7 +921,9 @@ async function tracedStep<T>(
    * only joins it when the exact set is available to redact against; otherwise
    * the fixed classification stands alone.
    */
-  let stepSecrets: readonly string[] | null = [];
+  /** Unknown until a usable exact set is loaded; `unavailable` withholds all free text. */
+  let stepSecrets: readonly string[] | null = null;
+  let secretsState: "unknown" | "ready" | "unavailable" = "unknown";
   let secretsRead = false;
   const loadSecrets = async (): Promise<void> => {
     if (secretsRead) return;
@@ -929,18 +933,21 @@ async function tracedStep<T>(
       // fixed-fact event. A timeout is the same "cannot be opened" answer.
       const read = await boundedBestEffort(sealedSecretValues(deps, ref.attemptId), SECRETS_READ_BUDGET_MS);
       stepSecrets = read === null ? null : read.value;
+      secretsState = stepSecrets === null ? "unavailable" : "ready";
     } catch {
       stepSecrets = null;
+      secretsState = "unavailable";
     }
   };
   const submitFailed = (attempt: number | null, err: unknown, message?: string): void => {
     const raw = message ?? (err instanceof Error ? err.message : String(err));
     const rawClass = errorClassOf(err) ?? null;
-    // Producer-side EXACT redaction first (the writer's own pass is shape-first),
-    // then the bound. Without a usable sealed set nothing derived is written.
-    const exact = stepSecrets === null ? null : redactExactSecrets(raw, stepSecrets);
-    const exactClass =
-      stepSecrets === null || rawClass === null ? null : redactExactSecrets(rawClass, stepSecrets);
+    // Producer-side EXACT redaction on the COMPLETE text first (the writer's own
+    // pass is shape-first), then the bound. Until a USABLE exact set exists —
+    // unknown or unavailable — nothing derived is written at all.
+    const usable = secretsState === "ready" && stepSecrets !== null;
+    const exact = usable ? redactExactSecrets(raw, stepSecrets!) : null;
+    const exactClass = usable && rawClass !== null ? redactExactSecrets(rawClass, stepSecrets!) : null;
     submitWorkflowEvents(deps, ref, [
       stepEventInput(
         ref,
@@ -950,10 +957,10 @@ async function tracedStep<T>(
         {
           error_class: exactClass,
           ...(exact === null
-            ? { detail: "withheld: the sealed credential set could not be opened" }
+            ? { detail: "withheld: no usable sealed credential set for this step" }
             : { detail: boundRecordedText(exact) }),
         },
-        stepSecrets ?? undefined,
+        usable ? stepSecrets! : undefined,
       ),
     ]);
   };

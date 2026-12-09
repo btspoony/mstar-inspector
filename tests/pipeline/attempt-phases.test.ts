@@ -49,6 +49,7 @@ import {
   claimAdoption,
   advanceAdoption,
   acquireAdoptionFence,
+  landAdoptionExpiryFailure,
   releaseAdoptionFence,
   deliveryKeyOf,
   listIncompleteSettlements,
@@ -4693,6 +4694,121 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(recorder.terminalized).toHaveLength(0);
     });
 
+    test("the expired-adoption write proves its token and its shape inside the batch", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      // The scheduler claims first: its due instant becomes the batch's token.
+      const token = due + 60_000;
+      expect(
+        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due }),
+      ).toBe(true);
+      const expiryFailure = {
+        target_id: payload.targetId,
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        head_sha: payload.head_sha ?? SHA,
+        stage: "pipeline" as const,
+        code: "review.publish.deadline_spent" as const,
+        id: ATTEMPT_ID,
+        trackId: ATTEMPT_ID,
+        message: "the adoption window closed",
+        error: "the adoption window closed before a publication journal existed",
+      };
+      // (a) A fence token that is NOT ours writes nothing.
+      expect(
+        await landAdoptionExpiryFailure(db as never, {
+          attemptId: ATTEMPT_ID,
+          failure: expiryFailure,
+          expectedNextAttemptMs: token + 1,
+          nowMs: Date.now(),
+        }),
+      ).toEqual({ inserted: false, marked: false });
+      expect(failureRows(db)).toHaveLength(0);
+      // (b) A journal that appeared since the precheck writes nothing either.
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES ('pub-expiry', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 1, 'pending', ?, ?)`,
+        )
+        .run(
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha,
+          JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+          1,
+          1,
+        );
+      expect(
+        await landAdoptionExpiryFailure(db as never, {
+          attemptId: ATTEMPT_ID,
+          failure: expiryFailure,
+          expectedNextAttemptMs: token,
+          nowMs: Date.now(),
+        }),
+      ).toEqual({ inserted: false, marked: false });
+      expect(failureRows(db)).toHaveLength(0);
+      // (c) With the journal gone and our token intact, ONE row and ONE mark land.
+      db.raw.prepare("DELETE FROM review_publications WHERE id = 'pub-expiry'").run();
+      const landed = await landAdoptionExpiryFailure(db as never, {
+        attemptId: ATTEMPT_ID,
+        failure: expiryFailure,
+        expectedNextAttemptMs: token,
+        nowMs: Date.now(),
+      });
+      // The INSERT is the receipt this pass owns. The mark is guarded by the
+      // same predicate but its own completeness set may still owe a claim
+      // stamp, so it is best-effort exactly like the live settlement's.
+      expect(landed.inserted).toBe(true);
+      expect(failureRows(db)).toHaveLength(1);
+      // (d) A SECOND pass over the same row is no receipt: the row already exists.
+      expect(
+        (
+          await landAdoptionExpiryFailure(db as never, {
+            attemptId: ATTEMPT_ID,
+            failure: expiryFailure,
+            expectedNextAttemptMs: token,
+            nowMs: Date.now(),
+          }).catch(() => ({ inserted: false, marked: false }))
+        ).inserted,
+      ).toBe(false);
+    });
+
+    test("a claim token taken over mid-pass cannot re-arm the lane", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, 1_000);
+      const claimedToken = 1_000 + 60_000;
+      expect(
+        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: claimedToken, nowMs: 1_000 }),
+      ).toBe(true);
+      // A replacement host claims a later instant: the first host's token dies.
+      expect(
+        await claimAdoption(db as never, {
+          attemptId: ATTEMPT_ID,
+          dueMs: claimedToken,
+          nextAttemptMs: claimedToken + 60_000,
+          nowMs: claimedToken,
+        }),
+      ).toBe(true);
+      expect(
+        await advanceAdoption(db as never, {
+          attemptId: ATTEMPT_ID,
+          dueMs: claimedToken + 120_000,
+          expectedNextAttemptMs: claimedToken,
+          nowMs: claimedToken + 1,
+        }),
+      ).toBe(false);
+    });
+
     test("a typed publish failure is classified by the existing settlement, not retried forever", async () => {
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
@@ -7929,8 +8045,10 @@ describe("the Workflow's durable step trace", () => {
     const failed = review.filter((row) => row.event === "workflow_step_failed");
     expect(failed).toHaveLength(1);
     expect(failed[0]!.data.step_attempt).toBe(1);
-    expect(failed[0]!.data.error_class).toBe("Error");
-    expect(String(failed[0]!.data.detail)).toContain("timed out the review");
+    // The platform failed the step BEFORE its callback, so no usable sealed set
+    // exists yet: the fixed withheld fields stand in for the raw message.
+    expect(failed[0]!.data.error_class).toBeNull();
+    expect(String(failed[0]!.data.detail)).toContain("withheld");
     expect(review.filter((row) => row.event === "workflow_step_completed")).toHaveLength(0);
   });
 
@@ -8002,7 +8120,8 @@ describe("the Workflow's durable step trace", () => {
     const failed = collect.filter((row) => row.event === "workflow_step_failed");
     expect(failed).toHaveLength(1);
     expect(failed[0]!.data.step_attempt).toBeNull();
-    expect(String(failed[0]!.data.detail)).toContain("before the collect callback");
+    // Same rule: a pre-callback failure writes fixed facts, never raw text.
+    expect(String(failed[0]!.data.detail)).toContain("withheld");
   });
 
   test("a frozen-clock attempt issues increasing logical stamps and completes after its facts", async () => {

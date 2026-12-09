@@ -598,3 +598,8 @@ Emit points the table above does not hold: catalog emit points that have no log 
 | Emit point | Mapping | Reason |
 |---|---|---|
 | `src/store/attempt-log-store.ts:431` | (b) `duplicated-detail` | `mirrorAttemptEvent` relays the same validated envelope metadata to Workers Logs. It omits `data` and `content`; for `sandbox_teardown` only, the projection adds the allowlisted disposition fields `result`, `retention` and `inflight_released`. A best-effort projection, not a second catalog emit point. |
+
+Close-out note (adoption lane): the adoption lane adds no log call and no event name — it emits the
+existing `reconcile_settlement_replayed` with `lane` `adoption` — so every per-file call/row count above
+is unchanged. The only changed emit POINTS are the two workflow diagnostics whose text is now withheld
+until a usable sealed set exists; they already own rows in the workflow-boundary section.

@@ -257,6 +257,37 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     expect(JSON.parse(boundary!.data_json).platform_error_class).toBe("other");
   });
 
+  test("a platform failure BEFORE the callback writes no raw text while the seal is unread", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    const opaque = "opaque-precallback-B4x9Q1";
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const platformError = Object.assign(new Error(`the step timed out ${opaque}`), {
+      name: `WorkflowInternalError ${opaque}`,
+    });
+    const failing = rpcStepDouble([], platformError);
+
+    await expect(
+      runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), failing, async () => {}),
+    ).rejects.toThrow();
+    await Promise.allSettled(pending);
+
+    const rows = db.raw
+      .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ?")
+      .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+    for (const row of rows) expect(row.data_json).not.toContain(opaque);
+    for (const line of h.logLines) {
+      expect(JSON.stringify(line.fields ?? {})).not.toContain(opaque);
+      expect(String(line.msg ?? "")).not.toContain(opaque);
+    }
+    const failed = rows.find(
+      (row) => (JSON.parse(row.data_json) as { step?: string }).step === "prepare" && row.data_json.includes("withheld"),
+    );
+    expect(failed).toBeDefined();
+  });
+
   test("a settlement fence names only a selector that reaches the launch state", () => {
     // The selectors: incomplete-settlement takes absent/failed/persisted;
     // lost-reply-sweep takes launched-without-result. Everything else has no

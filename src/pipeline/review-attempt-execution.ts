@@ -5376,6 +5376,15 @@ async function settleGateRefusal(
   return settlement.kind === "unknown" ? "unknown" : "settled";
 }
 
+/** The handoff's own completion fact: a durable receipt, never a phase guess. */
+async function readHandoffSettledMs(db: ProcessDeps["env"]["DB"], attemptId: string): Promise<number | null> {
+  const row = await db
+    .prepare(`SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?`)
+    .bind(attemptId)
+    .first<{ settled_ms: number | null }>();
+  return row?.settled_ms ?? null;
+}
+
 /** Whether one journal row is THIS attempt's own staged publication. */
 async function publicationBelongsToAttempt(
   db: ProcessDeps["env"]["DB"],
@@ -5422,7 +5431,8 @@ async function collectPhase(
       attemptFields(payload, level, attemptId, prepared.headSha),
       "another host owns this attempt's adoption right now — collection hands off without publishing or concluding",
     );
-    return { kind: "settled", outcome: { kind: "ok" } };
+    // OWED, not ok: the scheduled adoption/publication owner must still finish.
+    return { kind: "settled", outcome: { kind: "unknown" } };
   }
   const commenter = requireCommenter(deps, payload);
   const check = await settlementFor(deps, ref, prepared.headSha);
@@ -5943,7 +5953,7 @@ async function collectPhase(
         fields,
         `the conflicting journal belongs to this attempt — handing it to publication recovery instead of concluding a failure`,
       );
-      return { kind: "settled", outcome: { kind: "ok" } };
+      return { kind: "settled", outcome: { kind: "unknown" } };
     }
     await check?.terminalize(null, "pre-publication-failure");
     return { kind: "settled", outcome: { kind: "ok" } };
@@ -6159,10 +6169,9 @@ async function publishPhase(
         fields,
         publicationClosed ? ["publication"] : [],
       );
-      // A definitively rejected pre-send review IS a conclusion: the send
-      // never left, the Check froze its own failure and the journal is
-      // terminal. Nothing else is owed.
-      return discharged();
+      // Only a landed terminal journal is a conclusion: a refused mark leaves
+      // the publication lane owning the row.
+      return publicationClosed ? discharged() : owed("publication-recovery", "recovery-held");
     }
     await recordPublicationDispatch(deps.env.DB, stagedId, lease, dispatchFactOfSendFailure(err));
     throw err;
@@ -6858,7 +6867,13 @@ async function adoptPersistedResult(
   const fields = attemptFields(ref.payload, ref.level, ref.attemptId, prepared.headSha);
   // Diagnostics are a durable surface too: exact secrets first, then shapes,
   // and NOTHING derived from the failure when the sealed set cannot be opened.
-  const sanitize = await diagnosticSanitizer(deps, ref.attemptId);
+  // Lazily, boundedly: a slow sealed-set read must not delay adoption, and a
+  // timeout is the same "cannot be opened" answer.
+  const sanitizeAsync = async () => {
+    const read = await boundedBestEffort(diagnosticSanitizer(deps, ref.attemptId), 500);
+    return read === null ? ((text: string): string | null => (text === "" ? null : null)) : read.value;
+  };
+  const sanitize = await sanitizeAsync();
   const unresolved = (
     err: unknown,
     stage: string,
@@ -6906,6 +6921,14 @@ async function adoptPersistedResult(
   }
   if (staged !== null) {
     if (staged.phase === "prepared") return await publish(staged.id);
+    const settledMs = await readHandoffSettledMs(deps.env.DB, ref.attemptId);
+    if (staged.phase === "applied" && settledMs !== null) {
+      // The publication applied AND the handoff says its settlement completed.
+      return { outcome: { kind: "ok" }, failure: null, discharge: { discharged: true }, retryable: false };
+    }
+    if (staged.phase === "failed" && settledMs !== null) {
+      return { outcome: { kind: "ok" }, failure: null, discharge: { discharged: true }, retryable: false };
+    }
     if (staged.phase === "applied") {
       // The publication applied; what may still be missing is the CHECK's own
       // discharge (terminalize/noteOwedCheck/handoff mark). Without reading that
@@ -7083,7 +7106,17 @@ export function encodeWorkflowInput(ref: AttemptRef, prepared: PreparedAttempt):
  */
 export function decodeWorkflowInput(
   json: string,
-  expect: { attemptId: string; payload: ReviewJobPayload; deadlineMs: number | null },
+  expect: {
+    attemptId: string;
+    payload: ReviewJobPayload;
+    deadlineMs: number | null;
+    /**
+     * The handoff's authoritative reviewed head. Required when the payload
+     * carries no head (an `issue_comment` delivery): the snapshot must name the
+     * SAME commit the attempt actually reviewed, never one of its own choosing.
+     */
+    reviewedHeadSha?: string | null;
+  },
 ): WorkflowInputSnapshot | null {
   let parsed: unknown;
   try {
@@ -7113,6 +7146,10 @@ export function decodeWorkflowInput(
   if (!same(snapshotPayload.pr_number, expect.payload.pr_number)) return null;
   if (!same(snapshotPayload.head_sha ?? null, expect.payload.head_sha ?? null)) return null;
   if (expect.payload.head_sha != null && snapshotHead !== expect.payload.head_sha) return null;
+  if (expect.payload.head_sha == null) {
+    // No payload head: the reviewed head is the only authority there is.
+    if (expect.reviewedHeadSha == null || snapshotHead !== expect.reviewedHeadSha) return null;
+  }
   if (typeof candidate.ref.deadlineMs !== "number") return null;
   if (expect.deadlineMs !== null && candidate.ref.deadlineMs !== expect.deadlineMs) {
     // The frozen deadline is part of the attempt's identity, not a hint.

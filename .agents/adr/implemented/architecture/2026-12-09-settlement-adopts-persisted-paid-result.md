@@ -75,3 +75,13 @@ carry it, and each of those writes re-checks it in SQL. A replaced host therefor
 or write a failure. The expiry failure row and its settlement mark land in one guarded batch whose
 insert receipt (`meta.changes === 1`) is the only proof that this pass recorded the failure; cleanup and
 any `failure-row` effect follow that receipt alone.
+
+## Addendum 5 — close-out rules
+
+Owed, not ok: a denied collect entry or a same-attempt staging loser returns an owed disposition naming
+its real owner. A pre-send rejection discharges only with a durable terminal journal plus durable
+Check/handoff effects. `applied`/`failed` are read together with the handoff's `settled_ms`. The snapshot
+is validated against the authoritative handoff (including `reviewedHeadSha` when the payload has no
+head), and cleanup identity comes from that row, never from snapshot nesting. Diagnostics withhold all
+derived text until a usable exact set is loaded, and the producer applies exact redaction before any
+bound.

@@ -734,3 +734,20 @@ the snapshot, the persisted launch, the absence of any same-attempt journal, the
 `skip`/`publication` effect AND the exact claim token. The batch's `meta.changes === 1` is the only
 `failure-row` receipt: a pre-existing row or an ON CONFLICT no-op proves nothing. Cleanup runs only
 when that receipt exists; a lost guard leaves the row (and its container) to its actual owner.
+
+### Final adoption rules (QC3 close-out)
+
+- A host that cannot take the lane is OWED, never `ok`: a denied live collect entry and a same-attempt
+  staging loser both return an unknown/owed disposition carried through `adoptStoredResult` to the
+  Workflow, naming the publication/adoption owner that must finish the attempt.
+- A pre-send rejection discharges only when `markPublicationFailed` landed the terminal journal AND
+  the Check/handoff effects are durable; a refused mark stays owed to the publication lane.
+- An `applied`/`failed` journal is consulted together with the handoff's own `settled_ms`, never on
+  phase alone: `ok` requires a durable completion fact.
+- The snapshot is validated against the AUTHORITATIVE row: payload identity, frozen deadline, and —
+  when the payload carries no head (`issue_comment`) — the handoff's `reviewedHeadSha`. Cleanup's
+  inflight identity is rebuilt from the handoff payload and attempt id, never from snapshot nesting; an
+  unverifiable identity refuses with no side effects.
+- Diagnostics are withheld, not guessed: until a USABLE exact credential set is loaded (the read is
+  bounded at 500 ms), a failed step writes fixed fields only (`error_class` null, a fixed withheld
+  detail). Producer-side exact redaction runs on the complete text before any bound.
