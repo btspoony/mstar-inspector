@@ -198,7 +198,7 @@ Twenty-one emit points sit outside the per-file tables above and are listed unde
 | `src/pipeline/review-attempt.ts:2411` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
 | `src/pipeline/review-attempt.ts:2489` | (a) `side_store_fault` | launch completion write failed; the result is not confirmed durable |
 
-### `src/pipeline/review-attempt-execution.ts` — 129 emit points
+### `src/pipeline/review-attempt-execution.ts` — 133 emit points
 
 | Emit point | Mapping | Reason |
 |---|---|---|
@@ -229,6 +229,7 @@ Twenty-one emit points sit outside the per-file tables above and are listed unde
 | `src/pipeline/review-attempt-execution.ts:2215` | (a) `check_update_finished` | check terminalize; `action` is `terminalize` |
 | `src/pipeline/review-attempt-execution.ts:2249` | (a) `check_update_finished` | check in-progress write; `action` is `in_progress` |
 | `src/pipeline/review-attempt-execution.ts:2318` | (a) `check_update_finished` | check begin; `action` is `begin` |
+| `src/pipeline/review-attempt-execution.ts:2352` | (a) `side_store_fault` | the idempotency KV read faulted, so the done-state check falls back to the D1 backstop; `store` is `idempotency_kv`, `op` is `read` |
 | `src/pipeline/review-attempt-execution.ts:2363` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
 | `src/pipeline/review-attempt-execution.ts:2463` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
 | `src/pipeline/review-attempt-execution.ts:2471` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
@@ -267,6 +268,7 @@ Twenty-one emit points sit outside the per-file tables above and are listed unde
 | `src/pipeline/review-attempt-execution.ts:3669` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
 | `src/pipeline/review-attempt-execution.ts:3679` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
 | `src/pipeline/review-attempt-execution.ts:3938` | (b) `lane-ops` | the Credit reservation release failed while a prepare reservation was being surrendered; the sweep's TTL is the durable fallback and no catalog event carries the release fault, so this is the invocation's own cleanup diagnostic |
+| `src/pipeline/review-attempt-execution.ts:3985` | (b) `lane-ops` | the prepare path's unconsumed Credit reservation could not be released; only an `active` hold is flipped and the sweep's TTL is the durable fallback, so no catalog event carries the release fault and this is the invocation's own cleanup diagnostic |
 | `src/pipeline/review-attempt-execution.ts:4201` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:4236` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:4264` | (a) `workflow_review_degraded` | the review result is degraded; `reason` `settlement_started`, `data.phase` `settlement-owned` while the envelope `phase` stays `collect`, `detail` carries this line |
@@ -321,6 +323,7 @@ Twenty-one emit points sit outside the per-file tables above and are listed unde
 | `src/pipeline/review-attempt-execution.ts:5393` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `failed`, `error_code` and `detail` from this line. Later writes can still change the returned `kind` |
 | `src/pipeline/review-attempt-execution.ts:5435` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:5441` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `unresolved`, `error_code` and `detail` from this line |
+| `src/pipeline/review-attempt-execution.ts:5492` | (b) `duplicated-detail` | free text when another host owns this attempt's adoption fence: collection hands off without publishing or concluding, and the `collect` step's `workflow_settlement_unobserved` states the owed disposition with its owner (`adoption-lane`). The line names the fact the durable row already carries |
 | `src/pipeline/review-attempt-execution.ts:5494` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:5573` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
 | `src/pipeline/review-attempt-execution.ts:5587` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
@@ -328,6 +331,7 @@ Twenty-one emit points sit outside the per-file tables above and are listed unde
 | `src/pipeline/review-attempt-execution.ts:5614` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:6605` | (b) `duplicated-detail` | free text immediately after the owed-Check row was recorded for an accepted trigger that resolved no head (`cause` `head-unresolved`); the owed row is the durable fact and this line is the live-tail echo |
 | `src/pipeline/review-attempt-execution.ts:6646` | (b) `duplicated-detail` | free text while resolving an existing owed row: the row records another target, so this delivery neither re-arms nor resolves it; the durable fact is the owed row itself and the caller records the outcome it takes |
+| `src/pipeline/review-attempt-execution.ts:7002` | (b) `duplicated-detail` | free text in the persisted-adoption lane: the stage the persisted result could not reach, and whether the sealed set was openable, are live-tail only — when it cannot be opened no derived text is written either. The `settle-failure` step states the owed disposition as `workflow_settlement_unobserved` with its owner (`publication-recovery` or `operator`) |
 | `src/pipeline/review-attempt-execution.ts:7231` | (b) `lane-ops` | the terminal cleanup's Credit reservation release failed; the sweep's TTL is the durable fallback and the `sandbox_teardown` event records only the disposition, so this line is the invocation's own diagnostic |
 | `src/pipeline/review-attempt-execution.ts:7297` | (a) `sandbox_teardown` | free text for an unproven stop: `deps.log.warn` on the attempt fields plus `sandbox_id` and `event` `sandbox_teardown_unproven`, message `sandbox stop unproven: the final observation is <state> (<reason>) — capacity held, nothing released`. The same cleanup writes the `sandbox_teardown` event, whose fields are `result` `unproven`, `process_state`, `stop_reason` and `observation_complete` |
 | `src/pipeline/review-attempt-execution.ts:7319` | (b) `lane-ops` | the warning carries the concrete plain-destroy failure (the `reviewAttemptSandbox`/`destroy()` error), which is live-tail only; the later `sandbox_teardown` event records only the generic `result` `unproven` disposition — also produced where no destroy is attempted — so durable evidence cannot attribute the failure to this branch |
@@ -599,7 +603,9 @@ Emit points the table above does not hold: catalog emit points that have no log 
 |---|---|---|
 | `src/store/attempt-log-store.ts:431` | (b) `duplicated-detail` | `mirrorAttemptEvent` relays the same validated envelope metadata to Workers Logs. It omits `data` and `content`; for `sandbox_teardown` only, the projection adds the allowlisted disposition fields `result`, `retention` and `inflight_released`. A best-effort projection, not a second catalog emit point. |
 
-Close-out note (adoption lane): the adoption lane adds no log call and no event name — it emits the
-existing `reconcile_settlement_replayed` with `lane` `adoption` — so every per-file call/row count above
-is unchanged. The only changed emit POINTS are the two workflow diagnostics whose text is now withheld
-until a usable sealed set exists; they already own rows in the workflow-boundary section.
+Close-out note (adoption lane): the adoption lane adds no event NAME — it emits the existing
+`reconcile_settlement_replayed` with `lane` `adoption`, and the durable outcome it cannot conclude is
+stated by `workflow_settlement_unobserved` with its real owner. Its two log calls are the rows at
+`:5492` (another host owns the fence) and `:7002` (the persisted result could not be adopted), both
+live-tail detail over those durable facts; the workflow diagnostics whose text is withheld until a
+usable sealed set exists already own rows in the workflow-boundary section.

@@ -58,6 +58,8 @@ import {
   storeWorkflowInput,
   readAttemptHandoff,
   readKnownStopForCheck,
+  readRecheckDuty,
+  recordRecheckDuty,
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
 import { CHECK_NAME, attachCheckRunId, attemptKey, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
@@ -5050,6 +5052,172 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(inflight).toEqual([]);
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
       expect(paidRuns()).toBe(runs);
+    });
+
+    /**
+     * A foreign journal at the same App/scope/head is what fences a losing
+     * attempt. `kind`/`phase` decide whether it owns the outcome: an applied
+     * `review` does, an applied `degraded` does not.
+     */
+    function seedAppliedJournal(
+      db: TestD1,
+      payload: ReviewJobPayload,
+      input: { id: string; headSha: string; kind: "review" | "degraded"; admittedAttemptId: string },
+    ): void {
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'applied', ?, NULL, 1, 'pending', 1, 1)`,
+        )
+        .run(
+          input.id,
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          input.headSha,
+          input.kind,
+          JSON.stringify({ admittedAttemptId: input.admittedAttemptId }),
+        );
+    }
+
+    test("a foreign applied review at the same head settles the loser and forecloses its expiry", async () => {
+      const recorder = checkRecorder();
+      const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      seedAppliedJournal(db, payload, {
+        id: "pub-same-head-review",
+        headSha: SHA,
+        kind: "review",
+        admittedAttemptId: "attempt-route-winner",
+      });
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The winner published this head: the loser is settled as a skip, and no
+      // deadline failure is written for work another attempt already published.
+      expect(failureRows(db)).toHaveLength(0);
+      const handoff = db.raw
+        .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      expect(handoff.settled_effects).toContain("skip");
+    });
+
+    test("a foreign applied review at another head leaves this attempt to its own deadline settlement", async () => {
+      const recorder = checkRecorder();
+      const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      seedAppliedJournal(db, payload, {
+        id: "pub-old-head-review",
+        headSha: "feedfacefeedfacefeedfacefeedfacefeedface",
+        kind: "review",
+        admittedAttemptId: "attempt-route-old-head",
+      });
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      const handoff = db.raw
+        .prepare("SELECT settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_effects: string | null };
+      expect(handoff.settled_effects).toContain("failure-row");
+    });
+
+    test("an applied degraded review is not a winner: the route still publishes the legitimate review", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      seedAppliedJournal(db, payload, {
+        id: "pub-same-head-degraded",
+        headSha: SHA,
+        kind: "degraded",
+        admittedAttemptId: "attempt-route-degraded",
+      });
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The degraded body does not fence this attempt: its own review journal is
+      // staged and sent, and nothing is recorded as a failure.
+      const journal = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .get(SHA) as { n: number };
+      expect(journal.n).toBe(1);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+    });
+
+    test("settled cleanup completes a standalone recheck duty that has no refusal marker", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const now = Date.now();
+      await recordRecheckDuty(
+        db as never,
+        { attemptId: ATTEMPT_ID, headSha: SHA, failureError: "the seat aborted", outcome: "failed" },
+        now,
+      );
+      // A completed settlement whose teardown is still owed; the marker is absent.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET settled_ms = ?, cleanup_due_ms = ?, settling_ms = NULL WHERE attempt_id = ?")
+        .run(now - 10, now - 10, ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        log: h.testLog,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env as never, now);
+
+      // The pass wrote the round's missing failure row and discharged the duty.
+      const rows = failureRows(db);
+      expect(rows.some((row) => row.id === `${ATTEMPT_ID}:recheck` && row.error_code === "review.recheck.unaccounted")).toBe(true);
+      expect(await readRecheckDuty(db as never, ATTEMPT_ID)).toBeNull();
+    });
+
+    test("cleanup keeps its lease while the round's accounting cannot be finalized", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const now = Date.now();
+      await recordRecheckDuty(
+        db as never,
+        { attemptId: ATTEMPT_ID, headSha: SHA, failureError: "the seat aborted", outcome: "failed" },
+        now,
+      );
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET settled_ms = ?, cleanup_due_ms = ?, settling_ms = NULL WHERE attempt_id = ?")
+        .run(now - 10, now - 10, ATTEMPT_ID);
+      const destroyCalls = h.sandbox.destroyCalls;
+      const { deps } = await makeDeps({ db });
+      // No log sink: the pass cannot certify an attribution line it never
+      // emitted, so the duty stays open and the teardown is not decided.
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env as never, now);
+
+      expect(await readRecheckDuty(db as never, ATTEMPT_ID)).not.toBeNull();
+      const handoff = db.raw
+        .prepare("SELECT cleanup_due_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { cleanup_due_ms: number | null };
+      // The lease is retained for the next pass, not silently cleared.
+      expect(handoff.cleanup_due_ms).toEqual(expect.any(Number));
+      expect(h.sandbox.destroyCalls).toBe(destroyCalls);
     });
 
     test("a journal that appears before the expiry settlement leaves the row to recovery", async () => {
