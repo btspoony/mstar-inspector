@@ -649,7 +649,8 @@ export const PROCESS_EVIDENCE_WRAPPER = [
   // buffered line), so a multi-megabyte unterminated document costs one 64 KiB
   // buffer, bytes reach the log while the child runs, and appending + cutting
   // happen in the same synchronous step — no window can lose bytes and a fast
-  // exit is still bounded.
+  // exit is still bounded. The file peaks at its bound plus ONE chunk between
+  // a write and its trim, and settles at half the bound.
   'bounded() {',
   '  f=$1; lim=$2; half=$((lim / 2)); have=0',
   '  : > "$f"',

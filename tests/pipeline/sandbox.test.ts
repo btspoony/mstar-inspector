@@ -1,6 +1,6 @@
 
 import { describe, expect, jest, mock, spyOn, test, type Mock } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFrozenClock } from "../helpers/clock";
@@ -176,6 +176,8 @@ const {
 } = await import("../../src/pipeline/sandbox");
 const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
 import type { ResultSummary, ReviewSandbox } from "../../src/pipeline/sandbox";
+import { parseReviewOutput } from "../../src/review/schema";
+import type { ReviewOutput } from "../../src/review/schema";
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 const MARKER = "mstar.review-attempt/v1:abc\n";
@@ -3608,6 +3610,11 @@ describe("SandboxV1 process evidence launch", () => {
         ),
         { stdout: "pipe", stderr: "pipe" },
       );
+      // A real consumer: the pipes must be drained or the launcher's tee would
+      // block on a full pipe and stall the child — this test asserts evidence
+      // liveness, not that a stalled reader is survivable (the disconnect case
+      // covers that).
+      const drained = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
 
       let observedWhileRunning: number | null = null;
       // A real subprocess writes the file, so fake timers cannot drive it; the
@@ -3622,10 +3629,14 @@ describe("SandboxV1 process evidence launch", () => {
         }
       }
       expect(await proc.exited).toBe(0);
+      const [streamed] = await drained;
       expect(observedWhileRunning).not.toBeNull();
-      // During the run the persisted evidence was already bounded and non-empty.
+      // During the run the persisted evidence was already non-empty and inside
+      // the writer's hard ceiling: its bound plus ONE 64 KiB chunk, which is the
+      // most a trim can be behind an append.
       expect(observedWhileRunning!).toBeGreaterThan(0);
-      expect(observedWhileRunning!).toBeLessThanOrEqual(1024);
+      expect(observedWhileRunning!).toBeLessThanOrEqual(1024 + 65_536);
+      expect(streamed.length).toBe(300_003);
 
       const log = readFileSync(join(dir, "stdout"), "utf8");
       expect(Buffer.byteLength(log, "utf8")).toBeLessThanOrEqual(1024);
@@ -3641,26 +3652,44 @@ describe("SandboxV1 process evidence launch", () => {
     }
   });
 
-  test("a valid envelope past the Worker step limit is persisted whole, not marked overflow", () => {
+  test("a schema-valid envelope past the Worker step limit is persisted whole, not marked overflow", () => {
     const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-bigenvelope-"));
     try {
-      // The schema has no raw length limit (bodies are clamped only after
-      // parse), so a >1 MiB valid envelope must survive a lost reply.
-      const bodyBytes = 1_200_000;
+      // A REAL ReviewOutput, not a synthetic blob: the review schema has no raw
+      // length limit (summary_md / finding bodies are clamped only AFTER parse),
+      // so a >1 MiB valid envelope must survive a lost reply intact.
+      const envelope: ReviewOutput = {
+        schema: "mstar.review/v1",
+        verdict: "needs fixes",
+        summary_md: "z".repeat(1_200_000),
+        findings: [],
+      };
+      const serialized = JSON.stringify(envelope);
+      // The fixture is only meaningful if the SAME parser accepts it, and if it
+      // actually crosses the Worker's 1 MiB non-stream step ceiling.
+      expect(parseReviewOutput(serialized).ok).toBe(true);
+      expect(Buffer.byteLength(serialized, "utf8")).toBeGreaterThan(1_048_576);
+      // The child emits it from disk: a 1.2 MB command string would be refused
+      // by the exec argument bound long before this test could run.
+      const envelopePath = join(dir, "envelope.json");
+      writeFileSync(envelopePath, serialized);
+
       const result = Bun.spawnSync(
-        launcher(
-          dir,
-          `printf '{"schema":"mstar.review/v1","summary_md":"'; head -c ${bodyBytes} /dev/zero | tr '\\0' z; printf '"}'`,
-          PROCESS_LOG_MAX_BYTES,
-          PROCESS_RESULT_MAX_BYTES,
-        ),
+        launcher(dir, `cat '${envelopePath}'`, PROCESS_LOG_MAX_BYTES, PROCESS_RESULT_MAX_BYTES),
       );
 
       expect(result.exitCode).toBe(0);
       const document = readFileSync(join(dir, "result"), "utf8");
       expect(Buffer.byteLength(document, "utf8")).toBeGreaterThan(1_048_576);
+      // Byte-for-byte: the caller's stream and the persisted document agree.
       expect(document).toBe(result.stdout.toString());
-      expect(document.endsWith('"}')).toBe(true);
+      expect(document).toBe(serialized);
+      // The persisted artefact is itself a valid envelope — Task 2 parses this
+      // document and applies capFindings / clampFindingSizes before the result
+      // crosses the step boundary, exactly like the normal collect path.
+      const recovered = parseReviewOutput(document);
+      expect(recovered.ok).toBe(true);
+      if (recovered.ok) expect(recovered.output.summary_md!.length).toBe(1_200_000);
       expect(readdirSync(dir)).not.toContain("result.overflow");
       // The diagnostic log stays bounded while carrying the newest bytes.
       expect(readFileSync(join(dir, "stdout")).length).toBeLessThanOrEqual(PROCESS_LOG_MAX_BYTES);
