@@ -350,6 +350,41 @@ describe("PATCH /api/apps/:appId/chain", () => {
     db.raw.close();
   });
 
+  test("a claim-only workspace refuses a member and accepts a manager's ordinary PATCH", async () => {
+    const { db, internalId } = await world();
+    await createUser(db as DashboardD1, { login: "claim-member", role: "member" });
+    db.raw.run(`INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+      SELECT 'default', id, 'member', datetime('now') FROM users WHERE github_login = 'claim-member'`);
+    // No app_installations row: the workspace reaches the App only through its
+    // live repository claim, the state the detail read's capability missed.
+    db.raw.run("DELETE FROM app_install_bots; DELETE FROM app_installations");
+    db.raw
+      .prepare(`INSERT INTO installation_repo_claims
+        (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+        SELECT ?, 101, 1001, 'default', 'acme', 'widgets', id, datetime('now') FROM users WHERE github_login = 'octocat'`)
+      .run(internalId);
+    const chainOf = () =>
+      db.raw.query("SELECT position, bot_id FROM app_install_bots WHERE github_app_id = ? ORDER BY position").all(internalId);
+    const before = chainOf();
+
+    const denied = await patch(`/dashboard/default/api/apps/${GH_APP_ID}/chain`, "claim-member", makeEnv(db), {
+      botIds: [internalId],
+    });
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ key: "apps.installation.managerRequired" });
+    expect(chainOf()).toEqual(before);
+
+    const accepted = await patch(`/dashboard/default/api/apps/${GH_APP_ID}/chain`, "octocat", makeEnv(db), {
+      botIds: [internalId],
+    });
+    expect(accepted.status).toBe(200);
+    expect(chainOf()).toEqual([{ position: 1, bot_id: internalId }]);
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM app_installations WHERE github_app_id = ? AND workspace_id = 'default'").get(internalId),
+    ).toEqual({ n: 1 });
+    db.raw.close();
+  });
+
   test("an unknown numeric id is 404 and writes nothing", async () => {
     const { db } = await world();
     const before = db.raw.query("SELECT COUNT(*) AS n FROM app_install_bots").get();

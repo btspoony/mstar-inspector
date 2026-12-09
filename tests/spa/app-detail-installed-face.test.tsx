@@ -12,7 +12,7 @@ import {
   type SettingsPayload,
   type SettingsReadOnlyPayload,
 } from "../../src/spa/pages/data";
-import { AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
+import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
 import { installDom, withMarkup } from "./dom";
 
 const WORKSPACE_ID = "ws_0123456789abcdefghijkl";
@@ -941,11 +941,6 @@ describe("the installed chain's write path", () => {
 
   test("adding a bot appends it to the full order and re-reads the chain", async () => {
     const surface = await mountEditor({ canEditChain: true, mountableBots: [{ id: "bot-c", name: "Gamma" }] });
-    const details = surface.container.querySelector(
-      'details[data-slot="app-chain-add"]',
-    ) as unknown as HTMLDetailsElement;
-    details.open = true;
-    expect(details.open).toBe(true);
     await surface.click(surface.labelled(t("en", "apps.chain.addNamed", { bot: "Gamma" }))[0]!);
     const patch = surface.sent.find((request) => request.method === "PATCH");
     expect(patch?.body).toEqual({ botIds: ["bot-a", "bot-b", "bot-c"] });
@@ -1020,5 +1015,90 @@ describe("the installed chain's write path", () => {
     await act(async () => root.unmount());
     globalThis.fetch = realFetch;
     cleanup();
+  });
+});
+
+describe("installed face — the mountable read", () => {
+  const BOOT = { locale: "en" as const, login: "mallory", name: "Mallory" };
+  const MOUNTABLE_PAYLOAD = {
+    workspace_id: WORKSPACE_ID,
+    plan_monthly_rp: null,
+    rp_per_credit: 500,
+    bots: [
+      {
+        id: "bot-extra",
+        name: "Extra Bot",
+        description: "Reviews the extras.",
+        workspace_id: WORKSPACE_ID,
+        workspace_name: "Acme",
+        owned: true,
+        can_manage: true,
+        scope: "owned",
+        multiplier: 1,
+        month_used_rp: 0,
+        effective_ceiling: null,
+        archived: false,
+      },
+    ],
+  };
+
+  test("loading and failure are distinct, and a scoped retry loads the candidates", async () => {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/app-demo");
+    const realFetch = globalThis.fetch;
+    const firstRead = Promise.withResolvers<never>();
+    let reviewBotsCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/apps/app-demo")) {
+        return Response.json({
+          ...managerPayload(),
+          installation: null,
+          pending_installations: [],
+        });
+      }
+      if (url.endsWith("/api/review-bots")) {
+        reviewBotsCalls += 1;
+        if (reviewBotsCalls === 1) await firstRead.promise;
+        return Response.json(MOUNTABLE_PAYLOAD);
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }) as typeof fetch;
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const flush = async () => {
+      for (let round = 0; round < 6; round += 1) await act(async () => {});
+    };
+    const panel = () => container.querySelector('[data-slot="app-chain-add"]');
+    try {
+      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "app-demo" })));
+      await flush();
+      expect(container.textContent).toContain(t("en", "appDetail.installed.chainTitle"));
+      expect(reviewBotsCalls).toBe(1);
+      // The first read has not answered: a loading state, never "nothing to add".
+      expect(panel()?.textContent).toContain(t("en", "common.loading"));
+      expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.noMountable"));
+
+      await act(async () => firstRead.reject(new Error("offline")));
+      await flush();
+      expect(panel()?.textContent).toContain(t("en", "appDetail.installed.mountableFailed"));
+      expect(panel()?.textContent).not.toContain(t("en", "common.loading"));
+      const retry = [...(panel()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+      expect(retry).toBeDefined();
+
+      await act(async () => retry!.click());
+      await flush();
+      expect(reviewBotsCalls).toBe(2);
+      expect(panel()?.textContent).toContain("Extra Bot");
+      expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
+      expect(panel()?.textContent).not.toContain(t("en", "common.loading"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
   });
 });

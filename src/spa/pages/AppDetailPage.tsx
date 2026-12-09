@@ -64,6 +64,8 @@ import type { PendingAction } from "./SettingsPage";
 const ContinueInstallationCta = lazy(() =>
   import("./AppInstallationFlow").then((module) => ({ default: module.ContinueInstallationCta })),
 );
+type MountableBot = { id: string; name: string; description?: string | null };
+export type MountableBotsStatus = "loading" | "ok" | "error";
 /**
  * Page wayfinding link back to the Apps list. The href is the page's own API
  * base, derived here so the rendered link is the real target on both the
@@ -137,7 +139,28 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
   const base = apiBase();
   const [payload, setPayload] = useState<SettingsPayload | null>(null);
   const loadSequence = useRef(0);
-  const [mountable, setMountable] = useState<Array<{ id: string; name: string; description?: string | null }>>([]);
+  const [mountable, setMountable] = useState<MountableBot[]>([]);
+  const [mountableStatus, setMountableStatus] = useState<MountableBotsStatus>("loading");
+  const mountableSequence = useRef(0);
+  const loadMountable = useCallback(async (): Promise<void> => {
+    const sequence = ++mountableSequence.current;
+    setMountableStatus("loading");
+    try {
+      const loaded = await loadUsableBots(base);
+      if (sequence !== mountableSequence.current) return;
+      setMountable(
+        loaded.bots
+          .filter((bot) => !bot.archived)
+          .map((bot) => ({ id: bot.id, name: bot.name, description: bot.description })),
+      );
+      setMountableStatus("ok");
+    } catch {
+      if (sequence === mountableSequence.current) setMountableStatus("error");
+    }
+  }, [base]);
+  const retryMountable = useCallback(() => {
+    void loadMountable();
+  }, [loadMountable]);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const cancelledRef = useRef(false);
@@ -180,27 +203,16 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     payload !== null && appDetailFace(payload.viewer_relation, from) === "installed";
   useEffect(() => {
     if (!installedFace) {
+      mountableSequence.current += 1;
       setMountable([]);
+      setMountableStatus("loading");
       return;
     }
-    let live = true;
-    void loadUsableBots(base)
-      .then((payload) => {
-        if (live) {
-          setMountable(
-            payload.bots
-              .filter((bot) => !bot.archived)
-              .map((bot) => ({ id: bot.id, name: bot.name, description: bot.description })),
-          );
-        }
-      })
-      .catch(() => {
-        if (live) setMountable([]);
-      });
+    void loadMountable();
     return () => {
-      live = false;
+      mountableSequence.current += 1;
     };
-  }, [base, installedFace]);
+  }, [installedFace, loadMountable]);
   useEffect(() => {
     cancelledRef.current = false;
     void load();
@@ -253,6 +265,8 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
           search={search}
           from={from}
           mountable={mountable}
+          mountableStatus={mountableStatus}
+          onRetryMountable={retryMountable}
           onReload={load}
           onSearch={commitSearch}
         />
@@ -318,6 +332,8 @@ export function InstalledChainSection({
   chain,
   canEditChain,
   mountableBots,
+  mountableStatus = "ok",
+  onRetryMountable,
   rpPerCredit,
   onReordered,
 }: {
@@ -325,7 +341,9 @@ export function InstalledChainSection({
   appId: string;
   chain: readonly AppChainEntry[];
   canEditChain: boolean;
-  mountableBots: readonly { id: string; name: string; description?: string | null }[];
+  mountableBots: readonly MountableBot[];
+  mountableStatus?: MountableBotsStatus;
+  onRetryMountable?: () => void;
   rpPerCredit?: number;
   onReordered: () => Promise<unknown>;
 }) {
@@ -338,7 +356,7 @@ export function InstalledChainSection({
       data-slot="installed-chain"
       className="flex flex-col gap-3 border-b border-(--border-subtle) pt-4 pb-4 first:pt-1 last:border-b-0 last:pb-0"
     >
-      <div className="flex flex-wrap items-start justify-between gap-x-3.5 gap-y-2">
+      <div className="relative flex flex-wrap items-start justify-between gap-x-3.5 gap-y-2">
         <div className="flex flex-col gap-1">
           <h2 className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)">
             {t(locale, "appDetail.installed.chainTitle")}
@@ -349,12 +367,23 @@ export function InstalledChainSection({
         </div>
         {canEditChain ? (
           <div className="ml-auto flex justify-end">
-            <details data-slot="app-chain-add" className="relative text-right">
+            <details data-slot="app-chain-add" className="text-right">
               <summary className="cursor-pointer text-sm text-muted-foreground">
                 {t(locale, "appDetail.installed.addBot")}
               </summary>
-              <div className="absolute top-full right-0 z-50 mt-1.5 flex w-max max-w-[calc(100vw-2rem)] flex-wrap justify-end gap-2 rounded-lg border border-(--border-strong) bg-(--surface-raised) p-3 shadow-(--shadow-pop)">
-                {mountableBots.length === 0 ? (
+              <div className="absolute top-full right-0 z-50 mt-1.5 flex w-max max-w-[min(100%,calc(100vw-2rem))] flex-wrap justify-end gap-2 rounded-lg border border-(--border-strong) bg-(--surface-raised) p-3 shadow-(--shadow-pop)">
+                {mountableStatus === "loading" ? (
+                  <p className="text-sm text-muted-foreground">{t(locale, "common.loading")}</p>
+                ) : mountableStatus === "error" ? (
+                  <div className="flex flex-col items-end gap-2 text-right">
+                    <p className="text-sm text-muted-foreground">
+                      {t(locale, "appDetail.installed.mountableFailed")}
+                    </p>
+                    <Button type="button" variant="secondary" size="sm" onClick={onRetryMountable}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  </div>
+                ) : mountableBots.length === 0 ? (
                   <p className="text-sm text-muted-foreground">
                     {t(locale, "appDetail.installed.noMountable")}
                   </p>
@@ -366,6 +395,7 @@ export function InstalledChainSection({
                       variant="secondary"
                       size="sm"
                       disabled={busy}
+                      className="h-auto max-w-full flex-wrap justify-start gap-1.5 whitespace-normal text-left break-words"
                       aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
                       onClick={() => add(bot.id)}
                     >
@@ -373,7 +403,7 @@ export function InstalledChainSection({
                       {bot.description ? (
                         <span className="text-xs text-muted-foreground">{bot.description}</span>
                       ) : null}
-                      <span className="font-mono text-xs text-muted-foreground">{bot.id}</span>
+                      <span className="font-mono text-xs break-all text-muted-foreground">{bot.id}</span>
                     </Button>
                   ))
                 )}
@@ -549,13 +579,17 @@ export function InstalledAppFace({
   payload,
   notice,
   mountable = [],
+  mountableStatus = "ok",
+  onRetryMountable,
   onReload,
 }: {
   locale: SpaBoot["locale"];
   appId: string;
   payload: SettingsPayload;
   notice: { kind: NoticeKind; message: string } | null;
-  mountable?: Array<{ id: string; name: string; description?: string | null }>;
+  mountable?: MountableBot[];
+  mountableStatus?: MountableBotsStatus;
+  onRetryMountable?: () => void;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   const pill = appStatusPill(locale, payload.app);
@@ -635,6 +669,8 @@ export function InstalledAppFace({
         chain={chain}
         canEditChain={payload.can_edit_chain}
         mountableBots={mountable.filter((bot) => !chain.some((row) => row.bot_id === bot.id))}
+        mountableStatus={mountableStatus}
+        onRetryMountable={onRetryMountable}
         rpPerCredit={payload.rp_per_credit}
         onReordered={() => onReload({ background: true })}
       />
@@ -779,6 +815,8 @@ export function AppDetailView({
   search,
   from = null,
   mountable = [],
+  mountableStatus = "ok",
+  onRetryMountable,
   onReload,
   onSearch,
 }: {
@@ -788,7 +826,9 @@ export function AppDetailView({
   notice: { kind: NoticeKind; message: string } | null;
   search: AppDetailSearch;
   from?: AppDetailFrom | null;
-  mountable?: Array<{ id: string; name: string; description?: string | null }>;
+  mountable?: MountableBot[];
+  mountableStatus?: MountableBotsStatus;
+  onRetryMountable?: () => void;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   onSearch: (next: AppDetailSearch) => void;
 }) {
@@ -801,6 +841,8 @@ export function AppDetailView({
         payload={payload}
         notice={notice}
         mountable={mountable}
+        mountableStatus={mountableStatus}
+        onRetryMountable={onRetryMountable}
         onReload={onReload}
       />
     );

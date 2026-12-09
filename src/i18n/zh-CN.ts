@@ -218,6 +218,7 @@ export const zhCN: WorkspaceDictionary = {
       chainTitle: "挂载的机器人",
       addBot: "添加机器人",
       noMountable: "当前没有其他可挂载的机器人。",
+      mountableFailed: "无法加载可挂载的机器人。",
       archivedSkipped: "已归档——跳过",
     },
     backToApps: "返回应用",
@@ -553,7 +554,7 @@ export const zhCN: WorkspaceDictionary = {
     installReturnHint: "在 GitHub 完成安装后若未自动跳回，请返回本页认领。",
     chain: {
       empty: "该应用还没有挂载机器人。",
-      pendingBind: "安装绑定到本工作区后，才会出现机器人链。",
+      pendingBind: "另有安装待完成；当前工作区的机器人链不受影响。",
       title: "机器人链",
       copy: "按顺序选用第一个可用的机器人执行评审。",
       columnPosition: "顺序",
