@@ -1047,14 +1047,21 @@ describe("the installed chain's write path", () => {
     await surface.openAdd();
     await surface.click(surface.option("bot-c"));
     await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));
+    await surface.tick();
     expect(surface.dialog()).toBeNull();
     expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
 
     const addControl = surface.container.querySelector(
       '[data-slot="app-chain-add"]',
     ) as unknown as HTMLButtonElement;
-    const remove = surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
+    const title = surface.container.querySelector(
+      '[data-slot="installed-chain"] h2',
+    ) as unknown as HTMLElement;
+    // The confirmed add's PATCH disables the trigger, so focus lands on the
+    // stable section title rather than an unusable disabled button.
     expect(addControl.disabled).toBe(true);
+    expect(surface.activeElement()).toBe(title);
+    const remove = surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
     expect(remove.disabled).toBe(true);
     await surface.click(addControl);
     expect(surface.dialog()).toBeNull();

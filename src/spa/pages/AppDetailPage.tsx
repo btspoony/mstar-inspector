@@ -540,6 +540,7 @@ export function InstalledChainSection({
             status={usableBotsStatus}
             busy={busy}
             returnFocusRef={addButtonRef}
+            returnFallbackRef={sectionTitleRef}
             onRetry={onRetryUsableBots}
             onAdd={add}
           />
@@ -613,6 +614,7 @@ function AddBotDialog({
   status,
   busy,
   returnFocusRef,
+  returnFallbackRef,
   onRetry,
   onAdd,
 }: {
@@ -624,6 +626,7 @@ function AddBotDialog({
   status: UsableBotsStatus;
   busy: boolean;
   returnFocusRef: { current: HTMLButtonElement | null };
+  returnFallbackRef: { current: HTMLHeadingElement | null };
   onRetry?: () => void;
   onAdd: (botId: string) => void;
 }) {
@@ -703,7 +706,11 @@ function AddBotDialog({
         }}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
-          returnFocusRef.current?.focus();
+          // A confirmed add starts a chain PATCH that disables its own
+          // trigger; the section title stays a usable target.
+          const trigger = returnFocusRef.current;
+          if (trigger !== null && !trigger.disabled) trigger.focus();
+          else returnFallbackRef.current?.focus();
         }}
       >
         <DialogHeader>
