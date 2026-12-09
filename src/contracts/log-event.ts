@@ -234,6 +234,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
       "publication-recovery",
       "check-reconciler",
       "adoption-lane",
+      "unobserved",
     ],
     // Why a delivered publication is not a concluded settlement: proof or the
     // lifecycle apply is owed to the publication lane, or the Check obligation

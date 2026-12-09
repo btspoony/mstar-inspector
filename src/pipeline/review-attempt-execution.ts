@@ -76,6 +76,7 @@ import {
   recordRecheckDuty,
   readAttemptHandoff,
   acquireAdoptionFence,
+  readAdoptionFence,
   landAdoptionExpiryFailure,
   readWorkflowInput,
   releaseAdoptionFence,
@@ -5964,22 +5965,18 @@ async function collectPhase(
     // foreign immutable journal owns the scope/head, or (c) the adoption fence
     // is somebody else's. Only (c) names that owner; (a)/(b) hand the journal to
     // publication recovery. NONE of them concludes a Check here.
+    const fence = await readAdoptionFence(deps.env.DB, attemptId).catch(() => null);
+    const token = options.adoptionToken ?? { owner: attemptId, untilMs: ref.deadlineMs };
+    const tokenMismatch =
+      fence !== null && (fence.owner !== token.owner || fence.untilMs !== token.untilMs);
     const journal = await findPublicationJournal(deps.env.DB, {
       scope: lifecycleScope,
       headSha,
       phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
     }).catch(() => null);
-    const fence = await deps.env.DB
-      .prepare(`SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?`)
-      .bind(attemptId)
-      .first<{ adoption_fence: string | null }>()
-      .catch(() => null);
+    // A stale token outranks a foreign journal: the row is the NEW owner's.
     const owner =
-      journal !== null
-        ? "publication-recovery"
-        : fence?.adoption_fence == null
-          ? "incomplete-settlement"
-          : "adoption-lane";
+      tokenMismatch ? "adoption-lane" : journal !== null ? "publication-recovery" : "incomplete-settlement";
     emitPublicationRecorded(
       deps,
       attemptId,
@@ -7088,7 +7085,9 @@ export type SettlementOwner =
   | "publication-recovery"
   | "check-reconciler"
   /** The scheduled lane that owns a snapshot-backed persisted result. */
-  | "adoption-lane";
+  | "adoption-lane"
+  /** The ownership fact could not be read: no lane may be named. */
+  | "unobserved";
 
 /**
  * The settlement's own launch reading, handed to the owed diagnostic so the
@@ -7384,8 +7383,8 @@ export async function settleAttemptFailureResult(
       read = null;
     }
     if (read === null) {
-      // UNAVAILABLE is not "absent": nothing may claim the generic lane owns it.
-      fence = { ...fence, owner: "operator" };
+      // UNAVAILABLE is not "absent": nobody observed which lane owns it.
+      fence = { ...fence, owner: "unobserved" };
     } else if (read.value !== null) {
       fence = { ...fence, owner: "adoption-lane" };
     }

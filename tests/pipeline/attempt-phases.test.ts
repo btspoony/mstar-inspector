@@ -4684,6 +4684,70 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       void payload;
     });
 
+    test("a stale token outranks a foreign journal: staging refuses and the collect is owed", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // Another host took the fence AND a foreign journal exists for this scope.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+        .run(JSON.stringify({ owner: "adoption", until: Date.now() + 60_000 }), ATTEMPT_ID);
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES ('pub-foreign', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 1, 'pending', ?, ?)`,
+        )
+        .run(
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha ?? SHA,
+          JSON.stringify({ admittedAttemptId: "attempt-somebody-else" }),
+          1,
+          1,
+        );
+      // Store level: the ownership refusal comes BEFORE the foreign row is returned.
+      const { stagePublication } = await import("../../src/store/finding-lifecycle");
+      expect(
+        await stagePublication(db as never, {
+          id: "pub-new",
+          payload: {
+            version: 1,
+            scope: {
+              appId: payload.botRef!.appId,
+              installationId: payload.installation_id,
+              owner: payload.owner,
+              repo: payload.repo,
+              prNumber: payload.pr_number,
+            },
+            headSha: ref.payload.head_sha ?? SHA,
+            kind: "review",
+            round: 1,
+            targetCommentId: null,
+            body: "body",
+            bodySha256: "sha",
+            artifact: null,
+            lifecycle: null,
+            lineIntents: [],
+            admittedAttemptId: ATTEMPT_ID,
+          } as never,
+          nowMs: Date.now(),
+          adoptionToken: { owner: ATTEMPT_ID, untilMs: ref.deadlineMs },
+        }),
+      ).toBeNull();
+      // Collect level: owed to the current owner, and no Check conclusion.
+      const { deps } = await makeDeps({ db });
+      deps.checks = recorder.checks;
+      const step = await collectAttempt(deps, ref, prepared);
+      expect(step.kind).toBe("settled");
+      if (step.kind === "settled") expect(step.outcome.kind).toBe("unknown");
+      expect(recorder.terminalized).toHaveLength(0);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+    });
+
     test("a live collect that cannot own the lane hands off without publishing or concluding", async () => {
       const recorder = checkRecorder();
       const { db, ref, prepared } = await adoptableAttempt(recorder, Date.now() - 1_000);
@@ -5021,6 +5085,59 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(handoff.settled_ms).toBeNull();
       const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID);
       expect(inflight).toHaveLength(1);
+    });
+
+    test("an unreadable snapshot lookup is unobserved, never the generic lane", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // (a) rejection: the lookup throws.
+      const rejecting = {
+        prepare: (sql: string): D1StatementLike => {
+          const statement = db.prepare(sql);
+          const wrap = (inner: D1StatementLike): D1StatementLike => ({
+            bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
+            first: () => {
+              if (sql.includes("workflow_input_json FROM review_attempt_handoffs")) {
+                return Promise.reject(new Error("store unavailable"));
+              }
+              return inner.first();
+            },
+            all: () => inner.all(),
+            run: () => inner.run(),
+          });
+          return wrap(statement);
+        },
+        batch: (statements: D1StatementLike[]) => db.batch(statements),
+      };
+      const { deps: rejected } = await makeDeps({ db });
+      rejected.checks = recorder.checks;
+      rejected.env = { ...rejected.env, DB: rejecting as never };
+      const first = await settleAttemptFailureResult(rejected, ref, platformFailure(prepared), prepared);
+      expect(first.fence).toMatchObject({ launch: "persisted", owner: "unobserved" });
+      // (b) timeout: the lookup never resolves inside the bounded window.
+      const hanging = {
+        prepare: (sql: string): D1StatementLike => {
+          const statement = db.prepare(sql);
+          const wrap = (inner: D1StatementLike): D1StatementLike => ({
+            bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
+            first: () => {
+              if (sql.includes("workflow_input_json FROM review_attempt_handoffs")) {
+                return new Promise<never>(() => {});
+              }
+              return inner.first();
+            },
+            all: () => inner.all(),
+            run: () => inner.run(),
+          });
+          return wrap(statement);
+        },
+        batch: (statements: D1StatementLike[]) => db.batch(statements),
+      };
+      const { deps: hangingDeps } = await makeDeps({ db });
+      hangingDeps.checks = recorder.checks;
+      hangingDeps.env = { ...hangingDeps.env, DB: hanging as never };
+      const second = await settleAttemptFailureResult(hangingDeps, ref, platformFailure(prepared), prepared);
+      expect(second.fence).toMatchObject({ launch: "persisted", owner: "unobserved" });
     });
 
     test("a typed publish failure is classified by the existing settlement, not retried forever", async () => {

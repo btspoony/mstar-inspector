@@ -388,6 +388,28 @@ export async function stagePublication(
     // fence and this read, and a caller that then treated the foreign row as a
     // conflict would go on to write losing Check/publication effects.
     if (attemptId !== null && (await attemptSettlementOwned(db, attemptId))) return null;
+    // Ownership transfer outranks any journal: a PRESENT fence whose owner/until
+    // is not this caller's token means another host owns the attempt now, so the
+    // row in front of us is not ours to join.
+    if (attemptId !== null && input.adoptionToken !== undefined) {
+      const fence = await db
+        .prepare(`SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?`)
+        .bind(attemptId)
+        .first<{ adoption_fence: string | null }>();
+      if (fence?.adoption_fence != null) {
+        let owner = "";
+        let untilMs: number | null = null;
+        try {
+          const parsed = JSON.parse(fence.adoption_fence) as { owner?: unknown; until?: unknown };
+          owner = typeof parsed.owner === "string" ? parsed.owner : "";
+          untilMs = typeof parsed.until === "number" ? parsed.until : null;
+        } catch {
+          owner = "";
+          untilMs = null;
+        }
+        if (owner !== input.adoptionToken.owner || untilMs !== input.adoptionToken.untilMs) return null;
+      }
+    }
     if (existing === null) {
       // Nothing was written and nothing already exists: the settlement fence
       // refused. Anything else is the unreadable-conflict fault it always was.
