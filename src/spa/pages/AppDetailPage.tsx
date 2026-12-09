@@ -812,17 +812,14 @@ function AddBotDialog({
                 <X className="size-3" aria-hidden="true" />
               </button>
             )}
+            {/* Native button activation supplies Enter/Space; a hand-written
+                key handler would toggle again on long-press key auto-repeat. */}
             <button
               type="button"
               aria-label={t(locale, "appDetail.installed.toggleList")}
               aria-expanded={listOpen}
               className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-transparent text-(--text-muted) hover:text-(--text-primary)"
               onClick={(event) => toggleList(event.currentTarget)}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" && event.key !== " ") return;
-                event.preventDefault();
-                toggleList(event.currentTarget);
-              }}
             >
               <ChevronDown
                 className={`size-3.5 transition-transform duration-(--duration-fast) ease-(--ease-out) ${listOpen ? "rotate-180" : ""}`}

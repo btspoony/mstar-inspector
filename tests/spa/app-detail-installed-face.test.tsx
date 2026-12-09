@@ -1205,7 +1205,7 @@ describe("the installed chain's write path", () => {
     await empty.close();
   });
 
-  test("the chevron collapses and reopens the list from the keyboard", async () => {
+  test("the chevron collapses and reopens the list through native activation", async () => {
     const surface = await mountEditor({
       canEditChain: true,
       usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
@@ -1218,30 +1218,15 @@ describe("the installed chain's write path", () => {
     const search = () =>
       surface.dialog()?.querySelector('[data-slot="bot-search"]') as unknown as HTMLElement;
 
-    await surface.press("Enter", toggle());
+    // A native button click is the same DOM activation Enter/Space produce in
+    // a browser; no synthetic keydown handler participates.
+    await surface.click(toggle());
     expect(surface.dialog()?.querySelector('[data-slot="bot-combobox-popover"]')).toBeNull();
     expect(surface.activeElement()).toBe(toggle());
 
-    await surface.press(" ", toggle());
+    await surface.click(toggle());
     expect(surface.dialog()?.querySelector('[data-slot="bot-combobox-popover"]')).not.toBeNull();
     expect(surface.activeElement()).toBe(search());
-    await surface.close();
-  });
-
-  test("the retry focuses the search before the fresh read and keeps the panel bounded", async () => {
-    const surface = await mountEditor({
-      canEditChain: true,
-      usableBotsStatus: "error",
-      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
-    });
-    await surface.openAdd();
-    const panel = surface.dialog();
-    expect(panel?.className).toContain("max-h-[calc(100vh-var(--spacing-8))]");
-    expect(panel?.className).toContain("overflow-y-auto");
-    expect(panel?.querySelector('[data-slot="bot-combobox-popover"]')).not.toBeNull();
-    await surface.click(surface.buttonByText(t("en", "common.retry")));
-    const search = panel?.querySelector('[data-slot="bot-search"]') as unknown as HTMLElement | null;
-    expect(surface.activeElement()).toBe(search as HTMLElement);
     await surface.close();
   });
 
@@ -1437,7 +1422,14 @@ describe("installed face — the usable inventory read", () => {
       );
       expect(retry).toBeDefined();
 
-      await act(async () => retry!.click());
+      // Focus really starts on Retry, so the post-loading assertion proves the
+      // dialog transferred focus to the combobox rather than never leaving it.
+      const retryButton = retry as unknown as HTMLElement;
+      await act(async () => retryButton.focus());
+      const focused = win.document.activeElement as unknown as HTMLElement | null;
+      expect(focused).toBe(retryButton);
+
+      await act(async () => retryButton.click());
       await flush();
       expect(reviewBotsCalls).toBe(2);
       // The retry starts from the combobox and the loading read removes the
