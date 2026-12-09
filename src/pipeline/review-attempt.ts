@@ -16,8 +16,14 @@ import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
 import { encodeCredentialPayload, type CredentialPools } from "../../packages/shared/src/credential-payload";
 import { LEGACY_BUILTIN_RUNTIME_IDS, providerEnvName, runtimeProviderId } from "./provider-catalog";
-import { redactDocument, redactExactSecrets, redactSecrets } from "./redact";
-import { EXEC_TIMEOUT_GIT_MS, POST_RUNNER_READ_TIMEOUT_MS, type RunnerBudgetAnchor } from "../review-budget";
+import { redactDocument, redactExactSecrets, redactReviewOutput, redactReviewOutputExact, redactSecrets } from "./redact";
+import {
+  EXEC_TIMEOUT_GIT_MS,
+  POST_RUNNER_READ_TIMEOUT_MS,
+  STEP_RESULT_MAX_BYTES,
+  STEP_RESULT_SAFETY_BYTES,
+  type RunnerBudgetAnchor,
+} from "../review-budget";
 import type { FailureStage } from "../store/failure-store";
 import type { D1Like, D1StatementLike } from "../store/types";
 import {
@@ -26,7 +32,14 @@ import {
   deferCheckRecovery,
   type Lease as CheckLease,
 } from "../store/review-checks";
-import { parseBudgetExhaustedSignal, type BudgetExhaustedOutcome } from "../review/schema";
+import {
+  capFindings,
+  clampFindingSizes,
+  dropRedactedSuggestions,
+  parseBudgetExhaustedSignal,
+  parseReviewOutput,
+  type BudgetExhaustedOutcome,
+} from "../review/schema";
 import {
   isRecheckStatusReason,
   RECHECK_OUTPUT_PATH,
@@ -53,13 +66,28 @@ import {
   readRecheckStatusCommand,
   readReportCommand,
   readTokenUsageCommand,
+  processResultReadCommand,
+  processResultReadDiagnosticCommand,
   RUNNER_INPUT_PATH,
   RUNNER_PATH,
   runnerCommand,
   writeJsonCommand,
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
-import type { DestroyOutcome, ExecObserve, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
+import {
+  isSandboxTeardownObservation,
+  sandboxTeardownObservation,
+  type SandboxObservation,
+  type SandboxStopReason,
+  type SandboxTeardownObservation,
+} from "./sandbox-observation";
+import {
+  type DestroyOutcome,
+  type ExecObserve,
+  type MarkedRun,
+  type RetentionProof,
+  type ReviewSandbox,
+} from "./sandbox";
 import {
   enqueueSandboxDiagnostics,
   observeSandbox,
@@ -225,6 +253,13 @@ export async function markAttemptRevoked(db: D1Like, attemptId: string, nowMs: n
  */
 export class AttemptUnknownError extends Error {
   /**
+   * Optional teardown evidence the throw site itself observed. Own serializable
+   * properties so a rebuilt error still carries them; absent for the throw
+   * sites that never probed the process.
+   */
+  readonly observation?: SandboxTeardownObservation | null;
+  readonly stopReason?: SandboxStopReason;
+  /**
    * The operator-facing code the throw site knows to be true — never inferred
    * from the phase or the message later.
    *
@@ -236,9 +271,12 @@ export class AttemptUnknownError extends Error {
     message: string,
     readonly code: FailureCode,
     readonly cause?: string,
+    evidence?: { observation?: SandboxTeardownObservation | null; stopReason?: SandboxStopReason },
   ) {
     super(message);
     this.name = "AttemptUnknownError";
+    this.observation = evidence?.observation;
+    this.stopReason = evidence?.stopReason;
   }
 }
 
@@ -251,8 +289,15 @@ export class AttemptUnknownError extends Error {
  * active owner on the container, so they keep the retention veto (I-000913).
  */
 export class PaidExecReplyLostError extends AttemptUnknownError {
-  constructor(message: string, cause?: string) {
-    super(message, "review.paid.reply_lost", cause);
+  constructor(
+    message: string,
+    cause?: string,
+    evidence?: { observation?: SandboxTeardownObservation | null; stopReason?: SandboxStopReason },
+  ) {
+    super(message, "review.paid.reply_lost", cause, {
+      observation: evidence?.observation ?? null,
+      stopReason: evidence?.stopReason ?? "unavailable",
+    });
     this.name = "PaidExecReplyLostError";
   }
 }
@@ -977,6 +1022,8 @@ function encodeExecution(execution: ReviewAttemptExecution): string {
       execution.recheck === null ? null : { ...execution.recheck, rejected: [...execution.recheck.rejected] },
     report: execution.report,
     appliedProvider: execution.appliedProvider,
+    ...(execution.omitted_findings === undefined ? {} : { omitted_findings: execution.omitted_findings }),
+    ...(execution.observation === undefined ? {} : { observation: execution.observation }),
   });
 }
 
@@ -991,6 +1038,8 @@ function decodeExecution(attemptId: string, json: string): ReviewAttemptExecutio
         recheck?: (Omit<RecheckRead, "rejected"> & { rejected: string[] }) | null;
         report?: ReportDoc | null;
         appliedProvider?: string | null;
+        omitted_findings?: unknown;
+        observation?: unknown;
       }))
     | null;
   if (typeof stored?.run?.exitCode !== "number" || typeof stored.run.stdout !== "string") {
@@ -999,12 +1048,23 @@ function decodeExecution(attemptId: string, json: string): ReviewAttemptExecutio
       "review.internal.unclassified",
     );
   }
+  const omitted =
+    typeof stored.omitted_findings === "number" && Number.isInteger(stored.omitted_findings) && stored.omitted_findings > 0
+      ? stored.omitted_findings
+      : undefined;
+  // A half-valid persisted observation is dropped whole, and a valid one is
+  // re-projected: only teardown facts may come back out of durable state.
+  const observation = isSandboxTeardownObservation(stored.observation)
+    ? sandboxTeardownObservation(stored.observation)
+    : undefined;
   return {
     run: { stdout: stored.run.stdout, stderr: "", exitCode: stored.run.exitCode },
     recheck:
       stored.recheck == null ? null : { ...stored.recheck, rejected: new Set(stored.recheck.rejected) },
     report: stored.report ?? null,
     appliedProvider: stored.appliedProvider ?? null,
+    ...(omitted === undefined ? {} : { omitted_findings: omitted }),
+    ...(observation === undefined ? {} : { observation }),
   };
 }
 
@@ -1075,6 +1135,19 @@ export type ReviewAttemptExecution = {
   recheck: RecheckRead | null;
   report: ReportDoc | null;
   appliedProvider: string | null;
+  /**
+   * The recovered process's FINAL observation, when recovery produced one.
+   * Teardown reads it from here instead of probing a destroyed container; it
+   * is the nonce-free teardown projection, so the launch comparison value
+   * never becomes durable result data.
+   */
+  observation?: SandboxTeardownObservation;
+  /**
+   * Findings the RECOVERY cap dropped before the result crossed the step
+   * boundary. Absent (the normal path) means no pre-collection omission; the
+   * collect path's own cap reports its own count beside this one.
+   */
+  omitted_findings?: number;
 };
 
 /**
@@ -1101,13 +1174,19 @@ export class RoundBudgetSpent extends Error {
  * then ack.
  */
 export class BudgetExhaustedError extends Error {
+  /** Optional teardown evidence: a recovered exit proves the process stopped. */
+  readonly observation?: SandboxTeardownObservation | null;
+  readonly stopReason?: SandboxStopReason;
   constructor(
     readonly outcome: BudgetExhaustedOutcome,
     message: string,
     readonly lastStage?: string,
+    evidence?: { observation?: SandboxTeardownObservation | null; stopReason?: SandboxStopReason },
   ) {
     super(message);
     this.name = "BudgetExhaustedError";
+    this.observation = evidence?.observation;
+    this.stopReason = evidence?.stopReason;
   }
 }
 
@@ -2109,7 +2188,7 @@ async function runPaidCommand(
   log: AttemptLog,
   fields: AttemptLogFields,
   observe: ExecObserve,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+): Promise<PaidRun> {
   const read = await markedCommand(sandbox, marker, command, opts, observe);
   switch (read.kind) {
     case "ran":
@@ -2123,7 +2202,15 @@ async function runPaidCommand(
       throw new ContainerLostAfterClaimError(
         `the attempt container was lost after its launch was claimed (${read.kind}) — the paid exec was never sent`,
       );
-    case "reply-lost":
+    case "reply-lost": {
+      const recovery = await recoverPaidRun(sandbox, marker, observe, opts?.deadlineEpochMs);
+      if (recovery.kind === "recovered") {
+        log.info(
+          { ...fields, exit_code: recovery.run.exitCode },
+          "paid exec reply lost — the same attempt's process evidence answered",
+        );
+        return recovery.run;
+      }
       log.warn(
         read.cause === undefined
           ? { ...fields }
@@ -2131,12 +2218,342 @@ async function runPaidCommand(
         "paid exec reply lost — the process may still be running",
       );
       throw new PaidExecReplyLostError(
-        `the paid exec was issued and its reply was lost${lostReplyCause(read)} — the process may still be running`,
+        `the paid exec was issued and its reply was lost${lostReplyCause(read)} — ${recovery.cause}`,
         read.cause,
+        { observation: recovery.observation, stopReason: recovery.reason },
       );
+    }
     default:
       return noMarkedOutcome(read);
   }
+}
+
+/** How long one observation lane waits between probes; the attempt deadline still ends it. */
+const RECOVERY_POLL_MS = 500;
+
+function pause(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+}
+
+/** What the paid step hands on; a recovered result also reports what it omitted. */
+type PaidRun = {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  omittedFindings?: number;
+  /** This run was reconstructed from process evidence, not a live reply. */
+  recovered?: true;
+  /** That process's FINAL observation; teardown's input, never a fresh probe. */
+  observation?: SandboxObservation;
+};
+
+type PaidRecovery =
+  | { kind: "recovered"; run: PaidRun }
+  | {
+      kind: "unknown";
+      cause: string;
+      /** The last observation the lane reached, or null when it never answered. */
+      observation: SandboxTeardownObservation | null;
+      /** Why the lane stopped: the teardown input's own account. */
+      reason: SandboxStopReason;
+    };
+
+const stepEncoder = new TextEncoder();
+
+function serializedBytes(value: unknown): number {
+  return stepEncoder.encode(JSON.stringify(value)).byteLength;
+}
+
+/**
+ * Follow the paid process that outlived its reply (ADR sandbox-observation).
+ * The paid call already ran on the container this attempt claimed, so the ONE
+ * thing that can still answer is that attempt's own process evidence: probe it
+ * immediately, then at `RECOVERY_POLL_MS` until it exits or the SAME absolute
+ * deadline is spent. No second paid command is issued here, and no fresh
+ * deadline is derived — a probe that cannot answer in this window leaves the
+ * outcome unknown exactly as a lost reply always did.
+ *
+ * This launch's NONCE gates every answer: a directory left by an earlier launch
+ * can hold a same-boot PID, start time and exit code that look internally
+ * consistent, so an observation that does not carry the nonce minted for THIS
+ * paid call — including one that carries none — is never evidence about it.
+ */
+async function recoverPaidRun(
+  sandbox: ReviewSandbox,
+  marker: string,
+  observe: ExecObserve,
+  deadlineEpochMs: number | undefined,
+): Promise<PaidRecovery> {
+  const launchNonce = observe.launchNonce;
+  if (launchNonce === undefined || launchNonce === "") {
+    return {
+      kind: "unknown",
+      cause: "this paid call carries no launch nonce — its evidence cannot be attributed",
+      observation: null,
+      reason: "unavailable",
+    };
+  }
+  if (deadlineEpochMs === undefined) {
+    return {
+      kind: "unknown",
+      cause: "the attempt carries no exec deadline",
+      observation: null,
+      reason: "unavailable",
+    };
+  }
+  let last: SandboxTeardownObservation | null = null;
+  for (;;) {
+    if (deadlineEpochMs - Date.now() <= 0) {
+      return {
+        kind: "unknown",
+        cause: "the exec deadline was spent while the process was still unobserved",
+        observation: last,
+        reason: "deadline_exhausted",
+      };
+    }
+    let observation: SandboxObservation;
+    try {
+      observation = await sandbox.observeProcess(marker, observe.attemptId, {
+        deadlineEpochMs,
+        redact: observe.redact,
+      });
+    } catch (err) {
+      const detail = redactExactSecrets(redactSecrets(err instanceof Error ? err.message : String(err)), observe.redact);
+      return {
+        kind: "unknown",
+        cause: `the process could not be observed (${detail})`,
+        observation: last,
+        reason: "unavailable",
+      };
+    }
+    // The probe may legitimately drain past the deadline (bounded by the host
+    // grace), but its ANSWER is evidence only while the frozen clock still
+    // holds. A late answer is unknown even when it reports `exited`/exit 0.
+    if (Date.now() > deadlineEpochMs) {
+      return {
+        kind: "unknown",
+        cause: "the process observation answered after the exec deadline",
+        // Only this launch's own answer may describe this launch; a late answer
+        // that does not carry its nonce is foreign evidence like any other.
+        observation: observation.launchNonce === launchNonce ? sandboxTeardownObservation(observation) : null,
+        reason: "deadline_exhausted",
+      };
+    }
+    if (observation.state === "unavailable") {
+      // The probe refuses a marker, directory or boot identity it cannot vouch
+      // for — including a REPLACED boot, so a reused PID never inherits this
+      // attempt. Nothing about the paid child may be concluded from that.
+      return {
+        kind: "unknown",
+        cause: "the process evidence could not be read for this attempt",
+        observation: observation.launchNonce === launchNonce ? sandboxTeardownObservation(observation) : null,
+        reason: "unavailable",
+      };
+    }
+    if (observation.launchNonce !== launchNonce) {
+      return {
+        kind: "unknown",
+        cause: "the process evidence belongs to another launch (launch nonce mismatch)",
+        observation: null,
+        reason: "unavailable",
+      };
+    }
+    if (observation.state === "lost") {
+      return {
+        kind: "unknown",
+        cause: "the process disappeared without publishing an exit code",
+        observation: sandboxTeardownObservation(observation),
+        reason: "lost",
+      };
+    }
+    if (observation.state === "exited") {
+      const exitCode = observation.exitCode;
+      if (exitCode === null) {
+        return {
+          kind: "unknown",
+          cause: "the process exit published no exit code",
+          observation: sandboxTeardownObservation(observation),
+          reason: "result_uncollectible",
+        };
+      }
+      // A non-zero exit is classified by the caller exactly as the normal path
+      // classifies it (124 included) and needs no result document.
+      if (exitCode !== 0) {
+        return {
+          kind: "recovered",
+          run: {
+            stdout: "",
+            stderr: observation.stderrTail ?? "",
+            exitCode,
+            recovered: true,
+            observation,
+          },
+        };
+      }
+      return collectRecoveredResult(sandbox, marker, observe, deadlineEpochMs, observation);
+    }
+    last = sandboxTeardownObservation(observation);
+    await pause(Math.min(RECOVERY_POLL_MS, Math.max(0, deadlineEpochMs - Date.now())));
+  }
+}
+
+/**
+ * The retained REVIEW document's credential transform: every raw, escaped and
+ * encoded form of each session secret, applied to the COMPLETE document. The
+ * uninterrupted path runs it after the runner; recovery runs it before its own
+ * body clamp, so an encoded credential is removed whole instead of being cut
+ * into a prefix the later matcher no longer recognises. Both paths call this,
+ * so their order cannot drift.
+ */
+function redactRetainedRun<T>(value: T, secrets: readonly string[]): T {
+  return redactDocument(value, secrets, "run").value;
+}
+
+/**
+ * Reconstruct the paid result from this attempt's COMPLETE result document.
+ * Exit code 0 alone is never a result: the launcher publishes the child's
+ * byte-exact stdout as `<dir>/result` (or `result.overflow` instead of a cut
+ * document), and only a document the review parser accepts — normalized in the
+ * collect path's own order — becomes the run. An absent, over-cap, unreadable
+ * or unparsable document stays unknown, and a bounded observation tail is never
+ * read here.
+ *
+ * Ownership is proven twice: the observation that reached `exited` carried this
+ * launch's nonce, and the read itself re-checks the recorded nonce inside the
+ * same shell invocation, so a directory replaced between the two answers absent
+ * instead of an earlier launch's document.
+ */
+async function collectRecoveredResult(
+  sandbox: ReviewSandbox,
+  marker: string,
+  observe: ExecObserve,
+  deadlineEpochMs: number,
+  observation: SandboxObservation,
+): Promise<PaidRecovery> {
+  const launchNonce = observe.launchNonce;
+  if (launchNonce === undefined || launchNonce === "") {
+    return {
+      kind: "unknown",
+      cause: "this paid call carries no launch nonce — its result cannot be attributed",
+      observation: null,
+      reason: "unavailable",
+    };
+  }
+  const command = processResultReadCommand(observe.attemptId, launchNonce);
+  // Executed real; recorded with a fixed placeholder so the nonce never
+  // becomes command-event content.
+  const diagnosticCommand = processResultReadDiagnosticCommand(observe.attemptId);
+  const openedAtMs = Date.now();
+  let read: MarkedRun;
+  try {
+    read = await sandbox.runMarked(marker, command, { deadlineEpochMs, probeOnly: true, diagnosticCommand });
+  } catch (err) {
+    return {
+      kind: "unknown",
+      cause: `the result document could not be read (${execCause(err, openedAtMs, execSensitiveValues(command))})`,
+      observation: sandboxTeardownObservation(observation),
+      reason: "result_uncollectible",
+    };
+  }
+  // The read may be admitted in the final second and answer later (the wrapper's
+  // grace only bounds the DRAIN). Its document is evidence only while the frozen
+  // deadline still holds: a late `ran` is unknown and is never parsed.
+  if (Date.now() > deadlineEpochMs) {
+    return {
+      kind: "unknown",
+      cause: "the result read answered after the exec deadline",
+      observation: sandboxTeardownObservation(observation),
+      reason: "result_uncollectible",
+    };
+  }
+  if (read.kind !== "ran" || read.exitCode !== 0) {
+    return {
+      kind: "unknown",
+      cause: "the result document could not be read for this attempt",
+      observation: sandboxTeardownObservation(observation),
+      reason: "result_uncollectible",
+    };
+  }
+  const document = parseBoundedRead(read.stdout, true);
+  if (document.text === null) {
+    return {
+      kind: "unknown",
+      cause: `the process published no complete result (${document.failure})`,
+      observation: sandboxTeardownObservation(observation),
+      reason: "result_uncollectible",
+    };
+  }
+  const envelope = parseReviewOutput(document.text);
+  const budgetSignal = envelope.ok ? { ok: false as const } : parseBudgetExhaustedSignal(document.text);
+  let stdout: string;
+  let omittedFindings: number | undefined;
+  if (envelope.ok) {
+    // The SAME retained-document credential transform the uninterrupted path
+    // applies, and BEFORE this path's destructive normalization: shape
+    // redaction, the caller's exact secrets, then whole redacted-suggestion
+    // removal, and only then the size clamp and merge-class cap. Capping first
+    // would cut a body before an encoded credential could be removed, leaving
+    // a prefix the later matcher (and the publish gate) no longer recognises.
+    const scrubbed = redactRetainedRun(envelope.output, observe.redact);
+    const redacted = redactReviewOutputExact(redactReviewOutput(scrubbed), observe.redact);
+    const suggestionsDropped = {
+      ...redacted,
+      findings: redacted.findings.map((finding) => ({
+        ...finding,
+        body: dropRedactedSuggestions(finding.body),
+      })),
+    };
+    const capped = capFindings(clampFindingSizes(suggestionsDropped));
+    const normalized =
+      envelope.coverage === null ? capped.output : { ...capped.output, coverage: envelope.coverage };
+    stdout = JSON.stringify(normalized);
+    // The cap here is what keeps a >1 MiB raw document transportable; the count
+    // it dropped rides the execution so publication still states it (the collect
+    // path's second cap can no longer see those findings).
+    omittedFindings = capped.omitted;
+  } else if (budgetSignal.ok) {
+    // A run that signalled budget exhaustion exits 0 with its own document, and
+    // the caller's existing classifier reads that document off stdout.
+    stdout = document.text;
+  } else {
+    return {
+      kind: "unknown",
+      cause: "the process published a result document the review parser refused",
+      observation: sandboxTeardownObservation(observation),
+      reason: "result_uncollectible",
+    };
+  }
+  // EARLY guard on the document alone: a payload that cannot fit even with no
+  // side documents is refused without reading them. The ACTUAL execution (with
+  // the recheck/report documents and the omitted count attached) is measured
+  // once it exists, before anything is persisted.
+  const stepBytes = serializedBytes({
+    run: { stdout, exitCode: 0 },
+    recheck: null,
+    report: null,
+    appliedProvider: null,
+  });
+  if (stepBytes > STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES) {
+    return {
+      kind: "unknown",
+      cause: `the recovered document is ${stepBytes} bytes, above the review step budget`,
+      observation: sandboxTeardownObservation(observation),
+      reason: "result_uncollectible",
+    };
+  }
+  return {
+    kind: "recovered",
+    run: {
+      stdout,
+      stderr: "",
+      exitCode: 0,
+      recovered: true,
+      observation,
+      ...(omittedFindings === undefined ? {} : { omittedFindings }),
+    },
+  };
 }
 
 function noMarkedOutcome(outcome: never): never {
@@ -2606,7 +3023,11 @@ export async function runReviewAttempt(input: {
     throw capStop("runner declined after the launch claim — the deadline was spent by the claim");
   }
   progress.runnerStartedAt = Date.now();
-  let run: { stdout: string; stderr: string; exitCode: number };
+  // Minted BEFORE the paid exec and written into the attempt's evidence by the
+  // launcher, so recovery can prove an observation and a document belong to
+  // THIS launch rather than to a directory an earlier process left behind.
+  const launchNonce = crypto.randomUUID();
+  let run: PaidRun;
   try {
     run = await runPaidCommand(
       sandbox,
@@ -2620,7 +3041,7 @@ export async function runReviewAttempt(input: {
       },
       deps.log,
       fields,
-      { attemptId, redact: progress.secretValues },
+      { attemptId, redact: progress.secretValues, launchNonce },
     );
   } catch (err) {
     if (err instanceof ContainerLostAfterClaimError) {
@@ -2639,6 +3060,15 @@ export async function runReviewAttempt(input: {
   const runnerElapsedMs = Date.now() - progress.runnerStartedAt;
   const lastStage = lastRunnerStage(run.stderr, progress.secretValues);
   progress.lastStage = lastStage;
+  // A recovered run's process evidence belongs to the teardown input on EVERY
+  // failure path below: the process is known exited even when its outcome is
+  // not a usable result.
+  // The durable handoff carries the nonce-free teardown projection, never the
+  // in-memory comparison value.
+  const recoveredEvidence =
+    run.observation === undefined
+      ? undefined
+      : { observation: sandboxTeardownObservation(run.observation), stopReason: "exited" as const };
   if (run.exitCode === 124) {
     deps.log.warn(
       {
@@ -2662,12 +3092,14 @@ export async function runReviewAttempt(input: {
       },
       `runner exec killed at its deadline: exit 124, stdout ${new TextEncoder().encode(run.stdout).length}B${lastStageNote(lastStage)}`,
       lastStage,
+      recoveredEvidence,
     );
   }
   if (run.exitCode !== 0) {
     const detail = runnerFailureDetail(run, progress.secretValues, lastStage);
     const failure = new Error(detail);
     if (lastStage !== undefined) (failure as Error & { lastStage?: string }).lastStage = lastStage;
+    if (recoveredEvidence !== undefined) Object.assign(failure, recoveredEvidence);
     throw failure;
   }
   deps.log.info(
@@ -2695,6 +3127,7 @@ export async function runReviewAttempt(input: {
       },
       `runner signalled budget exhaustion (seats ${budgetSignal.signal.seatsStopped}/${budgetSignal.signal.seatsDispatched})${lastStageNote(lastStage)}`,
       lastStage,
+      recoveredEvidence,
     );
   }
 
@@ -2748,16 +3181,42 @@ export async function runReviewAttempt(input: {
   }
 
   const secretValues = progress.secretValues;
-  const stdoutRedaction = redactDocument(run.stdout, secretValues, "run");
+  const stdoutRedaction = redactRetainedRun(run.stdout, secretValues);
   const recheckRedaction = redactDocument(recheck, secretValues, "recheck");
   const reportRedaction = redactDocument(report, secretValues, "report");
   const providerRedaction = redactDocument(appliedProvider, secretValues, "text");
   const execution = {
-    run: { stdout: stdoutRedaction.value, stderr: "", exitCode: run.exitCode },
+    run: { stdout: stdoutRedaction, stderr: "", exitCode: run.exitCode },
     recheck: recheckRedaction.value,
     report: reportRedaction.value,
     appliedProvider: providerRedaction.value,
+    // A recovered result was already capped to cross the step boundary; the
+    // count it dropped must survive collection so publication still states it.
+    ...(run.omittedFindings === undefined ? {} : { omitted_findings: run.omittedFindings }),
+    // The recovered process's final observation rides the durable result so
+    // teardown reads it instead of probing a container it is about to destroy.
+    // Only the nonce-free teardown projection crosses this boundary.
+    ...(run.observation === undefined ? {} : { observation: sandboxTeardownObservation(run.observation) }),
   };
+  // A RECOVERED result must fit the ACTUAL serialized execution — the exact
+  // shape `encodeExecution` persists, now carrying the post-runner side
+  // documents and the omitted count. The early guard could only measure the
+  // document alone, so a document that fit there together with a near-bound
+  // recheck/report record would otherwise be persisted (and returned) as a
+  // success larger than the step budget.
+  if (run.recovered === true) {
+    const executionBytes = stepEncoder.encode(encodeExecution(execution)).byteLength;
+    if (executionBytes > STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES) {
+      throw new PaidExecReplyLostError(
+        `the paid execution is ${executionBytes} bytes, above the review step budget — the recovered result is not persisted`,
+        undefined,
+        {
+          observation: run.observation === undefined ? null : sandboxTeardownObservation(run.observation),
+          stopReason: "result_uncollectible",
+        },
+      );
+    }
+  }
   let recorded = false;
   try {
     const completedAtMs = Date.now();
@@ -2795,6 +3254,8 @@ export async function runReviewAttempt(input: {
     throw new AttemptUnknownError(
       `attempt ${attemptId}: the paid result could not be recorded as durable — completion is not confirmed`,
       "review.paid.reply_lost",
+      undefined,
+      recoveredEvidence,
     );
   }
   // No diagnostic wait here: the buffered events are drained by the Workflow's

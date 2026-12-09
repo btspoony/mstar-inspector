@@ -178,6 +178,59 @@ describe("appendAttemptEvents Workers Logs mirror", () => {
     }
   });
 
+  test("projects exactly the allowlisted teardown fields and no observation content", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const mirror = captureMirror();
+    try {
+      expect(
+        await appendAttemptEvents(db, [
+          {
+            source: "sandbox",
+            event: "sandbox_teardown",
+            attempt_id: ATTEMPT,
+            ts_ms: NOW,
+            data: {
+              result: "destroyed",
+              retention: "retained",
+              inflight_released: true,
+              process_state: "exited",
+              stop_reason: "exited",
+              observation_complete: true,
+              stdout_tail: "must-not-mirror",
+            },
+          },
+        ]),
+      ).toBe(1);
+    } finally {
+      mirror.restore();
+    }
+
+    expect(mirror.records).toHaveLength(1);
+    expect(mirror.records[0]).toEqual({
+      log_type: "review_attempt_event",
+      attempt_id: ATTEMPT,
+      delivery_key: null,
+      workflow_instance: null,
+      ts: new Date(NOW).toISOString(),
+      source: "sandbox",
+      event: "sandbox_teardown",
+      phase: null,
+      stage: null,
+      outcome: null,
+      error_code: null,
+      duration_ms: null,
+      result: "destroyed",
+      retention: "retained",
+      inflight_released: true,
+    });
+    expect(JSON.stringify(mirror.records)).not.toContain("must-not-mirror");
+    expect(JSON.stringify(mirror.records)).not.toContain("exited");
+    // D1 stays canonical: the whole event, observation fields included.
+    const rows = await readAttemptEvents(db, ATTEMPT);
+    expect(rows[0]?.data).toMatchObject({ process_state: "exited", stdout_tail: "must-not-mirror" });
+  });
+
   test("a refused event is not mirrored", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);

@@ -578,6 +578,7 @@ describe("a container-side deadline refusal is a confirmed stop", () => {
       provision: h.fakeSandbox.provision,
       destroyMarked: h.fakeSandbox.destroyMarked,
       destroy: h.fakeSandbox.destroy,
+      observeProcess: h.fakeSandbox.observeProcess,
     });
 
     await withFrozenClock(async (clock) => {

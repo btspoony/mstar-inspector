@@ -18,6 +18,193 @@ const MARKER = "mstar.review-attempt/v1:attempt-observer\n";
 // sha256("test"): a real 64-hex worker digest, not a repeated character.
 const RESULT_SHA256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
+describe("observeSandbox", () => {
+  test("the wrapped sandbox exposes observation and forwards it, secrets included", async () => {
+    const seen: Array<{ marker: string; attemptId: string; deadlineEpochMs: number; redact: readonly string[] | undefined }> =
+      [];
+    const observed = observeSandbox(
+      handleOf({
+        observeProcess: async (marker, attemptId, opts) => {
+          seen.push({ marker, attemptId, deadlineEpochMs: opts.deadlineEpochMs, redact: opts.redact });
+          return {
+            state: "exited",
+            pid: 4242,
+            bootId: "boot-a",
+            startedAt: 1_700_000_000_000,
+            launchNonce: null,
+            exitCode: 0,
+            stdoutTail: "tail",
+            stderrTail: null,
+            complete: true,
+          };
+        },
+      }),
+      { attemptId: "attempt-1", progress: progressOf(["cred-1"]) },
+    );
+
+    expect(await observed.observeProcess(MARKER, "attempt-1", { deadlineEpochMs: 99, redact: ["cred-1"] })).toEqual({
+      state: "exited",
+      pid: 4242,
+      bootId: "boot-a",
+      startedAt: 1_700_000_000_000,
+      launchNonce: null,
+      exitCode: 0,
+      stdoutTail: "tail",
+      stderrTail: null,
+      complete: true,
+    });
+    expect(seen).toEqual([{ marker: MARKER, attemptId: "attempt-1", deadlineEpochMs: 99, redact: ["cred-1"] }]);
+  });
+});
+
+describe("observeSandbox process observation evidence", () => {
+  test("records one bounded, redacted event per probe without the launch nonce", async () => {
+    const attemptId = "att-observed";
+    const raw = createMigratedTestD1();
+    const answers = [
+      {
+        state: "running" as const,
+        pid: 4242,
+        bootId: "boot-a",
+        startedAt: 1_700_000_000_000,
+        launchNonce: "launch-nonce-1",
+        exitCode: null,
+        stdoutTail: "starting\n",
+        stderrTail: null,
+        complete: false,
+      },
+      {
+        state: "exited" as const,
+        pid: 4242,
+        bootId: "boot-a",
+        startedAt: 1_700_000_000_000,
+        launchNonce: "launch-nonce-1",
+        exitCode: 3,
+        stdoutTail: `cred-1 ${"x".repeat(20_000)}`,
+        stderrTail: "cred-1 stderr",
+        complete: true,
+      },
+    ];
+    const observed = observeSandbox(
+      handleOf({
+        observeProcess: async () => answers.shift()!,
+      }),
+      { attemptId, progress: progressOf(["cred-1"]) },
+    );
+
+    await observed.observeProcess(MARKER, attemptId, { deadlineEpochMs: 99 });
+    await observed.observeProcess(MARKER, attemptId, { deadlineEpochMs: 99 });
+
+    const events = only(await persisted(raw, attemptId), "sandbox_process_observed");
+    expect(events.map((event) => event.data.state)).toEqual(["running", "exited"]);
+    expect(events[1]!.data).toMatchObject({
+      state: "exited",
+      pid: 4242,
+      boot_id: "boot-a",
+      started_at: 1_700_000_000_000,
+      exit_code: 3,
+      complete: true,
+    });
+    expect(events[1]!.data.stdout_tail).not.toContain("cred-1");
+    // 20 KiB is above the event data bound: the builder performs and NAMES the
+    // cut instead of the proxy shortening it silently.
+    expect(events[1]!.data.truncated).toContain("stdout_tail");
+    expect(events[1]!.data.stderr_tail).not.toContain("cred-1");
+    expect(events[1]!.data.stderr_tail).toContain("stderr");
+    // The ownership nonce never becomes log content.
+    expect(JSON.stringify(events)).not.toContain("launch-nonce-1");
+  });
+
+  test("a routine tail above the command bound is retained rather than silently cut", async () => {
+    const attemptId = "att-observed-routine";
+    const raw = createMigratedTestD1();
+    // 3.5 KiB: above COMMAND_TAIL_BYTES (3 KiB), under the probe's 4 KiB bound.
+    const tail = "y".repeat(3_584);
+    const observed = observeSandbox(
+      handleOf({
+        observeProcess: async () => ({
+          state: "exited",
+          pid: 7,
+          bootId: "boot-7",
+          startedAt: 1,
+          launchNonce: null,
+          exitCode: 0,
+          stdoutTail: tail,
+          stderrTail: null,
+          complete: true,
+        }),
+      }),
+      { attemptId, progress: progressOf() },
+    );
+
+    await observed.observeProcess(MARKER, attemptId, { deadlineEpochMs: 99 });
+
+    const [event] = only(await persisted(raw, attemptId), "sandbox_process_observed");
+    expect(event!.data.stdout_tail).toBe(tail);
+    expect(event!.data.truncated).toBeUndefined();
+  });
+
+  test("two probe tails over the event bound are cut by the builder and named", async () => {
+    const attemptId = "att-observed-cut";
+    const raw = createMigratedTestD1();
+    const tail = "z".repeat(4_096);
+    const observed = observeSandbox(
+      handleOf({
+        observeProcess: async () => ({
+          state: "exited",
+          pid: 7,
+          bootId: "boot-7",
+          startedAt: 1,
+          launchNonce: null,
+          exitCode: 0,
+          stdoutTail: tail,
+          stderrTail: tail,
+          complete: true,
+        }),
+      }),
+      { attemptId, progress: progressOf() },
+    );
+
+    await observed.observeProcess(MARKER, attemptId, { deadlineEpochMs: 99 });
+
+    const [event] = only(await persisted(raw, attemptId), "sandbox_process_observed");
+    expect(new TextEncoder().encode(JSON.stringify(event!.data)).byteLength).toBeLessThanOrEqual(8_192);
+    expect(event!.data.truncated).toContain("stdout_tail");
+    expect(String(event!.data.stdout_tail).length).toBeLessThan(tail.length);
+  });
+
+  test("a probe that throws records unavailable and rethrows the same error", async () => {
+    const attemptId = "att-probe-threw";
+    const raw = createMigratedTestD1();
+    const failure = new Error("probe rpc lost");
+    const observed = observeSandbox(handleOf({ observeProcess: async () => Promise.reject(failure) }), {
+      attemptId,
+      progress: progressOf(),
+    });
+
+    let caught: unknown;
+    try {
+      await observed.observeProcess(MARKER, attemptId, { deadlineEpochMs: 99 });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBe(failure);
+    const [event] = only(await persisted(raw, attemptId), "sandbox_process_observed");
+    expect(event!.outcome).toBe("unknown");
+    expect(event!.data).toMatchObject({
+      state: "unavailable",
+      pid: null,
+      boot_id: null,
+      started_at: null,
+      exit_code: null,
+      complete: false,
+      stdout_tail: null,
+      stderr_tail: null,
+    });
+  });
+});
+
 function progressOf(secretValues: string[] = []): ReviewAttemptProgress {
   return {
     failureStage: "sandbox",
@@ -33,6 +220,17 @@ function handleOf(overrides: Partial<ReviewSandbox> = {}): ReviewSandbox {
     runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
     runMarked: async () => ({ kind: "ran", stdout: "", stderr: "", exitCode: 0 }),
     destroyMarked: async () => "destroyed",
+    observeProcess: async () => ({
+      state: "unavailable",
+      pid: null,
+      bootId: null,
+      startedAt: null,
+      launchNonce: null,
+      exitCode: null,
+      stdoutTail: null,
+      stderrTail: null,
+      complete: false,
+    }),
     destroy: async () => {},
     ...overrides,
   };
@@ -130,6 +328,41 @@ describe("observeSandbox transparency", () => {
     expect(caught).toBe(failure);
     const [command] = only(await persisted(raw, attemptId), "sandbox_command_finished");
     expect(command!.data).toMatchObject({ method: "run_command", result: "threw", cause: "container not running" });
+  });
+
+  test("a marked command records its diagnostic representation on success and on throw", async () => {
+    const attemptId = "att-diagnostic-command";
+    const raw = createMigratedTestD1();
+    const nonce = "3f1c9a52-7c1e-4c02-9f5e-2a0f2e1d8b77";
+    const real = shellCommand(`[ "$(cat /tmp/x)" = '${nonce}' ] && printf ok`);
+    const recorded = shellCommand("[ \"$(cat /tmp/x)\" = '<launch-nonce>' ] && printf ok");
+    const seen: string[] = [];
+    let throwNext = false;
+    const observed = observeSandbox(
+      handleOf({
+        runMarked: async (_marker, command) => {
+          seen.push(command);
+          if (throwNext) throw new Error("the marked read threw");
+          return { kind: "ran", stdout: "", stderr: "", exitCode: 0 };
+        },
+      }),
+      { attemptId, progress: progressOf() },
+    );
+
+    await observed.runMarked(MARKER, real, { probeOnly: true, diagnosticCommand: recorded });
+    throwNext = true;
+    await expect(
+      observed.runMarked(MARKER, real, { probeOnly: true, diagnosticCommand: recorded }),
+    ).rejects.toThrow("the marked read threw");
+
+    // The handle executed the REAL command; only the recorded form is redacted.
+    expect(seen).toEqual([real, real]);
+    const commands = only(await persisted(raw, attemptId), "sandbox_command_finished");
+    expect(commands.map((event) => event.data.result)).toEqual(["ran", "threw"]);
+    for (const event of commands) {
+      expect(String(event.data.command)).toContain("<launch-nonce>");
+      expect(String(event.data.command)).not.toContain(nonce);
+    }
   });
 
   test("destroyMarked and destroy are forwarded and record nothing", async () => {

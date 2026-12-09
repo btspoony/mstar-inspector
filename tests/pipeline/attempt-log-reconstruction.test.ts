@@ -13,7 +13,7 @@ import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
 import { reconcileReviewChecks } from "../../src/worker/check-reconcile";
 import { handleReviewJob } from "../../src/worker/handlers";
 import { createConsumerHarness, makePayload, loadConsumer } from "../helpers/consumer-harness";
-import { SHA, createSeededTestD1 } from "../helpers/consumer-fixtures";
+import { SHA, createSeededTestD1, OBSERVE_UNAVAILABLE } from "../helpers/consumer-fixtures";
 import type { ReviewCommenter } from "../../src/pipeline/comment";
 import type { D1Like } from "../../src/store/types";
 import type { TestD1 } from "../store/helpers";
@@ -107,6 +107,7 @@ describe("the PR #984 reply-lost sequence reconstructs from durable events alone
         },
         destroy: () => h.fakeSandbox.destroy(),
         destroyMarked: (marker: string) => h.fakeSandbox.destroyMarked(marker),
+        observeProcess: OBSERVE_UNAVAILABLE,
         runMarked: async (marker: string, command: string, opts?: unknown) => {
           invoked.push({ method: "run_marked", command });
           if (!command.includes(RUNNER_PATH)) return h.fakeSandbox.runMarked(marker, command, opts);

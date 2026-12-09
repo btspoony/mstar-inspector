@@ -25,6 +25,7 @@ import {
   transientFactsOf,
   settleSkippedRow,
   payloadIdentityFields,
+  teardownEvidenceOf,
   type AttemptRef,
   type CleanupInput,
   type AttemptPhase,
@@ -39,6 +40,8 @@ import {
   type TransientFacts,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
+import { RESULT_READ_NONCE_PLACEHOLDER } from "../pipeline/gitops";
+import type { SandboxStopReason, SandboxTeardownObservation } from "../pipeline/sandbox";
 import {
   acquireAttemptEventClock,
   drainSandboxDiagnostics,
@@ -48,7 +51,7 @@ import {
 } from "../pipeline/sandbox-observer";
 import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
-import { POST_RUNNER_READ_BUDGET_MS } from "../review-budget";
+import { POST_RUNNER_READ_BUDGET_MS, STEP_RESULT_MAX_BYTES, STEP_RESULT_SAFETY_BYTES } from "../review-budget";
 import {
   beginAttemptSettlement,
   deliveryKeyOf,
@@ -78,9 +81,6 @@ export class PhaseFailed extends Error {
   }
 }
 
-/** Cloudflare's non-stream Workflow step result limit; keep explicit headroom. */
-const STEP_RESULT_MAX_BYTES = 1_048_576;
-const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
 /** Aggregate diagnostic bytes one step result may carry. */
 const DIAGNOSTIC_TOTAL_MAX_BYTES = 256 * 1024;
 /** Best-effort prepare-path write budget when the handoff leaves the step result. */
@@ -98,7 +98,14 @@ type DiagnosticHandoff = {
 type RecordedThrown = {
   failure: PhaseFailure | null;
   transient: TransientFacts | undefined;
-  error: { name: string; message: string; cause?: string };
+  error: {
+    name: string;
+    message: string;
+    cause?: string;
+    /** Process evidence the throw site observed; survives the rebuild. */
+    observation?: SandboxTeardownObservation;
+    stopReason?: SandboxStopReason;
+  };
 };
 
 /** One phase step's recorded result: a normal outcome or a thrown failure. */
@@ -150,10 +157,87 @@ function isPhaseStepResult<Outcome>(value: unknown): value is PhaseStepResult<Ou
 }
 
 /**
+ * Which class one diagnostic batch belongs to for the handoff cut. `repeated`
+ * holds interchangeable `running` probes; `terminal` holds the evidence that
+ * explains a settled attempt (a terminal process observation, or the
+ * nonce-bound result read, recognized by the observer's fixed placeholder in
+ * its recorded command); everything else is ordinary diagnostics.
+ */
+function diagnosticPriority(batch: AttemptEventInput[]): "repeated" | "ordinary" | "terminal" {
+  let repeated = batch.length > 0;
+  for (const event of batch) {
+    if (event.event === "sandbox_process_observed") {
+      // Any state other than `running` is terminal evidence.
+      if (event.data?.state === "running") continue;
+      return "terminal";
+    }
+    if (
+      event.event === "sandbox_command_finished" &&
+      typeof event.data?.command === "string" &&
+      event.data.command.includes(RESULT_READ_NONCE_PLACEHOLDER)
+    ) {
+      return "terminal";
+    }
+    repeated = false;
+  }
+  return repeated ? "repeated" : "ordinary";
+}
+
+/**
+ * Which diagnostic batches the handoff gives up, IN ORDER: repeated `running`
+ * probes first (oldest first), then ordinary diagnostics (oldest first), and —
+ * only when `includeTerminal` says the hard bound leaves no choice — the
+ * terminal observation and the result-read evidence, newest first. Kept batches
+ * keep their causal order, and the cut accounting is unchanged.
+ */
+function diagnosticDropOrder(batches: AttemptEventInput[][], includeTerminal: boolean): number[] {
+  const priorities = batches.map(diagnosticPriority);
+  const order: number[] = [];
+  for (const wanted of ["repeated", "ordinary"] as const) {
+    for (let index = 0; index < batches.length; index += 1) {
+      if (priorities[index] === wanted) order.push(index);
+    }
+  }
+  if (includeTerminal) {
+    for (let index = batches.length - 1; index >= 0; index -= 1) {
+      if (priorities[index] === "terminal") order.push(index);
+    }
+  }
+  return order;
+}
+
+/** The handoff of one drop set: retained batches in causal order plus the cut. */
+function handoffOf(
+  batches: AttemptEventInput[][],
+  sizes: readonly number[],
+  dropped: ReadonlySet<number>,
+): DiagnosticHandoff {
+  const kept: AttemptEventInput[][] = [];
+  let droppedBatches = 0;
+  let droppedEvents = 0;
+  let droppedBytes = 0;
+  batches.forEach((batch, index) => {
+    if (!dropped.has(index)) {
+      kept.push(batch);
+      return;
+    }
+    droppedBatches += 1;
+    droppedEvents += batch.length;
+    droppedBytes += sizes[index]!;
+  });
+  return {
+    diagnostics: kept,
+    dropped_batches: droppedBatches,
+    dropped_events: droppedEvents,
+    dropped_bytes: droppedBytes,
+  };
+}
+
+/**
  * Bound the COMPLETE serialized step result: the existing phase result plus
  * its diagnostic batches, against the platform's 1 MiB non-stream limit with a
- * safety margin. Batches are dropped whole from the END; every dropped batch,
- * event and byte is reported so the truncation is never silent.
+ * safety margin. Batches are dropped whole in `diagnosticDropOrder`; every
+ * dropped batch, event and byte is reported so the truncation is never silent.
  *
  * Used for the (small) thrown-failure wrapper and the outer-catch fallback; the
  * normal outcome wrapper is measured exactly by `boundPhaseStepResult`.
@@ -162,28 +246,14 @@ function boundDiagnostics(base: unknown, batches: AttemptEventInput[][]): Diagno
   const sizes = batches.map(serializedBytes);
   const baseBytes = serializedBytes(base);
   const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
-  let kept = batches.length;
+  const dropped = new Set<number>();
   let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
-  let droppedBatches = 0;
-  let droppedEvents = 0;
-  let droppedBytes = 0;
-  while (
-    kept > 0 &&
-    (baseBytes + diagnosticBytes > limit || diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES)
-  ) {
-    kept -= 1;
-    const size = sizes[kept]!;
-    droppedBatches += 1;
-    droppedEvents += batches[kept]!.length;
-    droppedBytes += size;
-    diagnosticBytes -= size;
+  for (const index of diagnosticDropOrder(batches, true)) {
+    if (baseBytes + diagnosticBytes <= limit && diagnosticBytes <= DIAGNOSTIC_TOTAL_MAX_BYTES) break;
+    dropped.add(index);
+    diagnosticBytes -= sizes[index]!;
   }
-  return {
-    diagnostics: batches.slice(0, kept),
-    dropped_batches: droppedBatches,
-    dropped_events: droppedEvents,
-    dropped_bytes: droppedBytes,
-  };
+  return handoffOf(batches, sizes, dropped);
 }
 
 /**
@@ -207,37 +277,35 @@ export function boundPhaseStepResult<Outcome, Plain = Outcome>(
 } {
   const sizes = batches.map(serializedBytes);
   const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
-  const handoffFor = (count: number): DiagnosticHandoff => ({
-    diagnostics: batches.slice(0, count),
-    dropped_batches: batches.length - count,
-    dropped_events: batches.slice(count).reduce((sum, batch) => sum + batch.length, 0),
-    dropped_bytes: sizes.slice(count).reduce((sum, size) => sum + size, 0),
-  });
-  // Aggregate diagnostic cap first (drop from the end), then fit the wrapper.
-  let kept = batches.length;
+  const dropped = new Set<number>();
   let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
-  while (kept > 0 && diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES) {
-    kept -= 1;
-    diagnosticBytes -= sizes[kept]!;
+  const order = diagnosticDropOrder(batches, false);
+  let cursor = 0;
+  const dropNext = (): boolean => {
+    const index = order[cursor];
+    if (index === undefined) return false;
+    cursor += 1;
+    dropped.add(index);
+    diagnosticBytes -= sizes[index]!;
+    return true;
+  };
+  // Aggregate diagnostic cap first (repeated running probes, then ordinary
+  // diagnostics), then fit the wrapper through the same order.
+  while (diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES && dropNext()) {}
+  const fallbackHandoff = (): DiagnosticHandoff => handoffOf(batches, sizes, new Set(batches.keys()));
+  if (diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES) {
+    return { result: plain, handoff: fallbackHandoff(), fallback: true, outOfBand: batches };
   }
-  for (let count = kept; count >= 0; count -= 1) {
-    const handoff = handoffFor(count);
+  for (;;) {
+    const handoff = handoffOf(batches, sizes, dropped);
     const result = wrapper(handoff);
     if (serializedBytes(result) <= limit) return { result, handoff, fallback: false, outOfBand: [] };
+    if (dropNext()) continue;
+    // Only the terminal observation and the result read remain: hand the
+    // batches to the existing out-of-band fallback instead of dropping the
+    // evidence that explains the attempt. Its counts state the whole cut.
+    return { result: plain, handoff: fallbackHandoff(), fallback: true, outOfBand: batches };
   }
-  // The outcome alone is near the limit: state the ACTUAL out-of-band volume so
-  // the warning carries real counts before any best-effort write starts.
-  return {
-    result: plain,
-    handoff: {
-      diagnostics: [],
-      dropped_batches: batches.length,
-      dropped_events: batches.reduce((sum, batch) => sum + batch.length, 0),
-      dropped_bytes: sizes.reduce((sum, size) => sum + size, 0),
-    },
-    fallback: true,
-    outOfBand: batches,
-  };
 }
 
 /** Best-effort, bounded sequential persistence of batches outside a step result. */
@@ -350,6 +418,9 @@ function recordThrownFailure(
           ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(transient.errorClass) }),
         };
   const cause = errorCauseText(effective);
+  // An unclassified throw keeps no PhaseFailure, so its process evidence must
+  // ride the recorded error itself or `ordinaryFailure` cannot restore it.
+  const evidence = effective !== null && typeof effective === "object" ? teardownEvidenceOf(effective) : {};
   return {
     failure: boundedFailure,
     transient: boundedTransient,
@@ -357,6 +428,7 @@ function recordThrownFailure(
       name: boundRecordedText(effective instanceof Error ? effective.name : "Error"),
       message: boundRecordedText(effective instanceof Error ? effective.message : String(effective)),
       ...(cause === undefined ? {} : { cause: boundRecordedText(cause) }),
+      ...evidence,
     },
   };
 }
@@ -367,6 +439,9 @@ function rebuiltError(record: RecordedThrown["error"]): Error {
   const rebuilt = new Error(record.message);
   rebuilt.name = record.name;
   if (record.cause !== undefined) rebuilt.cause = record.cause;
+  if (record.stopReason !== undefined) {
+    Object.assign(rebuilt, { observation: record.observation, stopReason: record.stopReason });
+  }
   return rebuilt;
 }
 
@@ -849,12 +924,24 @@ export async function runReviewAttemptWorkflow(
             );
     if (failure?.headSha !== undefined && failure.headSha !== null) cleanup.headSha = failure.headSha;
     if (failure?.class === "unknown" && failure.containerStateUnknown) cleanup.unproven = true;
+    // The settlement and the teardown share ONE effective failure: an
+    // unclassified throw still settles as an ordinary failure, and any process
+    // evidence it carries must reach cleanup just the same.
+    const settleFailure = failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient);
     // The originating invocation issued the paid exec and lost its reply: the
     // child may still run and its result can never be collected, so cleanup
     // destroys the container as the stop proof before releasing the guard
     // (I-000913). A fencing unknown never sets this.
     if (failure?.class === "unknown" && failure.paidChildMayRun === true) {
       cleanup.stopPaidChild = true;
+    }
+    // The recovery lane's final observation can ride ANY failure class: a
+    // recovered non-zero exit, budget signal or unconfirmed completion still
+    // observed the process exit. Forward it so teardown records the truth
+    // instead of synthesizing "unavailable".
+    if (settleFailure?.stopReason !== undefined) {
+      cleanup.stopReason = settleFailure.stopReason;
+      cleanup.observation = settleFailure.observation ?? null;
     }
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
     // A callback that threw before returning its recorded handoff (an
@@ -910,7 +997,7 @@ export async function runReviewAttemptWorkflow(
         const outcome = await settleAttemptFailure(
           deps,
           ref,
-          failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient),
+          settleFailure,
           prepared,
         );
         // A real return: the store's atomic guard decides whether the fact
@@ -996,6 +1083,8 @@ export function ordinaryFailure(
   }
   const errorClass = transient?.errorClass ?? errorClassOf(err);
   const message = raw.replace(/^[A-Za-z][\w.]*Error: /, "");
+  // The rebuilt throw still carries the throw site's process evidence.
+  const evidence = err !== null && typeof err === "object" ? teardownEvidenceOf(err) : {};
   return {
     class: "failure",
     phase,
@@ -1008,6 +1097,7 @@ export function ordinaryFailure(
     ...(errorClass === undefined ? {} : { errorClass }),
     sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
     rateLimited: transient?.rateLimited ?? null,
+    ...evidence,
   };
 }
 
