@@ -162,6 +162,7 @@ const {
   EXEC_DEADLINE_WRAPPER,
   EXEC_PROBE_DEADLINE_WRAPPER,
   PROCESS_EVIDENCE_WRAPPER,
+  PROCESS_LIVENESS_WRAPPER,
   PROCESS_LOG_MAX_BYTES,
   PROCESS_PROBE_WRAPPER,
   PROCESS_TAIL_MAX_BYTES,
@@ -3745,6 +3746,109 @@ describe("SandboxV1 process evidence launch", () => {
       expect(readdirSync(dir)).not.toContain("result.overflow");
       // The diagnostic log stays bounded while carrying the newest bytes.
       expect(readFileSync(join(dir, "stdout")).length).toBeLessThanOrEqual(PROCESS_LOG_MAX_BYTES);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /**
+   * The probe's own `running`/`lost` decision, executed with the evidence reads
+   * it makes. The full probe cannot run on a host with no `/proc` boot identity,
+   * so the suite drives the decision itself.
+   */
+  const livenessOf = (dir: string): string =>
+    Bun.spawnSync([
+      "/bin/sh",
+      "-c",
+      `dir=${dir}\npid=$(cat "$dir/pid" 2>/dev/null) || exit 4\n${PROCESS_LIVENESS_WRAPPER}`,
+    ])
+      .stdout.toString()
+      .trim();
+
+  test("a launcher still publishing is running, not lost, and its exit is collected after it commits", async () => {
+    const attempt = `publish-${crypto.randomUUID()}`;
+    const dir = join(PROCESS_DIR_ROOT, attempt);
+    mkdirSync(dir, { recursive: true });
+    let holder: Bun.Subprocess | null = null;
+    try {
+      // The child itself waits for the holder's ready file, so the FIFO writer
+      // is already open when it writes its result: the launcher then still has
+      // a copier to wait for, which is exactly the ordinary finalization window
+      // a probe must not mistake for a lost process.
+      const proc = Bun.spawn(
+        launcher(
+          dir,
+          `while [ ! -e '${dir}/holder-ready' ]; do sleep 0.01; done; printf 'the paid result'`,
+          PROCESS_LOG_MAX_BYTES,
+          PROCESS_RESULT_MAX_BYTES,
+          "nonce-publish-1",
+        ),
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const drained = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      // The holder blocks in its own shell on a control FIFO (no child inherits
+      // the evidence fd), so releasing it closes the only remaining writer the
+      // launcher's copier is waiting for.
+      holder = Bun.spawn([
+        "/bin/sh",
+        "-c",
+        `until [ -p '${dir}/out.fifo' ]; do sleep 0.01; done; mkfifo '${dir}/ctl.fifo'; ` +
+          `exec 3> '${dir}/out.fifo'; : > '${dir}/holder-ready'; read _ < '${dir}/ctl.fifo'`,
+      ]);
+
+      // Condition waits, not fixed delays: the runner's own evidence appears and
+      // its PID dies on its own schedule.
+      if (Bun.spawnSync(["/bin/sh", "-c", `while [ ! -s '${dir}/pid' ]; do sleep 0.01; done`]).exitCode !== 0) {
+        throw new Error("the launcher never recorded the runner PID");
+      }
+      const pid = Number(readFileSync(join(dir, "pid"), "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      const publisher = Number(readFileSync(join(dir, "publisher"), "utf8"));
+      expect(publisher).toBeGreaterThan(0);
+      // Publication is owned by the launcher, never by the runner it started.
+      expect(publisher).not.toBe(pid);
+      expect(() => process.kill(publisher, 0)).not.toThrow();
+
+      // Wait for the child to be gone while publication is still blocked.
+      expect(Bun.spawnSync(["/bin/sh", "-c", `while kill -0 ${pid} 2>/dev/null; do sleep 0.01; done`]).exitCode).toBe(0);
+      expect(existsSync(join(dir, "exit"))).toBe(false);
+      // The decision keeps recovery polling instead of settling `lost`.
+      expect(livenessOf(dir)).toBe("state=running");
+
+      // Release the holder: the launcher's copier sees EOF and commits the
+      // result and the exit code it was still finalizing.
+      Bun.spawnSync(["/bin/sh", "-c", `printf 'go' > '${dir}/ctl.fifo'`]);
+      expect(await proc.exited).toBe(0);
+      await drained;
+      holder = null;
+      // The launcher published, then left: exit evidence now wins.
+      expect(readFileSync(join(dir, "exit"), "utf8")).toBe("0");
+      expect(() => process.kill(publisher, 0)).toThrow();
+      // The same launch's document is collectible, nonce-bound.
+      const read = Bun.spawnSync(["/bin/sh", "-c", processResultReadCommand(attempt, "nonce-publish-1")])
+        .stdout.toString()
+        .trimEnd();
+      const at = read.lastIndexOf("\n");
+      expect(read.slice(0, at)).toBe("the paid result");
+      expect(read.slice(at + 1).trim()).toBe("0");
+    } finally {
+      holder?.kill();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a dead publisher with no exit is lost; a live one is still running", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mstar-evidence-liveness-"));
+    try {
+      // A PID that provably answered and is gone.
+      const dead = Bun.spawnSync(["/bin/sh", "-c", "exit 0"]);
+      expect(dead.exitCode).toBe(0);
+      writeFileSync(join(dir, "pid"), String(dead.pid));
+      writeFileSync(join(dir, "publisher"), String(dead.pid));
+      expect(livenessOf(dir)).toBe("state=lost");
+      // A launcher that can still finalize is not a lost process.
+      writeFileSync(join(dir, "publisher"), String(process.pid));
+      expect(livenessOf(dir)).toBe("state=running");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

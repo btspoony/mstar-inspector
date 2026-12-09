@@ -129,12 +129,13 @@ import {
 import { BODY_TRUNCATED_SUFFIX, boundDiscussion } from "./discussion-context";
 import { buildLineIntent, sha256Hex } from "./review-threads";
 import {
-  isSandboxObservation,
+  isSandboxTeardownObservation,
+  sandboxTeardownObservation,
   type DestroyOutcome,
   type RetentionProof,
   type ReviewSandbox,
-  type SandboxObservation,
   type SandboxStopReason,
+  type SandboxTeardownObservation,
 } from "./sandbox";
 import type { ShellCommand } from "./shell-command";
 import {
@@ -2509,7 +2510,7 @@ type PhaseFailureBase = {
    * as `budget`, an ordinary `failure`, or an `unknown`, and teardown still
    * needs to record what that exit proved.
    */
-  observation?: SandboxObservation;
+  observation?: SandboxTeardownObservation;
   stopReason?: SandboxStopReason;
 };
 
@@ -2545,7 +2546,7 @@ export type PhaseFailure =
        * cleanup as plain data so teardown records it instead of probing a
        * container it is about to destroy.
        */
-      observation?: SandboxObservation;
+      observation?: SandboxTeardownObservation;
       stopReason?: SandboxStopReason;
     })
   | (PhaseFailureBase & { class: "moved-head"; phase: "prepare" })
@@ -3616,9 +3617,10 @@ export function transientFactsOf(err: unknown): TransientFacts | undefined {
 }
 
 /**
- * The teardown evidence a lost paid reply carries as own properties. The
- * observation was redacted and bounded where it was produced; only its shape is
- * validated here, and anything unreadable is dropped rather than repaired.
+ * The teardown evidence a lost paid reply carries as own properties: the
+ * nonce-free projection, so no launch comparison value crosses a durable
+ * boundary. Only its shape is validated here, and anything unreadable is
+ * dropped rather than repaired.
  */
 const SANDBOX_STOP_REASONS: readonly SandboxStopReason[] = [
   "exited",
@@ -3630,13 +3632,15 @@ const SANDBOX_STOP_REASONS: readonly SandboxStopReason[] = [
 ];
 
 export function teardownEvidenceOf(err: object): {
-  observation?: SandboxObservation;
+  observation?: SandboxTeardownObservation;
   stopReason?: SandboxStopReason;
 } {
   const observation = safeStringProp(err, "observation");
   const stopReason = safeStringProp(err, "stopReason");
   return {
-    ...(isSandboxObservation(observation) ? { observation } : {}),
+    ...(isSandboxTeardownObservation(observation)
+      ? { observation: sandboxTeardownObservation(observation) }
+      : {}),
     ...(SANDBOX_STOP_REASONS.includes(stopReason as SandboxStopReason)
       ? { stopReason: stopReason as SandboxStopReason }
       : {}),
@@ -7195,7 +7199,7 @@ export type CleanupInput = {
    * answered nothing. Teardown records its state; it never probes a container
    * it is about to destroy.
    */
-  observation?: SandboxObservation | null;
+  observation?: SandboxTeardownObservation | null;
   /** Why the observation lane stopped; `none` when no observation existed. */
   stopReason?: SandboxStopReason;
 };
@@ -7238,7 +7242,7 @@ export async function cleanupAttempt(
   let containerMayExist = claimed;
   let discarded: DestroyOutcome | null = null;
   let inflightReleased = false;
-  let persistedObservation: SandboxObservation | null = null;
+  let persistedObservation: SandboxTeardownObservation | null = null;
   if (claimed) {
     retention = { kind: "no-paid-work" };
     containerMayExist = (await readAttemptActivation(deps.env.DB, attemptId))?.activated === true;

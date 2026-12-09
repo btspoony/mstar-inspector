@@ -466,6 +466,9 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
     runMarked: async (marker, command, opts, execObserve) => {
       const startedAt = Date.now();
       const paid = execObserve !== undefined;
+      // The nonce-bearing result read must never become event content: its
+      // diagnostic representation stands in for the real command here.
+      const recordedCommand = opts?.diagnosticCommand ?? command;
       let run: MarkedRun;
       try {
         run = await handle.runMarked(marker, command, opts, execObserve);
@@ -475,7 +478,7 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
             method: "run_marked",
             result: "threw",
             paid,
-            command,
+            command: recordedCommand,
             cwd: opts?.cwd ?? null,
             envKeys: Object.keys(opts?.env ?? {}),
             startedAt,
@@ -499,7 +502,7 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
             method: "run_marked",
             result: markedResult(run),
             paid,
-            command,
+            command: recordedCommand,
             cwd: opts?.cwd ?? null,
             envKeys: Object.keys(opts?.env ?? {}),
             startedAt,

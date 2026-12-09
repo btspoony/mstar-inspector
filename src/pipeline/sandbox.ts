@@ -66,6 +66,12 @@ type CommandOpts = {
    * seconds a still-running child is most likely to exit in.
    */
   probeOnly?: boolean;
+  /**
+   * What the transparent observer records as this command when the real one
+   * carries a transient correlation value (the launch nonce). Execution always
+   * uses `command`; this is the diagnostic representation only.
+   */
+  diagnosticCommand?: string;
 };
 
 type ExecDeadlineSpent = { kind: "deadline-spent"; remainingMs: number } & ExecStreamed;
@@ -130,10 +136,11 @@ export { ContainerNotRunningError } from "./sandbox-errors";
 
 /**
  * The closed observation vocabulary of ONE attempt's paid process:
- * `running` (the recorded PID answers on the recorded boot), `exited` (an exit
- * code was atomically published), `lost` (the process is gone with no exit
- * code) and `unavailable` (the marker, container, evidence directory or boot
- * identity could not be read).
+ * `running` (the recorded PID answers on the recorded boot, or its launcher is
+ * still alive to publish the result and exit), `exited` (an exit code was
+ * atomically published), `lost` (both the process and its publisher are gone
+ * with no exit code) and `unavailable` (the marker, container, evidence
+ * directory or boot identity could not be read).
  */
 export type SandboxProcessState = "running" | "exited" | "lost" | "unavailable";
 
@@ -169,24 +176,30 @@ export type SandboxObservation = {
 };
 
 /**
- * Why the recovered observation lane stopped looking at the paid process. It is
- * the teardown input's own account: `none` means no observation ever existed
- * (the normal reply path), never a synthesized state.
+ * The DURABLE projection of an observation: what teardown needs to record, and
+ * nothing the launch used to correlate. The launch nonce is a comparison value,
+ * never durable data, and the tails are diagnostics of the probe rather than
+ * teardown facts (ADR sandbox-observation).
  */
-export type SandboxStopReason =
-  | "exited"
-  | "lost"
-  | "unavailable"
-  | "deadline_exhausted"
-  | "result_uncollectible"
-  | "none";
+export type SandboxTeardownObservation = {
+  state: SandboxProcessState;
+  pid: number | null;
+  bootId: string | null;
+  startedAt: number | null;
+  exitCode: number | null;
+  complete: boolean;
+};
 
-/**
- * Shape check for an observation crossing a durable boundary (a persisted
- * execution or a rebuilt error). A partial or foreign-shaped value is no
- * observation at all — callers treat it as absent rather than repairing it.
- */
-export function isSandboxObservation(value: unknown): value is SandboxObservation {
+/** Project an observation onto its durable, nonce-free shape (extra fields drop). */
+export function sandboxTeardownObservation(
+  observation: SandboxTeardownObservation,
+): SandboxTeardownObservation {
+  const { state, pid, bootId, startedAt, exitCode, complete } = observation;
+  return { state, pid, bootId, startedAt, exitCode, complete };
+}
+
+/** Shape check for a teardown observation crossing a durable boundary. */
+export function isSandboxTeardownObservation(value: unknown): value is SandboxTeardownObservation {
   if (value === null || typeof value !== "object") return false;
   const stored = value as Record<string, unknown>;
   const state = stored.state;
@@ -199,12 +212,22 @@ export function isSandboxObservation(value: unknown): value is SandboxObservatio
     nullableString(stored.bootId) &&
     nullableNumber(stored.startedAt) &&
     nullableNumber(stored.exitCode) &&
-    nullableString(stored.launchNonce) &&
-    nullableString(stored.stdoutTail) &&
-    nullableString(stored.stderrTail) &&
     typeof stored.complete === "boolean"
   );
 }
+
+/**
+ * Why the recovered observation lane stopped looking at the paid process. It is
+ * the teardown input's own account: `none` means no observation ever existed
+ * (the normal reply path), never a synthesized state.
+ */
+export type SandboxStopReason =
+  | "exited"
+  | "lost"
+  | "unavailable"
+  | "deadline_exhausted"
+  | "result_uncollectible"
+  | "none";
 
 /**
  * Structured correlation and redaction for the ONE paid exec. Only
@@ -690,6 +713,9 @@ export const PROCESS_LOG_MAX_BYTES = 256 * 1024;
  * - `<dir>/launch-nonce`: written AFTER the stale-file clear and BEFORE the
  *   child starts, so a directory an earlier launch left behind can only ever
  *   carry that earlier launch's nonce.
+ * - `<dir>/publisher`: the LAUNCHER's own PID, written before the child starts.
+ *   It owns result and exit publication, so a probe that finds the runner gone
+ *   with no exit must still ask whether this launcher can finalize.
  * - `<dir>/stdout`, `<dir>/stderr`: byte-exact DIAGNOSTIC logs, written by a
  *   `bounded` copier that cuts each log to its newest half while the child
  *   runs (and once more at EOF, so a fast exit is bounded too). It copies
@@ -716,10 +742,14 @@ export const PROCESS_EVIDENCE_WRAPPER = [
   'ms=$(date +%s%3N 2>/dev/null)',
   'case "$ms" in *[!0-9]*|"") ms=$(($(date +%s) * 1000));; esac',
   'printf %s "$ms" > "$dir/started"',
-  'rm -f "$dir/exit" "$dir/pid" "$dir/launch-nonce" "$dir/stdout" "$dir/stderr" "$dir/result" "$dir/result.overflow" "$dir"/out.fifo "$dir"/err.fifo "$dir"/out.evidence.fifo "$dir"/err.evidence.fifo "$dir"/out.result.fifo',
+  'rm -f "$dir/exit" "$dir/pid" "$dir/publisher" "$dir/launch-nonce" "$dir/stdout" "$dir/stderr" "$dir/result" "$dir/result.overflow" "$dir"/out.fifo "$dir"/err.fifo "$dir"/out.evidence.fifo "$dir"/err.evidence.fifo "$dir"/out.result.fifo',
   // The launch identity is written BEFORE the child starts: a directory left by
   // an earlier launch is cleared here and can never answer with this nonce.
   'if [ -n "$nonce" ]; then printf %s "$nonce" > "$dir/launch-nonce"; fi',
+  // This launcher is the evidence PUBLISHER: it outlives the child while it
+  // waits for its copiers and publishes result/exit. Recording it under the
+  // same boot and nonce lets a probe tell finalization from a lost process.
+  'printf %s $$ > "$dir/publisher.part" && mv "$dir/publisher.part" "$dir/publisher"',
   // A `tee` that cannot tolerate a closed downstream pipe would die on EPIPE,
   // orphan the child's FIFO and kill the paid process. GNU/BSD `-p` keeps
   // writing the remaining sinks; the probe keeps a stricter platform honest.
@@ -763,6 +793,25 @@ export const PROCESS_EVIDENCE_WRAPPER = [
 ].join("\n");
 
 /**
+ * The `running`/`lost` decision once no exit code is published. The recorded
+ * runner PID alone is not enough: the launcher reaps it BEFORE it drains its
+ * copiers and publishes result/exit, so a probe landing in that ordinary
+ * finalization window must not call the paid process lost while its publisher
+ * can still commit. `running` therefore covers both the child and the
+ * publisher; only a gone publisher with no exit is `lost`. The launcher writes
+ * `publisher` under the same boot and launch nonce as the rest of the evidence.
+ *
+ * Composed into the probe and exported so the suite can execute the exact
+ * decision against evidence on a host with no `/proc` boot identity.
+ */
+export const PROCESS_LIVENESS_WRAPPER = [
+  'if kill -0 "$pid" 2>/dev/null; then printf \'state=running\\n\'; else',
+  'pub=$(cat "$dir/publisher" 2>/dev/null)',
+  'if [ -n "$pub" ] && kill -0 "$pub" 2>/dev/null; then printf \'state=running\\n\'; else printf \'state=lost\\n\'; fi',
+  'fi',
+].join("\n");
+
+/**
  * The probe body: one read of the same evidence, in the same closed vocabulary.
  * Exit codes name WHY evidence is unusable (4 directory/PID/start, 5 boot
  * identity, 6 a boot that is not the one the evidence was recorded on), so the
@@ -782,7 +831,7 @@ export const PROCESS_PROBE_WRAPPER = [
   'started=$(cat "$dir/started" 2>/dev/null) || exit 4',
   `printf 'boot=%s\\npid=%s\\nstarted=%s\\n' "$boot" "$pid" "$started"`,
   'if [ -s "$dir/launch-nonce" ]; then printf "nonce=%s\\n" "$(cat "$dir/launch-nonce")"; fi',
-  `if [ -f "$dir/exit" ]; then printf 'exit=%s\\n' "$(cat "$dir/exit")"; elif kill -0 "$pid" 2>/dev/null; then printf 'state=running\\n'; else printf 'state=lost\\n'; fi`,
+  `if [ -f "$dir/exit" ]; then printf 'exit=%s\\n' "$(cat "$dir/exit")"; else\n${PROCESS_LIVENESS_WRAPPER}\nfi`,
   `if [ -f "$dir/stdout" ]; then printf 'out=%s\\n' "$(tail -c "$max" "$dir/stdout" | base64 | tr -d '\\n')"; fi`,
   `if [ -f "$dir/stderr" ]; then printf 'err=%s\\n' "$(tail -c "$max" "$dir/stderr" | base64 | tr -d '\\n')"; fi`,
 ].join("\n");

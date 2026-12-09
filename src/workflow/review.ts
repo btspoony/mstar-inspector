@@ -40,7 +40,7 @@ import {
   type TransientFacts,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
-import type { SandboxObservation, SandboxStopReason } from "../pipeline/sandbox";
+import type { SandboxStopReason, SandboxTeardownObservation } from "../pipeline/sandbox";
 import {
   acquireAttemptEventClock,
   drainSandboxDiagnostics,
@@ -102,7 +102,7 @@ type RecordedThrown = {
     message: string;
     cause?: string;
     /** Process evidence the throw site observed; survives the rebuild. */
-    observation?: SandboxObservation;
+    observation?: SandboxTeardownObservation;
     stopReason?: SandboxStopReason;
   };
 };
@@ -156,10 +156,63 @@ function isPhaseStepResult<Outcome>(value: unknown): value is PhaseStepResult<Ou
 }
 
 /**
+ * Which diagnostic batches the handoff gives up, IN ORDER: older repetitive
+ * `running` observations first (oldest first), then the newest remaining
+ * batches. Sustained polling produces many interchangeable `running` probes,
+ * while the terminal observation and the result-read evidence are what explain
+ * a settled attempt — they are the last thing the cut may take. Kept batches
+ * keep their causal order, and the cut accounting is unchanged.
+ */
+function diagnosticDropOrder(batches: AttemptEventInput[][]): number[] {
+  const repeatedRunning = (batch: AttemptEventInput[]): boolean =>
+    batch.length > 0 &&
+    batch.every(
+      (event) =>
+        event.event === "sandbox_process_observed" &&
+        (event.data as { state?: unknown } | undefined)?.state === "running",
+    );
+  const order: number[] = [];
+  for (let index = 0; index < batches.length; index += 1) {
+    if (repeatedRunning(batches[index]!)) order.push(index);
+  }
+  for (let index = batches.length - 1; index >= 0; index -= 1) {
+    if (!repeatedRunning(batches[index]!)) order.push(index);
+  }
+  return order;
+}
+
+/** The handoff of one drop set: retained batches in causal order plus the cut. */
+function handoffOf(
+  batches: AttemptEventInput[][],
+  sizes: readonly number[],
+  dropped: ReadonlySet<number>,
+): DiagnosticHandoff {
+  const kept: AttemptEventInput[][] = [];
+  let droppedBatches = 0;
+  let droppedEvents = 0;
+  let droppedBytes = 0;
+  batches.forEach((batch, index) => {
+    if (!dropped.has(index)) {
+      kept.push(batch);
+      return;
+    }
+    droppedBatches += 1;
+    droppedEvents += batch.length;
+    droppedBytes += sizes[index]!;
+  });
+  return {
+    diagnostics: kept,
+    dropped_batches: droppedBatches,
+    dropped_events: droppedEvents,
+    dropped_bytes: droppedBytes,
+  };
+}
+
+/**
  * Bound the COMPLETE serialized step result: the existing phase result plus
  * its diagnostic batches, against the platform's 1 MiB non-stream limit with a
- * safety margin. Batches are dropped whole from the END; every dropped batch,
- * event and byte is reported so the truncation is never silent.
+ * safety margin. Batches are dropped whole in `diagnosticDropOrder`; every
+ * dropped batch, event and byte is reported so the truncation is never silent.
  *
  * Used for the (small) thrown-failure wrapper and the outer-catch fallback; the
  * normal outcome wrapper is measured exactly by `boundPhaseStepResult`.
@@ -168,28 +221,14 @@ function boundDiagnostics(base: unknown, batches: AttemptEventInput[][]): Diagno
   const sizes = batches.map(serializedBytes);
   const baseBytes = serializedBytes(base);
   const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
-  let kept = batches.length;
+  const dropped = new Set<number>();
   let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
-  let droppedBatches = 0;
-  let droppedEvents = 0;
-  let droppedBytes = 0;
-  while (
-    kept > 0 &&
-    (baseBytes + diagnosticBytes > limit || diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES)
-  ) {
-    kept -= 1;
-    const size = sizes[kept]!;
-    droppedBatches += 1;
-    droppedEvents += batches[kept]!.length;
-    droppedBytes += size;
-    diagnosticBytes -= size;
+  for (const index of diagnosticDropOrder(batches)) {
+    if (baseBytes + diagnosticBytes <= limit && diagnosticBytes <= DIAGNOSTIC_TOTAL_MAX_BYTES) break;
+    dropped.add(index);
+    diagnosticBytes -= sizes[index]!;
   }
-  return {
-    diagnostics: batches.slice(0, kept),
-    dropped_batches: droppedBatches,
-    dropped_events: droppedEvents,
-    dropped_bytes: droppedBytes,
-  };
+  return handoffOf(batches, sizes, dropped);
 }
 
 /**
@@ -213,37 +252,29 @@ export function boundPhaseStepResult<Outcome, Plain = Outcome>(
 } {
   const sizes = batches.map(serializedBytes);
   const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
-  const handoffFor = (count: number): DiagnosticHandoff => ({
-    diagnostics: batches.slice(0, count),
-    dropped_batches: batches.length - count,
-    dropped_events: batches.slice(count).reduce((sum, batch) => sum + batch.length, 0),
-    dropped_bytes: sizes.slice(count).reduce((sum, size) => sum + size, 0),
-  });
-  // Aggregate diagnostic cap first (drop from the end), then fit the wrapper.
-  let kept = batches.length;
+  const dropped = new Set<number>();
   let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
-  while (kept > 0 && diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES) {
-    kept -= 1;
-    diagnosticBytes -= sizes[kept]!;
-  }
-  for (let count = kept; count >= 0; count -= 1) {
-    const handoff = handoffFor(count);
+  const order = diagnosticDropOrder(batches);
+  let cursor = 0;
+  const dropNext = (): boolean => {
+    const index = order[cursor];
+    if (index === undefined) return false;
+    cursor += 1;
+    dropped.add(index);
+    diagnosticBytes -= sizes[index]!;
+    return true;
+  };
+  // Aggregate diagnostic cap first (older repetitive running probes go first),
+  // then fit the wrapper through the same order.
+  while (diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES && dropNext()) {}
+  for (;;) {
+    const handoff = handoffOf(batches, sizes, dropped);
     const result = wrapper(handoff);
     if (serializedBytes(result) <= limit) return { result, handoff, fallback: false, outOfBand: [] };
+    // Every batch is already dropped: state the ACTUAL out-of-band volume so
+    // the warning carries real counts before any best-effort write starts.
+    if (!dropNext()) return { result: plain, handoff, fallback: true, outOfBand: batches };
   }
-  // The outcome alone is near the limit: state the ACTUAL out-of-band volume so
-  // the warning carries real counts before any best-effort write starts.
-  return {
-    result: plain,
-    handoff: {
-      diagnostics: [],
-      dropped_batches: batches.length,
-      dropped_events: batches.reduce((sum, batch) => sum + batch.length, 0),
-      dropped_bytes: sizes.reduce((sum, size) => sum + size, 0),
-    },
-    fallback: true,
-    outOfBand: batches,
-  };
 }
 
 /** Best-effort, bounded sequential persistence of batches outside a step result. */

@@ -18,18 +18,20 @@ import type { TestD1 } from "../store/helpers";
 import type { ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { AttemptRef, PreparedAttempt, ProcessDeps } from "../../src/pipeline/review-attempt-execution";
 import type { ReviewOutput } from "../../src/review/schema";
+import type { AttemptEventInput } from "../../src/contracts/log-event";
 import { FINDINGS_MAX, FINDING_BODY_MAX, parseReviewOutput } from "../../src/review/schema";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // and pipeline graphs are evaluated.
-const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
+const { runReviewAttemptWorkflow, boundPhaseStepResult } = await import("../../src/workflow/review");
 const { cleanupAttempt } = await import("../../src/pipeline/review-attempt-execution");
 const { priorAttemptStopEvidence } = await import("../../src/pipeline/consumer");
 const { acquireInflight } = await import("../../src/store/inflight-store");
 const { attemptSandboxId, claimReviewAttempt, readReviewLaunch } = await import("../../src/pipeline/review-attempt");
 const { prepareAttempt, reviewAttempt, collectAttempt } = await import("../../src/pipeline/review-attempt-execution");
 const { readPublication } = await import("../../src/store/finding-lifecycle");
-const { readAttemptEvents } = await import("../../src/store/attempt-log-store");
+const { appendAttemptEvents, readAttemptEvents } = await import("../../src/store/attempt-log-store");
+const { drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
 
 const ATTEMPT_ID = "attempt-reply-lost-0001";
 
@@ -910,5 +912,142 @@ describe("a lost paid reply is recovered from the same attempt's process evidenc
     if (!parsed.ok) throw new Error(`the recovered envelope lost its schema: ${parsed.error}`);
     expect(parsed.output.findings).toHaveLength(FINDINGS_MAX);
     expect(parsed.output.findings.every((finding) => finding.body.length <= FINDING_BODY_MAX)).toBe(true);
+  });
+});
+
+/** One probe's durable event, shaped as the observer records it. */
+function probeEvent(state: string, exitCode: number | null, tail: string | null = null): AttemptEventInput[] {
+  return [
+    {
+      source: "sandbox",
+      event: "sandbox_process_observed",
+      attempt_id: ATTEMPT_ID,
+      workflow_instance: ATTEMPT_ID,
+      data: { state, pid: 4_242, exit_code: exitCode, stdout_tail: tail, stderr_tail: tail },
+    },
+  ];
+}
+
+describe("recovery never leaks the launch nonce", () => {
+  test("the nonce is absent from every persisted event and from the durable launch", async () => {
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [RUNNING, exited(0)];
+      publishResult(h, JSON.stringify(VALID_OUTPUT));
+    });
+
+    expect(await reviewAttempt(run.deps, run.ref, run.prepared)).toMatchObject({ state: "persisted" });
+    const nonce = run.h.sandbox.launchNonce;
+    expect(nonce).toBeDefined();
+    expect(nonce).not.toBe("");
+
+    // Every event the recovered attempt persisted, not just the probe rows.
+    for (const batch of drainSandboxDiagnostics(ATTEMPT_ID)) {
+      await appendAttemptEvents(run.db as never, batch);
+    }
+    const events = await readAttemptEvents(run.db as never, ATTEMPT_ID);
+    expect(events.length).toBeGreaterThan(0);
+    expect(JSON.stringify(events)).not.toContain(nonce);
+    // The result read is still recorded — with its fixed placeholder.
+    expect(JSON.stringify(events)).toContain("<launch-nonce>");
+
+    // The durable launch result carries teardown facts only, never the nonce.
+    const row = await readReviewLaunch(run.db as never, ATTEMPT_ID);
+    expect(JSON.stringify(row)).not.toContain(nonce);
+    if (row?.state !== "persisted") throw new Error(`the launch row is ${row?.state}, not persisted`);
+    expect(row.execution.observation).toMatchObject({ state: "exited", exitCode: 0, complete: true });
+    expect(row.execution.observation).not.toHaveProperty("launchNonce");
+  });
+});
+
+describe("a recovered result is scrubbed before its clamp", () => {
+  test("a base64 credential straddling the body boundary leaves no prefix behind", async () => {
+    // `sk-test` is the harness runner key, so its base64 form is one of the
+    // retained-document transform's encoded targets. The value starts just
+    // before the 2,000-character body clamp and continues past it.
+    const encoded = Buffer.from("sk-test", "utf8").toString("base64");
+    const body = `${"x".repeat(FINDING_BODY_MAX - 5)}${encoded}${"y".repeat(400)}`;
+    const findings: ReviewOutput["findings"] = [
+      { mergeClass: "should-fix", file_path: "src/auth.ts", title: "encoded credential", body },
+    ];
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [exited(0)];
+      publishResult(h, JSON.stringify({ ...VALID_OUTPUT, findings }));
+    });
+
+    expect(await reviewAttempt(run.deps, run.ref, run.prepared)).toMatchObject({ state: "persisted" });
+    const published = await publishedBody(run);
+    const row = await readReviewLaunch(run.db as never, ATTEMPT_ID);
+    if (row?.state !== "persisted") throw new Error(`the launch row is ${row?.state}, not persisted`);
+    for (const text of [row.execution.run.stdout, published]) {
+      // The whole encoded form is gone, and no prefix of it survived the cut.
+      expect(text).not.toContain(encoded);
+      expect(text).not.toContain(encoded.slice(0, 6));
+      expect(text).not.toContain("c2st");
+    }
+  });
+});
+
+describe("the diagnostic handoff keeps the terminal observation", () => {
+  test("sustained running probes are cut before the exit that explains the attempt", () => {
+    // Each probe carries two 4 KiB tails: 70 of them exceed the 256 KiB cap.
+    const tail = "t".repeat(4 * 1024);
+    const batches = [
+      ...Array.from({ length: 70 }, () => probeEvent("running", null, tail)),
+      probeEvent("exited", 0, tail),
+      [
+        {
+          source: "sandbox",
+          event: "sandbox_command_finished",
+          attempt_id: ATTEMPT_ID,
+          workflow_instance: ATTEMPT_ID,
+          data: { method: "run_marked", command: "the result read", result: "ran", exit_code: 0 },
+        },
+      ] as AttemptEventInput[],
+    ];
+    const bounded = boundPhaseStepResult(
+      batches,
+      (diagnostics) => ({ status: "ok" as const, outcome: { kind: "ok" }, diagnostics, recorded: null }),
+      { status: "ok" as const, outcome: { kind: "ok" }, diagnostics: null, recorded: null },
+    );
+
+    expect(bounded.fallback).toBe(false);
+    const kept = bounded.handoff.diagnostics.flat();
+    const states = kept.filter((event) => event.event === "sandbox_process_observed").map((event) => event.data!.state);
+    // The terminal observation and the result-read evidence survive the cut.
+    expect(states).toContain("exited");
+    expect(kept.some((event) => event.event === "sandbox_command_finished")).toBe(true);
+    // Only interchangeable running probes were given up, oldest first, and the
+    // cut is stated with real counts.
+    expect(bounded.handoff.dropped_batches).toBeGreaterThan(0);
+    expect(bounded.handoff.dropped_events).toBe(bounded.handoff.dropped_batches);
+    expect(bounded.handoff.dropped_bytes).toBeGreaterThan(0);
+    expect(new TextEncoder().encode(JSON.stringify(kept)).byteLength).toBeLessThanOrEqual(256 * 1024);
+    // Causal order of what remains is unchanged: the exit is still the last probe.
+    expect(states.at(-1)).toBe("exited");
+  });
+
+  test("nothing protected is dropped when the cap is exceeded by running probes alone", () => {
+    const tail = "t".repeat(8 * 1024);
+    const batches = [
+      ...Array.from({ length: 60 }, () => probeEvent("running", null, tail)),
+      probeEvent("exited", 1, tail),
+      probeEvent("lost", null),
+    ];
+    const bounded = boundPhaseStepResult(
+      batches,
+      (diagnostics) => ({ status: "ok" as const, outcome: { kind: "ok" }, diagnostics, recorded: null }),
+      { status: "ok" as const, outcome: { kind: "ok" }, diagnostics: null, recorded: null },
+    );
+
+    const states = bounded.handoff.diagnostics
+      .flat()
+      .filter((event) => event.event === "sandbox_process_observed")
+      .map((event) => event.data!.state);
+    // The cut takes interchangeable running probes; the terminal evidence that
+    // explains the settled attempt stays, in causal order.
+    expect(states.slice(-2)).toEqual(["exited", "lost"]);
+    expect(states.slice(0, -2).every((state) => state === "running")).toBe(true);
+    expect(bounded.handoff.dropped_batches).toBe(batches.length - bounded.handoff.diagnostics.length);
+    expect(bounded.handoff.dropped_batches).toBeGreaterThan(0);
   });
 });

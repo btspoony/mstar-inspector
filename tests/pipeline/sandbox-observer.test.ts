@@ -330,6 +330,41 @@ describe("observeSandbox transparency", () => {
     expect(command!.data).toMatchObject({ method: "run_command", result: "threw", cause: "container not running" });
   });
 
+  test("a marked command records its diagnostic representation on success and on throw", async () => {
+    const attemptId = "att-diagnostic-command";
+    const raw = createMigratedTestD1();
+    const nonce = "3f1c9a52-7c1e-4c02-9f5e-2a0f2e1d8b77";
+    const real = shellCommand(`[ "$(cat /tmp/x)" = '${nonce}' ] && printf ok`);
+    const recorded = shellCommand("[ \"$(cat /tmp/x)\" = '<launch-nonce>' ] && printf ok");
+    const seen: string[] = [];
+    let throwNext = false;
+    const observed = observeSandbox(
+      handleOf({
+        runMarked: async (_marker, command) => {
+          seen.push(command);
+          if (throwNext) throw new Error("the marked read threw");
+          return { kind: "ran", stdout: "", stderr: "", exitCode: 0 };
+        },
+      }),
+      { attemptId, progress: progressOf() },
+    );
+
+    await observed.runMarked(MARKER, real, { probeOnly: true, diagnosticCommand: recorded });
+    throwNext = true;
+    await expect(
+      observed.runMarked(MARKER, real, { probeOnly: true, diagnosticCommand: recorded }),
+    ).rejects.toThrow("the marked read threw");
+
+    // The handle executed the REAL command; only the recorded form is redacted.
+    expect(seen).toEqual([real, real]);
+    const commands = only(await persisted(raw, attemptId), "sandbox_command_finished");
+    expect(commands.map((event) => event.data.result)).toEqual(["ran", "threw"]);
+    for (const event of commands) {
+      expect(String(event.data.command)).toContain("<launch-nonce>");
+      expect(String(event.data.command)).not.toContain(nonce);
+    }
+  });
+
   test("destroyMarked and destroy are forwarded and record nothing", async () => {
     const attemptId = "att-destroy";
     const calls: string[] = [];

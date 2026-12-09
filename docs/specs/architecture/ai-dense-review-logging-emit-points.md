@@ -15,8 +15,8 @@ Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <
 | `src/worker/handlers.ts` | 14 | 14 | — |
 | `src/worker/webhooks.ts` | 6 | 6 | — |
 | `src/worker/index.ts` | 14 | 14 | — |
-| `src/pipeline/review-attempt.ts` | 25 | 25 | — |
-| `src/pipeline/review-attempt-execution.ts` | 117 | 117 | — |
+| `src/pipeline/review-attempt.ts` | 26 | 26 | — |
+| `src/pipeline/review-attempt-execution.ts` | 118 | 118 | — |
 | `src/pipeline/checks.ts` | 4 | 4 | — |
 | `src/pipeline/comment.ts` | 0 | 0 | — |
 | `src/pipeline/review-threads.ts` | absent | — | the file does not exist |
@@ -35,7 +35,7 @@ Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <
 | `packages/runner/src/runtime-omp.ts` | 13 | 13 | — |
 | `packages/runner/src/seat-failover-probe.ts` | 0 | 0 | — |
 | `packages/runner/src/token-usage.ts` | 0 | 0 | — |
-| **Total** | **372** | **372** | — |
+| **Total** | **374** | **374** | — |
 
 Files whose count-command output is 0 and that have no rows in either section carry no emit point: `src/pipeline/comment.ts`, `packages/runner/src/models-synthesis.ts`, `packages/runner/src/seat-failover-probe.ts`, `packages/runner/src/token-usage.ts`. `src/pipeline/route-reconcile.ts` also reports 0 by the count command, but its five optional-call rows are listed below and counted in the table. `src/pipeline/review-threads.ts` does not exist. `src/workflow/` holds only `review.ts`. `src/worker/spa-dispatch.ts` (1 call) is SPA and out of scope.
 
@@ -166,7 +166,7 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 | `src/worker/index.ts:1205` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
 | `src/worker/index.ts:1222` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
 
-### `src/pipeline/review-attempt.ts` — 25 emit points
+### `src/pipeline/review-attempt.ts` — 26 emit points
 
 | Emit point | Mapping | Reason |
 |---|---|---|
@@ -191,12 +191,13 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 | `src/pipeline/review-attempt.ts:1629` | (a) `workflow_credentials_assembled` | the whole credential payload, once after assembly; `config_source`, `app_key_count`, `custom_count`, `model_chain` |
 | `src/pipeline/review-attempt.ts:1864` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
 | `src/pipeline/review-attempt.ts:2169` | (a) `workflow_step_failed` | the paid step is not taken; `detail` carries the launch fault |
+| `src/pipeline/review-attempt.ts:2203` | (b) `duplicated-detail` | free text at the recovered-reply success: the fact is the `sandbox_process_observed` probe that answered `exited` plus the launch result it enabled. The result read is recorded as its redacted representation, so the launch nonce is never event content |
 | `src/pipeline/review-attempt.ts:2306` | (a) `workflow_step_failed` | the paid step is not taken; `detail` carries the launch fault |
 | `src/pipeline/review-attempt.ts:2381` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
 | `src/pipeline/review-attempt.ts:2411` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
 | `src/pipeline/review-attempt.ts:2489` | (a) `side_store_fault` | launch completion write failed; the result is not confirmed durable |
 
-### `src/pipeline/review-attempt-execution.ts` — 117 emit points
+### `src/pipeline/review-attempt-execution.ts` — 118 emit points
 
 | Emit point | Mapping | Reason |
 |---|---|---|
@@ -317,6 +318,7 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 | `src/pipeline/review-attempt-execution.ts:5587` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
 | `src/pipeline/review-attempt-execution.ts:5599` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
 | `src/pipeline/review-attempt-execution.ts:5614` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:7291` | (a) `sandbox_teardown` | the final observation does not prove a stop, so the container stays unproven and capacity is held; `result` is `unproven`, with `process_state`, `stop_reason` and `observation_complete` beside it. The live-tail warning names the state and the reason |
 
 ### `src/pipeline/checks.ts` — 4 emit points
 

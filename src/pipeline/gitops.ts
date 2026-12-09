@@ -501,10 +501,23 @@ const LAUNCH_NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
  */
 export function processResultReadCommand(attemptId: string, launchNonce: string): ShellCommand {
   assertShellSafe(launchNonce, LAUNCH_NONCE_RE, "launch nonce");
-  const dir = processEvidenceDir(attemptId);
+  return resultReadScript(processEvidenceDir(attemptId), launchNonce);
+}
+
+/**
+ * What the observer RECORDS for the result read: the same command with the
+ * launch nonce replaced by a fixed placeholder. The nonce fences the read but
+ * is correlation input, never durable event content, so the diagnostic
+ * representation is what may reach a log (ADR sandbox-observation).
+ */
+export function processResultReadDiagnosticCommand(attemptId: string): ShellCommand {
+  return resultReadScript(processEvidenceDir(attemptId), "<launch-nonce>");
+}
+
+function resultReadScript(dir: string, nonce: string): ShellCommand {
   const path = `${dir}/result`;
   return shellCommand(
-    `if [ -s '${dir}/launch-nonce' ] && [ "$(cat '${dir}/launch-nonce')" = '${launchNonce}' ] && [ -e '${path}' ]; ` +
+    `if [ -s '${dir}/launch-nonce' ] && [ "$(cat '${dir}/launch-nonce')" = '${nonce}' ] && [ -e '${path}' ]; ` +
       `then ${boundedFileReadCommand(path, PROCESS_RESULT_MAX_BYTES)}; ` +
       `else printf '\\n${BOUNDED_READ_ABSENT_FLAG}\\n'; fi`,
   );
