@@ -338,7 +338,7 @@ async function landSettlementEffects(
    */
   replayEligible = false,
 ): Promise<boolean> {
-  await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
+  const finalizeRecheck = await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
   let owned = created === true;
   if (!landed.has("failure-row")) {
     const recorded = await landFailureEffect(
@@ -409,6 +409,10 @@ async function landSettlementEffects(
   // pass for an effect no replay can own; any other missing effect keeps it
   // selected. The replayer's launch shape is this lane's guard only — the
   // lost-reply lane reaches the same write over the `launched` launch it released.
+  // Only a settlement that actually landed clears its duties (before the dead
+  // letter reads the row's completeness); a refused mark keeps them so the next
+  // pass can retry with the same plan.
+  if (settled) await finalizeRecheck?.();
   await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned, replayEligible }, nowMs);
   return settled;
 }
@@ -490,8 +494,8 @@ async function ensureRecheckAccounting(
   handoff: AttemptHandoff,
   nowMs: number,
   replayEligible: boolean,
-): Promise<void> {
-  if (!(await readRefusalPending(env.DB, handoff.attemptId))) return;
+): Promise<(() => Promise<void>) | null> {
+  if (!(await readRefusalPending(env.DB, handoff.attemptId))) return null;
   let duty = await readRecheckDuty(env.DB, handoff.attemptId);
   const owed: D1StatementLike[] = [];
   if (duty === null) {
@@ -531,8 +535,8 @@ async function ensureRecheckAccounting(
   if (owed.length > 0) await env.DB.batch(owed as D1PreparedStatement[]);
   // The proof: this pass may only certify what a read-back shows durable.
   const proven = await readRecheckDuty(env.DB, handoff.attemptId);
-  if (proven === null) return;
-  if (proven.failureError !== null && !(await recheckRowExists(env.DB, proven.attemptId))) return;
+  if (proven === null) return null;
+  if (proven.failureError !== null && !(await recheckRowExists(env.DB, proven.attemptId))) return null;
   const attribution = await readRecheckAttribution(env.DB, proven.attemptId);
   if (!attribution) {
     // At-least-once, like the live emission: log first, then the fact. A pass
@@ -555,11 +559,27 @@ async function ensureRecheckAccounting(
   // The discharges re-check the attribution fact and the owed row inside their
   // DELETEs, so a row that lost eligibility between the batches keeps its duty
   // and marker for the next pass.
-  await env.DB.batch([
-    ...(attribution ? [] : [recheckAttributionStatement(env.DB, proven.attemptId, nowMs, replayEligible)]),
-    clearRecheckDutyStatement(env.DB, proven.attemptId, replayEligible),
-    clearRefusalPendingStatement(env.DB, proven.attemptId, replayEligible),
-  ] as D1PreparedStatement[]);
+  //
+  // ORDER MATTERS: the settlement plan READS these duties to decide what it still
+  // owes. Clearing them before the final mark made the plan blind and let it
+  // stamp a settlement whose recheck row it never saw. The caller therefore runs
+  // this batch only AFTER a successful settle; a failed settle leaves both in
+  // place for the next pass.
+  // The ATTRIBUTION is part of what the settlement plan must see, so it lands
+  // now; the clears wait for a successful settle (a refused mark keeps them).
+  if (!attribution) {
+    await env.DB.batch([
+      recheckAttributionStatement(env.DB, proven.attemptId, nowMs, replayEligible),
+    ] as D1PreparedStatement[]);
+  }
+  return async (): Promise<void> => {
+    // `replayEligible=false`: the settle already proved eligibility, and its own
+    // mark sets `settled_ms`, which the replay guard would now refuse.
+    await env.DB.batch([
+      clearRecheckDutyStatement(env.DB, proven.attemptId, false),
+      clearRefusalPendingStatement(env.DB, proven.attemptId, false),
+    ] as D1PreparedStatement[]);
+  };
 }
 
 /**
@@ -996,7 +1016,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
       // settlement").
       if (!(await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs))) continue;
       if (decision === "fault") continue;
-      await landSettlementEffects(
+      const completed = await landSettlementEffects(
         env,
         handoff,
         landed,
@@ -1008,6 +1028,47 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         null,
         true,
       );
+      if (completed) {
+        const completedHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+        if (completedHandoff?.settledMs != null && completedHandoff.adoption !== null && env.pipeline !== undefined) {
+          // Lazy: importing consumer here would pull the sandbox binding into
+          // every reconciliation caller before it is needed.
+          const { createProcessDeps } = await import("./consumer");
+          const deps = createProcessDeps(
+            env.pipeline,
+            env.log as never,
+            env.overrides ?? {},
+            env.waitUntil === undefined ? undefined : { waitUntil: env.waitUntil },
+          );
+          if (env.checks !== undefined) deps.checks = env.checks;
+          const headSha = await settledHeadSha(env, completedHandoff);
+          const snapshot = completedHandoff.adoption.json;
+          const decoded = decodeWorkflowInput(snapshot, {
+            attemptId: completedHandoff.attemptId,
+            payload: completedHandoff.payload,
+            deadlineMs: completedHandoff.deadlineMs,
+            reviewedHeadSha: completedHandoff.reviewedHeadSha,
+          });
+          if (decoded !== null) {
+            await cleanupAttempt(deps, {
+              ...decoded.ref,
+              attemptId: completedHandoff.attemptId,
+              payload: completedHandoff.payload,
+              inflight: {
+                key: {
+                  installation_id: completedHandoff.payload.installation_id,
+                  owner: completedHandoff.payload.owner,
+                  repo: completedHandoff.payload.repo,
+                  pr_number: completedHandoff.payload.pr_number,
+                  workspace_id: decoded.ref.inflight?.key.workspace_id ?? "default",
+                },
+                attemptId: completedHandoff.attemptId,
+                ttlSeconds: decoded.ref.inflight?.ttlSeconds ?? 900,
+              },
+            }, { headSha });
+          }
+        }
+      }
       emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
         lane: "incomplete",
         landed: [...landed],

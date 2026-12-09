@@ -1418,10 +1418,14 @@ function genericSnapshotSql(alias: string): string {
   return `(${hasNoSnapshotSql(alias)}
     OR ${expiryRecoverableSql(alias)}
     OR (${alias}.workflow_input_json IS NOT NULL
-        AND EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = ${alias}.attempt_id))
-    OR (${alias}.workflow_input_json IS NOT NULL
-        AND EXISTS (SELECT 1 FROM review_failures sf
-                     WHERE sf.id = ${alias}.attempt_id AND sf.track_id = ${alias}.attempt_id)))`;
+        AND ${alias}.state IN ('owed', 'failed')
+        -- The expiry-only rules (exact code, no sibling sub-records) live in
+        -- expiryRecoverableSql. An ordinary settlement of a refusal round owns
+        -- its own sub-records, so they must not disqualify it here.
+        AND (EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = ${alias}.attempt_id)
+             OR EXISTS (SELECT 1 FROM review_failures own_failure
+                         WHERE own_failure.id = ${alias}.attempt_id
+                           AND own_failure.track_id = ${alias}.attempt_id))))`;
 }
 
 /**
@@ -1439,9 +1443,9 @@ function expiryRecoverableSql(alias: string): string {
                  WHERE ef.id = ${alias}.attempt_id
                    AND ef.track_id = ${alias}.attempt_id
                    AND ef.error_code = 'review.publish.deadline_spent')
-    AND NOT EXISTS (SELECT 1 FROM review_failures other_f
-                     WHERE other_f.track_id = ${alias}.attempt_id
-                       AND other_f.id <> ${alias}.attempt_id)
+    AND NOT EXISTS (SELECT 1 FROM review_failures expiry_sibling
+                     WHERE expiry_sibling.track_id = ${alias}.attempt_id
+                       AND expiry_sibling.id <> ${alias}.attempt_id)
     AND NOT EXISTS (SELECT 1 FROM review_publications ep
                      WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
                                     json_extract(ep.payload_json, '$.attemptId')) = ${alias}.attempt_id)
@@ -2595,7 +2599,7 @@ function adoptionJournalBlockedSql(alias: string): string {
          json_extract(p.payload_json, '$.admittedAttemptId'),
          json_extract(p.payload_json, '$.attemptId')
        ) = ${alias}.attempt_id
-       AND p.phase IN ('sending', 'unknown', 'confirmed', 'applied', 'failed')
+       AND p.phase IN ('sending', 'unknown', 'confirmed', 'applied')
     )`;
 }
 
