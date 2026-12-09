@@ -204,12 +204,12 @@ function blockedMemberPayload(): SettingsReadOnlyPayload {
 }
 
 const SEARCH = { tab: "settings" as const, window: "30" as const, repo: "", pr: "" };
-const MOUNTABLE = [{ id: "bot-extra", name: "Extra Bot" }];
+const MOUNTABLE = [{ id: "bot-extra", name: "Extra Bot", provider: "Acme" }];
 
 function renderFace(
   payload: SettingsPayload,
   from: "installed" | "created" | null = null,
-  mountable: Array<{ id: string; name: string; description?: string | null }> = MOUNTABLE,
+  usableBots: Array<{ id: string; name: string; provider: string }> = MOUNTABLE,
 ): string {
   return renderToStaticMarkup(
     createElement(AppDetailView, {
@@ -219,7 +219,7 @@ function renderFace(
       notice: null,
       search: SEARCH,
       from,
-      mountable,
+      usableBots,
       onReload: async () => true,
       onSearch: () => {},
     }),
@@ -471,80 +471,28 @@ describe("installed face — manager", () => {
     });
   });
 
-  test("the chain has ONE control surface: 添加机器人 in the section header, ↑↓✕ on the rows", async () => {
+  test("the chain has ONE control surface: a primary 添加机器人 Button in the section header, ↑↓✕ on the rows", async () => {
     await withMarkup(markup, (container) => {
       const section = container.querySelector('[data-slot="installed-chain"]');
       expect(section).not.toBeNull();
-      // The add affordance lives in the section header, not in a chip row below.
-      // Its right-edge position is measured in the Task 2 visual capture.
+      // The add affordance is a plain primary Button, not a details/summary
+      // disclosure; its right-edge position is measured in the visual capture.
       const header = section!.firstElementChild!;
-      expect(header.querySelector("summary")?.textContent).toBe("Add bot");
+      expect(header.querySelector("summary")).toBeNull();
+      const add = header.querySelector('[data-slot="app-chain-add"]');
+      expect(add?.tagName).toBe("BUTTON");
+      expect(add?.textContent).toBe(t("en", "appDetail.installed.addBot"));
       // The accessible controls, counted: exactly one move/remove affordance
       // per bot per action — any duplicated reorder surface would double them.
       const controls = (verb: string) =>
         [...section!.querySelectorAll("button[aria-label]")].filter((button) =>
           button.getAttribute("aria-label")?.startsWith(verb),
         );
-      for (const [verb, count] of [
-        ["Move ", 6],
-        ["Remove ", 3],
-        ["Add ", 1],
-      ] as const) {
-        expect(controls(verb)).toHaveLength(count);
-      }
+      expect(controls("Move ")).toHaveLength(6);
+      expect(controls("Remove ")).toHaveLength(3);
       expect(container.querySelector('[aria-label="Move Studio Reviewer earlier"]')).not.toBeNull();
       expect(container.querySelector('[aria-label="Move Docs Scanner later"]')).not.toBeNull();
       expect(container.querySelector('[aria-label="Remove Security Scanner from the chain"]')).not.toBeNull();
-      // The add list offers only the unmounted bot.
-      expect(container.querySelector('[aria-label="Add Extra Bot"]')).not.toBeNull();
-      expect(container.querySelector('[aria-label="Add Studio Reviewer"]')).toBeNull();
-    });
-    // No candidate does not erase the manager's entrance: it stays, with the
-    // reason the list is empty.
-    const noCandidates = renderFace(managerPayload(), null, []);
-    await withMarkup(noCandidates, (container) => {
-      expect(container.querySelector('[data-slot="app-chain-add"]')).not.toBeNull();
-      expect(container.textContent).toContain(t("en", "appDetail.installed.noMountable"));
-    });
-  });
-
-  test("the mount chooser rows carry the same identity: name, description, muted id", async () => {
-    const withDescription = renderFace(managerPayload(), null, [
-      { id: "bot-extra", name: "Extra Bot", description: "Reviews the extras." },
-    ]);
-    await withMarkup(withDescription, (container) => {
-      const add = container.querySelector('[aria-label="Add Extra Bot"]');
-      expect(add?.textContent).toContain("Extra Bot");
-      expect(add?.textContent).toContain("Reviews the extras.");
-      expect(add?.textContent).toContain("bot-extra");
-    });
-  });
-
-  test("an unbroken long bot name stays a rendered candidate", async () => {
-    const longName = "EnterpriseComplianceSecurityReviewer".repeat(4);
-    const longDescription = "ReviewsEveryPushAgainstTheWorkspacePolicyBundle".repeat(3);
-    const html = renderFace(managerPayload(), null, [
-      { id: "bot-long", name: longName, description: longDescription },
-    ]);
-    await withMarkup(html, (container) => {
-      const add = container.querySelector(`[aria-label="Add ${longName}"]`);
-      expect(add).not.toBeNull();
-      expect(add?.textContent).toContain(longName);
-      expect(add?.textContent).toContain(longDescription);
-      expect(add?.textContent).toContain("bot-long");
-    });
-  });
-
-  test("a bot already in the chain never reappears among the add actions", async () => {
-    // The parent subtracts mounted bots from the mountable list
-    // (AppDetailPage.tsx's InstalledAppFace); pass one already-mounted.
-    const filtered = renderFace(managerPayload(), null, [
-      { id: "bot-studio", name: "Studio Reviewer" },
-      ...MOUNTABLE,
-    ]);
-    await withMarkup(filtered, (container) => {
-      expect(container.querySelector('[aria-label="Add Extra Bot"]')).not.toBeNull();
-      expect(container.querySelector('[aria-label="Add Studio Reviewer"]')).toBeNull();
     });
   });
 
@@ -586,7 +534,7 @@ describe("installed face — manager", () => {
             chain: payload.chain,
             // A member gets the same rows with every control absent.
             canEditChain: "can_edit_chain" in payload ? payload.can_edit_chain : false,
-            mountableBots: [],
+            usableBots: [],
             rpPerCredit: 500,
             onReordered: async () => true,
           }),
@@ -839,7 +787,7 @@ describe("the chain rows' effective multiplier (item 13)", () => {
           chainRow({ position: 3, bot_id: "bot-gone", name: "Gone", owned: false, available: false, multiplier: 9 }),
         ],
         canEditChain: false,
-        mountableBots: [],
+        usableBots: [],
         onReordered: async () => {},
       }),
     );
@@ -868,7 +816,9 @@ describe("the installed chain's write path", () => {
   async function mountEditor(input: {
     canEditChain: boolean;
     chain?: AppChainEntry[];
-    mountableBots?: Array<{ id: string; name: string }>;
+    usableBots?: Array<{ id: string; name: string; provider: string }>;
+    usableBotsStatus?: "loading" | "ok" | "error";
+    onRetryUsableBots?: () => void;
   }) {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws/apps/app-1");
     const sent: Sent[] = [];
@@ -895,8 +845,11 @@ describe("the installed chain's write path", () => {
           appId: "app-1",
           chain: input.chain ?? EDITOR_CHAIN,
           canEditChain: input.canEditChain,
-          // The parent subtracts the mounted bots before they reach this section.
-          mountableBots: input.mountableBots ?? [],
+          // The page passes the COMPLETE usable inventory; mounted ids are
+          // disabled inside the add dialog, not subtracted by the parent.
+          usableBots: input.usableBots ?? [],
+          usableBotsStatus: input.usableBotsStatus ?? "ok",
+          onRetryUsableBots: input.onRetryUsableBots,
           onReordered: async () => {
             reloads += 1;
           },
@@ -907,9 +860,36 @@ describe("the installed chain's write path", () => {
 
     const buttons = () => [...(container.querySelectorAll("button") as unknown as HTMLButtonElement[])];
     const labelled = (label: string) => buttons().filter((button) => button.getAttribute("aria-label") === label);
-    const click = async (button: { click: () => void }) => {
+    const dialog = () => win.document.querySelector('[data-slot="dialog-content"]') as unknown as HTMLElement | null;
+    const dialogButtons = () =>
+      [...(dialog()?.querySelectorAll("button") ?? []) as unknown as HTMLButtonElement[]];
+    const buttonByText = (text: string) => dialogButtons().find((button) => button.textContent === text);
+    const option = (id: string) =>
+      dialog()?.querySelector(`[data-slot="bot-option"][data-bot-id="${id}"]`) as unknown as HTMLElement | null;
+    const click = async (target: { click: () => void } | null | undefined) => {
       await act(async () => {
-        button.click();
+        target?.click();
+      });
+      await act(async () => {});
+    };
+    const openAdd = async () => {
+      await click(container.querySelector('[data-slot="app-chain-add"]') as unknown as { click: () => void });
+    };
+    const search = async (value: string) => {
+      const input = dialog()?.querySelector('[data-slot="bot-search"]') as unknown as HTMLInputElement | null;
+      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(input, value);
+        input?.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await act(async () => {});
+    };
+    const press = async (key: string, target?: HTMLElement | null) => {
+      const node = target ?? dialog()?.querySelector('[data-slot="bot-search"]');
+      await act(async () => {
+        node?.dispatchEvent(
+          new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event,
+        );
       });
       await act(async () => {});
     };
@@ -919,6 +899,13 @@ describe("the installed chain's write path", () => {
       labelled,
       click,
       container,
+      dialog,
+      dialogButtons,
+      buttonByText,
+      option,
+      openAdd,
+      search,
+      press,
       reloads: () => reloads,
       text: () => container.textContent ?? "",
       async close() {
@@ -954,42 +941,198 @@ describe("the installed chain's write path", () => {
     await single.close();
   });
 
-  test("adding a bot appends it to the full order and re-reads the chain", async () => {
-    const surface = await mountEditor({ canEditChain: true, mountableBots: [{ id: "bot-c", name: "Gamma" }] });
-    await surface.click(surface.labelled(t("en", "apps.chain.addNamed", { bot: "Gamma" }))[0]!);
-    const patch = surface.sent.find((request) => request.method === "PATCH");
-    expect(patch?.body).toEqual({ botIds: ["bot-a", "bot-b", "bot-c"] });
+  test("the add dialog filters by query and appends the keyboard-selected bot on Add", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      usableBots: [
+        { id: "bot-c", name: "Gamma", provider: "Acme" },
+        { id: "bot-d", name: "Delta", provider: "Official" },
+      ],
+    });
+    await surface.openAdd();
+    expect(surface.dialog()?.textContent).toContain(t("en", "appDetail.installed.addDialogTitle"));
+    const addButton = () => surface.buttonByText(t("en", "appDetail.installed.confirmAdd"));
+    expect(addButton()?.hasAttribute("disabled")).toBe(true);
+
+    await surface.search("official");
+    expect(surface.option("bot-c")).toBeNull();
+    expect(surface.option("bot-d")).not.toBeNull();
+    await surface.search("gam");
+    expect(surface.option("bot-d")).toBeNull();
+    await surface.press("ArrowDown");
+    await surface.press("Enter");
+    expect(surface.option("bot-c")?.getAttribute("aria-selected")).toBe("true");
+    expect(addButton()?.hasAttribute("disabled")).toBe(false);
+
+    await surface.click(addButton());
+    expect(surface.dialog()).toBeNull();
+    expect(surface.sent.find((request) => request.method === "PATCH")?.body).toEqual({
+      botIds: ["bot-a", "bot-b", "bot-c"],
+    });
     expect(surface.reloads()).toBe(1);
     await surface.close();
   });
 
-  test("removing a bot rewrites the order without it; the LAST row is removable too", async () => {
-    const surface = await mountEditor({ canEditChain: true });
-    await surface.click(surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!);
-    const patch = surface.sent.find((request) => request.method === "PATCH");
-    expect(patch?.body).toEqual({ botIds: ["bot-b"] });
+  test("Escape collapses the add list first and closes the dialog only on the next press", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
+    await surface.openAdd();
+    expect(surface.dialog()?.querySelector('[data-slot="bot-combobox-popover"]')).not.toBeNull();
+    await surface.press("Escape", surface.dialog());
+    expect(surface.dialog()).not.toBeNull();
+    expect(surface.dialog()?.querySelector('[data-slot="bot-combobox-popover"]')).toBeNull();
+    await surface.press("Escape", surface.dialog());
+    expect(surface.dialog()).toBeNull();
     await surface.close();
-
-    // One row left: removing it is an ordinary edit that empties the chain;
-    // only installation confirmation requires a nonempty selection.
-    const single = await mountEditor({ canEditChain: true, chain: [EDITOR_CHAIN[0]!] });
-    const remove = single.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
-    expect(remove.hasAttribute("disabled")).toBe(false);
-    await single.click(remove);
-    expect(single.sent.find((request) => request.method === "PATCH")?.body).toEqual({ botIds: [] });
-    await single.close();
   });
 
-  test("an EMPTY chain still offers the add affordance to a manager and states it is unavailable", async () => {
-    const surface = await mountEditor({ canEditChain: true, chain: [], mountableBots: [{ id: "bot-c", name: "Gamma" }] });
+  test("the candidate cards carry name, provider and id; a mounted bot is disabled as 已挂载", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      usableBots: [
+        { id: "bot-a", name: "Alpha", provider: "Acme" },
+        { id: "bot-c", name: "Gamma", provider: "Official" },
+      ],
+    });
+    await surface.openAdd();
+    const mounted = surface.option("bot-a")!;
+    expect(mounted.hasAttribute("disabled")).toBe(true);
+    expect(mounted.textContent).toContain(t("en", "appDetail.installed.mounted"));
+    const candidate = surface.option("bot-c")!;
+    expect(candidate.hasAttribute("disabled")).toBe(false);
+    expect(candidate.textContent).toContain("Gamma");
+    expect(candidate.textContent).toContain("Official");
+    expect(candidate.textContent).toContain("bot-c");
+
+    await surface.click(candidate);
+    await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));
+    expect(surface.sent.find((request) => request.method === "PATCH")?.body).toEqual({
+      botIds: ["bot-a", "bot-b", "bot-c"],
+    });
+    await surface.close();
+  });
+
+  test("an unbroken long candidate still renders whole", async () => {
+    const longName = "EnterpriseComplianceSecurityReviewer".repeat(4);
+        const surface = await mountEditor({
+      canEditChain: true,
+      usableBots: [{ id: "bot-long", name: longName, provider: "Acme" }],
+    });
+    await surface.openAdd();
+    const candidate = surface.option("bot-long");
+    expect(candidate?.textContent).toContain(longName);
+    await surface.close();
+  });
+
+  test("a no-result query and an empty inventory read distinct states", async () => {
+    const noResult = await mountEditor({
+      canEditChain: true,
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
+    await noResult.openAdd();
+    await noResult.search("zzz");
+    expect(noResult.dialog()?.textContent).toContain(
+      t("en", "appDetail.installed.noResult", { query: "zzz" }),
+    );
+    await noResult.close();
+
+    const empty = await mountEditor({ canEditChain: true, usableBots: [] });
+    await empty.openAdd();
+    expect(empty.dialog()?.textContent).toContain(t("en", "appDetail.installed.noMountable"));
+    await empty.close();
+  });
+
+  test("loading and failure are distinct inside the dialog, and its retry re-reads", async () => {
+    let retries = 0;
+    const loading = await mountEditor({
+      canEditChain: true,
+      usableBotsStatus: "loading",
+      onRetryUsableBots: () => {
+        retries += 1;
+      },
+    });
+    await loading.openAdd();
+    expect(loading.dialog()?.textContent).toContain(t("en", "common.loading"));
+    await loading.close();
+
+    const failed = await mountEditor({
+      canEditChain: true,
+      usableBotsStatus: "error",
+      onRetryUsableBots: () => {
+        retries += 1;
+      },
+    });
+    await failed.openAdd();
+    expect(failed.dialog()?.textContent).toContain(t("en", "appDetail.installed.mountableFailed"));
+    await failed.click(failed.buttonByText(t("en", "common.retry")));
+    expect(retries).toBe(1);
+    await failed.close();
+  });
+
+  test("the ✕ only opens confirmation: cancel, close and Escape send no PATCH", async () => {
+    const surface = await mountEditor({ canEditChain: true });
+    const remove = () => surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
+    const patches = () => surface.sent.filter((request) => request.method === "PATCH");
+
+    await surface.click(remove());
+    expect(patches()).toHaveLength(0);
+    expect(surface.dialog()?.textContent).toContain(t("en", "appDetail.installed.removeTitle"));
+    expect(surface.dialog()?.textContent).toContain(t("en", "appDetail.installed.removeBody", { bot: "Alpha" }));
+    expect(surface.dialog()?.textContent).not.toContain(t("en", "appDetail.installed.removeWarn"));
+    await surface.click(surface.buttonByText(t("en", "common.cancel")));
+    expect(surface.dialog()).toBeNull();
+    expect(patches()).toHaveLength(0);
+
+    await surface.click(remove());
+    await surface.click(
+      surface.dialog()?.querySelector('[data-slot="dialog-close"]') as unknown as { click: () => void } | undefined,
+    );
+    expect(patches()).toHaveLength(0);
+
+    await surface.click(remove());
+    await surface.press("Escape", surface.dialog());
+    expect(surface.dialog()).toBeNull();
+    expect(patches()).toHaveLength(0);
+    await surface.close();
+  });
+
+  test("removal PATCHes only on confirm; the last bot's confirmation carries the warn line", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      chain: [EDITOR_CHAIN[0]!],
+    });
+    await surface.click(surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!);
+    expect(surface.dialog()?.textContent).toContain(t("en", "appDetail.installed.removeWarn"));
+    await surface.click(surface.buttonByText(t("en", "appDetail.installed.removeConfirm")));
+    expect(surface.dialog()).toBeNull();
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
+    expect(surface.sent.find((request) => request.method === "PATCH")?.body).toEqual({ botIds: [] });
+    await surface.close();
+
+    const twoRows = await mountEditor({ canEditChain: true });
+    await twoRows.click(twoRows.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!);
+    await twoRows.click(twoRows.buttonByText(t("en", "appDetail.installed.removeConfirm")));
+    expect(twoRows.sent.find((request) => request.method === "PATCH")?.body).toEqual({ botIds: ["bot-b"] });
+    await twoRows.close();
+  });
+
+  test("an EMPTY chain still offers the add affordance to a manager and adds the first bot", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      chain: [],
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
     expect(surface.text()).toContain(t("en", "apps.chain.empty"));
     expect(
       surface.container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]')?.getAttribute("data-tone"),
     ).toBe("warn");
-    await surface.click(surface.labelled(t("en", "apps.chain.addNamed", { bot: "Gamma" }))[0]!);
-    const patch = surface.sent.find((request) => request.method === "PATCH");
+    await surface.openAdd();
+    await surface.click(surface.option("bot-c"));
+    await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));
     // The FIRST bot: an empty list becomes one id.
-    expect(patch?.body).toEqual({ botIds: ["bot-c"] });
+    expect(surface.sent.find((request) => request.method === "PATCH")?.body).toEqual({ botIds: ["bot-c"] });
     await surface.close();
   });
 
@@ -1011,7 +1154,7 @@ describe("the installed chain's write path", () => {
           appId: "app-1",
           chain: EDITOR_CHAIN,
           canEditChain: true,
-          mountableBots: [],
+          usableBots: [],
           onReordered: async () => {
             reloads += 1;
           },
@@ -1033,7 +1176,7 @@ describe("the installed chain's write path", () => {
   });
 });
 
-describe("installed face — the mountable read", () => {
+describe("installed face — the usable inventory read", () => {
   const BOOT = { locale: "en" as const, login: "mallory", name: "Mallory" };
   const MOUNTABLE_PAYLOAD = {
     workspace_id: WORKSPACE_ID,
@@ -1085,13 +1228,22 @@ describe("installed face — the mountable read", () => {
     const flush = async () => {
       for (let round = 0; round < 6; round += 1) await act(async () => {});
     };
-    const panel = () => container.querySelector('[data-slot="app-chain-add"]');
+    const panel = () => win.document.querySelector('[data-slot="dialog-content"]') as unknown as HTMLElement | null;
+    const open = async () => {
+      await act(async () => {
+        container
+          .querySelector('[data-slot="app-chain-add"]')
+          ?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await flush();
+    };
     try {
       await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "app-demo" })));
       await flush();
       expect(container.textContent).toContain(t("en", "appDetail.installed.chainTitle"));
       expect(reviewBotsCalls).toBe(1);
       // The first read has not answered: a loading state, never "nothing to add".
+      await open();
       expect(panel()?.textContent).toContain(t("en", "common.loading"));
       expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.noMountable"));
 
@@ -1143,11 +1295,20 @@ describe("installed face — the mountable read", () => {
     const flush = async () => {
       for (let round = 0; round < 6; round += 1) await act(async () => {});
     };
-    const panel = () => container.querySelector('[data-slot="app-chain-add"]');
+    const panel = () => win.document.querySelector('[data-slot="dialog-content"]') as unknown as HTMLElement | null;
+    const open = async () => {
+      await act(async () => {
+        container
+          .querySelector('[data-slot="app-chain-add"]')
+          ?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await flush();
+    };
     try {
       await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "app-demo" })));
       await flush();
       expect(reviewBotsCalls).toBe(1);
+      await open();
       expect(panel()?.textContent).toContain(t("en", "appDetail.installed.mountableFailed"));
 
       const retry = [...(panel()?.querySelectorAll("button") ?? [])].find(

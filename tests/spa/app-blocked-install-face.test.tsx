@@ -82,7 +82,7 @@ function renderFace(payload: SettingsPayload): string {
       notice: null,
       search: { tab: "settings", window: "30", repo: "", pr: "" },
       from: "installed",
-      mountable: [],
+      usableBots: [],
       onReload: async () => true,
       onSearch: () => {},
     }),

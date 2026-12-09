@@ -181,7 +181,7 @@ function renderApp(
       notice: null,
       search: SEARCH,
       from,
-      mountable: [{ id: "bot-mountable", name: "Mountable Bot" }],
+      usableBots: [{ id: "bot-mountable", name: "Mountable Bot", provider: "Acme" }],
       onReload: async () => true,
       onSearch: () => {},
     }),
@@ -580,9 +580,13 @@ describe("4. the installed face has exactly one chain control surface", () => {
       expect(sections.length).toBe(1);
       const section = sections[0] as HTMLElement;
 
-      // The add affordance lives in the section HEADER, and there is exactly one.
+      // The add affordance lives in the section HEADER as a primary Button,
+      // and there is exactly one.
       const header = section.firstElementChild as HTMLElement;
-      expect(header.querySelector("summary")?.textContent).toBe(t("en", "appDetail.installed.addBot"));
+      const add = header.querySelector('[data-slot="app-chain-add"]');
+      expect(header.querySelector("summary")).toBeNull();
+      expect(add?.tagName).toBe("BUTTON");
+      expect(add?.textContent).toBe(t("en", "appDetail.installed.addBot"));
       expect(container.querySelectorAll('[data-slot="app-chain-add"]').length).toBe(1);
 
       // One set of controls per row: every move/remove affordance names its bot
