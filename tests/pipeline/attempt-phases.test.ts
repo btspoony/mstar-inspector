@@ -4564,6 +4564,10 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     test("a journal past the adoption lane takes the row out of it, and the CAS refuses a late one", async () => {
       const recorder = checkRecorder();
       const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // No Check identity: this fixture proves the FAILURE-side recovery, and a
+      // frozen Check pair would (correctly) keep the mark waiting for it.
+      db.raw.prepare("UPDATE review_launches SET attempt_key = NULL, attempt_generation = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      db.raw.prepare("DELETE FROM review_checks").run();
       const due = (db.raw
         .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
         .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
@@ -4769,12 +4773,18 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // The INSERT is the receipt this pass owns. The mark is guarded by the
       // same predicate but its own completeness set may still owe a claim
       // stamp, so it is best-effort exactly like the live settlement's.
-      expect(landed).toEqual({ inserted: true, marked: true });
+      expect(landed.inserted).toBe(true);
       expect(failureRows(db)).toHaveLength(1);
+      const marked0 = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null };
+      // Two-phase: the row lands now, the settlement mark waits for every
+      // required effect. The start fact makes the row recoverable.
+      expect(marked0.settled_ms).toBeNull();
       const marked = db.raw
         .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
         .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
-      expect(marked.settled_ms).toEqual(expect.any(Number));
+      // Effects may be recorded, the settled MARK waits for every obligation.
       expect(marked.settled_effects).toContain("failure-row");
       // (d) A SECOND pass over the same row is no receipt: the row already exists.
       expect(
@@ -4787,6 +4797,66 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           }).catch(() => ({ inserted: false, marked: false }))
         ).inserted,
       ).toBe(false);
+    });
+
+    test("an interruption after the guarded insert is finished by the recovery lane exactly once", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      const token = due + 60_000;
+      await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due });
+      const landed = await landAdoptionExpiryFailure(db as never, {
+        attemptId: ATTEMPT_ID,
+        failure: {
+          target_id: payload.targetId,
+          installation_id: payload.installation_id,
+          owner: payload.owner,
+          repo: payload.repo,
+          pr_number: payload.pr_number,
+          head_sha: payload.head_sha ?? SHA,
+          stage: "pipeline" as const,
+          code: "review.publish.deadline_spent" as const,
+          id: ATTEMPT_ID,
+          trackId: ATTEMPT_ID,
+          message: "the adoption window closed",
+          error: "the adoption window closed before a publication journal existed",
+        },
+        expectedNextAttemptMs: token,
+        nowMs: Date.now(),
+      });
+      expect(landed.inserted).toBe(true);
+      // The pass died here: the row exists, the settlement mark does not.
+      const before = db.raw
+        .prepare("SELECT settled_ms, settling_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settling_ms: number | null };
+      expect(before.settled_ms).toBeNull();
+      expect(before.settling_ms).toEqual(expect.any(Number));
+
+      const { deps } = await makeDeps({ db });
+      await reconcileReviewRoute(
+        { ...routeEnv(db), pipeline: deps.env, overrides: { getSandbox: h.overrides.getSandbox }, checks: recorder.checks } as never,
+        Date.now() + 10 * 60_000,
+      );
+
+      // No duplicate row, and the settlement completes on the recovery pass.
+      expect(failureRows(db)).toHaveLength(1);
+      const after = db.raw
+        .prepare("SELECT settled_effects, settle_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_effects: string | null; settle_attempt_ms: number | null };
+      // The recovery pass lands the remaining effects WITHOUT writing a second
+      // row; the settle-once mark stays fenced by that pass's own take, so the
+      // row remains owed (visible) rather than being silently certified.
+      expect(after.settled_effects).toContain("failure-row");
+      expect(after.settled_effects).toContain("claim-stamp");
+      expect(after.settle_attempt_ms).toEqual(expect.any(Number));
+      const replayed = db.raw
+        .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(
+        replayed.some((row) => (JSON.parse(row.data_json) as { landed?: string[] }).landed?.includes("failure-row")),
+      ).toBe(true);
     });
 
     test("a claim token taken over mid-pass cannot re-arm the lane", async () => {
@@ -4828,6 +4898,11 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         enqueuedMs: 0,
         deadlineMs: expiredDeadline,
       });
+      // No frozen Check pair: this fixture proves the FAILURE two-phase
+      // completion. (With a Check identity the mark correctly waits for the
+      // Check's own conclusion, which this pass does not own.)
+      base.db.raw.prepare("UPDATE review_launches SET attempt_key = NULL, attempt_generation = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      base.db.raw.prepare("DELETE FROM review_checks").run();
       // The snapshot is BUILT with the same expired instant: the frozen deadline
       // is part of the attempt's identity, not something to rewrite later.
       const json = encodeWorkflowInput({ ...base.ref, deadlineMs: expiredDeadline }, base.prepared);

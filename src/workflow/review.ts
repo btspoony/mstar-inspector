@@ -469,9 +469,9 @@ function recordThrownFailure(
     failure: boundedFailure,
     transient: boundedTransient,
     error: {
-      name: boundRecordedText(effective instanceof Error ? effective.name : "Error"),
-      message: boundRecordedText(effective instanceof Error ? effective.message : String(effective)),
-      ...(cause === undefined ? {} : { cause: boundRecordedText(cause) }),
+      name: boundRecordedText(clean(effective instanceof Error ? effective.name : "Error")),
+      message: boundRecordedText(clean(effective instanceof Error ? effective.message : String(effective))),
+      ...(cause === undefined ? {} : { cause: boundRecordedText(clean(cause)) }),
       ...evidence,
     },
   };

@@ -751,3 +751,13 @@ when that receipt exists; a lost guard leaves the row (and its container) to its
 - Diagnostics are withheld, not guessed: until a USABLE exact credential set is loaded (the read is
   bounded at 500 ms), a failed step writes fixed fields only (`error_class` null, a fixed withheld
   detail). Producer-side exact redaction runs on the complete text before any bound.
+
+### Terminal expiry is two-phase
+
+The guarded expiry batch records `failure-row` (and its effects) while leaving `settled_ms` NULL until
+every obligation the handoff's own plan requires is proven; the existing post-insert Check/KV steps and
+the final mark complete it, and cleanup follows only the final settled proof. If the pass is interrupted
+after the insert, the row stays recoverable through ONE narrow exception to the adoption exclusion: a
+snapshot-backed row with the exact attempt-keyed `review.publish.deadline_spent` failure row, a set
+`settling_ms`, no journal and an incomplete effect set may be finished by the generic incomplete lane.
+No other snapshot-backed row is reopened.

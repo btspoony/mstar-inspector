@@ -6181,7 +6181,10 @@ async function publishPhase(
         deps.log.warn(fields, `failed-phase mark could not be persisted: ${detail}`);
         emitStoreFault(deps, attemptId, "publication_journal", "write", detail);
       }
-      await check?.terminalize(null, "pre-publication-failure");
+      if (publicationClosed) {
+        // The journal is terminal, so the conclusion carries its identity.
+        await check?.terminalize(stagedId, "pre-publication-failure");
+      }
       deps.log.warn(fields, `prepared review definitively rejected before send — recorded failed: ${err.message}`);
       emitPublicationRecorded(deps, attemptId, "overall", "rejected", err.message);
       await settleAttemptPublication(
@@ -6201,6 +6204,10 @@ async function publishPhase(
         journalFailed = false;
       }
       if (!publicationClosed || !journalFailed) return owed("publication-recovery", "recovery-held");
+      // Durable facts, not the local mark: the handoff must read settled (or the
+      // required effects be complete) before this is a conclusion.
+      const settled = await readHandoffSettledMs(deps.env.DB, attemptId);
+      if (settled === null) return owed("publication-recovery", "recovery-held");
       // The journal is terminal, but the Check may still own the conclusion.
       if (checkAttemptId !== undefined) {
         const open = await deps.env.DB
@@ -7315,7 +7322,14 @@ export async function settleAttemptFailureResult(
     // A result that owns an adoption snapshot is the scheduled adoption lane's,
     // not the generic incomplete lane's. Legacy rows (no snapshot) keep the
     // incomplete-settlement owner.
-    const read = await boundedBestEffort(readWorkflowInput(deps.env.DB, ref.attemptId), 500);
+    let read: { value: string | null } | null = null;
+    try {
+      read = await boundedBestEffort(readWorkflowInput(deps.env.DB, ref.attemptId), 500);
+    } catch {
+      // A rejected lookup is UNAVAILABLE: it must not escape the owed path and
+      // must never be reported as the generic lane's.
+      read = null;
+    }
     if (read === null) {
       // UNAVAILABLE is not "absent": nothing may claim the generic lane owns it.
       fence = { ...fence, owner: "operator" };
@@ -7843,6 +7857,10 @@ async function settleAttemptFailureCore(
       });
       durableOutcome = landed.inserted;
       failureRowInserted = landed.inserted;
+      if (!landed.inserted) {
+        // The guard lost: no failure effect, no Check conclusion, no release.
+        return { outcome: { kind: "unknown" }, errorClass: sanitizedErrorClass ?? null, failureRowInserted: false };
+      }
     } else {
       await deps.failureStore.record({
         target_id: payload.targetId,

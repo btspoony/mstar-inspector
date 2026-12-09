@@ -1397,6 +1397,26 @@ function snapshotBackedSql(alias: string): string {
 }
 
 /**
+ * The ONE deliberate terminal-expiry recovery exception: an adoption row whose
+ * guarded batch already recorded `review.publish.deadline_spent` (keyed by the
+ * attempt) but could not mark the settlement, still started (`settling_ms`), has
+ * no journal and lacks a required effect. That row is the generic lane's to
+ * FINISH — this is not adoption being reopened.
+ */
+function expiryRecoverableSql(alias: string): string {
+  return `(${alias}.workflow_input_json IS NOT NULL
+    AND ${alias}.settling_ms IS NOT NULL
+    AND ${alias}.settled_ms IS NULL
+    AND EXISTS (SELECT 1 FROM review_failures ef
+                 WHERE ef.id = ${alias}.attempt_id AND ef.error_code = 'review.publish.deadline_spent')
+    AND NOT EXISTS (SELECT 1 FROM review_publications ep
+                     WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
+                                    json_extract(ep.payload_json, '$.attemptId')) = ${alias}.attempt_id)
+    AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]'))
+                     WHERE value IN ('skip', 'publication')))`;
+}
+
+/**
  * The exact shape the adoption lane owns: a persisted result, an adoption input,
  * and NO settlement of its own in flight. A pending refusal is excluded on
  * purpose — that round refused to publish, and its own settlement (row, Check,
@@ -1440,7 +1460,7 @@ function replayEligibleSql(alias: string): string {
        WHERE l.attempt_id = ${alias}.attempt_id AND l.state NOT IN ('failed', 'persisted')
     )
     AND ${ownJournalAntiJoinSql(alias)}
-    AND ${snapshotBackedSql(alias)}`;
+    AND (${snapshotBackedSql(alias)} OR ${expiryRecoverableSql(alias)})`;
 }
 const REPLAY_ELIGIBLE_SQL = replayEligibleSql("review_attempt_handoffs");
 /**
@@ -1980,7 +2000,7 @@ export async function listIncompleteSettlements(
           )
           AND ${noLandedPublicationSql("h")}
           AND ${ownJournalAntiJoinSql("h")}
-          AND ${snapshotBackedSql("h")}
+          AND (${snapshotBackedSql("h")} OR ${expiryRecoverableSql("h")})
         ORDER BY (h.settle_attempt_ms IS NOT NULL), COALESCE(h.settle_attempt_ms, h.settling_ms), h.delivery_key
         LIMIT ?`,
     )
@@ -2767,12 +2787,24 @@ export async function landAdoptionExpiryFailure(
       input.expectedNextAttemptMs,
     ],
     plan.landed,
-    // The expiry batch owns exactly this effect; a claim stamp is the generic
-    // lane's, so it is not part of this mark's completeness set.
-    ["failure-row"],
+    plan.required,
     input.nowMs,
   );
-  const results = await db.batch([insert, mark]);
+  // The start fact is what lets the generic lane FINISH an interrupted expiry
+  // (the documented recovery exception); it is guarded by the same token.
+  const started = db
+    .prepare(
+      `UPDATE review_attempt_handoffs SET settling_ms = COALESCE(settling_ms, ?)
+        WHERE attempt_id = ? AND ${adoptionExpiryGuardSql("review_attempt_handoffs", "?", "?")}`,
+    )
+    .bind(
+      input.nowMs,
+      input.attemptId,
+      input.attemptId,
+      input.expectedNextAttemptMs,
+      input.expectedNextAttemptMs,
+    );
+  const results = await db.batch([insert, mark, started]);
   return {
     inserted: (results[0]?.meta.changes ?? 0) === 1,
     marked: (results[1]?.meta.changes ?? 0) === 1,

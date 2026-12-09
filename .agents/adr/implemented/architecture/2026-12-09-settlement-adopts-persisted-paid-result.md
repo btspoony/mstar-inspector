@@ -85,3 +85,11 @@ is validated against the authoritative handoff (including `reviewedHeadSha` when
 head), and cleanup identity comes from that row, never from snapshot nesting. Diagnostics withhold all
 derived text until a usable exact set is loaded, and the producer applies exact redaction before any
 bound.
+
+## Addendum 6 — two-phase expiry and its recovery exception
+
+The expiry batch is two-phase: it records the failure and its effects, and leaves `settled_ms` unset
+until the handoff's required obligations are proven by the existing Check/KV/final-mark steps. Cleanup
+follows the final settled proof. An interruption between the insert and that proof is recoverable by the
+generic lane ONLY for the exact attempt-keyed `review.publish.deadline_spent` row with a set
+`settling_ms`, no journal and an incomplete effect set; adoption itself is not reopened.
