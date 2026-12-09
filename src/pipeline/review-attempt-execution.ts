@@ -76,6 +76,7 @@ import {
   recordRecheckDuty,
   readAttemptHandoff,
   acquireAdoptionFence,
+  landAdoptionExpiryFailure,
   readWorkflowInput,
   releaseAdoptionFence,
   recordSuccessorIntent,
@@ -2011,6 +2012,8 @@ async function publishDegradedPublication(input: {
   redactedError: string;
   redactedStdout: string;
   notAfterMs: number;
+  /** This host's adoption token: the live attempt id + its frozen deadline. */
+  adoptionToken: { owner: string; untilMs: number | null };
 }): Promise<DegradedPublicationOutcome> {
   const { commenter } = input;
   const target = {
@@ -2069,7 +2072,12 @@ async function publishDegradedPublication(input: {
         };
       }
     }
-    const staged = await stagePublication(input.db, { id: publicationId, payload, nowMs: Date.now() });
+    const staged = await stagePublication(input.db, {
+      id: publicationId,
+      payload,
+      nowMs: Date.now(),
+      adoptionToken: input.adoptionToken,
+    });
     if (staged === null) {
       // Another owner (the settlement lane) has this attempt. That is NOT a
       // failed publication: this caller must write no Check conclusion, no
@@ -5258,7 +5266,7 @@ export async function collectAttempt(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
-  options: { liveOwnership?: boolean } = {},
+  options: { liveOwnership?: boolean; adoptionToken?: { owner: string; untilMs: number | null } } = {},
 ): Promise<CollectStep> {
   const progress = beginProgress();
   try {
@@ -5391,7 +5399,7 @@ async function collectPhase(
   ref: AttemptRef,
   prepared: PreparedAttempt,
   progress: ReviewAttemptProgress,
-  options: { liveOwnership?: boolean } = {},
+  options: { liveOwnership?: boolean; adoptionToken?: { owner: string; untilMs: number | null } } = {},
 ): Promise<CollectStep> {
   const { payload, attemptId, level, roundStartedAt } = ref;
   // One host enters collection for one attempt. A scheduled adoption host that
@@ -5609,6 +5617,7 @@ async function collectPhase(
     const degradedCheckAttemptId = check?.handle?.attemptId ?? (await ownedCheckAttemptId(deps, ref.attemptId));
     const degradedOutcome = await publishDegradedPublication({
       db: deps.env.DB,
+      adoptionToken: options.adoptionToken ?? { owner: attemptId, untilMs: ref.deadlineMs },
       commenter,
       scope: lifecycleScope,
       headSha,
@@ -5885,7 +5894,16 @@ async function collectPhase(
     admittedAttemptId: ref.attemptId,
     seatCoverage,
   };
-  const staged = await stagePublication(deps.env.DB, { id: publicationId, payload: payloadDoc, nowMs: Date.now() });
+  const staged = await stagePublication(deps.env.DB, {
+    id: publicationId,
+    payload: payloadDoc,
+    nowMs: Date.now(),
+    // The token from the caller: the live host (its attempt id + frozen
+    // deadline, which is also what it acquired) or the scheduled host (its
+    // claimed due instant). Omitting it means the LIVE identity, because this
+    // phase is only reached by a live workflow or an adoption holder.
+    adoptionToken: options.adoptionToken ?? { owner: attemptId, untilMs: ref.deadlineMs },
+  });
   if (staged === null) {
     // The settlement lane already owns this attempt (its window closed and its
     // guarded promotion started). Staging now would mint a journal the lane's
@@ -6835,7 +6853,7 @@ async function adoptPersistedResult(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
-  options: { liveOwnership?: boolean } = {},
+  options: { liveOwnership?: boolean; adoptionToken?: { owner: string; untilMs: number | null } } = {},
 ): Promise<AdoptionStep> {
   const fields = attemptFields(ref.payload, ref.level, ref.attemptId, prepared.headSha);
   // Diagnostics are a durable surface too: exact secrets first, then shapes,
@@ -7123,9 +7141,13 @@ export async function adoptStoredResult(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
+  options: { adoptionToken?: { owner: string; untilMs: number | null } } = {},
 ): Promise<SettlementConclusion> {
   // The scheduled lane CLAIMED the fence for this due instant: it is the holder.
-  const adopted = await adoptPersistedResult(deps, ref, prepared, { liveOwnership: false });
+  const adopted = await adoptPersistedResult(deps, ref, prepared, {
+    liveOwnership: false,
+    ...(options.adoptionToken === undefined ? {} : { adoptionToken: options.adoptionToken }),
+  });
   if (adopted.outcome !== null) {
     return {
       outcome: adopted.outcome,
@@ -7172,6 +7194,8 @@ export type SettlementConclusion = {
   discharge: PublishDischarge;
   /** Adoption stopped on a transient pre-journal fault: one bounded retry is owed. */
   adoptionRetryable: boolean;
+  /** THIS settlement pass inserted the failure row (never "a row exists"). */
+  failureRowInserted?: boolean;
 };
 
 export async function settleAttemptFailure(
@@ -7194,7 +7218,15 @@ export async function settleAttemptFailureResult(
   ref: AttemptRef,
   failure: PhaseFailure,
   prepared: PreparedAttempt | null,
-  options: { adoptPersisted?: boolean } = {},
+  options: {
+    adoptPersisted?: boolean;
+    /**
+     * The scheduled expiry path: the failure row + mark go through ONE guarded
+     * batch that re-proves the adoption shape (and THIS host's claim token) at
+     * write time. Normal settlement never passes this.
+     */
+    expiry?: { expectedNextAttemptMs: number };
+  } = {},
 ): Promise<SettlementConclusion> {
   // The launch row is read BEFORE any failure classification: a `persisted` row
   // means the paid result is durable, so the failure settles into collecting
@@ -7256,7 +7288,7 @@ export async function settleAttemptFailureResult(
     }
     if (adopted.failure !== null) failure = adopted.failure;
     if (!adopted.discharge.discharged) {
-      const settled = await settleAttemptFailureCore(deps, ref, failure, prepared, launch, launchJudgement);
+      const settled = await settleAttemptFailureCore(deps, ref, failure, prepared, launch, launchJudgement, options.expiry);
       return {
         outcome: settled.outcome,
         adopted: false,
@@ -7267,7 +7299,7 @@ export async function settleAttemptFailureResult(
       };
     }
   }
-  const settled = await settleAttemptFailureCore(deps, ref, failure, prepared, launch, launchJudgement);
+  const settled = await settleAttemptFailureCore(deps, ref, failure, prepared, launch, launchJudgement, options.expiry);
   return {
     outcome: settled.outcome,
     adopted: false,
@@ -7275,6 +7307,7 @@ export async function settleAttemptFailureResult(
     errorClass: settled.errorClass,
     discharge: { discharged: true },
     adoptionRetryable: retryable,
+    failureRowInserted: settled.failureRowInserted,
   };
 }
 
@@ -7285,7 +7318,8 @@ async function settleAttemptFailureCore(
   prepared: PreparedAttempt | null,
   launch: ReviewLaunchState | null,
   launchJudgement: LaunchVerdict,
-): Promise<{ outcome: ProcessOutcome; errorClass: string | null }> {
+  expiry?: { expectedNextAttemptMs: number },
+): Promise<{ outcome: ProcessOutcome; errorClass: string | null; failureRowInserted?: boolean }> {
   const { payload, level, attemptId, githubAppId } = ref;
   const code = failureCodeOf(failure);
   const summary = FAILURE_SUMMARIES[code];
@@ -7484,6 +7518,7 @@ async function settleAttemptFailureCore(
     return done({ kind: "unknown" });
   }
   let durableOutcome = false;
+  let failureRowInserted: boolean | undefined;
   /**
    * Give this invocation the Check authority its conclusion needs. A claim made
    * inside the attempt's frozen deadline holds a lease capped AT that instant,
@@ -7702,21 +7737,47 @@ async function settleAttemptFailureCore(
   const redactedDetail =
     failure.rateLimited === "secondary" ? `${GITHUB_RATE_LIMIT_PREFIX}${detail}` : detail;
   try {
-    await deps.failureStore.record({
-      target_id: payload.targetId,
-      installation_id: payload.installation_id,
-      owner: payload.owner,
-      repo: payload.repo,
-      pr_number: payload.pr_number,
-      head_sha: fields?.head_sha ?? payload.head_sha ?? "",
-      stage: failure.stage,
-      code,
-      id: attemptId,
-      trackId: attemptId,
-      message: summary,
-      error: redactedDetail,
-    });
-    durableOutcome = true;
+    if (expiry !== undefined) {
+      // The scheduled expiry path: the row and the mark land only if the
+      // adoption shape AND this host's claim token still hold at INSERT time.
+      const landed = await landAdoptionExpiryFailure(deps.env.DB, {
+        attemptId,
+        nowMs: Date.now(),
+        expectedNextAttemptMs: expiry.expectedNextAttemptMs,
+        failure: {
+          target_id: payload.targetId,
+          installation_id: payload.installation_id,
+          owner: payload.owner,
+          repo: payload.repo,
+          pr_number: payload.pr_number,
+          head_sha: fields?.head_sha ?? payload.head_sha ?? "",
+          stage: failure.stage,
+          code,
+          id: attemptId,
+          trackId: attemptId,
+          message: summary,
+          error: redactedDetail,
+        },
+      });
+      durableOutcome = landed.inserted;
+      failureRowInserted = landed.inserted;
+    } else {
+      await deps.failureStore.record({
+        target_id: payload.targetId,
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        head_sha: fields?.head_sha ?? payload.head_sha ?? "",
+        stage: failure.stage,
+        code,
+        id: attemptId,
+        trackId: attemptId,
+        message: summary,
+        error: redactedDetail,
+      });
+      durableOutcome = true;
+    }
   } catch (recordErr) {
     const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
     deps.log.warn(
@@ -7795,7 +7856,7 @@ async function settleAttemptFailureCore(
   if (durableOutcome) effects.push("failure-row");
   if (claimStampLanded) effects.push("claim-stamp");
   await markSettled(effects);
-  return done({ kind: "ok" });
+  return { outcome: { kind: "ok" }, errorClass: sanitizedErrorClass ?? null, failureRowInserted };
 }
 /**
  * Phase 5 — cleanup. Destroy only the proven container, once its result or a

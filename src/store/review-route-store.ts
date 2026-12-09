@@ -10,7 +10,7 @@ import { REVIEW_ATTEMPT_CAP_MAX_MS } from "../dashboard/runtime-config-store";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import { FAILURE_SUMMARIES, isFailureCode, type FailureCode } from "../contracts/failure-codes";
 import { ATTRIBUTION_EXCLUDED_STAGES, sqlStageList } from "../contracts/failure-stages";
-import { assertFailureStage, type ReviewFailureInput } from "./failure-store";
+import { assertFailureStage, settlementFailureRowStatement, type ReviewFailureInput } from "./failure-store";
 import type { BudgetExhaustedOutcome, LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { D1Like, D1StatementLike } from "./types";
 
@@ -2618,17 +2618,25 @@ export async function claimAdoption(
 /** Re-arm the lane after a fault that leaves the result adoptable. */
 export async function advanceAdoption(
   db: D1Like,
-  input: { attemptId: string; dueMs: number; nowMs: number },
+  input: { attemptId: string; dueMs: number; expectedNextAttemptMs: number; nowMs: number },
 ): Promise<boolean> {
   const written = await db
     .prepare(
       `UPDATE review_attempt_handoffs SET adoption_next_attempt_ms = ?, updated_ms = ?
-        WHERE attempt_id = ? AND adoption_next_attempt_ms IS NOT NULL
+        WHERE attempt_id = ? AND adoption_next_attempt_ms = ?
+          AND json_extract(adoption_fence, '$.owner') = 'adoption'
+          AND json_extract(adoption_fence, '$.until') = ?
           AND settled_ms IS NULL AND settlement_dead_letter IS NULL
           AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(review_attempt_handoffs.settled_effects, '[]'))
                            WHERE value IN ('skip', 'publication'))`,
     )
-    .bind(input.dueMs, input.nowMs, input.attemptId)
+    .bind(
+      input.dueMs,
+      input.nowMs,
+      input.attemptId,
+      input.expectedNextAttemptMs,
+      input.expectedNextAttemptMs,
+    )
     .run();
   return written.meta.changes === 1;
 }
@@ -2698,4 +2706,65 @@ export async function releaseAdoptionFence(
     .bind(input.nowMs, input.attemptId, input.owner)
     .run();
   return written.meta.changes === 1;
+}
+
+/**
+ * The adoption-expiry WRITE guard: every fact the precheck read is re-proved
+ * inside the INSERT. Losing it means another host now owns the row (a journal
+ * appeared, a settlement effect landed, the fence moved), so the failure row
+ * must not be written.
+ */
+function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: string): string {
+  return `${h}.attempt_id = ${attemptBind}
+    AND ${h}.workflow_input_json IS NOT NULL
+    AND ${h}.adoption_next_attempt_ms = ${tokenBind}
+    AND json_extract(${h}.adoption_fence, '$.owner') = 'adoption'
+    AND json_extract(${h}.adoption_fence, '$.until') = ${tokenBind}
+    AND ${h}.settled_ms IS NULL AND ${h}.settlement_dead_letter IS NULL
+    AND EXISTS (SELECT 1 FROM review_launches el
+                 WHERE el.attempt_id = ${h}.attempt_id AND el.state = 'persisted')
+    AND NOT EXISTS (SELECT 1 FROM review_publications ep
+                     WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
+                                    json_extract(ep.payload_json, '$.attemptId')) = ${h}.attempt_id)
+    AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${h}.settled_effects, '[]'))
+                     WHERE value IN ('skip', 'publication'))`;
+}
+
+/**
+ * The expired adoption's ONE guarded batch: the failure row and the settle-once
+ * mark, both re-proving the adoption shape at write time. `inserted` is the
+ * receipt THIS pass created the row (`meta.changes === 1`); a pre-existing row
+ * or an ON CONFLICT no-op is not proof that this pass landed anything.
+ */
+export async function landAdoptionExpiryFailure(
+  db: D1Like,
+  input: {
+    attemptId: string;
+    failure: ReviewFailureInput;
+    /** The exact due instant THIS host claimed: the claim's identity. */
+    expectedNextAttemptMs: number;
+    nowMs: number;
+  },
+): Promise<{ inserted: boolean; marked: boolean }> {
+  const plan = await settlementPlan(db, { attemptId: input.attemptId, landed: ["failure-row"] });
+  if (plan === null) return { inserted: false, marked: false };
+  const guard = `EXISTS (SELECT 1 FROM review_attempt_handoffs h
+      WHERE ${adoptionExpiryGuardSql("h", "?", "?")})`;
+  const insert = settlementFailureRowStatement(db, input.failure, input.attemptId, {
+    guard,
+    binds: [input.attemptId, input.expectedNextAttemptMs],
+  });
+  const mark = settlementStatement(
+    db,
+    `attempt_id = ? AND ${adoptionExpiryGuardSql("review_attempt_handoffs", "?", "?")}`,
+    [input.attemptId, String(input.expectedNextAttemptMs)],
+    plan.landed,
+    plan.required,
+    input.nowMs,
+  );
+  const results = await db.batch([insert, mark]);
+  return {
+    inserted: (results[0]?.meta.changes ?? 0) === 1,
+    marked: (results[1]?.meta.changes ?? 0) === 1,
+  };
 }

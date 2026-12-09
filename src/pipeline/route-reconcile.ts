@@ -783,11 +783,14 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
     const dueMs = handoff.adoptionNextAttemptMs;
     const snapshotJson = handoff.adoption?.json ?? null;
     if (dueMs === null || snapshotJson === null) continue;
+    // The claim's own due instant IS this host's identity for the whole pass:
+    // staging, re-arming and the terminal write all carry it.
+    const claimToken = nowMs + ADOPTION_RETRY_MS;
     try {
       const claimed = await claimAdoption(env.DB, {
         attemptId: handoff.attemptId,
         dueMs,
-        nextAttemptMs: nowMs + ADOPTION_RETRY_MS,
+        nextAttemptMs: claimToken,
         nowMs,
       });
       // A CAS loser does no adoption work: the winner owns this due instant.
@@ -820,7 +823,12 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       if (env.checks !== undefined) deps.checks = env.checks;
       const ref: AttemptRef = { ...snapshot.ref, attemptId: handoff.attemptId };
       if ((await hydrateAttemptHost(handoff.payload, deps)) === "paused") {
-        await advanceAdoption(env.DB, { attemptId: handoff.attemptId, dueMs: nowMs + ADOPTION_RETRY_MS, nowMs });
+        await advanceAdoption(env.DB, {
+          attemptId: handoff.attemptId,
+          dueMs: nowMs + ADOPTION_RETRY_MS,
+          expectedNextAttemptMs: claimToken,
+          nowMs,
+        });
         continue;
       }
       if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
@@ -851,20 +859,26 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
           code: "review.publish.deadline_spent" as const,
           sendAttemptPublicationId: null,
         };
-        try {
-          await settleAttemptFailureResult(deps, ref, failure, snapshot.prepared, { adoptPersisted: false });
-        } finally {
-          await cleanupAttempt(deps, ref);
-        }
-        const failureLanded = await attemptHasFailureRow(env, handoff.attemptId);
+        const expired = await settleAttemptFailureResult(deps, ref, failure, snapshot.prepared, {
+          adoptPersisted: false,
+          expiry: { expectedNextAttemptMs: claimToken },
+        });
+        // Cleanup is the OWNER's: it runs only when this pass's guarded batch
+        // proved the terminal failure. A lost guard leaves the row to whoever
+        // owns it now.
+        if (expired.failureRowInserted === true) await cleanupAttempt(deps, ref);
+        // Only THIS pass's own insert is a receipt: a pre-existing row or an
+        // ON CONFLICT no-op proves nothing.
         emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
           lane: "adoption",
-          landed: failureLanded ? ["failure-row"] : [],
-          reason: "adoption-window-closed",
+          landed: expired.failureRowInserted === true ? ["failure-row"] : [],
+          reason: expired.failureRowInserted === true ? "adoption-window-closed" : "adoption-window-lost",
         });
         continue;
       }
-      const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared);
+      const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
+        adoptionToken: { owner: "adoption", untilMs: claimToken },
+      });
       // Effects are only what a DURABLE receipt proves: an `ok`/unknown without
       // a confirmed journal staged nothing this pass, so it lands no effect.
       const journalPhase = await attemptPublicationPhase(env, handoff.attemptId);
@@ -876,16 +890,24 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       });
       if (conclusion.outcome.kind === "unknown") {
         // Still adoptable: keep it owed, under its own due time.
-        await advanceAdoption(env.DB, { attemptId: handoff.attemptId, dueMs: nowMs + ADOPTION_RETRY_MS, nowMs });
+        await advanceAdoption(env.DB, {
+          attemptId: handoff.attemptId,
+          dueMs: nowMs + ADOPTION_RETRY_MS,
+          expectedNextAttemptMs: claimToken,
+          nowMs,
+        });
         continue;
       }
       await cleanupAttempt(deps, ref);
     } catch {
       // A transient fault is never a terminal decision: the result stays
       // adoptable and the next pass retries it.
-      await advanceAdoption(env.DB, { attemptId: handoff.attemptId, dueMs: nowMs + ADOPTION_RETRY_MS, nowMs }).catch(
-        () => undefined,
-      );
+      await advanceAdoption(env.DB, {
+        attemptId: handoff.attemptId,
+        dueMs: nowMs + ADOPTION_RETRY_MS,
+        expectedNextAttemptMs: claimToken,
+        nowMs,
+      }).catch(() => undefined);
     }
   }
 }

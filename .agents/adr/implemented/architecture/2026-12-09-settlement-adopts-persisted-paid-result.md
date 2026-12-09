@@ -67,3 +67,11 @@ A journal phase is not a success by itself: `applied` is owed to the Check recon
 discharge is durable, and `failed` is owed to the publication lane until its terminal mark and
 settlement are. Route events emit effects only from durable receipts (a `confirmed`/`applied` journal,
 a recorded failure row), never from a delivery acknowledgement.
+
+## Addendum 4 — claim tokens, guarded expiry and exact receipts
+
+The scheduled claim's due instant is its token: staging, re-arming and the terminal expiry write all
+carry it, and each of those writes re-checks it in SQL. A replaced host therefore cannot stage, re-arm
+or write a failure. The expiry failure row and its settlement mark land in one guarded batch whose
+insert receipt (`meta.changes === 1`) is the only proof that this pass recorded the failure; cleanup and
+any `failure-row` effect follow that receipt alone.

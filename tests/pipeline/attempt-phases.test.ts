@@ -4614,7 +4614,12 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
       ).toBe(false);
       expect(
-        await advanceAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due + 60_000, nowMs: due }),
+        await advanceAdoption(db as never, {
+          attemptId: ATTEMPT_ID,
+          dueMs: due + 60_000,
+          expectedNextAttemptMs: due + 60_000,
+          nowMs: due,
+        }),
       ).toBe(false);
       db.raw.prepare("UPDATE review_attempt_handoffs SET settled_effects = '[]' WHERE attempt_id = ?").run(ATTEMPT_ID);
       // With the journal back under the lane, the same CAS succeeds.

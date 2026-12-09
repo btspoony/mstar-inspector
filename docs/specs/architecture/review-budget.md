@@ -721,3 +721,16 @@ that appeared since the CAS keeps its own recovery and receives no failure effec
 
 Effects are emitted from durable receipts only: the route reports `publication` when the attempt's
 journal is `confirmed`/`applied`, and `failure-row` only when the settlement's record exists.
+
+### Claim tokens and the expiry write guard
+
+The adoption claim's due instant IS its identity: `claimAdoption` writes
+`adoption_next_attempt_ms = T` and `adoption_fence = {owner:'adoption', until:T}`, and every later write
+of that pass carries `T` as its token. `stagePublication` refuses an INSERT when a PRESENT fence's
+owner/until differs from the caller's token (a replaced host cannot stage after a takeover); an absent
+fence keeps the legacy behavior. `advanceAdoption` requires the same token before re-arming, and the
+expiry failure row plus its settle-once mark land in ONE guarded D1 batch whose predicate re-proves
+the snapshot, the persisted launch, the absence of any same-attempt journal, the absence of a
+`skip`/`publication` effect AND the exact claim token. The batch's `meta.changes === 1` is the only
+`failure-row` receipt: a pre-existing row or an ON CONFLICT no-op proves nothing. Cleanup runs only
+when that receipt exists; a lost guard leaves the row (and its container) to its actual owner.

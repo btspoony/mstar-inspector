@@ -309,7 +309,17 @@ export async function countRecheckableFindings(db: D1Like, scope: Scope): Promis
  */
 export async function stagePublication(
   db: D1Like,
-  input: { id: string; payload: PublicationPayload; nowMs: number },
+  input: {
+    id: string;
+    payload: PublicationPayload;
+    nowMs: number;
+    /**
+     * The exact adoption token this host holds. A PRESENT fence whose owner or
+     * until differs belongs to a replacement host, so this INSERT is refused.
+     * An absent fence is the legacy/no-route case and stages as before.
+     */
+    adoptionToken?: { owner: string; untilMs: number | null };
+  },
 ): Promise<PublicationRow | null> {
   const payloadJson = JSON.stringify(input.payload);
   const bytes = new TextEncoder().encode(payloadJson).length;
@@ -337,12 +347,28 @@ export async function stagePublication(
                OR h.settlement_dead_letter IS NOT NULL
              )
         )
+        -- One host stages: a PRESENT fence whose token is not the caller's
+        -- refuses this INSERT, so a replaced host cannot stage after a
+        -- takeover. An absent fence keeps the legacy behavior.
+        AND NOT EXISTS (
+          SELECT 1 FROM review_attempt_handoffs h2
+           WHERE h2.attempt_id = ?12
+             AND h2.adoption_fence IS NOT NULL
+             AND (
+               json_extract(h2.adoption_fence, '$.owner') <> ?14
+               OR COALESCE(json_extract(h2.adoption_fence, '$.until'), 0) <> COALESCE(?15, 0)
+             )
+        )
        ON CONFLICT DO NOTHING`,
     )
     .bind(
       input.id, scope.appId, scope.installationId, scope.owner, scope.repo,
       scope.prNumber, input.payload.headSha, input.payload.kind,
-      payloadJson, input.nowMs, input.nowMs, attemptId,
+      payloadJson, input.nowMs, input.nowMs, attemptId, input.nowMs,
+      // Omitted means "refuse any present fence": a scheduled host must never
+      // be treated as the live attempt by default.
+      input.adoptionToken?.owner ?? "",
+      input.adoptionToken?.untilMs ?? null,
     )
     .run();
 
