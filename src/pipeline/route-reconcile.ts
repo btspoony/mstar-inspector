@@ -500,8 +500,9 @@ async function ensureRecheckAccounting(
   nowMs: number,
   replayEligible: boolean,
 ): Promise<(() => Promise<void>) | null> {
-  if (!(await readRefusalPending(env.DB, handoff.attemptId))) return null;
+  const refusalPending = await readRefusalPending(env.DB, handoff.attemptId);
   let duty = await readRecheckDuty(env.DB, handoff.attemptId);
+  if (duty === null && !refusalPending) return null;
   const owed: D1StatementLike[] = [];
   if (duty === null) {
     // The marker is all that survived: register the duty FIRST (so the row and
@@ -824,6 +825,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         dueMs,
         nextAttemptMs: claimToken,
         nowMs,
+        headSha: await settledHeadSha(env, handoff),
       });
       // A CAS loser does no adoption work: the winner owns this due instant.
       if (!claimed) continue;

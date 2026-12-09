@@ -4575,8 +4575,8 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     test("the adoption CAS admits one host per due instant", async () => {
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, 1_000);
-      expect(await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: 2_000, nowMs: 1_000 })).toBe(true);
-      expect(await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: 3_000, nowMs: 1_000 })).toBe(false);
+      expect(await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: 2_000, nowMs: 1_000 })).toBe(true);
+      expect(await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: 3_000, nowMs: 1_000 })).toBe(false);
     });
 
     test("a journal past the adoption lane takes the row out of it, and the CAS refuses a late one", async () => {
@@ -4621,7 +4621,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       }
       // (b) a journal that MOVES after selection refuses the CAS at write time.
       expect(
-        await claimAdoption(db as never, {
+        await claimAdoption(db as never, { headSha: SHA,
           attemptId: ATTEMPT_ID,
           dueMs: due,
           nextAttemptMs: due + 60_000,
@@ -4635,7 +4635,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         .prepare("UPDATE review_attempt_handoffs SET settled_effects = '[\"publication\"]' WHERE attempt_id = ?")
         .run(ATTEMPT_ID);
       expect(
-        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
       ).toBe(false);
       expect(
         await advanceAdoption(db as never, {
@@ -4649,7 +4649,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // With the journal back under the lane, the same CAS succeeds.
       db.raw.prepare("UPDATE review_publications SET phase = 'prepared' WHERE id = 'pub-adoption'").run();
       expect(
-        await claimAdoption(db as never, {
+        await claimAdoption(db as never, { headSha: SHA,
           attemptId: ATTEMPT_ID,
           dueMs: due,
           nextAttemptMs: due + 60_000,
@@ -4676,7 +4676,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
         .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
       expect(
-        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
       ).toBe(false);
       // A release from ANOTHER owner never clears it.
       expect(await releaseAdoptionFence(db as never, { attemptId: ATTEMPT_ID, owner: "adoption", nowMs: Date.now() })).toBe(false);
@@ -4691,7 +4691,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         .run(JSON.stringify({ owner: ATTEMPT_ID, until: Date.now() - 1 }), ATTEMPT_ID);
       expect(await listAdoptionSettlements(db as never, { dueBeforeMs: Date.now() + 60_000, limit: 10 })).toHaveLength(1);
       expect(
-        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: Date.now() }),
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: Date.now() }),
       ).toBe(true);
       // The claim took the fence for the scheduled owner.
       expect(
@@ -4790,7 +4790,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // The scheduler claims first: its due instant becomes the batch's token.
       const token = due + 60_000;
       expect(
-        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due }),
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due }),
       ).toBe(true);
       const expiryFailure = {
         target_id: payload.targetId,
@@ -4888,7 +4888,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
         .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
       const token = due + 60_000;
-      await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due });
+      await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due });
       const landed = await landAdoptionExpiryFailure(db as never, {
         attemptId: ATTEMPT_ID,
         failure: {
@@ -4946,11 +4946,11 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       const { db } = await adoptableAttempt(recorder, 1_000);
       const claimedToken = 1_000 + 60_000;
       expect(
-        await claimAdoption(db as never, { attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: claimedToken, nowMs: 1_000 }),
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: claimedToken, nowMs: 1_000 }),
       ).toBe(true);
       // A replacement host claims a later instant: the first host's token dies.
       expect(
-        await claimAdoption(db as never, {
+        await claimAdoption(db as never, { headSha: SHA,
           attemptId: ATTEMPT_ID,
           dueMs: claimedToken,
           nextAttemptMs: claimedToken + 60_000,

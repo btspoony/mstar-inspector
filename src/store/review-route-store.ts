@@ -2745,6 +2745,30 @@ function adoptionJournalBlockedSql(alias: string): string {
     )`;
 }
 
+function frozenHeadSql(alias: string): string {
+  return `COALESCE(json_extract(${alias}.payload_json, '$.reviewedHeadSha'),
+                   NULLIF(json_extract(${alias}.payload_json, '$.head_sha'), ''),
+                   (SELECT c.head_sha FROM review_launches l
+                      JOIN review_checks c ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
+                     WHERE l.attempt_id = ${alias}.attempt_id))`;
+}
+
+function foreignJournalBlocksSql(alias: string, headSql: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM review_publications unknown_fp
+     WHERE unknown_fp.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+       AND unknown_fp.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+       AND unknown_fp.owner = json_extract(${alias}.payload_json, '$.owner')
+       AND unknown_fp.repo = json_extract(${alias}.payload_json, '$.repo')
+       AND unknown_fp.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+       AND unknown_fp.head_sha = ${headSql}
+       AND unknown_fp.kind IN ('review', 'degraded')
+       AND unknown_fp.phase NOT IN ('failed', 'superseded')
+       AND COALESCE(json_extract(unknown_fp.payload_json, '$.admittedAttemptId'),
+                    json_extract(unknown_fp.payload_json, '$.attemptId')) <> ${alias}.attempt_id
+  )`;
+}
+
 function adoptionExpirySql(alias: string, nowBind: string): string {
   return `(${alias}.workflow_input_json IS NOT NULL
     AND EXISTS (SELECT 1 FROM review_launches el
@@ -2755,18 +2779,7 @@ function adoptionExpirySql(alias: string, nowBind: string): string {
          OR EXISTS (SELECT 1 FROM review_publications fp
                      WHERE fp.id = ${alias}.foreign_publication_id
                        AND fp.phase IN ('failed', 'superseded')))
-    AND NOT EXISTS (
-      SELECT 1 FROM review_publications unknown_fp
-       WHERE unknown_fp.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
-         AND unknown_fp.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
-         AND unknown_fp.owner = json_extract(${alias}.payload_json, '$.owner')
-         AND unknown_fp.repo = json_extract(${alias}.payload_json, '$.repo')
-         AND unknown_fp.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
-         AND unknown_fp.kind IN ('review', 'degraded')
-         AND unknown_fp.phase NOT IN ('failed', 'superseded')
-         AND COALESCE(json_extract(unknown_fp.payload_json, '$.admittedAttemptId'),
-                      json_extract(unknown_fp.payload_json, '$.attemptId')) <> ${alias}.attempt_id
-    )
+    AND ${foreignJournalBlocksSql(alias, frozenHeadSql(alias))}
     AND NOT EXISTS (
       SELECT 1 FROM review_publications ep
        WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
@@ -2812,7 +2825,8 @@ export async function listAdoptionSettlements(
           AND h.workflow_input_json IS NOT NULL
           AND h.adoption_next_attempt_ms IS NOT NULL
           AND h.adoption_next_attempt_ms <= ?1
-          AND ((${adoptionOwnedSql("h")})
+          AND ((${adoptionOwnedSql("h")}
+                AND ${foreignJournalBlocksSql("h", frozenHeadSql("h"))})
                OR ${failedJournalFinalizationSql("h")}
                OR ${adoptionExpirySql("h", "?1")})
           AND (NOT EXISTS (SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
@@ -2836,7 +2850,7 @@ export async function listAdoptionSettlements(
  */
 export async function claimAdoption(
   db: D1Like,
-  input: { attemptId: string; dueMs: number; nextAttemptMs: number; nowMs: number },
+  input: { attemptId: string; dueMs: number; nextAttemptMs: number; nowMs: number; headSha: string },
 ): Promise<boolean> {
   const written = await db
     .prepare(
@@ -2844,7 +2858,8 @@ export async function claimAdoption(
           SET adoption_next_attempt_ms = ?, adoption_fence = ?, updated_ms = ?
         WHERE attempt_id = ? AND adoption_next_attempt_ms = ?
           AND settled_ms IS NULL AND settlement_dead_letter IS NULL
-          AND ((${adoptionOwnedSql("review_attempt_handoffs")})
+          AND ((${adoptionOwnedSql("review_attempt_handoffs")}
+                AND ${foreignJournalBlocksSql("review_attempt_handoffs", "?7")})
                OR ${failedJournalFinalizationSql("review_attempt_handoffs")}
                OR ${adoptionExpirySql("review_attempt_handoffs", "?6")})
           AND ${adoptionJournalBlockedSql("review_attempt_handoffs")}
@@ -2860,6 +2875,7 @@ export async function claimAdoption(
       input.attemptId,
       input.dueMs,
       input.nowMs,
+      input.headSha,
     )
     .run();
   return written.meta.changes === 1;
@@ -2982,16 +2998,7 @@ function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: strin
     AND NOT EXISTS (SELECT 1 FROM review_refusal_pending egp WHERE egp.attempt_id = ${h}.attempt_id)
     AND EXISTS (SELECT 1 FROM review_launches el
                  WHERE el.attempt_id = ${h}.attempt_id AND el.state = 'persisted')
-    AND NOT EXISTS (SELECT 1 FROM review_publications unknown_fp
-                     WHERE unknown_fp.app_id = json_extract(${h}.payload_json, '$.botRef.appId')
-                       AND unknown_fp.installation_id = json_extract(${h}.payload_json, '$.installation_id')
-                       AND unknown_fp.owner = json_extract(${h}.payload_json, '$.owner')
-                       AND unknown_fp.repo = json_extract(${h}.payload_json, '$.repo')
-                       AND unknown_fp.pr_number = json_extract(${h}.payload_json, '$.pr_number')
-                       AND unknown_fp.kind IN ('review', 'degraded')
-                       AND unknown_fp.phase NOT IN ('failed', 'superseded')
-                       AND COALESCE(json_extract(unknown_fp.payload_json, '$.admittedAttemptId'),
-                                    json_extract(unknown_fp.payload_json, '$.attemptId')) <> ${h}.attempt_id)
+    AND ${foreignJournalBlocksSql(h, frozenHeadSql(h))}
     AND NOT EXISTS (SELECT 1 FROM review_publications ep
                      WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
                                     json_extract(ep.payload_json, '$.attemptId')) = ${h}.attempt_id)
