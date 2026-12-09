@@ -15,6 +15,43 @@ import {
 import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
 import { installDom, withMarkup } from "./dom";
 
+/**
+ * The AccName subset the bot options use: explicit aria-labelledby, then
+ * aria-label, then descendant text with aria-hidden subtrees skipped. It is
+ * intentionally not a general implementation.
+ */
+function descendantText(node: Node): string {
+  let text = "";
+  for (const child of Array.from(node.childNodes)) {
+    if (child.nodeType === 3) {
+      text += child.textContent ?? "";
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const element = child as Element;
+    if (element.getAttribute("aria-hidden") === "true") continue;
+    text += descendantText(element);
+  }
+  return text;
+}
+
+function accessibleName(element: HTMLElement): string {
+  const labelledBy = element.getAttribute("aria-labelledby");
+  if (labelledBy !== null && labelledBy.trim() !== "") {
+    const document = element.ownerDocument;
+    return labelledBy
+      .trim()
+      .split(/\s+/)
+      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  const label = element.getAttribute("aria-label");
+  if (label !== null) return label.replace(/\s+/g, " ").trim();
+  return descendantText(element).replace(/\s+/g, " ").trim();
+}
+
 const WORKSPACE_ID = "ws_0123456789abcdefghijkl";
 
 const IDENTITY_APP = {
@@ -1160,19 +1197,19 @@ describe("the installed chain's write path", () => {
     await surface.openAdd();
     const mounted = surface.option("bot-a")!;
     expect(mounted.hasAttribute("disabled")).toBe(true);
-    // No aria-label override: the accessible name is the descendant content,
-    // which states the name, provider, id and the mounted badge.
-    expect(mounted.hasAttribute("aria-label")).toBe(false);
-    expect(mounted.textContent).toContain("Alpha");
-    expect(mounted.textContent).toContain("Acme");
-    expect(mounted.textContent).toContain("bot-a");
-    expect(mounted.textContent).toContain(t("en", "appDetail.installed.mounted"));
+    // The accessible name is computed from the content, so it must state the
+    // name, provider, id and the mounted badge.
+    const mountedName = accessibleName(mounted);
+    expect(mountedName).toContain("Alpha");
+    expect(mountedName).toContain("Acme");
+    expect(mountedName).toContain("bot-a");
+    expect(mountedName).toContain(t("en", "appDetail.installed.mounted"));
     const candidate = surface.option("bot-c")!;
     expect(candidate.hasAttribute("disabled")).toBe(false);
-    expect(candidate.hasAttribute("aria-label")).toBe(false);
-    expect(candidate.textContent).toContain("Gamma");
-    expect(candidate.textContent).toContain("Official");
-    expect(candidate.textContent).toContain("bot-c");
+    const candidateName = accessibleName(candidate);
+    expect(candidateName).toContain("Gamma");
+    expect(candidateName).toContain("Official");
+    expect(candidateName).toContain("bot-c");
 
     await surface.click(candidate);
     await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));
