@@ -5,6 +5,7 @@ import "../helpers/cloudflare-workers-mock";
 
 import { createConsumerHarness, makePayload } from "../helpers/consumer-harness";
 import { registerGitOpsCommands, SHA, VALID_OUTPUT } from "../helpers/consumer-fixtures";
+import { attemptPostRunnerReserveMs, runnerTimeoutMs } from "../../src/review-budget";
 import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 
@@ -43,6 +44,23 @@ function rpcStepDouble(calls: StepCall[], platformFailure?: Error): WorkflowStep
     },
   });
   return { do: doProxy } as unknown as WorkflowStep;
+}
+
+/** The platform rejects the step AFTER its callback returned its result. */
+function rejectAfterCallback(calls: StepCall[], rejectWith: Error, rejectStep: string): WorkflowStep {
+  const inner = rpcStepDouble(calls);
+  const call = inner.do as unknown as (
+    name: string,
+    configOrCallback: unknown,
+    maybeCallback?: unknown,
+  ) => Promise<unknown>;
+  return {
+    do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+      const result = await call(name, configOrCallback, maybeCallback);
+      if (name === rejectStep) throw rejectWith;
+      return result;
+    },
+  } as unknown as WorkflowStep;
 }
 
 /** The wrapper's own diagnostic facts, in write order. */
@@ -118,5 +136,125 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     // The callback never ran, so only the platform fault is recorded — and it
     // names the platform's error, never a bind TypeError.
     expect(prepare).toEqual([{ event: "workflow_step_failed", step: "prepare" }]);
+  });
+
+  test("the review step's timeout covers the full post-runner reserve", async () => {
+    const h = createConsumerHarness();
+    const { deps } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    deps.background = { waitUntil: () => {} };
+    const calls: StepCall[] = [];
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble(calls), async () => {});
+
+    const review = calls.find((call) => call.name === "review")?.config as { timeout: number };
+    // The runner's own ceiling plus the COMPLETE post-runner reserve (reads,
+    // inline resolution, Check hook, guard slack and Check terminalize) — the
+    // 90 s read window alone is not the reserve.
+    const fullBudget = runnerTimeoutMs("default") + attemptPostRunnerReserveMs(null);
+    expect(review.timeout).toBeGreaterThanOrEqual(fullBudget - 5_000);
+    expect(review.timeout).toBeLessThanOrEqual(fullBudget);
+  });
+
+  test("a platform failure AFTER the review callback returned leaves a durable boundary diagnostic", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const calls: StepCall[] = [];
+    const platformError = Object.assign(new Error("Attempt failed due to internal workflows error"), {
+      name: "WorkflowInternalError",
+    });
+
+    // The callback completes and persists, then the platform rejects the step.
+    await runReviewAttemptWorkflow(
+      deps,
+      makeAttemptRef(payload, ATTEMPT_ID),
+      rejectAfterCallback(calls, platformError, "review"),
+      async () => {},
+    );
+    await Promise.allSettled(pending);
+
+    const rows = db.raw
+      .prepare("SELECT event, data_json FROM review_attempt_events WHERE attempt_id = ? ORDER BY ts_ms, id")
+      .all(ATTEMPT_ID) as Array<{ event: string; data_json: string }>;
+    const checkpoint = rows.find((row) => row.event === "workflow_pre_return_checkpoint");
+    expect(checkpoint).toBeDefined();
+    expect(JSON.parse(checkpoint!.data_json)).toMatchObject({
+      step: "review",
+      step_attempt: 1,
+      last_operation: "review.persisted",
+      persisted: "persisted",
+    });
+
+    const boundary = rows.find((row) => row.event === "workflow_platform_boundary_failed");
+    expect(boundary).toBeDefined();
+    expect(JSON.parse(boundary!.data_json)).toMatchObject({
+      step: "review",
+      step_attempt: 1,
+      last_operation: "review.persisted",
+      persisted: "persisted",
+      checkpoint: "recorded",
+      platform_error_class: "WorkflowInternalError",
+      platform_error: "Attempt failed due to internal workflows error",
+    });
+  });
+
+  test("a refused boundary diagnostic escalates as a high-severity gap with the same IDs", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const platformError = Object.assign(new Error("Attempt failed due to internal workflows error"), {
+      name: "WorkflowInternalError",
+    });
+    // Only the boundary event's write is refused; every other statement lands.
+    const failingDb = {
+      prepare: (query: string) => {
+        const statement = deps.env.DB.prepare(query);
+        return {
+          bind: (...args: unknown[]) => {
+            if (args.includes("workflow_platform_boundary_failed")) throw new Error("D1 unavailable");
+            return statement.bind(...(args as [never]));
+          },
+        };
+      },
+      batch: (statements: unknown[]) => deps.env.DB.batch(statements as never),
+    };
+    const errors: Array<{ attempt_id?: string; error_cause?: string }> = [];
+    const gapDeps: typeof deps = {
+      ...deps,
+      env: { ...deps.env, DB: failingDb as never },
+      log: { ...deps.log, error: (fields) => errors.push(fields) },
+    };
+
+    await runReviewAttemptWorkflow(
+      gapDeps,
+      makeAttemptRef(payload, ATTEMPT_ID),
+      rejectAfterCallback([], platformError, "review"),
+      async () => {},
+    );
+    await Promise.allSettled(pending);
+
+    const gap = errors.find((fields) => fields.error_cause?.includes("workflow_diagnostic_gap"));
+    expect(gap).toBeDefined();
+    expect(gap!.attempt_id).toBe(ATTEMPT_ID);
+    expect(gap!.error_cause).toContain("platform_error_class=WorkflowInternalError");
+    expect(gap!.error_cause).toContain("last_operation=review.persisted");
+    const boundary = db.raw
+      .prepare("SELECT 1 AS present FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_platform_boundary_failed'")
+      .get(ATTEMPT_ID);
+    expect(boundary).toBeNull();
   });
 });

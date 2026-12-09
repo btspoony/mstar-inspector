@@ -19,6 +19,7 @@ import {
   readDurablePaid,
   settleAttemptFailureResult,
   phaseFailureRecord,
+  failureCodeOf,
   errorClassOf,
   safeStringify,
   PhaseTransientError,
@@ -37,6 +38,7 @@ import {
   type ProcessOutcome,
   type ReviewOutcome,
   type TransientFacts,
+  type PaidFence,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
 import {
@@ -48,7 +50,7 @@ import {
 } from "../pipeline/sandbox-observer";
 import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
-import { POST_RUNNER_READ_BUDGET_MS } from "../review-budget";
+import { attemptPostRunnerReserveMs } from "../review-budget";
 import {
   beginAttemptSettlement,
   deliveryKeyOf,
@@ -99,6 +101,19 @@ type RecordedThrown = {
   failure: PhaseFailure | null;
   transient: TransientFacts | undefined;
   error: { name: string; message: string; cause?: string };
+};
+
+/**
+ * What the paid callback can still state about itself: the last application
+ * operation it ran and whether a durable paid result exists. It is written
+ * BEFORE the result returns, so a platform failure of the COMPLETED step is
+ * attributed instead of silent.
+ */
+type BoundaryFacts = {
+  lastOperation: string;
+  persisted: "persisted" | "unknown";
+  persistedAtMs: number | null;
+  checkpointed: boolean;
 };
 
 /** One phase step's recorded result: a normal outcome or a thrown failure. */
@@ -544,6 +559,199 @@ function successorEventInput(
   };
 }
 
+function boundaryEventData(
+  step: string,
+  attempt: number | null,
+  facts: BoundaryFacts,
+): Record<string, unknown> {
+  return {
+    step,
+    step_attempt: attempt,
+    last_operation: boundRecordedText(facts.lastOperation),
+    persisted: facts.persisted,
+    persisted_at_ms: facts.persistedAtMs,
+  };
+}
+
+/**
+ * The application-owned pre-return checkpoint: one bounded, awaited row that
+ * states the last operation and whether the paid result is durable. It must
+ * land BEFORE the callback returns, because the platform can fail a completed
+ * step and nothing else of this invocation survives.
+ *
+ * A refused write is stated on the facts (the boundary event then says so) and
+ * escalates only at the boundary, where no actionable diagnostic exists.
+ */
+async function recordPreReturnCheckpoint(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  step: string,
+  attempt: number | null,
+  facts: BoundaryFacts,
+): Promise<void> {
+  try {
+    const written = await appendAttemptEvents(deps.env.DB, [
+      {
+        source: "workflow",
+        event: "workflow_pre_return_checkpoint",
+        attempt_id: ref.attemptId,
+        delivery_key: deliveryKeyOf(ref.payload),
+        workflow_instance: ref.attemptId,
+        data: boundaryEventData(step, attempt, facts),
+        ts_ms: nextAttemptEventMs(ref.attemptId),
+      },
+    ]);
+    facts.checkpointed = written > 0;
+  } catch {
+    // A diagnostic never changes the paid outcome.
+    facts.checkpointed = false;
+  }
+}
+
+/**
+ * A completed callback whose step the platform then rejected. This is the
+ * `WorkflowInternalError` boundary: the application work succeeded and the
+ * platform owns the failure, so one durable fact names both sides — IDs, last
+ * application operation, persisted-result status, platform error class.
+ *
+ * The write is awaited, not queued: the instance is about to fail and a
+ * `waitUntil` task may never run. A refused write is escalated to the error
+ * channel with the same IDs, because a live line is then the only record.
+ */
+async function recordPlatformBoundaryFailure(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  step: string,
+  attempt: number | null,
+  facts: BoundaryFacts,
+  err: unknown,
+): Promise<void> {
+  const platformClass = errorClassOf(err) ?? "unknown";
+  let persisted = false;
+  try {
+    persisted =
+      (await appendAttemptEvents(deps.env.DB, [
+        {
+          source: "workflow",
+          event: "workflow_platform_boundary_failed",
+          attempt_id: ref.attemptId,
+          delivery_key: deliveryKeyOf(ref.payload),
+          workflow_instance: ref.attemptId,
+          data: {
+            ...boundaryEventData(step, attempt, facts),
+            checkpoint: facts.checkpointed ? "recorded" : "refused",
+            platform_error_class: boundRecordedText(platformClass),
+            platform_error: boundRecordedText(err instanceof Error ? err.message : String(err)),
+          },
+          ts_ms: nextAttemptEventMs(ref.attemptId),
+        },
+      ])) > 0;
+  } catch {
+    persisted = false;
+  }
+  if (persisted) return;
+  warnDiagnosticGap(
+    deps,
+    ref,
+    `workflow_diagnostic_gap step=${step} step_attempt=${attempt} last_operation=${facts.lastOperation} persisted=${facts.persisted} platform_error_class=${platformClass}`,
+    "the platform failed a completed step and no diagnostic could be persisted — this line is the only record",
+  );
+}
+
+/** The error channel is the last surface a refused diagnostic write can reach. */
+function warnDiagnosticGap(deps: ProcessDeps, ref: AttemptRef, cause: string, message: string): void {
+  deps.log.error(
+    { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId, error_cause: cause },
+    message,
+  );
+}
+
+/** Which recovery lane owns a settlement that concluded nothing. */
+function settlementOwnerOf(launch: PaidFence | "unreadable"): "lost-reply-sweep" | "incomplete-settlement" {
+  return launch !== "unreadable" && launch.kind === "unpayable" && launch.code === "review.paid.reply_lost"
+    ? "lost-reply-sweep"
+    : "incomplete-settlement";
+}
+
+/**
+ * The `unknown` settlement leaves the attempt unsettled on purpose — a paid
+ * child may still run, so nothing may be certified or released — but that
+ * disposition must be durable and correlated, or the handoff reads as an
+ * unexplained hold (PR #7 recurrence: `settling_ms` set, `settled_ms` NULL, no
+ * failure row, no reconcile event).
+ *
+ * The event names every ID an operator needs to join the records: attempt,
+ * Workflow, step, head and launch fence (the Check joins through the launch
+ * row's frozen attempt identity). A COMPOSITE Check key is deliberately not
+ * persisted — the redaction boundary would cut the head sha inside it, so the
+ * unfaded parts could not be trusted either. It carries NO failure message:
+ * classification and IDs are enough, and the settlement's own observation
+ * already holds the sanitized story.
+ */
+async function recordSettlementUnobserved(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  step: string,
+  attempt: number | null,
+  failure: PhaseFailure,
+  prepared: PreparedAttempt | null,
+): Promise<void> {
+  let launch: PaidFence | "unreadable";
+  try {
+    launch = await readDurablePaid(deps, ref.attemptId);
+  } catch {
+    launch = "unreadable";
+  }
+  const headSha = failure.headSha ?? prepared?.headSha ?? ref.payload.head_sha ?? null;
+  const launchStatus =
+    launch === "unreadable"
+      ? "unreadable"
+      : launch.kind === "persisted"
+        ? "persisted"
+        : launch.kind === "unpayable"
+          ? "unpayable"
+          : "payable";
+  let written = false;
+  try {
+    written =
+      (await appendAttemptEvents(deps.env.DB, [
+        {
+          source: "workflow",
+          event: "workflow_settlement_unobserved",
+          attempt_id: ref.attemptId,
+          delivery_key: deliveryKeyOf(ref.payload),
+          workflow_instance: ref.attemptId,
+          outcome: "unknown",
+          error_code: failureCodeOf(failure),
+          data: {
+            step,
+            step_attempt: attempt,
+            phase: failure.phase,
+            stage: failure.stage,
+            class: failure.class,
+            error_class: failure.errorClass ?? null,
+            launch: launchStatus,
+            launch_detail: launch !== "unreadable" && launch.kind === "unpayable" ? launch.code : null,
+            persisted_at_ms: launch !== "unreadable" && launch.kind === "persisted" ? launch.persistedAtMs : null,
+            disposition: "owed",
+            owner: settlementOwnerOf(launch),
+            head_sha: headSha,
+          },
+          ts_ms: nextAttemptEventMs(ref.attemptId),
+        },
+      ])) > 0;
+  } catch {
+    written = false;
+  }
+  if (written) return;
+  warnDiagnosticGap(
+    deps,
+    ref,
+    `workflow_diagnostic_gap settlement_unobserved step=${step} step_attempt=${attempt} launch=${launchStatus} code=${failureCodeOf(failure)}`,
+    "a settlement concluded nothing and its disposition could not be persisted — this line is the only record",
+  );
+}
+
 /**
  * Wrap one domain `step.do` once: the original config object and callback
  * arguments pass through unchanged, the same error object is rethrown, and the
@@ -557,6 +765,7 @@ async function tracedStep<T>(
   name: string,
   configOrCallback: unknown,
   maybeCallback?: unknown,
+  boundary?: BoundaryFacts,
 ): Promise<T> {
   const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
     ctx: WorkflowStepContext,
@@ -627,7 +836,15 @@ async function tracedStep<T>(
     // its terminal event, so only a silent attempt is recorded here.
     if (latestAttempt === null) {
       submitFailed(null, err);
-    } else if (!terminal.has(latestAttempt) && !platformFailed.has(latestAttempt)) {
+    } else if (terminal.has(latestAttempt)) {
+      // The callback COMPLETED and the platform then rejected its result. The
+      // caller that states its boundary facts owns the terminal diagnostic;
+      // today that is the paid review step, where silence used to be the only
+      // record (WorkflowInternalError after a persisted run).
+      if (boundary !== undefined) {
+        await recordPlatformBoundaryFailure(deps, ref, name, latestAttempt, boundary, err);
+      }
+    } else if (!platformFailed.has(latestAttempt)) {
       platformFailed.add(latestAttempt);
       submitFailed(latestAttempt, err);
     }
@@ -750,8 +967,17 @@ export async function runReviewAttemptWorkflow(
     prepared = prepareOutcome.prepared;
     const handoff = prepared;
     cleanup.headSha = handoff.headSha;
-    const remainingMs = Math.max(1, handoff.runnerDeadlineMs - Date.now());
     inPhase = "review";
+    /**
+     * Facts the review callback states before its result returns. A platform
+     * failure of the COMPLETED step reads them instead of leaving silence.
+     */
+    const reviewBoundary: BoundaryFacts = {
+      lastOperation: "review.not_entered",
+      persisted: "unknown",
+      persistedAtMs: null,
+      checkpointed: false,
+    };
     const reviewed = await tracedStep<PhaseStepResult<ReviewOutcome> | ReviewOutcome>(
       deps,
       ref,
@@ -759,13 +985,21 @@ export async function runReviewAttemptWorkflow(
       "review",
       {
         retries: { limit: 0, delay: 0 },
-        timeout: remainingMs + POST_RUNNER_READ_BUDGET_MS,
+        // The FULL post-runner reserve, not just its read windows: this step
+        // also checkpoints, persists diagnostics and hands its result back, and
+        // a timeout that drops the reserve kills those before they finish.
+        timeout: Math.max(
+          1,
+          handoff.runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) - Date.now(),
+        ),
       },
-      async (): Promise<PhaseStepResult<ReviewOutcome> | ReviewOutcome> => {
+      async (ctx: WorkflowStepContext): Promise<PhaseStepResult<ReviewOutcome> | ReviewOutcome> => {
         try {
+          reviewBoundary.lastOperation = "review.payable_read";
           if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
             await ensureRunnerConfig(ref.payload, deps);
           }
+          reviewBoundary.lastOperation = "review.runner";
           const outcome = await reviewAttempt(deps, ref, handoff);
           const bounded = boundPhaseStepResult(
             drainSandboxDiagnostics(ref.attemptId),
@@ -777,6 +1011,14 @@ export async function runReviewAttemptWorkflow(
             warnFallbackDiagnostics(deps, ref, bounded.handoff);
             persistFallbackDiagnostics(deps, bounded.outOfBand);
           }
+          const persistedOutcome = "state" in outcome ? outcome : null;
+          reviewBoundary.lastOperation = persistedOutcome === null ? "review.failed" : "review.persisted";
+          // A failure classification is NOT a durable-result status: only the
+          // paid outcome proves the row persisted; otherwise the fence is
+          // unknown and the boundary fact says so.
+          reviewBoundary.persisted = persistedOutcome === null ? "unknown" : "persisted";
+          reviewBoundary.persistedAtMs = persistedOutcome?.persistedAtMs ?? null;
+          await recordPreReturnCheckpoint(deps, ref, "review", ctx.attempt, reviewBoundary);
           return bounded.result;
         } catch (err) {
           // Review failures are not retried by policy: record them with the handoff.
@@ -791,9 +1033,12 @@ export async function runReviewAttemptWorkflow(
             warnFallbackDiagnostics(deps, ref, bounded.handoff);
             persistFallbackDiagnostics(deps, bounded.outOfBand);
           }
+          reviewBoundary.lastOperation = "review.threw";
+          await recordPreReturnCheckpoint(deps, ref, "review", ctx.attempt, reviewBoundary);
           return bounded.result;
         }
       },
+      reviewBoundary,
     );
     const reviewedIsResult = isPhaseStepResult<ReviewOutcome>(reviewed);
     if (reviewedIsResult) retainDiagnostics(reviewed.diagnostics);
@@ -877,13 +1122,13 @@ export async function runReviewAttemptWorkflow(
         bounded,
       );
     }
-    await tracedStep<{ settled: true }>(
+    await tracedStep<{ settled: boolean; settlement: "concluded" | "owed" }>(
       deps,
       ref,
       step,
       "settle-failure",
       { retries: { limit: 1, delay: 1 }, timeout: "5 minutes" },
-      async () => {
+      async (ctx: WorkflowStepContext) => {
         const deliveryKey = deliveryKeyOf(ref.payload);
         const handoff = await readAttemptHandoff(deps.env.DB, deliveryKey);
         if (handoff !== null && handoff.settledMs !== null) {
@@ -904,18 +1149,14 @@ export async function runReviewAttemptWorkflow(
               ts_ms: tsMs,
             }),
           );
-          return { settled: true };
+          return { settled: true, settlement: "concluded" as const };
         }
         if (handoff !== null) await beginAttemptSettlement(deps.env.DB, deliveryKey, Date.now());
         // Adoption is a first-class result: a persisted paid result that this
         // settlement published is a NORMAL step outcome, so the unrecognized
         // error that brought the instance here is not rethrown afterwards.
-        const settlement = await settleAttemptFailureResult(
-          deps,
-          ref,
-          failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient),
-          prepared,
-        );
+        const settledFailure = failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient);
+        const settlement = await settleAttemptFailureResult(deps, ref, settledFailure, prepared);
         const outcome = settlement.outcome;
         // A real return: the store's atomic guard decides whether the fact
         // lands and embeds the handoff's effects in the same statement. No
@@ -935,7 +1176,15 @@ export async function runReviewAttemptWorkflow(
         // an adoption already published the durable result and the workflow
         // must return normally from this step.
         if (failure === null && outcome.kind !== "unknown" && !settlement.adopted) throw thrownError;
-        return { settled: true };
+        if (outcome.kind !== "unknown" || settlement.adopted) {
+          return { settled: true, settlement: "concluded" as const };
+        }
+        // The settlement concluded NOTHING. Its handoff (settling_ms, written
+        // above) is the recovery lane's entry, but it must not read as a
+        // completed settlement: state the owed disposition durably, correlated
+        // by attempt/Workflow/step/Check/launch, and report `settled: false`.
+        await recordSettlementUnobserved(deps, ref, "settle-failure", ctx.attempt, settledFailure, prepared);
+        return { settled: false, settlement: "owed" as const };
       },
     );
     if (moved !== null) {
