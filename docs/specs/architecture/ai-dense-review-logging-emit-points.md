@@ -6,7 +6,7 @@ One row per log call, classified as the parser sees it (a multi-line call is one
 
 ## Reconciliation
 
-Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <file>`, for the standard call forms. Calls are counted in the current source, with this command and, for the optional-call form, with the second command below. Rows classify those calls, in the tables below or in the last section; the two agree for every file. Six further rows are catalog emit points without a log call; they are listed in the last section only. In scope: `src/pipeline/consumer.ts`, `src/workflow/`, `src/pipeline/review-attempt*.ts`, `checks.ts`, `comment.ts`, `review-threads.ts`, `route-reconcile.ts`, the three setting readers, the `src/worker` lanes (`handlers.ts`, `webhooks.ts`, `index.ts`, `check-reconcile.ts`, `lifecycle-reconcile.ts`, `sweep.ts`), `src/pipeline/sandbox.ts` and `packages/runner/src`. Out of scope: `src/dashboard/**`, `src/admin/**`, `src/spa/**`, `src/pipeline/smoke-entry.ts`, `*.test.ts`.
+Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <file>`, for the standard call forms. Calls are counted in the current source, with this command and, for the optional-call form, with the second command below. Rows classify those calls, in the tables below or in the last section; the two agree for every file. Seven further rows are catalog emit points without a log call; they are listed in the last section only. In scope: `src/pipeline/consumer.ts`, `src/workflow/`, `src/pipeline/review-attempt*.ts`, `checks.ts`, `comment.ts`, `review-threads.ts`, `route-reconcile.ts`, the three setting readers, the `src/worker` lanes (`handlers.ts`, `webhooks.ts`, `index.ts`, `check-reconcile.ts`, `lifecycle-reconcile.ts`, `sweep.ts`), `src/pipeline/sandbox.ts`, `src/pipeline/sandbox-observer.ts` and `packages/runner/src`. Out of scope: `src/dashboard/**`, `src/admin/**`, `src/spa/**`, `src/pipeline/smoke-entry.ts`, `*.test.ts`.
 
 | File | Calls now | Rows | Difference |
 |---|---|---|---|
@@ -41,7 +41,7 @@ Files whose count-command output is 0 and that have no rows in either section ca
 
 One row was removed after the source changed: the second held-check relabel warning in `src/pipeline/consumer.ts` (`:316` when written), the catch branch's own log call. That call no longer exists — one helper now logs every relabel failure and writes `check_update_finished` (`queued_relabel`, `failed`) beside it — so the fact keeps its row through that helper's call, written as `:274`.
 
-Seventeen emit points sit outside the per-file tables above and are listed under § Emit points outside the count-pattern rows: six catalog emit points that have no log call (a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`), ten log calls — five in `src/pipeline/route-reconcile.ts`, written in the optional-call form `log?.info?.(` that the count command does not match, and five written after the per-file tables: two in `src/workflow/review.ts`, two in `src/worker/sweep.ts` and the attempt-log prune warning in `src/worker/index.ts` — and one Workers Logs mirror relay in `src/store/attempt-log-store.ts`. Count the optional-call form with `rg -c "log\?\.(info|warn|error)\?\.\(" <file>`. Every row, in the tables or below them, maps to a catalog event or to an exclusion.
+Eighteen emit points sit outside the per-file tables above and are listed under § Emit points outside the count-pattern rows: seven catalog emit points that have no log call (a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`, and one lost-reply observation probe), ten log calls — five in `src/pipeline/route-reconcile.ts`, written in the optional-call form `log?.info?.(` that the count command does not match, and five written after the per-file tables: two in `src/workflow/review.ts`, two in `src/worker/sweep.ts` and the attempt-log prune warning in `src/worker/index.ts` — and one Workers Logs mirror relay in `src/store/attempt-log-store.ts`. Count the optional-call form with `rg -c "log\?\.(info|warn|error)\?\.\(" <file>`. Every row, in the tables or below them, maps to a catalog event or to an exclusion.
 
 ## Mapping rules
 
@@ -534,6 +534,12 @@ Emit points the table above does not hold: catalog emit points that have no log 
 | `src/worker/lifecycle-reconcile.ts:834` | (a) `reconcile_publication_finished` | a prepared review was posted and its proof recorded; `lane` `publication`, `outcome` `sent` |
 | `src/worker/lifecycle-reconcile.ts:948` | (a) `reconcile_publication_finished` | a prepared degraded publication was posted and its proof recorded; `lane` `publication`, `outcome` `sent` |
 
+### `src/pipeline/sandbox-observer.ts` — 1 emit point without a log call
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/sandbox-observer.ts:538` | (a) `sandbox_process_observed` | the transparent proxy's `observeProcess` forwards one read-only probe and records one bounded, redacted event per probe; a probe that threw is recorded as `unavailable` and the same error is rethrown. The launch nonce is never event content |
+
 ### `src/pipeline/route-reconcile.ts` — 5 log calls the count command does not match
 
 | Emit point | Mapping | Reason |
@@ -568,4 +574,4 @@ Emit points the table above does not hold: catalog emit points that have no log 
 
 | Emit point | Mapping | Reason |
 |---|---|---|
-| `src/store/attempt-log-store.ts:429` | (b) `duplicated-detail` | `mirrorAttemptEvent` relays the same validated envelope metadata to Workers Logs. It carries no fact beyond the durable event, omits `data` and `content`, and is a best-effort projection rather than a second catalog emit point. |
+| `src/store/attempt-log-store.ts:431` | (b) `duplicated-detail` | `mirrorAttemptEvent` relays the same validated envelope metadata to Workers Logs. It omits `data` and `content`; for `sandbox_teardown` only, the projection adds the allowlisted disposition fields `result`, `retention` and `inflight_released`. A best-effort projection, not a second catalog emit point. |
