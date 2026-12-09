@@ -25,6 +25,7 @@ import {
   transientFactsOf,
   settleSkippedRow,
   payloadIdentityFields,
+  teardownEvidenceOf,
   type AttemptRef,
   type CleanupInput,
   type AttemptPhase,
@@ -39,6 +40,7 @@ import {
   type TransientFacts,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
+import type { SandboxObservation, SandboxStopReason } from "../pipeline/sandbox";
 import {
   acquireAttemptEventClock,
   drainSandboxDiagnostics,
@@ -95,7 +97,14 @@ type DiagnosticHandoff = {
 type RecordedThrown = {
   failure: PhaseFailure | null;
   transient: TransientFacts | undefined;
-  error: { name: string; message: string; cause?: string };
+  error: {
+    name: string;
+    message: string;
+    cause?: string;
+    /** Process evidence the throw site observed; survives the rebuild. */
+    observation?: SandboxObservation;
+    stopReason?: SandboxStopReason;
+  };
 };
 
 /** One phase step's recorded result: a normal outcome or a thrown failure. */
@@ -347,6 +356,9 @@ function recordThrownFailure(
           ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(transient.errorClass) }),
         };
   const cause = errorCauseText(effective);
+  // An unclassified throw keeps no PhaseFailure, so its process evidence must
+  // ride the recorded error itself or `ordinaryFailure` cannot restore it.
+  const evidence = effective !== null && typeof effective === "object" ? teardownEvidenceOf(effective) : {};
   return {
     failure: boundedFailure,
     transient: boundedTransient,
@@ -354,6 +366,7 @@ function recordThrownFailure(
       name: boundRecordedText(effective instanceof Error ? effective.name : "Error"),
       message: boundRecordedText(effective instanceof Error ? effective.message : String(effective)),
       ...(cause === undefined ? {} : { cause: boundRecordedText(cause) }),
+      ...evidence,
     },
   };
 }
@@ -364,6 +377,9 @@ function rebuiltError(record: RecordedThrown["error"]): Error {
   const rebuilt = new Error(record.message);
   rebuilt.name = record.name;
   if (record.cause !== undefined) rebuilt.cause = record.cause;
+  if (record.stopReason !== undefined) {
+    Object.assign(rebuilt, { observation: record.observation, stopReason: record.stopReason });
+  }
   return rebuilt;
 }
 
@@ -846,16 +862,24 @@ export async function runReviewAttemptWorkflow(
             );
     if (failure?.headSha !== undefined && failure.headSha !== null) cleanup.headSha = failure.headSha;
     if (failure?.class === "unknown" && failure.containerStateUnknown) cleanup.unproven = true;
+    // The settlement and the teardown share ONE effective failure: an
+    // unclassified throw still settles as an ordinary failure, and any process
+    // evidence it carries must reach cleanup just the same.
+    const settleFailure = failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient);
     // The originating invocation issued the paid exec and lost its reply: the
     // child may still run and its result can never be collected, so cleanup
     // destroys the container as the stop proof before releasing the guard
     // (I-000913). A fencing unknown never sets this.
     if (failure?.class === "unknown" && failure.paidChildMayRun === true) {
       cleanup.stopPaidChild = true;
-      // The recovery lane's final observation rides the failure record: cleanup
-      // records it instead of probing the container it is about to destroy.
-      cleanup.observation = failure.observation ?? null;
-      if (failure.stopReason !== undefined) cleanup.stopReason = failure.stopReason;
+    }
+    // The recovery lane's final observation can ride ANY failure class: a
+    // recovered non-zero exit, budget signal or unconfirmed completion still
+    // observed the process exit. Forward it so teardown records the truth
+    // instead of synthesizing "unavailable".
+    if (settleFailure?.stopReason !== undefined) {
+      cleanup.stopReason = settleFailure.stopReason;
+      cleanup.observation = settleFailure.observation ?? null;
     }
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
     // A callback that threw before returning its recorded handoff (an
@@ -911,7 +935,7 @@ export async function runReviewAttemptWorkflow(
         const outcome = await settleAttemptFailure(
           deps,
           ref,
-          failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient),
+          settleFailure,
           prepared,
         );
         // A real return: the store's atomic guard decides whether the fact
@@ -997,6 +1021,8 @@ export function ordinaryFailure(
   }
   const errorClass = transient?.errorClass ?? errorClassOf(err);
   const message = raw.replace(/^[A-Za-z][\w.]*Error: /, "");
+  // The rebuilt throw still carries the throw site's process evidence.
+  const evidence = err !== null && typeof err === "object" ? teardownEvidenceOf(err) : {};
   return {
     class: "failure",
     phase,
@@ -1009,6 +1035,7 @@ export function ordinaryFailure(
     ...(errorClass === undefined ? {} : { errorClass }),
     sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
     rateLimited: transient?.rateLimited ?? null,
+    ...evidence,
   };
 }
 

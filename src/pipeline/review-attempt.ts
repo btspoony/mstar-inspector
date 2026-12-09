@@ -248,6 +248,13 @@ export async function markAttemptRevoked(db: D1Like, attemptId: string, nowMs: n
  */
 export class AttemptUnknownError extends Error {
   /**
+   * Optional teardown evidence the throw site itself observed. Own serializable
+   * properties so a rebuilt error still carries them; absent for the throw
+   * sites that never probed the process.
+   */
+  readonly observation?: SandboxObservation | null;
+  readonly stopReason?: SandboxStopReason;
+  /**
    * The operator-facing code the throw site knows to be true — never inferred
    * from the phase or the message later.
    *
@@ -259,9 +266,12 @@ export class AttemptUnknownError extends Error {
     message: string,
     readonly code: FailureCode,
     readonly cause?: string,
+    evidence?: { observation?: SandboxObservation | null; stopReason?: SandboxStopReason },
   ) {
     super(message);
     this.name = "AttemptUnknownError";
+    this.observation = evidence?.observation;
+    this.stopReason = evidence?.stopReason;
   }
 }
 
@@ -274,22 +284,16 @@ export class AttemptUnknownError extends Error {
  * active owner on the container, so they keep the retention veto (I-000913).
  */
 export class PaidExecReplyLostError extends AttemptUnknownError {
-  /**
-   * The final observation the recovery lane reached, when one existed. Both it
-   * and `stopReason` are own serializable properties, so a Workflow retry's
-   * rebuilt error still carries the teardown input.
-   */
-  readonly observation: SandboxObservation | null;
-  readonly stopReason: SandboxStopReason;
   constructor(
     message: string,
     cause?: string,
     evidence?: { observation?: SandboxObservation | null; stopReason?: SandboxStopReason },
   ) {
-    super(message, "review.paid.reply_lost", cause);
+    super(message, "review.paid.reply_lost", cause, {
+      observation: evidence?.observation ?? null,
+      stopReason: evidence?.stopReason ?? "unavailable",
+    });
     this.name = "PaidExecReplyLostError";
-    this.observation = evidence?.observation ?? null;
-    this.stopReason = evidence?.stopReason ?? "unavailable";
   }
 }
 
@@ -1160,13 +1164,19 @@ export class RoundBudgetSpent extends Error {
  * then ack.
  */
 export class BudgetExhaustedError extends Error {
+  /** Optional teardown evidence: a recovered exit proves the process stopped. */
+  readonly observation?: SandboxObservation | null;
+  readonly stopReason?: SandboxStopReason;
   constructor(
     readonly outcome: BudgetExhaustedOutcome,
     message: string,
     readonly lastStage?: string,
+    evidence?: { observation?: SandboxObservation | null; stopReason?: SandboxStopReason },
   ) {
     super(message);
     this.name = "BudgetExhaustedError";
+    this.observation = evidence?.observation;
+    this.stopReason = evidence?.stopReason;
   }
 }
 
@@ -3024,6 +3034,13 @@ export async function runReviewAttempt(input: {
   const runnerElapsedMs = Date.now() - progress.runnerStartedAt;
   const lastStage = lastRunnerStage(run.stderr, progress.secretValues);
   progress.lastStage = lastStage;
+  // A recovered run's process evidence belongs to the teardown input on EVERY
+  // failure path below: the process is known exited even when its outcome is
+  // not a usable result.
+  const recoveredEvidence =
+    run.observation === undefined
+      ? undefined
+      : { observation: run.observation, stopReason: "exited" as const };
   if (run.exitCode === 124) {
     deps.log.warn(
       {
@@ -3047,12 +3064,14 @@ export async function runReviewAttempt(input: {
       },
       `runner exec killed at its deadline: exit 124, stdout ${new TextEncoder().encode(run.stdout).length}B${lastStageNote(lastStage)}`,
       lastStage,
+      recoveredEvidence,
     );
   }
   if (run.exitCode !== 0) {
     const detail = runnerFailureDetail(run, progress.secretValues, lastStage);
     const failure = new Error(detail);
     if (lastStage !== undefined) (failure as Error & { lastStage?: string }).lastStage = lastStage;
+    if (recoveredEvidence !== undefined) Object.assign(failure, recoveredEvidence);
     throw failure;
   }
   deps.log.info(
@@ -3080,6 +3099,7 @@ export async function runReviewAttempt(input: {
       },
       `runner signalled budget exhaustion (seats ${budgetSignal.signal.seatsStopped}/${budgetSignal.signal.seatsDispatched})${lastStageNote(lastStage)}`,
       lastStage,
+      recoveredEvidence,
     );
   }
 
@@ -3202,6 +3222,8 @@ export async function runReviewAttempt(input: {
     throw new AttemptUnknownError(
       `attempt ${attemptId}: the paid result could not be recorded as durable — completion is not confirmed`,
       "review.paid.reply_lost",
+      undefined,
+      recoveredEvidence,
     );
   }
   // No diagnostic wait here: the buffered events are drained by the Workflow's

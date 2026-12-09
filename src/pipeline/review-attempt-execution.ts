@@ -2503,6 +2503,14 @@ type PhaseFailureBase = {
   rateLimited?: "primary" | "secondary" | null;
   lastStage?: string;
   errorClass?: string;
+  /**
+   * The recovery lane's final observation and stop reason, when the throw site
+   * observed the process. It rides EVERY class: a recovered exit can classify
+   * as `budget`, an ordinary `failure`, or an `unknown`, and teardown still
+   * needs to record what that exit proved.
+   */
+  observation?: SandboxObservation;
+  stopReason?: SandboxStopReason;
 };
 
 export type PhaseFailure =
@@ -3621,7 +3629,7 @@ const SANDBOX_STOP_REASONS: readonly SandboxStopReason[] = [
   "none",
 ];
 
-function teardownEvidenceOf(err: object): {
+export function teardownEvidenceOf(err: object): {
   observation?: SandboxObservation;
   stopReason?: SandboxStopReason;
 } {
@@ -3653,6 +3661,9 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     facts?.lastStage ??
     (typeof ownStage === "string" && ownStage !== "" ? ownStage : undefined) ??
     ctx.lastStage;
+  // A throw site's own process evidence rides EVERY class it can classify into:
+  // a recovered exit can become a budget stop, an ordinary failure, or unknown.
+  const evidence = err !== null && typeof err === "object" ? teardownEvidenceOf(err) : {};
   const base = {
     phase: ctx.phase,
     stage: ctx.stage,
@@ -3662,6 +3673,7 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     ...(typeof cause === "string" ? { cause } : {}),
     ...(ctx.rateLimited === undefined || ctx.rateLimited === null ? {} : { rateLimited: ctx.rateLimited }),
     ...(lastStage === undefined ? {} : { lastStage }),
+    ...evidence,
   };
   if (err instanceof BudgetExhaustedError) {
     return {
@@ -3735,9 +3747,7 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
       class: "unknown",
       containerStateUnknown,
       code,
-      ...(err instanceof PaidExecReplyLostError
-        ? { paidChildMayRun: true as const, ...teardownEvidenceOf(err) }
-        : {}),
+      ...(err instanceof PaidExecReplyLostError ? { paidChildMayRun: true as const } : {}),
     };
   }
   if (err instanceof ContainerLostBeforePaidError || err instanceof ContainerLostAfterClaimError) {

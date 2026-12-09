@@ -106,11 +106,71 @@ describe("observeSandbox process observation evidence", () => {
       complete: true,
     });
     expect(events[1]!.data.stdout_tail).not.toContain("cred-1");
-    expect(new TextEncoder().encode(String(events[1]!.data.stdout_tail)).byteLength).toBeLessThanOrEqual(3_072);
+    // 20 KiB is above the event data bound: the builder performs and NAMES the
+    // cut instead of the proxy shortening it silently.
+    expect(events[1]!.data.truncated).toContain("stdout_tail");
     expect(events[1]!.data.stderr_tail).not.toContain("cred-1");
     expect(events[1]!.data.stderr_tail).toContain("stderr");
     // The ownership nonce never becomes log content.
     expect(JSON.stringify(events)).not.toContain("launch-nonce-1");
+  });
+
+  test("a routine tail above the command bound is retained rather than silently cut", async () => {
+    const attemptId = "att-observed-routine";
+    const raw = createMigratedTestD1();
+    // 3.5 KiB: above COMMAND_TAIL_BYTES (3 KiB), under the probe's 4 KiB bound.
+    const tail = "y".repeat(3_584);
+    const observed = observeSandbox(
+      handleOf({
+        observeProcess: async () => ({
+          state: "exited",
+          pid: 7,
+          bootId: "boot-7",
+          startedAt: 1,
+          launchNonce: null,
+          exitCode: 0,
+          stdoutTail: tail,
+          stderrTail: null,
+          complete: true,
+        }),
+      }),
+      { attemptId, progress: progressOf() },
+    );
+
+    await observed.observeProcess(MARKER, attemptId, { deadlineEpochMs: 99 });
+
+    const [event] = only(await persisted(raw, attemptId), "sandbox_process_observed");
+    expect(event!.data.stdout_tail).toBe(tail);
+    expect(event!.data.truncated).toBeUndefined();
+  });
+
+  test("two probe tails over the event bound are cut by the builder and named", async () => {
+    const attemptId = "att-observed-cut";
+    const raw = createMigratedTestD1();
+    const tail = "z".repeat(4_096);
+    const observed = observeSandbox(
+      handleOf({
+        observeProcess: async () => ({
+          state: "exited",
+          pid: 7,
+          bootId: "boot-7",
+          startedAt: 1,
+          launchNonce: null,
+          exitCode: 0,
+          stdoutTail: tail,
+          stderrTail: tail,
+          complete: true,
+        }),
+      }),
+      { attemptId, progress: progressOf() },
+    );
+
+    await observed.observeProcess(MARKER, attemptId, { deadlineEpochMs: 99 });
+
+    const [event] = only(await persisted(raw, attemptId), "sandbox_process_observed");
+    expect(new TextEncoder().encode(JSON.stringify(event!.data)).byteLength).toBeLessThanOrEqual(8_192);
+    expect(event!.data.truncated).toContain("stdout_tail");
+    expect(String(event!.data.stdout_tail).length).toBeLessThan(tail.length);
   });
 
   test("a probe that throws records unavailable and rethrows the same error", async () => {

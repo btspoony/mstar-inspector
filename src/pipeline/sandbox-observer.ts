@@ -277,6 +277,9 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
    * One observation probe as durable evidence: the closed state plus the
    * bounded, redacted fields the probe actually answered. The launch nonce is
    * deliberately absent — it is an ownership proof for recovery, not content.
+   * The probe already bounded each tail (4 KiB); only redaction happens here, so
+   * any further cut is made and reported by the event builder's own
+   * `EVENT_DATA_MAX_BYTES` mechanism rather than silently in this proxy.
    */
   const observationEvent = (
     observation: SandboxObservation | null,
@@ -285,9 +288,7 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
     const secrets = observe.progress.secretValues;
     const state = observation?.state ?? "unavailable";
     const tail = (text: string | null): string | null =>
-      text === null || text === ""
-        ? null
-        : tailByBytes(redactExactSecrets(redactSecrets(text), secrets), COMMAND_TAIL_BYTES);
+      text === null || text === "" ? null : redactExactSecrets(redactSecrets(text), secrets);
     return {
       source: "sandbox",
       event: "sandbox_process_observed",

@@ -49,6 +49,68 @@ async function teardownOf(db: TestD1, attemptId = ATTEMPT_ID): Promise<Array<Rec
     .map((event) => event.data as Record<string, unknown>);
 }
 
+/** The teardown an exited-but-unusable recovered run records while holding capacity. */
+const EXITED_UNPROVEN = {
+  result: "unproven",
+  retention: "unknown",
+  inflight_released: false,
+  process_state: "exited",
+  stop_reason: "exited",
+  observation_complete: true,
+};
+
+/** The same exit after the failure row let cleanup destroy the proven container. */
+const EXITED_DESTROYED = {
+  result: "destroyed",
+  retention: "retained",
+  inflight_released: true,
+  process_state: "exited",
+  stop_reason: "exited",
+  observation_complete: true,
+};
+
+/**
+ * Run the whole workflow on a lost paid reply whose observation lane answers
+ * the script: one invocation, one admission row, the workflow's own cleanup.
+ */
+async function lostReplyWorkflow(
+  script: (h: ConsumerHarness) => void,
+  decorate?: (deps: ProcessDeps) => void,
+): Promise<{ h: ConsumerHarness; db: TestD1; failure: unknown }> {
+  const h = createConsumerHarness();
+  const { deps, db } = await makeWorkflowDeps(h);
+  const payload = makePayload();
+  registerGitOpsCommands(h.sandbox, payload);
+  h.sandbox.resolvedSha = SHA;
+  h.sandbox.runnerError = new Error("the exec's reply was lost");
+  const ref = makeAttemptRef(payload, ATTEMPT_ID);
+  expect(
+    await acquireInflight(db as never, ref.inflight.key, {
+      systemCap: 32,
+      workspaceCap: 16,
+      attemptId: ATTEMPT_ID,
+      ttlSeconds: 900,
+      headSha: SHA,
+      now: new Date().toISOString(),
+    }),
+  ).toEqual({ ok: true });
+  const pending: Promise<unknown>[] = [];
+  deps.background = { waitUntil: (promise) => pending.push(promise) };
+  script(h);
+  decorate?.(deps);
+  let failure: unknown;
+  try {
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+  } catch (err) {
+    // A classified `failure` class rethrows after teardown; the test asserts the
+    // teardown, not the invocation's exit.
+    failure = err;
+  } finally {
+    await Promise.allSettled(pending);
+  }
+  return { h, db, failure };
+}
+
 describe("a lost paid reply stops the container before releasing the guard", () => {
   test("the workflow's cleanup destroys the child, frees the slot and admits a successor", async () => {
     const h = createConsumerHarness();
@@ -319,6 +381,77 @@ describe("teardown records the final observation", () => {
       },
     ]);
     expect(run.h.sandbox.observeCalls).toBe(1);
+  });
+  test("a recovered exit 124 carries its exited observation into teardown", async () => {
+    const { h, db } = await lostReplyWorkflow((scripted) => {
+      scripted.sandbox.observations = [exited(124, { stderrTail: "killed at the exec deadline" })];
+    });
+
+    expect(await teardownOf(db)).toEqual([EXITED_DESTROYED]);
+    // The observation was carried through the budget classification, never re-probed.
+    expect(h.sandbox.observeCalls).toBe(1);
+  });
+
+  test("a recovered budget-exhaustion document carries its exited observation into teardown", async () => {
+    const { h, db } = await lostReplyWorkflow((scripted) => {
+      scripted.sandbox.observations = [exited(0)];
+      publishResult(
+        scripted,
+        JSON.stringify({ schema: "mstar.review-budget-exhausted/v1", seatsDispatched: 3, seatsStopped: 2 }),
+      );
+    });
+
+    expect(await teardownOf(db)).toEqual([EXITED_DESTROYED]);
+    expect(h.sandbox.observeCalls).toBe(1);
+  });
+
+  test("a recovered ordinary runner failure still carries its exited observation", async () => {
+    const { h, db, failure } = await lostReplyWorkflow((scripted) => {
+      scripted.sandbox.observations = [exited(1, { stderrTail: "the runner crashed" })];
+    });
+
+    expect(String(failure)).toMatch(/runner failed: exit 1/);
+    expect(await teardownOf(db)).toEqual([
+      expect.objectContaining({
+        process_state: "exited",
+        stop_reason: "exited",
+        observation_complete: true,
+      }),
+    ]);
+    expect(h.sandbox.observeCalls).toBe(1);
+  });
+
+  test("a recovered success whose completion write fails still tears down as exited", async () => {
+    const { h, db } = await lostReplyWorkflow(
+      (scripted) => {
+        scripted.sandbox.observations = [exited(0)];
+        publishResult(scripted, JSON.stringify(VALID_OUTPUT));
+      },
+      (deps) => {
+        const base = deps.env.DB;
+        deps.env = {
+          ...deps.env,
+          DB: {
+            prepare(query: string) {
+              if (query.includes("SET state = 'persisted'")) {
+                return {
+                  bind: () => ({
+                    run: async () => {
+                      throw new Error("completion write lost");
+                    },
+                  }),
+                } as never;
+              }
+              return base.prepare(query);
+            },
+            batch: (statements: never[]) => base.batch(statements),
+          } as never,
+        };
+      },
+    );
+
+    expect(await teardownOf(db)).toEqual([EXITED_UNPROVEN]);
+    expect(h.sandbox.observeCalls).toBe(1);
   });
 });
 
