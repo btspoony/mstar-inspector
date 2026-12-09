@@ -707,7 +707,7 @@ describe("installed face — member", () => {
     const empty = renderFace({ ...memberPayload(), chain: [] });
     await withMarkup(empty, (container) => {
       expect(container.querySelector('[data-slot="app-chain-add"]')).toBeNull();
-      expect(container.querySelector('[aria-label="Add Extra Bot"]')).toBeNull();
+      expect(container.querySelector('[data-slot="bot-option"]')).toBeNull();
     });
   });
 });
@@ -1160,9 +1160,16 @@ describe("the installed chain's write path", () => {
     await surface.openAdd();
     const mounted = surface.option("bot-a")!;
     expect(mounted.hasAttribute("disabled")).toBe(true);
+    // No aria-label override: the accessible name is the descendant content,
+    // which states the name, provider, id and the mounted badge.
+    expect(mounted.hasAttribute("aria-label")).toBe(false);
+    expect(mounted.textContent).toContain("Alpha");
+    expect(mounted.textContent).toContain("Acme");
+    expect(mounted.textContent).toContain("bot-a");
     expect(mounted.textContent).toContain(t("en", "appDetail.installed.mounted"));
     const candidate = surface.option("bot-c")!;
     expect(candidate.hasAttribute("disabled")).toBe(false);
+    expect(candidate.hasAttribute("aria-label")).toBe(false);
     expect(candidate.textContent).toContain("Gamma");
     expect(candidate.textContent).toContain("Official");
     expect(candidate.textContent).toContain("bot-c");
