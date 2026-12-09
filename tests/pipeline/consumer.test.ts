@@ -6287,8 +6287,8 @@ describe("definitive pre-send rejection in the consumer (spec §7.7, P67-QC-010)
     await consumer(h.makeBatch(makePayload()));
 
     const row = db.raw
-      .query(`SELECT phase, payload_json, proof_json, attempts, dispatch_state FROM review_publications`)
-      .get() as { phase: string; payload_json: string; proof_json: string | null; attempts: number; dispatch_state: string };
+      .query(`SELECT id, phase, payload_json, proof_json, attempts, dispatch_state FROM review_publications`)
+      .get() as { id: string; phase: string; payload_json: string; proof_json: string | null; attempts: number; dispatch_state: string };
     expect(row.phase).toBe("failed");
     // A definitive pre-send rejection proves nothing left the Worker.
     expect(row.dispatch_state).toBe("zero-dispatch");
@@ -6296,7 +6296,9 @@ describe("definitive pre-send rejection in the consumer (spec §7.7, P67-QC-010)
     expect(JSON.parse(row.payload_json).body).toContain("mstar-inspector:publication:v1");
     expect(terminalized).toHaveLength(1);
     expect(terminalized[0]!.outcome).toBe("pre-publication-failure");
-    expect(terminalized[0]!.publicationId).toBeNull();
+    // The Check concludes on the JOURNAL's identity: the failed journal is the
+    // durable record of what was never sent, so recovery can attribute it.
+    expect(terminalized[0]!.publicationId).toBe(row.id);
 
     expect(h.kvPuts).toHaveLength(0);
   });

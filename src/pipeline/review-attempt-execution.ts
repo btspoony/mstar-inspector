@@ -5747,6 +5747,9 @@ async function collectPhase(
     }
     if (degradedOutcome.phase === "failed") {
       if (degradedOutcome.foreignPublicationId !== undefined) {
+        // The immutable journal wins, and it is the recovery lane's row: the
+        // reason must stay on the live tail or the conflict is invisible.
+        deps.log.warn(fields, degradedOutcome.reason);
         await recordForeignPublication(deps.env.DB, {
           attemptId: ref.attemptId,
           publicationId: degradedOutcome.foreignPublicationId,
@@ -7273,11 +7276,47 @@ export const WORKFLOW_INPUT_VERSION = 1;
  */
 export const WORKFLOW_INPUT_MAX_BYTES = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
 
+/**
+ * The discussion fields recovery reads back: coverage, digest and the thread
+ * snapshots the resolution pass joins on. Message bodies and item text were the
+ * paid step's input, never collect's.
+ */
+function recoveryDiscussion(discussion: Discussion): Discussion {
+  return { ...discussion, items: [] };
+}
+
+/**
+ * The recovery projection of a prepared attempt. The snapshot exists so a host
+ * that lost its instance can COLLECT and PUBLISH the paid result; the runner
+ * inputs it prepared (recheck targets/evidence, PR and discussion context, seat
+ * plan) were consumed by the paid step, whose own step result already carries
+ * them. Storing them a second time duplicated nearly a megabyte of side
+ * documents, so a legitimate maximal prepare could not arm its snapshot at all.
+ *
+ * Only fields `collectAttempt`/`publishAttempt` read are kept; the target rows
+ * keep the identity fingerprint fields, never the finding body.
+ */
+function recoveryPrepared(prepared: PreparedAttempt): PreparedAttempt {
+  return {
+    ...prepared,
+    reconFacts: [],
+    recheckInput: undefined,
+    prContext: undefined,
+    seatSelection: undefined,
+    targets: prepared.targets.map((target) => ({
+      ...target,
+      original: { ...target.original, body: "" },
+    })),
+    discussion: recoveryDiscussion(prepared.discussion),
+    askedDiscussion: recoveryDiscussion(prepared.askedDiscussion),
+  };
+}
+
 /** Serialize the snapshot, or null when it cannot be stored within its bound. */
 export function encodeWorkflowInput(ref: AttemptRef, prepared: PreparedAttempt): string | null {
   let json: string;
   try {
-    json = JSON.stringify({ version: WORKFLOW_INPUT_VERSION, ref, prepared });
+    json = JSON.stringify({ version: WORKFLOW_INPUT_VERSION, ref, prepared: recoveryPrepared(prepared) });
   } catch {
     return null;
   }

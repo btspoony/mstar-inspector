@@ -1602,10 +1602,12 @@ export async function runReviewAttemptWorkflow(
         "cleanup",
         { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
         async () => {
-          // An owed settlement keeps its launch for the lane that owns it, but a
-          // lost paid reply is stopped HERE: the child may still run and no later
-          // lane can prove a stop, so the stop-proof teardown is never held.
-          if (handedOff || (settlementOwed && cleanup.stopPaidChild !== true)) {
+          // An owed settlement keeps its launch for the lane that owns it — but
+          // stop evidence only THIS invocation holds is never held with it: a
+          // lost paid reply must still be stopped here, and a recovered process
+          // observation is the only proof of that stop any host will ever have.
+          const stopEvidence = cleanup.stopPaidChild === true || cleanup.observation != null;
+          if (handedOff || (settlementOwed && !stopEvidence)) {
             return { cleaned: false, skipped: true };
           }
           await cleanupAttempt(deps, ref, cleanup);
