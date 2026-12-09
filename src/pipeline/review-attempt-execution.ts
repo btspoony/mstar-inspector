@@ -8124,8 +8124,10 @@ export type CleanupInput = {
    * it is about to destroy.
    */
   observation?: SandboxTeardownObservation | null;
-  /** Why the observation lane stopped; `none` when no observation existed. */
+  /** Why the observation lane stopped; "none" when no observation existed. */
   stopReason?: SandboxStopReason;
+  /** The durable settled-cleanup lease may resume a no-paid teardown it started. */
+  settledCleanup?: boolean;
 };
 
 export async function cleanupAttempt(
@@ -8185,8 +8187,8 @@ export async function cleanupAttempt(
         if (verdict.kind === "persisted") persistedObservation = verdict.execution.observation ?? null;
         break;
       case "owned-by-cleanup":
-        containerMayExist = false;
-        retention = undefined;
+        containerMayExist = input.settledCleanup === true;
+        retention = input.settledCleanup === true ? { kind: "no-paid-work" } : undefined;
         break;
       case "unrecognised":
         containerMayExist = true;
