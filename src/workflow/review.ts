@@ -40,6 +40,7 @@ import {
   type TransientFacts,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
+import { RESULT_READ_NONCE_PLACEHOLDER } from "../pipeline/gitops";
 import type { SandboxStopReason, SandboxTeardownObservation } from "../pipeline/sandbox";
 import {
   acquireAttemptEventClock,
@@ -156,27 +157,51 @@ function isPhaseStepResult<Outcome>(value: unknown): value is PhaseStepResult<Ou
 }
 
 /**
- * Which diagnostic batches the handoff gives up, IN ORDER: older repetitive
- * `running` observations first (oldest first), then the newest remaining
- * batches. Sustained polling produces many interchangeable `running` probes,
- * while the terminal observation and the result-read evidence are what explain
- * a settled attempt — they are the last thing the cut may take. Kept batches
+ * Which class one diagnostic batch belongs to for the handoff cut. `repeated`
+ * holds interchangeable `running` probes; `terminal` holds the evidence that
+ * explains a settled attempt (a terminal process observation, or the
+ * nonce-bound result read, recognized by the observer's fixed placeholder in
+ * its recorded command); everything else is ordinary diagnostics.
+ */
+function diagnosticPriority(batch: AttemptEventInput[]): "repeated" | "ordinary" | "terminal" {
+  let repeated = batch.length > 0;
+  for (const event of batch) {
+    if (event.event === "sandbox_process_observed") {
+      // Any state other than `running` is terminal evidence.
+      if (event.data?.state === "running") continue;
+      return "terminal";
+    }
+    if (
+      event.event === "sandbox_command_finished" &&
+      typeof event.data?.command === "string" &&
+      event.data.command.includes(RESULT_READ_NONCE_PLACEHOLDER)
+    ) {
+      return "terminal";
+    }
+    repeated = false;
+  }
+  return repeated ? "repeated" : "ordinary";
+}
+
+/**
+ * Which diagnostic batches the handoff gives up, IN ORDER: repeated `running`
+ * probes first (oldest first), then ordinary diagnostics (oldest first), and —
+ * only when `includeTerminal` says the hard bound leaves no choice — the
+ * terminal observation and the result-read evidence, newest first. Kept batches
  * keep their causal order, and the cut accounting is unchanged.
  */
-function diagnosticDropOrder(batches: AttemptEventInput[][]): number[] {
-  const repeatedRunning = (batch: AttemptEventInput[]): boolean =>
-    batch.length > 0 &&
-    batch.every(
-      (event) =>
-        event.event === "sandbox_process_observed" &&
-        (event.data as { state?: unknown } | undefined)?.state === "running",
-    );
+function diagnosticDropOrder(batches: AttemptEventInput[][], includeTerminal: boolean): number[] {
+  const priorities = batches.map(diagnosticPriority);
   const order: number[] = [];
-  for (let index = 0; index < batches.length; index += 1) {
-    if (repeatedRunning(batches[index]!)) order.push(index);
+  for (const wanted of ["repeated", "ordinary"] as const) {
+    for (let index = 0; index < batches.length; index += 1) {
+      if (priorities[index] === wanted) order.push(index);
+    }
   }
-  for (let index = batches.length - 1; index >= 0; index -= 1) {
-    if (!repeatedRunning(batches[index]!)) order.push(index);
+  if (includeTerminal) {
+    for (let index = batches.length - 1; index >= 0; index -= 1) {
+      if (priorities[index] === "terminal") order.push(index);
+    }
   }
   return order;
 }
@@ -223,7 +248,7 @@ function boundDiagnostics(base: unknown, batches: AttemptEventInput[][]): Diagno
   const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
   const dropped = new Set<number>();
   let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
-  for (const index of diagnosticDropOrder(batches)) {
+  for (const index of diagnosticDropOrder(batches, true)) {
     if (baseBytes + diagnosticBytes <= limit && diagnosticBytes <= DIAGNOSTIC_TOTAL_MAX_BYTES) break;
     dropped.add(index);
     diagnosticBytes -= sizes[index]!;
@@ -254,7 +279,7 @@ export function boundPhaseStepResult<Outcome, Plain = Outcome>(
   const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
   const dropped = new Set<number>();
   let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
-  const order = diagnosticDropOrder(batches);
+  const order = diagnosticDropOrder(batches, false);
   let cursor = 0;
   const dropNext = (): boolean => {
     const index = order[cursor];
@@ -264,16 +289,22 @@ export function boundPhaseStepResult<Outcome, Plain = Outcome>(
     diagnosticBytes -= sizes[index]!;
     return true;
   };
-  // Aggregate diagnostic cap first (older repetitive running probes go first),
-  // then fit the wrapper through the same order.
+  // Aggregate diagnostic cap first (repeated running probes, then ordinary
+  // diagnostics), then fit the wrapper through the same order.
   while (diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES && dropNext()) {}
+  const fallbackHandoff = (): DiagnosticHandoff => handoffOf(batches, sizes, new Set(batches.keys()));
+  if (diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES) {
+    return { result: plain, handoff: fallbackHandoff(), fallback: true, outOfBand: batches };
+  }
   for (;;) {
     const handoff = handoffOf(batches, sizes, dropped);
     const result = wrapper(handoff);
     if (serializedBytes(result) <= limit) return { result, handoff, fallback: false, outOfBand: [] };
-    // Every batch is already dropped: state the ACTUAL out-of-band volume so
-    // the warning carries real counts before any best-effort write starts.
-    if (!dropNext()) return { result: plain, handoff, fallback: true, outOfBand: batches };
+    if (dropNext()) continue;
+    // Only the terminal observation and the result read remain: hand the
+    // batches to the existing out-of-band fallback instead of dropping the
+    // evidence that explains the attempt. Its counts state the whole cut.
+    return { result: plain, handoff: fallbackHandoff(), fallback: true, outOfBand: batches };
   }
 }
 

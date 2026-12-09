@@ -793,13 +793,19 @@ export const PROCESS_EVIDENCE_WRAPPER = [
 ].join("\n");
 
 /**
- * The `running`/`lost` decision once no exit code is published. The recorded
- * runner PID alone is not enough: the launcher reaps it BEFORE it drains its
- * copiers and publishes result/exit, so a probe landing in that ordinary
- * finalization window must not call the paid process lost while its publisher
- * can still commit. `running` therefore covers both the child and the
- * publisher; only a gone publisher with no exit is `lost`. The launcher writes
- * `publisher` under the same boot and launch nonce as the rest of the evidence.
+ * The `running`/`lost` decision once the first exit lookup found nothing. The
+ * recorded runner PID alone is not enough: the launcher reaps it BEFORE it
+ * drains its copiers and publishes result/exit, so a probe landing in that
+ * ordinary finalization window must not call the paid process lost while its
+ * publisher can still commit. `running` therefore covers both the child and
+ * the publisher.
+ *
+ * The publisher can also commit and exit BETWEEN that first lookup and this
+ * check, which would otherwise answer `lost` for a launch that did finalize.
+ * So before answering `lost`, the exit file is read ONE more time: exit
+ * evidence stays authoritative, and the extra read is a single pass — no wait
+ * and no retry loop. The launcher writes `publisher` under the same boot and
+ * launch nonce as the rest of the evidence.
  *
  * Composed into the probe and exported so the suite can execute the exact
  * decision against evidence on a host with no `/proc` boot identity.
@@ -807,7 +813,9 @@ export const PROCESS_EVIDENCE_WRAPPER = [
 export const PROCESS_LIVENESS_WRAPPER = [
   'if kill -0 "$pid" 2>/dev/null; then printf \'state=running\\n\'; else',
   'pub=$(cat "$dir/publisher" 2>/dev/null)',
-  'if [ -n "$pub" ] && kill -0 "$pub" 2>/dev/null; then printf \'state=running\\n\'; else printf \'state=lost\\n\'; fi',
+  'if [ -n "$pub" ] && kill -0 "$pub" 2>/dev/null; then printf \'state=running\\n\'; else',
+  `if [ -f "$dir/exit" ]; then printf 'exit=%s\\n' "$(cat "$dir/exit")"; else printf 'state=lost\\n'; fi`,
+  'fi',
   'fi',
 ].join("\n");
 

@@ -484,6 +484,13 @@ export function processEvidenceDir(attemptId: string): string {
 const LAUNCH_NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 /**
+ * The fixed stand-in the observer records in place of the launch nonce. It is
+ * also how the Workflow recognizes the nonce-bound result read in a diagnostic
+ * batch, without reading any command text beyond this marker.
+ */
+export const RESULT_READ_NONCE_PLACEHOLDER = "<launch-nonce>";
+
+/**
  * Bounded read of the attempt's COMPLETE result document — the artefact a
  * caller reads after a lost reply, in the same transport as `readReportCommand`
  * (existence probe → absent flag, `head -c` byte bound → overflow flag). The
@@ -511,7 +518,7 @@ export function processResultReadCommand(attemptId: string, launchNonce: string)
  * representation is what may reach a log (ADR sandbox-observation).
  */
 export function processResultReadDiagnosticCommand(attemptId: string): ShellCommand {
-  return resultReadScript(processEvidenceDir(attemptId), "<launch-nonce>");
+  return resultReadScript(processEvidenceDir(attemptId), RESULT_READ_NONCE_PLACEHOLDER);
 }
 
 function resultReadScript(dir: string, nonce: string): ShellCommand {

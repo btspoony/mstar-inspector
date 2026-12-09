@@ -3854,6 +3854,54 @@ describe("SandboxV1 process evidence launch", () => {
     }
   });
 
+  test("an exit committed during the probe is observed instead of lost, and its document collected", async () => {
+    const attempt = `commit-race-${crypto.randomUUID()}`;
+    const dir = join(PROCESS_DIR_ROOT, attempt);
+    mkdirSync(dir, { recursive: true });
+    try {
+      // The runner is already gone. `publisher` is a FIFO so the test controls
+      // the exact moment of the finalization: the publisher's open of the FIFO
+      // only returns once the decision is READING it, i.e. after the probe's
+      // first exit lookup has already found nothing.
+      const dead = Bun.spawnSync(["/bin/sh", "-c", "exit 0"]);
+      expect(dead.exitCode).toBe(0);
+      writeFileSync(join(dir, "pid"), String(dead.pid));
+      writeFileSync(join(dir, "launch-nonce"), "nonce-commit-race");
+      writeFileSync(join(dir, "result"), "the paid result");
+      expect(Bun.spawnSync(["mkfifo", join(dir, "publisher")]).exitCode).toBe(0);
+
+      const publisher = Bun.spawn([
+        "/bin/sh",
+        "-c",
+        // Rendezvous → publish the exit → hand over the now-dead publisher PID.
+        `exec 3> '${dir}/publisher'; printf '0' > '${dir}/exit.part' && mv '${dir}/exit.part' '${dir}/exit'; printf %s ${dead.pid} >&3`,
+      ]);
+      // ONE invocation of the probe's decision, past its first exit lookup.
+      const decision = Bun.spawnSync([
+        "/bin/sh",
+        "-c",
+        `dir=${dir}\nmax=${PROCESS_TAIL_MAX_BYTES}\npid=$(cat "$dir/pid" 2>/dev/null) || exit 4\n` +
+          `if [ -f "$dir/exit" ]; then printf 'exit=%s\\n' "$(cat "$dir/exit")"; else\n${PROCESS_LIVENESS_WRAPPER}\nfi`,
+      ])
+        .stdout.toString()
+        .trim();
+      expect(decision).toBe("exit=0");
+      expect(decision).not.toContain("state=lost");
+      expect(await publisher.exited).toBe(0);
+
+      // The same attempt's document is collectible through the real bound read:
+      // no second launch, no paid replay.
+      const read = Bun.spawnSync(["/bin/sh", "-c", processResultReadCommand(attempt, "nonce-commit-race")])
+        .stdout.toString()
+        .trimEnd();
+      const at = read.lastIndexOf("\n");
+      expect(read.slice(0, at)).toBe("the paid result");
+      expect(read.slice(at + 1).trim()).toBe("0");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("the probe refuses a directory it cannot read instead of guessing a state", () => {
     const result = Bun.spawnSync([
       "/bin/sh",

@@ -10,7 +10,7 @@ import {
   VALID_OUTPUT,
   type ScriptedObservation,
 } from "../helpers/consumer-fixtures";
-import { PROCESS_DIR_ROOT } from "../../src/pipeline/gitops";
+import { PROCESS_DIR_ROOT, processResultReadDiagnosticCommand } from "../../src/pipeline/gitops";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { withFrozenClock } from "../helpers/clock";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
@@ -1000,7 +1000,12 @@ describe("the diagnostic handoff keeps the terminal observation", () => {
           event: "sandbox_command_finished",
           attempt_id: ATTEMPT_ID,
           workflow_instance: ATTEMPT_ID,
-          data: { method: "run_marked", command: "the result read", result: "ran", exit_code: 0 },
+          data: {
+            method: "run_marked",
+            command: processResultReadDiagnosticCommand(ATTEMPT_ID),
+            result: "ran",
+            exit_code: 0,
+          },
         },
       ] as AttemptEventInput[],
     ];
@@ -1049,5 +1054,86 @@ describe("the diagnostic handoff keeps the terminal observation", () => {
     expect(states.slice(0, -2).every((state) => state === "running")).toBe(true);
     expect(bounded.handoff.dropped_batches).toBe(batches.length - bounded.handoff.diagnostics.length);
     expect(bounded.handoff.dropped_batches).toBeGreaterThan(0);
+  });
+
+  test("ordinary diagnostics are cut, oldest first, before the terminal evidence", () => {
+    // Mixed batches: interchangeable running probes, ordinary output, then the
+    // two facts that explain the attempt: the terminal observation and the
+    // nonce-bound result read.
+    const tail = "o".repeat(8 * 1024);
+    const ordinary = (index: number): AttemptEventInput[] => [
+      {
+        source: "sandbox",
+        event: "sandbox_output",
+        attempt_id: ATTEMPT_ID,
+        workflow_instance: ATTEMPT_ID,
+        content: tail,
+        data: { stream: "stdout", bytes_total: tail.length, bytes_kept: tail.length, truncated: false, index },
+      },
+    ];
+    const batches = [
+      ...Array.from({ length: 40 }, (_, index) => ordinary(index)),
+      ...Array.from({ length: 40 }, () => probeEvent("running", null, tail)),
+      probeEvent("exited", 0, tail),
+      [
+        {
+          source: "sandbox",
+          event: "sandbox_command_finished",
+          attempt_id: ATTEMPT_ID,
+          workflow_instance: ATTEMPT_ID,
+          data: {
+            method: "run_marked",
+            command: processResultReadDiagnosticCommand(ATTEMPT_ID),
+            result: "ran",
+            exit_code: 0,
+          },
+        },
+      ] as AttemptEventInput[],
+    ];
+    const bounded = boundPhaseStepResult(
+      batches,
+      (diagnostics) => ({ status: "ok" as const, outcome: { kind: "ok" }, diagnostics, recorded: null }),
+      { status: "ok" as const, outcome: { kind: "ok" }, diagnostics: null, recorded: null },
+    );
+
+    expect(bounded.fallback).toBe(false);
+    const kept = bounded.handoff.diagnostics.flat();
+    // Every running probe went first; the terminal observation and the result
+    // read are retained.
+    expect(kept.filter((event) => event.event === "sandbox_process_observed").map((event) => event.data!.state)).toEqual([
+      "exited",
+    ]);
+    expect(kept.some((event) => event.event === "sandbox_command_finished")).toBe(true);
+    // Ordinary diagnostics were cut from the OLDEST end: the survivors are one
+    // contiguous newest run of indices, and the cut is stated.
+    const keptOrdinary = kept
+      .filter((event) => event.event === "sandbox_output")
+      .map((event) => Number(event.data!.index));
+    expect(keptOrdinary.length).toBeLessThan(40);
+    expect(keptOrdinary).toEqual(
+      Array.from({ length: keptOrdinary.length }, (_, offset) => 40 - keptOrdinary.length + offset),
+    );
+    expect(bounded.handoff.dropped_batches).toBe(batches.length - bounded.handoff.diagnostics.length);
+    expect(bounded.handoff.dropped_batches).toBeGreaterThan(0);
+    // Causal order is unchanged: the terminal evidence stays last.
+    expect(kept.at(-1)?.event).toBe("sandbox_command_finished");
+    expect(kept.at(-2)?.event).toBe("sandbox_process_observed");
+  });
+
+  test("terminal evidence goes to the out-of-band fallback when the step result cannot fit", () => {
+    // A terminal observation alone can exceed the aggregate cap; the handoff
+    // must not silently drop it — it returns the existing bounded fallback and
+    // hands every batch to the best-effort out-of-band write instead.
+    const terminal = probeEvent("exited", 0, "z".repeat(300 * 1024));
+    const bounded = boundPhaseStepResult(
+      [terminal],
+      (diagnostics) => ({ status: "ok" as const, outcome: { kind: "ok" }, diagnostics, recorded: null }),
+      { status: "ok" as const, outcome: { kind: "ok" }, diagnostics: null, recorded: null },
+    );
+
+    expect(bounded.fallback).toBe(true);
+    expect(bounded.outOfBand).toEqual([terminal]);
+    expect(bounded.handoff.diagnostics).toEqual([]);
+    expect(bounded.handoff.dropped_batches).toBe(1);
   });
 });
