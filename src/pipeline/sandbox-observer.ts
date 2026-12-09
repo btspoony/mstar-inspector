@@ -18,7 +18,13 @@ import {
 } from "../contracts/log-event";
 import type { D1Like } from "../store/types";
 import { redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
-import type { ExecStreamEvidence, MarkedRun, ProvisionOutcome, ReviewSandbox } from "./sandbox";
+import type {
+  ExecStreamEvidence,
+  MarkedRun,
+  ProvisionOutcome,
+  ReviewSandbox,
+  SandboxObservation,
+} from "./sandbox";
 import type { ReviewAttemptProgress } from "./review-attempt";
 import type { ShellCommand } from "./shell-command";
 
@@ -267,6 +273,42 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
     };
   };
 
+  /**
+   * One observation probe as durable evidence: the closed state plus the
+   * bounded, redacted fields the probe actually answered. The launch nonce is
+   * deliberately absent — it is an ownership proof for recovery, not content.
+   */
+  const observationEvent = (
+    observation: SandboxObservation | null,
+    startedAt: number,
+  ): AttemptEventInput => {
+    const secrets = observe.progress.secretValues;
+    const state = observation?.state ?? "unavailable";
+    const tail = (text: string | null): string | null =>
+      text === null || text === ""
+        ? null
+        : tailByBytes(redactExactSecrets(redactSecrets(text), secrets), COMMAND_TAIL_BYTES);
+    return {
+      source: "sandbox",
+      event: "sandbox_process_observed",
+      attempt_id: observe.attemptId,
+      workflow_instance: observe.attemptId,
+      stage: observe.progress.failureStage,
+      outcome: state === "exited" || state === "running" ? "ok" : "unknown",
+      duration_ms: Math.max(0, Date.now() - startedAt),
+      data: {
+        state,
+        pid: observation?.pid ?? null,
+        boot_id: observation?.bootId ?? null,
+        started_at: observation?.startedAt ?? null,
+        exit_code: observation?.exitCode ?? null,
+        complete: observation?.complete ?? false,
+        stdout_tail: tail(observation?.stdoutTail ?? null),
+        stderr_tail: tail(observation?.stderrTail ?? null),
+      },
+    };
+  };
+
   const streamEvents = (evidence: ExecStreamEvidence): AttemptEventInput[] => {
     const secrets = observe.progress.secretValues;
     const events: AttemptEventInput[] = [];
@@ -492,7 +534,19 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
     },
 
     destroyMarked: (marker, retention) => handle.destroyMarked(marker, retention),
-    observeProcess: (marker, attemptId, opts) => handle.observeProcess(marker, attemptId, opts),
+    observeProcess: async (marker, attemptId, opts) => {
+      const startedAt = Date.now();
+      try {
+        const observation = await handle.observeProcess(marker, attemptId, opts);
+        record(() => [observationEvent(observation, startedAt)]);
+        return observation;
+      } catch (err) {
+        // A probe that could not answer observed nothing: the closed
+        // `unavailable` state is the honest record of that attempt.
+        record(() => [observationEvent(null, startedAt)]);
+        throw err;
+      }
+    },
     destroy: () => handle.destroy(),
     ...(handle.revoke === undefined ? {} : { revoke: () => handle.revoke!() }),
   };

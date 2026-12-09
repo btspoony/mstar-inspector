@@ -169,6 +169,44 @@ export type SandboxObservation = {
 };
 
 /**
+ * Why the recovered observation lane stopped looking at the paid process. It is
+ * the teardown input's own account: `none` means no observation ever existed
+ * (the normal reply path), never a synthesized state.
+ */
+export type SandboxStopReason =
+  | "exited"
+  | "lost"
+  | "unavailable"
+  | "deadline_exhausted"
+  | "result_uncollectible"
+  | "none";
+
+/**
+ * Shape check for an observation crossing a durable boundary (a persisted
+ * execution or a rebuilt error). A partial or foreign-shaped value is no
+ * observation at all — callers treat it as absent rather than repairing it.
+ */
+export function isSandboxObservation(value: unknown): value is SandboxObservation {
+  if (value === null || typeof value !== "object") return false;
+  const stored = value as Record<string, unknown>;
+  const state = stored.state;
+  if (state !== "running" && state !== "exited" && state !== "lost" && state !== "unavailable") return false;
+  const nullableString = (field: unknown): boolean => field === null || typeof field === "string";
+  const nullableNumber = (field: unknown): boolean =>
+    field === null || (typeof field === "number" && Number.isFinite(field));
+  return (
+    nullableNumber(stored.pid) &&
+    nullableString(stored.bootId) &&
+    nullableNumber(stored.startedAt) &&
+    nullableNumber(stored.exitCode) &&
+    nullableString(stored.launchNonce) &&
+    nullableString(stored.stdoutTail) &&
+    nullableString(stored.stderrTail) &&
+    typeof stored.complete === "boolean"
+  );
+}
+
+/**
  * Structured correlation and redaction for the ONE paid exec. Only
  * `runPaidCommand` supplies it: a non-paid command keeps the buffered path.
  */

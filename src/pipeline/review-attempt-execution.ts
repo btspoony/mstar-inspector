@@ -128,7 +128,14 @@ import {
 } from "../../packages/shared/src/recheck-wire";
 import { BODY_TRUNCATED_SUFFIX, boundDiscussion } from "./discussion-context";
 import { buildLineIntent, sha256Hex } from "./review-threads";
-import { type DestroyOutcome, type RetentionProof, type ReviewSandbox } from "./sandbox";
+import {
+  isSandboxObservation,
+  type DestroyOutcome,
+  type RetentionProof,
+  type ReviewSandbox,
+  type SandboxObservation,
+  type SandboxStopReason,
+} from "./sandbox";
 import type { ShellCommand } from "./shell-command";
 import {
   BudgetExhaustedError,
@@ -2525,6 +2532,13 @@ export type PhaseFailure =
        * child, so those keep the retention veto.
        */
       paidChildMayRun?: true;
+      /**
+       * The recovery lane's final observation and why it stopped, carried to
+       * cleanup as plain data so teardown records it instead of probing a
+       * container it is about to destroy.
+       */
+      observation?: SandboxObservation;
+      stopReason?: SandboxStopReason;
     })
   | (PhaseFailureBase & { class: "moved-head"; phase: "prepare" })
   | (PhaseFailureBase & { class: "container-lost"; phase: "review" })
@@ -3594,6 +3608,34 @@ export function transientFactsOf(err: unknown): TransientFacts | undefined {
 }
 
 /**
+ * The teardown evidence a lost paid reply carries as own properties. The
+ * observation was redacted and bounded where it was produced; only its shape is
+ * validated here, and anything unreadable is dropped rather than repaired.
+ */
+const SANDBOX_STOP_REASONS: readonly SandboxStopReason[] = [
+  "exited",
+  "lost",
+  "unavailable",
+  "deadline_exhausted",
+  "result_uncollectible",
+  "none",
+];
+
+function teardownEvidenceOf(err: object): {
+  observation?: SandboxObservation;
+  stopReason?: SandboxStopReason;
+} {
+  const observation = safeStringProp(err, "observation");
+  const stopReason = safeStringProp(err, "stopReason");
+  return {
+    ...(isSandboxObservation(observation) ? { observation } : {}),
+    ...(SANDBOX_STOP_REASONS.includes(stopReason as SandboxStopReason)
+      ? { stopReason: stopReason as SandboxStopReason }
+      : {}),
+  };
+}
+
+/**
  * The D6 classifier: a phase wrapper's terminal outcome becomes a `PhaseFailure`
  * record, everything else stays a THROW so the STEP's own retry policy decides:
  * the non-paid steps declare none and inherit the platform default, the paid
@@ -3693,7 +3735,9 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
       class: "unknown",
       containerStateUnknown,
       code,
-      ...(err instanceof PaidExecReplyLostError ? { paidChildMayRun: true as const } : {}),
+      ...(err instanceof PaidExecReplyLostError
+        ? { paidChildMayRun: true as const, ...teardownEvidenceOf(err) }
+        : {}),
     };
   }
   if (err instanceof ContainerLostBeforePaidError || err instanceof ContainerLostAfterClaimError) {
@@ -7113,8 +7157,11 @@ export async function settleAttemptFailure(
  * confirmed no-result outcome is durable, then release the admission row. The
  * one exception is a lost PAID reply: its child can never be collected, so the
  * container is destroyed outright and that destroy is the stop proof the
- * release requires. Capacity is never released on unknown container state, and
- * cleanup never replaces collection.
+ * release requires — but only when the recovery lane's final observation proves
+ * the stop (an exited process, or an exhausted observation window under this
+ * invocation's explicit stop intent). An unavailable observation proves
+ * nothing, so capacity stays held. Cleanup never probes a destroyed container
+ * and never replaces collection.
  */
 export type CleanupInput = {
   headSha?: string | null;
@@ -7133,6 +7180,14 @@ export type CleanupInput = {
    * owner may still be active there.
    */
   stopPaidChild?: boolean;
+  /**
+   * The recovery lane's FINAL observation, or an explicit `null` when it
+   * answered nothing. Teardown records its state; it never probes a container
+   * it is about to destroy.
+   */
+  observation?: SandboxObservation | null;
+  /** Why the observation lane stopped; `none` when no observation existed. */
+  stopReason?: SandboxStopReason;
 };
 
 export async function cleanupAttempt(
@@ -7173,6 +7228,7 @@ export async function cleanupAttempt(
   let containerMayExist = claimed;
   let discarded: DestroyOutcome | null = null;
   let inflightReleased = false;
+  let persistedObservation: SandboxObservation | null = null;
   if (claimed) {
     retention = { kind: "no-paid-work" };
     containerMayExist = (await readAttemptActivation(deps.env.DB, attemptId))?.activated === true;
@@ -7188,6 +7244,7 @@ export async function cleanupAttempt(
       case "paid-failed":
         containerMayExist = true;
         retention = { kind: "retained" };
+        if (verdict.kind === "persisted") persistedObservation = verdict.execution.observation ?? null;
         break;
       case "owned-by-cleanup":
         containerMayExist = false;
@@ -7205,8 +7262,31 @@ export async function cleanupAttempt(
         return noLaunchState(verdict);
     }
   }
+  const observation = input.observation !== undefined ? input.observation : persistedObservation;
+  const stopReason: SandboxStopReason =
+    input.stopReason ??
+    (observation === null ? "none" : observation.state === "exited" ? "exited" : "unavailable");
+  const processState = observation?.state ?? "unavailable";
+  const observationComplete = observation?.complete === true;
+  // A stop is proven by an EXITED process, or by an observation window that is
+  // exhausted: `lost` needs this invocation's explicit stop intent, and a
+  // deadline spent without an answer proves the window, not the process state.
+  // `unavailable` alone is never a stop (ADR sandbox-observation).
+  const stopProven =
+    observation?.state === "exited" ||
+    (input.stopPaidChild === true && (stopReason === "lost" || stopReason === "deadline_exhausted"));
   let containerUnproven = retention === undefined || input.unproven === true;
-  if (input.stopPaidChild === true && containerMayExist) {
+  if (input.stopPaidChild === true && containerMayExist && !stopProven) {
+    containerUnproven = true;
+    deps.log.warn(
+      {
+        ...(fields ?? baseFields ?? payloadIdentityFields(payload)),
+        sandbox_id: sandboxId,
+        event: "sandbox_teardown_unproven",
+      },
+      `sandbox stop unproven: the final observation is ${processState} (${stopReason}) — capacity held, nothing released`,
+    );
+  } else if (input.stopPaidChild === true && containerMayExist) {
     // The originating invocation's lost paid reply is not evidence the child
     // stopped, so no retention proof authorises a marked destroy. The attempt's
     // own container is the one that may still run its uncollectable child: a
@@ -7287,6 +7367,9 @@ export async function cleanupAttempt(
       result: containerUnproven ? "unproven" : (discarded ?? "unknown"),
       retention: retention === undefined ? "unknown" : retention.kind,
       inflight_released: inflightReleased,
+      process_state: processState,
+      stop_reason: stopReason,
+      observation_complete: observationComplete,
     },
     { source: "sandbox" },
   );

@@ -29,6 +29,7 @@ const { acquireInflight } = await import("../../src/store/inflight-store");
 const { attemptSandboxId, claimReviewAttempt, readReviewLaunch } = await import("../../src/pipeline/review-attempt");
 const { prepareAttempt, reviewAttempt, collectAttempt } = await import("../../src/pipeline/review-attempt-execution");
 const { readPublication } = await import("../../src/store/finding-lifecycle");
+const { readAttemptEvents } = await import("../../src/store/attempt-log-store");
 
 const ATTEMPT_ID = "attempt-reply-lost-0001";
 
@@ -41,6 +42,13 @@ function failureRows(db: TestD1): unknown[] {
   return db.raw.prepare("SELECT id FROM review_failures").all() as unknown[];
 }
 
+async function teardownOf(db: TestD1, attemptId = ATTEMPT_ID): Promise<Array<Record<string, unknown>>> {
+  const events = await readAttemptEvents(db as never, attemptId);
+  return events
+    .filter((event) => event.event === "sandbox_teardown")
+    .map((event) => event.data as Record<string, unknown>);
+}
+
 describe("a lost paid reply stops the container before releasing the guard", () => {
   test("the workflow's cleanup destroys the child, frees the slot and admits a successor", async () => {
     const h = createConsumerHarness();
@@ -49,6 +57,9 @@ describe("a lost paid reply stops the container before releasing the guard", () 
     registerGitOpsCommands(h.sandbox, payload);
     h.sandbox.resolvedSha = SHA;
     h.sandbox.runnerError = new Error("the exec's reply was lost");
+    // The observation lane answers `lost`: the child is gone with no exit code,
+    // so THIS invocation's stop intent authorizes the destroy, recorded as lost.
+    h.sandbox.observations = [{ ...RUNNING, state: "lost" }];
     const ref = makeAttemptRef(payload, ATTEMPT_ID);
     expect(
       await acquireInflight(db as never, ref.inflight.key, {
@@ -106,6 +117,17 @@ describe("a lost paid reply stops the container before releasing the guard", () 
     expect(
       h.logLines.filter((line) => line.fields.event === "sandbox_teardown_unproven"),
     ).toHaveLength(0);
+    // The teardown records the observation it acted on: lost, not a clean exit.
+    expect(await teardownOf(db)).toEqual([
+      {
+        result: "destroyed",
+        retention: "unknown",
+        inflight_released: true,
+        process_state: "lost",
+        stop_reason: "lost",
+        observation_complete: false,
+      },
+    ]);
     // With the stop proven, the same successor admission now lands.
     expect(
       await acquireInflight(db as never, ref.inflight.key, {
@@ -126,6 +148,7 @@ describe("a lost paid reply stops the container before releasing the guard", () 
     registerGitOpsCommands(h.sandbox, payload);
     h.sandbox.resolvedSha = SHA;
     h.sandbox.runnerError = new Error("the exec's reply was lost");
+    h.sandbox.observations = [{ ...RUNNING, state: "lost" }];
     h.sandbox.destroyError = new Error("destroy rpc lost");
     const ref = makeAttemptRef(payload, ATTEMPT_ID);
     expect(
@@ -188,6 +211,114 @@ describe("a lost paid reply stops the container before releasing the guard", () 
     expect(h.sandbox.destroyCalls).toBe(0);
     // The veto leaves the admission row exactly where it was.
     expect(inflightRows(db)).toEqual([ATTEMPT_ID]);
+  });
+});
+
+describe("teardown records the final observation", () => {
+  test("a recovered success carries its exited observation into teardown without a second probe", async () => {
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [exited(0)];
+      publishResult(h, JSON.stringify(VALID_OUTPUT));
+    });
+    expect(await reviewAttempt(run.deps, run.ref, run.prepared)).toMatchObject({ state: "persisted" });
+
+    const pending: Promise<unknown>[] = [];
+    run.deps.background = { waitUntil: (promise) => pending.push(promise) };
+    expect(await cleanupAttempt(run.deps, run.ref)).toEqual({ retention: "retained" });
+    await Promise.allSettled(pending);
+
+    expect(await teardownOf(run.db)).toEqual([
+      {
+        result: "destroyed",
+        retention: "retained",
+        inflight_released: true,
+        process_state: "exited",
+        stop_reason: "exited",
+        observation_complete: true,
+      },
+    ]);
+    // Cleanup read the persisted observation: it never probed the container again.
+    expect(run.h.sandbox.observeCalls).toBe(1);
+  });
+
+  test("an unavailable observation never destroys the child: capacity stays held", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerError = new Error("the exec's reply was lost");
+    h.sandbox.observations = [{ ...RUNNING, state: "unavailable" }];
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    expect(
+      await acquireInflight(db as never, ref.inflight.key, {
+        systemCap: 32,
+        workspaceCap: 16,
+        attemptId: ATTEMPT_ID,
+        ttlSeconds: 900,
+        headSha: SHA,
+        now: new Date().toISOString(),
+      }),
+    ).toEqual({ ok: true });
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+    await Promise.allSettled(pending);
+
+    expect(h.sandbox.destroyCalls).toBe(0);
+    expect(inflightRows(db)).toEqual([ATTEMPT_ID]);
+    expect(h.logLines.filter((line) => line.fields.event === "sandbox_teardown_unproven")).toHaveLength(1);
+    expect(await teardownOf(db)).toEqual([
+      {
+        result: "unproven",
+        retention: "unknown",
+        inflight_released: false,
+        process_state: "unavailable",
+        stop_reason: "unavailable",
+        observation_complete: false,
+      },
+    ]);
+  });
+
+  test("a spent observation window records deadline_exhausted and stops the running child", async () => {
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [RUNNING];
+    });
+    // The paid call had already spent the attempt's window: the lane may take
+    // one probe, then the same frozen deadline ends it.
+    run.prepared.runnerDeadlineMs = Date.now() + 300;
+
+    const outcome = await reviewAttempt(run.deps, run.ref, run.prepared);
+    if (!("failure" in outcome) || outcome.failure.class !== "unknown") {
+      throw new Error("expected the classified unknown");
+    }
+    expect(outcome.failure).toMatchObject({
+      paidChildMayRun: true,
+      stopReason: "deadline_exhausted",
+      observation: { state: "running" },
+    });
+
+    const pending: Promise<unknown>[] = [];
+    run.deps.background = { waitUntil: (promise) => pending.push(promise) };
+    await cleanupAttempt(run.deps, run.ref, {
+      stopPaidChild: true,
+      observation: outcome.failure.observation ?? null,
+      stopReason: outcome.failure.stopReason,
+    });
+    await Promise.allSettled(pending);
+
+    expect(await teardownOf(run.db)).toEqual([
+      {
+        result: "destroyed",
+        retention: "unknown",
+        inflight_released: true,
+        process_state: "running",
+        stop_reason: "deadline_exhausted",
+        observation_complete: false,
+      },
+    ]);
+    expect(run.h.sandbox.observeCalls).toBe(1);
   });
 });
 

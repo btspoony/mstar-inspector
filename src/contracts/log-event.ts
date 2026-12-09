@@ -70,6 +70,7 @@ export const ATTEMPT_EVENT_NAMES = Object.freeze([
   "runner_fact",
   "runner_document_read",
   "sandbox_command_finished",
+  "sandbox_process_observed",
   "sandbox_output",
   "sandbox_teardown",
   "sandbox_stream_notice",
@@ -279,9 +280,14 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
   sandbox_stream_notice: {
     notice: ["stderr_capped", "progress_capped", "heartbeat_capped", "stderr_oversized", "stderr_incomplete", "truncated"],
   },
+  sandbox_process_observed: {
+    state: ["running", "exited", "lost", "unavailable"],
+  },
   sandbox_teardown: {
     result: ["destroyed", "stopped", "unknown", "unproven"],
     retention: ["retained", "no-paid-work", "unknown"],
+    process_state: ["running", "exited", "lost", "unavailable"],
+    stop_reason: ["exited", "lost", "unavailable", "deadline_exhausted", "result_uncollectible", "none"],
   },
   runner_result: { result_kind: ["review_envelope", "budget_exhausted_signal"] },
   runner_fact: {

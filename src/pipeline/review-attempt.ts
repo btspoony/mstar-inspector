@@ -73,13 +73,15 @@ import {
   writeJsonCommand,
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
-import type {
-  DestroyOutcome,
-  ExecObserve,
-  MarkedRun,
-  RetentionProof,
-  ReviewSandbox,
-  SandboxObservation,
+import {
+  isSandboxObservation,
+  type DestroyOutcome,
+  type ExecObserve,
+  type MarkedRun,
+  type RetentionProof,
+  type ReviewSandbox,
+  type SandboxObservation,
+  type SandboxStopReason,
 } from "./sandbox";
 import {
   enqueueSandboxDiagnostics,
@@ -272,9 +274,22 @@ export class AttemptUnknownError extends Error {
  * active owner on the container, so they keep the retention veto (I-000913).
  */
 export class PaidExecReplyLostError extends AttemptUnknownError {
-  constructor(message: string, cause?: string) {
+  /**
+   * The final observation the recovery lane reached, when one existed. Both it
+   * and `stopReason` are own serializable properties, so a Workflow retry's
+   * rebuilt error still carries the teardown input.
+   */
+  readonly observation: SandboxObservation | null;
+  readonly stopReason: SandboxStopReason;
+  constructor(
+    message: string,
+    cause?: string,
+    evidence?: { observation?: SandboxObservation | null; stopReason?: SandboxStopReason },
+  ) {
     super(message, "review.paid.reply_lost", cause);
     this.name = "PaidExecReplyLostError";
+    this.observation = evidence?.observation ?? null;
+    this.stopReason = evidence?.stopReason ?? "unavailable";
   }
 }
 
@@ -999,6 +1014,7 @@ function encodeExecution(execution: ReviewAttemptExecution): string {
     report: execution.report,
     appliedProvider: execution.appliedProvider,
     ...(execution.omitted_findings === undefined ? {} : { omitted_findings: execution.omitted_findings }),
+    ...(execution.observation === undefined ? {} : { observation: execution.observation }),
   });
 }
 
@@ -1014,6 +1030,7 @@ function decodeExecution(attemptId: string, json: string): ReviewAttemptExecutio
         report?: ReportDoc | null;
         appliedProvider?: string | null;
         omitted_findings?: unknown;
+        observation?: unknown;
       }))
     | null;
   if (typeof stored?.run?.exitCode !== "number" || typeof stored.run.stdout !== "string") {
@@ -1026,6 +1043,8 @@ function decodeExecution(attemptId: string, json: string): ReviewAttemptExecutio
     typeof stored.omitted_findings === "number" && Number.isInteger(stored.omitted_findings) && stored.omitted_findings > 0
       ? stored.omitted_findings
       : undefined;
+  // A half-valid persisted observation is dropped whole: it is no observation.
+  const observation = isSandboxObservation(stored.observation) ? stored.observation : undefined;
   return {
     run: { stdout: stored.run.stdout, stderr: "", exitCode: stored.run.exitCode },
     recheck:
@@ -1033,6 +1052,7 @@ function decodeExecution(attemptId: string, json: string): ReviewAttemptExecutio
     report: stored.report ?? null,
     appliedProvider: stored.appliedProvider ?? null,
     ...(omitted === undefined ? {} : { omitted_findings: omitted }),
+    ...(observation === undefined ? {} : { observation }),
   };
 }
 
@@ -1103,6 +1123,11 @@ export type ReviewAttemptExecution = {
   recheck: RecheckRead | null;
   report: ReportDoc | null;
   appliedProvider: string | null;
+  /**
+   * The recovered process's FINAL observation, when recovery produced one.
+   * Teardown reads it from here instead of probing a destroyed container.
+   */
+  observation?: SandboxObservation;
   /**
    * Findings the RECOVERY cap dropped before the result crossed the step
    * boundary. Absent (the normal path) means no pre-collection omission; the
@@ -2175,6 +2200,7 @@ async function runPaidCommand(
       throw new PaidExecReplyLostError(
         `the paid exec was issued and its reply was lost${lostReplyCause(read)} — ${recovery.cause}`,
         read.cause,
+        { observation: recovery.observation, stopReason: recovery.reason },
       );
     }
     default:
@@ -2199,9 +2225,20 @@ type PaidRun = {
   omittedFindings?: number;
   /** This run was reconstructed from process evidence, not a live reply. */
   recovered?: true;
+  /** That process's FINAL observation; teardown's input, never a fresh probe. */
+  observation?: SandboxObservation;
 };
 
-type PaidRecovery = { kind: "recovered"; run: PaidRun } | { kind: "unknown"; cause: string };
+type PaidRecovery =
+  | { kind: "recovered"; run: PaidRun }
+  | {
+      kind: "unknown";
+      cause: string;
+      /** The last observation the lane reached, or null when it never answered. */
+      observation: SandboxObservation | null;
+      /** Why the lane stopped: the teardown input's own account. */
+      reason: SandboxStopReason;
+    };
 
 const stepEncoder = new TextEncoder();
 
@@ -2231,12 +2268,30 @@ async function recoverPaidRun(
 ): Promise<PaidRecovery> {
   const launchNonce = observe.launchNonce;
   if (launchNonce === undefined || launchNonce === "") {
-    return { kind: "unknown", cause: "this paid call carries no launch nonce — its evidence cannot be attributed" };
+    return {
+      kind: "unknown",
+      cause: "this paid call carries no launch nonce — its evidence cannot be attributed",
+      observation: null,
+      reason: "unavailable",
+    };
   }
-  if (deadlineEpochMs === undefined) return { kind: "unknown", cause: "the attempt carries no exec deadline" };
+  if (deadlineEpochMs === undefined) {
+    return {
+      kind: "unknown",
+      cause: "the attempt carries no exec deadline",
+      observation: null,
+      reason: "unavailable",
+    };
+  }
+  let last: SandboxObservation | null = null;
   for (;;) {
     if (deadlineEpochMs - Date.now() <= 0) {
-      return { kind: "unknown", cause: "the exec deadline was spent while the process was still unobserved" };
+      return {
+        kind: "unknown",
+        cause: "the exec deadline was spent while the process was still unobserved",
+        observation: last,
+        reason: "deadline_exhausted",
+      };
     }
     let observation: SandboxObservation;
     try {
@@ -2246,42 +2301,80 @@ async function recoverPaidRun(
       });
     } catch (err) {
       const detail = redactExactSecrets(redactSecrets(err instanceof Error ? err.message : String(err)), observe.redact);
-      return { kind: "unknown", cause: `the process could not be observed (${detail})` };
+      return {
+        kind: "unknown",
+        cause: `the process could not be observed (${detail})`,
+        observation: last,
+        reason: "unavailable",
+      };
     }
     // The probe may legitimately drain past the deadline (bounded by the host
     // grace), but its ANSWER is evidence only while the frozen clock still
     // holds. A late answer is unknown even when it reports `exited`/exit 0.
     if (Date.now() > deadlineEpochMs) {
-      return { kind: "unknown", cause: "the process observation answered after the exec deadline" };
+      return {
+        kind: "unknown",
+        cause: "the process observation answered after the exec deadline",
+        // Only this launch's own answer may describe this launch; a late answer
+        // that does not carry its nonce is foreign evidence like any other.
+        observation: observation.launchNonce === launchNonce ? observation : null,
+        reason: "deadline_exhausted",
+      };
     }
     if (observation.state === "unavailable") {
       // The probe refuses a marker, directory or boot identity it cannot vouch
       // for — including a REPLACED boot, so a reused PID never inherits this
       // attempt. Nothing about the paid child may be concluded from that.
-      return { kind: "unknown", cause: "the process evidence could not be read for this attempt" };
+      return {
+        kind: "unknown",
+        cause: "the process evidence could not be read for this attempt",
+        observation: observation.launchNonce === launchNonce ? observation : null,
+        reason: "unavailable",
+      };
     }
     if (observation.launchNonce !== launchNonce) {
       return {
         kind: "unknown",
         cause: "the process evidence belongs to another launch (launch nonce mismatch)",
+        observation: null,
+        reason: "unavailable",
       };
     }
     if (observation.state === "lost") {
-      return { kind: "unknown", cause: "the process disappeared without publishing an exit code" };
+      return {
+        kind: "unknown",
+        cause: "the process disappeared without publishing an exit code",
+        observation,
+        reason: "lost",
+      };
     }
     if (observation.state === "exited") {
       const exitCode = observation.exitCode;
-      if (exitCode === null) return { kind: "unknown", cause: "the process exit published no exit code" };
+      if (exitCode === null) {
+        return {
+          kind: "unknown",
+          cause: "the process exit published no exit code",
+          observation,
+          reason: "result_uncollectible",
+        };
+      }
       // A non-zero exit is classified by the caller exactly as the normal path
       // classifies it (124 included) and needs no result document.
       if (exitCode !== 0) {
         return {
           kind: "recovered",
-          run: { stdout: "", stderr: observation.stderrTail ?? "", exitCode, recovered: true },
+          run: {
+            stdout: "",
+            stderr: observation.stderrTail ?? "",
+            exitCode,
+            recovered: true,
+            observation,
+          },
         };
       }
-      return collectRecoveredResult(sandbox, marker, observe, deadlineEpochMs);
+      return collectRecoveredResult(sandbox, marker, observe, deadlineEpochMs, observation);
     }
+    last = observation;
     await pause(Math.min(RECOVERY_POLL_MS, Math.max(0, deadlineEpochMs - Date.now())));
   }
 }
@@ -2305,10 +2398,16 @@ async function collectRecoveredResult(
   marker: string,
   observe: ExecObserve,
   deadlineEpochMs: number,
+  observation: SandboxObservation,
 ): Promise<PaidRecovery> {
   const launchNonce = observe.launchNonce;
   if (launchNonce === undefined || launchNonce === "") {
-    return { kind: "unknown", cause: "this paid call carries no launch nonce — its result cannot be attributed" };
+    return {
+      kind: "unknown",
+      cause: "this paid call carries no launch nonce — its result cannot be attributed",
+      observation: null,
+      reason: "unavailable",
+    };
   }
   const command = processResultReadCommand(observe.attemptId, launchNonce);
   const openedAtMs = Date.now();
@@ -2319,20 +2418,37 @@ async function collectRecoveredResult(
     return {
       kind: "unknown",
       cause: `the result document could not be read (${execCause(err, openedAtMs, execSensitiveValues(command))})`,
+      observation,
+      reason: "result_uncollectible",
     };
   }
   // The read may be admitted in the final second and answer later (the wrapper's
   // grace only bounds the DRAIN). Its document is evidence only while the frozen
   // deadline still holds: a late `ran` is unknown and is never parsed.
   if (Date.now() > deadlineEpochMs) {
-    return { kind: "unknown", cause: "the result read answered after the exec deadline" };
+    return {
+      kind: "unknown",
+      cause: "the result read answered after the exec deadline",
+      observation,
+      reason: "result_uncollectible",
+    };
   }
   if (read.kind !== "ran" || read.exitCode !== 0) {
-    return { kind: "unknown", cause: "the result document could not be read for this attempt" };
+    return {
+      kind: "unknown",
+      cause: "the result document could not be read for this attempt",
+      observation,
+      reason: "result_uncollectible",
+    };
   }
   const document = parseBoundedRead(read.stdout, true);
   if (document.text === null) {
-    return { kind: "unknown", cause: `the process published no complete result (${document.failure})` };
+    return {
+      kind: "unknown",
+      cause: `the process published no complete result (${document.failure})`,
+      observation,
+      reason: "result_uncollectible",
+    };
   }
   const envelope = parseReviewOutput(document.text);
   const budgetSignal = envelope.ok ? { ok: false as const } : parseBudgetExhaustedSignal(document.text);
@@ -2366,7 +2482,12 @@ async function collectRecoveredResult(
     // the caller's existing classifier reads that document off stdout.
     stdout = document.text;
   } else {
-    return { kind: "unknown", cause: "the process published a result document the review parser refused" };
+    return {
+      kind: "unknown",
+      cause: "the process published a result document the review parser refused",
+      observation,
+      reason: "result_uncollectible",
+    };
   }
   // EARLY guard on the document alone: a payload that cannot fit even with no
   // side documents is refused without reading them. The ACTUAL execution (with
@@ -2382,6 +2503,8 @@ async function collectRecoveredResult(
     return {
       kind: "unknown",
       cause: `the recovered document is ${stepBytes} bytes, above the review step budget`,
+      observation,
+      reason: "result_uncollectible",
     };
   }
   return {
@@ -2391,6 +2514,7 @@ async function collectRecoveredResult(
       stderr: "",
       exitCode: 0,
       recovered: true,
+      observation,
       ...(omittedFindings === undefined ? {} : { omittedFindings }),
     },
   };
@@ -3021,6 +3145,9 @@ export async function runReviewAttempt(input: {
     // A recovered result was already capped to cross the step boundary; the
     // count it dropped must survive collection so publication still states it.
     ...(run.omittedFindings === undefined ? {} : { omitted_findings: run.omittedFindings }),
+    // The recovered process's final observation rides the durable result so
+    // teardown reads it instead of probing a container it is about to destroy.
+    ...(run.observation === undefined ? {} : { observation: run.observation }),
   };
   // A RECOVERED result must fit the ACTUAL serialized execution — the exact
   // shape `encodeExecution` persists, now carrying the post-runner side
@@ -3033,6 +3160,8 @@ export async function runReviewAttempt(input: {
     if (executionBytes > STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES) {
       throw new PaidExecReplyLostError(
         `the paid execution is ${executionBytes} bytes, above the review step budget — the recovered result is not persisted`,
+        undefined,
+        { observation: run.observation ?? null, stopReason: "result_uncollectible" },
       );
     }
   }

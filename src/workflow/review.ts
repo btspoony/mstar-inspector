@@ -852,6 +852,10 @@ export async function runReviewAttemptWorkflow(
     // (I-000913). A fencing unknown never sets this.
     if (failure?.class === "unknown" && failure.paidChildMayRun === true) {
       cleanup.stopPaidChild = true;
+      // The recovery lane's final observation rides the failure record: cleanup
+      // records it instead of probing the container it is about to destroy.
+      cleanup.observation = failure.observation ?? null;
+      if (failure.stopReason !== undefined) cleanup.stopReason = failure.stopReason;
     }
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
     // A callback that threw before returning its recorded handoff (an
