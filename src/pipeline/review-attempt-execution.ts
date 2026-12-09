@@ -131,11 +131,13 @@ import { buildLineIntent, sha256Hex } from "./review-threads";
 import {
   isSandboxTeardownObservation,
   sandboxTeardownObservation,
+  type SandboxStopReason,
+  type SandboxTeardownObservation,
+} from "./sandbox-observation";
+import {
   type DestroyOutcome,
   type RetentionProof,
   type ReviewSandbox,
-  type SandboxStopReason,
-  type SandboxTeardownObservation,
 } from "./sandbox";
 import type { ShellCommand } from "./shell-command";
 import {

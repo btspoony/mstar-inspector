@@ -77,14 +77,16 @@ import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token
 import {
   isSandboxTeardownObservation,
   sandboxTeardownObservation,
+  type SandboxObservation,
+  type SandboxStopReason,
+  type SandboxTeardownObservation,
+} from "./sandbox-observation";
+import {
   type DestroyOutcome,
   type ExecObserve,
   type MarkedRun,
   type RetentionProof,
   type ReviewSandbox,
-  type SandboxObservation,
-  type SandboxStopReason,
-  type SandboxTeardownObservation,
 } from "./sandbox";
 import {
   enqueueSandboxDiagnostics,
