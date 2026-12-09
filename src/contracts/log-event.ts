@@ -223,7 +223,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
     class: ["failure", "unknown", "moved-head", "container-lost", "config-unresolved", "budget"],
     launch: ["persisted", "unpayable", "payable", "unreadable"],
     disposition: ["owed"],
-    owner: ["incomplete-settlement", "lost-reply-sweep"],
+    owner: ["incomplete-settlement", "lost-reply-sweep", "operator"],
   },
   workflow_review_classified: {
     class: [

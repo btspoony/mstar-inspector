@@ -4198,6 +4198,85 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // The workflow's own paid step ran once; adoption issued no second one.
       expect(paidRuns()).toBe(runs + 1);
     });
+
+    test("an adopted-but-unknown settlement stays owed instead of claiming completion", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const settleResults: unknown[] = [];
+      const store = new Map<string, unknown>();
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          if (store.has(name)) return store.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
+          if (name === "review") {
+            // Adoption will run, but its collect cannot reach the commenter: a
+            // persisted result must not be reported as a concluded settlement.
+            deps.appCommenters.clear();
+            throw new Error("WorkflowInternalError: unknown internal workflows error");
+          }
+          if (name === "settle-failure") settleResults.push(output);
+          store.set(name, output);
+          return output;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      // The adoption branch ran, concluded nothing, and is reported as owed.
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed" }]);
+      expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      // The durable disposition names the persisted fence and its real lane.
+      const row = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_settlement_unobserved'",
+        )
+        .get(ATTEMPT_ID) as { data_json: string } | null;
+      expect(row).not.toBeNull();
+      expect(JSON.parse(row!.data_json)).toMatchObject({
+        step: "settle-failure",
+        step_attempt: 1,
+        phase: "review",
+        launch: "persisted",
+        disposition: "owed",
+        owner: "incomplete-settlement",
+        head_sha: SHA,
+      });
+      // No workflow_settlement_finished claiming a completed settlement.
+      const finished = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_settlement_finished'",
+        )
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(finished.some((event) => JSON.parse(event.data_json).kind === "unknown")).toBe(true);
+    });
   });
 
   test("a retired slot is never rendered as retryable-unavailable", () => {
@@ -6747,6 +6826,22 @@ describe("the Workflow's durable step trace", () => {
     expect(settlement[0]!.data.kind).toBe("unknown");
     expect(stepTrace(db).filter((row) => row.step === "settle-failure")).toHaveLength(2);
     expect(stepTrace(db).filter((row) => row.step === "cleanup")).toHaveLength(2);
+
+    // No automatic lane selects an `abandoned` launch: the disposition is
+    // explicitly operator-owned, stated durably, and alerted loudly.
+    const [unobserved] = traceRows(db).filter((row) => row.event === "workflow_settlement_unobserved");
+    expect(unobserved).toBeDefined();
+    expect(unobserved!.data).toMatchObject({
+      step: "settle-failure",
+      step_attempt: 1,
+      launch: "unpayable",
+      launch_detail: "review.container.lost_before_paid",
+      disposition: "owed",
+      owner: "operator",
+    });
+    expect(
+      h.logLines.some((line) => line.fields.error_cause?.includes("workflow_settlement_operator_owned")),
+    ).toBe(true);
   });
 
   test("a retried step stores both attempts and rethrows the same error", async () => {

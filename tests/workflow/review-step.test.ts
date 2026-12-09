@@ -11,7 +11,7 @@ import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // module (and its pipeline graph) is evaluated.
-const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
+const { runReviewAttemptWorkflow, settlementOwnerOf } = await import("../../src/workflow/review");
 
 const ATTEMPT_ID = "attempt-step-proxy-0001";
 
@@ -205,6 +205,22 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
       platform_error_class: "WorkflowInternalError",
       platform_error: "Attempt failed due to internal workflows error",
     });
+  });
+
+  test("a settlement owner names only a selector that reaches the launch state", () => {
+    // The selectors: incomplete-settlement takes absent/failed/persisted;
+    // lost-reply-sweep takes launched-without-result. Everything else has no
+    // automatic owner and must say so.
+    expect(settlementOwnerOf({ kind: "persisted", persistedAtMs: Date.now() })).toBe("incomplete-settlement");
+    expect(settlementOwnerOf({ kind: "unpayable", code: "review.container.lost_after_claim" })).toBe(
+      "incomplete-settlement",
+    );
+    expect(settlementOwnerOf({ kind: "unpayable", code: "review.paid.reply_lost" })).toBe("lost-reply-sweep");
+    // A provisioned/pre-payment launch and an abandoned-after-cleanup one are
+    // selected by neither lane; an unreadable fence names no state at all.
+    expect(settlementOwnerOf({ kind: "payable" })).toBe("operator");
+    expect(settlementOwnerOf({ kind: "unpayable", code: "review.container.lost_before_paid" })).toBe("operator");
+    expect(settlementOwnerOf("unreadable")).toBe("operator");
   });
 
   test("a refused boundary diagnostic escalates as a high-severity gap with the same IDs", async () => {

@@ -666,11 +666,33 @@ function warnDiagnosticGap(deps: ProcessDeps, ref: AttemptRef, cause: string, me
   );
 }
 
-/** Which recovery lane owns a settlement that concluded nothing. */
-function settlementOwnerOf(launch: PaidFence | "unreadable"): "lost-reply-sweep" | "incomplete-settlement" {
-  return launch !== "unreadable" && launch.kind === "unpayable" && launch.code === "review.paid.reply_lost"
-    ? "lost-reply-sweep"
-    : "incomplete-settlement";
+type SettlementOwner = "incomplete-settlement" | "lost-reply-sweep" | "operator";
+
+/**
+ * Which recovery lane actually SELECTS a settlement that concluded nothing.
+ * A label is only allowed to name a selector that reaches the state:
+ *
+ * - `incomplete-settlement` — `listIncompleteSettlements` selects a handoff
+ *   whose launch is absent, `failed` or `persisted`.
+ * - `lost-reply-sweep` — `listLostReplyLaunchSettlements` selects `launched`
+ *   with no result, i.e. the paid-reply-lost fence.
+ * - `operator` — a `provisioned`/pre-payment launch and an `abandoned` one are
+ *   selected by NEITHER, so the disposition is explicitly operator-owned and
+ *   reported loudly rather than handed to a lane that will never see it.
+ */
+export function settlementOwnerOf(launch: PaidFence | "unreadable"): SettlementOwner {
+  if (launch === "unreadable" || launch.kind === "payable") return "operator";
+  if (launch.kind === "persisted") return "incomplete-settlement";
+  switch (launch.code) {
+    case "review.paid.reply_lost":
+      return "lost-reply-sweep";
+    case "review.container.lost_after_claim":
+      return "incomplete-settlement";
+    default:
+      // `review.container.lost_before_paid`: owned-by-cleanup (abandoned) or an
+      // unrecognised launch state — no automatic lane selects either.
+      return "operator";
+  }
 }
 
 /**
@@ -711,6 +733,7 @@ async function recordSettlementUnobserved(
         : launch.kind === "unpayable"
           ? "unpayable"
           : "payable";
+  const owner = settlementOwnerOf(launch);
   let written = false;
   try {
     written =
@@ -734,7 +757,7 @@ async function recordSettlementUnobserved(
             launch_detail: launch !== "unreadable" && launch.kind === "unpayable" ? launch.code : null,
             persisted_at_ms: launch !== "unreadable" && launch.kind === "persisted" ? launch.persistedAtMs : null,
             disposition: "owed",
-            owner: settlementOwnerOf(launch),
+            owner,
             head_sha: headSha,
           },
           ts_ms: nextAttemptEventMs(ref.attemptId),
@@ -743,7 +766,21 @@ async function recordSettlementUnobserved(
   } catch {
     written = false;
   }
-  if (written) return;
+  if (written) {
+    // A state no selector reaches is the operator's to settle: the durable row
+    // states it, and this line makes it impossible to miss.
+    if (owner === "operator") {
+      warnDiagnosticGap(
+        deps,
+        ref,
+        `workflow_settlement_operator_owned step=${step} step_attempt=${attempt} launch=${launchStatus} ${
+          launch !== "unreadable" && launch.kind === "unpayable" ? `launch_detail=${launch.code} ` : ""
+        }code=${failureCodeOf(failure)}`,
+        "the settlement owes a conclusion and no automatic recovery lane selects this launch state — an operator must settle this attempt explicitly",
+      );
+    }
+    return;
+  }
   warnDiagnosticGap(
     deps,
     ref,
@@ -1176,13 +1213,16 @@ export async function runReviewAttemptWorkflow(
         // an adoption already published the durable result and the workflow
         // must return normally from this step.
         if (failure === null && outcome.kind !== "unknown" && !settlement.adopted) throw thrownError;
-        if (outcome.kind !== "unknown" || settlement.adopted) {
+        if (outcome.kind !== "unknown") {
           return { settled: true, settlement: "concluded" as const };
         }
-        // The settlement concluded NOTHING. Its handoff (settling_ms, written
-        // above) is the recovery lane's entry, but it must not read as a
-        // completed settlement: state the owed disposition durably, correlated
-        // by attempt/Workflow/step/Check/launch, and report `settled: false`.
+        // The settlement concluded NOTHING — including an adoption that RAN but
+        // could not complete (`adopted` only means the branch ran; a failed
+        // collect/publish returns `unknown` while `adopted` stays true). Its
+        // handoff (settling_ms, written above) is the recovery lane's entry,
+        // but it must not read as a completed settlement: state the owed
+        // disposition durably, correlated by attempt/Workflow/step/launch, and
+        // report `settled: false`.
         await recordSettlementUnobserved(deps, ref, "settle-failure", ctx.attempt, settledFailure, prepared);
         return { settled: false, settlement: "owed" as const };
       },
