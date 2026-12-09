@@ -450,6 +450,14 @@ export type FakeSandboxState = {
    * reports it: `<content>\n<flag>` — absent when unset.
    */
   processResult: { content: string; flag: "0" | "1"; exitCode: number } | undefined;
+  /**
+   * Fires while the probe answers, before its value reaches the caller — the
+   * seam a case uses to model an answer that completes LATE (a frozen clock
+   * advanced in the hook).
+   */
+  onObserve: (() => void) | undefined;
+  /** Fires while the result read answers, before its value reaches the caller. */
+  onResultRead: (() => void) | undefined;
   probe: (() => void) | undefined;
   gate: { released: Promise<void>; markReached: () => void } | undefined;
 };
@@ -518,6 +526,8 @@ export function initialFakeSandboxState(): FakeSandboxState {
     observeCalls: 0,
     launchNonce: undefined,
     processResult: undefined,
+    onObserve: undefined,
+    onResultRead: undefined,
     probe: undefined,
     gate: undefined,
   };
@@ -532,6 +542,7 @@ type ExecResult = { stdout: string; stderr: string; exitCode: number };
 
 function answerCommand(cmd: string, opts: unknown, state: FakeSandboxState): ExecResult {
   if (state.processResult !== undefined && cmd.includes(`${PROCESS_DIR_ROOT}/`) && cmd.includes("/result")) {
+    state.onResultRead?.();
     const { content, flag, exitCode } = state.processResult;
     return { stdout: `${content}\n${flag}`, stderr: "", exitCode };
   }
@@ -755,6 +766,7 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
     }),
     observeProcess: mock(async (_marker: string, _attemptId: string, _opts?: unknown) => {
       state.observeCalls += 1;
+      state.onObserve?.();
       const scripted = state.observations.shift();
       if (scripted === undefined) return UNAVAILABLE_OBSERVATION;
       // The launcher writes the paid call's nonce into the evidence, so a

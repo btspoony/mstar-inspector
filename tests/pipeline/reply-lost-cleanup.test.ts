@@ -12,6 +12,7 @@ import {
 } from "../helpers/consumer-fixtures";
 import { PROCESS_DIR_ROOT } from "../../src/pipeline/gitops";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
+import { withFrozenClock } from "../helpers/clock";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import type { TestD1 } from "../store/helpers";
 import type { ReviewSandbox } from "../../src/pipeline/sandbox";
@@ -556,6 +557,64 @@ describe("a lost paid reply is recovered from the same attempt's process evidenc
     // what refused it.
     expect(outcome.failure.message).toMatch(/paid execution is \d+ bytes, above the review step budget/);
     // Nothing was persisted as a successful result.
+    expect((await readReviewLaunch(run.db as never, ATTEMPT_ID))?.state).toBe("launched");
+  });
+
+  test("an observation that answers after the deadline is unknown, even as a clean exit", async () => {
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [exited(0)];
+      publishResult(h, JSON.stringify(VALID_OUTPUT));
+    });
+    let message = "";
+    await withFrozenClock(async (clock) => {
+      // 200 ms of budget; the probe's answer itself consumes 400 ms of it.
+      run.prepared.runnerDeadlineMs = clock.now + 200;
+      run.h.sandbox.onObserve = () => {
+        clock.now += 400;
+      };
+      const outcome = await reviewAttempt(run.deps, run.ref, run.prepared);
+      expect(outcome).toMatchObject({
+        kind: "failed",
+        failure: { class: "unknown", code: "review.paid.reply_lost" },
+      });
+      if (!("failure" in outcome)) throw new Error("expected the classified unknown");
+      message = outcome.failure.message;
+    });
+
+    expect(message).toContain("answered after the exec deadline");
+    expect(run.h.sandbox.observeCalls).toBe(1);
+    // The exit was never interpreted, so the document was not even read.
+    expect(resultReads(run.h)).toBe(0);
+    expect(paidCalls(run.h)).toBe(1);
+    expect((await readReviewLaunch(run.db as never, ATTEMPT_ID))?.state).toBe("launched");
+  });
+
+  test("a result read that finishes after the deadline is unknown and never accepted", async () => {
+    const run = await losePaidReply((h) => {
+      h.sandbox.observations = [exited(0)];
+      publishResult(h, JSON.stringify(VALID_OUTPUT));
+    });
+    let message = "";
+    await withFrozenClock(async (clock) => {
+      // Admitted with 200 ms left, answered 400 ms later: the drain grace bounds
+      // the read, it does not licence accepting the answer.
+      run.prepared.runnerDeadlineMs = clock.now + 200;
+      run.h.sandbox.onResultRead = () => {
+        clock.now += 400;
+      };
+      const outcome = await reviewAttempt(run.deps, run.ref, run.prepared);
+      expect(outcome).toMatchObject({
+        kind: "failed",
+        failure: { class: "unknown", code: "review.paid.reply_lost" },
+      });
+      if (!("failure" in outcome)) throw new Error("expected the classified unknown");
+      message = outcome.failure.message;
+    });
+
+    expect(message).toContain("result read answered after the exec deadline");
+    expect(resultReads(run.h)).toBe(1);
+    expect(paidCalls(run.h)).toBe(1);
+    // The valid document was never parsed or persisted.
     expect((await readReviewLaunch(run.db as never, ATTEMPT_ID))?.state).toBe("launched");
   });
 

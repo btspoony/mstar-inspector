@@ -2248,6 +2248,12 @@ async function recoverPaidRun(
       const detail = redactExactSecrets(redactSecrets(err instanceof Error ? err.message : String(err)), observe.redact);
       return { kind: "unknown", cause: `the process could not be observed (${detail})` };
     }
+    // The probe may legitimately drain past the deadline (bounded by the host
+    // grace), but its ANSWER is evidence only while the frozen clock still
+    // holds. A late answer is unknown even when it reports `exited`/exit 0.
+    if (Date.now() > deadlineEpochMs) {
+      return { kind: "unknown", cause: "the process observation answered after the exec deadline" };
+    }
     if (observation.state === "unavailable") {
       // The probe refuses a marker, directory or boot identity it cannot vouch
       // for — including a REPLACED boot, so a reused PID never inherits this
@@ -2314,6 +2320,12 @@ async function collectRecoveredResult(
       kind: "unknown",
       cause: `the result document could not be read (${execCause(err, openedAtMs, execSensitiveValues(command))})`,
     };
+  }
+  // The read may be admitted in the final second and answer later (the wrapper's
+  // grace only bounds the DRAIN). Its document is evidence only while the frozen
+  // deadline still holds: a late `ran` is unknown and is never parsed.
+  if (Date.now() > deadlineEpochMs) {
+    return { kind: "unknown", cause: "the result read answered after the exec deadline" };
   }
   if (read.kind !== "ran" || read.exitCode !== 0) {
     return { kind: "unknown", cause: "the result document could not be read for this attempt" };
