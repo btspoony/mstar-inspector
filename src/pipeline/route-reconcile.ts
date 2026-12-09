@@ -56,7 +56,7 @@ import {
   listAdoptionSettlements,
   listSettledCleanups,
   claimSettlementCleanup,
-  finishSettlementCleanup,
+  finishSettlementCleanupStatement,
   claimAdoption,
   advanceAdoption,
   listUnpublishedLaunchSettlements,
@@ -1039,7 +1039,7 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
         await env.DB.batch([
           clearRecheckDutyStatement(env.DB, handoff.attemptId, false),
           clearRefusalPendingStatement(env.DB, handoff.attemptId, false),
-          finishSettlementCleanup(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs }),
+          finishSettlementCleanupStatement(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs }),
         ] as D1PreparedStatement[]);
       }
     } catch {

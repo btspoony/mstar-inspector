@@ -1525,18 +1525,24 @@ export async function claimSettlementCleanup(
 }
 
 /** Clear only the exact cleanup lease this host took. */
-export async function finishSettlementCleanup(
+export function finishSettlementCleanupStatement(
   db: D1Like,
   input: { attemptId: string; expectedDueMs: number; nowMs: number },
-): Promise<boolean> {
-  const written = await db
+): D1StatementLike {
+  return db
     .prepare(
       `UPDATE review_attempt_handoffs
           SET cleanup_due_ms = NULL, updated_ms = ?
         WHERE attempt_id = ? AND settled_ms IS NOT NULL AND cleanup_due_ms = ?`,
     )
-    .bind(input.nowMs, input.attemptId, input.expectedDueMs)
-    .run();
+    .bind(input.nowMs, input.attemptId, input.expectedDueMs);
+}
+
+export async function finishSettlementCleanup(
+  db: D1Like,
+  input: { attemptId: string; expectedDueMs: number; nowMs: number },
+): Promise<boolean> {
+  const written = await finishSettlementCleanupStatement(db, input).run();
   return written.meta.changes === 1;
 }
 
