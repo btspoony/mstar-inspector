@@ -1,6 +1,6 @@
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { renderReviewMarkdown } from "@mstar-harness/engine";
+import { renderReviewMarkdown } from "@mstar-harness/engine/review-qc";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import {
   buildDegradedBody,

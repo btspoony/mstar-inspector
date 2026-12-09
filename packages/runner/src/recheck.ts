@@ -49,7 +49,7 @@
  */
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent";
 import { runStructuredSubagent, type StructuredSubagentResult } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
-import { PR_REVIEW_TIER_BUDGETS } from "@mstar-harness/engine";
+import { PR_REVIEW_TIER_BUDGETS } from "@mstar-harness/engine/review-qc";
 import {
   fitRecheckInput,
   recheckAssignment,

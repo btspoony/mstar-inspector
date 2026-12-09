@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { RECONCILE_DEFAULTS, RECONCILE_LIMITS, RECONCILE_REQUEST_ESTIMATES } from "../../src/contracts/reconcile-settings";
 import { describe, expect, test } from "bun:test";
-import type { MstarReviewFinding, MstarReviewV1 } from "@mstar-harness/engine";
+import type { MstarReviewFinding, MstarReviewV1 } from "@mstar-harness/engine/review-qc";
 import { idemKey } from "../../src/contracts/idem";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import {

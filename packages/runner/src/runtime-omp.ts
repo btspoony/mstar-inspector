@@ -25,7 +25,7 @@ import {
   validateMstarReviewV1,
   type MstarReviewFinding,
   type MstarReviewV1,
-} from "@mstar-harness/engine";
+} from "@mstar-harness/engine/review-qc";
 import { PR_DIFF_PATH, REVIEW_SEATS, RUNNER_MAX_BUDGET_MS, type AgentRuntime, type AgentRuntimeRunInput, type ReviewLevel, type ReviewRunResult } from "../../shared/src/runtime";
 import {
   PUBLICATION_TAIL_MS,

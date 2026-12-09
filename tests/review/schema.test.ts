@@ -35,7 +35,7 @@ import {
   suggestionFenceSpans,
   type ReviewOutput,
 } from "../../src/review/schema";
-import type { PrTallyResult } from "@mstar-harness/engine";
+import type { PrTallyResult } from "@mstar-harness/engine/review-qc";
 
 const VALID: ReviewOutput = {
   schema: "mstar.review/v1",

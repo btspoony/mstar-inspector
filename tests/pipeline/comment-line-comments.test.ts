@@ -1,6 +1,6 @@
 
 import { describe, expect, mock, test } from "bun:test";
-import { REVIEW_EMOJI } from "@mstar-harness/engine";
+import { REVIEW_EMOJI } from "@mstar-harness/engine/review-qc";
 import {
   filterLineCommentFindings,
   parseDiffHunkRanges,

@@ -1,4 +1,4 @@
-import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine";
+import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine/review-qc";
 import { isReviewLevel, REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
 import {
   CHECK_MIN_SCORE_MAX,

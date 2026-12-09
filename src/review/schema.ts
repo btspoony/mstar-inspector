@@ -43,7 +43,7 @@ import {
   type MstarReviewFinding,
   type MstarReviewV1,
   type PrIncomplete,
-} from "@mstar-harness/engine";
+} from "@mstar-harness/engine/review-qc";
 import { isReviewBudgetExhaustedSignal, type ReviewBudgetExhaustedSignal } from "../../packages/shared/src/budget-exhausted-wire";
 import { isReviewCoverage, type ReviewCoverage } from "../../packages/shared/src/coverage-wire";
 import { REDACTED } from "../../packages/shared/src/secret-shapes";

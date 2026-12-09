@@ -9,7 +9,7 @@ import {
   billingPortalRoute,
   billingReadRoute,
 } from "./billing-routes";
-import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine";
+import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine/review-qc";
 import { deploymentModeOf, type DeploymentMode, type Env } from "../worker/env";
 import {
   BIND_OAUTH_SCOPE,

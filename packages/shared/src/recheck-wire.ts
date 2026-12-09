@@ -3,7 +3,7 @@
 // (tests/contracts/shared-boundary.test.ts) forbids the runtime IMPORT from
 // this package, and `packages/shared/package.json` keeps its declaration in
 // step with that contract by naming no engine dependency at all.
-import type { MergeClass } from "@mstar-harness/engine";
+import type { MergeClass } from "@mstar-harness/engine/review-qc";
 
 /** Authenticated routing scope (spec §7.0): appId is github_apps.id. */
 export type Scope = { appId: string; installationId: number; owner: string; repo: string; prNumber: number };

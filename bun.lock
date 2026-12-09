@@ -6,7 +6,7 @@
       "name": "mstar-inspector",
       "dependencies": {
         "@cloudflare/sandbox": "1.0.3",
-        "@mstar-harness/engine": "^5.4.1",
+        "@mstar-harness/engine": "^5.5.0",
         "@octokit/auth-app": "8.3.1",
         "@octokit/rest": "22.0.1",
         "@octokit/webhooks": "14.3.0",
@@ -204,7 +204,7 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
-    "@mstar-harness/engine": ["@mstar-harness/engine@5.4.1", "", { "dependencies": { "github-slugger": "^2.0.0", "hast-util-from-html": "^2.1.0", "mdast-util-from-markdown": "^2.0.3", "mdast-util-gfm": "^3.1.0", "mdast-util-to-string": "^4.0.0", "micromark-extension-gfm": "^3.0.0", "yaml": "^2.8.1", "zod": "^4.4.3" } }, "sha512-EMtfw0vKMJwp/FvLn9lX8od7f1a0yWldZZ8l/HKEntHWXyvn00bxBLNc3givDIVQUPW0SqEtRG+bF6vMlETAUw=="],
+    "@mstar-harness/engine": ["@mstar-harness/engine@5.5.0", "", { "dependencies": { "github-slugger": "^2.0.0", "hast-util-from-html": "^2.1.0", "mdast-util-from-markdown": "^2.0.3", "mdast-util-gfm": "^3.1.0", "mdast-util-to-string": "^4.0.0", "micromark-extension-gfm": "^3.0.0", "yaml": "^2.8.1", "zod": "^4.4.3" } }, "sha512-Ao/C0yY8uZxfiDT4jk8GEa+QV1IVn0G+1iG896O/lUwPx4toutiV0LMHg9BnPRzpdS1xyw7FMhliFw4wXqLccQ=="],
 
     "@octokit/auth-app": ["@octokit/auth-app@8.3.1", "", { "dependencies": { "@octokit/auth-oauth-app": "^9.0.5", "@octokit/auth-oauth-user": "^6.0.4", "@octokit/request": "^10.0.16", "@octokit/request-error": "^7.1.2", "@octokit/types": "^18.0.0", "toad-cache": "^3.7.0", "universal-github-app-jwt": "^2.2.0", "universal-user-agent": "^7.0.0" } }, "sha512-XHWxZsF4mvGTQCv7AOxgby9t9OjVO19FBuKq+QmyBxFrf+B2hR/P5j/MTF8g95bITf8cRtR17KIXThpFNqiKbg=="],
 

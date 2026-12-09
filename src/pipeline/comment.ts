@@ -1,6 +1,6 @@
 import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
-import { REVIEW_EMOJI, renderReviewMarkdown } from "@mstar-harness/engine";
+import { REVIEW_EMOJI, renderReviewMarkdown } from "@mstar-harness/engine/review-qc";
 import {
   FINDING_BODY_MAX,
   dropAllSuggestionFences,

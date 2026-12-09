@@ -47,7 +47,7 @@ import {
 } from "../../src/spa/pages/data";
 import { saveDefaultApp } from "../../src/spa/api";
 import { DEFAULT_CHAIN_NAME as STORE_DEFAULT_CHAIN_NAME } from "../../src/dashboard/app-config-store";
-import { PR_VERDICTS as ENGINE_PR_VERDICTS } from "@mstar-harness/engine";
+import { PR_VERDICTS as ENGINE_PR_VERDICTS } from "@mstar-harness/engine/review-qc";
 
 describe("workspace role guard", () => {
   test("owner and admin manage members; a plain member only reads the list", () => {
