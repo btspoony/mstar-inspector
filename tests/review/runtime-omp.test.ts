@@ -9,7 +9,12 @@ import {
   type OutputValidator,
 } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
 import * as realStructuredSubagent from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
-import { PR_REVIEW_NUDGE_CADENCE, PR_REVIEW_TIER_BUDGETS, synthesizeReview, validateMstarReviewV1 } from "@mstar-harness/engine";
+import {
+  PR_REVIEW_NUDGE_CADENCE,
+  PR_REVIEW_TIER_BUDGETS,
+  synthesizeReview,
+  validateMstarReviewV1,
+} from "@mstar-harness/engine/review-qc";
 
 import { RUNNER_MAX_BUDGET_MS, type AgentRuntime, type AgentRuntimeRunInput, type ReviewLevel, type ReviewRunResult } from "../../packages/shared/src/runtime";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../packages/shared/src/budget-exhausted-wire";

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { MstarReviewV1 } from "@mstar-harness/engine";
+import type { MstarReviewV1 } from "@mstar-harness/engine/review-qc";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
 
 import type { AgentRuntime, AgentRuntimeRunInput, ReviewRunResult } from "../../packages/shared/src/runtime";

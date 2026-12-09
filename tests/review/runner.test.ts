@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { AuthStorage, ModelRegistry } from "@oh-my-pi/pi-coding-agent";
-import type { MstarReviewV1 } from "@mstar-harness/engine";
+import type { MstarReviewV1 } from "@mstar-harness/engine/review-qc";
 import { APPLIED_MODEL_PATH } from "../../packages/shared/src/runtime";
 import { FAILURE_BLOCK_BUDGET_CHARS } from "../../packages/runner/src/seat-failover-probe";
 import type { AgentRuntime, AgentRuntimeRunInput, CustomProviderDeclaration, ReviewRunResult } from "../../packages/shared/src/runtime";

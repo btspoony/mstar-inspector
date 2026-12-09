@@ -1,5 +1,5 @@
 
-import type { MstarReviewV1 } from "@mstar-harness/engine";
+import type { MstarReviewV1 } from "@mstar-harness/engine/review-qc";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent";
 import type { ReviewCoverage } from "./coverage-wire";
 import type { RecheckDoc, RecheckInput, RecheckStatus } from "./recheck-wire";

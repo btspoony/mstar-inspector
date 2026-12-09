@@ -22,10 +22,10 @@ import {
   createFsStore,
   loadStoreModule,
   resolveArtifactPath,
-  resolveHarnessDir,
-  validateMstarReviewV1,
   type ArtifactStore,
-} from "@mstar-harness/engine";
+} from "@mstar-harness/engine/workflow";
+import { resolveHarnessDir } from "@mstar-harness/engine/kernel";
+import { validateMstarReviewV1 } from "@mstar-harness/engine/review-qc";
 
 const KEY_RE = /^[A-Za-z0-9._-]+$/;
 const PLAN_KEY_RE = /^[0-9]{8}-[a-z0-9-]+$/;

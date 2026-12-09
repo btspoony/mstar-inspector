@@ -1,11 +1,13 @@
 
 import {
   validateMstarReviewV1,
+  type MstarReviewV1,
+} from "@mstar-harness/engine/review-qc";
+import {
   type ArtifactDoc,
   type ArtifactRef,
   type ArtifactStore,
-  type MstarReviewV1,
-} from "@mstar-harness/engine";
+} from "@mstar-harness/engine/workflow";
 import type { IdempotencyKey } from "../contracts/idem";
 import { OMP_SANDBOX_IMAGE_PINS } from "../contracts/sandbox-images";
 import type { D1Like, ReviewRow } from "./types";

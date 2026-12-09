@@ -1,7 +1,7 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateMstarReviewV1 } from "@mstar-harness/engine";
+import { validateMstarReviewV1 } from "@mstar-harness/engine/review-qc";
 import { writePerReviewModelsYaml } from "../packages/runner/src/models-synthesis";
 import { createInMemoryAuthStorage } from "../packages/runner/src/runner";
 import { ompAgentRuntime, parseModelSelectors } from "../packages/runner/src/runtime-omp";
