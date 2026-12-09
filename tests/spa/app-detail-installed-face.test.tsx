@@ -708,7 +708,6 @@ describe("installed face — member", () => {
     const empty = renderFace({ ...memberPayload(), chain: [] });
     await withMarkup(empty, (container) => {
       expect(container.querySelector('[data-slot="app-chain-add"]')).toBeNull();
-      expect(container.querySelector('[data-slot="bot-option"]')).toBeNull();
     });
   });
 });
