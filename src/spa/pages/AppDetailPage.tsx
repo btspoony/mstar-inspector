@@ -142,11 +142,11 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
   const [mountable, setMountable] = useState<MountableBot[]>([]);
   const [mountableStatus, setMountableStatus] = useState<MountableBotsStatus>("loading");
   const mountableSequence = useRef(0);
-  const loadMountable = useCallback(async (): Promise<void> => {
+  const loadMountable = useCallback(async (force = false): Promise<void> => {
     const sequence = ++mountableSequence.current;
     setMountableStatus("loading");
     try {
-      const loaded = await loadUsableBots(base);
+      const loaded = await loadUsableBots(base, force ? { force: true } : undefined);
       if (sequence !== mountableSequence.current) return;
       setMountable(
         loaded.bots
@@ -159,7 +159,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     }
   }, [base]);
   const retryMountable = useCallback(() => {
-    void loadMountable();
+    void loadMountable(true);
   }, [loadMountable]);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
@@ -395,15 +395,19 @@ export function InstalledChainSection({
                       variant="secondary"
                       size="sm"
                       disabled={busy}
-                      className="h-auto max-w-full flex-wrap justify-start gap-1.5 whitespace-normal text-left break-words"
+                      className="h-auto min-w-0 max-w-full flex-wrap justify-start gap-1.5 whitespace-normal text-left"
                       aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
                       onClick={() => add(bot.id)}
                     >
-                      + {bot.name}
+                      <span className="min-w-0 max-w-full [overflow-wrap:anywhere]">+ {bot.name}</span>
                       {bot.description ? (
-                        <span className="text-xs text-muted-foreground">{bot.description}</span>
+                        <span className="min-w-0 max-w-full text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                          {bot.description}
+                        </span>
                       ) : null}
-                      <span className="font-mono text-xs break-all text-muted-foreground">{bot.id}</span>
+                      <span className="min-w-0 max-w-full font-mono text-xs break-all text-muted-foreground">
+                        {bot.id}
+                      </span>
                     </Button>
                   ))
                 )}

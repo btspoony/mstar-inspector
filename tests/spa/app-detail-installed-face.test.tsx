@@ -520,6 +520,21 @@ describe("installed face — manager", () => {
     });
   });
 
+  test("an unbroken long bot name stays a rendered candidate", async () => {
+    const longName = "EnterpriseComplianceSecurityReviewer".repeat(4);
+    const longDescription = "ReviewsEveryPushAgainstTheWorkspacePolicyBundle".repeat(3);
+    const html = renderFace(managerPayload(), null, [
+      { id: "bot-long", name: longName, description: longDescription },
+    ]);
+    await withMarkup(html, (container) => {
+      const add = container.querySelector(`[aria-label="Add ${longName}"]`);
+      expect(add).not.toBeNull();
+      expect(add?.textContent).toContain(longName);
+      expect(add?.textContent).toContain(longDescription);
+      expect(add?.textContent).toContain("bot-long");
+    });
+  });
+
   test("a bot already in the chain never reappears among the add actions", async () => {
     // The parent subtracts mounted bots from the mountable list
     // (AppDetailPage.tsx's InstalledAppFace); pass one already-mounted.
@@ -1095,6 +1110,54 @@ describe("installed face — the mountable read", () => {
       expect(panel()?.textContent).toContain("Extra Bot");
       expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
       expect(panel()?.textContent).not.toContain(t("en", "common.loading"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("a schema-invalid fresh answer is refetched by retry, never reused from cache", async () => {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/app-demo");
+    const realFetch = globalThis.fetch;
+    let reviewBotsCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/apps/app-demo")) {
+        return Response.json({ ...managerPayload(), installation: null, pending_installations: [] });
+      }
+      if (url.endsWith("/api/review-bots")) {
+        reviewBotsCalls += 1;
+        // A 200 whose body fails the shared schema: the raw answer is cached,
+        // so only a forced retry can reach the network again.
+        return reviewBotsCalls === 1
+          ? Response.json({ workspace_id: WORKSPACE_ID })
+          : Response.json(MOUNTABLE_PAYLOAD);
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }) as typeof fetch;
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const flush = async () => {
+      for (let round = 0; round < 6; round += 1) await act(async () => {});
+    };
+    const panel = () => container.querySelector('[data-slot="app-chain-add"]');
+    try {
+      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "app-demo" })));
+      await flush();
+      expect(reviewBotsCalls).toBe(1);
+      expect(panel()?.textContent).toContain(t("en", "appDetail.installed.mountableFailed"));
+
+      const retry = [...(panel()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+      await act(async () => retry!.click());
+      await flush();
+      expect(reviewBotsCalls).toBe(2);
+      expect(panel()?.textContent).toContain("Extra Bot");
+      expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
