@@ -716,7 +716,8 @@ function AddBotDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="max-h-[calc(100vh-var(--spacing-8))] overflow-y-auto"
+        className="overflow-y-auto"
+        style={{ maxHeight: "calc(100svh - var(--spacing-8))" }}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           inputRef.current?.focus();
@@ -881,6 +882,7 @@ function AddBotDialog({
                         data-slot="bot-option"
                         data-bot-id={bot.id}
                         data-mounted={String(mounted)}
+                        aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
                         aria-selected={selected}
                         aria-disabled={mounted || busy || undefined}
                         disabled={mounted || busy}

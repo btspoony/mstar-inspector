@@ -1353,14 +1353,15 @@ describe("the mount chooser never offers an archived bot (mounted behaviour)", (
     const root = createRoot(container as unknown as Element);
     try {
       await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "1" })));
-      // The chooser renders only once its add disclosure is opened.
-      const summary = container.querySelector('[data-slot="installed-chain"] summary');
-      expect(summary?.textContent?.trim()).toBe(t("en", "appDetail.installed.addBot"));
+      // The add Button opens the dialog; the candidates render in its list.
+      const addButton = container.querySelector('[data-slot="app-chain-add"]');
+      expect(addButton?.textContent?.trim()).toBe(t("en", "appDetail.installed.addBot"));
       await act(async () => {
-        summary?.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+        addButton?.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
       });
-      expect(container.querySelector('[aria-label="Add Live Bot"]')).not.toBeNull();
-      expect(container.querySelector('[aria-label="Add Archived Bot"]')).toBeNull();
+      expect(win.document.querySelector('[data-slot="dialog-content"]')).not.toBeNull();
+      expect(win.document.querySelector('[aria-label="Add Live Bot"]')).not.toBeNull();
+      expect(win.document.querySelector('[aria-label="Add Archived Bot"]')).toBeNull();
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
