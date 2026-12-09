@@ -82,6 +82,7 @@ const {
   rearmPublicationForTrigger,
   reviewAttempt,
   settleAttemptFailure,
+  settleAttemptFailureResult,
   settleSkippedRow,
   transientFactsOf,
 } = await import("../../src/pipeline/review-attempt-execution");
@@ -357,7 +358,7 @@ describe("the restart round trip", () => {
 
     const { deps: publishing } = await makeDeps({ db });
     const outcome = await publishAttempt(publishing, ref, collected.collected.publicationId);
-    expect(outcome).toEqual({ kind: "ok" });
+    expect(outcome).toMatchObject({ outcome: { kind: "ok" } });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
 
     const { deps: cleaning } = await makeDeps({ db });
@@ -412,7 +413,7 @@ describe("the restart round trip", () => {
 
     const { deps: publishing } = await makeDeps({ db });
     publishing.checks = checks;
-    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(checks.begun).toBe(begunBeforePublish + 1);
     expect(checks.terminalized).toEqual([
@@ -518,7 +519,7 @@ describe("§7.9a condition 2 — the no-Check lane's post-apply line batch", () 
       postLineCommentsWithOctokit(lineOctokit, input, publicationSendGuard(db as never, () => clock.now, input));
 
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(batches).toHaveLength(1);
     expect(clock.recoveryCreate).toBe(0);
@@ -564,7 +565,7 @@ describe("§7.9a condition 1 — only a `prepared` row may be dispatched", () =>
     expect(earlier).not.toBeNull();
 
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
     const row = db.raw
       .prepare(`SELECT phase, holder FROM review_publications WHERE id = ?`)
@@ -672,7 +673,7 @@ describe("§7.9a condition 1 — a refused dispatch keeps the publication link",
 
     const { deps: publishing } = await makeDeps({ db });
     publishing.checks = lifecycle;
-    expect(await publishAttempt(publishing, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
     let row = db.raw
       .prepare(`SELECT publication_id, desired, desired_summary, observed, recovery_state, terminal_ms FROM review_checks WHERE id = ?`)
@@ -988,7 +989,7 @@ describe("the owed Check mark", () => {
     if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const launch = db.raw
       .prepare("SELECT check_owed_ms, check_key, check_generation FROM review_launches WHERE attempt_id = ?")
@@ -1018,7 +1019,7 @@ describe("the owed Check mark", () => {
 
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const launch = db.raw
       .prepare("SELECT check_owed_ms, check_key, check_generation FROM review_launches WHERE attempt_id = ?")
@@ -1052,7 +1053,7 @@ describe("the owed Check mark", () => {
 
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const launch = db.raw
       .prepare("SELECT check_owed_ms, check_key FROM review_launches WHERE attempt_id = ?")
@@ -1077,7 +1078,7 @@ describe("the owed Check mark", () => {
 
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => handle, terminalize: async () => {} };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const launch = db.raw
       .prepare("SELECT check_owed_ms, check_generation FROM review_launches WHERE attempt_id = ?")
@@ -1134,7 +1135,7 @@ describe("a first publication past the frozen instant", () => {
     if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
 
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const send = h.commenterCalls.find((call) => call.op === "post-prepared");
     expect((send?.args as { notAfterMs?: number } | undefined)?.notAfterMs).toBe(ref.deadlineMs);
@@ -1551,7 +1552,7 @@ describe("a resumed settlement claims only the frozen pair", () => {
       },
       terminalize: async () => {},
     };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(begun).toBe(0);
     const launch = db.raw
@@ -1613,7 +1614,7 @@ describe("the publication settlement mark", () => {
     });
     publishing.deps.env.DB = failingDb as never;
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     expect((await readPublication(db as never, publicationId))?.phase).toBe("sending");
@@ -1625,7 +1626,7 @@ describe("the publication settlement mark", () => {
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const handoff = await readAttemptHandoff(db as never, deliveryKeyOf(payload));
     expect(handoff?.settledMs).toEqual(expect.any(Number));
@@ -1652,7 +1653,7 @@ describe("the publication settlement mark", () => {
       },
     }) as never;
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect((await readPublication(db as never, publicationId))?.phase).toBe("confirmed");
     expect((await readAttemptHandoff(db as never, deliveryKeyOf(payload)))?.settledMs).toBeNull();
@@ -1680,7 +1681,7 @@ describe("the publication settlement mark", () => {
 
     const publishing = await makeDeps({ db });
     publishing.deps.checks = undefined;
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect((await readPublication(db as never, publicationId))?.phase).toBe("applied");
     const handoff = await readAttemptHandoff(db as never, deliveryKeyOf(payload));
@@ -1709,7 +1710,7 @@ describe("the publication settlement mark", () => {
       },
     }) as never;
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect((await readPublication(db as never, publicationId))?.phase).not.toBe("failed");
     expect((await readAttemptHandoff(db as never, deliveryKeyOf(payload)))?.settledMs).toBeNull();
@@ -1888,7 +1889,7 @@ describe("§7.9a condition 1 — a refused action lease keeps the publication li
       githubAppId: 424242,
     });
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(attempted).toEqual([]);
     const row = db.raw
@@ -1988,7 +1989,7 @@ describe("§7.9a condition 1 — a refused action lease keeps the publication li
       githubAppId: 424242,
     });
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(attempted).toEqual([]);
     const publication = db.raw
@@ -2076,7 +2077,7 @@ describe("§7.9a condition 1 — no execution handle still contends for the Chec
       githubAppId: 424242,
     });
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(attempted).toEqual([]);
     expect((await readPublication(db as never, publicationId))?.phase).toBe("prepared");
@@ -2146,7 +2147,7 @@ describe("a line-batch bookkeeping fault never vetoes the close-out", () => {
     });
     publishing.deps.env = { ...publishing.deps.env, DB: flaky } as unknown as typeof publishing.deps.env;
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(concluded).toEqual([{ publicationId, outcome: "publication-unknown" }]);
     expect(h.commenterCalls.filter((call) => call.op === "line-comments")).toHaveLength(0);
@@ -2222,7 +2223,7 @@ describe("the SEC-01 publish gate", () => {
       const collected = await collectAttempt(deps, ref, prepared);
       if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
       const { deps: publishing } = await makeDeps({ db });
-      expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+      expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
       const send = h.commenterCalls.find((call) => call.op === "post-prepared");
       const body = (send?.args as { body: string } | undefined)?.body ?? "";
@@ -3079,7 +3080,7 @@ describe("the SEC-01 publish gate", () => {
     expect(staged.n).toBe(1);
     // And it PUBLISHES: the accounting store never gates the publication lane.
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     expect(h.logLines.some((line) => line.msg.includes("publication-unknown"))).toBe(false);
   });
@@ -3477,7 +3478,7 @@ describe("the SEC-01 publish gate", () => {
     if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
     expect(h.logLines.some((line) => line.msg.includes("publish gate refused"))).toBe(false);
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     const send = h.commenterCalls.find((call) => call.op === "post-prepared");
     const body = (send?.args as { body: string } | undefined)?.body ?? "";
     expect(body).toContain(`commit ${SHA.slice(0, 7)}`);
@@ -3731,6 +3732,27 @@ describe("the SEC-01 publish gate", () => {
     expect(pending.some((row) => row.attemptId === ATTEMPT_ID)).toBe(true);
   });
 });
+
+/**
+ * A database whose publication PROOF write refuses, and only that statement:
+ * the send itself completed, so the fault is exactly the "comment exists, proof
+ * does not" window the publication lane has to own.
+ */
+function proofWriteFaults(base: D1Like): D1Like {
+  const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+    bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+    first: () => statement.first(),
+    all: () => statement.all(),
+    run: async () => {
+      if (sql.includes("SET phase = 'confirmed', proof_json = ?")) throw new Error("proof store unavailable");
+      return statement.run();
+    },
+  });
+  return {
+    prepare: (sql: string) => wrap(sql, base.prepare(sql)),
+    batch: (statements) => base.batch(statements),
+  };
+}
 
 describe("design D6 — a terminal outcome crosses the step boundary as data", () => {
   /**
@@ -4099,25 +4121,34 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(await settleAttemptFailure(replay, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
 
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
-      // The first conclusion stands; the replay's attempt is refused by the terminal Check.
+      // The first conclusion stands, and the replay does not even reach a Check:
+      // its journal is already applied, so no proof-less intent is issued.
       expect(recorder.terminalized).toHaveLength(1);
-      expect(recorder.refused).toHaveLength(1);
+      expect(recorder.refused).toHaveLength(0);
       expect(failureRows(db)).toHaveLength(0);
     });
 
-    test("an unreadable persisted result is never adopted as success", async () => {
+    test("an unreadable persisted result settles owed and publishes nothing", async () => {
       const recorder = checkRecorder();
       const { db, ref, prepared } = await persistedAttempt(recorder);
       db.raw.prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?").run("not json", ATTEMPT_ID);
       const { deps: settling } = await makeDeps({ db });
       settling.checks = recorder.checks;
 
-      await expect(settleAttemptFailure(settling, ref, platformFailure(prepared), prepared)).rejects.toThrow(
-        /its recorded result cannot be read back/,
-      );
+      // A definite decode refusal is a bounded, stable answer: the settlement
+      // states the fence as unreadable and concludes nothing.
+      const conclusion = await settleAttemptFailureResult(settling, ref, platformFailure(prepared), prepared);
+      expect(conclusion.outcome).toEqual({ kind: "unknown" });
+      expect(conclusion.fence).toMatchObject({ launch: "unreadable", owner: "operator" });
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
       expect(recorder.terminalized).toHaveLength(0);
       expect(failureRows(db)).toHaveLength(0);
+      // Nothing was released or concluded on evidence nobody observed: the row
+      // still records the persisted outcome it always had.
+      const launch = db.raw
+        .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { state: string } | null;
+      expect(launch?.state).toBe("persisted");
     });
 
     test("the settlement retry resumes the journal a previous invocation staged", async () => {
@@ -4143,6 +4174,279 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ? AND kind = 'review'")
         .get(SHA) as { n: number };
       expect(journals.n).toBe(1);
+    });
+
+    test("a retry whose journal is already `sending` sends nothing and mints no failure", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      // The first settlement staged AND claimed the journal (`prepared` → `sending`),
+      // then died before its proof or its step checkpoint.
+      const { deps: collecting } = await makeDeps({ db });
+      collecting.checks = recorder.checks;
+      const staged = await collectAttempt(collecting, ref, prepared);
+      if (staged.kind !== "collected") throw new Error(`collect did not hand off: ${staged.kind}`);
+      const publicationId = staged.collected.publicationId;
+      const claimed = await claimPublication(db as never, publicationId, "consumer:dead-host", Date.now(), "prepared");
+      expect(claimed).not.toBeNull();
+
+      const { deps: retrying } = await makeDeps({ db });
+      retrying.checks = recorder.checks;
+      const conclusion = await settleAttemptFailureResult(retrying, ref, platformFailure(prepared), prepared);
+
+      // The journal is the attempt's authority across the phase: no second
+      // candidate, no second send, and no proofless Check conclusion.
+      expect(conclusion.outcome).toEqual({ kind: "unknown" });
+      expect(conclusion.discharge).toEqual({ discharged: false, owner: "publication-recovery", reason: "recovery-held" });
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      const journals = db.raw
+        .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .all(SHA) as Array<{ id: string; phase: string }>;
+      expect(journals).toEqual([{ id: publicationId, phase: "sending" }]);
+      // The handoff is not marked settled: the publication lane still owes it.
+      const handoff = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null } | null;
+      expect(handoff?.settled_ms ?? null).toBeNull();
+    });
+
+    test("a sent publication whose proof never lands is owed, not concluded", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const { deps: settling } = await makeDeps({ db });
+      settling.checks = recorder.checks;
+      const faulting: ProcessDeps = {
+        ...settling,
+        env: { ...settling.env, DB: proofWriteFaults(settling.env.DB as unknown as D1Like) as never },
+      };
+
+      const conclusion = await settleAttemptFailureResult(faulting, ref, platformFailure(prepared), prepared);
+
+      // The GitHub call returned, so the step acks — but its proof is owed.
+      expect(conclusion.outcome).toEqual({ kind: "ok" });
+      expect(conclusion.discharge).toEqual({
+        discharged: false,
+        owner: "publication-recovery",
+        reason: "proof-owed",
+      });
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      // One journal, still unproven: read-only discovery owns it.
+      const journals = db.raw
+        .prepare("SELECT phase, proof_json FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .all(SHA) as Array<{ phase: string; proof_json: string | null }>;
+      expect(journals).toHaveLength(1);
+      expect(journals[0]!.proof_json).toBeNull();
+      // The claim moved it, and the proof write never did: discovery owns it.
+      expect(journals[0]!.phase).toBe("sending");
+    });
+
+    test("an applied publication whose Check obligation remains is owed to the reconciler", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const { deps: settling } = await makeDeps({ db });
+      settling.checks = recorder.checks;
+
+      const conclusion = await settleAttemptFailureResult(settling, ref, platformFailure(prepared), prepared);
+
+      expect(conclusion.outcome).toEqual({ kind: "ok" });
+      expect(conclusion.discharge).toEqual({
+        discharged: false,
+        owner: "check-reconciler",
+        reason: "check-owed",
+      });
+      // The obligation is a durable mark on the attempt row, which is what the
+      // Check reconciler selects — the review itself is published and applied.
+      const launch = db.raw
+        .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { check_owed_ms: number | null } | null;
+      expect(launch?.check_owed_ms).toEqual(expect.any(Number));
+      expect(recorder.terminalized).toEqual([{ publicationId: expect.any(String), outcome: "publication-unknown" }]);
+    });
+
+    test("a transient pre-journal adoption fault keeps a no-paid-replay route to publication", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const runs = paidRuns();
+      const { deps: first } = await makeDeps({ db });
+      first.checks = recorder.checks;
+      // The collect's own GitHub read fails before any journal exists.
+      first.appCommenters.clear();
+
+      const faulted = await settleAttemptFailureResult(first, ref, platformFailure(prepared), prepared);
+      expect(faulted.outcome).toEqual({ kind: "unknown" });
+      expect(faulted.adoptionRetryable).toBe(true);
+      expect(faulted.fence).toMatchObject({ launch: "persisted" });
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+
+      // The step's one bounded retry runs with the store healthy again: the
+      // persisted result is published WITHOUT a second paid call.
+      const { deps: retry } = await makeDeps({ db });
+      retry.checks = recorder.checks;
+      const recovered = await settleAttemptFailureResult(retry, ref, platformFailure(prepared), prepared);
+      expect(recovered.outcome).toEqual({ kind: "ok" });
+      expect(recovered.adoptionRetryable).toBe(false);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(paidRuns()).toBe(runs);
+      expect(failureRows(db)).toHaveLength(0);
+    });
+
+    /**
+     * A step host in the platform's own shape: each step's result is cached (a
+     * replay returns it), the configured retries are honored, and the platform
+     * can reject a step AFTER its callback returned its result.
+     */
+    function platformStep(options: { rejectStep?: string; afterResult?: (name: string) => void } = {}): {
+      step: WorkflowStep;
+      settleResults: unknown[];
+      events: string[];
+    } {
+      const deliveries = new Map<string, unknown>();
+      const settleResults: unknown[] = [];
+      const events: string[] = [];
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          events.push(name);
+          if (deliveries.has(name)) return deliveries.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const config = (configOrCallback as { retries?: { limit: number } } | undefined) ?? {};
+          let lastError: unknown;
+          for (let attempt = 0; attempt <= (config.retries?.limit ?? 0); attempt += 1) {
+            try {
+              const output = await callback({ step: { name, count: 1 }, attempt, config: {} });
+              options.afterResult?.(name);
+              if (name === options.rejectStep) {
+                throw Object.assign(new Error("Attempt failed due to internal workflows error"), {
+                  name: "WorkflowInternalError",
+                });
+              }
+              if (name === "settle-failure") settleResults.push(output);
+              deliveries.set(name, output);
+              return output;
+            } catch (err) {
+              lastError = err;
+            }
+          }
+          throw lastError;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+      return { step, settleResults, events };
+    }
+
+    /** The owed-settlement row the Workflow wrote, if any. */
+    function unobservedEvent(db: TestD1): Record<string, unknown> | null {
+      const row = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_settlement_unobserved'",
+        )
+        .get(ATTEMPT_ID) as { data_json: string } | null;
+      return row === null ? null : (JSON.parse(row.data_json) as Record<string, unknown>);
+    }
+
+    test("a sent-but-unproven publication is reported owed with its real owner, never concluded", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      deps.background = { waitUntil: () => {} };
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const faulting: ProcessDeps = {
+        ...deps,
+        env: { ...deps.env, DB: proofWriteFaults(deps.env.DB as unknown as D1Like) as never },
+      };
+      const { step, settleResults } = platformStep({ rejectStep: "review" });
+
+      await runReviewAttemptWorkflow(faulting, ref, step, async () => {});
+
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed" }]);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(unobservedEvent(db)).toMatchObject({
+        step: "settle-failure",
+        phase: "review",
+        launch: "persisted",
+        disposition: "owed",
+        owner: "publication-recovery",
+        discharge: "proof-owed",
+      });
+      // The step reports owed, so the workflow never claims a concluded
+      // settlement: the durable disposition above IS the record.
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed" }]);
+    });
+
+    test("an unreadable persisted result reaches the owed diagnostic without a publication", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      deps.background = { waitUntil: () => {} };
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const { step, settleResults } = platformStep({
+        rejectStep: "review",
+        // The paid result is durable but cannot be decoded back: a definite
+        // refusal, not a transient read.
+        afterResult: (name) => {
+          if (name !== "review") return;
+          db.raw
+            .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
+            .run("not json", ATTEMPT_ID);
+        },
+      });
+
+      // Cleanup re-reads the same fence and fails closed, so the instance ends
+      // in error — but the owed disposition was written BEFORE it.
+      await expect(runReviewAttemptWorkflow(deps, ref, step, async () => {})).rejects.toThrow(
+        /recorded result cannot be read back/,
+      );
+
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed" }]);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
+      expect(unobservedEvent(db)).toMatchObject({
+        step: "settle-failure",
+        launch: "unreadable",
+        disposition: "owed",
+        owner: "operator",
+      });
     });
 
     test("the workflow adopts a persisted paid result instead of rethrowing the step error", async () => {
@@ -4228,16 +4532,25 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
             ctx: unknown,
           ) => Promise<unknown>;
-          const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
-          if (name === "review") {
-            // Adoption will run, but its collect cannot reach the commenter: a
-            // persisted result must not be reported as a concluded settlement.
-            deps.appCommenters.clear();
-            throw new Error("WorkflowInternalError: unknown internal workflows error");
+          const config = (configOrCallback as { retries?: { limit: number } } | undefined) ?? {};
+          let lastError: unknown;
+          for (let attempt = 0; attempt <= (config.retries?.limit ?? 0); attempt += 1) {
+            try {
+              const output = await callback({ step: { name, count: 1 }, attempt, config: {} });
+              if (name === "review") {
+                // Adoption will run, but its collect cannot reach the commenter: a
+                // persisted result must not be reported as a concluded settlement.
+                deps.appCommenters.clear();
+                throw new Error("WorkflowInternalError: unknown internal workflows error");
+              }
+              if (name === "settle-failure") settleResults.push(output);
+              store.set(name, output);
+              return output;
+            } catch (err) {
+              lastError = err;
+            }
           }
-          if (name === "settle-failure") settleResults.push(output);
-          store.set(name, output);
-          return output;
+          throw lastError;
         },
         sleep: async () => {},
         sleepUntil: async () => {},
@@ -6087,31 +6400,45 @@ describe("sanitization precedes the bound (C1/W4/W6 hardening)", () => {
     expect(errorClassOf(new LeaseLostError("expired"))).toBe("LeaseLostError");
   });
 
-  test("a transient D1 read fault propagates as a settlement throw, not an unknown outcome", async () => {
-    // A store fault is retryable evidence about nothing: it must NOT take the
-    // unopenable-seal branch, which would suppress the row and the Check.
+  test("a D1 read fault on the launch fence settles owed as unreadable, never as a failure", async () => {
+    // A store fault is evidence about nothing: after ONE bounded re-read the
+    // fence is unreadable, so nothing is published, concluded or released — and
+    // the Workflow states that owed disposition instead of failing the step
+    // before its owed diagnostic.
     const { deps, db } = await makeDeps();
     expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
     expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
     db.raw.prepare("DROP TABLE IF EXISTS review_launches").run();
     const ref = makeRef(makePayload());
-    await expect(
-      settleAttemptFailure(
-        deps,
-        ref,
-        {
-          class: "failure",
-          phase: "review",
-          stage: "runner",
-          headSha: SHA,
-          runnerReturned: true,
-          message: "the runner input write failed: exit 3",
-          errorClass: "Error",
-          sendAttemptPublicationId: null,
-        },
-        null,
-      ),
-    ).rejects.toThrow();
+    const conclusion = await settleAttemptFailureResult(
+      deps,
+      ref,
+      {
+        class: "failure",
+        phase: "review",
+        stage: "runner",
+        headSha: SHA,
+        runnerReturned: true,
+        message: "the runner input write failed: exit 3",
+        errorClass: "Error",
+        sendAttemptPublicationId: null,
+      },
+      null,
+    );
+    expect(conclusion.outcome).toEqual({ kind: "unknown" });
+    expect(conclusion.fence).toEqual({
+      launch: "unreadable",
+      owner: "operator",
+      code: null,
+      persistedAtMs: null,
+    });
+    // Not the unopenable-seal branch: no observation row is invented from a
+    // fault nobody could classify.
+    expect(
+      db.raw
+        .prepare("SELECT json_extract(payload_json, '$.' || 'settlement_observation') AS observation FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID),
+    ).toBeNull();
   });
 });
 
@@ -6828,13 +7155,14 @@ describe("the Workflow's durable step trace", () => {
     expect(stepTrace(db).filter((row) => row.step === "cleanup")).toHaveLength(2);
 
     // No automatic lane selects an `abandoned` launch: the disposition is
-    // explicitly operator-owned, stated durably, and alerted loudly.
+    // explicitly operator-owned, stated durably, and alerted loudly — and the
+    // fence names the abandoned state itself, not the pay/no-pay bucket.
     const [unobserved] = traceRows(db).filter((row) => row.event === "workflow_settlement_unobserved");
     expect(unobserved).toBeDefined();
     expect(unobserved!.data).toMatchObject({
       step: "settle-failure",
       step_attempt: 1,
-      launch: "unpayable",
+      launch: "abandoned",
       launch_detail: "review.container.lost_before_paid",
       disposition: "owed",
       owner: "operator",
@@ -7571,7 +7899,7 @@ describe("the review-attempt execution log", () => {
       await claimPublication(db as never, publicationId, "consumer:earlier", Date.now(), "prepared"),
     ).not.toBeNull();
 
-    expect(await publishAttempt(deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     await Promise.allSettled(pending);
 
     expect(ofFamily(eventRows(db), "workflow_publication_recorded")).toEqual([
@@ -9059,7 +9387,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
     const { rows, outcome } = await publishPrepared(() => {
       h.commenterState.preparedReviewError = new PublicationAuthorityUnavailable("another lane owns the action");
     });
-    expect(outcome).toEqual({ kind: "ok" });
+    expect(outcome).toMatchObject({ outcome: { kind: "ok" } });
     expect(family(rows, "workflow_publication_recorded")).toEqual(
       expect.arrayContaining([expect.objectContaining({ surface: "overall", outcome: "handed_to_recovery" })]),
     );
@@ -9069,7 +9397,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
     const { rows, outcome } = await publishPrepared(() => {
       h.commenterState.deleteDegradedError = new Error("cleanup store down");
     });
-    expect(outcome).toEqual({ kind: "ok" });
+    expect(outcome).toMatchObject({ outcome: { kind: "ok" } });
     expect(family(rows, "workflow_publication_recorded")).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ surface: "degraded_cleanup", outcome: "cleanup_failed" }),

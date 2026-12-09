@@ -11,7 +11,8 @@ import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // module (and its pipeline graph) is evaluated.
-const { runReviewAttemptWorkflow, settlementOwnerOf } = await import("../../src/workflow/review");
+const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
+const { settlementFenceOf } = await import("../../src/pipeline/review-attempt-execution");
 
 const ATTEMPT_ID = "attempt-step-proxy-0001";
 
@@ -203,24 +204,54 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
       persisted: "persisted",
       checkpoint: "recorded",
       platform_error_class: "WorkflowInternalError",
-      platform_error: "Attempt failed due to internal workflows error",
     });
+    // The platform message is deliberately not persisted: fixed facts only.
+    expect(JSON.parse(boundary!.data_json)).not.toHaveProperty("platform_error");
   });
 
-  test("a settlement owner names only a selector that reaches the launch state", () => {
+  test("a settlement fence names only a selector that reaches the launch state", () => {
     // The selectors: incomplete-settlement takes absent/failed/persisted;
     // lost-reply-sweep takes launched-without-result. Everything else has no
     // automatic owner and must say so.
-    expect(settlementOwnerOf({ kind: "persisted", persistedAtMs: Date.now() })).toBe("incomplete-settlement");
-    expect(settlementOwnerOf({ kind: "unpayable", code: "review.container.lost_after_claim" })).toBe(
-      "incomplete-settlement",
-    );
-    expect(settlementOwnerOf({ kind: "unpayable", code: "review.paid.reply_lost" })).toBe("lost-reply-sweep");
-    // A provisioned/pre-payment launch and an abandoned-after-cleanup one are
-    // selected by neither lane; an unreadable fence names no state at all.
-    expect(settlementOwnerOf({ kind: "payable" })).toBe("operator");
-    expect(settlementOwnerOf({ kind: "unpayable", code: "review.container.lost_before_paid" })).toBe("operator");
-    expect(settlementOwnerOf("unreadable")).toBe("operator");
+    expect(settlementFenceOf({ state: "persisted", claimedAtMs: 1, launchedAtMs: 2, persistedAtMs: 3, execution: { run: { stdout: "", stderr: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null }, checkOwedMs: null })).toMatchObject({
+      launch: "persisted",
+      owner: "incomplete-settlement",
+      persistedAtMs: 3,
+    });
+    // A handoff that never got a launch row IS selected by the incomplete lane —
+    // cleanup turns it into an abandoned row, which no automatic lane selects.
+    expect(settlementFenceOf(null)).toEqual({
+      launch: "absent",
+      owner: "incomplete-settlement",
+      code: null,
+      persistedAtMs: null,
+    });
+    expect(settlementFenceOf({ state: "abandoned", claimedAtMs: 1, abandonedAtMs: 2, checkOwedMs: null })).toEqual({
+      launch: "abandoned",
+      owner: "operator",
+      code: "review.container.lost_before_paid",
+      persistedAtMs: null,
+    });
+    expect(settlementFenceOf({ state: "failed", claimedAtMs: 1, launchedAtMs: 2, failedAtMs: 3, checkOwedMs: null })).toMatchObject({
+      launch: "unpayable",
+      owner: "incomplete-settlement",
+      code: "review.container.lost_after_claim",
+    });
+    expect(settlementFenceOf({ state: "launched", claimedAtMs: 1, launchedAtMs: 2, checkOwedMs: null })).toMatchObject({
+      launch: "unpayable",
+      owner: "lost-reply-sweep",
+      code: "review.paid.reply_lost",
+    });
+    // A provisioned/pre-payment launch and a row this build cannot decode.
+    expect(settlementFenceOf({ state: "provisioned", claimedAtMs: 1, checkOwedMs: null })).toMatchObject({
+      launch: "payable",
+      owner: "operator",
+    });
+    expect(settlementFenceOf({ state: "unknown", claimedAtMs: 1 })).toMatchObject({
+      launch: "unreadable",
+      owner: "operator",
+    });
+    expect(settlementFenceOf("unreadable")).toMatchObject({ launch: "unreadable", owner: "operator" });
   });
 
   test("a refused boundary diagnostic escalates as a high-severity gap with the same IDs", async () => {

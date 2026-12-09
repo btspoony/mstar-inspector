@@ -1354,6 +1354,53 @@ describe("the bounded incomplete-settlement lane", () => {
     expect(replayed[0]!.data.landed).toContain("failure-row");
   });
 
+  test("a settlement whose attempt already published is never consumed by the failure replay", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const PUBLISHED = "attempt-already-published";
+    await seedIncomplete(db, PUBLISHED, payload, "[]");
+    // The review reached the PR: its journal is this attempt's own and applied.
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome)
+         VALUES (?, 'persisted', ?, ?, ?, '{"run":{"stdout":"","exitCode":0}}', 'persisted')`,
+      )
+      .run(PUBLISHED, NOW - 900_000, NOW - 800_000, NOW - 700_000);
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+         VALUES ('pub-applied', ?, ?, ?, ?, ?, ?, 'review', 'applied', ?, NULL, 1, 'pending', ?, ?)`,
+      )
+      .run(
+        payload.botRef!.appId,
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        payload.head_sha,
+        JSON.stringify({ admittedAttemptId: PUBLISHED }),
+        NOW - 600_000,
+        NOW - 600_000,
+      );
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    // No generic failure row, no abandonment, no settlement mark: the
+    // publication lane holds the outcome, and replaying it as a failure would
+    // record a failed review for a PR that already has the comment.
+    expect(failureRows(db)).toHaveLength(0);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(0);
+    const row = settlementRow(db, PUBLISHED);
+    expect(row.settled_ms).toBeNull();
+    expect(row.settle_attempt_ms).toBeNull();
+    expect(row.settlement_dead_letter).toBeNull();
+  });
+
   test("a dead-lettered row stops competing with fresh work", async () => {
     const db = await createSeededTestD1();
     const env = await h.makeEnv({ DB: db as never });

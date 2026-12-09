@@ -1266,22 +1266,84 @@ export async function canReplaySettlement(
 }
 
 /**
+ * A journal row that belongs to the SAME attempt and still owns its outcome.
+ * A terminal (`failed`/`superseded`) journal concluded nothing to publish, so
+ * it does not shield the attempt from the failure lane; `prepared`, `sending`,
+ * `unknown`, `confirmed` and `applied` do — the publication lane holds their
+ * proof, application and Check obligations, and a failure replay that consumed
+ * them would record a failed review for work that may already be on the PR.
+ *
+ * The legs are the unpublished lane's: the producer's own identity
+ * (`admittedAttemptId`, else `attemptId`) is head-independent, and rows written
+ * before that identity existed keep the conservative scope/head rule.
+ */
+function ownJournalAntiJoinSql(alias: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM review_publications p
+     WHERE (
+       p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+       AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+       AND p.owner = json_extract(${alias}.payload_json, '$.owner')
+       AND p.repo = json_extract(${alias}.payload_json, '$.repo')
+       AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+       AND COALESCE(
+         json_extract(p.payload_json, '$.admittedAttemptId'),
+         json_extract(p.payload_json, '$.attemptId')
+       ) = ${alias}.attempt_id
+     )
+     OR (
+       COALESCE(
+         json_extract(p.payload_json, '$.admittedAttemptId'),
+         json_extract(p.payload_json, '$.attemptId')
+       ) IS NULL
+       AND json_extract(${alias}.payload_json, '$.head_sha') IS NOT NULL
+       AND p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+       AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+       AND p.owner = json_extract(${alias}.payload_json, '$.owner')
+       AND p.repo = json_extract(${alias}.payload_json, '$.repo')
+       AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+       AND p.head_sha = json_extract(${alias}.payload_json, '$.head_sha')
+     )
+     AND p.phase NOT IN ('failed', 'superseded')
+  )`;
+}
+
+/**
+ * A landed `publication` effect: the review DID reach the PR. No failure
+ * replay may add anything to an attempt whose settlement already certifies
+ * that effect.
+ */
+function noLandedPublicationSql(alias: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'publication'
+  )`;
+}
+
+/** One row's own shape: still open, no completed settlement and no named dead letter. */
+function settlementOpenSql(alias: string): string {
+  return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL`;
+}
+/**
  * The replayer's write-time eligibility — the same shape the incomplete selector
  * requires, re-evaluated by every write the route makes so a row that becomes a
  * refused shape after the deciding read takes no fairness stamp and lands no
  * effect (C-002). `alias` is the handoff row's name at the call site; the text
  * is assembled from module constants only, like the dead letter's guards.
+ *
+ * A publication this attempt still owns is NOT replayable work: the journal (or
+ * a landed `publication` effect) means its outcome belongs to the publication
+ * lane, and a failure row here would report a review that may already be on
+ * the PR.
  */
-function settlementOpenSql(alias: string): string {
-  return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL`;
-}
 function replayEligibleSql(alias: string): string {
   return `${settlementOpenSql(alias)}
     AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'skip')
+    AND ${noLandedPublicationSql(alias)}
     AND NOT EXISTS (
       SELECT 1 FROM review_launches l
        WHERE l.attempt_id = ${alias}.attempt_id AND l.state NOT IN ('failed', 'persisted')
-    )`;
+    )
+    AND ${ownJournalAntiJoinSql(alias)}`;
 }
 const REPLAY_ELIGIBLE_SQL = replayEligibleSql("review_attempt_handoffs");
 /**
@@ -1789,6 +1851,13 @@ export async function readAttemptCheckKey(
  * the same refusals before it writes, so a launch that changes between this
  * selection and that read is still refused without a stamp.
  *
+ * An attempt that still OWNS a publication is refused too: its journal (or a
+ * landed `publication` effect) means the publication lane holds the proof,
+ * application and Check obligations, and a generic failure row would report a
+ * review that may already be on the PR. The unreached case — a persisted
+ * result that never staged anything and whose adoption did not fault into the
+ * lane — keeps this lane, which is its only route.
+ *
  * Bounded retry discipline (I-000709): rows the pass already attempted and could
  * not settle sort BEHIND rows not yet attempted (then by their last attempt
  * stamp, oldest first), so a handful of permanently faulting settlements cannot
@@ -1812,6 +1881,8 @@ export async function listIncompleteSettlements(
           AND NOT EXISTS (
             SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]')) WHERE value = 'skip'
           )
+          AND ${noLandedPublicationSql("h")}
+          AND ${ownJournalAntiJoinSql("h")}
         ORDER BY (h.settle_attempt_ms IS NOT NULL), COALESCE(h.settle_attempt_ms, h.settling_ms), h.delivery_key
         LIMIT ?`,
     )

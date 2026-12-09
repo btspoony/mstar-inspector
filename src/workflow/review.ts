@@ -35,10 +35,12 @@ import {
   type PreparedAttempt,
   type PrepareStep,
   type ProcessDeps,
-  type ProcessOutcome,
+  type PublishResult,
   type ReviewOutcome,
   type TransientFacts,
-  type PaidFence,
+  type PublishDischarge,
+  type SettlementFence,
+  diagnosticSanitizer,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
 import {
@@ -590,17 +592,23 @@ async function recordPreReturnCheckpoint(
   facts: BoundaryFacts,
 ): Promise<void> {
   try {
-    const written = await appendAttemptEvents(deps.env.DB, [
-      {
-        source: "workflow",
-        event: "workflow_pre_return_checkpoint",
-        attempt_id: ref.attemptId,
-        delivery_key: deliveryKeyOf(ref.payload),
-        workflow_instance: ref.attemptId,
-        data: boundaryEventData(step, attempt, facts),
-        ts_ms: nextAttemptEventMs(ref.attemptId),
-      },
-    ]);
+    const written = await appendAttemptEvents(
+      deps.env.DB,
+      [
+        {
+          source: "workflow",
+          event: "workflow_pre_return_checkpoint",
+          attempt_id: ref.attemptId,
+          delivery_key: deliveryKeyOf(ref.payload),
+          workflow_instance: ref.attemptId,
+          data: boundaryEventData(step, attempt, facts),
+          ts_ms: nextAttemptEventMs(ref.attemptId),
+        },
+      ],
+      // A budget cut marker is not the checkpoint: only this row proves the
+      // fact landed, and `checkpointed` must never be claimed on a marker.
+      { require: "workflow_pre_return_checkpoint" },
+    );
     facts.checkpointed = written > 0;
   } catch {
     // A diagnostic never changes the paid outcome.
@@ -617,6 +625,11 @@ async function recordPreReturnCheckpoint(
  * The write is awaited, not queued: the instance is about to fail and a
  * `waitUntil` task may never run. A refused write is escalated to the error
  * channel with the same IDs, because a live line is then the only record.
+ *
+ * The platform's CLASS is the only derived text kept: its message is dropped
+ * entirely (fixed facts over raw text), and the class goes through the exact
+ * sealed set before the shape pass. When the set cannot be opened neither is
+ * written.
  */
 async function recordPlatformBoundaryFailure(
   deps: ProcessDeps,
@@ -626,26 +639,32 @@ async function recordPlatformBoundaryFailure(
   facts: BoundaryFacts,
   err: unknown,
 ): Promise<void> {
-  const platformClass = errorClassOf(err) ?? "unknown";
+  const sanitize = await diagnosticSanitizer(deps, ref.attemptId);
+  const platformClass = sanitize(errorClassOf(err) ?? "unknown");
   let persisted = false;
   try {
     persisted =
-      (await appendAttemptEvents(deps.env.DB, [
-        {
-          source: "workflow",
-          event: "workflow_platform_boundary_failed",
-          attempt_id: ref.attemptId,
-          delivery_key: deliveryKeyOf(ref.payload),
-          workflow_instance: ref.attemptId,
-          data: {
-            ...boundaryEventData(step, attempt, facts),
-            checkpoint: facts.checkpointed ? "recorded" : "refused",
-            platform_error_class: boundRecordedText(platformClass),
-            platform_error: boundRecordedText(err instanceof Error ? err.message : String(err)),
+      (await appendAttemptEvents(
+        deps.env.DB,
+        [
+          {
+            source: "workflow",
+            event: "workflow_platform_boundary_failed",
+            attempt_id: ref.attemptId,
+            delivery_key: deliveryKeyOf(ref.payload),
+            workflow_instance: ref.attemptId,
+            data: {
+              ...boundaryEventData(step, attempt, facts),
+              checkpoint: facts.checkpointed ? "recorded" : "refused",
+              ...(platformClass === null
+                ? { platform_error_class: "withheld" }
+                : { platform_error_class: boundRecordedText(platformClass) }),
+            },
+            ts_ms: nextAttemptEventMs(ref.attemptId),
           },
-          ts_ms: nextAttemptEventMs(ref.attemptId),
-        },
-      ])) > 0;
+        ],
+        { require: "workflow_platform_boundary_failed" },
+      )) > 0;
   } catch {
     persisted = false;
   }
@@ -653,7 +672,9 @@ async function recordPlatformBoundaryFailure(
   warnDiagnosticGap(
     deps,
     ref,
-    `workflow_diagnostic_gap step=${step} step_attempt=${attempt} last_operation=${facts.lastOperation} persisted=${facts.persisted} platform_error_class=${platformClass}`,
+    `workflow_diagnostic_gap step=${step} step_attempt=${attempt} last_operation=${facts.lastOperation} persisted=${facts.persisted}${
+      platformClass === null ? "" : ` platform_error_class=${platformClass}`
+    }`,
     "the platform failed a completed step and no diagnostic could be persisted — this line is the only record",
   );
 }
@@ -669,33 +690,6 @@ function warnDiagnosticGap(deps: ProcessDeps, ref: AttemptRef, cause: string, me
 type SettlementOwner = "incomplete-settlement" | "lost-reply-sweep" | "operator";
 
 /**
- * Which recovery lane actually SELECTS a settlement that concluded nothing.
- * A label is only allowed to name a selector that reaches the state:
- *
- * - `incomplete-settlement` — `listIncompleteSettlements` selects a handoff
- *   whose launch is absent, `failed` or `persisted`.
- * - `lost-reply-sweep` — `listLostReplyLaunchSettlements` selects `launched`
- *   with no result, i.e. the paid-reply-lost fence.
- * - `operator` — a `provisioned`/pre-payment launch and an `abandoned` one are
- *   selected by NEITHER, so the disposition is explicitly operator-owned and
- *   reported loudly rather than handed to a lane that will never see it.
- */
-export function settlementOwnerOf(launch: PaidFence | "unreadable"): SettlementOwner {
-  if (launch === "unreadable" || launch.kind === "payable") return "operator";
-  if (launch.kind === "persisted") return "incomplete-settlement";
-  switch (launch.code) {
-    case "review.paid.reply_lost":
-      return "lost-reply-sweep";
-    case "review.container.lost_after_claim":
-      return "incomplete-settlement";
-    default:
-      // `review.container.lost_before_paid`: owned-by-cleanup (abandoned) or an
-      // unrecognised launch state — no automatic lane selects either.
-      return "operator";
-  }
-}
-
-/**
  * The `unknown` settlement leaves the attempt unsettled on purpose — a paid
  * child may still run, so nothing may be certified or released — but that
  * disposition must be durable and correlated, or the handoff reads as an
@@ -709,6 +703,9 @@ export function settlementOwnerOf(launch: PaidFence | "unreadable"): SettlementO
  * unfaded parts could not be trusted either. It carries NO failure message:
  * classification and IDs are enough, and the settlement's own observation
  * already holds the sanitized story.
+ *
+ * The fence, the sanitized class and the discharge come from the SETTLEMENT, so
+ * this never re-reads (or re-decodes) the paid execution to describe it.
  */
 async function recordSettlementUnobserved(
   deps: ProcessDeps,
@@ -716,53 +713,50 @@ async function recordSettlementUnobserved(
   step: string,
   attempt: number | null,
   failure: PhaseFailure,
-  prepared: PreparedAttempt | null,
+  facts: {
+    fence: SettlementFence;
+    errorClass: string | null;
+    discharge: PublishDischarge;
+  },
 ): Promise<void> {
-  let launch: PaidFence | "unreadable";
-  try {
-    launch = await readDurablePaid(deps, ref.attemptId);
-  } catch {
-    launch = "unreadable";
-  }
-  const headSha = failure.headSha ?? prepared?.headSha ?? ref.payload.head_sha ?? null;
-  const launchStatus =
-    launch === "unreadable"
-      ? "unreadable"
-      : launch.kind === "persisted"
-        ? "persisted"
-        : launch.kind === "unpayable"
-          ? "unpayable"
-          : "payable";
-  const owner = settlementOwnerOf(launch);
+  const { fence } = facts;
+  const discharge = facts.discharge.discharged ? null : facts.discharge;
+  const owner = discharge === null ? fence.owner : discharge.owner;
+  const headSha = failure.headSha ?? ref.payload.head_sha ?? null;
   let written = false;
   try {
     written =
-      (await appendAttemptEvents(deps.env.DB, [
-        {
-          source: "workflow",
-          event: "workflow_settlement_unobserved",
-          attempt_id: ref.attemptId,
-          delivery_key: deliveryKeyOf(ref.payload),
-          workflow_instance: ref.attemptId,
-          outcome: "unknown",
-          error_code: failureCodeOf(failure),
-          data: {
-            step,
-            step_attempt: attempt,
-            phase: failure.phase,
-            stage: failure.stage,
-            class: failure.class,
-            error_class: failure.errorClass ?? null,
-            launch: launchStatus,
-            launch_detail: launch !== "unreadable" && launch.kind === "unpayable" ? launch.code : null,
-            persisted_at_ms: launch !== "unreadable" && launch.kind === "persisted" ? launch.persistedAtMs : null,
-            disposition: "owed",
-            owner,
-            head_sha: headSha,
+      (await appendAttemptEvents(
+        deps.env.DB,
+        [
+          {
+            source: "workflow",
+            event: "workflow_settlement_unobserved",
+            attempt_id: ref.attemptId,
+            delivery_key: deliveryKeyOf(ref.payload),
+            workflow_instance: ref.attemptId,
+            outcome: "unknown",
+            error_code: failureCodeOf(failure),
+            data: {
+              step,
+              step_attempt: attempt,
+              phase: failure.phase,
+              stage: failure.stage,
+              class: failure.class,
+              error_class: facts.errorClass,
+              launch: fence.launch,
+              launch_detail: fence.code,
+              persisted_at_ms: fence.persistedAtMs,
+              disposition: "owed",
+              owner,
+              ...(discharge === null ? {} : { discharge: discharge.reason }),
+              head_sha: headSha,
+            },
+            ts_ms: nextAttemptEventMs(ref.attemptId),
           },
-          ts_ms: nextAttemptEventMs(ref.attemptId),
-        },
-      ])) > 0;
+        ],
+        { require: "workflow_settlement_unobserved" },
+      )) > 0;
   } catch {
     written = false;
   }
@@ -773,8 +767,8 @@ async function recordSettlementUnobserved(
       warnDiagnosticGap(
         deps,
         ref,
-        `workflow_settlement_operator_owned step=${step} step_attempt=${attempt} launch=${launchStatus} ${
-          launch !== "unreadable" && launch.kind === "unpayable" ? `launch_detail=${launch.code} ` : ""
+        `workflow_settlement_operator_owned step=${step} step_attempt=${attempt} launch=${fence.launch} ${
+          fence.code === null ? "" : `launch_detail=${fence.code} `
         }code=${failureCodeOf(failure)}`,
         "the settlement owes a conclusion and no automatic recovery lane selects this launch state — an operator must settle this attempt explicitly",
       );
@@ -784,7 +778,7 @@ async function recordSettlementUnobserved(
   warnDiagnosticGap(
     deps,
     ref,
-    `workflow_diagnostic_gap settlement_unobserved step=${step} step_attempt=${attempt} launch=${launchStatus} code=${failureCodeOf(failure)}`,
+    `workflow_diagnostic_gap settlement_unobserved step=${step} step_attempt=${attempt} launch=${fence.launch} code=${failureCodeOf(failure)}`,
     "a settlement concluded nothing and its disposition could not be persisted — this line is the only record",
   );
 }
@@ -1091,13 +1085,16 @@ export async function runReviewAttemptWorkflow(
     if (collected.kind === "settled") return;
     if (collected.kind === "failed") throw new PhaseFailed(collected.failure);
     inPhase = "publish";
-    const published = await tracedStep<ProcessOutcome | PhaseFailureStep>(
+    const published = await tracedStep<PublishResult | PhaseFailureStep>(
       deps,
       ref,
       step,
       "publish",
       () => publishAttempt(deps, ref, collected.collected.publicationId),
     );
+    // An `ok` here is a delivery acknowledgement: what it discharged is owed or
+    // not, and the publication/Check lanes hold whatever it left (their own
+    // durable marks were written by the phase).
     if ("failure" in published) throw new PhaseFailed(published.failure);
   } catch (err) {
     // A recorded thrown failure is re-raised OUTSIDE its step as plain data:
@@ -1159,6 +1156,8 @@ export async function runReviewAttemptWorkflow(
         bounded,
       );
     }
+    /** This invocation's settlement passes: the first one may hand back to the retry. */
+    let settlementAttempt = 0;
     await tracedStep<{ settled: boolean; settlement: "concluded" | "owed" }>(
       deps,
       ref,
@@ -1195,6 +1194,19 @@ export async function runReviewAttemptWorkflow(
         const settledFailure = failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient);
         const settlement = await settleAttemptFailureResult(deps, ref, settledFailure, prepared);
         const outcome = settlement.outcome;
+        /**
+         * A persisted result whose adoption faulted BEFORE any journal existed:
+         * the configured retry is the only no-paid-replay route that can still
+         * publish it, so the first pass hands the step back to the platform
+         * once (the step's own bounded `retries`), and the second pass states
+         * the owed outcome if it faults again.
+         */
+        settlementAttempt += 1;
+        if (settlement.adoptionRetryable && settlementAttempt === 1) {
+          throw new Error(
+            "settlement adoption faulted before the publication journal existed — the step's one bounded retry re-attempts it",
+          );
+        }
         // A real return: the store's atomic guard decides whether the fact
         // lands and embeds the handoff's effects in the same statement. No
         // separate read runs in the ordered chain.
@@ -1213,17 +1225,18 @@ export async function runReviewAttemptWorkflow(
         // an adoption already published the durable result and the workflow
         // must return normally from this step.
         if (failure === null && outcome.kind !== "unknown" && !settlement.adopted) throw thrownError;
-        if (outcome.kind !== "unknown") {
+        if (outcome.kind !== "unknown" && settlement.discharge.discharged) {
           return { settled: true, settlement: "concluded" as const };
         }
-        // The settlement concluded NOTHING — including an adoption that RAN but
-        // could not complete (`adopted` only means the branch ran; a failed
-        // collect/publish returns `unknown` while `adopted` stays true). Its
-        // handoff (settling_ms, written above) is the recovery lane's entry,
-        // but it must not read as a completed settlement: state the owed
-        // disposition durably, correlated by attempt/Workflow/step/launch, and
-        // report `settled: false`.
-        await recordSettlementUnobserved(deps, ref, "settle-failure", ctx.attempt, settledFailure, prepared);
+        // The settlement did NOT discharge its work: a publish acknowledgment
+        // whose proof/lifecycle/Check effects are still owed, or a conclusion
+        // that reached none. Its handoff (`settling_ms`, written above) is the
+        // recovery lane's entry, and the owed row names that lane.
+        await recordSettlementUnobserved(deps, ref, "settle-failure", ctx.attempt, settledFailure, {
+          fence: settlement.fence,
+          errorClass: settlement.errorClass,
+          discharge: settlement.discharge,
+        });
         return { settled: false, settlement: "owed" as const };
       },
     );

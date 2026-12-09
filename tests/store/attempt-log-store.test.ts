@@ -692,6 +692,46 @@ describe("appendAttemptEvents budgets", () => {
       { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
     ]);
   });
+
+  test("the exact receipt never counts a cut marker as the requested event", async () => {
+    const checkpoint: AttemptEventInput = {
+      source: "workflow",
+      event: "workflow_pre_return_checkpoint",
+      attempt_id: ATTEMPT,
+      delivery_key: DELIVERY,
+      workflow_instance: ATTEMPT,
+      data: { step: "review", step_attempt: 1, last_operation: "review.persisted", persisted: "persisted" },
+      ts_ms: NOW + 5_000,
+    };
+    const spend = async (db: TestD1): Promise<void> => {
+      seedHandoff(db, ATTEMPT, DELIVERY);
+      expect(await appendAttemptEvents(db, Array.from({ length: ORDINARY_CAP }, (_, index) =>
+        stepEvent(ATTEMPT, NOW + index),
+      ))).toBe(ORDINARY_CAP);
+    };
+
+    // Under the cap the row lands, and the receipt says so.
+    const roomy = createMigratedTestD1();
+    seedHandoff(roomy, ATTEMPT, DELIVERY);
+    expect(await appendAttemptEvents(roomy, [checkpoint], { require: "workflow_pre_return_checkpoint" })).toBe(1);
+
+    // At the cap the marker lands and the count is positive, but the event did
+    // NOT: a caller that reads either as proof would claim a fact that is absent.
+    const full = createMigratedTestD1();
+    await spend(full);
+    expect(await appendAttemptEvents(full, [checkpoint], { require: "workflow_pre_return_checkpoint" })).toBe(0);
+    expect(markersOf(full, ATTEMPT)).toEqual([
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
+    ]);
+    const checkpoints = rowsOf(
+      full,
+      "SELECT 1 AS present FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_pre_return_checkpoint'",
+      ATTEMPT,
+    );
+    expect(checkpoints).toEqual([]);
+    // The plain count still reports the row the store actually wrote.
+    expect(await appendAttemptEvents(full, [stepEvent(ATTEMPT, NOW + 6_000)])).toBe(0);
+  });
 });
 
 describe("backfill", () => {

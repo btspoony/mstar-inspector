@@ -221,9 +221,22 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
   workflow_settlement_unobserved: {
     step: WORKFLOW_STEPS,
     class: ["failure", "unknown", "moved-head", "container-lost", "config-unresolved", "budget"],
-    launch: ["persisted", "unpayable", "payable", "unreadable"],
+    // The launch fence as the settlement saw it: `absent` (no row at all) is a
+    // state the incomplete lane selects, `abandoned` is cleanup's, and
+    // `unreadable` names a fence nothing could decode.
+    launch: ["persisted", "unpayable", "payable", "unreadable", "absent", "abandoned"],
     disposition: ["owed"],
-    owner: ["incomplete-settlement", "lost-reply-sweep", "operator"],
+    owner: [
+      "incomplete-settlement",
+      "lost-reply-sweep",
+      "operator",
+      "publication-recovery",
+      "check-reconciler",
+    ],
+    // Why a delivered publication is not a concluded settlement: proof or the
+    // lifecycle apply is owed to the publication lane, or the Check obligation
+    // is the reconciler's.
+    discharge: ["proof-owed", "apply-owed", "recovery-owed", "check-owed"],
   },
   workflow_review_classified: {
     class: [

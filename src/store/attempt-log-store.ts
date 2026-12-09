@@ -125,6 +125,13 @@ SELECT src.owner, ?, '${MARKER_SOURCE}', '${MARKER_EVENT}', src.delivery_key, ?,
 
 const INSERT_BOUND_SQL = buildInsertSql("bound");
 const INSERT_DELIVERY_SQL = buildInsertSql("delivery");
+/**
+ * The same two statements with an exact receipt: `RETURNING event` names every
+ * row the insert actually wrote, so a budget cut marker is never mistaken for
+ * the event the caller asked to persist.
+ */
+const INSERT_BOUND_RECEIPT_SQL = `${INSERT_BOUND_SQL} RETURNING event`;
+const INSERT_DELIVERY_RECEIPT_SQL = `${INSERT_DELIVERY_SQL} RETURNING event`;
 
 /**
  * An explicit marker input goes through this atomic reserved-slot guard, never
@@ -273,9 +280,17 @@ function insertStatement(
   db: D1Like,
   envelope: AttemptEventEnvelope,
   scope: "bound" | "delivery" = "delivery",
+  receipt = false,
 ): D1StatementLike {
+  const sql = receipt
+    ? scope === "bound"
+      ? INSERT_BOUND_RECEIPT_SQL
+      : INSERT_DELIVERY_RECEIPT_SQL
+    : scope === "bound"
+      ? INSERT_BOUND_SQL
+      : INSERT_DELIVERY_SQL;
   return db
-    .prepare(scope === "bound" ? INSERT_BOUND_SQL : INSERT_DELIVERY_SQL)
+    .prepare(sql)
     .bind(
       envelope.attempt_id,
       envelope.delivery_key,
@@ -448,11 +463,16 @@ function mirrorAttemptEvent(envelope: AttemptEventEnvelope, secrets: readonly st
  * event cut are tracked separately, so one never masks the other. Returns the
  * number of rows written; a build refusal, a rejected batch, an abandoned
  * write or a fault returns `0`.
+ *
+ * `require` answers a narrower question for a caller whose ONE row matters: did
+ * THAT event land? The cut marker (and a backfill's own rows) still count as
+ * rows written, so a positive count is not proof; the receipt reads the rows
+ * the insert returned by name.
  */
 export async function appendAttemptEvents(
   db: D1Like,
   events: readonly AttemptEventInput[],
-  opts: { backfillDeliveryKey?: boolean } = {},
+  opts: { backfillDeliveryKey?: boolean; require?: AttemptEventName } = {},
 ): Promise<number> {
   const startedAt = Date.now();
   const report = reportOnce();
@@ -476,10 +496,17 @@ export async function appendAttemptEvents(
     const backfillSource = opts.backfillDeliveryKey
       ? envelopes.find((row) => row.attempt_id !== null && row.delivery_key !== null)
       : undefined;
-    const statements = envelopes.map((envelope) =>
+    const receiptIndex =
+      opts.require === undefined ? -1 : envelopes.findIndex((row) => row.event === opts.require);
+    const statements = envelopes.map((envelope, index) =>
       envelope.event === MARKER_EVENT
         ? markerInputStatement(db, envelope)
-        : insertStatement(db, envelope, envelope === backfillSource ? "bound" : "delivery"),
+        : insertStatement(
+            db,
+            envelope,
+            envelope === backfillSource ? "bound" : "delivery",
+            index === receiptIndex,
+          ),
     );
     const backfillIndex = statements.length;
     if (backfillSource !== undefined) {
@@ -533,9 +560,15 @@ export async function appendAttemptEvents(
       return 0;
     }
     let written = 0;
+    let receiptLanded = false;
     for (const [index, result] of results.entries()) {
       if (index === backfillIndex && backfillSource !== undefined) break;
       written += result.meta.changes;
+      if (index === receiptIndex) {
+        receiptLanded = result.results.some(
+          (row) => typeof row === "object" && row !== null && "event" in row && row.event === opts.require,
+        );
+      }
     }
     if (backfillSource !== undefined) {
       // The oldest excess row became the marker; the delete removed the rest.
@@ -550,6 +583,7 @@ export async function appendAttemptEvents(
         });
       }
     }
+    if (opts.require !== undefined) return receiptLanded ? 1 : 0;
     return written;
   } catch (error) {
     await persistFault(
