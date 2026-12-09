@@ -4119,6 +4119,85 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(recorder.terminalized).toHaveLength(0);
       expect(failureRows(db)).toHaveLength(0);
     });
+
+    test("the settlement retry resumes the journal a previous invocation staged", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      // The previous invocation collected (staged the journal) and died before publish.
+      const { deps: collecting } = await makeDeps({ db });
+      collecting.checks = recorder.checks;
+      const staged = await collectAttempt(collecting, ref, prepared);
+      if (staged.kind !== "collected") throw new Error(`collect did not hand off: ${staged.kind}`);
+      const publicationId = staged.collected.publicationId;
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+
+      const { deps: retrying } = await makeDeps({ db });
+      retrying.checks = recorder.checks;
+      expect(await settleAttemptFailure(retrying, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+
+      // The STAGED journal is sent once, and the Check converges from it.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(recorder.terminalized).toEqual([{ publicationId, outcome: "publication-unknown" }]);
+      expect(failureRows(db)).toHaveLength(0);
+      const journals = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .get(SHA) as { n: number };
+      expect(journals.n).toBe(1);
+    });
+
+    test("the workflow adopts a persisted paid result instead of rethrowing the step error", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const runs = paidRuns();
+      // The callback commits the paid result, THEN the platform fails the step.
+      const store = new Map<string, unknown>();
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          if (store.has(name)) return store.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
+          if (name === "review") throw new Error("WorkflowInternalError: unknown internal workflows error");
+          store.set(name, output);
+          return output;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+
+      // The settlement adopts the durable result: the step returns normally.
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(1);
+      expect(recorder.terminalized[0]!.publicationId).not.toBeNull();
+      // The workflow's own paid step ran once; adoption issued no second one.
+      expect(paidRuns()).toBe(runs + 1);
+    });
   });
 
   test("a retired slot is never rendered as retryable-unavailable", () => {

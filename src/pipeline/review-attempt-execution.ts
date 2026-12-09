@@ -165,8 +165,10 @@ import {
   ConfigUnresolvedError,
   ContainerLostBeforePaidError,
   discardReviewAttempt,
+  type LaunchVerdict,
   type ReviewAttemptExecution,
   type ReviewAttemptProgress,
+  type ReviewLaunchState,
   type RunnerAppConfig,
 } from "./review-attempt";
 import {
@@ -6597,6 +6599,40 @@ async function resolveCompatibleOwedCheck(
 }
 
 /**
+ * The review journal THIS attempt already staged and never sent. A settlement
+ * retried after an interruption resumes that exact journal (its payload and its
+ * epoch lease) instead of minting a second candidate, which the stage fence
+ * would reject as a conflict and a Check conclusion would misread as failure.
+ */
+async function stagedPublicationFor(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  headSha: string,
+): Promise<string | null> {
+  const { payload } = ref;
+  const row = await deps.env.DB
+    .prepare(
+      `SELECT id FROM review_publications
+        WHERE app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
+          AND head_sha = ? AND kind = 'review' AND phase = 'prepared'
+          AND json_extract(payload_json, '$.admittedAttemptId') = ?
+        ORDER BY created_ms DESC
+        LIMIT 1`,
+    )
+    .bind(
+      payload.botRef.appId,
+      payload.installation_id,
+      payload.owner,
+      payload.repo,
+      payload.pr_number,
+      headSha,
+      ref.attemptId,
+    )
+    .first<{ id: string }>();
+  return row?.id ?? null;
+}
+
+/**
  * Adopt a paid result that is already durable. The launch row reached
  * `persisted`, so the review itself finished and the failing workflow step is a
  * delivery fault: the result goes through the ordinary collect → publish phases
@@ -6621,6 +6657,30 @@ async function adoptPersistedResult(
     );
     return { outcome: { kind: "unknown" }, failure: null };
   };
+  const publish = async (
+    publicationId: string,
+  ): Promise<{ outcome: ProcessOutcome | null; failure: PhaseFailure | null }> => {
+    let published: ProcessOutcome | PhaseFailureStep;
+    try {
+      published = await publishAttempt(deps, ref, publicationId);
+    } catch (err) {
+      return unresolved(err, "published");
+    }
+    return "failure" in published
+      ? { outcome: null, failure: published.failure }
+      : { outcome: published, failure: null };
+  };
+  // A previous invocation staged this attempt's review and was interrupted
+  // before sending it: resume THAT journal under its own lease and credential
+  // fences. Minting a second candidate would lose the publication to the
+  // journal-conflict branch, which concludes a not-yet-sent review as failure.
+  let staged: string | null;
+  try {
+    staged = await stagedPublicationFor(deps, ref, prepared.headSha);
+  } catch (err) {
+    return unresolved(err, "resumed");
+  }
+  if (staged !== null) return await publish(staged);
   let step: CollectStep;
   try {
     step = await collectAttempt(deps, ref, prepared);
@@ -6629,16 +6689,15 @@ async function adoptPersistedResult(
   }
   if (step.kind === "settled") return { outcome: step.outcome, failure: null };
   if ("failure" in step) return { outcome: null, failure: step.failure };
-  let published: ProcessOutcome | PhaseFailureStep;
-  try {
-    published = await publishAttempt(deps, ref, step.collected.publicationId);
-  } catch (err) {
-    return unresolved(err, "published");
-  }
-  return "failure" in published
-    ? { outcome: null, failure: published.failure }
-    : { outcome: published, failure: null };
+  return await publish(step.collected.publicationId);
 }
+
+/** What one settlement concluded, and whether it concluded by adoption. */
+export type SettlementConclusion = {
+  outcome: ProcessOutcome;
+  /** The settlement published an already-persisted paid result (never a retry). */
+  adopted: boolean;
+};
 
 export async function settleAttemptFailure(
   deps: ProcessDeps,
@@ -6647,11 +6706,25 @@ export async function settleAttemptFailure(
   prepared: PreparedAttempt | null,
   options: { adoptPersisted?: boolean } = {},
 ): Promise<ProcessOutcome> {
-  const { payload, level, attemptId, githubAppId } = ref;
+  return (await settleAttemptFailureResult(deps, ref, failure, prepared, options)).outcome;
+}
+
+/**
+ * `settleAttemptFailure` plus the adoption fact its Workflow boundary needs: a
+ * successful adoption is a NORMAL step result even when the step's own error
+ * was unrecognized, so that caller must not rethrow the original fault.
+ */
+export async function settleAttemptFailureResult(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  failure: PhaseFailure,
+  prepared: PreparedAttempt | null,
+  options: { adoptPersisted?: boolean } = {},
+): Promise<SettlementConclusion> {
   // The launch row is read BEFORE any failure classification: a `persisted` row
   // means the paid result is durable, so the failure settles into collecting
   // that result instead of into a failure row and a failed Check.
-  const launch = await readReviewLaunch(deps.env.DB, attemptId);
+  const launch = await readReviewLaunch(deps.env.DB, ref.attemptId);
   const launchJudgement = launchVerdict(launch);
   if (
     options.adoptPersisted !== false &&
@@ -6664,9 +6737,24 @@ export async function settleAttemptFailure(
     launchJudgement.kind === "persisted"
   ) {
     const adopted = await adoptPersistedResult(deps, ref, prepared);
-    if (adopted.outcome !== null) return adopted.outcome;
+    if (adopted.outcome !== null) return { outcome: adopted.outcome, adopted: true };
     if (adopted.failure !== null) failure = adopted.failure;
   }
+  return {
+    outcome: await settleAttemptFailureCore(deps, ref, failure, prepared, launch, launchJudgement),
+    adopted: false,
+  };
+}
+
+async function settleAttemptFailureCore(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  failure: PhaseFailure,
+  prepared: PreparedAttempt | null,
+  launch: ReviewLaunchState | null,
+  launchJudgement: LaunchVerdict,
+): Promise<ProcessOutcome> {
+  const { payload, level, attemptId, githubAppId } = ref;
   const code = failureCodeOf(failure);
   const summary = FAILURE_SUMMARIES[code];
   const markSettled = async (landed: readonly SettlementEffect[]): Promise<void> => {

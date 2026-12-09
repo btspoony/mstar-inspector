@@ -17,7 +17,7 @@ import {
   publishAttempt,
   reviewAttempt,
   readDurablePaid,
-  settleAttemptFailure,
+  settleAttemptFailureResult,
   phaseFailureRecord,
   errorClassOf,
   safeStringify,
@@ -907,12 +907,16 @@ export async function runReviewAttemptWorkflow(
           return { settled: true };
         }
         if (handoff !== null) await beginAttemptSettlement(deps.env.DB, deliveryKey, Date.now());
-        const outcome = await settleAttemptFailure(
+        // Adoption is a first-class result: a persisted paid result that this
+        // settlement published is a NORMAL step outcome, so the unrecognized
+        // error that brought the instance here is not rethrown afterwards.
+        const settlement = await settleAttemptFailureResult(
           deps,
           ref,
           failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient),
           prepared,
         );
+        const outcome = settlement.outcome;
         // A real return: the store's atomic guard decides whether the fact
         // lands and embeds the handoff's effects in the same statement. No
         // separate read runs in the ordered chain.
@@ -927,7 +931,10 @@ export async function runReviewAttemptWorkflow(
             ts_ms: tsMs,
           }),
         );
-        if (failure === null && outcome.kind !== "unknown") throw thrownError;
+        // Only a genuinely unadopted conclusion rethrows the step's own error:
+        // an adoption already published the durable result and the workflow
+        // must return normally from this step.
+        if (failure === null && outcome.kind !== "unknown" && !settlement.adopted) throw thrownError;
         return { settled: true };
       },
     );
