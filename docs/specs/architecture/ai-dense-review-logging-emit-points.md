@@ -16,7 +16,7 @@ Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <
 | `src/worker/webhooks.ts` | 6 | 6 | — |
 | `src/worker/index.ts` | 14 | 14 | — |
 | `src/pipeline/review-attempt.ts` | 26 | 26 | — |
-| `src/pipeline/review-attempt-execution.ts` | 133 | 133 | — |
+| `src/pipeline/review-attempt-execution.ts` | 134 | 134 | — |
 | `src/pipeline/checks.ts` | 4 | 4 | — |
 | `src/pipeline/comment.ts` | 0 | 0 | — |
 | `src/pipeline/review-threads.ts` | absent | — | the file does not exist |
@@ -35,7 +35,7 @@ Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <
 | `packages/runner/src/runtime-omp.ts` | 13 | 13 | — |
 | `packages/runner/src/seat-failover-probe.ts` | 0 | 0 | — |
 | `packages/runner/src/token-usage.ts` | 0 | 0 | — |
-| **Total** | **390** | **390** | — |
+| **Total** | **391** | **391** | — |
 
 Files whose count-command output is 0 and that have no rows in either section carry no emit point: `src/pipeline/comment.ts`, `packages/runner/src/models-synthesis.ts`, `packages/runner/src/seat-failover-probe.ts`, `packages/runner/src/token-usage.ts`. `src/pipeline/route-reconcile.ts` also reports 0 by the count command, but its five optional-call rows are listed below and counted in the table. `src/pipeline/review-threads.ts` does not exist. `src/workflow/` holds only `review.ts`. `src/worker/spa-dispatch.ts` (1 call) is SPA and out of scope.
 
@@ -198,7 +198,7 @@ Twenty-two emit points sit outside the per-file tables above and are listed unde
 | `src/pipeline/review-attempt.ts:2411` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
 | `src/pipeline/review-attempt.ts:2489` | (a) `side_store_fault` | launch completion write failed; the result is not confirmed durable |
 
-### `src/pipeline/review-attempt-execution.ts` — 133 emit points
+### `src/pipeline/review-attempt-execution.ts` — 134 emit points
 
 | Emit point | Mapping | Reason |
 |---|---|---|
@@ -274,6 +274,7 @@ Twenty-two emit points sit outside the per-file tables above and are listed unde
 | `src/pipeline/review-attempt-execution.ts:4264` | (a) `workflow_review_degraded` | the review result is degraded; `reason` `settlement_started`, `data.phase` `settlement-owned` while the envelope `phase` stays `collect`, `detail` carries this line |
 | `src/pipeline/review-attempt-execution.ts:4291` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:4295` | (a) `workflow_review_degraded` | the review result is degraded; `reason` `schema_invalid`, `diagnostic` the validation text, `data.phase` the degraded publication's phase (`confirmed`, `unknown`, `settlement-owned` or `failed`) while the envelope `phase` stays `collect`, `detail` this line |
+| `src/pipeline/review-attempt-execution.ts:5752` | (b) `duplicated-detail` | live-tail detail when a degraded publication journal conflicts with an existing immutable row; no send is attempted and the existing journal keeps ownership |
 | `src/pipeline/review-attempt-execution.ts:4310` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:4322` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:4500` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
