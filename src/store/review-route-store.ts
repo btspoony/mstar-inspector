@@ -1541,9 +1541,11 @@ export function finishSettlementCleanupStatement(
     .prepare(
       `UPDATE review_attempt_handoffs
           SET cleanup_due_ms = NULL, updated_ms = ?
-        WHERE attempt_id = ? AND settled_ms IS NOT NULL AND cleanup_due_ms = ?`,
+        WHERE attempt_id = ? AND settled_ms IS NOT NULL AND cleanup_due_ms = ?
+          AND NOT EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM review_recheck_duties rd WHERE rd.attempt_id = ?)`,
     )
-    .bind(input.nowMs, input.attemptId, input.expectedDueMs);
+    .bind(input.nowMs, input.attemptId, input.expectedDueMs, input.attemptId, input.attemptId);
 }
 
 export async function finishSettlementCleanup(

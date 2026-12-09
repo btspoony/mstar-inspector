@@ -759,8 +759,8 @@ async function attemptPublicationPhase(env: ReviewRouteEnv, attemptId: string): 
       .bind(attemptId)
       .first<{ phase: string }>();
     return row?.phase ?? null;
-  } catch {
-    return null;
+  } catch (err) {
+    throw new Error(`the attempt's publication phase could not be read: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -896,6 +896,19 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
           finalizeOnly: true,
         });
         if (!conclusion.discharge.discharged) {
+          if (conclusion.discharge.owner === "operator") {
+            const parked = await deadLetterSettlement(env.DB, {
+              attemptId: handoff.attemptId,
+              landed: ["publication"],
+              owned: true,
+            }, nowMs);
+            emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+              lane: "adoption",
+              landed: ["publication"],
+              reason: parked ?? "operator-review-required",
+            });
+            continue;
+          }
           await advanceAdoption(env.DB, {
             attemptId: handoff.attemptId,
             dueMs: nowMs + ADOPTION_RETRY_MS,
@@ -1052,13 +1065,20 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
           ttlSeconds: decoded.ref.inflight?.ttlSeconds ?? 900,
         },
       };
-      const cleaned = await cleanupAttempt(deps, ref, { headSha: handoff.reviewedHeadSha });
+      const cleaned = await cleanupAttempt(deps, ref, { headSha: handoff.reviewedHeadSha, settledCleanup: true });
       if (cleaned.released) {
-        await env.DB.batch([
+        const finished = await env.DB.batch([
           clearRecheckDutyStatement(env.DB, handoff.attemptId, false),
           clearRefusalPendingStatement(env.DB, handoff.attemptId, false),
           finishSettlementCleanupStatement(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs }),
         ] as D1PreparedStatement[]);
+        if ((finished[2]?.meta.changes ?? 0) !== 1) {
+          emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+            lane: "cleanup",
+            landed: [],
+            reason: "accounting-still-owed",
+          });
+        }
       }
     } catch {
       // The due instant remains durable; a later pass retries teardown.
