@@ -5273,6 +5273,9 @@ async function settleGateRefusal(
       sendAttemptPublicationId: null,
     },
     prepared,
+    // The refusal IS the collect phase's conclusion: re-entering adoption here
+    // would collect the same persisted row again.
+    { adoptPersisted: false },
   );
   return settlement.kind === "unknown" ? "unknown" : "settled";
 }
@@ -6593,13 +6596,77 @@ async function resolveCompatibleOwedCheck(
   return await resolveCheckRecoveryOwed(deps.env.DB, debtId, checkAttemptId, nowMs);
 }
 
+/**
+ * Adopt a paid result that is already durable. The launch row reached
+ * `persisted`, so the review itself finished and the failing workflow step is a
+ * delivery fault: the result goes through the ordinary collect → publish phases
+ * (`collectAttempt`/`publishAttempt`), which is why no paid call is issued and
+ * no second publication path exists.
+ *
+ * `outcome` non-null is the concluded result; otherwise the failure that
+ * stopped adoption is handed back to the ordinary classification — a persisted
+ * row is never itself a success, and an unreadable one stays unresolved.
+ */
+async function adoptPersistedResult(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  prepared: PreparedAttempt,
+): Promise<{ outcome: ProcessOutcome | null; failure: PhaseFailure | null }> {
+  const fields = attemptFields(ref.payload, ref.level, ref.attemptId, prepared.headSha);
+  const unresolved = (err: unknown, stage: string): { outcome: ProcessOutcome; failure: null } => {
+    const detail = err instanceof Error ? err.message : String(err);
+    deps.log.warn(
+      { ...fields, event: "review_unresolved" },
+      `review adoption: the persisted result could not be ${stage} — the attempt stays unresolved: ${detail}`,
+    );
+    return { outcome: { kind: "unknown" }, failure: null };
+  };
+  let step: CollectStep;
+  try {
+    step = await collectAttempt(deps, ref, prepared);
+  } catch (err) {
+    return unresolved(err, "collected");
+  }
+  if (step.kind === "settled") return { outcome: step.outcome, failure: null };
+  if ("failure" in step) return { outcome: null, failure: step.failure };
+  let published: ProcessOutcome | PhaseFailureStep;
+  try {
+    published = await publishAttempt(deps, ref, step.collected.publicationId);
+  } catch (err) {
+    return unresolved(err, "published");
+  }
+  return "failure" in published
+    ? { outcome: null, failure: published.failure }
+    : { outcome: published, failure: null };
+}
+
 export async function settleAttemptFailure(
   deps: ProcessDeps,
   ref: AttemptRef,
   failure: PhaseFailure,
   prepared: PreparedAttempt | null,
+  options: { adoptPersisted?: boolean } = {},
 ): Promise<ProcessOutcome> {
   const { payload, level, attemptId, githubAppId } = ref;
+  // The launch row is read BEFORE any failure classification: a `persisted` row
+  // means the paid result is durable, so the failure settles into collecting
+  // that result instead of into a failure row and a failed Check.
+  const launch = await readReviewLaunch(deps.env.DB, attemptId);
+  const launchJudgement = launchVerdict(launch);
+  if (
+    options.adoptPersisted !== false &&
+    prepared !== null &&
+    // Only the paid step's own failure is adopted: `collect`/`publish` have
+    // already concluded (or are re-throwing) their own outcome, and an
+    // `unknown` failure is the workflow's "unobserved" verdict, not a paid result.
+    failure.class === "failure" &&
+    failure.phase === "review" &&
+    launchJudgement.kind === "persisted"
+  ) {
+    const adopted = await adoptPersistedResult(deps, ref, prepared);
+    if (adopted.outcome !== null) return adopted.outcome;
+    if (adopted.failure !== null) failure = adopted.failure;
+  }
   const code = failureCodeOf(failure);
   const summary = FAILURE_SUMMARIES[code];
   const markSettled = async (landed: readonly SettlementEffect[]): Promise<void> => {
@@ -6717,12 +6784,10 @@ export async function settleAttemptFailure(
       ? { publicationId: failure.sendAttemptPublicationId }
       : null;
   const check = maybeSettlement(deps, attemptId);
-  const launch = await readReviewLaunch(deps.env.DB, attemptId);
   const sandboxMayExist = launch !== null;
   const runnerStartedAt = launch !== null && "launchedAtMs" in launch ? launch.launchedAtMs : undefined;
   const elapsed = runnerStartedAt === undefined ? {} : { elapsed_ms: Date.now() - runnerStartedAt };
   const paidStateObserved = failure.runnerReturned;
-  const launchJudgement = launchVerdict(launch);
   const outcomeUnobservable =
     launchJudgement.kind === "unrecognised" ||
     (launchJudgement.kind === "paid-unknown" && !paidStateObserved);

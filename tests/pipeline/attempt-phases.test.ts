@@ -3988,6 +3988,139 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     });
   });
 
+  describe("settlement adopts a persisted paid result", () => {
+    type Conclusion = { publicationId: string | null; outcome: string };
+    type AdoptionRecorder = {
+      /** The one conclusion the terminal Check accepted. */
+      terminalized: Conclusion[];
+      /** Later conclusions a terminal Check refused. */
+      refused: Conclusion[];
+      adopt(next: CheckHandle): void;
+      checks: NonNullable<ProcessDeps["checks"]>;
+    };
+
+    function checkRecorder(): AdoptionRecorder {
+      const terminalized: Conclusion[] = [];
+      const refused: Conclusion[] = [];
+      let handle: CheckHandle = HANDLE;
+      return {
+        terminalized,
+        refused,
+        adopt(next) {
+          handle = next;
+        },
+        checks: {
+          begin: async () => handle,
+          markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+          // A real Check row is terminal after its first conclusion: a repeat is refused there.
+          terminalize: async (input: Conclusion) => {
+            (terminalized.length === 0 ? terminalized : refused).push({
+              publicationId: input.publicationId,
+              outcome: input.outcome,
+            });
+          },
+        },
+      };
+    }
+
+    /** A persisted launch from a real paid step, as the failing step leaves it. */
+    async function persistedAttempt(recorder: AdoptionRecorder) {
+      const { deps, db } = await makeDeps();
+      // A real Check row: prepare freezes the identity the settlement adopts.
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 600_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      deps.checks = recorder.checks;
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const reviewed = await reviewAttempt(deps, ref, prepared);
+      if (!("state" in reviewed)) throw new Error(`review did not persist: ${reviewed.failure.message}`);
+      return { db, ref, prepared };
+    }
+
+    function platformFailure(prepared: PreparedAttempt) {
+      return ordinaryFailure(new Error("Attempt failed due to internal workflows error"), "review", prepared, {
+        stage: "pipeline" as const,
+        headSha: SHA,
+        runnerReturned: false,
+        sendAttemptPublicationId: null,
+        rateLimited: null,
+      });
+    }
+
+    const paidRuns = (): number => h.sandbox.calls.filter((call) => RUNNER_CMDS.has(call.cmd)).length;
+
+    test("an unrecognised review-step failure collects and publishes the persisted result", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const runs = paidRuns();
+      expect(runs).toBeGreaterThan(0);
+
+      const { deps: settling } = await makeDeps({ db });
+      settling.checks = recorder.checks;
+
+      expect(await settleAttemptFailure(settling, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+
+      // The review is published from the persisted result, not replayed or failed.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      // The Check converges from the published review, never from the failure.
+      expect(recorder.terminalized).toHaveLength(1);
+      expect(recorder.terminalized[0]).toMatchObject({ outcome: "publication-unknown" });
+      expect(recorder.terminalized[0]!.publicationId).not.toBeNull();
+      // No second paid command: adoption never re-enters the paid step.
+      expect(paidRuns()).toBe(runs);
+    });
+
+    test("a replay settles again without a second publication or Check conclusion", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const { deps: first } = await makeDeps({ db });
+      first.checks = recorder.checks;
+      expect(await settleAttemptFailure(first, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+
+      const { deps: replay } = await makeDeps({ db });
+      replay.checks = recorder.checks;
+      expect(await settleAttemptFailure(replay, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      // The first conclusion stands; the replay's attempt is refused by the terminal Check.
+      expect(recorder.terminalized).toHaveLength(1);
+      expect(recorder.refused).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+    });
+
+    test("an unreadable persisted result is never adopted as success", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      db.raw.prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?").run("not json", ATTEMPT_ID);
+      const { deps: settling } = await makeDeps({ db });
+      settling.checks = recorder.checks;
+
+      await expect(settleAttemptFailure(settling, ref, platformFailure(prepared), prepared)).rejects.toThrow(
+        /its recorded result cannot be read back/,
+      );
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+    });
+  });
+
   test("a retired slot is never rendered as retryable-unavailable", () => {
     // The cause the throw site observed drives the record: a slot that can never
     // run again must not reach `review.container.unavailable` just because the
