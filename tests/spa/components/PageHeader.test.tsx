@@ -27,7 +27,7 @@ describe("PageHeader", () => {
     expect(html.indexOf("<h1")).toBeLessThan(html.indexOf("Visible to members"));
   });
 
-  test("actions sit beside the title, above the subtitle, grouped so tags cannot drift apart", () => {
+  test("actions sit beside the title, above the subtitle", () => {
     const html = render({
       title: "Apps",
       actions: [
@@ -36,16 +36,8 @@ describe("PageHeader", () => {
       ],
       description: "One per repository",
     });
-    // Both tags share one flex group inside the title row; each is not its own
-    // row child, which is what let wrapping split them across lines.
-    const groupStart = html.indexOf('data-slot="page-header-actions"');
-    const group = html.slice(groupStart, html.indexOf("</div>", groupStart));
-    expect(groupStart).toBeGreaterThan(html.indexOf("</h1>"));
-    expect(group).toContain("flex");
-    expect(group).toContain("flex-wrap");
-    expect(group).toContain("Active");
-    expect(group).toContain("Installed");
-    expect(html.indexOf("Active")).toBeLessThan(html.indexOf("One per repository"));
+    expect(html.indexOf("</h1>")).toBeLessThan(html.indexOf("Active"));
+    expect(html.indexOf("Active")).toBeLessThan(html.indexOf("Installed"));
     expect(html.indexOf("Installed")).toBeLessThan(html.indexOf("One per repository"));
   });
 

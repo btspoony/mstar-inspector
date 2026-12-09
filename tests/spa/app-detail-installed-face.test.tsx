@@ -324,6 +324,19 @@ describe("installed face — manager", () => {
     expect(markup).not.toContain("1.34 Credits ·");
   });
 
+  test("a pending installation does not replace the authorized chain surface", async () => {
+    const pending = renderFace({ ...managerPayload(), chain: [] }, "installed");
+    await withMarkup(pending, (container) => {
+      // The pending row still explains the bind, but it is no longer the only
+      // thing rendered: the manager keeps the add entry and the empty warning.
+      expect(container.textContent).toContain(t("en", "apps.chain.pendingBind"));
+      expect(container.querySelector('[data-slot="app-chain-add"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]')?.getAttribute("data-tone")).toBe(
+        "warn",
+      );
+    });
+  });
+
   test("no chain mounted reads the dash, never 0.00 Credits, and an unavailable warning tag", async () => {
     const empty = renderFace({ ...managerPayload(), chain: [], pending_installations: [] }, "installed");
     expect(empty).not.toContain("0.00 Credits");
@@ -462,11 +475,10 @@ describe("installed face — manager", () => {
     await withMarkup(markup, (container) => {
       const section = container.querySelector('[data-slot="installed-chain"]');
       expect(section).not.toBeNull();
-      // The add affordance lives in the section header, not in a chip row below,
-      // and it is the header's last child — the far right of the row.
+      // The add affordance lives in the section header, not in a chip row below.
+      // Its right-edge position is measured in the Task 2 visual capture.
       const header = section!.firstElementChild!;
       expect(header.querySelector("summary")?.textContent).toBe("Add bot");
-      expect(header.lastElementChild?.querySelector('[data-slot="app-chain-add"]')).not.toBeNull();
       // The accessible controls, counted: exactly one move/remove affordance
       // per bot per action — any duplicated reorder surface would double them.
       const controls = (verb: string) =>
@@ -929,6 +941,11 @@ describe("the installed chain's write path", () => {
 
   test("adding a bot appends it to the full order and re-reads the chain", async () => {
     const surface = await mountEditor({ canEditChain: true, mountableBots: [{ id: "bot-c", name: "Gamma" }] });
+    const details = surface.container.querySelector(
+      'details[data-slot="app-chain-add"]',
+    ) as unknown as HTMLDetailsElement;
+    details.open = true;
+    expect(details.open).toBe(true);
     await surface.click(surface.labelled(t("en", "apps.chain.addNamed", { bot: "Gamma" }))[0]!);
     const patch = surface.sent.find((request) => request.method === "PATCH");
     expect(patch?.body).toEqual({ botIds: ["bot-a", "bot-b", "bot-c"] });

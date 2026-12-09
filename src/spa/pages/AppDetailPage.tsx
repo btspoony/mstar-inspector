@@ -349,11 +349,11 @@ export function InstalledChainSection({
         </div>
         {canEditChain ? (
           <div className="ml-auto flex justify-end">
-            <details data-slot="app-chain-add">
+            <details data-slot="app-chain-add" className="relative text-right">
               <summary className="cursor-pointer text-sm text-muted-foreground">
                 {t(locale, "appDetail.installed.addBot")}
               </summary>
-              <div className="mt-2 flex flex-wrap justify-end gap-2">
+              <div className="absolute top-full right-0 z-50 mt-1.5 flex w-max max-w-[calc(100vw-2rem)] flex-wrap justify-end gap-2 rounded-lg border border-(--border-strong) bg-(--surface-raised) p-3 shadow-(--shadow-pop)">
                 {mountableBots.length === 0 ? (
                   <p className="text-sm text-muted-foreground">
                     {t(locale, "appDetail.installed.noMountable")}
@@ -628,17 +628,16 @@ export function InstalledAppFace({
       <WorkspaceClaimsSection locale={locale} claims={payload.workspace_claims ?? []} />
       {chain.length === 0 && (payload.pending_installations ?? []).length > 0 ? (
         <p className="py-3 text-sm text-muted-foreground">{t(locale, "apps.chain.pendingBind")}</p>
-      ) : (
-        <InstalledChainSection
-          locale={locale}
-          appId={appId}
-          chain={chain}
-          canEditChain={payload.can_edit_chain}
-          mountableBots={mountable.filter((bot) => !chain.some((row) => row.bot_id === bot.id))}
-          rpPerCredit={payload.rp_per_credit}
-          onReordered={() => onReload({ background: true })}
-        />
-      )}
+      ) : null}
+      <InstalledChainSection
+        locale={locale}
+        appId={appId}
+        chain={chain}
+        canEditChain={payload.can_edit_chain}
+        mountableBots={mountable.filter((bot) => !chain.some((row) => row.bot_id === bot.id))}
+        rpPerCredit={payload.rp_per_credit}
+        onReordered={() => onReload({ background: true })}
+      />
     </div>
   );
 }
