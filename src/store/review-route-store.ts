@@ -2797,7 +2797,8 @@ function foreignJournalBlocksSql(alias: string, headSql: string): string {
        AND unknown_fp.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
        AND unknown_fp.head_sha = ${headSql}
        AND unknown_fp.kind IN ('review', 'degraded')
-       AND unknown_fp.phase NOT IN ('failed', 'superseded', 'applied')
+       AND unknown_fp.phase NOT IN ('failed', 'superseded')
+       AND NOT (unknown_fp.kind = 'degraded' AND unknown_fp.phase = 'applied')
        AND COALESCE(json_extract(unknown_fp.payload_json, '$.admittedAttemptId'),
                     json_extract(unknown_fp.payload_json, '$.attemptId')) <> ${alias}.attempt_id
   )`;
