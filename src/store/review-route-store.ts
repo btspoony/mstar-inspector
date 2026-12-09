@@ -1508,6 +1508,23 @@ export async function recordForeignPublication(
     .run();
 }
 
+export async function settleForeignPublicationLoser(
+  db: D1Like,
+  input: { attemptId: string; deliveryKey: string; publicationId: string; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET settled_effects = '["skip"]', settled_ms = ?, cleanup_due_ms = ?, updated_ms = ?
+        WHERE attempt_id = ? AND delivery_key = ? AND foreign_publication_id = ?
+          AND settled_ms IS NULL AND settlement_dead_letter IS NULL
+          AND EXISTS (SELECT 1 FROM review_publications WHERE id = ? AND phase = 'applied')`,
+    )
+    .bind(input.nowMs, input.nowMs, input.nowMs, input.attemptId, input.deliveryKey, input.publicationId, input.publicationId)
+    .run();
+  return written.meta.changes === 1;
+}
+
 export async function readAttemptSettledMs(db: D1Like, attemptId: string): Promise<number | null> {
   const row = await db
     .prepare(`SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?`)

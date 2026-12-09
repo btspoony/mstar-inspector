@@ -57,6 +57,7 @@ import {
   listSettledCleanups,
   claimSettlementCleanup,
   finishSettlementCleanupStatement,
+  settleForeignPublicationLoser,
   claimAdoption,
   advanceAdoption,
   listUnpublishedLaunchSettlements,
@@ -924,7 +925,21 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
         if (handoff.foreignPublicationId !== null) {
           const winner = await readPublicationPhase(env, handoff.foreignPublicationId);
-          if (winner === null || winner === "prepared" || winner === "sending" || winner === "unknown" || winner === "confirmed" || winner === "applied") {
+          if (winner === "applied") {
+            await settleForeignPublicationLoser(env.DB, {
+              attemptId: handoff.attemptId,
+              deliveryKey: handoff.deliveryKey,
+              publicationId: handoff.foreignPublicationId,
+              nowMs,
+            });
+            emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+              lane: "adoption",
+              landed: ["skip"],
+              reason: "foreign-publication-applied",
+            });
+            continue;
+          }
+          if (winner === null || winner === "prepared" || winner === "sending" || winner === "unknown" || winner === "confirmed") {
             emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
               lane: "adoption",
               landed: [],
