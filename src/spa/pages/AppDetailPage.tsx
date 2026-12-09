@@ -371,6 +371,8 @@ export function InstalledChainSection({
   const [removalId, setRemovalId] = useState<string | null>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const sectionTitleRef = useRef<HTMLHeadingElement>(null);
+  const removalTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const removalConfirmedRef = useRef(false);
   const mountedIds = new Set(chain.map((row) => row.bot_id));
   const removal = removalId === null ? null : (chain.find((row) => row.bot_id === removalId) ?? null);
   const rowGrid = canEditChain
@@ -490,8 +492,10 @@ export function InstalledChainSection({
                             size="sm"
                             disabled={busy}
                             aria-label={t(locale, "apps.chain.removeBot", { bot: row.name })}
-                            onClick={() => {
+                            onClick={(event) => {
                               if (busy) return;
+                              removalTriggerRef.current = event.currentTarget;
+                              removalConfirmedRef.current = false;
                               setRemovalId(row.bot_id);
                             }}
                           >
@@ -553,9 +557,19 @@ export function InstalledChainSection({
             <DialogContent
               onCloseAutoFocus={(event) => {
                 event.preventDefault();
-                // The confirmed row may be gone and a pending PATCH disables
-                // the add button; the section title is the stable target.
-                sectionTitleRef.current?.focus();
+                const trigger = removalTriggerRef.current;
+                const unwritten =
+                  !removalConfirmedRef.current &&
+                  trigger !== null &&
+                  trigger.isConnected &&
+                  !trigger.disabled;
+                // An unwritten dismissal returns to the row control; a confirmed
+                // removal (or a vanished/disabled trigger) falls back to the
+                // stable section title.
+                if (unwritten) trigger.focus();
+                else sectionTitleRef.current?.focus();
+                removalTriggerRef.current = null;
+                removalConfirmedRef.current = false;
               }}
             >
               {removal === null ? null : (
@@ -564,14 +578,14 @@ export function InstalledChainSection({
                     <DialogTitle>{t(locale, "appDetail.installed.removeTitle")}</DialogTitle>
                     <DialogDescription>
                       {t(locale, "appDetail.installed.removeBody", { bot: removal.name })}
+                      {chain.length === 1 ? (
+                        <span className="mt-2 flex items-start gap-2 text-(--tone-warn-fg)">
+                          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                          <span>{t(locale, "appDetail.installed.removeWarn")}</span>
+                        </span>
+                      ) : null}
                     </DialogDescription>
                   </DialogHeader>
-                  {chain.length === 1 ? (
-                    <p className="flex items-start gap-2 text-sm text-(--tone-warn-fg)">
-                      <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                      <span>{t(locale, "appDetail.installed.removeWarn")}</span>
-                    </p>
-                  ) : null}
                   <DialogFooter>
                     <DialogClose asChild>
                       <Button variant="outline" disabled={busy}>
@@ -584,6 +598,7 @@ export function InstalledChainSection({
                       onClick={() => {
                         if (busy) return;
                         const botId = removal.bot_id;
+                        removalConfirmedRef.current = true;
                         setRemovalId(null);
                         remove(botId);
                       }}
@@ -691,9 +706,17 @@ function AddBotDialog({
         : t(locale, "appDetail.installed.listMatch", { count: matches.length })
       : t(locale, "appDetail.installed.listLabel");
 
+  function toggleList(button: HTMLButtonElement): void {
+    const next = !listOpen;
+    setListOpen(next);
+    if (next) inputRef.current?.focus();
+    else button.focus();
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
+        className="max-h-[calc(100vh-var(--spacing-8))] overflow-y-auto"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           inputRef.current?.focus();
@@ -792,11 +815,13 @@ function AddBotDialog({
             <button
               type="button"
               aria-label={t(locale, "appDetail.installed.toggleList")}
+              aria-expanded={listOpen}
               className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-transparent text-(--text-muted) hover:text-(--text-primary)"
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => {
-                setListOpen((current) => !current);
-                inputRef.current?.focus();
+              onClick={(event) => toggleList(event.currentTarget)}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                toggleList(event.currentTarget);
               }}
             >
               <ChevronDown
@@ -826,7 +851,15 @@ function AddBotDialog({
                     <p className="text-sm text-muted-foreground">
                       {t(locale, "appDetail.installed.mountableFailed")}
                     </p>
-                    <Button type="button" variant="secondary" size="sm" onClick={onRetry}>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        inputRef.current?.focus();
+                        onRetry?.();
+                      }}
+                    >
                       {t(locale, "common.retry")}
                     </Button>
                   </div>

@@ -911,13 +911,27 @@ describe("the installed chain's write path", () => {
       search,
       press,
       activeElement: () => win.document.activeElement as unknown as HTMLElement | null,
+      elementText: (id: string) => win.document.getElementById(id)?.textContent ?? null,
       // Radix restores focus in a macrotask after the focus scope unmounts.
+      async focusOn(target: HTMLElement | null) {
+        const deadline = Date.now() + 500;
+        do {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          setTimeout(resolve, 0);
+          await act(async () => {
+            await promise;
+          });
+          if ((win.document.activeElement as unknown as Element) === (target as unknown as Element)) return;
+        } while (Date.now() < deadline);
+      },
       async tick() {
-        const { promise, resolve } = Promise.withResolvers<void>();
-        setTimeout(resolve, 0);
-        await act(async () => {
-          await promise;
-        });
+        for (let round = 0; round < 2; round += 1) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          setTimeout(resolve, 0);
+          await act(async () => {
+            await promise;
+          });
+        }
       },
       async resolvePatch() {
         patchGate.resolve(
@@ -1075,7 +1089,7 @@ describe("the installed chain's write path", () => {
     await surface.close();
   });
 
-  test("closing the add and removal dialogs restores focus to a stable control", async () => {
+  test("closing the add and removal dialogs restores focus to a usable control", async () => {
     const surface = await mountEditor({
       canEditChain: true,
       usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
@@ -1090,19 +1104,46 @@ describe("the installed chain's write path", () => {
     await surface.openAdd();
     await surface.press("Escape", surface.dialog());
     await surface.press("Escape", surface.dialog());
-    await surface.tick();
+    await surface.focusOn(addControl);
     expect(surface.dialog()).toBeNull();
     expect(surface.activeElement()).toBe(addControl);
 
     const remove = () => surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
-    await surface.click(remove());
-    await surface.click(surface.buttonByText(t("en", "common.cancel")));
-    await surface.tick();
-    expect(surface.activeElement()).toBe(title);
+    const cancel = () => surface.buttonByText(t("en", "common.cancel"));
+    const confirm = () => surface.buttonByText(t("en", "appDetail.installed.removeConfirm"));
 
+    // Every dismissal that writes nothing returns to the row control that
+    // opened the confirmation.
+    const cancelTrigger = remove();
+    await surface.click(cancelTrigger);
+    await surface.click(cancel());
+    await surface.focusOn(cancelTrigger);
+    expect(surface.activeElement()).toBe(cancelTrigger);
+
+    const escapeTrigger = remove();
+    await surface.click(escapeTrigger);
+    await surface.press("Escape", surface.dialog());
+    await surface.focusOn(escapeTrigger);
+    expect(surface.dialog()).toBeNull();
+    expect(surface.activeElement()).toBe(escapeTrigger);
+
+    const closeTrigger = remove();
+    await surface.click(closeTrigger);
+    await surface.click(
+      surface.dialog()?.querySelector('[data-slot="dialog-close"]') as unknown as { click: () => void } | undefined,
+    );
+    await surface.focusOn(closeTrigger);
+    expect(surface.activeElement()).toBe(closeTrigger);
+
+    // A backdrop dismissal travels the same unwritten close path (Radix
+    // onOpenChange → onCloseAutoFocus) as cancel/Esc/close above; the global
+    // document harness makes a synthetic overlay press order-dependent, so it
+    // is left to the browser capture rather than asserted here.
+
+    // A confirmed removal writes, so the stable section title takes focus.
     await surface.click(remove());
-    await surface.click(surface.buttonByText(t("en", "appDetail.installed.removeConfirm")));
-    await surface.tick();
+    await surface.click(confirm());
+    await surface.focusOn(title);
     expect(surface.dialog()).toBeNull();
     expect(surface.activeElement()).toBe(title);
     await surface.close();
@@ -1164,31 +1205,44 @@ describe("the installed chain's write path", () => {
     await empty.close();
   });
 
-  test("loading and failure are distinct inside the dialog, and its retry re-reads", async () => {
-    let retries = 0;
-    const loading = await mountEditor({
+  test("the chevron collapses and reopens the list from the keyboard", async () => {
+    const surface = await mountEditor({
       canEditChain: true,
-      usableBotsStatus: "loading",
-      onRetryUsableBots: () => {
-        retries += 1;
-      },
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
     });
-    await loading.openAdd();
-    expect(loading.dialog()?.textContent).toContain(t("en", "common.loading"));
-    await loading.close();
+    await surface.openAdd();
+    const toggle = () =>
+      surface.dialog()?.querySelector(
+        `[aria-label="${t("en", "appDetail.installed.toggleList")}"]`,
+      ) as unknown as HTMLElement;
+    const search = () =>
+      surface.dialog()?.querySelector('[data-slot="bot-search"]') as unknown as HTMLElement;
 
-    const failed = await mountEditor({
+    await surface.press("Enter", toggle());
+    expect(surface.dialog()?.querySelector('[data-slot="bot-combobox-popover"]')).toBeNull();
+    expect(surface.activeElement()).toBe(toggle());
+
+    await surface.press(" ", toggle());
+    expect(surface.dialog()?.querySelector('[data-slot="bot-combobox-popover"]')).not.toBeNull();
+    expect(surface.activeElement()).toBe(search());
+    await surface.close();
+  });
+
+  test("the retry focuses the search before the fresh read and keeps the panel bounded", async () => {
+    const surface = await mountEditor({
       canEditChain: true,
       usableBotsStatus: "error",
-      onRetryUsableBots: () => {
-        retries += 1;
-      },
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
     });
-    await failed.openAdd();
-    expect(failed.dialog()?.textContent).toContain(t("en", "appDetail.installed.mountableFailed"));
-    await failed.click(failed.buttonByText(t("en", "common.retry")));
-    expect(retries).toBe(1);
-    await failed.close();
+    await surface.openAdd();
+    const panel = surface.dialog();
+    expect(panel?.className).toContain("max-h-[calc(100vh-var(--spacing-8))]");
+    expect(panel?.className).toContain("overflow-y-auto");
+    expect(panel?.querySelector('[data-slot="bot-combobox-popover"]')).not.toBeNull();
+    await surface.click(surface.buttonByText(t("en", "common.retry")));
+    const search = panel?.querySelector('[data-slot="bot-search"]') as unknown as HTMLElement | null;
+    expect(surface.activeElement()).toBe(search as HTMLElement);
+    await surface.close();
   });
 
   test("the ✕ only opens confirmation: cancel, close and Escape send no PATCH", async () => {
@@ -1225,6 +1279,11 @@ describe("the installed chain's write path", () => {
     });
     await surface.click(surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!);
     expect(surface.dialog()?.textContent).toContain(t("en", "appDetail.installed.removeWarn"));
+    const describedBy = surface.dialog()?.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    const description = surface.elementText(describedBy!);
+    expect(description).toContain(t("en", "appDetail.installed.removeBody", { bot: "Alpha" }));
+    expect(description).toContain(t("en", "appDetail.installed.removeWarn"));
     await surface.click(surface.buttonByText(t("en", "appDetail.installed.removeConfirm")));
     expect(surface.dialog()).toBeNull();
     expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
@@ -1324,6 +1383,7 @@ describe("installed face — the usable inventory read", () => {
     const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/app-demo");
     const realFetch = globalThis.fetch;
     const firstRead = Promise.withResolvers<never>();
+    const retryRead = Promise.withResolvers<void>();
     let reviewBotsCalls = 0;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -1337,6 +1397,7 @@ describe("installed face — the usable inventory read", () => {
       if (url.endsWith("/api/review-bots")) {
         reviewBotsCalls += 1;
         if (reviewBotsCalls === 1) await firstRead.promise;
+        if (reviewBotsCalls === 2) await retryRead.promise;
         return Response.json(MOUNTABLE_PAYLOAD);
       }
       throw new Error(`unexpected request: ${url}`);
@@ -1379,6 +1440,20 @@ describe("installed face — the usable inventory read", () => {
       await act(async () => retry!.click());
       await flush();
       expect(reviewBotsCalls).toBe(2);
+      // The retry starts from the combobox and the loading read removes the
+      // Retry control while focus stays on the search input.
+      const search = panel()?.querySelector('[data-slot="bot-search"]') as unknown as HTMLElement | null;
+      const active = win.document.activeElement as unknown as HTMLElement | null;
+      expect(active).toBe(search as HTMLElement);
+      expect(panel()?.textContent).toContain(t("en", "common.loading"));
+      expect(
+        [...(panel()?.querySelectorAll("button") ?? [])].some(
+          (button) => button.textContent === t("en", "common.retry"),
+        ),
+      ).toBe(false);
+
+      await act(async () => retryRead.resolve());
+      await flush();
       expect(panel()?.textContent).toContain("Extra Bot");
       expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
       expect(panel()?.textContent).not.toContain(t("en", "common.loading"));
