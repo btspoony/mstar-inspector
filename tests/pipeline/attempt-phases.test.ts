@@ -2597,6 +2597,51 @@ describe("the SEC-01 publish gate", () => {
     expect(recheckRows(db)).toHaveLength(1);
   });
 
+  test("a recovered snapshot keeps the shipped recheck round's attribution and duty", async () => {
+    // The snapshot exists for a host that lost its instance: the recovered
+    // collect must account the SAME shipped round the live invocation did, with
+    // the recheck input's presence (never its bodies) carried across the encode.
+    const { deps, db, ref, prepared } = await reviewedEcho("plain text", false, async (seedDb) => {
+      await seedPriorPublication(seedDb);
+      await seedOpenTarget(seedDb);
+      h.sandbox.recheckFileContent = "";
+      h.sandbox.recheckStatusContent = JSON.stringify({
+        schema: "mstar.recheck-status/v1",
+        headSha: SHA,
+        outcome: "failed",
+        reason: "seat-failed",
+        rejected: 0,
+        rejected_row_ids: [],
+        error: "session aborted",
+      });
+    });
+    expect(prepared.recheckInput).toBeDefined();
+    const json = encodeWorkflowInput(ref, prepared);
+    if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+    const decoded = decodeWorkflowInput(json, {
+      attemptId: ref.attemptId,
+      payload: ref.payload,
+      deadlineMs: ref.deadlineMs,
+      reviewedHeadSha: prepared.headSha,
+    });
+    if (decoded === null) throw new Error("the snapshot did not round-trip");
+
+    expect(decoded.prepared.recheckInput).toMatchObject({
+      schema: prepared.recheckInput!.schema,
+      headSha: prepared.recheckInput!.headSha,
+      targets: [],
+      evidence: [],
+    });
+
+    await collectAttempt(deps, decoded.ref, decoded.prepared);
+
+    // The recovered round still emits its attribution and records the shipped
+    // seat detail the refusal/duty paths read.
+    expect(h.logLines.filter((line) => line.fields.recheck_outcome !== undefined)).toHaveLength(1);
+    const duty = await readRecheckDuty(db as never, ATTEMPT_ID);
+    expect(duty?.failureError).toContain("seat-failed");
+  });
+
   test("a recheck row fault keeps the refusal unsettled until a retry writes it", async () => {
     // note: The shipped row is REQUIRED by the refusal: an insert fault must not
     // leave a settled attempt with an incomplete ledger.

@@ -7293,14 +7293,27 @@ function recoveryDiscussion(discussion: Discussion): Discussion {
  * them. Storing them a second time duplicated nearly a megabyte of side
  * documents, so a legitimate maximal prepare could not arm its snapshot at all.
  *
- * Only fields `collectAttempt`/`publishAttempt` read are kept; the target rows
- * keep the identity fingerprint fields, never the finding body.
+ * Only fields `collectAttempt`/`publishAttempt` read are kept:
+ * - `recheckInput` keeps its PRESENCE, schema and head — collect reads only
+ *   `!== undefined` to ship the round's accounting — while its targets,
+ *   evidence and discussion bodies stay out;
+ * - the target rows keep the identity fingerprint fields, never the body;
+ * - the discussions keep coverage/digest/thread snapshots only.
  */
 function recoveryPrepared(prepared: PreparedAttempt): PreparedAttempt {
   return {
     ...prepared,
     reconFacts: [],
-    recheckInput: undefined,
+    recheckInput:
+      prepared.recheckInput === undefined
+        ? undefined
+        : {
+            schema: prepared.recheckInput.schema,
+            headSha: prepared.recheckInput.headSha,
+            targets: [],
+            evidence: [],
+            discussion: recoveryDiscussion(prepared.recheckInput.discussion),
+          },
     prContext: undefined,
     seatSelection: undefined,
     targets: prepared.targets.map((target) => ({
