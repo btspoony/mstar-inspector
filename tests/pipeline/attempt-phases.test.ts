@@ -4815,6 +4815,139 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       ).toBe(false);
     });
 
+    /** One attempt whose snapshot AND handoff share the SAME expired deadline. */
+    async function expiredAdoptableAttempt(recorder: AdoptionRecorder, expiredDeadline: number) {
+      const base = await persistedAttempt(recorder);
+      const payload = base.ref.payload;
+      await reserveAttemptHandoff(base.db as never, {
+        deliveryKey: deliveryKeyOf(payload),
+        attemptId: ATTEMPT_ID,
+        payload,
+        nowMs: expiredDeadline - 60_000,
+        createdMs: expiredDeadline - 60_000,
+        enqueuedMs: 0,
+        deadlineMs: expiredDeadline,
+      });
+      // The snapshot is BUILT with the same expired instant: the frozen deadline
+      // is part of the attempt's identity, not something to rewrite later.
+      const json = encodeWorkflowInput({ ...base.ref, deadlineMs: expiredDeadline }, base.prepared);
+      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      await storeWorkflowInput(base.db as never, {
+        attemptId: ATTEMPT_ID,
+        deliveryKey: deliveryKeyOf(payload),
+        json,
+        dueMs: expiredDeadline,
+        nowMs: expiredDeadline,
+      });
+      const { deps } = await makeDeps({ db: base.db });
+      const env = {
+        ...routeEnv(base.db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      return { ...base, payload, env };
+    }
+
+    test("an expired adoption settles through the guarded batch, then cleans up", async () => {
+      const recorder = checkRecorder();
+      const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      const runs = paidRuns();
+      // An admission row exists, so cleanup's release is observable.
+      await acquireInflight(
+        db as never,
+        {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        },
+      );
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      const handoff = db.raw
+        .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      expect(handoff.settled_effects).toContain("failure-row");
+      // The receipt that landed the effect is the guarded insert's own.
+      const events = db.raw
+        .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(events.some((row) => (JSON.parse(row.data_json) as { landed?: string[] }).landed?.includes("failure-row"))).toBe(true);
+      // Cleanup ran (the admission slot is released) and nothing was paid or sent.
+      const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID);
+      expect(inflight).toEqual([]);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+    });
+
+    test("a journal that appears before the expiry settlement leaves the row to recovery", async () => {
+      const recorder = checkRecorder();
+      const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      await acquireInflight(
+        db as never,
+        {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        },
+      );
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES ('pub-late', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 1, 'pending', ?, ?)`,
+        )
+        .run(
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha ?? SHA,
+          JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+          1,
+          1,
+        );
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The journal owns the attempt: no failure row, no settled mark, cleanup
+      // left to that owner (the admission slot is still held).
+      expect(failureRows(db)).toHaveLength(0);
+      const handoff = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null };
+      expect(handoff.settled_ms).toBeNull();
+      const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID);
+      expect(inflight).toHaveLength(1);
+    });
+
     test("a typed publish failure is classified by the existing settlement, not retried forever", async () => {
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
