@@ -21,12 +21,14 @@ import {
   readRecheckStatusCommand,
   readReportCommand,
   readTokenUsageCommand,
+  PROCESS_DIR_ROOT,
   RUNNER_INPUT_PATH,
   RUNNER_PATH,
   runnerCommand,
   writeJsonCommand,
 } from "../../src/pipeline/gitops";
 import type { GitOpsCommands } from "../../src/pipeline/gitops";
+import type { ExecObserve, ReviewSandbox, SandboxObservation } from "../../src/pipeline/sandbox";
 import { APPLIED_MODEL_PATH, REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import { RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
 import { REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
@@ -433,6 +435,29 @@ export type FakeSandboxState = {
   markedError: Error | undefined;
   markedErrorFromCall: number;
   destroyMarked: "destroyed" | "stopped" | "unknown";
+  /**
+   * Scripted probe answers, consumed in order; an exhausted queue is
+   * `unavailable`. `launchNonce` omitted → the nonce the paid call supplied
+   * (what the real launcher writes); `null` → no nonce recorded; a string → a
+   * FOREIGN nonce, i.e. evidence an earlier launch left behind.
+   */
+  observations: ScriptedObservation[];
+  observeCalls: number;
+  /** The nonce the last marked call carried, as the launcher would record it. */
+  launchNonce: string | undefined;
+  /**
+   * The attempt's published result document, as the recovery's bounded read
+   * reports it: `<content>\n<flag>` — absent when unset.
+   */
+  processResult: { content: string; flag: "0" | "1"; exitCode: number } | undefined;
+  /**
+   * Fires while the probe answers, before its value reaches the caller — the
+   * seam a case uses to model an answer that completes LATE (a frozen clock
+   * advanced in the hook).
+   */
+  onObserve: (() => void) | undefined;
+  /** Fires while the result read answers, before its value reaches the caller. */
+  onResultRead: (() => void) | undefined;
   probe: (() => void) | undefined;
   gate: { released: Promise<void>; markReached: () => void } | undefined;
 };
@@ -497,6 +522,12 @@ export function initialFakeSandboxState(): FakeSandboxState {
     markedError: undefined,
     markedErrorFromCall: 1,
     destroyMarked: "destroyed",
+    observations: [],
+    observeCalls: 0,
+    launchNonce: undefined,
+    processResult: undefined,
+    onObserve: undefined,
+    onResultRead: undefined,
     probe: undefined,
     gate: undefined,
   };
@@ -510,6 +541,11 @@ export function resetFakeSandboxState(state: FakeSandboxState): void {
 type ExecResult = { stdout: string; stderr: string; exitCode: number };
 
 function answerCommand(cmd: string, opts: unknown, state: FakeSandboxState): ExecResult {
+  if (state.processResult !== undefined && cmd.includes(`${PROCESS_DIR_ROOT}/`) && cmd.includes("/result")) {
+    state.onResultRead?.();
+    const { content, flag, exitCode } = state.processResult;
+    return { stdout: `${content}\n${flag}`, stderr: "", exitCode };
+  }
   if (cmd === "true") return { stdout: "", stderr: "", exitCode: 0 };
   switch (state.gitOps.get(cmd)) {
     case "clone":
@@ -641,6 +677,28 @@ function answerCommand(cmd: string, opts: unknown, state: FakeSandboxState): Exe
   throw new Error(`fake sandbox: unrecognized command — declare it in tests/helpers/consumer-fixtures.ts: ${cmd}`);
 }
 
+/** One scripted probe answer; `launchNonce` omitted means "the launch recorded it". */
+export type ScriptedObservation = Omit<SandboxObservation, "launchNonce"> & { launchNonce?: string | null };
+
+/** The observation double every sandbox double shares: a slot with NO process evidence. */
+export const UNAVAILABLE_OBSERVATION: SandboxObservation = {
+  state: "unavailable",
+  pid: null,
+  bootId: null,
+  startedAt: null,
+  exitCode: null,
+  launchNonce: null,
+  stdoutTail: null,
+  stderrTail: null,
+  complete: false,
+};
+
+/**
+ * Cases that assert observation behaviour drive `state.observations` (the queue
+ * the fake consumes); every other double answers the closed "no evidence" case.
+ */
+export const OBSERVE_UNAVAILABLE: ReviewSandbox["observeProcess"] = async () => UNAVAILABLE_OBSERVATION;
+
 /**
  * The marker RPCs over a sandbox's own `runCommand`/`destroy` — the shape an
  * attempt-owned sandbox must answer. A case that needs a refusal sets the
@@ -660,6 +718,7 @@ export function markerGate(sandbox: {
       await sandbox.destroy();
       return "destroyed" as const;
     },
+    observeProcess: OBSERVE_UNAVAILABLE,
   };
 }
 
@@ -685,8 +744,10 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
       state.provisionCalls += 1;
       return { kind: state.provisionOutcome } as const;
     }),
-    runMarked: mock(async (_marker: string, cmd: string, opts?: unknown) => {
+    runMarked: mock(async (_marker: string, cmd: string, opts?: unknown, observe?: ExecObserve) => {
       state.markedCalls.push(cmd);
+      // What the real launcher writes into the evidence: the paid call's nonce.
+      if (observe?.launchNonce !== undefined) state.launchNonce = observe.launchNonce;
       if (state.markedError !== undefined && state.markedCalls.length >= state.markedErrorFromCall) {
         throw state.markedError;
       }
@@ -702,6 +763,18 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
     destroy: mock(async () => {
       state.destroyCalls += 1;
       if (state.destroyError !== undefined) throw state.destroyError;
+    }),
+    observeProcess: mock(async (_marker: string, _attemptId: string, _opts?: unknown) => {
+      state.observeCalls += 1;
+      state.onObserve?.();
+      const scripted = state.observations.shift();
+      if (scripted === undefined) return UNAVAILABLE_OBSERVATION;
+      // The launcher writes the paid call's nonce into the evidence, so a
+      // scripted answer that does not name one carries that nonce.
+      return {
+        ...scripted,
+        launchNonce: scripted.launchNonce === undefined ? (state.launchNonce ?? null) : scripted.launchNonce,
+      };
     }),
   };
   return sandbox;

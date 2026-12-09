@@ -21,6 +21,17 @@ function sandboxSink(): { binding: SandboxBinding; sink: Sink } {
     },
     runMarked: async () => ({ kind: "ran", stdout: "", stderr: "", exitCode: 0 }),
     destroyMarked: async () => "destroyed",
+    observeProcess: async () => ({
+      state: "unavailable",
+      pid: null,
+      bootId: null,
+      startedAt: null,
+      launchNonce: null,
+      exitCode: null,
+      stdoutTail: null,
+      stderrTail: null,
+      complete: false,
+    }),
     destroy: async () => {
       sink.destroyed += 1;
     },

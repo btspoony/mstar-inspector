@@ -439,6 +439,9 @@ function projectIdentifier(value: string | null, secrets: readonly string[]): st
 /**
  * Best-effort Workers Logs projection: compact, already-redacted envelope
  * metadata only. D1 stays canonical; the mirror never carries data/content.
+ * Teardown is the ONE event whose disclosure allowlist adds three fields: the
+ * disposition an operator needs (result, retention, inflight_released) and
+ * nothing about the process evidence itself.
  */
 function mirrorAttemptEvent(envelope: AttemptEventEnvelope, secrets: readonly string[]): void {
   writeWorkerLog("info", {
@@ -454,6 +457,13 @@ function mirrorAttemptEvent(envelope: AttemptEventEnvelope, secrets: readonly st
     outcome: envelope.outcome,
     error_code: envelope.error_code,
     duration_ms: envelope.duration_ms,
+    ...(envelope.event === "sandbox_teardown"
+      ? {
+          result: envelope.data.result,
+          retention: envelope.data.retention,
+          inflight_released: envelope.data.inflight_released,
+        }
+      : {}),
   });
 }
 

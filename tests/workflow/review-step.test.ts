@@ -13,6 +13,7 @@ import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 // module (and its pipeline graph) is evaluated.
 const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
 const { settlementFenceOf } = await import("../../src/pipeline/review-attempt-execution");
+const { sealGateSecrets } = await import("../../src/pipeline/review-attempt");
 
 const ATTEMPT_ID = "attempt-step-proxy-0001";
 
@@ -207,6 +208,53 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     });
     // The platform message is deliberately not persisted: fixed facts only.
     expect(JSON.parse(boundary!.data_json)).not.toHaveProperty("platform_error");
+  });
+
+  test("a synthetic opaque credential never reaches the boundary row or the gap log", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const calls: StepCall[] = [];
+    const opaque = "opaque-cred-A7f3Q9z2";
+    const platformError = Object.assign(new Error(`Attempt failed: ${opaque}`), {
+      name: `WorkflowInternalError ${opaque}`,
+    });
+    const inner = rejectAfterCallback(calls, platformError, "review");
+    const call = inner.do as unknown as (name: string, configOrCallback: unknown, maybeCallback?: unknown) => Promise<unknown>;
+    // The paid session seals the set on its own launch row before the platform
+    // rejects the completed step.
+    const step = {
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const result = await call(name, configOrCallback, maybeCallback);
+        if (name === "prepare") {
+          const envelope = await sealGateSecrets(deps.env.DASHBOARD_ENCRYPTION_KEY, ATTEMPT_ID, [opaque]);
+          db.raw.prepare("UPDATE review_launches SET gate_secrets_enc = ? WHERE attempt_id = ?").run(envelope, ATTEMPT_ID);
+        }
+        return result;
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+    await Promise.allSettled(pending);
+
+    const rows = db.raw
+      .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ?")
+      .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+    expect(rows.length).toBeGreaterThan(0);
+    for (const row of rows) expect(row.data_json).not.toContain(opaque);
+    for (const line of h.logLines) {
+      expect(JSON.stringify(line.fields ?? {})).not.toContain(opaque);
+      expect(String(line.msg ?? "")).not.toContain(opaque);
+    }
+    // Only a bare class name is ever persisted: the free-text platform class
+    // collapses to the fixed `other`, so no nested text can ride along.
+    const boundary = rows.find((row) => (JSON.parse(row.data_json) as { platform_error_class?: string }).platform_error_class !== undefined);
+    expect(JSON.parse(boundary!.data_json).platform_error_class).toBe("other");
   });
 
   test("a settlement fence names only a selector that reaches the launch state", () => {

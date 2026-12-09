@@ -454,6 +454,82 @@ export function readTokenUsageCommand(): ShellCommand {
   );
 }
 
+/** Attempt-scoped process evidence root; one directory per attempt, never shared. */
+export const PROCESS_DIR_ROOT = "/tmp/mstar-process";
+
+/**
+ * Hard cap on the persisted `<dir>/result` document — the child's COMPLETE raw
+ * stdout, the artefact a recovery reads instead of a diagnostic tail.
+ *
+ * The review SCHEMA has no raw length limit: `summary_md` and finding bodies
+ * are truncated by `capFindings` / `clampFindingSizes` only AFTER parsing, and
+ * the Worker's 1 MiB non-stream step ceiling applies to the normalized result
+ * that crosses the step boundary — not to the runner's raw envelope. A raw
+ * document past this cap is therefore not "an illegal envelope": it is a
+ * document the recovery cannot transport, so the launcher publishes
+ * `<dir>/result.overflow` instead of a truncated one (a cut envelope could
+ * parse as a smaller but "successful" review). 8 MiB is a deliberate invariant
+ * ceiling ~8x the step limit, sized so a valid oversized envelope survives
+ * long enough for recovery to normalize it.
+ */
+export const PROCESS_RESULT_MAX_BYTES = 8 * 1024 * 1024;
+
+/** The attempt's own evidence directory. Attempt ids are caller text: keep them in it. */
+export function processEvidenceDir(attemptId: string): string {
+  const safe = attemptId.replace(/[^A-Za-z0-9_-]/g, "_");
+  return `${PROCESS_DIR_ROOT}/${safe === "" ? "attempt" : safe}`;
+}
+
+/** A launch nonce the read may interpolate: uuid-shaped, no shell metacharacters. */
+const LAUNCH_NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+/**
+ * The fixed stand-in the observer records in place of the launch nonce. It is
+ * also how the Workflow recognizes the nonce-bound result read in a diagnostic
+ * batch, without reading any command text beyond this marker.
+ */
+export const RESULT_READ_NONCE_PLACEHOLDER = "<launch-nonce>";
+
+/**
+ * Bounded read of the attempt's COMPLETE result document — the artefact a
+ * caller reads after a lost reply, in the same transport as `readReportCommand`
+ * (existence probe → absent flag, `head -c` byte bound → overflow flag). The
+ * launcher publishes `result.overflow` INSTEAD of an over-cap document, so a
+ * missing `result` reads as absent: either way the document is uncollectible
+ * and must never be mistaken for a shorter, valid one.
+ *
+ * The read is ALSO bound to this launch: the evidence directory must still
+ * carry `launchNonce`, checked inside the SAME shell invocation as the read, so
+ * a directory left by an earlier launch (or replaced between the observation
+ * and this read) answers the absent flag instead of its old document.
+ *
+ * It lives beside the other audited reads (and the evidence path contract) so
+ * the attempt module can read it without linking the container Durable Object.
+ */
+export function processResultReadCommand(attemptId: string, launchNonce: string): ShellCommand {
+  assertShellSafe(launchNonce, LAUNCH_NONCE_RE, "launch nonce");
+  return resultReadScript(processEvidenceDir(attemptId), launchNonce);
+}
+
+/**
+ * What the observer RECORDS for the result read: the same command with the
+ * launch nonce replaced by a fixed placeholder. The nonce fences the read but
+ * is correlation input, never durable event content, so the diagnostic
+ * representation is what may reach a log (ADR sandbox-observation).
+ */
+export function processResultReadDiagnosticCommand(attemptId: string): ShellCommand {
+  return resultReadScript(processEvidenceDir(attemptId), RESULT_READ_NONCE_PLACEHOLDER);
+}
+
+function resultReadScript(dir: string, nonce: string): ShellCommand {
+  const path = `${dir}/result`;
+  return shellCommand(
+    `if [ -s '${dir}/launch-nonce' ] && [ "$(cat '${dir}/launch-nonce')" = '${nonce}' ] && [ -e '${path}' ]; ` +
+      `then ${boundedFileReadCommand(path, PROCESS_RESULT_MAX_BYTES)}; ` +
+      `else printf '\\n${BOUNDED_READ_ABSENT_FLAG}\\n'; fi`,
+  );
+}
+
 /** Main-flow commands in execution order (clone → sha → diff → numstat). */
 export function buildGitOpsCommands(input: GitOpsInput): GitOpsCommands {
   return {

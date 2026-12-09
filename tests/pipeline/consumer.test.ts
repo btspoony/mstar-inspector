@@ -222,6 +222,7 @@ function clockSpendingSandbox(needle: string, spentMs: number, clock: { now: num
       provision: h.fakeSandbox.provision,
       runMarked: h.fakeSandbox.runMarked,
       destroyMarked: h.fakeSandbox.destroyMarked,
+      observeProcess: h.fakeSandbox.observeProcess,
     }),
   };
 }
@@ -878,7 +879,7 @@ describe("createReviewConsumer", () => {
     expect(h.logLines.filter((line) => line.fields.event === "review_unresolved")).toHaveLength(1);
   });
 
-  test("a lost paid reply destroys its child before releasing the capacity slot", async () => {
+  test("a lost paid reply whose observation is unavailable keeps the child and the slot", async () => {
     h.sandbox.runnerError = new Error("exec reply lost");
     const db = await createSeededTestD1();
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
@@ -887,15 +888,15 @@ describe("createReviewConsumer", () => {
 
     expect(h.messageAckCalls).toHaveLength(1);
     expect(h.messageRetryCalls).toHaveLength(0);
-    // The paid child can never be collected, so the container's destruction is
-    // the stop proof: capacity moves only after it (I-000913).
-    expect(h.sandbox.destroyCalls).toBe(1);
-    expect(inflightRows(db)).toHaveLength(0);
+    // The probe answered nothing, so nothing proves the paid child stopped:
+    // the container and the capacity slot stay held (ADR sandbox-observation).
+    expect(h.sandbox.destroyCalls).toBe(0);
+    expect(inflightRows(db)).toHaveLength(1);
     // The paid state is unobservable: no row is written here (the recovery pass
     // is its only writer), and the cause rides the handoff row.
     expect(failureRows(db)).toHaveLength(0);
     expect(observationOf(db)).toContain("exec reply lost");
-    expect(h.logLines.filter((line) => line.fields.event === "sandbox_teardown_unproven")).toHaveLength(0);
+    expect(h.logLines.filter((line) => line.fields.event === "sandbox_teardown_unproven")).toHaveLength(1);
   });
 
   test("a rejected launch claim is unknown: nothing settled, nothing destroyed, capacity held", async () => {
@@ -1019,7 +1020,7 @@ describe("createReviewConsumer", () => {
     expect(h.sandbox.calls.filter((call) => call.cmd.includes("bun run"))).toHaveLength(0);
   });
 
-  test("a rejected paid command after the proof is unknown: the child is stopped and the slot released", async () => {
+  test("a rejected paid command after the proof is unknown: an unavailable observation holds the slot", async () => {
     const db = await createSeededTestD1();
     const check = attachedCheck("attempt-replay-command-lost");
     // The first guarded call is the review entry's marker proof; the second is
@@ -1035,10 +1036,10 @@ describe("createReviewConsumer", () => {
 
     expect(check.state.terminalized).toBe(0);
     expect(failureRows(db)).toHaveLength(0);
-    // Nothing proves the paid process stopped except the destroy itself, so
-    // capacity moves only after the container is gone (I-000913).
-    expect(h.sandbox.destroyCalls).toBe(1);
-    expect(inflightRows(db)).toHaveLength(0);
+    // The probe answered nothing, so the child is not proven stopped: no
+    // destroy and the capacity slot stays held (ADR sandbox-observation).
+    expect(h.sandbox.destroyCalls).toBe(0);
+    expect(inflightRows(db)).toHaveLength(1);
     expect(h.messageAckCalls).toHaveLength(1);
     expect(h.messageRetryCalls).toHaveLength(0);
     expect(h.logLines.filter((line) => line.fields.event === "review_unresolved")).toHaveLength(1);
@@ -1047,6 +1048,7 @@ describe("createReviewConsumer", () => {
     expect(await observationOf(db)).toContain("guarded clone reply lost");
     expect(h.sandbox.markedCalls).toHaveLength(2);
     expect(h.sandbox.calls.filter((call) => call.cmd.includes("bun run"))).toHaveLength(0);
+    expect(h.logLines.filter((line) => line.fields.event === "sandbox_teardown_unproven")).toHaveLength(1);
   });
 
   test("a refused destroy proof after a matching collection keeps capacity and retries nothing", async () => {
@@ -1970,6 +1972,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       await consumer(h.makeBatch(makePayload()));
@@ -2016,6 +2019,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2057,6 +2061,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2101,6 +2106,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2163,6 +2169,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2192,6 +2199,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       const realStringify = JSON.stringify;
@@ -2257,6 +2265,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            observeProcess: h.fakeSandbox.observeProcess,
           };
         },
       });
@@ -2338,6 +2347,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       await expect(consumer(h.makeBatch(makePayload()))).resolves.toBeUndefined();
@@ -2381,6 +2391,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       await expect(consumer(h.makeBatch(makePayload()))).resolves.toBeUndefined();
@@ -6792,6 +6803,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
         provision: h.fakeSandbox.provision,
         runMarked: h.fakeSandbox.runMarked,
         destroyMarked: h.fakeSandbox.destroyMarked,
+        observeProcess: h.fakeSandbox.observeProcess,
       }),
       createAppCommenter: () => commenterWithChecks(adapter),
     });

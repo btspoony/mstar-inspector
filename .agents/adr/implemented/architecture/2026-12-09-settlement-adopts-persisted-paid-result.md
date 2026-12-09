@@ -33,3 +33,16 @@ The same gap appeared at settlement's end: an `unknown` settlement returned `{ s
 - An `unknown` settlement is durably owed with the fence and owner an operator or lane needs, and the `settle-failure` step no longer reports `settled: true`.
 - Adoption is tested before the class order in the linked section; every record that is not a `review`-phase `failure` over a `persisted` fence reaches that order unchanged.
 - The diagnostic events are defined in `docs/specs/architecture/ai-dense-review-logging.md` § Event catalog: `workflow_settlement_unobserved` states the owed disposition, and `workflow_pre_return_checkpoint` / `workflow_platform_boundary_failed` state the paid step's boundary.
+
+## Addendum (QC fix wave 1)
+
+- A returned `unknown` outcome and a THROWN launch decode refusal are different facts. The settlement
+  reads the fence with one bounded re-read; when the fence stays unreadable (a store fault or a
+  decoder refusal) it returns `unknown` with fence `unreadable` instead of throwing past the owed
+  diagnostic. Nothing publishes, concludes the Check or releases the fence.
+- An adopted publication is only "concluded" when the publish phase discharged its work. A send whose
+  proof, lifecycle apply or Check obligation is still owed is reported owed under
+  `publication-recovery` or `check-reconciler`.
+- Adoption resolves the attempt's journal in ANY phase: `prepared` is sent, advanced phases keep their
+  publication ID. A transient pre-journal fault hands the step back to its own bounded retry; the
+  route's generic replay never terminalizes an adoption-capable persisted result.

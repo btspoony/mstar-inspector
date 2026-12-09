@@ -986,3 +986,18 @@ deploy — the platform switch is the operator's pause.
 Update wire shapes, schema, markers, publication order, both recovery selectors and all direct permission surfaces together. Scoped behavioral evidence must cover identity/domain boundaries, recurrence, evidence range/content validation, truncation, crash boundaries, private-result invisibility, lease races, proof/observation separation and independent reconcilers; source-text/exact-call-count tests do not substitute for behavior. Live installation grants, remote thread resolution and other GitHub effects remain unverified without separately authorized live checks. The `contents:write` requirement for `resolveReviewThread` is based on [GitHub-maintained issue 35726](https://github.com/github/gh-aw/issues/35726) and its [maintainer explanation](https://github.com/github/gh-aw/issues/35726#issuecomment-4693962674), not an official per-mutation permission table; the Worker-only boundary does not claim live permission success.
 
 Decision history: [private publication journal](../../../.agents/adr/implemented/architecture/2026-09-12-private-publication-journal.md), [review apply idempotency](../../../.agents/adr/implemented/architecture/2026-11-15-review-apply-idempotency.md), [evidence-gated publication recovery](../../../.agents/adr/implemented/architecture/2026-12-07-evidence-gated-publication-recovery.md), [settlement adopts a persisted paid result](../../../.agents/adr/implemented/architecture/2026-12-09-settlement-adopts-persisted-paid-result.md).
+
+## Settlement completion is durable discharge (QC fix wave 1)
+
+A publish `ok` is a delivery acknowledgement, not a concluded settlement. The publish phase reports
+what it discharged; proof-owed, apply-owed, recovery-held and check-owed dispositions leave the
+Workflow result `{ settled: false, settlement: "owed" }` and a durable
+`workflow_settlement_unobserved` row naming the publication or Check lane that owns the rest.
+
+The attempt's own review journal is resolved in ANY phase before collecting. Only `prepared` may be
+sent; `sending`/`unknown`/`confirmed` keep their publication ID and hand proof/application/Check
+obligations to recovery — never a second candidate and never a proof-less `pre-publication-failure`.
+`applied`/`failed`/`superseded` are concluded.
+
+An unreadable launch fence (store fault or a decode refusal, after one bounded re-read) settles
+`unknown` with launch `unreadable`: nothing is published, concluded or released.

@@ -6,6 +6,15 @@ import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../packages/shared/src/r
 import type { LimitedBy } from "../packages/shared/src/budget-exhausted-wire";
 
 /**
+ * Cloudflare's non-stream Workflow step result limit and the explicit headroom
+ * every step payload must leave for the platform's own wrapper. Shared here so
+ * the Workflow (which bounds its handoffs) and the paid-result recovery (which
+ * refuses a result that cannot cross that boundary) bound the SAME ceiling.
+ */
+export const STEP_RESULT_MAX_BYTES = 1_048_576;
+export const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
+
+/**
  * The one warn a degraded cap read owes. Its fields are this module's payload,
  * so the consumer's log channel relays them without this module importing the
  * pipeline's field type.

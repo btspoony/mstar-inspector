@@ -304,6 +304,44 @@ describe("enums closed by the emit-point inventory", () => {
     ).toBeNull();
   });
 
+  test("sandbox_process_observed.state and the teardown disposition are closed sets", () => {
+    for (const state of ["running", "exited", "lost", "unavailable"]) {
+      expect(
+        built({ source: "sandbox", event: "sandbox_process_observed", data: { state, pid: 1 } }).data.state,
+      ).toBe(state);
+    }
+    expect(
+      buildAttemptEvent(
+        { source: "sandbox", event: "sandbox_process_observed", data: { state: "stopped" } },
+        NOW,
+      ),
+    ).toBeNull();
+
+    const teardown = built({
+      source: "sandbox",
+      event: "sandbox_teardown",
+      data: {
+        result: "unproven",
+        retention: "unknown",
+        inflight_released: false,
+        process_state: "unavailable",
+        stop_reason: "unavailable",
+        observation_complete: false,
+      },
+    });
+    expect(teardown.data).toMatchObject({
+      process_state: "unavailable",
+      stop_reason: "unavailable",
+      observation_complete: false,
+    });
+    expect(
+      buildAttemptEvent(
+        { source: "sandbox", event: "sandbox_teardown", data: { stop_reason: "assumed" } },
+        NOW,
+      ),
+    ).toBeNull();
+  });
+
   test("webhook_prepare_failed.step is the closed set of runBeforeEnqueue labels", () => {
     expect(WEBHOOK_PREPARE_STEPS).toEqual([
       "pre-enqueue hook failed — the refusal still holds",

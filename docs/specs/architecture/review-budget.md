@@ -652,3 +652,20 @@ tier table, the per-tier floors, the saturation point or the refusal vocabulary 
   retry is ack-recorded as held rather than reclaiming the row — never a second execution. That drop
   is not the end of the obligation: it is recorded once per delivery in the successor outbox, and the
   route's recovery pass re-enqueues it after the guard has had time to release (claim 8).
+
+## Settlement recovery owners (QC fix wave 1)
+
+- `incomplete-settlement` selects a handoff whose launch row is absent, `failed` or `persisted`, and
+  lost-reply-sweep selects `launched` without a result. A `provisioned` or `abandoned` row is selected
+  by neither and is reported as operator-owned; an absent row is NOT operator-owned (cleanup may later
+  turn it abandoned, and the diagnostic says which state was seen).
+- A failure replay may not consume an attempt that still owns its publication: a non-terminal
+  same-attempt journal, or a landed `publication` effect, keeps it out of both the selection and the
+  write fence.
+- A persisted result that never started publishing and landed no effect is adoption-capable, not a
+  failure: the incomplete lane leaves it owed (`adoptablePersistedSql`) so nothing forecloses a later
+  adoption of the same paid work. The settlement itself retries adoption within its step's bounded
+  `retries`, and a transient pre-journal fault therefore costs no paid work.
+- A persisted result whose publication never started and whose adoption faults on every pass keeps the
+  documented crash-window lane (the unpublished selector) — that lane's failure is the deliberate
+  terminal decision, not a generic replay of a caught read fault.

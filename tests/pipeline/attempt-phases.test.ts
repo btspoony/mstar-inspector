@@ -7923,7 +7923,14 @@ describe("the review-attempt execution log", () => {
     await Promise.allSettled(pending);
 
     expect(ofFamily(eventRows(db), "sandbox_teardown")).toEqual([
-      { result: "destroyed", retention: "retained", inflight_released: true },
+      {
+        result: "destroyed",
+        retention: "retained",
+        inflight_released: true,
+        process_state: "unavailable",
+        stop_reason: "none",
+        observation_complete: false,
+      },
     ]);
   });
 });
@@ -8116,7 +8123,16 @@ describe("the review-attempt log · branch matrix", () => {
     }
 
     test("an absent launch row claims no-paid-work and releases the slot", async () => {
-      expect(await teardown()).toEqual([{ result: "unknown", retention: "no-paid-work", inflight_released: true }]);
+      expect(await teardown()).toEqual([
+        {
+          result: "unknown",
+          retention: "no-paid-work",
+          inflight_released: true,
+          process_state: "unavailable",
+          stop_reason: "none",
+          observation_complete: false,
+        },
+      ]);
     });
 
     test("a launched row with no durable outcome is unproven and holds the slot", async () => {
@@ -8125,7 +8141,16 @@ describe("the review-attempt log · branch matrix", () => {
           await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
           await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now());
         }),
-      ).toEqual([{ result: "unproven", retention: "unknown", inflight_released: false }]);
+      ).toEqual([
+        {
+          result: "unproven",
+          retention: "unknown",
+          inflight_released: false,
+          process_state: "unavailable",
+          stop_reason: "none",
+          observation_complete: false,
+        },
+      ]);
     });
 
     test("a persisted result destroys the container and releases the slot", async () => {
@@ -8135,7 +8160,16 @@ describe("the review-attempt log · branch matrix", () => {
           if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
           await reviewAttempt(deps, ref, JSON.parse(JSON.stringify(step.prepared)));
         }),
-      ).toEqual([{ result: "destroyed", retention: "retained", inflight_released: true }]);
+      ).toEqual([
+        {
+          result: "destroyed",
+          retention: "retained",
+          inflight_released: true,
+          process_state: "unavailable",
+          stop_reason: "none",
+          observation_complete: false,
+        },
+      ]);
     });
 
     test("a stopped destroy is recorded as stopped", async () => {
@@ -8150,7 +8184,16 @@ describe("the review-attempt log · branch matrix", () => {
           deps.getSandbox = async (binding, id) => ({ ...(await base(binding, id)), destroyMarked: async () => "stopped" }) as never;
         },
       );
-      expect(events).toEqual([{ result: "stopped", retention: "retained", inflight_released: true }]);
+      expect(events).toEqual([
+        {
+          result: "stopped",
+          retention: "retained",
+          inflight_released: true,
+          process_state: "unavailable",
+          stop_reason: "none",
+          observation_complete: false,
+        },
+      ]);
     });
 
     test("an unproven destroy holds the slot", async () => {
@@ -8165,7 +8208,16 @@ describe("the review-attempt log · branch matrix", () => {
           deps.getSandbox = async (binding, id) => ({ ...(await base(binding, id)), destroyMarked: async () => "unknown" }) as never;
         },
       );
-      expect(events).toEqual([{ result: "unproven", retention: "retained", inflight_released: false }]);
+      expect(events).toEqual([
+        {
+          result: "unproven",
+          retention: "retained",
+          inflight_released: false,
+          process_state: "unavailable",
+          stop_reason: "none",
+          observation_complete: false,
+        },
+      ]);
     });
 
     test("a failed slot release is a store fault and reports no release", async () => {
@@ -8186,7 +8238,16 @@ describe("the review-attempt log · branch matrix", () => {
           } as never,
         };
       });
-      expect(events).toEqual([{ result: "unknown", retention: "no-paid-work", inflight_released: false }]);
+      expect(events).toEqual([
+        {
+          result: "unknown",
+          retention: "no-paid-work",
+          inflight_released: false,
+          process_state: "unavailable",
+          stop_reason: "none",
+          observation_complete: false,
+        },
+      ]);
     });
   });
 
