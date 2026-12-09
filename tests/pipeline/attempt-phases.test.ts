@@ -372,7 +372,7 @@ describe("the restart round trip", () => {
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
 
     const { deps: cleaning } = await makeDeps({ db });
-    expect(await cleanupAttempt(cleaning, ref)).toEqual({ retention: "retained" });
+    expect(await cleanupAttempt(cleaning, ref)).toEqual({ retention: "retained", released: true });
     expect(h.sandbox.destroyCalls).toBe(1);
   });
 
@@ -783,7 +783,7 @@ describe("cleanupAttempt", () => {
     await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
     expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
 
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown", released: false });
     expect(h.sandbox.destroyCalls).toBe(0);
   });
 
@@ -802,7 +802,7 @@ describe("cleanupAttempt", () => {
       },
     };
 
-    expect(await cleanupAttempt(guarded, ref)).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(guarded, ref)).toEqual({ retention: "unknown", released: false });
     expect(resolved).toBe(0);
     expect(h.sandbox.destroyCalls).toBe(0);
     expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("launched");
@@ -815,7 +815,7 @@ describe("cleanupAttempt", () => {
     expect(await abandonReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toBe(true);
 
     expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("abandoned");
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown", released: false });
     expect(h.sandbox.destroyCalls).toBe(0);
   });
 
@@ -823,7 +823,7 @@ describe("cleanupAttempt", () => {
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());
 
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work", released: true });
     expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("abandoned");
     expect(h.sandbox.destroyCalls).toBe(0);
   });
@@ -838,7 +838,7 @@ describe("cleanupAttempt", () => {
     if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
     await reviewAttempt(deps, ref, JSON.parse(JSON.stringify(step.prepared)));
 
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
     expect(h.sandbox.destroyCalls).toBe(1);
   });
 });
@@ -3855,14 +3855,14 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());
     // No launch row at all: nothing paid could be lost, so cleanup releases.
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work", released: true });
     expect(h.sandbox.destroyCalls).toBe(0);
 
     // A `launched` row proves the paid step was SENT: capacity is held.
     const launched = { ...ref, attemptId: "attempt-d6-launched" };
     expect(await claimReviewAttempt(db as never, launched.attemptId, Date.now(), null)).toBe("claimed");
     expect(await claimReviewLaunch(db as never, launched.attemptId, Date.now())).toEqual({ ok: true });
-    expect(await cleanupAttempt(deps, launched)).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, launched)).toEqual({ retention: "unknown", released: false });
   });
 
   test("a cause with a throwing enumerable getter cannot break the record", () => {
@@ -3982,7 +3982,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(unresolved).toHaveLength(1);
       expect(unresolved[0]!.level).toBe("warn");
 
-      expect(await cleanupAttempt(deps, ref, { unproven: true })).toEqual({ retention: "unknown" });
+      expect(await cleanupAttempt(deps, ref, { unproven: true })).toEqual({ retention: "unknown", released: false });
       expect(h.sandbox.destroyCalls).toBe(0);
       const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight").all();
       expect(inflight).toHaveLength(1);
@@ -4022,7 +4022,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(rows[0]!.error_code).toBe("review.internal.unclassified");
       expect(String(rows[0]!.error)).toContain("phase review");
 
-      expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work" });
+      expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work", released: true });
       const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight").all();
       expect(inflight).toEqual([]);
     });
@@ -6429,7 +6429,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     // ... and nothing is concluded: the launch row still holds the container and
     // the capacity slot, which is the retention veto the reconciler later lifts.
     expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("launched");
-    expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown", released: false });
     expect(h.sandbox.destroyCalls).toBe(0);
   });
 
@@ -8894,7 +8894,7 @@ describe("the review-attempt execution log", () => {
     const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
     await reviewAttempt(deps, ref, prepared);
 
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
     await Promise.allSettled(pending);
 
     expect(ofFamily(eventRows(db), "sandbox_teardown")).toEqual([

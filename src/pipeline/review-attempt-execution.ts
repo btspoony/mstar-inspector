@@ -79,6 +79,7 @@ import {
   readAdoptionFence,
   landAdoptionExpiryFailure,
   readWorkflowInput,
+  recordForeignPublication,
   releaseAdoptionFence,
   recordSuccessorIntent,
   settleAttemptIfDischarged,
@@ -2825,7 +2826,11 @@ export type CollectStep =
   | PhaseFailureStep;
 
 /** What `cleanup` concluded about the container, from durable facts only. */
-export type CleanupOutcome = { retention: "no-paid-work" | "retained" | "unknown" };
+export type CleanupOutcome = {
+  retention: "no-paid-work" | "retained" | "unknown";
+  /** Both teardown and this attempt's admission release are proven. */
+  released?: boolean;
+};
 
 /**
  * The §7.10 Check settlement of one attempt. Hook exceptions and timeouts are
@@ -6045,6 +6050,7 @@ async function collectPhase(
         discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
       };
     }
+    await recordForeignPublication(deps.env.DB, { attemptId: ref.attemptId, publicationId: staged.id, nowMs: Date.now() });
     return {
       kind: "settled",
       outcome: { kind: "unknown" },
@@ -7011,6 +7017,42 @@ async function adoptPersistedResult(
     staged = await stagedPublicationFor(deps, ref, prepared.headSha);
   } catch (err) {
     return await unresolved(err, "resumed", { discharged: true }, true);
+  }
+  if (staged === null && options.finalizeOnly === true) {
+    const owned = await deps.env.DB
+      .prepare(
+        `SELECT id, phase FROM review_publications
+          WHERE app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
+            AND COALESCE(json_extract(payload_json, '$.admittedAttemptId'),
+                         json_extract(payload_json, '$.attemptId')) = ?
+          ORDER BY created_ms DESC LIMIT 1`,
+      )
+      .bind(
+        ref.payload.botRef.appId,
+        ref.payload.installation_id,
+        ref.payload.owner,
+        ref.payload.repo,
+        ref.payload.pr_number,
+        ref.attemptId,
+      )
+      .first<{ id: string; phase: string }>();
+    if (owned?.phase === "failed") {
+      const discharge = await finalizeRejectedPublication(
+        deps,
+        ref,
+        undefined,
+        await ownedCheckAttemptId(deps, ref.attemptId),
+        owned.id,
+        true,
+      );
+      return { outcome: discharge.discharged ? { kind: "ok" } : { kind: "unknown" }, failure: null, discharge, retryable: false };
+    }
+    return {
+      outcome: { kind: "unknown" },
+      failure: null,
+      discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
+      retryable: false,
+    };
   }
   if (staged !== null) {
     if (staged.phase === "prepared") return await publish(staged.id);
@@ -8253,5 +8295,6 @@ export async function cleanupAttempt(
   return {
     retention:
       retention === undefined ? "unknown" : retention.kind === "retained" ? "retained" : "no-paid-work",
+    released: !containerUnproven && (inflight === null || inflightReleased),
   };
 }

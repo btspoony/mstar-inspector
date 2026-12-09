@@ -21,6 +21,10 @@ import {
   recordReviewedHead,
   reserveAttemptHandoff,
   settleAttemptIfDischarged,
+  listSettledCleanups,
+  claimSettlementCleanup,
+  finishSettlementCleanup,
+  recordForeignPublication,
 } from "../../src/store/review-route-store";
 import { createFailureStore, type ReviewFailureInput } from "../../src/store/failure-store";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
@@ -76,6 +80,61 @@ function storedJsonType(db: TestD1): string {
     .get() as { kind: string | null };
   return String(row.kind);
 }
+
+describe("settlement cleanup ownership", () => {
+  test("cleanup due is selected and cleared only by its exact lease", async () => {
+    const db = await createMigratedTestD1();
+    seedTargetOnce(db);
+    const attemptId = "attempt-cleanup-due";
+    await seedHandoff(db, attemptId);
+    await createFailureStore(db).record({
+      id: attemptId,
+      trackId: attemptId,
+      target_id: TARGET_ID,
+      installation_id: 123,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 7,
+      head_sha: "",
+      stage: "pipeline",
+      code: "review.internal.unclassified",
+      message: "test",
+      error: "test",
+    });
+    expect(await settleAttemptIfDischarged(db, { attemptId, landed: ["failure-row"] }, 2_000)).toBe(true);
+    const due = await listSettledCleanups(db, { dueBeforeMs: 2_000, limit: 10 });
+    expect(due.map((row) => row.attemptId)).toEqual([attemptId]);
+    expect(due[0]?.cleanupDueMs).toBe(2_000);
+    expect(await claimSettlementCleanup(db, { attemptId, dueMs: 2_000, nextAttemptMs: 3_000, nowMs: 2_000 })).toBe(true);
+    expect(await claimSettlementCleanup(db, { attemptId, dueMs: 2_000, nextAttemptMs: 4_000, nowMs: 2_000 })).toBe(false);
+    expect(await finishSettlementCleanup(db, { attemptId, expectedDueMs: 3_000, nowMs: 4_000 })).toBe(true);
+    expect(await listSettledCleanups(db, { dueBeforeMs: 10_000, limit: 10 })).toEqual([]);
+  });
+  test("a stale cleanup lease cannot clear the next pass's due instant", async () => {
+    const db = await createMigratedTestD1();
+    seedTargetOnce(db);
+    const attemptId = "attempt-cleanup-unproven";
+    await seedHandoff(db, attemptId);
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settled_ms = 1_000, cleanup_due_ms = 2_000 WHERE attempt_id = ?")
+      .run(attemptId);
+    expect(await claimSettlementCleanup(db, { attemptId, dueMs: 2_000, nextAttemptMs: 3_000, nowMs: 2_000 })).toBe(true);
+    expect(await finishSettlementCleanup(db, { attemptId, expectedDueMs: 2_000, nowMs: 4_000 })).toBe(false);
+    const rows = await listSettledCleanups(db, { dueBeforeMs: 4_000, limit: 10 });
+    expect(rows.map((row) => row.attemptId)).toEqual([attemptId]);
+    expect(rows[0]?.cleanupDueMs).toBe(3_000);
+  });
+
+  test("a foreign journal winner is retained on the losing handoff", async () => {
+    const db = await createMigratedTestD1();
+    seedTargetOnce(db);
+    const attemptId = "attempt-foreign-winner";
+    await seedHandoff(db, attemptId);
+    await recordForeignPublication(db, { attemptId, publicationId: "publication-winner", nowMs: 2_000 });
+    const handoff = await readAttemptHandoff(db, deliveryKeyOf(payloadFor()));
+    expect(handoff?.foreignPublicationId).toBe("publication-winner");
+  });
+});
 
 describe("recordReviewedHead row state", () => {
   const HEX_SHA = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";

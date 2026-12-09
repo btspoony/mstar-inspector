@@ -5,6 +5,7 @@
 -- statement as settled_ms; a separate bounded lane claims and clears it only
 -- after cleanupAttempt proves teardown/release. It never reopens settlement.
 ALTER TABLE review_attempt_handoffs ADD COLUMN cleanup_due_ms INTEGER;
+ALTER TABLE review_attempt_handoffs ADD COLUMN foreign_publication_id TEXT;
 
 CREATE INDEX idx_review_attempt_handoffs_cleanup
   ON review_attempt_handoffs (cleanup_due_ms)

@@ -1034,8 +1034,14 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
           ttlSeconds: decoded.ref.inflight?.ttlSeconds ?? 900,
         },
       };
-      await cleanupAttempt(deps, ref, { headSha: handoff.reviewedHeadSha });
-      await finishSettlementCleanup(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs });
+      const cleaned = await cleanupAttempt(deps, ref, { headSha: handoff.reviewedHeadSha });
+      if (cleaned.released) {
+        await env.DB.batch([
+          clearRecheckDutyStatement(env.DB, handoff.attemptId, false),
+          clearRefusalPendingStatement(env.DB, handoff.attemptId, false),
+          finishSettlementCleanup(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs }),
+        ] as D1PreparedStatement[]);
+      }
     } catch {
       // The due instant remains durable; a later pass retries teardown.
     }
