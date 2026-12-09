@@ -863,6 +863,17 @@ function installationConnectedSql(app: string, workspace: string): string {
                        WHERE c.app_id = ${app} AND c.workspace_id = ${workspace} AND i.removed_at IS NULL))`;
 }
 
+/**
+ * The live installer fact the App-detail capability and the ordinary chain
+ * write both read: a legacy install row, a live installation binding, or this
+ * workspace's live repository claim. A target alone is none of them.
+ */
+export function liveInstallerSql(app: string, workspace: string): string {
+  return `(EXISTS (SELECT 1 FROM app_installations s
+                    WHERE s.github_app_id = ${app} AND s.workspace_id = ${workspace})
+           OR ${installationConnectedSql(app, workspace)})`;
+}
+
 function confirmationScopeSql(app: string, workspace: string, actor: string): string {
   return `CASE
     WHEN NOT EXISTS (SELECT 1 FROM workspace_members wm
@@ -2758,7 +2769,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         if (!await isWorkspaceManager(db, input.workspaceId, input.actorUserId)) return "not_manager";
       }
       const own = await db
-        .prepare(`SELECT 1 AS present FROM app_installations WHERE github_app_id = ?1 AND workspace_id = ?2`)
+        .prepare(`SELECT 1 AS present WHERE ${liveInstallerSql("?1", "?2")}`)
         .bind(input.appId, input.workspaceId)
         .first<{ present: number }>();
       if (own === null) return "not_installer";
@@ -2789,6 +2800,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       )) = json(?3)`;
       try {
         const results = await db.batch([
+          ...(input.confirmInstallation
+            ? []
+            : [installStateInsert(
+                db, input.appId, input.workspaceId, ` AND ${liveInstallerSql("?1", "?2")}`,
+              )]),
           ...(scopeProbe === null ? [] : [scopeProbe]),
           db
             .prepare("DELETE FROM app_install_chain_guard WHERE github_app_id = ?1 AND workspace_id = ?2")

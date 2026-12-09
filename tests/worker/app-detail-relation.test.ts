@@ -356,6 +356,27 @@ describe("GET /api/apps/:appId — can_edit_chain states the install fact", () =
     const body = (await (await get(await world(), TENANT_DETAIL, "carol")).json()) as Record<string, unknown>;
     expect(body.can_edit_chain).toBe(true);
   });
+
+  test("a manager installing through a live repository claim reads can_edit_chain true", async () => {
+    const db = await world();
+    // A repository claim is an install surface of its own: it stays the
+    // installer fact after the legacy install row is gone.
+    db.raw.run(
+      `DELETE FROM app_install_bots WHERE github_app_id = '${APP_ID}' AND workspace_id = '${TENANT_WS}';
+       DELETE FROM app_installations WHERE github_app_id = '${APP_ID}' AND workspace_id = '${TENANT_WS}';
+       INSERT INTO installation_repo_claims
+         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+       VALUES ('${APP_ID}', 8801, 11, '${TENANT_WS}', 'acme', 'one',
+               (SELECT id FROM users WHERE github_login = 'carol'), '2026-01-01T00:00:00.000Z');`,
+    );
+
+    const manager = (await (await get(db, TENANT_DETAIL, "carol")).json()) as Record<string, unknown>;
+    expect(manager.viewer_relation).toBe("installed");
+    expect(manager.can_edit_chain).toBe(true);
+
+    const member = (await (await get(db, TENANT_DETAIL, "mallory")).json()) as Record<string, unknown>;
+    expect(member.can_edit_chain).toBe(false);
+  });
 });
 
 /**
