@@ -1475,24 +1475,42 @@ function adoptionOwnedSql(alias: string): string {
 }
 
 /** Open losing handoffs whose observed foreign winner has already applied. */
-export async function listAppliedForeignLosers(db: D1Like, limit: number): Promise<AttemptHandoff[]> {
+export async function listAppliedForeignLosers(
+  db: D1Like,
+  limit: number,
+): Promise<Array<AttemptHandoff & { appliedPublicationId: string }>> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms,
-              settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms,
-              workflow_input_json, adoption_next_attempt_ms, adoption_fence, cleanup_due_ms,
-              foreign_publication_id
+      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms,
+              h.settlement_dead_letter, h.settle_attempt_ms, h.workflow_input_json,
+              h.adoption_next_attempt_ms, h.adoption_fence, h.cleanup_due_ms,
+              h.foreign_publication_id, p.id AS applied_publication_id
          FROM review_attempt_handoffs h
+         JOIN review_publications p
+           ON p.phase = 'applied'
+          AND ((h.foreign_publication_id IS NOT NULL AND p.id = h.foreign_publication_id)
+               OR (h.foreign_publication_id IS NULL
+                   AND p.app_id = json_extract(h.payload_json, '$.botRef.appId')
+                   AND p.installation_id = json_extract(h.payload_json, '$.installation_id')
+                   AND p.owner = json_extract(h.payload_json, '$.owner')
+                   AND p.repo = json_extract(h.payload_json, '$.repo')
+                   AND p.pr_number = json_extract(h.payload_json, '$.pr_number')
+                   AND p.head_sha = COALESCE(json_extract(h.payload_json, '$.reviewedHeadSha'),
+                                             NULLIF(json_extract(h.payload_json, '$.head_sha'), ''))
+                   AND p.kind = 'review'
+                   AND COALESCE(json_extract(p.payload_json, '$.admittedAttemptId'),
+                                json_extract(p.payload_json, '$.attemptId')) <> h.attempt_id))
         WHERE h.settled_ms IS NULL AND h.settlement_dead_letter IS NULL
-          AND h.foreign_publication_id IS NOT NULL
-          AND EXISTS (SELECT 1 FROM review_publications p
-                       WHERE p.id = h.foreign_publication_id AND p.phase = 'applied')
+          AND NOT EXISTS (SELECT 1 FROM review_publications own
+                           WHERE COALESCE(json_extract(own.payload_json, '$.admittedAttemptId'),
+                                          json_extract(own.payload_json, '$.attemptId')) = h.attempt_id)
         ORDER BY h.created_ms, h.delivery_key
         LIMIT ?`,
     )
     .bind(limit)
-    .all<HandoffRow>();
-  return rows.results.map(toHandoff);
+    .all<HandoffRow & { applied_publication_id: string }>();
+  return rows.results.map((row) => ({ ...toHandoff(row), appliedPublicationId: row.applied_publication_id }));
 }
 
 /** Completed settlements whose teardown/admission release is still owed. */
@@ -1537,9 +1555,25 @@ export async function settleForeignPublicationLoser(
     .prepare(
       `UPDATE review_attempt_handoffs
           SET settled_effects = '["skip"]', settled_ms = ?, cleanup_due_ms = ?, updated_ms = ?
-        WHERE attempt_id = ? AND delivery_key = ? AND foreign_publication_id = ?
-          AND settled_ms IS NULL AND settlement_dead_letter IS NULL
-          AND EXISTS (SELECT 1 FROM review_publications WHERE id = ? AND phase = 'applied')`,
+        WHERE attempt_id = ? AND delivery_key = ? AND settled_ms IS NULL AND settlement_dead_letter IS NULL
+          AND (foreign_publication_id = ?
+               OR (foreign_publication_id IS NULL AND EXISTS (
+                     SELECT 1 FROM review_publications p
+                      WHERE p.id = ? AND p.phase = 'applied'
+                        AND p.app_id = json_extract(review_attempt_handoffs.payload_json, '$.botRef.appId')
+                        AND p.installation_id = json_extract(review_attempt_handoffs.payload_json, '$.installation_id')
+                        AND p.owner = json_extract(review_attempt_handoffs.payload_json, '$.owner')
+                        AND p.repo = json_extract(review_attempt_handoffs.payload_json, '$.repo')
+                        AND p.pr_number = json_extract(review_attempt_handoffs.payload_json, '$.pr_number')
+                        AND p.head_sha = COALESCE(json_extract(review_attempt_handoffs.payload_json, '$.reviewedHeadSha'),
+                                                  NULLIF(json_extract(review_attempt_handoffs.payload_json, '$.head_sha'), ''))
+                        AND p.kind = 'review'
+                        AND COALESCE(json_extract(p.payload_json, '$.admittedAttemptId'),
+                                     json_extract(p.payload_json, '$.attemptId')) <> review_attempt_handoffs.attempt_id
+                   )))
+          AND NOT EXISTS (SELECT 1 FROM review_publications own
+                           WHERE COALESCE(json_extract(own.payload_json, '$.admittedAttemptId'),
+                                          json_extract(own.payload_json, '$.attemptId')) = review_attempt_handoffs.attempt_id)`,
     )
     .bind(input.nowMs, input.nowMs, input.nowMs, input.attemptId, input.deliveryKey, input.publicationId, input.publicationId)
     .run();
@@ -2763,7 +2797,7 @@ function foreignJournalBlocksSql(alias: string, headSql: string): string {
        AND unknown_fp.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
        AND unknown_fp.head_sha = ${headSql}
        AND unknown_fp.kind IN ('review', 'degraded')
-       AND unknown_fp.phase NOT IN ('failed', 'superseded')
+       AND unknown_fp.phase NOT IN ('failed', 'superseded', 'applied')
        AND COALESCE(json_extract(unknown_fp.payload_json, '$.admittedAttemptId'),
                     json_extract(unknown_fp.payload_json, '$.attemptId')) <> ${alias}.attempt_id
   )`;
