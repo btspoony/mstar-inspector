@@ -1412,11 +1412,16 @@ function hasNoSnapshotSql(alias: string): string {
  * a sub-record id cannot reopen adoption.
  */
 function genericSnapshotSql(alias: string): string {
+  // A pending refusal belongs to its own settlement, never to adoption. Other
+  // snapshot rows qualify only when their OWN attempt-keyed settlement record
+  // exists; a foreign/sub-record failure must never reopen adoption.
   return `(${hasNoSnapshotSql(alias)}
-    OR NOT (${adoptionOwnedSql(alias)})
     OR ${expiryRecoverableSql(alias)}
     OR (${alias}.workflow_input_json IS NOT NULL
-        AND EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = ${alias}.attempt_id)))`;
+        AND EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = ${alias}.attempt_id))
+    OR (${alias}.workflow_input_json IS NOT NULL
+        AND EXISTS (SELECT 1 FROM review_failures sf
+                     WHERE sf.id = ${alias}.attempt_id AND sf.track_id = ${alias}.attempt_id)))`;
 }
 
 /**
@@ -1434,6 +1439,9 @@ function expiryRecoverableSql(alias: string): string {
                  WHERE ef.id = ${alias}.attempt_id
                    AND ef.track_id = ${alias}.attempt_id
                    AND ef.error_code = 'review.publish.deadline_spent')
+    AND NOT EXISTS (SELECT 1 FROM review_failures other_f
+                     WHERE other_f.track_id = ${alias}.attempt_id
+                       AND other_f.id <> ${alias}.attempt_id)
     AND NOT EXISTS (SELECT 1 FROM review_publications ep
                      WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
                                     json_extract(ep.payload_json, '$.attemptId')) = ${alias}.attempt_id)
@@ -2587,8 +2595,8 @@ function adoptionJournalBlockedSql(alias: string): string {
          json_extract(p.payload_json, '$.admittedAttemptId'),
          json_extract(p.payload_json, '$.attemptId')
        ) = ${alias}.attempt_id
-       AND p.phase IN ('sending', 'unknown', 'confirmed', 'applied')
-  )`;
+       AND p.phase IN ('sending', 'unknown', 'confirmed', 'applied', 'failed')
+    )`;
 }
 
 /**

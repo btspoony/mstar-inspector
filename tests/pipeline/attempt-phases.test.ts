@@ -4031,7 +4031,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       checks: NonNullable<ProcessDeps["checks"]>;
     };
 
-    function checkRecorder(): AdoptionRecorder {
+    function checkRecorder(db?: TestD1): AdoptionRecorder {
       const terminalized: Conclusion[] = [];
       const refused: Conclusion[] = [];
       let handle: CheckHandle = HANDLE;
@@ -4046,10 +4046,20 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
           // A real Check row is terminal after its first conclusion: a repeat is refused there.
           terminalize: async (input: Conclusion) => {
-            (terminalized.length === 0 ? terminalized : refused).push({
+            const accepted = terminalized.length === 0;
+            (accepted ? terminalized : refused).push({
               publicationId: input.publicationId,
               outcome: input.outcome,
             });
+            if (accepted && db !== undefined) {
+              db.raw
+                .prepare(
+                  `UPDATE review_checks
+                      SET terminal_ms = COALESCE(terminal_ms, ?), recovery_state = 'done'
+                    WHERE attempt_key = ? AND generation = ? AND terminal_ms IS NULL`,
+                )
+                .run(Date.now(), handle.attemptId === "" ? null : handle.attemptId, 1);
+            }
           },
         },
       };

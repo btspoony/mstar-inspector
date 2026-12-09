@@ -2596,7 +2596,7 @@ export type PublishDischarge =
   | { discharged: true }
   | {
       discharged: false;
-      owner: "publication-recovery" | "check-reconciler";
+      owner: "publication-recovery" | "check-reconciler" | "adoption-lane" | "incomplete-settlement";
       reason: "not-dispatchable" | "recovery-held" | "proof-owed" | "apply-owed" | "check-owed";
     };
 
@@ -2819,7 +2819,10 @@ export type ReviewOutcome = { state: "persisted"; persistedAtMs: number } | Phas
  */
 export type CollectedAttempt = { publicationId: string };
 
-export type CollectStep = { kind: "collected"; collected: CollectedAttempt } | SettledAttempt | PhaseFailureStep;
+export type CollectStep =
+  | { kind: "collected"; collected: CollectedAttempt }
+  | { kind: "settled"; outcome: ProcessOutcome; discharge?: PublishDischarge }
+  | PhaseFailureStep;
 
 /** What `cleanup` concluded about the container, from durable facts only. */
 export type CleanupOutcome = { retention: "no-paid-work" | "retained" | "unknown" };
@@ -5984,8 +5987,13 @@ async function collectPhase(
       "not_staged",
       `nothing was staged: ${journal !== null ? "a journal owns this scope/head" : `the ${owner} owns the row`}`,
     );
-    // Owning work remains: that owner finishes it.
-    return { kind: "settled", outcome: { kind: "unknown" } };
+    // Owning work remains: that owner finishes it. Carry the disposition so the
+    // adoption boundary cannot mistake a handoff for a discharged collection.
+    return {
+      kind: "settled",
+      outcome: { kind: "unknown" },
+      discharge: { discharged: false, owner, reason: "recovery-held" },
+    };
   }
   if (staged.id !== publicationId) {
     deps.log.warn(
@@ -6008,7 +6016,11 @@ async function collectPhase(
         fields,
         `the conflicting journal belongs to this attempt — handing it to publication recovery instead of concluding a failure`,
       );
-      return { kind: "settled", outcome: { kind: "unknown" } };
+      return {
+        kind: "settled",
+        outcome: { kind: "unknown" },
+        discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
+      };
     }
     await check?.terminalize(null, "pre-publication-failure");
     return { kind: "settled", outcome: { kind: "ok" } };
@@ -6114,8 +6126,8 @@ async function publishPhase(
 ): Promise<PublishResult> {
   const { payload, attemptId, level } = ref;
   const owed = (
-    owner: "publication-recovery" | "check-reconciler",
-    reason: "not-dispatchable" | "recovery-held" | "proof-owed" | "apply-owed" | "check-owed",
+    owner: Extract<PublishDischarge, { discharged: false }>["owner"],
+    reason: Extract<PublishDischarge, { discharged: false }>["reason"],
   ): PublishResult => ({ outcome: { kind: "ok" }, discharge: { discharged: false, owner, reason } });
   const discharged = (): PublishResult => ({ outcome: { kind: "ok" }, discharge: { discharged: true } });
   const commenter = requireCommenter(deps, payload);
@@ -6215,42 +6227,15 @@ async function publishPhase(
         deps.log.warn(fields, `failed-phase mark could not be persisted: ${detail}`);
         emitStoreFault(deps, attemptId, "publication_journal", "write", detail);
       }
-      if (publicationClosed) {
-        // The journal is terminal, so the conclusion carries its identity.
-        await check?.terminalize(stagedId, "pre-publication-failure");
-      }
-      deps.log.warn(fields, `prepared review definitively rejected before send — recorded failed: ${err.message}`);
-      emitPublicationRecorded(deps, attemptId, "overall", "rejected", err.message);
-      await settleAttemptPublication(
+      const discharge = await finalizeRejectedPublication(
         deps,
-        attemptId,
-        fields,
-        publicationClosed ? ["publication"] : [],
+        ref,
+        check,
+        checkAttemptId,
+        stagedId,
+        publicationClosed,
       );
-      // A conclusion needs the DURABLE terminal journal: a refused mark, or a
-      // row that does not read back as `failed`, leaves the publication (and any
-      // attached Check) lane owning the row.
-      let journalFailed = false;
-      try {
-        const marked = await readPublication(deps.env.DB, stagedId);
-        journalFailed = marked?.phase === "failed";
-      } catch {
-        journalFailed = false;
-      }
-      if (!publicationClosed || !journalFailed) return owed("publication-recovery", "recovery-held");
-      // Durable facts, not the local mark: the handoff must read settled (or the
-      // required effects be complete) before this is a conclusion.
-      const settled = await readHandoffSettledMs(deps.env.DB, attemptId);
-      if (settled === null) return owed("publication-recovery", "recovery-held");
-      // The journal is terminal, but the Check may still own the conclusion.
-      if (checkAttemptId !== undefined) {
-        const open = await deps.env.DB
-          .prepare(`SELECT 1 AS present FROM review_checks WHERE id = ? AND terminal_ms IS NULL`)
-          .bind(checkAttemptId)
-          .first<{ present: number }>();
-        if (open !== null) return owed("check-reconciler", "check-owed");
-      }
-      return discharged();
+      return discharge.discharged ? discharged() : owed(discharge.owner, discharge.reason);
     }
     await recordPublicationDispatch(deps.env.DB, stagedId, lease, dispatchFactOfSendFailure(err));
     throw err;
@@ -7069,7 +7054,12 @@ async function adoptPersistedResult(
     return await unresolved(err, "collected", { discharged: true }, true);
   }
   if (step.kind === "settled") {
-    return { outcome: step.outcome, failure: null, discharge: { discharged: true }, retryable: false };
+    return {
+      outcome: step.outcome,
+      failure: null,
+      discharge: step.discharge ?? { discharged: true },
+      retryable: false,
+    };
   }
   if ("failure" in step) {
     return { outcome: null, failure: step.failure, discharge: { discharged: true }, retryable: false };

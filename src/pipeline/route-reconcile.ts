@@ -889,10 +889,12 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
           adoptPersisted: false,
           expiry: { expectedNextAttemptMs: claimToken },
         });
-        // Cleanup is the OWNER's: it runs only when this pass's guarded batch
-        // proved the terminal failure. A lost guard leaves the row to whoever
-        // owns it now.
-        if (expired.failureRowInserted === true) await cleanupAttempt(deps, ref);
+        // The insert receipt proves only the failure row. Cleanup belongs to the
+        // final settlement: a deferred Check/claim keeps the attempt open.
+        const expiredHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+        if (expired.failureRowInserted === true && expired.outcome.kind === "ok" && expiredHandoff?.settledMs != null) {
+          await cleanupAttempt(deps, ref);
+        }
         // Only THIS pass's own insert is a receipt: a pre-existing row or an
         // ON CONFLICT no-op proves nothing.
         emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
@@ -914,8 +916,8 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         landed: published && conclusion.outcome.kind !== "unknown" ? ["publication"] : [],
         reason: published ? "publication-confirmed" : conclusion.discharge.discharged ? "nothing-staged" : conclusion.discharge.reason,
       });
-      if (conclusion.outcome.kind === "unknown") {
-        // Still adoptable: keep it owed, under its own due time.
+      if (conclusion.outcome.kind === "unknown" || !conclusion.discharge.discharged) {
+        // Still adoptable or owed: keep it under its own due time.
         await advanceAdoption(env.DB, {
           attemptId: handoff.attemptId,
           dueMs: nowMs + ADOPTION_RETRY_MS,
@@ -924,6 +926,8 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         });
         continue;
       }
+      const adoptedHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+      if (adoptedHandoff?.settledMs == null) continue;
       await cleanupAttempt(deps, ref);
     } catch {
       // A transient fault is never a terminal decision: the result stays
