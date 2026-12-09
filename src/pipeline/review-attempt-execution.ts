@@ -5598,7 +5598,7 @@ async function collectPhase(
             ? "recheck round accounted — no input sent: lifecycle context capture failed, so no recheck could run"
             : "recheck round accounted — no input sent: no selected row was both catalog-provable and within the §7.3 size budget",
       );
-    const accountDurably = async (): Promise<void> => {
+    const accountDurably = async (clearAfterSettlement: boolean): Promise<void> => {
       await recordRecheckDuty(
         deps.env.DB,
         { attemptId, headSha, failureError: shipped ? recheckDetail : null, outcome: recheckOutcome },
@@ -5624,12 +5624,14 @@ async function collectPhase(
         emitAttribution();
         await recordRecheckAttribution(deps.env.DB, attemptId, Date.now());
       }
-      await clearRecheckDuty(deps.env.DB, attemptId);
-      if (required) await clearRefusalPending(deps.env.DB, attemptId);
+      if (clearAfterSettlement) {
+        await clearRecheckDuty(deps.env.DB, attemptId);
+        if (required) await clearRefusalPending(deps.env.DB, attemptId);
+      }
     };
     if (!required) {
       try {
-        await accountDurably();
+        await accountDurably(false);
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(fields, `recheck round accounting failed (continuing to publish): ${detail}`);
@@ -5637,7 +5639,7 @@ async function collectPhase(
       }
       return reconciled;
     }
-    await accountDurably();
+    await accountDurably(false);
     return reconciled;
   };
 
@@ -5817,6 +5819,10 @@ async function collectPhase(
   const reconciled = await accountRecheckRound(output.findings, publishRefusal !== null);
   if (publishRefusal !== null) {
     const outcome = await settleGateRefusal(deps, ref, prepared, publishRefusal);
+    if (outcome === "settled") {
+      await clearRecheckDuty(deps.env.DB, ref.attemptId);
+      await clearRefusalPending(deps.env.DB, ref.attemptId);
+    }
     return { kind: "settled", outcome: { kind: outcome === "unknown" ? "unknown" : "ok" } };
   }
   const contextCoverage: Coverage = staleContext
