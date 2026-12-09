@@ -819,15 +819,19 @@ describe("the installed chain's write path", () => {
     usableBots?: Array<{ id: string; name: string; provider: string }>;
     usableBotsStatus?: "loading" | "ok" | "error";
     onRetryUsableBots?: () => void;
+    pendingPatches?: boolean;
   }) {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws/apps/app-1");
     const sent: Sent[] = [];
+    const patchGate = Promise.withResolvers<Response>();
     globalThis.fetch = (async (target: RequestInfo | URL, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
       sent.push({
         url: String(target),
-        method: init?.method ?? "GET",
+        method,
         body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
       });
+      if (method === "PATCH" && input.pendingPatches) return patchGate.promise;
       return new Response(JSON.stringify({ chain: [] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -906,6 +910,25 @@ describe("the installed chain's write path", () => {
       openAdd,
       search,
       press,
+      activeElement: () => win.document.activeElement as unknown as HTMLElement | null,
+      // Radix restores focus in a macrotask after the focus scope unmounts.
+      async tick() {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 0);
+        await act(async () => {
+          await promise;
+        });
+      },
+      async resolvePatch() {
+        patchGate.resolve(
+          new Response(JSON.stringify({ chain: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await act(async () => {});
+        await act(async () => {});
+      },
       reloads: () => reloads,
       text: () => container.textContent ?? "",
       async close() {
@@ -985,6 +1008,96 @@ describe("the installed chain's write path", () => {
     expect(surface.dialog()?.querySelector('[data-slot="bot-combobox-popover"]')).toBeNull();
     await surface.press("Escape", surface.dialog());
     expect(surface.dialog()).toBeNull();
+    await surface.close();
+  });
+
+  test("a query that hides the selected bot clears the selection and cannot submit it", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      usableBots: [
+        { id: "bot-c", name: "Gamma", provider: "Acme" },
+        { id: "bot-d", name: "Delta", provider: "Official" },
+      ],
+    });
+    await surface.openAdd();
+    await surface.click(surface.option("bot-c"));
+    const addButton = () => surface.buttonByText(t("en", "appDetail.installed.confirmAdd"));
+    expect(addButton()?.hasAttribute("disabled")).toBe(false);
+
+    await surface.search("delta");
+    expect(surface.option("bot-c")).toBeNull();
+    expect(addButton()?.hasAttribute("disabled")).toBe(true);
+    await surface.click(addButton());
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+
+    await surface.search("zzz");
+    expect(addButton()?.hasAttribute("disabled")).toBe(true);
+    await surface.search("");
+    expect(surface.option("bot-c")?.getAttribute("aria-selected")).toBe("false");
+    expect(addButton()?.hasAttribute("disabled")).toBe(true);
+    await surface.close();
+  });
+
+  test("a pending chain write disables the add and remove entries; no second PATCH starts", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      pendingPatches: true,
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
+    await surface.openAdd();
+    await surface.click(surface.option("bot-c"));
+    await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));
+    expect(surface.dialog()).toBeNull();
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
+
+    const addControl = surface.container.querySelector(
+      '[data-slot="app-chain-add"]',
+    ) as unknown as HTMLButtonElement;
+    const remove = surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
+    expect(addControl.disabled).toBe(true);
+    expect(remove.disabled).toBe(true);
+    await surface.click(addControl);
+    expect(surface.dialog()).toBeNull();
+    await surface.click(remove);
+    expect(surface.dialog()).toBeNull();
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
+
+    await surface.resolvePatch();
+    expect(addControl.disabled).toBe(false);
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
+    await surface.close();
+  });
+
+  test("closing the add and removal dialogs restores focus to a stable control", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
+    const addControl = surface.container.querySelector(
+      '[data-slot="app-chain-add"]',
+    ) as unknown as HTMLElement | null;
+    const title = surface.container.querySelector(
+      '[data-slot="installed-chain"] h2',
+    ) as unknown as HTMLElement | null;
+
+    await surface.openAdd();
+    await surface.press("Escape", surface.dialog());
+    await surface.press("Escape", surface.dialog());
+    await surface.tick();
+    expect(surface.dialog()).toBeNull();
+    expect(surface.activeElement()).toBe(addControl);
+
+    const remove = () => surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
+    await surface.click(remove());
+    await surface.click(surface.buttonByText(t("en", "common.cancel")));
+    await surface.tick();
+    expect(surface.activeElement()).toBe(title);
+
+    await surface.click(remove());
+    await surface.click(surface.buttonByText(t("en", "appDetail.installed.removeConfirm")));
+    await surface.tick();
+    expect(surface.dialog()).toBeNull();
+    expect(surface.activeElement()).toBe(title);
     await surface.close();
   });
 

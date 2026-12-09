@@ -369,6 +369,8 @@ export function InstalledChainSection({
   const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, chain, onReordered);
   const [addOpen, setAddOpen] = useState(false);
   const [removalId, setRemovalId] = useState<string | null>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
+  const sectionTitleRef = useRef<HTMLHeadingElement>(null);
   const mountedIds = new Set(chain.map((row) => row.bot_id));
   const removal = removalId === null ? null : (chain.find((row) => row.bot_id === removalId) ?? null);
   const rowGrid = canEditChain
@@ -381,7 +383,11 @@ export function InstalledChainSection({
     >
       <div className="relative flex flex-wrap items-start justify-between gap-x-3.5 gap-y-2">
         <div className="flex flex-col gap-1">
-          <h2 className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)">
+          <h2
+            ref={sectionTitleRef}
+            tabIndex={-1}
+            className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary) focus:outline-none"
+          >
             {t(locale, "appDetail.installed.chainTitle")}
           </h2>
           <p className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
@@ -390,7 +396,16 @@ export function InstalledChainSection({
         </div>
         {canEditChain ? (
           <div className="ml-auto flex justify-end">
-            <Button data-slot="app-chain-add" type="button" onClick={() => setAddOpen(true)}>
+            <Button
+              ref={addButtonRef}
+              data-slot="app-chain-add"
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (busy) return;
+                setAddOpen(true);
+              }}
+            >
               {t(locale, "appDetail.installed.addBot")}
             </Button>
           </div>
@@ -475,7 +490,10 @@ export function InstalledChainSection({
                             size="sm"
                             disabled={busy}
                             aria-label={t(locale, "apps.chain.removeBot", { bot: row.name })}
-                            onClick={() => setRemovalId(row.bot_id)}
+                            onClick={() => {
+                              if (busy) return;
+                              setRemovalId(row.bot_id);
+                            }}
                           >
                             ✕
                           </Button>
@@ -520,6 +538,8 @@ export function InstalledChainSection({
             bots={usableBots}
             mountedIds={mountedIds}
             status={usableBotsStatus}
+            busy={busy}
+            returnFocusRef={addButtonRef}
             onRetry={onRetryUsableBots}
             onAdd={add}
           />
@@ -529,7 +549,14 @@ export function InstalledChainSection({
               if (!open) setRemovalId(null);
             }}
           >
-            <DialogContent>
+            <DialogContent
+              onCloseAutoFocus={(event) => {
+                event.preventDefault();
+                // The confirmed row may be gone and a pending PATCH disables
+                // the add button; the section title is the stable target.
+                sectionTitleRef.current?.focus();
+              }}
+            >
               {removal === null ? null : (
                 <>
                   <DialogHeader>
@@ -554,6 +581,7 @@ export function InstalledChainSection({
                       variant="destructive"
                       disabled={busy}
                       onClick={() => {
+                        if (busy) return;
                         const botId = removal.bot_id;
                         setRemovalId(null);
                         remove(botId);
@@ -583,6 +611,8 @@ function AddBotDialog({
   bots,
   mountedIds,
   status,
+  busy,
+  returnFocusRef,
   onRetry,
   onAdd,
 }: {
@@ -592,6 +622,8 @@ function AddBotDialog({
   bots: readonly UsableBotOption[];
   mountedIds: ReadonlySet<string>;
   status: UsableBotsStatus;
+  busy: boolean;
+  returnFocusRef: { current: HTMLButtonElement | null };
   onRetry?: () => void;
   onAdd: (botId: string) => void;
 }) {
@@ -636,6 +668,13 @@ function AddBotDialog({
   const enabled = matches.filter((bot) => !mountedIds.has(bot.id));
   const activeBotId = activeIndex >= 0 ? enabled[activeIndex]?.id : undefined;
   const mountedCount = bots.filter((bot) => mountedIds.has(bot.id)).length;
+  const selectedBot = selectedId === null ? undefined : enabled.find((bot) => bot.id === selectedId);
+
+  // A query that hides the selected bot drops the selection: Add can never
+  // submit a row the user cannot see.
+  useEffect(() => {
+    if (selectedId !== null && !matches.some((bot) => bot.id === selectedId)) setSelectedId(null);
+  }, [matches, selectedId]);
 
   useEffect(() => {
     if (!listOpen || activeBotId === undefined) return;
@@ -661,6 +700,10 @@ function AddBotDialog({
           event.preventDefault();
           setListOpen(false);
           setActiveIndex(-1);
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          returnFocusRef.current?.focus();
         }}
       >
         <DialogHeader>
@@ -715,6 +758,7 @@ function AddBotDialog({
                   setListOpen(true);
                   return;
                 }
+                if (busy) return;
                 const bot = enabled[activeIndex];
                 if (bot === undefined) return;
                 event.preventDefault();
@@ -801,8 +845,8 @@ function AddBotDialog({
                         data-bot-id={bot.id}
                         data-mounted={String(mounted)}
                         aria-selected={selected}
-                        aria-disabled={mounted || undefined}
-                        disabled={mounted}
+                        aria-disabled={mounted || busy || undefined}
+                        disabled={mounted || busy}
                         className={`flex w-full items-center justify-between gap-2 rounded-sm border px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60 ${
                           selected
                             ? "border-(--tone-accent-border) bg-(--tone-accent-bg)"
@@ -811,7 +855,7 @@ function AddBotDialog({
                               : "border-(--border-default) bg-(--surface-card) hover:border-(--border-strong) hover:bg-(--surface-inset)"
                         }`}
                         onClick={() => {
-                          if (mounted) return;
+                          if (mounted || busy) return;
                           setSelectedId(bot.id);
                           setActiveIndex(-1);
                         }}
@@ -857,10 +901,10 @@ function AddBotDialog({
           </DialogClose>
           <Button
             size="sm"
-            disabled={selectedId === null || status !== "ok"}
+            disabled={selectedBot === undefined || status !== "ok" || busy}
             onClick={() => {
-              if (selectedId === null) return;
-              onAdd(selectedId);
+              if (selectedBot === undefined || busy) return;
+              onAdd(selectedBot.id);
               onOpenChange(false);
             }}
           >
