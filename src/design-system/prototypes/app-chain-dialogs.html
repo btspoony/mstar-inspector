@@ -7,7 +7,8 @@
 <!--
   App bot-chain UX prototype — header action + two centered dialogs.
 
-  Status: proposal. A static, offline reference page — not built, not shipped.
+  Status: approved reference. Implemented by the installed App chain; the
+  feature spec remains the behavioral contract.
 
   UX SOURCES (no new interaction language is introduced):
     1. Page shell, page header, metric band, chain table, StatusBadge and row
@@ -1360,7 +1361,9 @@
       if (event.key === "ArrowDown") {
         state.activeIndex = (state.activeIndex + 1) % enabled.length;
       } else {
-        state.activeIndex = (state.activeIndex - 1 + enabled.length) % enabled.length;
+        state.activeIndex = state.activeIndex < 0
+          ? enabled.length - 1
+          : (state.activeIndex - 1 + enabled.length) % enabled.length;
       }
       renderBots();
       scrollActiveIntoView();
