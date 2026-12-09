@@ -91,6 +91,7 @@ const {
   reviewAttempt,
   settleAttemptFailure,
   settleAttemptFailureResult,
+  decodeWorkflowInput,
   encodeWorkflowInput,
   settleSkippedRow,
   transientFactsOf,
@@ -4768,8 +4769,13 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // The INSERT is the receipt this pass owns. The mark is guarded by the
       // same predicate but its own completeness set may still owe a claim
       // stamp, so it is best-effort exactly like the live settlement's.
-      expect(landed.inserted).toBe(true);
+      expect(landed).toEqual({ inserted: true, marked: true });
       expect(failureRows(db)).toHaveLength(1);
+      const marked = db.raw
+        .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+      expect(marked.settled_ms).toEqual(expect.any(Number));
+      expect(marked.settled_effects).toContain("failure-row");
       // (d) A SECOND pass over the same row is no receipt: the row already exists.
       expect(
         (
@@ -4896,6 +4902,95 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // The frozen clock is untouched: expiry never extends the attempt.
       expect(row.deadline_ms).toBeLessThan(Date.now());
       expect(row.adoption_next_attempt_ms).not.toBeNull();
+    });
+
+    test("an issue_comment delivery pays once and stores the snapshot against the reviewed head", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "issue_comment",
+        action: "created",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      // The delivery carries NO head: the checkout resolves it.
+      const payload = makePayload({ head_sha: null, triggered_by: "issue_comment", action: "created" });
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const runs = paidRuns();
+      const store = new Map<string, unknown>();
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          if (store.has(name)) return store.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
+          store.set(name, output);
+          return output;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      // Paid exactly once, and the snapshot was accepted against the head the
+      // attempt actually reviewed.
+      expect(paidRuns()).toBe(runs + 1);
+      const row = db.raw
+        .prepare("SELECT workflow_input_json, reviewedHeadSha FROM (SELECT workflow_input_json, json_extract(payload_json, '$.reviewedHeadSha') AS reviewedHeadSha FROM review_attempt_handoffs WHERE attempt_id = ?)")
+        .get(ATTEMPT_ID) as { workflow_input_json: string | null; reviewedHeadSha: string | null };
+      expect(row.reviewedHeadSha).toBe(SHA);
+      expect(row.workflow_input_json).not.toBeNull();
+    });
+
+    test("a snapshot whose head disagrees with the reviewed head is refused", async () => {
+      const recorder = checkRecorder();
+      const { ref, prepared } = await persistedAttempt(recorder);
+      // The headless delivery's snapshot must itself carry a null payload head:
+      // the reviewed head is the authority, never an inferred one.
+      const payload = { ...ref.payload, head_sha: null };
+      const json = encodeWorkflowInput({ ...ref, payload }, prepared);
+      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      // The reviewed head is the only authority a headless delivery has.
+      expect(
+        decodeWorkflowInput(json, {
+          attemptId: ref.attemptId,
+          payload,
+          deadlineMs: ref.deadlineMs,
+          reviewedHeadSha: prepared.headSha,
+        }),
+      ).not.toBeNull();
+      expect(
+        decodeWorkflowInput(json, {
+          attemptId: ref.attemptId,
+          payload,
+          deadlineMs: ref.deadlineMs,
+          reviewedHeadSha: "ffffffffffffffffffffffffffffffffffffffff",
+        }),
+      ).toBeNull();
+      // A headless delivery with NO recorded reviewed head is unverifiable.
+      expect(
+        decodeWorkflowInput(json, {
+          attemptId: ref.attemptId,
+          payload,
+          deadlineMs: ref.deadlineMs,
+          reviewedHeadSha: null,
+        }),
+      ).toBeNull();
     });
 
     test("the paid step writes the adoption input BEFORE it pays", async () => {

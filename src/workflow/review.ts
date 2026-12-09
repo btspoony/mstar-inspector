@@ -422,7 +422,11 @@ function recordThrownFailure(
   transient: TransientFacts | undefined,
   err: unknown,
   prepared: PreparedAttempt | null,
+  /** Exact-then-shape on COMPLETE text, or null when no usable set exists. */
+  sanitize?: (text: string) => string | null,
 ): RecordedThrown {
+  const clean = (text: string): string =>
+    sanitize === undefined ? text : (sanitize(text) ?? "withheld: no usable sealed credential set");
   const effective = err instanceof PhaseTransientError ? err.cause : err;
   const failure = phaseFailureRecord(
     {
@@ -444,18 +448,18 @@ function recordThrownFailure(
       ? null
       : {
           ...failure,
-          message: boundRecordedText(failure.message),
-          ...(failure.cause === undefined ? {} : { cause: boundRecordedText(failure.cause) }),
-          ...(failure.lastStage === undefined ? {} : { lastStage: boundRecordedText(failure.lastStage) }),
-          ...(failure.errorClass === undefined ? {} : { errorClass: boundRecordedText(failure.errorClass) }),
+          message: boundRecordedText(clean(failure.message)),
+          ...(failure.cause === undefined ? {} : { cause: boundRecordedText(clean(failure.cause)) }),
+          ...(failure.lastStage === undefined ? {} : { lastStage: boundRecordedText(clean(failure.lastStage)) }),
+          ...(failure.errorClass === undefined ? {} : { errorClass: boundRecordedText(clean(failure.errorClass)) }),
         };
   const boundedTransient =
     transient === undefined
       ? undefined
       : {
           ...transient,
-          ...(transient.lastStage === undefined ? {} : { lastStage: boundRecordedText(transient.lastStage) }),
-          ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(transient.errorClass) }),
+          ...(transient.lastStage === undefined ? {} : { lastStage: boundRecordedText(clean(transient.lastStage)) }),
+          ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(clean(transient.errorClass)) }),
         };
   const cause = errorCauseText(effective);
   // An unclassified throw keeps no PhaseFailure, so its process evidence must
@@ -471,6 +475,15 @@ function recordThrownFailure(
       ...evidence,
     },
   };
+}
+
+/** A bounded exact-then-shape sanitizer for recorded step failures. */
+async function stepSanitizer(
+  deps: ProcessDeps,
+  attemptId: string,
+): Promise<(text: string) => string | null> {
+  const read = await boundedBestEffort(diagnosticSanitizer(deps, attemptId), SECRETS_READ_BUDGET_MS);
+  return read === null ? (): null => null : read.value;
 }
 
 /** Rebuild the live error, including the recorded cause, so ordinary settlement
@@ -925,15 +938,22 @@ async function tracedStep<T>(
   let stepSecrets: readonly string[] | null = null;
   let secretsState: "unknown" | "ready" | "unavailable" = "unknown";
   let secretsRead = false;
-  const loadSecrets = async (): Promise<void> => {
-    if (secretsRead) return;
+  const loadSecrets = async (force = false): Promise<void> => {
+    if (secretsRead && !force) return;
     secretsRead = true;
     try {
       // Bounded: a slow key/D1 read must never delay the paid callback or a
       // fixed-fact event. A timeout is the same "cannot be opened" answer.
       const read = await boundedBestEffort(sealedSecretValues(deps, ref.attemptId), SECRETS_READ_BUDGET_MS);
-      stepSecrets = read === null ? null : read.value;
-      secretsState = stepSecrets === null ? "unavailable" : "ready";
+      if (read === null) {
+        stepSecrets = null;
+        secretsState = "unavailable";
+        return;
+      }
+      stepSecrets = read.value ?? null;
+      // An EMPTY set before the callback ran is not authoritative: the callback
+      // may create the seal, so the failure path reloads it.
+      secretsState = stepSecrets !== null && stepSecrets.length === 0 && !force ? "unknown" : "ready";
     } catch {
       stepSecrets = null;
       secretsState = "unavailable";
@@ -972,6 +992,9 @@ async function tracedStep<T>(
     await loadSecrets();
     try {
       const result = await callback(ctx);
+      // The callback may have created the seal (prepare does): reload before any
+      // post-callback diagnostic decides there is nothing to redact against.
+      if (secretsState !== "ready") await loadSecrets(true);
       // The platform may already have failed this attempt (a timed-out
       // callback that settles late): it owns the single terminal fact.
       if (platformFailed.has(attempt)) return result;
@@ -987,6 +1010,9 @@ async function tracedStep<T>(
       terminal.add(attempt);
       return result;
     } catch (err) {
+      // The callback may have created the seal after the pre-callback lookup:
+      // never let a stale empty set stand in for a post-callback failure.
+      if (secretsState !== "ready") await loadSecrets(true);
       if (!platformFailed.has(attempt)) {
         submitFailed(attempt, err);
         terminal.add(attempt);
@@ -1064,7 +1090,18 @@ async function persistAdoptionInput(
   if (json === null) {
     throw new Error("the adoption input exceeds its documented bound — refusing the paid step");
   }
-  if (decodeWorkflowInput(json, { attemptId: ref.attemptId, payload: ref.payload, deadlineMs: ref.deadlineMs }) === null) {
+  // An `issue_comment` delivery carries no payload head: the reviewed head the
+  // prepare phase already recorded on the handoff is the authority the round-trip
+  // check must use. It is never inferred from the snapshot.
+  const handoff = await readAttemptHandoff(deps.env.DB, deliveryKeyOf(ref.payload));
+  if (
+    decodeWorkflowInput(json, {
+      attemptId: ref.attemptId,
+      payload: ref.payload,
+      deadlineMs: ref.deadlineMs,
+      reviewedHeadSha: handoff?.reviewedHeadSha ?? null,
+    }) === null
+  ) {
     throw new Error("the adoption input did not round-trip — refusing the paid step");
   }
   const nowMs = Date.now();
@@ -1186,7 +1223,14 @@ export async function runReviewAttemptWorkflow(
           return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
         } catch (err) {
           const batches = drainSandboxDiagnostics(ref.attemptId);
-          const recorded = recordThrownFailure(ref, "prepare", transientFactsOf(err), err, null);
+          const recorded = recordThrownFailure(
+            ref,
+            "prepare",
+            transientFactsOf(err),
+            err,
+            null,
+            await stepSanitizer(deps, ref.attemptId),
+          );
           if (recorded.failure === null) {
             // Transient/unclassified: the step MUST fail so the platform retries
             // it, and the ORIGINAL error (cause included) is what the retry sees.
@@ -1275,7 +1319,14 @@ export async function runReviewAttemptWorkflow(
         } catch (err) {
           // Review failures are not retried by policy: record them with the handoff.
           const transient = transientFactsOf(err);
-          const recorded = recordThrownFailure(ref, "review", transient, err, handoff);
+          const recorded = recordThrownFailure(
+            ref,
+            "review",
+            transient,
+            err,
+            handoff,
+            await stepSanitizer(deps, ref.attemptId),
+          );
           const bounded = boundPhaseStepResult<ReviewOutcome, PhaseStepResult<ReviewOutcome>>(
             drainSandboxDiagnostics(ref.attemptId),
             (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),

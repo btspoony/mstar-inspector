@@ -1838,7 +1838,7 @@ export async function deadLetterSettlement(
 function settlementStatement(
   db: D1Like,
   whereSql: string,
-  whereBinds: readonly string[],
+  whereBinds: readonly (string | number)[],
   landed: readonly SettlementEffect[],
   required: readonly SettlementEffect[],
   nowMs: number,
@@ -2757,15 +2757,19 @@ export async function landAdoptionExpiryFailure(
   });
   const mark = settlementStatement(
     db,
-    `attempt_id = ? AND ${adoptionExpiryGuardSql("review_attempt_handoffs", "?", "?")}`,
+    // The mark follows the INSERT in the same batch, so `changes() = 1` is that
+    // insert's own receipt: a zero-change/conflict insert can never mark.
+    `attempt_id = ? AND changes() = 1 AND ${adoptionExpiryGuardSql("review_attempt_handoffs", "?", "?")}`,
     [
       input.attemptId,
       input.attemptId,
-      String(input.expectedNextAttemptMs),
-      String(input.expectedNextAttemptMs),
+      input.expectedNextAttemptMs,
+      input.expectedNextAttemptMs,
     ],
     plan.landed,
-    plan.required,
+    // The expiry batch owns exactly this effect; a claim stamp is the generic
+    // lane's, so it is not part of this mark's completeness set.
+    ["failure-row"],
     input.nowMs,
   );
   const results = await db.batch([insert, mark]);

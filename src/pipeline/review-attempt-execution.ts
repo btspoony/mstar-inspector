@@ -5923,14 +5923,35 @@ async function collectPhase(
       fields,
       "the attempt's settlement already started — the collected result was not staged; the settlement lane owns the outcome",
     );
+    // Which refusal is it? (a) our own candidate id already exists, (b) a
+    // foreign immutable journal owns the scope/head, or (c) the adoption fence
+    // is somebody else's. Only (c) names that owner; (a)/(b) hand the journal to
+    // publication recovery. NONE of them concludes a Check here.
+    const journal = await findPublicationJournal(deps.env.DB, {
+      scope: lifecycleScope,
+      headSha,
+      phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
+    }).catch(() => null);
+    const fence = await deps.env.DB
+      .prepare(`SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?`)
+      .bind(attemptId)
+      .first<{ adoption_fence: string | null }>()
+      .catch(() => null);
+    const owner =
+      journal !== null
+        ? "publication-recovery"
+        : fence?.adoption_fence == null
+          ? "incomplete-settlement"
+          : "adoption-lane";
     emitPublicationRecorded(
       deps,
       attemptId,
       "overall",
       "not_staged",
-      "the attempt's settlement already started — the collected result was not staged",
+      `nothing was staged: ${journal !== null ? "a journal owns this scope/head" : `the ${owner} owns the row`}`,
     );
-    return { kind: "settled", outcome: { kind: "ok" } };
+    // Owning work remains: that owner finishes it.
+    return { kind: "settled", outcome: { kind: "unknown" } };
   }
   if (staged.id !== publicationId) {
     deps.log.warn(
@@ -6169,9 +6190,26 @@ async function publishPhase(
         fields,
         publicationClosed ? ["publication"] : [],
       );
-      // Only a landed terminal journal is a conclusion: a refused mark leaves
-      // the publication lane owning the row.
-      return publicationClosed ? discharged() : owed("publication-recovery", "recovery-held");
+      // A conclusion needs the DURABLE terminal journal: a refused mark, or a
+      // row that does not read back as `failed`, leaves the publication (and any
+      // attached Check) lane owning the row.
+      let journalFailed = false;
+      try {
+        const marked = await readPublication(deps.env.DB, stagedId);
+        journalFailed = marked?.phase === "failed";
+      } catch {
+        journalFailed = false;
+      }
+      if (!publicationClosed || !journalFailed) return owed("publication-recovery", "recovery-held");
+      // The journal is terminal, but the Check may still own the conclusion.
+      if (checkAttemptId !== undefined) {
+        const open = await deps.env.DB
+          .prepare(`SELECT 1 AS present FROM review_checks WHERE id = ? AND terminal_ms IS NULL`)
+          .bind(checkAttemptId)
+          .first<{ present: number }>();
+        if (open !== null) return owed("check-reconciler", "check-owed");
+      }
+      return discharged();
     }
     await recordPublicationDispatch(deps.env.DB, stagedId, lease, dispatchFactOfSendFailure(err));
     throw err;
@@ -6867,20 +6905,23 @@ async function adoptPersistedResult(
   const fields = attemptFields(ref.payload, ref.level, ref.attemptId, prepared.headSha);
   // Diagnostics are a durable surface too: exact secrets first, then shapes,
   // and NOTHING derived from the failure when the sealed set cannot be opened.
-  // Lazily, boundedly: a slow sealed-set read must not delay adoption, and a
-  // timeout is the same "cannot be opened" answer.
-  const sanitizeAsync = async () => {
+  /**
+   * Read ONLY on a warning path: a successful adoption never pays for the
+   * sealed set. Bounded, because a slow read must not delay the caller, and a
+   * timeout is the same "cannot be opened" answer.
+   */
+  const sanitizeUnresolved = async (err: unknown): Promise<string | null> => {
     const read = await boundedBestEffort(diagnosticSanitizer(deps, ref.attemptId), 500);
-    return read === null ? ((text: string): string | null => (text === "" ? null : null)) : read.value;
+    if (read === null) return null;
+    return read.value(err instanceof Error ? err.message : String(err));
   };
-  const sanitize = await sanitizeAsync();
-  const unresolved = (
+  const unresolved = async (
     err: unknown,
     stage: string,
     discharge: PublishDischarge = { discharged: true },
     retryable = false,
-  ): AdoptionStep => {
-    const detail = sanitize(err instanceof Error ? err.message : String(err));
+  ): Promise<AdoptionStep> => {
+    const detail = await sanitizeUnresolved(err);
     deps.log.warn(
       {
         ...fields,
@@ -6900,7 +6941,7 @@ async function adoptPersistedResult(
     } catch (err) {
       // The journal exists: its own recovery lane owns proof and application, so
       // this fault is NOT retried here (a retry would not re-collect anything).
-      return unresolved(err, "published", {
+      return await unresolved(err, "published", {
         discharged: false,
         owner: "publication-recovery",
         reason: "recovery-held",
@@ -6917,7 +6958,7 @@ async function adoptPersistedResult(
   try {
     staged = await stagedPublicationFor(deps, ref, prepared.headSha);
   } catch (err) {
-    return unresolved(err, "resumed", { discharged: true }, true);
+    return await unresolved(err, "resumed", { discharged: true }, true);
   }
   if (staged !== null) {
     if (staged.phase === "prepared") return await publish(staged.id);
@@ -6972,7 +7013,7 @@ async function adoptPersistedResult(
   } catch (err) {
     // No journal exists yet: a transient store/GitHub read can still be
     // retried, and that retry is the no-paid-replay route to publication.
-    return unresolved(err, "collected", { discharged: true }, true);
+    return await unresolved(err, "collected", { discharged: true }, true);
   }
   if (step.kind === "settled") {
     return { outcome: step.outcome, failure: null, discharge: { discharged: true }, retryable: false };
@@ -7275,8 +7316,12 @@ export async function settleAttemptFailureResult(
     // not the generic incomplete lane's. Legacy rows (no snapshot) keep the
     // incomplete-settlement owner.
     const read = await boundedBestEffort(readWorkflowInput(deps.env.DB, ref.attemptId), 500);
-    const snapshot = read === null ? null : read.value;
-    if (snapshot !== null) fence = { ...fence, owner: "adoption-lane" };
+    if (read === null) {
+      // UNAVAILABLE is not "absent": nothing may claim the generic lane owns it.
+      fence = { ...fence, owner: "operator" };
+    } else if (read.value !== null) {
+      fence = { ...fence, owner: "adoption-lane" };
+    }
   }
   if (unreadable) {
     // Nothing may be published, concluded or released from a fence nobody
