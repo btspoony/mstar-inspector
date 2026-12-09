@@ -1508,6 +1508,14 @@ export async function recordForeignPublication(
     .run();
 }
 
+export async function readAttemptSettledMs(db: D1Like, attemptId: string): Promise<number | null> {
+  const row = await db
+    .prepare(`SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?`)
+    .bind(attemptId)
+    .first<{ settled_ms: number | null }>();
+  return row?.settled_ms ?? null;
+}
+
 /** Take one cleanup due instant; a later pass retries a faulted teardown. */
 export async function claimSettlementCleanup(
   db: D1Like,

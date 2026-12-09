@@ -764,6 +764,13 @@ async function attemptPublicationPhase(env: ReviewRouteEnv, attemptId: string): 
   }
 }
 
+async function readPublicationPhase(env: ReviewRouteEnv, publicationId: string): Promise<string | null> {
+  const row = await env.DB.prepare(`SELECT phase FROM review_publications WHERE id = ?`)
+    .bind(publicationId)
+    .first<{ phase: string }>();
+  return row?.phase ?? null;
+}
+
 /** Whether the settlement's own record exists — the only proof of `failure-row`. */
 async function attemptHasFailureRow(env: ReviewRouteEnv, attemptId: string): Promise<boolean> {
   try {
@@ -880,29 +887,40 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         });
         continue;
       }
-      if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
-        // A journal that appeared after the CAS owns the outcome: the terminal
-        // settlement must not write failure effects over a publication.
-        const journalPhase = await attemptPublicationPhase(env, handoff.attemptId);
-        if (journalPhase === "failed") {
-          // Terminal rejection: finish its remaining Check/handoff obligations,
-          // never send again and never stamp a new failure over the journal.
-          const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
-            adoptionToken: { owner: "adoption", untilMs: claimToken },
-            finalizeOnly: true,
+      const journalPhase = await attemptPublicationPhase(env, handoff.attemptId);
+      if (journalPhase === "failed") {
+        // A selected rejected journal is settlement-only BEFORE and AFTER the
+        // deadline. Never recollect, stage a degraded body or claim a new Check.
+        const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
+          adoptionToken: { owner: "adoption", untilMs: claimToken },
+          finalizeOnly: true,
+        });
+        if (!conclusion.discharge.discharged) {
+          await advanceAdoption(env.DB, {
+            attemptId: handoff.attemptId,
+            dueMs: nowMs + ADOPTION_RETRY_MS,
+            expectedNextAttemptMs: claimToken,
+            nowMs,
           });
-          if (!conclusion.discharge.discharged) {
-            await advanceAdoption(env.DB, {
-              attemptId: handoff.attemptId,
-              dueMs: nowMs + ADOPTION_RETRY_MS,
-              expectedNextAttemptMs: claimToken,
-              nowMs,
+          continue;
+        }
+        const finalized = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+        if (finalized?.settledMs != null) await cleanupAttempt(deps, ref);
+        continue;
+      }
+      if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
+        if (handoff.foreignPublicationId !== null) {
+          const winner = await readPublicationPhase(env, handoff.foreignPublicationId);
+          if (winner === null || winner === "prepared" || winner === "sending" || winner === "unknown" || winner === "confirmed" || winner === "applied") {
+            emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+              lane: "adoption",
+              landed: [],
+              reason: "foreign-publication-owns-outcome",
             });
             continue;
           }
-          const finalized = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
-          if (finalized?.settledMs != null) await cleanupAttempt(deps, ref);
-          continue;
+          // The winner is terminal (failed/superseded): it published no body.
+          // This losing attempt may now finish its own deadline settlement.
         }
         // Any non-failed journal that appeared after the CAS owns the outcome:
         // a terminal settlement must not write failure effects over a publication.
@@ -956,8 +974,8 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       });
       // Effects are only what a DURABLE receipt proves: an `ok`/unknown without
       // a confirmed journal staged nothing this pass, so it lands no effect.
-      const journalPhase = await attemptPublicationPhase(env, handoff.attemptId);
-      const published = journalPhase === "confirmed" || journalPhase === "applied";
+      const adoptedJournalPhase = await attemptPublicationPhase(env, handoff.attemptId);
+      const published = adoptedJournalPhase === "confirmed" || adoptedJournalPhase === "applied";
       emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
         lane: "adoption",
         landed: published && conclusion.outcome.kind !== "unknown" ? ["publication"] : [],

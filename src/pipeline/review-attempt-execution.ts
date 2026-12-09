@@ -80,6 +80,8 @@ import {
   landAdoptionExpiryFailure,
   readWorkflowInput,
   recordForeignPublication,
+  readAttemptSettledMs,
+  readAttemptCheckProof,
   releaseAdoptionFence,
   recordSuccessorIntent,
   settleAttemptIfDischarged,
@@ -1971,7 +1973,7 @@ type DegradedPublicationOutcome =
   | { phase: "confirmed"; publicationId: string }
   | { phase: "unknown"; publicationId: string }
   | { phase: "settlement-owned" }
-  | { phase: "failed"; reason: string; publicationClosed: boolean };
+  | { phase: "failed"; reason: string; publicationClosed: boolean; foreignPublicationId?: string };
 
 function refusePublicationPastDeadline(deadlineMs: number): void {
   const lateMs = Date.now() - deadlineMs;
@@ -2091,6 +2093,7 @@ async function publishDegradedPublication(input: {
         phase: "failed",
         reason: `publication journal conflict (existing row ${staged.id}, phase ${staged.phase}) — the immutable payload wins; not sending a second degraded notice`,
         publicationClosed: true,
+        foreignPublicationId: staged.id,
       };
     }
     const lease = await claimPublication(input.db, staged.id, `consumer-degraded:${staged.id}`, Date.now(), "prepared");
@@ -2597,7 +2600,7 @@ export type PublishDischarge =
   | { discharged: true }
   | {
       discharged: false;
-      owner: "publication-recovery" | "check-reconciler" | "adoption-lane" | "incomplete-settlement";
+      owner: "publication-recovery" | "check-reconciler" | "adoption-lane" | "incomplete-settlement" | "operator";
       reason: "not-dispatchable" | "recovery-held" | "proof-owed" | "apply-owed" | "check-owed";
     };
 
@@ -5421,6 +5424,10 @@ async function finalizeRejectedPublication(
   }
   const settled = await readHandoffSettledMs(deps.env.DB, ref.attemptId);
   if (settled === null) {
+    const proof = await readAttemptCheckProof(deps.env.DB, ref.attemptId);
+    if (proof === "local-abandoned") {
+      return { discharged: false, owner: "operator", reason: "recovery-held" };
+    }
     if (checkAttemptId !== undefined) {
       const open = await deps.env.DB
         .prepare(`SELECT 1 AS present FROM review_checks WHERE id = ? AND terminal_ms IS NULL`)
@@ -5729,6 +5736,18 @@ async function collectPhase(
       };
     }
     if (degradedOutcome.phase === "failed") {
+      if (degradedOutcome.foreignPublicationId !== undefined) {
+        await recordForeignPublication(deps.env.DB, {
+          attemptId: ref.attemptId,
+          publicationId: degradedOutcome.foreignPublicationId,
+          nowMs: Date.now(),
+        });
+        return {
+          kind: "settled",
+          outcome: { kind: "unknown" },
+          discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
+        };
+      }
       await check?.terminalize(null, "degraded-not-posted");
       await settleAttemptPublication(
         deps,
@@ -5824,7 +5843,7 @@ async function collectPhase(
   const reconciled = await accountRecheckRound(output.findings, publishRefusal !== null);
   if (publishRefusal !== null) {
     const outcome = await settleGateRefusal(deps, ref, prepared, publishRefusal);
-    if (outcome === "settled") {
+    if (outcome === "settled" && (await readAttemptSettledMs(deps.env.DB, ref.attemptId)) !== null) {
       await clearRecheckDuty(deps.env.DB, ref.attemptId);
       await clearRefusalPending(deps.env.DB, ref.attemptId);
     }
