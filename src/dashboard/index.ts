@@ -6552,6 +6552,39 @@ async function installationAccountOf(
   }
 }
 
+/** Why an installation fact could not be proven to the acting login. */
+type InstallationAdminRefusal = "account_unreadable" | "not_admin";
+
+/**
+ * The account-admin proof attach/connect share with the legacy bind: the
+ * installation's account is the login itself (User), or the login's org
+ * membership is PROVEN `active` + `admin`. A proven `member` is a refusal and
+ * an unreadable proof FAILS CLOSED here — this proof gates an installation
+ * fact write, so neither association fallback nor a bare user-token listing may
+ * substitute for it.
+ */
+async function proveInstallationAdmin(input: {
+  app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "private_key_enc">;
+  installationId: number;
+  userToken: string;
+  userLogin: string;
+  encryptionKey: string | undefined;
+}): Promise<
+  | { ok: true; accountLogin: string }
+  | { ok: false; reason: InstallationAdminRefusal; accountLogin: string | null }
+> {
+  const account = await installationAccountOf(input.app, input.installationId, input.encryptionKey);
+  if (account === null) return { ok: false, reason: "account_unreadable", accountLogin: null };
+  if (account.type === "User") {
+    return account.login.toLowerCase() === input.userLogin.toLowerCase()
+      ? { ok: true, accountLogin: account.login }
+      : { ok: false, reason: "not_admin", accountLogin: account.login };
+  }
+  const status = await orgAdminStatus(input.userToken, account.login);
+  if (status === "admin") return { ok: true, accountLogin: account.login };
+  return { ok: false, reason: "not_admin", accountLogin: account.login };
+}
+
 async function mintSetupIntent(
   secret: string,
   login: string,
@@ -7386,12 +7419,35 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   const actorUserId = access.user.id;
 
   if (state.intent === "attach") {
-    // GitHub's user token proves the caller can reach this installation; an
-    // empty repository list is still an answer — the user may administer none.
-    const listing = await fetchUserInstallationRepositories(token, state.installationId);
-    if (!listing.ok) {
-      if (listing.reason === "too_large") return tooLarge(state.installationId);
-      return fail("common.oauth.bindUnavailable", 502, "installation_listing");
+    // A user-token listing proves reachability, not ADMINISTRATION: the same
+    // account-admin proof the legacy bind uses decides whether this write may
+    // happen. An unreadable proof fails closed; a proven member refuses.
+    const proof = await proveInstallationAdmin({
+      app,
+      installationId: state.installationId,
+      userToken: token,
+      userLogin: user.login,
+      encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
+    });
+    if (!proof.ok) {
+      if (proof.reason === "account_unreadable") {
+        return fail("common.oauth.bindUnavailable", 502, "installation_account_unreadable");
+      }
+      logOAuthFailure("app_user_attach", "not_account_admin", {
+        installation_id: state.installationId,
+        account_login: proof.accountLogin,
+      });
+      return c.html(
+        setupNoticePage({
+          titleKey: "common.error.forbiddenTitle",
+          messageKey: "common.oauth.accountAdminRequired",
+          params: {
+            account: proof.accountLogin ?? String(state.installationId),
+          },
+          locale,
+        }),
+        403,
+      );
     }
     const binding = await apps.getInstallationBinding(app.id, state.installationId);
     if (binding !== null && binding.removed_at !== null) {
@@ -7436,12 +7492,48 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     const candidates = visible.installationIds.filter(
       (installationId) => !boundElsewhere.has(installationId),
     );
-    if (candidates.length > 0) {
+    // Connect follows the same proof per installation: a readable listing is
+    // not administration. Only proven admins are attached; if none passes, the
+    // first refusal names the account that would have to manage it.
+    const approved: number[] = [];
+    let firstRefusal: { accountLogin: string | null; installationId: number } | null = null;
+    for (const installationId of candidates) {
+      const proof = await proveInstallationAdmin({
+        app,
+        installationId,
+        userToken: token,
+        userLogin: user.login,
+        encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
+      });
+      if (proof.ok) {
+        approved.push(installationId);
+        continue;
+      }
+      firstRefusal ??= { accountLogin: proof.accountLogin, installationId };
+    }
+    if (approved.length === 0 && firstRefusal !== null) {
+      logOAuthFailure("app_user_connect", "not_account_admin", {
+        installation_id: firstRefusal.installationId,
+        account_login: firstRefusal.accountLogin,
+      });
+      return c.html(
+        setupNoticePage({
+          titleKey: "common.error.forbiddenTitle",
+          messageKey: "common.oauth.accountAdminRequired",
+          params: {
+            account: firstRefusal.accountLogin ?? String(firstRefusal.installationId),
+          },
+          locale,
+        }),
+        403,
+      );
+    }
+    if (approved.length > 0) {
       const maintenance = await getMaintenanceMode(rawDb);
       if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
       const outcome = await apps.attachInstallations({
         appId: app.id,
-        installationIds: candidates,
+        installationIds: approved,
         workspaceId: state.workspaceId,
         actorUserId,
         stamp: await apps.currentTimestamp(),
@@ -7535,10 +7627,48 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
           actorUserId,
           actorLogin: user.login,
           app,
-          guarded: true,
+          recheckAppClaimability: true,
           repositories: admissions,
         });
   if (!outcome.ok) {
+    if (
+      (outcome.error === "not_manager" || outcome.error === "app_unavailable") &&
+      outcome.created.length + outcome.duplicates.length > 0
+    ) {
+      // The authority failure came mid-loop: report the rows already written
+      // and the refused remainder instead of discarding them.
+      invalidateInstallationReposCache(c, app.id);
+      appendD1BookmarkCookie(c, db);
+      const workspaceName =
+        (
+          await db
+            .prepare("SELECT name FROM workspaces WHERE id = ? AND deleted_at IS NULL")
+            .bind(state.workspaceId)
+            .first<{ name: string }>()
+        )?.name ?? state.workspaceId;
+      c.header("Cache-Control", "private, no-store");
+      return c.html(
+        repositoryAuthorizationResultPage({
+          locale,
+          workspaceName,
+          workspaceId: state.workspaceId,
+          added: outcome.created.map((repository) => ({
+            owner: repository.repo_owner,
+            name: repository.repo_name,
+          })),
+          refused: [
+            ...outcome.duplicates.map((repository) => ({ ...repository, reason: "duplicate" as const })),
+            ...outcome.refused.map((repository) => ({
+              repo_id: repository.repo_id,
+              owner: repository.owner,
+              name: repository.name,
+              reason: repository.reason,
+            })),
+          ],
+        }),
+        200,
+      );
+    }
     if (outcome.error === "not_manager") return fail("common.oauth.bindDenied", 403, "not_manager");
     if (outcome.error === "app_unavailable") {
       return fail("common.oauth.bindUnavailable", 404, "app_unavailable");
@@ -7967,13 +8097,14 @@ async function walkInstallationRepositories(
   const version = bucket?.version ?? 0;
   const apps = createReviewBotsStore(db);
   const owner = app.workspace_id === workspaceId;
-  const [visibleInstallations, claimIds, takenRepoIds, boundElsewhere] = await Promise.all([
+  const [visibleInstallations, claimIds, takenRepoIds, takenRepoNames, boundElsewhere] = await Promise.all([
     installationsVisibleTo(apps, app, workspaceId),
     owner ? Promise.resolve(null) : apps.listWorkspaceRepoClaimIds(app.id, workspaceId),
     // Repository-level ownership filtering applies to the App owner too: an
     // installation's account does not make another workspace's claim this
     // workspace's option.
     apps.listTakenRepoIds(app.id, workspaceId),
+    apps.listTakenRepoNames(app.id, workspaceId),
     apps.listInstallationsBoundElsewhere(app.id, workspaceId),
   ]);
   // Another live workspace's legacy binding owns that installation outright
@@ -8065,8 +8196,12 @@ async function walkInstallationRepositories(
     for (const repository of repositories) {
       // Another workspace's claim or live target is not this workspace's
       // option — for the App owner as well: keep the id (so a submit answers
-      // 404) and nothing else.
-      if (takenRepoIds.has(repository.repo_id)) {
+      // 404) and nothing else. A legacy name-only target matches the walked
+      // canonical identity case-insensitively.
+      if (
+        takenRepoIds.has(repository.repo_id) ||
+        takenRepoNames.has(`${repository.owner}/${repository.name}`.toLowerCase())
+      ) {
         taken.add(repository.repo_id);
         continue;
       }
@@ -8118,11 +8253,14 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
   if (walked === null || (walked.installations.length > 0 && walked.failures === walked.installations.length)) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);
   }
-  const liveTargets = await createTargetsStore(member.db).listLiveByBot(app.id);
+  // Workspace-scoped read: another workspace's live rows are never loaded.
+  const liveTargets = await createTargetsStore(member.db).listLiveByWorkspaceBot(
+    app.id,
+    member.scope.workspaceId,
+  );
   const ownRepoIds = new Set<number>();
   const ownNames = new Set<string>();
   for (const target of liveTargets) {
-    if (target.workspace_id !== member.scope.workspaceId) continue;
     if (target.repo_id !== null) ownRepoIds.add(target.repo_id);
     else if (target.repo_owner !== null && target.repo_name !== null) {
       ownNames.add(`${target.repo_owner}/${target.repo_name}`.toLowerCase());
@@ -8161,7 +8299,10 @@ type AddRepositoryRefusal =
   | "repo_unclaimed"
   | "platform_app_unavailable"
   | "platform_app_required"
-  | "platform_app_not_installed";
+  | "platform_app_not_installed"
+  | "legacy_ambiguous"
+  | "not_manager"
+  | "app_unavailable";
 
 /** One repository the caller selected, with the facts the loop needs. */
 type RepositoryAdmissionRef = {
@@ -8195,6 +8336,10 @@ type AddRepositoriesOutcome =
         | "not_manager"
         | "app_unavailable";
       plan?: string;
+      /** Rows written before the authority failure, reported not swallowed. */
+      created: AddedRepository[];
+      duplicates: Array<{ repo_id: number; owner: string; name: string }>;
+      refused: RefusedRepository[];
     }
   | {
       ok: true;
@@ -8222,16 +8367,20 @@ async function addRepositories(input: {
   actorLogin: string;
   app: Pick<GithubAppRow, "id">;
   /**
-   * `true` for the App-user callback: the acting manager and the App's
-   * claimability are re-checked INSIDE each target write. The route already
-   * holds those facts for the request and keeps the compatibility path for a
-   * claim whose App was unshared (the claim itself is the admission).
+   * `true` for the App-user callback. The route holds the actor guard alone:
+   * its compatibility admissions (a claim or legacy binding on a since-unshared
+   * App) are the claim gate's, not the App-catalog's, to decide.
    */
-  guarded: boolean;
+  recheckAppClaimability: boolean;
   repositories: readonly RepositoryAdmissionRef[];
 }): Promise<AddRepositoriesOutcome> {
+  const empty: Pick<AddRepositoriesOutcome & { ok: false }, "created" | "duplicates" | "refused"> = {
+    created: [],
+    duplicates: [],
+    refused: [],
+  };
   const platform = await resolveAddRepositoryApp(input.db, input.workspaceId, input.mode, input.app.id);
-  if (!platform.ok) return { ok: false, error: platform.reason };
+  if (!platform.ok) return { ok: false, error: platform.reason, ...empty };
   const apps = createReviewBotsStore(input.db);
   const botScope = (await apps.chainNeedsSharedBot(input.app.id, input.workspaceId)) ? "shared" : "own";
   const verdict = await checkEntitlement({
@@ -8242,56 +8391,63 @@ async function addRepositories(input: {
     botScope,
   });
   if (!verdict.ok && verdict.refusal.kind === "shared-bot") {
-    return { ok: false, error: "shared_bot_not_in_plan", plan: verdict.refusal.planId };
+    return {
+      ok: false,
+      error: "shared_bot_not_in_plan",
+      plan: verdict.refusal.planId,
+      ...empty,
+    };
   }
-  const store = createTargetsStore(input.db);
   const stamp = await apps.currentTimestamp();
   const created: AddedRepository[] = [];
   const duplicates: Array<{ repo_id: number; owner: string; name: string }> = [];
   const refused: RefusedRepository[] = [];
-  for (const repository of input.repositories) {
+  for (const [index, repository] of input.repositories.entries()) {
     const repo = { repo_id: repository.repo_id, owner: repository.owner, name: repository.name };
     const claimRepo = { repoId: repository.repo_id, owner: repository.owner, name: repository.name };
     if (!repository.admitted && !repository.admin) {
       refused.push({ ...repo, reason: "not_admin" });
       continue;
     }
-    const outcome =
-      repository.admitted && !input.guarded
-        ? await store.create({
-            workspaceId: input.workspaceId,
-            botId: input.app.id,
-            repoId: repository.repo_id,
-            repoOwner: repository.owner,
-            repoName: repository.name,
-            createdBy: input.actorLogin,
-            installationId: repository.installation_id,
-            mode: input.mode,
-          })
-        : repository.admitted
-          ? await apps.createAdmittedTarget({
-              appId: input.app.id,
-              installationId: repository.installation_id,
-              workspaceId: input.workspaceId,
-              actorUserId: input.actorUserId,
-              actorLogin: input.actorLogin,
-              repo: claimRepo,
-              mode: input.mode,
-            })
-          : await apps.claimAndCreateTarget({
+    // EVERY path re-checks the acting manager and the App's claimability
+    // inside the write — the route's direct create included.
+    const outcome = repository.admitted
+      ? await apps.createAdmittedTarget({
           appId: input.app.id,
           installationId: repository.installation_id,
           workspaceId: input.workspaceId,
           actorUserId: input.actorUserId,
           actorLogin: input.actorLogin,
           repo: claimRepo,
-              mode: input.mode,
-              stamp,
-            });
+          mode: input.mode,
+          recheckAppClaimability: input.recheckAppClaimability,
+        })
+      : await apps.claimAndCreateTarget({
+          appId: input.app.id,
+          installationId: repository.installation_id,
+          workspaceId: input.workspaceId,
+          actorUserId: input.actorUserId,
+          actorLogin: input.actorLogin,
+          repo: claimRepo,
+          mode: input.mode,
+          stamp,
+        });
     // A demotion or an unshared App refuses the WRITE, not just the pre-check:
-    // the actor is shared by the whole attempt, so the loop stops here.
+    // the actor is shared by the whole attempt, so the loop stops here — but
+    // the rows already written are REPORTED, never swallowed.
     if (outcome.outcome === "not_manager" || outcome.outcome === "app_unavailable") {
-      return { ok: false, error: outcome.outcome };
+      return {
+        ok: false,
+        error: outcome.outcome,
+        created,
+        duplicates,
+        refused: input.repositories.slice(index).map((rest) => ({
+          repo_id: rest.repo_id,
+          owner: rest.owner,
+          name: rest.name,
+          reason: outcome.outcome,
+        })),
+      };
     }
     if (outcome.outcome === "created") {
       created.push({
@@ -8428,7 +8584,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     actorUserId: member.user.id,
     actorLogin: member.user.github_login,
     app,
-    guarded: false,
+    recheckAppClaimability: false,
     repositories: canonical.map((repository) => {
       // The admission's own installation (legacy binding or claim) wins over
       // the listing's: the write gate's legacy branch is bound to it.
@@ -8454,9 +8610,22 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     if (outcome.error === "shared_bot_not_in_plan") {
       return keyed400(c, "targets.addDialog.sharedBotNotInPlan", { plan: outcome.plan ?? "" });
     }
-    if (outcome.error === "not_manager") return c.json({ error: "forbidden" }, 403);
-    if (outcome.error === "app_unavailable") return c.json({ error: "unknown app" }, 404);
-    return c.json({ error: outcome.error }, 409);
+    if (outcome.error === "not_manager") {
+      return c.json(
+        { error: "forbidden", created: outcome.created, duplicates: outcome.duplicates, refused: outcome.refused },
+        403,
+      );
+    }
+    if (outcome.error === "app_unavailable") {
+      return c.json(
+        { error: "unknown app", created: outcome.created, duplicates: outcome.duplicates, refused: outcome.refused },
+        404,
+      );
+    }
+    return c.json(
+      { error: outcome.error, created: outcome.created, duplicates: outcome.duplicates, refused: outcome.refused },
+      409,
+    );
   }
   // The write re-checked the plan/platform and claim rules inside its own
   // batch: a downgrade during the walk refuses there, not as a duplicate.
@@ -8472,6 +8641,18 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
         repo_ids: [...new Set(unclaimed.map((repository) => repository.repo_id))],
       },
       404,
+    );
+  }
+  const ambiguous = outcome.refused.find((repository) => repository.reason === "legacy_ambiguous");
+  if (ambiguous !== undefined) {
+    return c.json(
+      {
+        error: "legacy_ambiguous",
+        created: outcome.created,
+        duplicates: outcome.duplicates,
+        refused: outcome.refused,
+      },
+      409,
     );
   }
   const planRefusal = outcome.refused.find(

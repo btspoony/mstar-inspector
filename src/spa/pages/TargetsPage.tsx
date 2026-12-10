@@ -55,6 +55,7 @@ import {
 } from "./TargetSettingsTab";
 import { TargetConnectionTab } from "./TargetConnectionTab";
 import {
+  ADD_REPOSITORY_LIMIT,
   authorizationRedirectHref,
   parseInstallationRepositories,
   parseRepositoryApps,
@@ -928,6 +929,9 @@ export function AddRepositoryDialogBody({
                   busy={busy}
                   onToggleRepo={onToggleRepo}
                 />
+                <p className="text-xs text-muted-foreground" data-slot="add-limit-hint">
+                  {t(locale, "targets.addDialog.limitHint", { limit: ADD_REPOSITORY_LIMIT })}
+                </p>
               </>
             )}
           </section>
@@ -937,7 +941,7 @@ export function AddRepositoryDialogBody({
       <DialogFooter className="border-t border-(--border-subtle) pt-3 sm:items-center sm:justify-between">
         <span className="text-xs text-(--text-faint)">{t(locale, "targets.addDialog.footerHint")}</span>
         <div className="flex items-center justify-end gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => onCancel?.()}>
+          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => onCancel?.()}>
             {t(locale, "common.cancel")}
           </Button>
           <Button type="button" size="sm" disabled={confirmDisabled} onClick={() => onSubmit?.()}>
@@ -1030,6 +1034,9 @@ export function AddRepositoryDialog({
     setNotice(null);
   }, []);
   const requestRef = useRef(0);
+  // A submit's ownership: closing/unmounting bumps it, so a late
+  // `authorization_required` answer can never navigate after the dialog closed.
+  const submitRef = useRef(0);
   const loadRepositories = useCallback(
     async (targetAppId: string, refresh = false): Promise<void> => {
       const request = ++requestRef.current;
@@ -1075,6 +1082,14 @@ export function AddRepositoryDialog({
       requestRef.current += 1;
     };
   }, [open, appId, loadRepositories]);
+  // Unmounting (or the page navigating away) revokes any in-flight submit's
+  // ownership, so its late authorization answer cannot navigate afterwards.
+  useEffect(
+    () => () => {
+      submitRef.current += 1;
+    },
+    [],
+  );
   if (!open) return null;
   const submit = async (): Promise<void> => {
     const app = selectedApp;
@@ -1084,6 +1099,7 @@ export function AddRepositoryDialog({
         ? repositories.repositories.filter((repository) => selected.has(repository.repo_id))
         : [];
     if (chosen.length === 0) return;
+    const run = ++submitRef.current;
     setBusy(true);
     setNotice(null);
     try {
@@ -1095,6 +1111,7 @@ export function AddRepositoryDialog({
           name: repository.name,
         })),
       });
+      if (submitRef.current !== run) return;
       const parsed = parseTargetCreate(body);
       if (parsed === null) {
         setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
@@ -1104,6 +1121,7 @@ export function AddRepositoryDialog({
       // zero writes: this workspace's base and GitHub's own endpoint are the
       // only navigations allowed, then the page leaves for GitHub.
       if (parsed.authorization !== null) {
+        if (submitRef.current !== run) return;
         const href = authorizationRedirectHref(base, parsed.authorization.authorizeUrl);
         if (href === null) {
           setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
@@ -1121,13 +1139,23 @@ export function AddRepositoryDialog({
           ? "targets.addDialog.platformUnavailable"
           : parsed.error === "platform_app_not_installed"
             ? "targets.addDialog.platformInstallRequired"
-            : parsed.error === "platform_app_required"
+              : parsed.error === "platform_app_required"
               ? "targets.addDialog.platformFixed"
-              : null;
+              : parsed.error === "too_many_repositories"
+                ? "targets.addDialog.tooManyRepositories"
+                : parsed.error === "legacy_ambiguous"
+                  ? "targets.addDialog.legacyAmbiguous"
+                  : null;
       const refusalMessage =
         refusalKey === null
           ? settingsErrorMessage(locale, body, "common.saveFailed")
-          : t(locale, refusalKey);
+          : t(
+              locale,
+              refusalKey,
+              refusalKey === "targets.addDialog.tooManyRepositories"
+                ? { limit: ADD_REPOSITORY_LIMIT }
+                : undefined,
+            );
       // A refusal is a refusal whatever status carried it: a body with no
       // `created` list and a token or key names a rule that stopped the write,
       // so a 2xx on such a body must never read as an empty success.
@@ -1200,9 +1228,11 @@ export function AddRepositoryDialog({
       onAdded();
       onClose();
     } catch {
-      setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+      if (submitRef.current === run) {
+        setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+      }
     } finally {
-      setBusy(false);
+      if (submitRef.current === run) setBusy(false);
     }
   };
   const lockedForSelectedApp =
@@ -1212,6 +1242,8 @@ export function AddRepositoryDialog({
       open={open}
       onOpenChange={(next) => {
         if (next) return;
+        if (busy) return;
+        submitRef.current += 1;
         resetDialog();
         onClose();
       }}
@@ -1250,7 +1282,9 @@ export function AddRepositoryDialog({
             setNotice(null);
           }}
           onToggleRepo={(repoId) => {
+            if (busy) return;
             setSelected((current) => {
+              if (!current.has(repoId) && current.size >= ADD_REPOSITORY_LIMIT) return current;
               const next = new Set(current);
               if (next.has(repoId)) next.delete(repoId);
               else next.add(repoId);
@@ -1261,6 +1295,8 @@ export function AddRepositoryDialog({
           onRefreshRepositories={() => void loadRepositories(appId, true)}
           onSubmit={() => void submit()}
           onCancel={() => {
+            if (busy) return;
+            submitRef.current += 1;
             resetDialog();
             onClose();
           }}
@@ -1290,6 +1326,9 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const requestRef = useRef(0);
+  // A submit's ownership: closing/unmounting bumps it, so a late
+  // `authorization_required` answer can never navigate after the dialog closed.
+  const submitRef = useRef(0);
   const appsRequestRef = useRef(0);
   const load = useCallback(async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
     const stamp = ++requestRef.current;
@@ -1489,6 +1528,9 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
     pr: "",
   });
   const requestRef = useRef(0);
+  // A submit's ownership: closing/unmounting bumps it, so a late
+  // `authorization_required` answer can never navigate after the dialog closed.
+  const submitRef = useRef(0);
   const load = useCallback(
     async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<boolean> => {
       const stamp = ++requestRef.current;

@@ -1579,11 +1579,18 @@ const SHARED_APP_LIST_SQL = `
  * differently).
  */
 function targetActorGateSql(app: string, workspace: string, actor: string): string {
+  return managerGateSql(workspace, actor) + ` AND ${appGateSql(app, workspace)}`;
+}
+
+function managerGateSql(workspace: string, actor: string): string {
   return `(EXISTS (SELECT 1 FROM workspace_members wm
                      JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
                     WHERE wm.workspace_id = ${workspace} AND wm.user_id = ${actor}
-                      AND wm.role IN ('owner','admin'))
-          AND EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ${app} AND ${appClaimableSql(workspace)}))`;
+                      AND wm.role IN ('owner','admin')))`;
+}
+
+function appGateSql(app: string, workspace: string): string {
+  return `(EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ${app} AND ${appClaimableSql(workspace)}))`;
 }
 
 /** The batch's read of those same two guards, so a zero-change write names its refuser. */
@@ -2725,6 +2732,8 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       actorLogin: string;
       repo: RepoClaimRef;
       mode: DeploymentMode;
+      /** Re-check the App's claimability too (callback); the route holds the actor guard alone. */
+      recheckAppClaimability?: boolean;
     }): Promise<GuardedCreateOutcome> {
       const createInput: CreateTargetInput = {
         workspaceId: input.workspaceId,
@@ -2737,8 +2746,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         mode: input.mode,
       };
       const guard: CreateTargetWriteGuard = {
-        insert: targetActorGateSql("?3", "?2", "?10"),
-        revive: targetActorGateSql("?2", "?1", "?7"),
+        insert:
+          input.recheckAppClaimability === false
+            ? managerGateSql("?2", "?10")
+            : targetActorGateSql("?3", "?2", "?10"),
+        revive:
+          input.recheckAppClaimability === false
+            ? managerGateSql("?1", "?7")
+            : targetActorGateSql("?2", "?1", "?7"),
         bind: [input.actorUserId],
       };
       const { write, classify } = createTargetStatements(db, createInput, guard);
@@ -2755,9 +2770,31 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       }
       const probe = results[3]!.results?.[0] as { manager: number; claimable: number } | undefined;
       if (probe?.manager !== 1) return { outcome: "not_manager" };
-      if (probe?.claimable !== 1) return { outcome: "app_unavailable" };
+      if (input.recheckAppClaimability !== false && probe?.claimable !== 1) {
+        return { outcome: "app_unavailable" };
+      }
       const facts = results[2]!.results?.[0] as CreateTargetFacts | undefined;
       return classifyCreateTargetFacts(facts);
+    },
+
+    /**
+     * Legacy name-only targets another live workspace holds on this App, keyed
+     * lower-case `owner/name`. They name no repository id, so the walk must
+     * match them against the walked row's canonical identity (case-insensitively)
+     * — otherwise a foreign legacy target would reappear as available and a
+     * submit would race another workspace's row.
+     */
+    async listTakenRepoNames(appId: string, workspaceId: string): Promise<Set<string>> {
+      const res = await db
+        .prepare(
+          `SELECT DISTINCT lower(repo_owner) AS owner, lower(repo_name) AS name
+             FROM review_targets
+            WHERE app_id = ?1 AND workspace_id <> ?2 AND deleted_at IS NULL
+              AND repo_id IS NULL AND repo_owner IS NOT NULL AND repo_name IS NOT NULL`,
+        )
+        .bind(appId, workspaceId)
+        .all<{ owner: string; name: string }>();
+      return new Set(res.results.map((row) => `${row.owner}/${row.name}`));
     },
 
     /**

@@ -2354,6 +2354,13 @@ export function parseDefaultApp(value: unknown): ResolvedDefaultAppPayload | nul
 /** One repository an installation grants — the dialog's multi-select option. */
 export type InstallationRepositoryOption = { repo_id: number; owner: string; name: string };
 /**
+ * The most repositories one add can carry. Mirrors the server's
+ * `APP_USER_STATE_MAX_REPOS`: the one signed authorization takes 1–25 unique
+ * pairs, so the dialog never builds a request the server must refuse.
+ */
+export const ADD_REPOSITORY_LIMIT = 25;
+
+/**
  * One option of the installation-repositories walk: the repository, whether
  * THIS workspace already has a live target for it (the dialog's "added" lock),
  * and whether the workspace already holds the claim. `claim_state: "unclaimed"`

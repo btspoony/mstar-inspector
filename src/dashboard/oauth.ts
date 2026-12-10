@@ -25,7 +25,9 @@ export function logOAuthFailure(
     | "user_fetch"
     | "sign_in"
     | "installation_bind"
-    | "app_user_claim",
+    | "app_user_claim"
+    | "app_user_attach"
+    | "app_user_connect",
   reason: string,
   extra: Record<string, unknown> = {},
 ): void {

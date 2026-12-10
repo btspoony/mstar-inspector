@@ -198,7 +198,8 @@ export type CreateTargetOutcome =
   | { outcome: "platform_app_unavailable" }
   | { outcome: "platform_app_required" }
   | { outcome: "platform_app_not_installed" }
-  | { outcome: "repo_unclaimed" };
+  | { outcome: "repo_unclaimed" }
+  | { outcome: "legacy_ambiguous" };
 
 /**
  * `setReviewConfig`'s input: the columns to write. An absent key is left
@@ -325,6 +326,33 @@ function targetClaimGate(workspace: string, app: string, repo: string, installat
 
 const TARGET_CLAIM_GATE = targetClaimGate("?2", "?3", "?4", "?9");
 
+/**
+ * The identities a revival may match: the numeric repository id, or a legacy
+ * row that predates `repo_id` and matches by owner/name case-insensitively.
+ * A re-add of a name-only repository must keep its original row, history and
+ * policy; ambiguity (more than one removed candidate) refuses instead of
+ * guessing.
+ */
+function legacyRevivalSql(alias: string, owner: string, name: string): string {
+  return `(${alias}.repo_id IS NULL
+            AND ${alias}.repo_owner = ${owner} COLLATE NOCASE
+            AND ${alias}.repo_name = ${name} COLLATE NOCASE)`;
+}
+
+/** The legacy name-only count for this workspace/App/repository identity. */
+function legacyRevivalCountSql(
+  alias: string,
+  workspace: string,
+  app: string,
+  owner: string,
+  name: string,
+): string {
+  return `(SELECT COUNT(*) FROM review_targets ${alias}
+             WHERE ${alias}.workspace_id = ${workspace} AND ${alias}.app_id = ${app}
+               AND ${legacyRevivalSql(alias, owner, name)}
+               AND ${alias}.deleted_at IS NOT NULL)`;
+}
+
 function createTargetInsertSql(guard: string | null): string {
   return `
   INSERT INTO review_targets
@@ -332,6 +360,10 @@ function createTargetInsertSql(guard: string | null): string {
      follow_workspace_defaults, created_by, created_at, updated_at)
   SELECT ?1, ?2, ?3, ?6, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now')
    WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})
+     AND (EXISTS (SELECT 1 FROM review_targets t
+                  WHERE t.workspace_id = ?2 AND t.app_id = ?3 AND t.repo_id = ?4
+                    AND t.deleted_at IS NOT NULL)
+          OR ${legacyRevivalCountSql("t", "?2", "?3", "?5", "?6")} <= 1)
      AND ${TARGET_PLAN_OR_PLATFORM_GATE}
      AND ${TARGET_CLAIM_GATE}${guard === null ? "" : `
      AND ${guard}`}`;
@@ -355,13 +387,20 @@ function createTargetInsertSql(guard: string | null): string {
 function createTargetReviveSql(selfHosted: boolean, guard: string | null): string {
   return `
   UPDATE review_targets
-     SET name = ?5, repo_owner = ?4, repo_name = ?5,
+     SET repo_id = ?3, name = ?5, repo_owner = ?4, repo_name = ?5,
          deleted_at = NULL, updated_at = datetime('now')
-   WHERE id = (SELECT rt.id FROM review_targets rt
-                WHERE rt.workspace_id = ?1 AND rt.app_id = ?2 AND rt.repo_id = ?3
-                  AND rt.deleted_at IS NOT NULL
-                ORDER BY rt.deleted_at DESC, rt.id DESC
-                LIMIT 1)
+   WHERE id = COALESCE(
+           (SELECT rt.id FROM review_targets rt
+             WHERE rt.workspace_id = ?1 AND rt.app_id = ?2 AND rt.repo_id = ?3
+               AND rt.deleted_at IS NOT NULL
+             ORDER BY rt.deleted_at DESC, rt.id DESC
+             LIMIT 1),
+           (SELECT rt.id FROM review_targets rt
+             WHERE rt.workspace_id = ?1 AND rt.app_id = ?2 AND ${legacyRevivalSql("rt", "?4", "?5")}
+               AND rt.deleted_at IS NOT NULL
+               AND ${legacyRevivalCountSql("rt", "?1", "?2", "?4", "?5")} = 1
+             ORDER BY rt.deleted_at DESC, rt.id DESC
+             LIMIT 1))
      AND NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${duplicateRepoSql("?2", "?3", "?4", "?5")})
      AND ${targetPlanOrPlatformGate("?1", "?2", selfHosted ? "1" : "0")}
      AND ${targetClaimGate("?1", "?2", "?3", "?6")}${guard === null ? "" : `
@@ -476,7 +515,11 @@ const CREATE_TARGET_CLASSIFY_SQL = `
                      AND pa.id = ?3 AND pa.deleted_at IS NULL
                      AND pa.scope = 'shared' AND pa.status = 'active')) AS is_platform,
          (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate,
-         NOT ${targetClaimGate("?1", "?3", "?4", "?7")} AS unclaimed`;
+         NOT ${targetClaimGate("?1", "?3", "?4", "?7")} AS unclaimed,
+         (NOT EXISTS (SELECT 1 FROM review_targets t
+                       WHERE t.workspace_id = ?1 AND t.app_id = ?3 AND t.repo_id = ?4
+                         AND t.deleted_at IS NOT NULL)
+          AND ${legacyRevivalCountSql("t", "?1", "?3", "?5", "?6")} > 1) AS legacy_ambiguous`;
 
 /** The classifier's answer, read as columns. */
 export type CreateTargetFacts = {
@@ -486,6 +529,7 @@ export type CreateTargetFacts = {
   is_platform: number;
   duplicate: number;
   unclaimed: number;
+  legacy_ambiguous: number;
 };
 
 /**
@@ -497,6 +541,9 @@ export function classifyCreateTargetFacts(facts: CreateTargetFacts | undefined):
     throw new Error("targets-store: create changed no row and left no classification");
   }
   if (facts.duplicate === 1) return { outcome: "duplicate" };
+  // Two removed rows could both be the intended legacy target: refuse rather
+  // than guess which history/policy to keep.
+  if (facts.legacy_ambiguous === 1) return { outcome: "legacy_ambiguous" };
   if (facts.plan_open !== 1) {
     // One precedence with the route's pre-check: no platform App, then a
     // platform App this workspace cannot use, then the wrong App.
@@ -1013,6 +1060,23 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
            ORDER BY created_at, id`,
         )
         .bind(botId)
+        .all<ReviewTargetRow>();
+      return res.results;
+    },
+
+    /**
+     * The live targets ONE workspace holds on this App. The add-repository
+     * dialog's "already added" answer is workspace-scoped, so its route reads
+     * this instead of every workspace's rows.
+     */
+    async listLiveByWorkspaceBot(appId: string, workspaceId: string): Promise<ReviewTargetRow[]> {
+      const res = await db
+        .prepare(
+          `SELECT * FROM review_targets
+            WHERE app_id = ?1 AND workspace_id = ?2 AND deleted_at IS NULL
+            ORDER BY created_at, id`,
+        )
+        .bind(appId, workspaceId)
         .all<ReviewTargetRow>();
       return res.results;
     },

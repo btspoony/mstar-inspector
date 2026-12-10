@@ -766,7 +766,7 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     expect(res.status).toBe(409);
     // The downgrade lands during the walk: the request-wide gate re-read after
     // the walk refuses the whole request before any repository is written.
-    expect(await res.json()).toEqual({ error: "platform_app_unavailable" });
+    expect(await res.json()).toEqual({ error: "platform_app_unavailable", created: [], duplicates: [], refused: [] });
     expect(defaultTargets(db)).toBe(0);
   });
 
@@ -798,7 +798,7 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "platform_app_not_installed" });
+    expect(await res.json()).toEqual({ error: "platform_app_not_installed", created: [], duplicates: [], refused: [] });
     expect(defaultTargets(db)).toBe(0);
   });
 
@@ -827,7 +827,7 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "platform_app_unavailable" });
+    expect(await res.json()).toEqual({ error: "platform_app_unavailable", created: [], duplicates: [], refused: [] });
     expect(defaultTargets(db)).toBe(1); // the pre-existing row, unchanged
   });
 

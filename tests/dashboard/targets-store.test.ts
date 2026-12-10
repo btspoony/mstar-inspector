@@ -170,6 +170,29 @@ describe("tenant reads bind workspace_id", () => {
   });
 });
 
+describe("listLiveByWorkspaceBot", () => {
+  test("the workspace-scoped read never returns another workspace's rows", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-scoped");
+    db.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES ('ws-other', 'ws-other', 'Other', 'x', datetime('now'))")
+      .run();
+    seedTarget(db, { id: "t-own", botId: "bot-scoped", repoId: 9700, repoOwner: "acme", repoName: "own" });
+    seedTarget(db, {
+      id: "t-foreign",
+      workspaceId: "ws-other",
+      botId: "bot-scoped",
+      repoId: 9701,
+      repoOwner: "acme",
+      repoName: "foreign",
+    });
+
+    const scoped = await createTargetsStore(db).listLiveByWorkspaceBot("bot-scoped", "default");
+
+    expect(scoped.map((target) => target.id)).toEqual(["t-own"]);
+  });
+});
+
 describe("listLiveByBot", () => {
   test("a bot holding two live targets in one workspace answers both in creation order", async () => {
     const db = createMigratedTestD1();

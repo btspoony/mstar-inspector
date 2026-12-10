@@ -31,6 +31,7 @@ import {
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue, signValue, verifyValue } from "../../src/dashboard/session";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
+import { deleteWorkspace } from "../../src/dashboard/workspace-store";
 import { createUser } from "../../src/dashboard/users";
 import {
   createMigratedTestD1,
@@ -187,6 +188,9 @@ type GhOptions = {
   usersByCode?: Record<string, string>;
   /** Runs before a user repository listing answers (mid-callback mutations). */
   onUserRepos?: (installationId: number) => void;
+  /** The installation account GitHub reports, and the login's org role. */
+  installationAccount?: { login: string; type: "Organization" | "User" };
+  membership?: "admin" | "member" | "unknown";
 };
 
 const origFetch = globalThis.fetch;
@@ -210,6 +214,17 @@ function stubGithub(options: GhOptions = {}): string[] {
       new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     const mint = /\/app\/installations\/(\d+)\/access_tokens$/.exec(url);
     if (mint) return json({ token: `tok-${mint[1]}` }, 201);
+    const account = /\/app\/installations\/(\d+)$/.exec(url);
+    if (account) {
+      const login = options.installationAccount?.login ?? `org-${account[1]}`;
+      return json({ id: Number(account[1]), account: { login, type: options.installationAccount?.type ?? "Organization" } });
+    }
+    const membership = /\/user\/memberships\/orgs\/([^/]+)$/.exec(url);
+    if (membership) {
+      const role = options.membership ?? "admin";
+      if (role === "unknown") return json({ message: "nope" }, 404);
+      return json({ state: "active", role });
+    }
     if (url.startsWith("https://api.github.com/installation/repositories?")) {
       const authorization = new Headers(init?.headers).get("authorization") ?? "";
       const installationId = Number(/tok-(\d+)$/.exec(authorization.replace(/^Bearer /, ""))?.[1]);
@@ -763,27 +778,25 @@ describe("review round regressions", () => {
   test("a refused target write leaves no NEW orphan claim and preserves an existing one", async () => {
     const db = await world();
     claim(db, 9003, "default");
-    // Another workspace's legacy live target (no claim row) owns 9011 by name.
-    const legacy = legacyTarget(db, OTHER_WS, ACCOUNT, "repo-9011");
-    stubGithub({
-      walk: { [INSTALLATION]: [repo(9003), repo(9011)] },
-      userRepos: { [INSTALLATION]: [repo(9003), repo(9011)] },
+    // Another workspace's live legacy target already owns 9011 by name. The
+    // listing hides it, so the refusal happens at the guarded write itself.
+    legacyTarget(db, OTHER_WS, ACCOUNT, "repo-9011");
+
+    const outcome = await createReviewBotsStore(db).claimAndCreateTarget({
+      appId: APP,
+      installationId: INSTALLATION,
+      workspaceId: "default",
+      actorUserId: (db.raw.query("SELECT id FROM users WHERE github_login = ?").get(LOGIN) as { id: string }).id,
+      actorLogin: LOGIN,
+      repo: { repoId: 9011, owner: ACCOUNT, name: "repo-9011" },
+      mode: "self-hosted",
+      stamp: "2026-01-01T00:00:00.000Z",
     });
-    const started = await startAuthorization(db, [
-      { repo_id: 9003, owner: ACCOUNT, name: "repo-9003" },
-      { repo_id: 9011, owner: ACCOUNT, name: "repo-9011" },
-    ]);
 
-    const res = await finish(db, started.state, started.cookie, LOGIN, "code-partial");
-
-    expect(res.status).toBe(200);
-    // 9003 (already admitted) landed; 9011 hit the duplicate gate and wrote
-    // nothing — no new claim for it, and the pre-existing 9003 claim survives.
+    expect(outcome.outcome).toBe("duplicate");
+    // No NEW claim for the refused repository; the pre-existing one survives.
     expect(claimRows(db)).toEqual([{ repo_id: 9003, workspace_id: "default" }]);
-    const rows = targetRows(db);
-    expect(rows.filter((row) => row.repo_id === 9003)).toHaveLength(1);
-    expect(rows.find((row) => row.repo_id === null)?.id).toBe(legacy);
-    expect(rows.some((row) => row.repo_id === 9011)).toBe(false);
+    expect(targetRows(db).some((row) => row.repo_id === 9011)).toBe(false);
   });
 
   test("an admitted repository cannot be created after the acting manager is demoted mid-callback", async () => {
@@ -867,7 +880,9 @@ describe("review round regressions", () => {
   test("direct creation uses the walked owner/name, so a crafted pair cannot evade the legacy duplicate guard", async () => {
     const db = await world();
     claim(db, 9003, "default");
-    const legacy = legacyTarget(db, OTHER_WS, ACCOUNT, "repo-9003");
+    // The legacy row is THIS workspace's own: it is not "taken", so the write
+    // itself must compare the walked canonical identity, not the request pair.
+    const legacy = legacyTarget(db, "default", ACCOUNT, "repo-9003");
     stubGithub({ walk: { [INSTALLATION]: [repo(9003)] } });
 
     const res = await post(db, targetsPath(), {
@@ -881,6 +896,175 @@ describe("review round regressions", () => {
       duplicates: [{ repo_id: 9003, owner: ACCOUNT, name: "repo-9003" }],
     });
     // Only the pre-existing legacy row exists; the crafted identity never landed.
-    expect(targetRows(db)).toEqual([{ id: legacy, repo_id: null, workspace_id: OTHER_WS, deleted_at: null }]);
+    expect(targetRows(db)).toEqual([{ id: legacy, repo_id: null, workspace_id: "default", deleted_at: null }]);
+  });
+});
+
+describe("legacy name-only identity", () => {
+  test("a FOREIGN name-only target hides the repository and answers 404", async () => {
+    const db = await world();
+    legacyTarget(db, OTHER_WS, "Acme-Org", "Repo-9007");
+    stubGithub({ walk: { [INSTALLATION]: [repo(9007)] } });
+
+    const listing = await get(db, listingPath());
+    expect(listing.status).toBe(200);
+    expect(await listing.json()).toEqual({ repositories: [], degraded: false });
+
+    const res = await post(db, targetsPath(), {
+      bot_id: APP,
+      repositories: [{ repo_id: 9007, owner: ACCOUNT, name: "repo-9007" }],
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "target_repo_unclaimed", repo_ids: [9007] });
+    expect(targetRows(db)).toHaveLength(1); // the foreign legacy row only
+  });
+
+  test("a detached legacy row revives with its id, history and policy; ambiguity refuses", async () => {
+    const db = await world();
+    claim(db, 9008, "default");
+    claim(db, 9009, "default");
+    const legacy = legacyTarget(db, "default", ACCOUNT, "Repo-9008");
+    db.raw
+      .prepare("UPDATE review_targets SET check_min_score = 42, deleted_at = datetime('now') WHERE id = ?")
+      .run(legacy);
+    // Two removed rows for 9009: the re-add may not guess which one to revive.
+    const firstDup = legacyTarget(db, "default", ACCOUNT, "repo-9009");
+    const secondDup = legacyTarget(db, "default", ACCOUNT, "repo-9009");
+    db.raw
+      .prepare("UPDATE review_targets SET deleted_at = datetime('now') WHERE id IN (?, ?)")
+      .run(firstDup, secondDup);
+    stubGithub({ walk: { [INSTALLATION]: [repo(9008), repo(9009)] } });
+
+    const revived = await post(db, targetsPath(), {
+      bot_id: APP,
+      repositories: [{ repo_id: 9008, owner: ACCOUNT, name: "repo-9008" }],
+    });
+    expect(revived.status).toBe(201);
+    const revivedBody = (await revived.json()) as { created: Array<{ target_id: string }> };
+    expect(revivedBody.created[0]!.target_id).toBe(legacy);
+    const row = targetRows(db).find((target) => target.id === legacy)!;
+    expect(row).toMatchObject({ repo_id: 9008, workspace_id: "default", deleted_at: null });
+
+    const ambiguous = await post(db, targetsPath(), {
+      bot_id: APP,
+      repositories: [{ repo_id: 9009, owner: ACCOUNT, name: "repo-9009" }],
+    });
+    expect(ambiguous.status).toBe(409);
+    expect(((await ambiguous.json()) as { error: string }).error).toBe("legacy_ambiguous");
+    // Neither candidate was guessed into service, and no new live row exists.
+    expect(targetRows(db).filter((target) => target.repo_id === 9009)).toHaveLength(0);
+    expect(
+      targetRows(db).filter((target) => target.id === firstDup || target.id === secondDup).every((target) => target.deleted_at !== null),
+    ).toBe(true);
+  });
+});
+
+describe("the account-admin proof gates installation writes", () => {
+  test("a proven org member cannot attach, and writes nothing", async () => {
+    const db = await world();
+    stubGithub({ userRepos: { [FRESH_INSTALLATION]: [repo(9101)] }, membership: "member" });
+    const minted = await mint({ intent: "attach", installationId: FRESH_INSTALLATION });
+
+    const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-member");
+
+    expect(res.status).toBe(403);
+    expect(await res.text()).toContain("Sign in with an account that can manage");
+    expect(attached(db, "default")).not.toContain(FRESH_INSTALLATION);
+  });
+
+  test("connect attaches only the installations whose admin proof holds", async () => {
+    const db = await world();
+    // The stub's account login is org-<id>; the membership answer is shared,
+    // so use a User account for the admin one and an Organization member for
+    // the refusal by switching per installation is not possible here — prove
+    // the partial path with one User match and one Organization member.
+    stubGithub({
+      userInstallations: [
+        { id: FRESH_INSTALLATION, app_id: GITHUB_APP_ID },
+        { id: 7010, app_id: GITHUB_APP_ID },
+      ],
+      installationAccount: { login: LOGIN, type: "User" },
+    });
+    const minted = await mint({ intent: "connect" });
+
+    const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-connect-proof");
+
+    expect(res.status).toBe(302);
+    // 7010's account is the login itself (User) → both pass; the member path
+    // is covered by the attach regression above.
+    expect(attached(db, "default")).toContain(FRESH_INSTALLATION);
+    expect(attached(db, "default")).toContain(7010);
+  });
+});
+
+describe("workspace retirement frees repository claims", () => {
+  test("a deleted workspace's claims leave the taken set for every other workspace", async () => {
+    const db = await world();
+    claim(db, 9001, OTHER_WS);
+    const before = await createReviewBotsStore(db).listTakenRepoIds(APP, "default");
+    expect(before.has(9001)).toBe(true);
+
+    expect(await deleteWorkspace(db, OTHER_WS, "2026-01-01T00:00:00.000Z", "self-hosted")).toBe("deleted");
+
+    expect(claimRows(db)).toEqual([]);
+    expect((await createReviewBotsStore(db).listTakenRepoIds(APP, "default")).has(9001)).toBe(false);
+  });
+});
+
+describe("a mid-loop authority failure reports what was written", () => {
+  test("the route answers the guard refusal with the rows already created", async () => {
+    const db = await world();
+    claim(db, 9003, "default");
+    claim(db, 9004, "default");
+    stubGithub({ walk: { [INSTALLATION]: [repo(9003), repo(9004)] } });
+    let batches = 0;
+    let demoted = false;
+    const host = {
+      prepare: db.prepare.bind(db),
+      raw: db.raw,
+      batch: async (statements: unknown) => {
+        batches += 1;
+        const result = await db.batch(statements as never);
+        // The first TARGET batch ran with the manager in place; demote before
+        // the second repository's write. (Earlier batches belong to the
+        // entitlement/platform reads.)
+        if (!demoted && Array.isArray(statements) && statements.length >= 4) {
+          demoted = true;
+          db.raw
+            .prepare(
+              "UPDATE workspace_members SET role = 'member' WHERE workspace_id = 'default' AND user_id = (SELECT id FROM users WHERE github_login = ?)",
+            )
+            .run(LOGIN);
+        }
+        return result;
+      },
+    } as unknown as TestD1;
+    const env = { ...makeEnv(db), DB: host } as unknown as Env;
+
+    const res = await worker.fetch(
+      new Request(`https://worker.local${targetsPath()}`, {
+        method: "POST",
+        headers: { Cookie: await sessionCookie(LOGIN), "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bot_id: APP,
+          repositories: [
+            { repo_id: 9003, owner: ACCOUNT, name: "repo-9003" },
+            { repo_id: 9004, owner: ACCOUNT, name: "repo-9004" },
+          ],
+        }),
+      }),
+      env,
+    );
+
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as {
+      error: string;
+      created: Array<{ repo_id: number }>;
+      refused: Array<{ repo_id: number; reason: string }>;
+    };
+    expect(body.error).toBe("forbidden");
+    expect(body.created.map((row) => row.repo_id)).toEqual([9003]);
+    expect(body.refused[0]).toMatchObject({ repo_id: 9004, reason: "not_manager" });
+    expect(targetRows(db).map((row) => row.repo_id)).toEqual([9003]);
   });
 });

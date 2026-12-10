@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Search, X } from "lucide-react";
 import { t, type Locale } from "../../i18n";
-import type { InstallationRepository } from "../pages/data";
+import { ADD_REPOSITORY_LIMIT, type InstallationRepository } from "../pages/data";
 import { StatusBadge, cn } from "@design-system";
 
 /**
@@ -34,14 +34,20 @@ function optionId(listboxId: string, repoId: number): string {
 function isRowDisabled(
   repo: InstallationRepository,
   existingRepoIds: ReadonlySet<number>,
+  selectedRepoIds: ReadonlySet<number>,
+  limit: number,
 ): boolean {
   // `claimed` is THIS workspace's live target: the repository is already added.
-  return existingRepoIds.has(repo.repo_id) || repo.claimed;
+  if (existingRepoIds.has(repo.repo_id) || repo.claimed) return true;
+  // At the batch limit only selected rows stay tappable (to deselect); an
+  // unselected row would make the submit the server must refuse.
+  return selectedRepoIds.size >= limit && !selectedRepoIds.has(repo.repo_id);
 }
 
 function stepEnabledIndex(
   visible: readonly InstallationRepository[],
   existingRepoIds: ReadonlySet<number>,
+  selectedRepoIds: ReadonlySet<number>,
   current: number,
   step: 1 | -1,
 ): number {
@@ -52,12 +58,14 @@ function stepEnabledIndex(
         : visible.length
       : current;
   for (let index = start + step; index >= 0 && index < visible.length; index += step) {
-    if (!isRowDisabled(visible[index]!, existingRepoIds)) return index;
+    if (!isRowDisabled(visible[index]!, existingRepoIds, selectedRepoIds, ADD_REPOSITORY_LIMIT)) {
+      return index;
+    }
   }
   if (
     current >= 0 &&
     current < visible.length &&
-    !isRowDisabled(visible[current]!, existingRepoIds)
+    !isRowDisabled(visible[current]!, existingRepoIds, selectedRepoIds, ADD_REPOSITORY_LIMIT)
   ) {
     return current;
   }
@@ -200,7 +208,7 @@ export function RepositoryComboboxPanel({
         <div className="max-h-76 overflow-y-auto py-1">
           {visible.map((repo, idx) => {
             const added = existingRepoIds.has(repo.repo_id) || repo.claimed;
-            const rowDisabled = added;
+            const rowDisabled = isRowDisabled(repo, existingRepoIds, selectedRepoIds, ADD_REPOSITORY_LIMIT);
             const checked = added || selectedRepoIds.has(repo.repo_id);
             const isActive = idx === activeIndex && !rowDisabled;
             const rowId = optionId(listboxId, repo.repo_id);
@@ -299,7 +307,8 @@ export function RepositoryCombobox({
   const visible = matches.slice(0, REPOSITORY_LIST_CAP);
   const rawActiveRepo = activeIndex >= 0 ? visible[activeIndex] : undefined;
   const activeRepo =
-    rawActiveRepo !== undefined && !isRowDisabled(rawActiveRepo, existingRepoIds)
+    rawActiveRepo !== undefined &&
+    !isRowDisabled(rawActiveRepo, existingRepoIds, selectedRepoIds, ADD_REPOSITORY_LIMIT)
       ? rawActiveRepo
       : undefined;
 
@@ -401,6 +410,7 @@ export function RepositoryCombobox({
                     stepEnabledIndex(
                       visible,
                       existingRepoIds,
+                      selectedRepoIds,
                       -1,
                       event.key === "ArrowDown" ? 1 : -1,
                     ),
@@ -416,10 +426,10 @@ export function RepositoryCombobox({
                 setActiveIndex(-1);
               } else if (event.key === "ArrowDown") {
                 event.preventDefault();
-                setActiveIndex((index) => stepEnabledIndex(visible, existingRepoIds, index, 1));
+                setActiveIndex((index) => stepEnabledIndex(visible, existingRepoIds, selectedRepoIds, index, 1));
               } else if (event.key === "ArrowUp") {
                 event.preventDefault();
-                setActiveIndex((index) => stepEnabledIndex(visible, existingRepoIds, index, -1));
+                setActiveIndex((index) => stepEnabledIndex(visible, existingRepoIds, selectedRepoIds, index, -1));
               } else if (event.key === "Enter" && activeRepo !== undefined) {
                 event.preventDefault();
                 if (!busy) {
