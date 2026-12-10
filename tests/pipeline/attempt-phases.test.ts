@@ -99,6 +99,7 @@ const {
   admitAttemptInput,
   inspectWorkflowInput,
   failureCodeOf,
+  recoveryPrepared,
   WorkflowInputOverflowError,
   settleSkippedRow,
   transientFactsOf,
@@ -2673,8 +2674,9 @@ describe("the SEC-01 publish gate", () => {
 
   test("a recovered snapshot keeps the shipped recheck round's attribution and duty", async () => {
     // The snapshot exists for a host that lost its instance: the recovered
-    // collect must account the SAME shipped round the live invocation did, with
-    // the recheck input's presence (never its bodies) carried across the encode.
+    // collect must account the SAME shipped round the live invocation did. The
+    // durable artifact keeps the FULL paid input; the collect/publish boundary
+    // works from its compact projection.
     const { deps, db, ref, prepared } = await reviewedEcho("plain text", false, async (seedDb) => {
       await seedPriorPublication(seedDb);
       await seedOpenTarget(seedDb);
@@ -2699,14 +2701,18 @@ describe("the SEC-01 publish gate", () => {
     });
     if (decoded === null) throw new Error("the snapshot did not round-trip");
 
-    expect(decoded.prepared.recheckInput).toMatchObject({
+    // The artifact carries the shipped round's full input, bodies included.
+    expect(decoded.prepared.recheckInput).toEqual(prepared.recheckInput);
+    // The boundary the recovered collect actually consumes is the compact one.
+    const compact = recoveryPrepared(decoded.prepared);
+    expect(compact.recheckInput).toMatchObject({
       schema: prepared.recheckInput!.schema,
       headSha: prepared.recheckInput!.headSha,
       targets: [],
       evidence: [],
     });
 
-    await collectAttempt(deps, decoded.ref, decoded.prepared);
+    await collectAttempt(deps, decoded.ref, compact);
 
     // The recovered round still emits its attribution and records the shipped
     // seat detail the refusal/duty paths read.
@@ -11250,6 +11256,95 @@ describe("the adoption-input inspection and its typed refusal", () => {
     }));
     return { ...prepared, targets };
   }
+
+  test("the admitted artifact keeps the FULL paid input and the replay returns it", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const target = {
+      rowId: "row-1",
+      findingId: "finding-1",
+      original: {
+        title: "A finding",
+        body: "the original finding body",
+        filePath: "src/a.ts",
+        lineStart: 3,
+        lineEnd: 4,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: { verdict: "still present", explanation: "the line is unchanged" },
+      associationIds: ["a-1"],
+    };
+    const full = {
+      ...prepared,
+      prContext: { prBody: "The PR body the report needs", issues: [{ number: 7, title: "An issue", body: "issue body" }] },
+      discussion: {
+        ...prepared.discussion,
+        items: [
+          {
+            source: "issue" as const,
+            associationId: null,
+            id: "comment-1",
+            author: "octocat",
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+            body: "a comment body",
+            ownAuthor: false,
+          },
+        ],
+      },
+      targets: [target],
+      recheckInput: {
+        schema: "mstar-recheck/1",
+        headSha: SHA,
+        targets: [target],
+        evidence: [{ kind: "comment", id: "c-1", body: "an evidence body" }],
+        discussion: { ...prepared.discussion, items: [] },
+      },
+    } as unknown as PreparedAttempt;
+
+    const admitted = await admitAttemptInput(deps, ref, full);
+    expect(admitted.kind).toBe("admitted");
+    if (admitted.kind !== "admitted") throw new Error("the full input was not admitted");
+
+    // A differing rebuild must not replace the artifact; the replay decodes the
+    // FULL stored paid input, not a compact projection.
+    const rebuilt: PreparedAttempt = { ...full, diffText: "a different rebuild" };
+    const replay = await admitAttemptInput(deps, ref, rebuilt);
+    expect(replay.kind).toBe("admitted");
+    if (replay.kind !== "admitted") throw new Error("the replay was not admitted");
+
+    const paid = replay.prepared;
+    expect(paid).toEqual(admitted.prepared);
+    expect(paid.prContext?.prBody).toBe("The PR body the report needs");
+    expect(paid.targets[0]?.original.body).toBe("the original finding body");
+    expect(paid.targets[0]?.lastAssessment).toMatchObject({ verdict: "still present" });
+    expect(paid.discussion.items[0]?.body).toBe("a comment body");
+    expect(paid.recheckInput?.evidence).toHaveLength(1);
+    expect(paid.recheckInput?.targets[0]?.original.body).toBe("the original finding body");
+    expect(paid.diffText).toBe(prepared.diffText);
+    // The durable artifact itself keeps those bytes.
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(stored.json).toContain("The PR body the report needs");
+    expect(stored.json).toContain("the original finding body");
+  });
 
   test("a LARGER rebuild never replaces the admitted artifact", async () => {
     const { deps, db, ref, prepared, artifact } = await admittedFixture();
