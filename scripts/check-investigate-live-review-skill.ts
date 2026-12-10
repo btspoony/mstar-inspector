@@ -386,7 +386,6 @@ const DOC_CHECKS: DocCheck[] = [
     run: (doc) => {
       const failures: string[] = [];
       const text = doc.text;
-      if (!text.includes("--truncate-output-limit")) failures.push("workflow output is not truncated");
       if (!text.includes("COUNT(*) AS events")) failures.push("the chronology has no count-first statement");
       if (!text.includes("substr(data_json, 1, 2000) AS data_preview")) {
         failures.push("data_json is not selected as a bounded preview");
@@ -395,13 +394,19 @@ const DOC_CHECKS: DocCheck[] = [
         failures.push("content is not selected as a bounded preview");
       }
       for (const block of doc.block("sql")) {
-        for (const line of block.split(/\r?\n/)) {
-          if (!line.startsWith("SELECT ")) continue;
-          if (line.includes("data_json") && !line.includes("substr(") && !line.includes("json_extract(")) {
-            failures.push(`unbounded data_json selection: ${line.trim()}`);
-          }
-          if (line.includes("content") && !line.includes("substr(")) {
-            failures.push(`unbounded content selection: ${line.trim()}`);
+        for (const statement of block.split(";")) {
+          const lines = statement.split(/\r?\n/);
+          const fromIndex = lines.findIndex((line) => /^\s*FROM\s/i.test(line));
+          const selectList = (fromIndex === -1 ? lines : lines.slice(0, fromIndex)).join("\n");
+          if (!/^\s*SELECT\b/i.test(selectList)) continue;
+          for (const token of selectList.matchAll(/\b(data_json|content)\b/g)) {
+            const index = token.index ?? 0;
+            const before = selectList.slice(0, index).trimEnd();
+            if (!/(substr|json_extract)\($/.test(before)) {
+              failures.push(
+                `unbounded ${token[1]} in the select list: ${selectList.replace(/\s+/g, " ").trim().slice(0, 80)}`,
+              );
+            }
           }
         }
       }
@@ -425,14 +430,23 @@ const DOC_CHECKS: DocCheck[] = [
       const workflow = doc.commandLines.find((line) => line.startsWith("wrangler workflows instances describe "));
       if (workflow === undefined) {
         failures.push("the workflow command is missing");
+      } else if (!workflow.includes("| jq ")) {
+        failures.push("the workflow response is printed unprojected");
       } else {
-        if (!workflow.includes("--truncate-output-limit")) {
-          failures.push("the workflow command does not bound step output");
+        if (workflow.includes("--truncate-output-limit")) {
+          failures.push("the command carries a flag that does not affect the --json response");
         }
-        if (!workflow.includes("| jq ")) {
-          failures.push("the workflow response is printed unprojected");
-        } else if (!workflow.includes(".[0:200]")) {
-          failures.push("the workflow projection carries no output preview bound");
+        const program = workflow.slice(workflow.indexOf("| jq "));
+        const boundedError = 'error: ((.error // "") | tostring | .[0:200])';
+        const bounded = program.split(boundedError).length - 1;
+        if (bounded !== 3) {
+          failures.push(`the projection bounds ${bounded} of 3 error levels (instance, step, attempt)`);
+        }
+        if (/(^|[,{])\s*error\s*[,}]/.test(program)) {
+          failures.push("the projection emits a whole error object");
+        }
+        if (!program.includes(".[0:200]")) {
+          failures.push("the workflow projection carries no preview bound");
         }
       }
       return failures;
@@ -568,9 +582,32 @@ const SELF_TESTS: SelfTest[] = [
     mutate: (text) => text.replace("LIMIT 200", ""),
   },
   {
-    id: "workflow-output-not-truncated",
+    id: "bare-data-json-in-select-list",
     check: "doc.bounded-reads",
-    mutate: (text) => text.replace("--truncate-output-limit 200 ", ""),
+    mutate: (text) =>
+      text.replace(
+        "SELECT id, ts_ms, event, outcome, error_code,\n       substr(data_json, 1, 2000) AS data_preview",
+        "SELECT id, ts_ms, event, outcome, error_code,\n       data_json\n       substr(data_json, 1, 2000) AS data_preview",
+      ),
+  },
+  {
+    id: "bare-content-in-select-list",
+    check: "doc.bounded-reads",
+    mutate: (text) =>
+      text.replace(
+        "SELECT id, ts_ms, event, substr(content, 1, 2000) AS content_preview",
+        "SELECT id, ts_ms, event,\n       content\n       substr(content, 1, 2000) AS content_preview",
+      ),
+  },
+  {
+    id: "workflow-error-unbounded",
+    check: "doc.bounded-reads",
+    mutate: (text) => text.split('error: ((.error // "") | tostring | .[0:200])').join("error"),
+  },
+  {
+    id: "flag-claimed-as-json-bound",
+    check: "doc.bounded-reads",
+    mutate: (text) => text.replace("--json $ENV_FLAG \\", "--json --truncate-output-limit 200 $ENV_FLAG \\"),
   },
   {
     id: "handoff-head-filter-removed",
