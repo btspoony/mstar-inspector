@@ -21,6 +21,7 @@ type CheckRun = {
   external_id: string;
   status: string;
   started_at: string;
+  completed_at?: string | null;
 };
 
 type CheckRow = {
@@ -55,6 +56,7 @@ export type Facts = {
   pr_url: string;
   head_ref_oid?: string;
   pr_updated_at?: string;
+  now?: string;
   total?: number;
   returned?: number;
   matching?: number;
@@ -132,6 +134,29 @@ function prScope(url: string): PrScope | null {
   return { owner, repo, number: Number(number), canonical: `https://github.com/${owner}/${repo}/pull/${number}` };
 }
 
+type Window = { start: number; end: number };
+
+const DAY_MS = 86_400_000;
+
+function isoMs(value: string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/** Check-anchored window, PR-activity fallback, or null when neither is usable. */
+function incidentWindow(facts: Facts, runs: CheckRun[]): Window | null {
+  const starts = runs.map((run) => isoMs(run.started_at)).filter((ms): ms is number => ms !== null);
+  const anchorStart = starts.length > 0 ? Math.max(...starts) : isoMs(facts.pr_updated_at);
+  if (anchorStart === null) return null;
+  const completions = runs.map((run) => isoMs(run.completed_at)).filter((ms): ms is number => ms !== null);
+  const anchorEnd = completions.length > 0 ? Math.max(...completions) : anchorStart;
+  const now = isoMs(facts.now) ?? Number.POSITIVE_INFINITY;
+  return { start: anchorStart - DAY_MS, end: Math.max(anchorEnd, now) };
+}
+
 function stop(gate: string, reason: string, extra: Partial<Decision> = {}): Decision {
   return { outcome: "stop", gate, reason, selectedCheckBound: false, ...extra };
 }
@@ -146,10 +171,11 @@ function compareRuns(a: CheckRun, b: CheckRun): number {
   return b.id - a.id;
 }
 
-function handoffPath(facts: Facts, head: string, counts: Partial<Decision>): Decision {
+function handoffPath(facts: Facts, head: string, counts: Partial<Decision>, window: Window): Decision {
   const all = facts.handoffs ?? [];
-  const matched = all.filter((h) => h.payload_head_sha === head);
-  const unattributable = all.filter((h) => h.payload_head_sha === null).length;
+  const inWindow = (row: HandoffRow): boolean => row.created_ms >= window.start && row.created_ms < window.end;
+  const matched = all.filter((h) => h.payload_head_sha === head && inWindow(h));
+  const unattributable = all.filter((h) => h.payload_head_sha === null && inWindow(h)).length;
   if (matched.length === 0) {
     return stop("G7", "no-admission-for-head", { ...counts, unattributable });
   }
@@ -222,11 +248,10 @@ export function decide(facts: Facts): Decision {
 
   if (counts.eligible === 0) {
     if (pagePartial) return stop("G4", "page-partial", counts);
-    const hasCheckTime = runs.some((run) => run.started_at.length > 0);
-    if (!hasCheckTime && facts.pr_updated_at === undefined) {
-      return stop("G7", "no-incident-anchor", counts);
-    }
-    return handoffPath(facts, head, { ...counts, anchor: hasCheckTime ? "check" : "pr" });
+    const window = incidentWindow(facts, runs);
+    if (window === null) return stop("G7", "no-incident-anchor", counts);
+    const anchor: "check" | "pr" = runs.some((run) => isoMs(run.started_at) !== null) ? "check" : "pr";
+    return handoffPath(facts, head, { ...counts, anchor }, window);
   }
 
   const selected = candidates.map((candidate) => candidate.run).sort(compareRuns)[0];
@@ -249,7 +274,11 @@ export function decide(facts: Facts): Decision {
   );
   if (launches.length > 1) return stop("G6", "multiple-launches", counts);
   const launch = launches[0];
-  if (launch === undefined) return handoffPath(facts, head, counts);
+  if (launch === undefined) {
+    const window = incidentWindow(facts, runs);
+    if (window === null) return stop("G7", "no-incident-anchor", counts);
+    return handoffPath(facts, head, { ...counts, anchor: "check" }, window);
+  }
 
   const attempt = launch.attempt_id;
   const bound = (facts.handoffs ?? []).filter((h) => h.attempt_id === attempt);
@@ -494,8 +523,12 @@ const DOC_CHECKS: DocCheck[] = [
       const publication = blocks.find((block) => block.includes("FROM review_publications"));
       if (publication === undefined) failures.push("the publication read is missing");
       else if (!/LIMIT 10;/.test(publication)) failures.push("the publication read is not capped at ten rows");
-      else if (!publication.includes("created_ms >= '<window-start>'")) {
+      else if (!publication.includes("created_ms >= <window-start-ms>")) {
         failures.push("the publication read has no incident window");
+      } else if (!publication.includes("COALESCE(json_extract(payload_json, '$.admittedAttemptId')")) {
+        failures.push("the publication read does not use the indexed attempt identity");
+      } else if (!publication.includes("app_id = '<app-id>'")) {
+        failures.push("the publication read is not scope-prefixed");
       }
 
       const boundTerminal = blocks.find(
@@ -529,7 +562,9 @@ const DOC_CHECKS: DocCheck[] = [
       const failureRead = blocks.find((block) => block.includes("FROM review_failures"));
       if (failureRead === undefined) failures.push("the failure read is missing");
       else if (!/LIMIT 20;/.test(failureRead)) failures.push("the failure read is not capped");
-      else if (!failureRead.includes("created_at >=")) failures.push("the failure read has no time window");
+      else if (!failureRead.includes("created_at >= '<window-start-utc>'")) {
+        failures.push("the failure read has no typed time window");
+      }
       else if (!failureRead.includes("created_at <")) failures.push("the failure read has no window end");
 
       const deliveryCount = blocks.find((block) => block.includes("FROM webhook_deliveries"));
@@ -614,6 +649,9 @@ const DOC_CHECKS: DocCheck[] = [
         if (!noCheckRow.includes("no such handoff was observed")) {
           failures.push("the absent-handoff outcome is missing");
         }
+        if (!text.includes("no matching handoff row was observed in the incident window")) {
+          failures.push("the zero-row result is still stated as a missing admission");
+        }
       }
       return failures;
     },
@@ -629,15 +667,15 @@ const DOC_CHECKS: DocCheck[] = [
       const nullHead = blocks.find((block) => block.includes("json_extract(payload_json, '$.head_sha') IS NULL"));
       if (headProbe === undefined) failures.push("the head-matched handoff probe is missing");
       else if (
-        !headProbe.includes("created_ms >= '<window-start>'") ||
-        !headProbe.includes("created_ms < '<window-end>'")
+        !headProbe.includes("created_ms >= <window-start-ms>") ||
+        !headProbe.includes("created_ms < <window-end-ms>")
       ) {
         failures.push("the head-matched handoff probe has no incident window");
       }
       if (nullHead === undefined) failures.push("the null-head preview is missing");
       else if (
-        !nullHead.includes("created_ms >= '<window-start>'") ||
-        !nullHead.includes("created_ms < '<window-end>'")
+        !nullHead.includes("created_ms >= <window-start-ms>") ||
+        !nullHead.includes("created_ms < <window-end-ms>")
       ) {
         failures.push("the null-head preview has no incident window");
       }
@@ -1080,7 +1118,7 @@ const SELF_TESTS: SelfTest[] = [
     check: "doc.head-scoped-handoff",
     mutate: (text) =>
       text.replace(
-        "  AND json_extract(payload_json, '$.head_sha') = '<head>'\n  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'\n",
+        "  AND json_extract(payload_json, '$.head_sha') = '<head>'\n  AND created_ms >= <window-start-ms> AND created_ms < <window-end-ms>\n",
         "  AND json_extract(payload_json, '$.head_sha') = '<head>'\n",
       ),
   },
@@ -1089,7 +1127,7 @@ const SELF_TESTS: SelfTest[] = [
     check: "doc.head-scoped-handoff",
     mutate: (text) =>
       text.replace(
-        "  AND json_extract(payload_json, '$.head_sha') IS NULL\n  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'\n",
+        "  AND json_extract(payload_json, '$.head_sha') IS NULL\n  AND created_ms >= <window-start-ms> AND created_ms < <window-end-ms>\n",
         "  AND json_extract(payload_json, '$.head_sha') IS NULL\n",
       ),
   },
@@ -1098,8 +1136,31 @@ const SELF_TESTS: SelfTest[] = [
     check: "doc.query-caps",
     mutate: (text) =>
       text.replace(
-        "    OR json_extract(payload_json, '$.attemptId') = '<attempt>')\n  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'\n",
-        "    OR json_extract(payload_json, '$.attemptId') = '<attempt>')\n",
+        "               json_extract(payload_json, '$.attemptId')) = '<attempt>'\n  AND created_ms >= <window-start-ms> AND created_ms < <window-end-ms>\n",
+        "               json_extract(payload_json, '$.attemptId')) = '<attempt>'\n",
+      ),
+  },
+  {
+    id: "utc-window-merged",
+    check: "doc.query-caps",
+    mutate: (text) => text.replace("created_at >= '<window-start-utc>'", "created_at >= <window-start-ms>"),
+  },
+  {
+    id: "zero-row-claims-admission",
+    check: "doc.admission-boundary",
+    mutate: (text) =>
+      text.replace(
+        "no matching handoff row was observed in the incident window",
+        "no admission is recorded for this head",
+      ),
+  },
+  {
+    id: "publication-index-path-removed",
+    check: "doc.query-caps",
+    mutate: (text) =>
+      text.replace(
+        "COALESCE(json_extract(payload_json, '$.admittedAttemptId'),\n               json_extract(payload_json, '$.attemptId')) = '<attempt>'",
+        "json_extract(payload_json, '$.admittedAttemptId') = '<attempt>'",
       ),
   },
   {
@@ -1169,7 +1230,7 @@ const SELF_TESTS: SelfTest[] = [
     check: "doc.query-caps",
     mutate: (text) =>
       text.replace(
-        "repository_full_name = '<owner>/<repo>'\n  AND created_at >= '<window-start>' AND created_at < '<window-end>'",
+        "repository_full_name = '<owner>/<repo>'\n  AND created_at >= '<window-start-utc>' AND created_at < '<window-end-utc>'",
         "repository_full_name = '<owner>/<repo>'",
       ),
   },

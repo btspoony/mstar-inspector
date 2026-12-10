@@ -48,7 +48,7 @@ Then freeze one row of this table for the whole investigation. It mirrors the ru
 
 State the five resolved resource names and `ENV_FLAG` in the report header before the first cloud read. A production read that omits `--env production` reads staging: its rows are discarded, never reported. Carry the resolved values as shell variables — `OWNER`, `REPO`, `PR`, `HEAD`, `ATTEMPT`, `D1`, `WORKFLOW`, `ENV_FLAG` — and reuse them verbatim; a resource name is never retyped from memory.
 
-**Incident window.** `<window-start>` is 24 hours before the Check run's `started_at`; `<window-end>` is the later of its `completed_at` and now, or — when `completed_at` is null — the later of `started_at` and now. On the admission route the anchor is the newest Check run observed on this head for this PR, whichever class it fell in. When the head has no Check run at all, fall back to the PR's `updatedAt` from Phase 1: start 24 hours before it and end at the later of `updatedAt` and now. That is a **PR-activity window**, not proof of when the delivery happened. `Unconfirmed` remains only when neither the Check timestamps nor `updatedAt` are usable — never fall back to scanning the table. Every query that carries this window uses it as its **work** bound — `LIMIT` bounds returned rows, never rows scanned.
+**Incident window.** `<window-start>` is 24 hours before the Check run's `started_at`; `<window-end>` is the later of its `completed_at` and now, or — when `completed_at` is null — the later of `started_at` and now. On the admission route the anchor is the newest Check run observed on this head for this PR, whichever class it fell in. When the head has no Check run at all, fall back to the PR's `updatedAt` from Phase 1: start 24 hours before it and end at the later of `updatedAt` and now. That is a **PR-activity window**, not proof of when the delivery happened. `Unconfirmed` remains only when neither the Check timestamps nor `updatedAt` are usable — never fall back to scanning the table. Every query that carries this window uses it as its **work** bound — `LIMIT` bounds returned rows, never rows scanned. The placeholders carry their type: `<window-start-ms>` / `<window-end-ms>` for the epoch-millisecond columns, and `<window-start-utc>` / `<window-end-utc>` for the SQLite UTC-text `created_at` columns — the same instants rendered as `YYYY-MM-DD HH:MM:SS`.
 
 Run every D1 statement below in **Workers & Pages → D1 → the resolved database → Console**, or from a shell with `SQL` set to that one statement:
 
@@ -70,6 +70,7 @@ gh api --hostname github.com "repos/$OWNER/$REPO/commits/$HEAD/check-runs?per_pa
 
 ```sql
 SELECT id, generation, external_id, check_run_id, head_sha, owner, repo, pr_number,
+       app_id, installation_id,
        attempt_key, create_state, desired, observed, recovery_state,
        publication_id, terminal_ms, terminal_failure_status,
        last_error IS NOT NULL AS has_last_error, length(last_error) AS last_error_len,
@@ -146,11 +147,11 @@ WHERE json_extract(payload_json, '$.owner') = '<owner>'
   AND json_extract(payload_json, '$.repo') = '<repo>'
   AND json_extract(payload_json, '$.pr_number') = <number>
   AND json_extract(payload_json, '$.head_sha') = '<head>'
-  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'
+  AND created_ms >= <window-start-ms> AND created_ms < <window-end-ms>
 LIMIT 20;
 ```
 
-The filter is positive: a row is this head's only when its payload head equals `HEAD`. Exactly one row proves an **independent admission for this head**, not ownership of the selected Check: nothing in the schema binds a Check row to a delivery before a launch exists — `review_launches` is the only Check-to-attempt association and this route has none, `review_checks.attach_delivery_id` holds the GitHub delivery id or a minted UUID rather than the handoff `delivery_key`, and a pre-admission Check fact is written with the delivery key but carries no check id. Zero rows → no admission is recorded for this head. Several rows → report each `delivery_key` with its state, `attempt_id` and `created_ms`, and stop with `Unconfirmed`; do not prefer the newest.
+The filter is positive: a row is this head's only when its payload head equals `HEAD`. Exactly one row proves an **independent admission for this head**, not ownership of the selected Check: nothing in the schema binds a Check row to a delivery before a launch exists — `review_launches` is the only Check-to-attempt association and this route has none, `review_checks.attach_delivery_id` holds the GitHub delivery id or a minted UUID rather than the handoff `delivery_key`, and a pre-admission Check fact is written with the delivery key but carries no check id. Zero matching rows → no matching handoff row was observed in the incident window. Several rows → report each `delivery_key` with its state, `attempt_id` and `created_ms`, and stop with `Unconfirmed`; do not prefer the newest.
 
 Null-head deliveries are unattributable to any head. Read them as a capped list rather than an aggregate — the JSON predicate cannot be time-bounded — and keep them out of this chain:
 
@@ -161,7 +162,7 @@ WHERE json_extract(payload_json, '$.owner') = '<owner>'
   AND json_extract(payload_json, '$.repo') = '<repo>'
   AND json_extract(payload_json, '$.pr_number') = <number>
   AND json_extract(payload_json, '$.head_sha') IS NULL
-  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'
+  AND created_ms >= <window-start-ms> AND created_ms < <window-end-ms>
 ORDER BY created_ms DESC
 LIMIT 20;
 ```
@@ -307,12 +308,16 @@ SELECT id, kind, phase, recovery_state, attempts, next_attempt_ms,
        length(last_error) AS last_error_len,
        created_ms, updated_ms, confirmed_ms, applied_ms
 FROM review_publications
-WHERE (json_extract(payload_json, '$.admittedAttemptId') = '<attempt>'
-    OR json_extract(payload_json, '$.attemptId') = '<attempt>')
-  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'
+WHERE app_id = '<app-id>' AND installation_id = <installation-id>
+  AND owner = '<owner>' AND repo = '<repo>' AND pr_number = <number>
+  AND COALESCE(json_extract(payload_json, '$.admittedAttemptId'),
+               json_extract(payload_json, '$.attemptId')) = '<attempt>'
+  AND created_ms >= <window-start-ms> AND created_ms < <window-end-ms>
 ORDER BY created_ms
 LIMIT 10;
 ```
+
+This probe is written to `idx_review_publications_attempt_identity` (migration 0101): `(app_id, installation_id, owner, repo, pr_number, COALESCE(admittedAttemptId, attemptId))`. The scope prefix must come first or the index cannot serve the lookup, which is why Phase 1 projects `app_id` and `installation_id` from the Check row; the index carries no head column, so `head_sha` is not an extra seek term and the attempt id — unique per head — is the discriminator.
 
 `review_publications` has no attempt column: `$.admittedAttemptId` (older rows: `$.attemptId`) is the only binding, and the phase is the evidence. Never select `payload_json` or `proof_json` content — the payload is private and the row's phase already answers whether the publication was prepared, sent, confirmed, applied, failed, unknown or superseded. `last_error` is read as existence plus length; its redacted detail is already in the attempt's events. The scope-plus-head uniqueness leaves at most two rows per head, and ten rows is the cap: ten returned means `partial`.
 
@@ -323,7 +328,7 @@ SELECT id, stage, error_code, created_at
 FROM review_failures
 WHERE owner = '<owner>' AND repo = '<repo>' AND pr_number = <number>
   AND head_sha = '<head>'
-  AND created_at >= '<window-start>' AND created_at < '<window-end>'
+  AND created_at >= '<window-start-utc>' AND created_at < '<window-end-utc>'
 ORDER BY created_at DESC
 LIMIT 20;
 ```
@@ -332,7 +337,7 @@ LIMIT 20;
 SELECT outcome, COUNT(*) AS deliveries, MAX(created_at) AS last_at
 FROM webhook_deliveries
 WHERE repository_full_name = '<owner>/<repo>'
-  AND created_at >= '<window-start>' AND created_at < '<window-end>'
+  AND created_at >= '<window-start-utc>' AND created_at < '<window-end-utc>'
 GROUP BY outcome
 LIMIT 10;
 ```
