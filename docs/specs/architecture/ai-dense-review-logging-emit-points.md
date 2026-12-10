@@ -35,7 +35,7 @@ Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <
 | `packages/runner/src/runtime-omp.ts` | 13 | 13 | — |
 | `packages/runner/src/seat-failover-probe.ts` | 0 | 0 | — |
 | `packages/runner/src/token-usage.ts` | 0 | 0 | — |
-| **Total** | **391** | **392** | **1** |
+| **Total** | **385** | **386** | **1** |
 
 Files whose count-command output is 0 and that have no rows in either section carry no emit point: `src/pipeline/comment.ts`, `packages/runner/src/models-synthesis.ts`, `packages/runner/src/seat-failover-probe.ts`, `packages/runner/src/token-usage.ts`. `src/pipeline/route-reconcile.ts` also reports 0 by the count command, but its five optional-call rows are listed below and counted in the table. `src/pipeline/review-threads.ts` does not exist. `src/workflow/` holds only `review.ts`. `src/worker/spa-dispatch.ts` (1 call) is SPA and out of scope.
 
@@ -200,7 +200,7 @@ Twenty-three emit points sit outside the per-file tables above and are listed un
 | `src/pipeline/review-attempt.ts:2411` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
 | `src/pipeline/review-attempt.ts:2489` | (a) `side_store_fault` | launch completion write failed; the result is not confirmed durable |
 
-### `src/pipeline/review-attempt-execution.ts` — 134 emit points
+### `src/pipeline/review-attempt-execution.ts` — 133 table rows
 
 | Emit point | Mapping | Reason |
 |---|---|---|
