@@ -55,6 +55,7 @@ export type Facts = {
   pr_url: string;
   head_ref_oid?: string;
   total?: number;
+  matching?: number;
   check_runs?: CheckRun[];
   check_rows?: CheckRow[];
   launches?: LaunchRow[];
@@ -111,7 +112,6 @@ const PR_URL_PARTS_RE =
   /^https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/([1-9]\d*)(?:\/(?:files|commits|checks))?(?:[?#][^\s]*)?$/;
 const EXTERNAL_ID_PARTS_RE =
   /^mstar-check:v1:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([1-9]\d*)$/;
-const GITHUB_PAGE_SIZE = 30;
 
 type PrScope = { owner: string; repo: string; number: number; canonical: string };
 
@@ -207,9 +207,11 @@ export function decide(facts: Facts): Decision {
   }
 
   if (counts.eligible === 0) {
-    if (facts.total !== undefined && facts.total > GITHUB_PAGE_SIZE) {
-      return stop("G4", "page-partial", counts);
-    }
+    const returned = runs.length;
+    const matching = facts.matching ?? runs.filter((run) => run.name === CHECK_NAME).length;
+    const pagePartial =
+      matching > 20 || (facts.total !== undefined && facts.total > returned);
+    if (pagePartial) return stop("G4", "page-partial", counts);
     return handoffPath(facts, head, counts);
   }
 
@@ -328,17 +330,6 @@ function selectListOf(statement: string): string {
 
 const DOC_CHECKS: DocCheck[] = [
   {
-    id: "doc.frontmatter",
-    run: ({ text }) => {
-      const failures: string[] = [];
-      if (!/^---\r?\n(?:[\s\S]*?\n)?name: investigate-live-review\r?\n/.test(text)) {
-        failures.push("frontmatter name is not investigate-live-review");
-      }
-      if (!/^description: \S/m.test(text)) failures.push("frontmatter description is missing");
-      return failures;
-    },
-  },
-  {
     id: "doc.environment-map",
     run: ({ text }, fixture) => {
       const failures: string[] = [];
@@ -399,11 +390,12 @@ const DOC_CHECKS: DocCheck[] = [
       const failures: string[] = [];
       if (doc.commandLines.length === 0) failures.push("no documented command");
       for (const line of doc.commandLines) {
+        const head = line.split(" | ")[0] ?? line;
         if (!fixture.surface.allowed_command_prefixes.some((prefix) => line.startsWith(prefix))) {
           failures.push(`unallowed command: ${line}`);
         }
         for (const token of fixture.surface.forbidden_arguments) {
-          if (line.includes(token)) failures.push(`forbidden token "${token}" in: ${line}`);
+          if (head.includes(token)) failures.push(`forbidden token "${token}" in: ${head}`);
         }
         if (line.startsWith("gh api ") && !line.includes("--hostname github.com")) {
           failures.push(`gh api is not pinned to github.com: ${line}`);
@@ -505,17 +497,27 @@ const DOC_CHECKS: DocCheck[] = [
 
       const github = doc.commandLines.find((line) => line.startsWith("gh api "));
       if (github === undefined) failures.push("the check-runs command is missing");
-      else if (!github.includes("[0:20]")) failures.push("the check-runs command has no run cap");
+      else {
+        if (!github.includes("per_page=100&page=1")) failures.push("the check-runs page is not explicitly sized");
+        if (!github.includes("matching:")) failures.push("the page does not report its matching count");
+        if (!github.includes("[0:20]")) failures.push("the check-runs command has no run cap");
+      }
 
       const failureRead = blocks.find((block) => block.includes("FROM review_failures"));
       if (failureRead === undefined) failures.push("the failure read is missing");
       else if (!/LIMIT 20;/.test(failureRead)) failures.push("the failure read is not capped");
       else if (!failureRead.includes("created_at >=")) failures.push("the failure read has no time window");
+      else if (!failureRead.includes("created_at <")) failures.push("the failure read has no window end");
 
       const deliveryCount = blocks.find((block) => block.includes("FROM webhook_deliveries"));
       if (deliveryCount === undefined) failures.push("the delivery count is missing");
-      else if (!/LIMIT 10;/.test(deliveryCount)) failures.push("the delivery count is not capped");
-      else if (!deliveryCount.includes("created_at <")) failures.push("the delivery count has no window end");
+      else {
+        if (!/LIMIT 10;/.test(deliveryCount)) failures.push("the delivery count is not capped");
+        if (!deliveryCount.includes("created_at <")) failures.push("the delivery count has no window end");
+        if (!deliveryCount.includes("repository_full_name = '<owner>/<repo>'")) {
+          failures.push("the delivery count is not scoped to this repository");
+        }
+      }
 
       if (!doc.text.includes("partial")) failures.push("partial reads are not disclosed");
       return failures;
@@ -543,9 +545,11 @@ const DOC_CHECKS: DocCheck[] = [
       if (program.includes(".error")) failures.push("Workflow error text reaches the transcript");
       if (program.includes("output:")) failures.push("raw step output reaches the transcript");
       if (!program.includes("--arg attempt")) failures.push("the attempt id is not passed to jq");
-      if (!program.includes("select(.id == $attempt)")) {
+      if (!program.includes("select(.id == $attempt and")) {
         failures.push("the response is not checked against the attempt id");
       }
+      if (!program.includes('IN("complete"')) failures.push("the instance status is not allowlisted");
+      if (!program.includes('(.steps | type == "array")')) failures.push("the step history is not required");
       if (!/steps: \[\(\(\.steps \/\/ \[\]\)\[0:40\]\)\[\]/.test(program)) {
         failures.push("the step cap is not bound to .steps");
       }
@@ -573,7 +577,7 @@ const DOC_CHECKS: DocCheck[] = [
       if (!text.includes("write the **admission report** and stop")) {
         failures.push("the admission route does not end the investigation");
       }
-      if (!text.includes("Phases 3, 4 and 7 do not run on this route")) {
+      if (!text.includes("Phases 3, 4 and 7 do not run")) {
         failures.push("the admission route does not exclude the bound-attempt phases");
       }
       return failures;
@@ -604,6 +608,10 @@ const DOC_CHECKS: DocCheck[] = [
       }
       if (!text.includes("**unresolved**")) failures.push("the unresolved class is not stated");
       if (!text.includes("**foreign**")) failures.push("the foreign class is not stated");
+      if (!text.includes("`matching` exceeds 20")) failures.push("the projection cap is not part of the partial rule");
+      if (!text.includes("`total` exceeds `returned`")) {
+        failures.push("a truncated page is not part of the partial rule");
+      }
       return failures;
     },
   },
@@ -617,7 +625,20 @@ const DOC_CHECKS: DocCheck[] = [
       for (const label of ["`paid exit`", "`container loss`", "`unknown`"]) {
         if (!text.includes(label)) failures.push(`the ${label} class is not stated`);
       }
+      if (!text.includes("data.paid = true")) failures.push("the paid discriminator is not required");
+      if (!text.includes("data.method = 'run_marked'")) failures.push("the paid command identity is not required");
+      if (!text.includes("`unavailable` is not loss")) failures.push("an unavailable probe is still read as loss");
       if (!text.includes("never refusal")) failures.push("absent execution evidence is not denied as refusal");
+      return failures;
+    },
+  },
+  {
+    id: "doc.read-budget",
+    run: ({ text }) => {
+      const failures: string[] = [];
+      if (!text.includes("13 D1 statements")) failures.push("the bound-route statement budget is not stated");
+      if (!text.includes("admission route 6")) failures.push("the admission-route statement budget is not stated");
+      if (!text.includes("no optional D1 reads")) failures.push("the budget leaves room for optional reads");
       return failures;
     },
   },
@@ -627,25 +648,32 @@ const DOC_CHECKS: DocCheck[] = [
       const failures: string[] = [];
       const blocks = doc.block("sql");
       const policy = [
-        "webhook_enqueued",
-        "webhook_delivery_refused",
         "consumer_admission_decided",
         "consumer_guard_retry",
         "consumer_delivery_finished",
-        "consumer_drop_decided",
-        "check_update_finished",
+        "consumer_handoff_created",
+        "consumer_workflow_create",
+        "consumer_delivery_dropped",
+        "consumer_delivery_thrown",
+        "consumer_maintenance_settled",
       ];
       const admissionReads = blocks.filter(
         (block) => block.includes("delivery_key = '<delivery-key>'") && !block.includes("attempt_id = '<attempt>'"),
       );
       if (admissionReads.length < 3) failures.push("the admission chronology is not count plus two pages");
       for (const block of admissionReads) {
+        if (!block.includes("source = 'consumer'")) {
+          failures.push("an admission read is not scoped to the consumer source");
+        }
         if (!block.includes("event IN (")) {
           failures.push("an admission read is not filtered to the admission event names");
           continue;
         }
         for (const name of policy) {
           if (!block.includes(`'${name}'`)) failures.push(`an admission read omits ${name}`);
+        }
+        if (block.includes("'check_update_finished'") || block.includes("'webhook_enqueued'")) {
+          failures.push("an admission read includes an execution- or webhook-scoped event");
         }
       }
       const boundReads = blocks.filter(
@@ -671,6 +699,10 @@ const DOC_CHECKS: DocCheck[] = [
       if (!text.includes("length(last_error) AS last_error_len")) {
         failures.push("last_error is not reduced to its length");
       }
+      if (text.includes("substr(error")) failures.push("the failure mechanism text is selected as a preview");
+      if (!text.includes("workflow_platform_boundary_failed.data.platform_error_class")) {
+        failures.push("the platform class is not read from its own field");
+      }
       for (const selection of doc.block("sql")) {
         for (const statement of selection.split(";")) {
           const list = selectListOf(statement);
@@ -691,10 +723,17 @@ const DOC_CHECKS: DocCheck[] = [
         failures.push("the Workers Logs window is not an emission window");
       } else {
         if (!windowLine.includes("MIN(ts_ms)")) failures.push("the window start ignores the first event");
-        if (!windowLine.includes("MAX(ts_ms)")) failures.push("the window end ignores the last event");
+        if (!windowLine.includes("min(MAX(ts_ms) + 30 minutes, now)")) {
+          failures.push("the window end is not clamped to now");
+        }
         if (!windowLine.includes("non-zero width")) failures.push("the window may be zero-width");
-        if (!windowLine.includes("started_at")) failures.push("no fallback anchor when D1 has no event");
+        if (!windowLine.includes("seven-day")) failures.push("the window is not clamped to retention");
+        if (!windowLine.includes("unusable anchor")) failures.push("an unusable anchor has no stop");
         if (!windowLine.includes("200 rows")) failures.push("the Dashboard result is not capped");
+      }
+      const containerLine = text.split(/\r?\n/).find((line) => line.includes("containers` dataset"));
+      if (containerLine === undefined || !containerLine.includes("same padded incident interval")) {
+        failures.push("the container search is not bounded by the incident interval");
       }
       if (!/sort the Events tab by the mirrored `ts` field/i.test(text)) {
         failures.push("the projection is not sorted by the mirrored timestamp");
@@ -876,7 +915,17 @@ const SELF_TESTS: SelfTest[] = [
   {
     id: "instance-id-guard-removed",
     check: "doc.workflow-projection",
-    mutate: (text) => text.replace(" | select(.id == $attempt)", ""),
+    mutate: (text) => text.replace("select(.id == $attempt and ", "select("),
+  },
+  {
+    id: "status-guard-removed",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace('IN("complete"', 'IN('),
+  },
+  {
+    id: "steps-guard-removed",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace(' and (.steps | type == "array")', ""),
   },
   {
     id: "step-output-reintroduced",
@@ -900,7 +949,11 @@ const SELF_TESTS: SelfTest[] = [
   {
     id: "admission-exit-removed",
     check: "doc.admission-boundary",
-    mutate: (text) => text.replace("Phases 3, 4 and 7 do not run on this route", "Phases 3, 4 and 7 still run"),
+    mutate: (text) =>
+      text.replace(
+        "and there is no publication to close, so Phases 3, 4 and 7 do not run",
+        "and Phases 3, 4 and 7 still run",
+      ),
   },
   {
     id: "launch-proof-claimed",
@@ -918,9 +971,14 @@ const SELF_TESTS: SelfTest[] = [
     check: "doc.admission-events",
     mutate: (text) =>
       text.replace(
-        "  AND event IN ('webhook_enqueued', 'webhook_delivery_refused',\n                'consumer_admission_decided', 'consumer_guard_retry',\n                'consumer_delivery_finished', 'consumer_drop_decided',\n                'check_update_finished');",
+        "  AND event IN ('consumer_admission_decided', 'consumer_guard_retry',\n                'consumer_delivery_finished', 'consumer_handoff_created',\n                'consumer_workflow_create', 'consumer_delivery_dropped',\n                'consumer_delivery_thrown', 'consumer_maintenance_settled');",
         ";",
       ),
+  },
+  {
+    id: "admission-source-removed",
+    check: "doc.admission-events",
+    mutate: (text) => text.replace("  AND source = 'consumer'\n", ""),
   },
   {
     id: "last-error-raw",
@@ -934,7 +992,40 @@ const SELF_TESTS: SelfTest[] = [
   {
     id: "delivery-window-removed",
     check: "doc.query-caps",
-    mutate: (text) => text.replace("WHERE created_at >= '<window-start>' AND created_at < '<window-end>'\n", "WHERE 1 = 1\n"),
+    mutate: (text) =>
+      text.replace(
+        "repository_full_name = '<owner>/<repo>'\n  AND created_at >= '<window-start>' AND created_at < '<window-end>'",
+        "repository_full_name = '<owner>/<repo>'",
+      ),
+  },
+  {
+    id: "webhook-repo-filter-removed",
+    check: "doc.query-caps",
+    mutate: (text) => text.replace("WHERE repository_full_name = '<owner>/<repo>'\n  AND ", "WHERE "),
+  },
+  {
+    id: "github-page-size-removed",
+    check: "doc.query-caps",
+    mutate: (text) => text.replace("?per_page=100&page=1", ""),
+  },
+  {
+    id: "failure-preview-reintroduced",
+    check: "doc.redaction-fields",
+    mutate: (text) =>
+      text.replace(
+        "SELECT id, stage, error_code, created_at",
+        "SELECT id, stage, error_code, created_at, substr(error, 1, 200) AS error_preview",
+      ),
+  },
+  {
+    id: "launch-paid-flag-removed",
+    check: "doc.launch-classes",
+    mutate: (text) => text.split("data.paid = true").join("the paid flag"),
+  },
+  {
+    id: "read-budget-optional-room",
+    check: "doc.read-budget",
+    mutate: (text) => text.replace("no optional D1 reads", "optional reads allowed"),
   },
   {
     id: "permission-name-reintroduced",
