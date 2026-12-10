@@ -146,22 +146,28 @@ function isoMs(value: string | null | undefined): number | null {
   return Number.isNaN(parsed) ? null : parsed;
 }
 
-/** Newest Check among the anchor set, else the PR fallback; null when nothing is usable. */
+type Anchor = "check" | "pr";
+
+/** One source only: the Check (start and completion), else the PR timestamp for both bounds. */
 function incidentWindow(
   anchorRuns: CheckRun[],
   prUpdatedAt: string | undefined,
   now: string | undefined,
-): Window | null {
+): { window: Window; anchor: Anchor } | null {
   const nowMs = isoMs(now);
   if (nowMs === null) return null;
   const starts = anchorRuns.map((run) => isoMs(run.started_at)).filter((ms): ms is number => ms !== null);
-  const anchorStart = starts.length > 0 ? Math.max(...starts) : isoMs(prUpdatedAt);
-  if (anchorStart === null) return null;
-  const completions = anchorRuns
-    .map((run) => isoMs(run.completed_at))
-    .filter((ms): ms is number => ms !== null);
-  const anchorEnd = completions.length > 0 ? Math.max(...completions) : anchorStart;
-  return { start: anchorStart - DAY_MS, end: Math.max(anchorEnd, nowMs) };
+  const checkStart = starts.length > 0 ? Math.max(...starts) : null;
+  if (checkStart !== null) {
+    const completions = anchorRuns
+      .map((run) => isoMs(run.completed_at))
+      .filter((ms): ms is number => ms !== null);
+    const checkEnd = completions.length > 0 ? Math.max(...completions) : checkStart;
+    return { window: { start: checkStart - DAY_MS, end: Math.max(checkEnd, nowMs) }, anchor: "check" };
+  }
+  const prAnchor = isoMs(prUpdatedAt);
+  if (prAnchor === null) return null;
+  return { window: { start: prAnchor - DAY_MS, end: Math.max(prAnchor, nowMs) }, anchor: "pr" };
 }
 
 function stop(gate: string, reason: string, extra: Partial<Decision> = {}): Decision {
@@ -256,9 +262,9 @@ export function decide(facts: Facts): Decision {
   if (counts.eligible === 0) {
     if (pagePartial) return stop("G4", "page-partial", counts);
     // Only Check runs proven to belong to this PR and head may anchor the window.
-    const window = incidentWindow([], facts.pr_updated_at, facts.now);
-    if (window === null) return stop("G7", "no-incident-anchor", counts);
-    return handoffPath(facts, head, { ...counts, anchor: "pr" }, window);
+    const resolved = incidentWindow([], facts.pr_updated_at, facts.now);
+    if (resolved === null) return stop("G7", "no-incident-anchor", counts);
+    return handoffPath(facts, head, { ...counts, anchor: resolved.anchor }, resolved.window);
   }
 
   const selected = candidates.map((candidate) => candidate.run).sort(compareRuns)[0];
@@ -282,9 +288,9 @@ export function decide(facts: Facts): Decision {
   if (launches.length > 1) return stop("G6", "multiple-launches", counts);
   const launch = launches[0];
   if (launch === undefined) {
-    const window = incidentWindow([selected], facts.pr_updated_at, facts.now);
-    if (window === null) return stop("G7", "no-incident-anchor", counts);
-    return handoffPath(facts, head, { ...counts, anchor: "check" }, window);
+    const resolved = incidentWindow([selected], facts.pr_updated_at, facts.now);
+    if (resolved === null) return stop("G7", "no-incident-anchor", counts);
+    return handoffPath(facts, head, { ...counts, anchor: resolved.anchor }, resolved.window);
   }
 
   const attempt = launch.attempt_id;
@@ -1351,6 +1357,14 @@ function mutatedCaseFailures(fixture: Fixture): { id: string; failures: string[]
   } else {
     partial.expect.page_partial = false;
     results.push({ id: "model.partial-selection-hidden", failures: caseFailures(partial) });
+  }
+
+  const fallback = clonedCase(fixture, "eligible-check-empty-start-pr-fallback");
+  if (fallback === undefined) {
+    results.push({ id: "model.no-launch-fallback-claimed-as-check", failures: ["case is missing"] });
+  } else {
+    fallback.expect.anchor = "check";
+    results.push({ id: "model.no-launch-fallback-claimed-as-check", failures: caseFailures(fallback) });
   }
 
   const anchored = clonedCase(fixture, "no-check-one-head-handoff");
