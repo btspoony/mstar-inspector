@@ -3006,7 +3006,11 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
             `terminalize budget exceeded (${budgets.terminalizeMs}ms)`,
           );
           giveUpRelease = abandonCheck(handle, `terminalize budget exceeded (${budgets.terminalizeMs}ms)`, {
-            ...(outcome === "budget-exhausted" ? { outcome, budgetExhaustion } : {}),
+            // The give-up freeze derives its category from the SAME outcome the
+            // send carried: dropping it would freeze `unknown-failure` over a
+            // refusal the settlement already classified.
+            outcome,
+            ...(outcome === "budget-exhausted" && budgetExhaustion !== undefined ? { budgetExhaustion } : {}),
             ...(failureDetail === undefined ? {} : { failureDetail }),
           });
           recordDetached("budget-exceeded");
@@ -3031,7 +3035,8 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
       emitCheckUpdate(deps, attemptId, "terminalize", "failed", detail);
       await record("hook-failed");
       const release = abandonCheck(handle, `terminalize hook threw: ${detail}`, {
-        ...(outcome === "budget-exhausted" ? { outcome, budgetExhaustion } : {}),
+        outcome,
+        ...(outcome === "budget-exhausted" && budgetExhaustion !== undefined ? { budgetExhaustion } : {}),
         ...(failureDetail === undefined ? {} : { failureDetail }),
       });
       if (deps.background === undefined) await release;
@@ -3820,8 +3825,10 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
   if (err instanceof WorkflowInputOverflowError) {
     // A deterministic refusal, so it is a TERMINAL record rather than a throw:
     // the platform's retry policy never sees it, and nothing paid was started.
+    // The head rides the error because a replayed prepare hands no `prepared`.
     return {
       ...base,
+      headSha: ctx.headSha ?? err.headSha,
       class: "failure",
       code: "review.input.oversized",
       sendAttemptPublicationId: null,
@@ -7360,6 +7367,12 @@ export class WorkflowInputOverflowError extends Error {
     readonly bytes: number,
     readonly limit: number,
     readonly sections: readonly string[],
+    /**
+     * The head the prepare phase had already resolved. A replayed step has no
+     * `prepared` checkpoint, so the refusal itself carries the identity its
+     * settlement and Check claim must use.
+     */
+    readonly headSha: string | null,
   ) {
     super(`the adoption input is ${bytes} bytes, above its ${limit}-byte bound (heaviest fields: ${sections.join(", ")})`);
     this.name = "WorkflowInputOverflowError";
@@ -7813,7 +7826,12 @@ async function settleAttemptFailureCore(
     "sendAttemptPublicationId" in failure && failure.sendAttemptPublicationId !== null
       ? { publicationId: failure.sendAttemptPublicationId }
       : null;
-  const check = maybeSettlement(deps, attemptId);
+  // A resumed step has no in-memory settlement: its prepare checkpoint (or a
+  // recorded handoff) is replayed without re-running preparePhase, so the Check
+  // authority must be re-adopted from the attempt's FROZEN identity — never
+  // inferred from the head alone.
+  const check =
+    maybeSettlement(deps, attemptId) ?? (headSha === null ? undefined : await settlementFor(deps, ref, headSha));
   const sandboxMayExist = launch !== null;
   const runnerStartedAt = launch !== null && "launchedAtMs" in launch ? launch.launchedAtMs : undefined;
   const elapsed = runnerStartedAt === undefined ? {} : { elapsed_ms: Date.now() - runnerStartedAt };

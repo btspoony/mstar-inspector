@@ -4,10 +4,20 @@ import type { WorkflowStep } from "cloudflare:workers";
 import "../helpers/cloudflare-workers-mock";
 
 import { createConsumerHarness, makePayload } from "../helpers/consumer-harness";
-import { registerGitOpsCommands, SHA, VALID_OUTPUT } from "../helpers/consumer-fixtures";
+import {
+  registerGitOpsCommands,
+  SHA,
+  TEST_APP_ID,
+  TEST_OWNER,
+  TEST_PR_NUMBER,
+  TEST_REPO,
+  VALID_OUTPUT,
+} from "../helpers/consumer-fixtures";
 import { attemptPostRunnerReserveMs, runnerTimeoutMs } from "../../src/review-budget";
 import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
+import { claimAttempt } from "../../src/store/review-checks";
+import { inlineWorkflowStep } from "../helpers/workflow-route";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // module (and its pipeline graph) is evaluated.
@@ -431,5 +441,259 @@ describe("the adoption input's effective bound is a workspace choice", () => {
     for (const value of Object.values(data)) {
       if (typeof value === "string") expect(value.length).toBeLessThan(64);
     }
+  });
+});
+
+describe("a fresh Workflow instance replays the refusal and keeps its Check authority", () => {
+  /** A step double with a durable store: a completed step answers from the store. */
+  function checkpointedStep(store: Map<string, unknown>, failOn?: string): WorkflowStep {
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    return {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (store.has(name)) return store.get(name);
+        if (name === failOn) throw new Error(`the instance died before the ${name} step`);
+        const output = await inner(name, configOrCallback, maybeCallback);
+        store.set(name, output);
+        return output;
+      },
+    } as unknown as WorkflowStep;
+  }
+
+  test("the resumed settlement re-adopts the frozen Check and delivers input-refused", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    // A real Check row is what prepare freezes its attempt identity against; the
+    // lifecycle double below only answers the seam, so no second row is minted.
+    const claimed = await claimAttempt(db as never, {
+      scope: { appId: TEST_APP_ID, installationId: 123, owner: TEST_OWNER, repo: TEST_REPO, prNumber: TEST_PR_NUMBER },
+      githubAppId: 424242,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: "consumer:x",
+      nowMs: Date.now(),
+      executionDeadlineMs: Date.now() + 900_000,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`the test could not create a Check row: ${claimed.kind}`);
+    const handle = {
+      attemptId: claimed.attempt.identity.attemptId,
+      scope: claimed.attempt.identity.scope,
+      githubAppId: 424242,
+      headSha: SHA,
+      lease: claimed.lease,
+    };
+    const recorder = (terminalized: Array<{ publicationId: string | null; outcome: string }>) => ({
+      begin: async () => handle,
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async (input: { publicationId: string | null; outcome: string }) => {
+        terminalized.push({ publicationId: input.publicationId, outcome: input.outcome });
+      },
+    });
+
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    deps.background = { waitUntil: () => {} };
+    const before: Array<{ publicationId: string | null; outcome: string }> = [];
+    deps.checks = recorder(before) as never;
+
+    // Run 1: prepare checkpoints its result, then the instance dies before the
+    // settlement step can start.
+    const first = new Map<string, unknown>();
+    await expect(
+      runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), checkpointedStep(first, "settle-failure"), async () => {}),
+    ).rejects.toThrow(/died before the settle-failure step/);
+    expect(before).toHaveLength(0);
+    expect(first.has("prepare")).toBe(true);
+
+    // Run 2: a FRESH instance and fresh deps — no cached settlement object — with
+    // only the completed prepare result replayed.
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const after: Array<{ publicationId: string | null; outcome: string }> = [];
+    replayDeps.checks = recorder(after) as never;
+    const second = new Map<string, unknown>([["prepare", first.get("prepare")]]);
+
+    await runReviewAttemptWorkflow(replayDeps, makeAttemptRef(payload, ATTEMPT_ID), checkpointedStep(second), async () => {});
+
+    expect(after).toEqual([{ publicationId: null, outcome: "input-refused" }]);
+    const failures = db.raw.prepare("SELECT error_code, head_sha FROM review_failures").all() as Array<{
+      error_code: string;
+      head_sha: string;
+    }>;
+    expect(failures).toEqual([{ error_code: "review.input.oversized", head_sha: SHA }]);
+  });
+});
+
+describe("the refusal's measurement is durable before anything settles", () => {
+  const RECORDER_HANDLE = {
+    attemptId: "check-recorder-1",
+    scope: { appId: TEST_APP_ID, installationId: 123, owner: TEST_OWNER, repo: TEST_REPO, prNumber: TEST_PR_NUMBER },
+    githubAppId: 424242,
+    headSha: SHA,
+    lease: { holder: "recorder", epoch: 1, untilMs: Date.now() + 900_000 },
+  };
+
+  /**
+   * A DB seam that faults exactly the batch carrying the classified fact — the
+   * statement SQL is generic, so the identification is the bound event data.
+   */
+  function overflowBatchFault(db: TestD1, mode: "reject" | "land-then-lose"): { DB: unknown; faults: () => number } {
+    const base = db as never as {
+      prepare: (query: string) => Record<string, unknown>;
+      batch: (statements: unknown[]) => Promise<unknown>;
+    };
+    let faults = 0;
+    return {
+      DB: {
+        prepare: (query: string) => {
+          const statement = base.prepare(query);
+          if (!query.includes("INSERT INTO review_attempt_events")) return statement;
+          let values: unknown[] = [];
+          const bind = (statement.bind as (...args: unknown[]) => unknown).bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            values = args;
+            return bind(...args);
+          };
+          statement.__overflow = () =>
+            values.some((value) => typeof value === "string" && value.includes("adoption_input_overflow"));
+          return statement;
+        },
+        batch: (statements: unknown[]) => {
+          const flooded = statements.some(
+            (statement) =>
+              typeof (statement as { __overflow?: unknown }).__overflow === "function" &&
+              (statement as { __overflow: () => boolean }).__overflow(),
+          );
+          if (flooded && faults === 0) {
+            faults += 1;
+            // `reject` never writes; `land-then-lose` writes and then loses the reply.
+            return mode === "reject"
+              ? Promise.reject(new Error("the event store refused the write"))
+              : base.batch(statements).then(() => {
+                  throw new Error("the event store lost its reply");
+                });
+          }
+          return base.batch(statements);
+        },
+      },
+      faults: () => faults,
+    };
+  }
+
+  function classifiedRows(db: TestD1): number {
+    return (db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE event = 'workflow_review_classified'")
+      .get() as { n: number }).n;
+  }
+
+  function wiring(h: ReturnType<typeof createConsumerHarness>, db: TestD1, terminalized: string[]) {
+    return {
+      register: () => {
+        h.sandbox.resolvedSha = SHA;
+        h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      },
+      checks: {
+        begin: async () => RECORDER_HANDLE,
+        markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+        terminalize: async (input: { outcome: string }) => {
+          terminalized.push(input.outcome);
+        },
+      },
+      db,
+    };
+  }
+
+  test("a refused diagnostic write propagates instead of settling the refusal", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    const terminalized: string[] = [];
+    const wiringUp = wiring(h, db, terminalized);
+    wiringUp.register();
+    deps.background = { waitUntil: () => {} };
+    deps.checks = wiringUp.checks as never;
+    const fault = overflowBatchFault(db, "reject");
+    deps.env = { ...deps.env, DB: fault.DB as never };
+
+    // The step-level fault reaches the platform, which is what retries it: the
+    // refusal itself must never settle on a lost measurement.
+    await expect(
+      runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble([]), async () => {}),
+    ).rejects.toThrow(/diagnostic could not be stored/);
+    expect(fault.faults()).toBe(1);
+    expect(classifiedRows(db)).toBe(0);
+    expect(terminalized).not.toContain("input-refused");
+    const classifiedFailures = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .get() as { n: number };
+    expect(classifiedFailures.n).toBe(0);
+  });
+
+  test("a lost reply is retried without writing the measurement twice", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    const terminalized: string[] = [];
+    const wiringUp = wiring(h, db, terminalized);
+    wiringUp.register();
+    deps.background = { waitUntil: () => {} };
+    deps.checks = wiringUp.checks as never;
+    const fault = overflowBatchFault(db, "land-then-lose");
+    deps.env = { ...deps.env, DB: fault.DB as never };
+
+    // The platform's retry, modelled by the step double: the same prepare
+    // callback runs again over the same attempt.
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    let prepares = 0;
+    // Count CALLBACK invocations: the retry below re-enters the same callback,
+    // exactly as the platform's step retry does.
+    const counted = (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as
+        | ((ctx: unknown) => Promise<unknown>)
+        | undefined;
+      if (typeof callback !== "function") return [configOrCallback, maybeCallback] as const;
+      const wrapped = async (ctx: unknown) => {
+        if (name === "prepare") prepares += 1;
+        return callback(ctx);
+      };
+      return typeof configOrCallback === "function"
+        ? ([wrapped, maybeCallback] as const)
+        : ([configOrCallback, wrapped] as const);
+    };
+    const retrying = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const [first, second] = counted(name, configOrCallback, maybeCallback);
+        try {
+          return await inner(name, first, second);
+        } catch (err) {
+          if (name !== "prepare") throw err;
+          return inner(name, first, second);
+        }
+      },
+    } as unknown as typeof base;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), retrying, async () => {});
+
+    // The lost reply really drove a retry, not a lucky single pass.
+    expect(prepares).toBe(2);
+    expect(fault.faults()).toBe(1);
+    // The row landed once; the retry recognised it instead of writing again.
+    expect(classifiedRows(db)).toBe(1);
+    expect(terminalized).toContain("input-refused");
+    const failures = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .all() as Array<{ error_code: string }>;
+    expect(failures).toHaveLength(1);
   });
 });

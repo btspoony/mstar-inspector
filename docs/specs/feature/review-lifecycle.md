@@ -1013,8 +1013,15 @@ a DETERMINISTIC refusal: one classified `workflow_review_classified` fact names 
 limit and the heaviest retained field names, and the prepare step returns its terminal
 `review.input.oversized` record instead of throwing, so the platform never retries the attempt and
 nothing paid or published starts. The Check carries the distinct `input-refused` category and the
-approved sentence; no byte count or field name reaches it. A value that cannot be serialized stays an
-ordinary retryable failure. A persisted result whose instance died is then collected and published
+approved sentence; no byte count or field name reaches it. The measurement is durable BEFORE the
+terminal record: an event store that refuses the write makes the prepare step retry rather than settle
+with its only size evidence lost, and the classified fact is idempotent per attempt + class so a lost
+reply never doubles it. A replayed instance that no longer holds the in-memory settlement re-adopts the
+attempt's FROZEN Check identity (never a head-derived guess), so the same terminal record still
+concludes the exact Check; and a Check send that cannot run — its budget spent, or its hook faulted
+before the intent froze — freezes the SAME outcome-derived category, so recovery re-sends
+`input-refused` instead of a generic fault. A value that cannot be serialized stays an ordinary
+retryable failure. A persisted result whose instance died is then collected and published
 by the scheduled route host: same journal resolution, same `collect`/`publish`, no prepare and no paid
 call. A definitive pre-send rejection remains that publication's conclusion; a transient fault only
 re-arms the lane. Rows written before this column existed keep the old behavior and cannot be
