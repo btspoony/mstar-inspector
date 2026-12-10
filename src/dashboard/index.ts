@@ -67,7 +67,6 @@ import {
   createReviewBotsStore,
   type AppInstallationRow,
   type AppInstallationSetupFacts,
-  type ClaimMode,
   type DeliveryFilters,
   type DeliverySummary,
   type GithubAppRow,
@@ -201,7 +200,6 @@ import {
   isInstallationVisibleToUser,
   mintInstallationAccessToken,
   mintInstallationJwt,
-  probeRepoAdmin,
   type InstallationAccount,
   type InstallationRepository,
 } from "./github-app-metadata";
@@ -1281,8 +1279,8 @@ dashboardApp.get("/oauth/callback", async (c) => {
   return c.redirect(landing, 302);
 });
 
-/** The App USER authorization's landing (repo claims); see `appUserClaimCallback`. */
-dashboardApp.get("/oauth/app-callback", appUserClaimCallback);
+/** The App USER authorization's landing; see `appUserOAuthCallback`. */
+dashboardApp.get("/oauth/app-callback", appUserOAuthCallback);
 
 dashboardApp.get("/logout", (c) => {
   c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
@@ -2551,7 +2549,7 @@ function servedChainProduct(factors: readonly number[]): number | null {
 
 type AppInstallationProjection = {
   state: "not_installed" | "pending" | "installed";
-  next_step: "github" | "claim" | "bots" | null;
+  next_step: "github" | "bots" | null;
   confirmed: boolean;
   ready_bot_count: number;
 };
@@ -2564,9 +2562,7 @@ function installationProjection(
   const confirmed = facts?.botSelectionConfirmedAt != null;
   const ready_bot_count = ids.filter((id) => readiness.get(id)?.ready === true).length;
   if (!facts?.connected) {
-    const claimable = (facts?.candidates.length ?? 0) > 0;
-    return { state: claimable ? "pending" : "not_installed", next_step: claimable ? "claim" : "github",
-      confirmed, ready_bot_count };
+    return { state: "not_installed", next_step: "github", confirmed, ready_bot_count };
   }
   const installed = confirmed && ids.length > 0 && ready_bot_count === ids.length;
   return { state: installed ? "installed" : "pending", next_step: installed ? null : "bots",
@@ -2606,7 +2602,6 @@ function availableAppIdentities(
 
 function availableAppProjection(
   app: AvailableAppIdentity,
-  scope: WorkspaceScope,
   facts: AppInstallationSetupFacts | undefined,
   readiness: ReadonlyMap<string, BotSetupReadiness>,
   platformId: string | undefined,
@@ -2615,10 +2610,6 @@ function availableAppProjection(
     ...app,
     is_platform: app.id === platformId,
     installation: installationProjection(facts, readiness),
-    pending_installations: (facts?.candidates ?? []).map((candidate) => ({
-      ...candidate, app_id: app.id, app_github_app_id: app.github_app_id, app_name: app.name,
-      can_bind: canManageApp(scope),
-    })),
   };
 }
 
@@ -2640,14 +2631,23 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       .find((app) => app.github_app_id === githubId && facts.has(app.id));
     if (!identity) return installationError(c, "appUnavailable", 404);
     const appFacts = facts.get(identity.id)!;
+    // The two credential-derived entries the flow offers when this App has no
+    // workspace attachment yet: the App-user `connect` start (credentials
+    // complete) and the retained secret-less org-admin bind.
+    const credentialApp = scoped ?? (await store.getBindableAppByGithubId(githubId));
+    const connectAvailable =
+      credentialApp !== null && credentialApp.client_secret_enc !== null && credentialApp.client_id !== null;
+    const legacyBindAvailable = credentialApp !== null && credentialApp.client_secret_enc === null;
     const choices = await store.listUsableBots(member.scope.workspaceId);
     const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
       [...new Set([...appFacts.botIds, ...choices.map((bot) => bot.id)])]);
-    const app = availableAppProjection(identity, member.scope, appFacts, readiness, resolved.platform?.app.id);
+    const app = availableAppProjection(identity, appFacts, readiness, resolved.platform?.app.id);
     const manages = canManageApp(member.scope);
     return c.json({
       app,
       can_manage: manages,
+      connect_available: connectAvailable,
+      legacy_bind_available: legacyBindAvailable,
       selected_bot_ids: appFacts.botIds,
       bots: choices.map((bot) => ({
         id: bot.id, name: bot.name, description: bot.description,
@@ -2655,7 +2655,6 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
         can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
         readiness: readiness.get(bot.id)!,
       })),
-      pending_installations: app.pending_installations,
     });
   } catch {
     return installationError(c, "readFailed", 503);
@@ -2700,7 +2699,6 @@ async function appListResponse(
     apps.listSharedAppsStatement(workspaceId),
     ...apps.installationSetupFactsStatements(workspaceId),
     apps.listSharedBotsStatement(workspaceId),
-    apps.listWorkspacePendingInstallationsNamedStatement(workspaceId),
     officialWorkspaceIdStatement(gate.db),
     apps.platformAppStatement(),
     workspaceQuotaProfileWithPlansStatement(gate.db, workspaceId, month.month, now.toISOString()),
@@ -2731,26 +2729,16 @@ async function appListResponse(
   const boundInstallations = apps.decodeBoundInstallationsByWorkspace(wave1[5]!.results);
   const sharedApps = wave1[6]!.results as SharedAppCardRow[];
   const setupFacts = apps.decodeInstallationSetupFacts(
-    wave1.slice(7, 10).map((r) => ({ results: r.results, meta: { changes: 0, last_row_id: 0 } })),
+    wave1.slice(7, 9).map((r) => ({ results: r.results, meta: { changes: 0, last_row_id: 0 } })),
   );
-  const sharedBots = wave1[10]!.results as SharedBotRow[];
-  const pendingInstallations = (
-    wave1[11]!.results as Array<
-      AppInstallationRow & {
-        app_id: string;
-        app_github_app_id: number;
-        app_name: string;
-        claim_mode: ClaimMode;
-      }
-    >
-  ).map((row) => ({ ...row, can_bind: canManageApp(gate.scope) }));
+  const sharedBots = wave1[9]!.results as SharedBotRow[];
   const officialWorkspaceId =
-    ((wave1[12]!.results[0] as { id: string } | undefined)?.id) ?? null;
-  const platformRow = (wave1[13]!.results[0] as GithubAppRow | undefined) ?? null;
+    ((wave1[10]!.results[0] as { id: string } | undefined)?.id) ?? null;
+  const platformRow = (wave1[11]!.results[0] as GithubAppRow | undefined) ?? null;
   const decodedQuota = decodeWorkspaceQuotaProfileWithPlans(
-    wave1[14]!.results as Parameters<typeof decodeWorkspaceQuotaProfileWithPlans>[0],
+    wave1[12]!.results as Parameters<typeof decodeWorkspaceQuotaProfileWithPlans>[0],
   );
-  const plan = decodeWorkspacePlanRows(mode === "saas" ? wave1[15]!.results : [], mode);
+  const plan = decodeWorkspacePlanRows(mode === "saas" ? wave1[13]!.results : [], mode);
 
   const rpPerCredit = decodedQuota?.profile.rpPerCredit ?? null;
   if (rpPerCredit === null) {
@@ -2848,7 +2836,7 @@ async function appListResponse(
     defaultApp,
   )
     .map((app) =>
-      availableAppProjection(app, gate.scope, setupFacts.get(app.id), readiness, defaultApp.platform?.app.id),
+      availableAppProjection(app, setupFacts.get(app.id), readiness, defaultApp.platform?.app.id),
     )
     .sort(
       (a, b) =>
@@ -2919,7 +2907,6 @@ async function appListResponse(
     default_app: defaultAppPayload(defaultApp, officialWorkspace),
     available_apps: availableApps,
     shared_bots: sharedBots,
-    pending_installations: pendingInstallations,
   });
 }
 
@@ -3277,8 +3264,11 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         .prepare(`SELECT 1 AS present WHERE ${liveInstallerSql("?1", "?2")}`)
         .bind(appRow.id, workspaceId),
       workspaceQuotaProfileWithPlansStatement(member.db, workspaceId, month.month, now.toISOString()),
-      store.repoClaimsByAppStatement(appRow.id),
-      store.installationsWithClaimStatement(appRow.id, workspaceId),
+      // The installation roster is the OWNER's physical list and the consumer's
+      // own attached accounts — never a cross-workspace claim view.
+      owned
+        ? store.installationsStatement(appRow.id)
+        : store.workspaceInstallationsStatement(appRow.id, workspaceId),
       store.listInstallChainBotsStatement(workspaceId, appRow.id),
       member.db
         .prepare(
@@ -3292,7 +3282,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
     let idxDefaultLevel = -1;
     let idxOfficial = -1;
     let idxDelivery = -1;
-    let idxPending = -1;
     if (manages) {
       idxBound = batchStatements.length;
       batchStatements.push(store.boundInstallationForWorkspaceStatement(appRow.id, workspaceId));
@@ -3304,10 +3293,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         if (creator) {
           idxDelivery = batchStatements.length;
           batchStatements.push(...store.deliverySummaryStatements(appRow.id, workspaceId));
-        }
-        if (appRow.scope === "shared") {
-          idxPending = batchStatements.length;
-          batchStatements.push(store.pendingInstallationsStatement(appRow.id, workspaceId));
         }
       }
     }
@@ -3333,37 +3318,36 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         new Error("quota_profiles is empty; apply migration 0063_quota_profiles.sql"),
       );
     }
-    const workspaceClaims = (batchResults[4]!.results as Array<{
-      installationId: number;
-      repoOwner: string;
-      repoName: string;
-      workspaceId: string;
-    }>)
-      .filter((claim) => claim.workspaceId === workspaceId)
-      .map((claim) => ({
-        installation_id: claim.installationId,
-        repo_owner: claim.repoOwner,
-        repo_name: claim.repoName,
-      }));
-    const installations = (
-      batchResults[5]!.results as Array<
-        AppInstallationRow & {
-          bound_workspace_id: string | null;
-          bound_workspace_name: string | null;
+    // Owner: the physical roster with the workspaces that attached each row.
+    // Consumer: this workspace's own attached accounts (a removed one stays
+    // out of the live roster; the bound installation block reports it).
+    const installations = owned
+      ? (batchResults[4]!.results as Array<{
+          installation_id: number;
+          account_login: string | null;
+          seen_at: string;
+          installed_workspaces: string | null;
+        }>).map(({ installation_id, account_login, seen_at, installed_workspaces }) => ({
+          installation_id,
+          account_login,
+          seen_at,
+          installed_workspaces,
+        }))
+      : (batchResults[4]!.results as Array<{
+          installation_id: number;
+          account_login: string | null;
+          seen_at: string | null;
           removed_at: string | null;
-        }
-      >
-    )
-      .filter((row) => row.removed_at === null)
-      .map(({ installation_id, account_login, seen_at, bound_workspace_id, bound_workspace_name }) => ({
-        installation_id,
-        account_login,
-        seen_at,
-        bound_workspace_name: bound_workspace_id === workspaceId ? null : bound_workspace_name,
-      }));
-    const chainRows = store.decodeInstallChainBots(workspaceId, batchResults[6]!.results).get(appRow.id) ?? [];
+        }>)
+          .filter((row) => row.removed_at === null)
+          .map(({ installation_id, account_login, seen_at }) => ({
+            installation_id,
+            account_login,
+            seen_at,
+          }));
+    const chainRows = store.decodeInstallChainBots(workspaceId, batchResults[5]!.results).get(appRow.id) ?? [];
     const spend = new Map(
-      (batchResults[7]!.results as Array<{ bot_id: string; total: number }>).map((row) => [
+      (batchResults[6]!.results as Array<{ bot_id: string; total: number }>).map((row) => [
         row.bot_id,
         Number(row.total),
       ]),
@@ -3396,7 +3380,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         blocked: blockedReason !== null,
         blocked_reason: blockedReason,
         installations,
-        workspace_claims: workspaceClaims,
         chain,
         app: {
           github_app_id: appRow.github_app_id,
@@ -3427,7 +3410,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       claimed === null
         ? null
         : { id: claimed.installation_id, account_login: claimed.account_login, removed: claimed.removed_at !== null };
-    const claimSetupUrl = `${new URL(c.req.url).origin}/setup/${appRow.id}`;
     const defaultReviewLevel =
       target === null ? null : parseDefaultReviewLevelRows(batchResults[idxDefaultLevel]!.results).value;
     const effective = target === null ? null : effectiveTargetSettings(target, defaults);
@@ -3475,9 +3457,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
           github_visibility: appRow.github_visibility ?? null,
         },
         installation: binding,
-        claim_setup_url: claimSetupUrl,
         installations,
-        workspace_claims: workspaceClaims,
         chain,
       });
     }
@@ -3512,12 +3492,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
             { results: batchResults[idxDelivery + 1]!.results, meta: { changes: 0, last_row_id: 0 } },
           )
         : { latest: null, rejected24h: 0 };
-    const pendingInstallations =
-      idxPending >= 0
-        ? (batchResults[idxPending]!.results as Array<AppInstallationRow & { claim_mode: ClaimMode }>).map(
-            (row) => ({ ...row, can_bind: canManageApp(member.scope) }),
-          )
-        : [];
     const sections = {
       installations: [] as Array<unknown>,
       keys: [] as Array<unknown>,
@@ -3577,8 +3551,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         ...targetOwned.app,
       },
       installation: binding,
-      claim_setup_url: claimSetupUrl,
-      pending_installations: pendingInstallations,
       chain,
       blocked: false,
       blocked_reason: null,
@@ -3586,7 +3558,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       can_configure_bot: canWriteBotScope(appRow, member.scope),
       ...sections,
       installations,
-      workspace_claims: workspaceClaims,
     });
   } catch (err) {
     logSettingsFailure("api_render", appRow.id, err);
@@ -4232,7 +4203,6 @@ const appSettingsRoute = async (c: DashboardContext) => {
         github_metadata_synced_at: app.github_metadata_synced_at ?? null,
       },
       installation: installationPayload,
-      pending_installations: [],
       blocked: blockedReason !== null,
       blocked_reason: blockedReason,
       official_workspace: officialWorkspaceId !== null && officialWorkspaceId === app.workspace_id,
@@ -6250,83 +6220,6 @@ export async function mintAppUserState(
   return { authorizeUrl: buildAppAuthorizeUrl(input.app.client_id, callbackUri, state) };
 }
 
-const CLAIM_RESULT_COOKIE = "__Host-mstar-claim-result";
-const CLAIM_RESULT_MAX_AGE_SEC = 60;
-const CLAIM_RESULT_KIND = "claim-result";
-
-/**
- * The ONE attempt's outcome, carried from the callback to the result page. It
- * carries COUNTS only — no repository names and no other workspace's name or
- * id — and it is bound to the login, the App, the installation and the chosen
- * workspace, so a page it outlives (or a page for another installation,
- * workspace or login) renders the claim table alone.
- */
-type ClaimResultPayload = {
-  kind: typeof CLAIM_RESULT_KIND;
-  login: string;
-  appId: string;
-  installationId: number;
-  workspaceId: string;
-  claimed: number;
-  skipped: number;
-  exp: number;
-};
-
-/** Mint the signed result cookie the callback's redirect carries. */
-async function mintClaimResultCookie(
-  secret: string,
-  input: { login: string; appId: string; installationId: number; workspaceId: string; claimed: number; skipped: number },
-): Promise<string> {
-  const payload: ClaimResultPayload = {
-    kind: CLAIM_RESULT_KIND,
-    login: input.login,
-    appId: input.appId,
-    installationId: input.installationId,
-    workspaceId: input.workspaceId,
-    claimed: input.claimed,
-    skipped: input.skipped,
-    exp: Math.floor(Date.now() / 1000) + CLAIM_RESULT_MAX_AGE_SEC,
-  };
-  return signValue(JSON.stringify(payload), secret);
-}
-
-/**
- * The reader the result page runs: signature, kind, expiry, and the binding to
- * THIS login (case-insensitive), App, installation and workspace. Any mismatch
- * is `null` — the page then renders the claim table without the attempt line.
- */
-async function readClaimResult(
-  cookieValue: string | undefined,
-  secret: string,
-  expected: { login: string; appId: string; installationId: number; workspaceId: string },
-): Promise<{ claimed: number; skipped: number } | null> {
-  if (cookieValue === undefined) return null;
-  const raw = await verifyValue(cookieValue, secret);
-  if (raw === null) return null;
-  try {
-    const payload = JSON.parse(raw) as Partial<ClaimResultPayload>;
-    if (
-      payload.kind !== CLAIM_RESULT_KIND ||
-      typeof payload.login !== "string" ||
-      payload.login.toLowerCase() !== expected.login.toLowerCase() ||
-      payload.appId !== expected.appId ||
-      payload.installationId !== expected.installationId ||
-      payload.workspaceId !== expected.workspaceId ||
-      typeof payload.claimed !== "number" ||
-      typeof payload.skipped !== "number" ||
-      !Number.isSafeInteger(payload.claimed) ||
-      !Number.isSafeInteger(payload.skipped) ||
-      typeof payload.exp !== "number" ||
-      payload.exp <= Math.floor(Date.now() / 1000)
-    ) {
-      return null;
-    }
-    return { claimed: payload.claimed, skipped: payload.skipped };
-  } catch {
-    return null;
-  }
-}
-
 type InstallationNotice = "appUnavailable" | "managerRequired" | "invalidSelection" |
   "connectionRequired" | "botNotReady" | "chainTooLarge" | "readFailed" | "saveFailed";
 
@@ -6484,40 +6377,22 @@ type SetupIntentPayload = {
   exp: number;
 };
 
-/** The claim faces' repository row: the mono owner/name plus the known state. */
-function repositoryRows(
-  repositories: ReadonlyArray<{ owner: string; name: string }>,
-  pill: { label: string; tone: "accent" | "ok" } | null,
-): string {
-  return `      <ul class="rows">
-${repositories
-  .map(
-    (repo) =>
-      `        <li><span class="repo">${escapeHtml(`${repo.owner}/${repo.name}`)}</span>${
-        pill === null ? "" : ` <span class="pill ${pill.tone}">${escapeHtml(pill.label)}</span>`
-      }</li>`,
-  )
-  .join("\n")}
-      </ul>
-`;
-}
-
 /**
- * The fully-claimed notice for a live legacy binding (compass D9). A caller who
- * does not manage the owning workspace is told the installation is claimed,
+ * The already-bound notice for a live legacy binding (compass D9). A caller who
+ * does not manage the owning workspace is told the installation is bound,
  * never by whom: no other workspace's name, id or continuation reaches the page.
  * A caller who DOES manage it can continue installation in that workspace.
  */
-function fullyClaimedNotice(
+function boundNotice(
   app: Pick<GithubAppTenantRow, "github_app_id">,
   boundWorkspaceId: string,
   candidates: Array<{ id: string; name: string }>,
   locale: Locale,
 ): string {
   const mine = candidates.find((workspace) => workspace.id === boundWorkspaceId);
-  return claimNoticePage({
-    titleKey: "settings.claimFullyClaimedTitle",
-    messageKey: mine === undefined ? "settings.claimFullyClaimedOther" : "settings.claimFullyClaimed",
+  return setupNoticePage({
+    titleKey: "settings.setupBoundTitle",
+    messageKey: mine === undefined ? "settings.setupBoundOther" : "settings.setupBound",
     params: mine === undefined ? undefined : { workspace: mine.name },
     tone: mine === undefined ? "warn" : "neutral",
     locale,
@@ -6526,18 +6401,18 @@ function fullyClaimedNotice(
         ? undefined
         : {
             href: `/dashboard/${encodeURIComponent(mine.id)}/apps?install=${app.github_app_id}`,
-            label: t(locale, "settings.claimContinueInstallation"),
+            label: t(locale, "settings.installContinue"),
           },
   });
 }
 
 /**
- * A claim notice with an optional way back into the console: the legacy
- * binding's fully-claimed face links the owning workspace's installation
+ * A setup notice with an optional way back into the console: the legacy
+ * binding's bound face links the owning workspace's installation
  * continuation. Refusal copy takes the warn tone;
  * a settled no-op face stays neutral.
  */
-function claimNoticePage(input: {
+function setupNoticePage(input: {
   titleKey: Parameters<typeof t>[1];
   messageKey: Parameters<typeof t>[1];
   params?: Record<string, string>;
@@ -6565,79 +6440,16 @@ function claimNoticePage(input: {
 }
 
 /**
- * The chosen workspace's CURRENT claim state for ONE installation — the rows
- * the database holds now, not a per-visit delta. It lists the repositories
- * THIS workspace claims on the installation the callback ran for and, when the
- * ATTEMPT that just landed skipped conflicts, one line saying so. The attempt
- * fact arrives in the signed result cookie's counts; it is never derived from
- * other installations' rows, and neither the other repositories' names nor
- * their number is disclosed: another workspace's claim state is not this
- * caller's information.
- */
-function claimResultPage(input: {
-  locale: Locale;
-  workspaceName: string;
-  claimed: Array<{ owner: string; name: string }>;
-  /** Whether THIS attempt skipped repositories other workspaces already own. */
-  attemptSkipped: boolean;
-  /**
-   * The empty-verdict line to render, or `null` for none: the ATTEMPT's own
-   * "claimed nothing" when the attempt cookie is live, the INSTALLATION's
-   * current emptiness when it is not. Two different facts; never both.
-   */
-  noneKey: "settings.claimResultAttemptNone" | "settings.claimResultNone" | null;
-  appHref: string;
-}): string {
-  const heading = t(input.locale, "settings.claimResultHeading", {
-    workspace: input.workspaceName,
-  });
-  const claimed = input.claimed.length > 0;
-  // The empty verdict replaces the "currently claimed" lede; the skipped line
-  // is the page's single notice, so one story renders even when both apply.
-  return taskPage({
-    title: heading,
-    heading,
-    lede: claimed
-      ? t(input.locale, "settings.claimResultClaimed", { workspace: input.workspaceName })
-      : (input.noneKey === null
-          ? undefined
-          : t(input.locale, input.noneKey, { workspace: input.workspaceName })),
-    content:
-      claimed === false
-        ? undefined
-        : repositoryRows(input.claimed, {
-            label: t(input.locale, "settings.claimResultOwned"),
-            tone: "ok",
-          }),
-    notice:
-      input.attemptSkipped === false
-        ? undefined
-        : { tone: "neutral", text: escapeHtml(t(input.locale, "settings.claimResultSkipped")) },
-    actions: `<a class="btn btn-primary" href="${escapeHtml(input.appHref)}">${escapeHtml(t(input.locale, "settings.claimContinueInstallation"))}</a>`,
-    locale: input.locale,
-  });
-}
-
-/**
  * The confirmation page for the App-level setup URL. A GET never starts OAuth:
  * the caller must submit one of these zero-JS forms, which carry the signed
  * intent as a hidden token. One candidate renders one form; several render one
  * form each, so the workspace is an explicit choice rather than a redirect
  * parameter.
  *
- * Two faces ride the same form:
- *  - the LEGACY face (an App without a stored secret) claims the installation
- *    as a whole, so its copy says one workspace owns it outright;
- *  - the REPO face (an App with a stored secret) is an eligibility preview:
- *    this installation is shared, and the callback claims only the repositories
- *    the caller administers while another workspace's claims are skipped.
- *
- * `repositories` is the previewed list, exactly the repositories that will be
- * claimed. `null` means no preview could be produced — either the legacy face,
- * or an installation whose listing/probe did not finish in budget. `unprobed`
- * tells those apart: the second still offers the workspace form and explains
- * that submission claims only the repositories the user administers, so the
- * callback decides instead of a retry-only dead end.
+ * Confirming only ATTACHES: the installation becomes usable by the chosen
+ * workspace, and repositories are added later from the Apps page. `legacyBind`
+ * is an App without a stored client secret — it has no App-user authorization
+ * to start, so its installation binds as a whole to the account's admins.
  */
 function setupConfirmPage(input: {
   user: { login: string; name?: string };
@@ -6649,20 +6461,11 @@ function setupConfirmPage(input: {
   /** Pre-select/highlight only: the POST still re-checks eligibility. */
   preselected: string | null;
   intentToken: string;
-  /** The repository-claim face; `false` is the installation-wide legacy face. */
-  repoFace: boolean;
-  /**
-   * The repositories this caller will claim, or `null` when none can be listed
-   * (see `unprobed`).
-   */
-  repositories: InstallationRepository[] | null;
-  /** The installation is too large or too slow to pre-check: explain, list nothing, offer the form anyway. */
-  unprobed: boolean;
-  /** Re-run the preview, which may answer once GitHub is responsive again. */
-  retryHref: string;
+  /** The secret-less legacy face: the whole installation binds to one workspace. */
+  legacyBind: boolean;
   locale: Locale;
 }): string {
-  const title = t(input.locale, "settings.claimPendingHeading");
+  const title = t(input.locale, "settings.setupConfirmHeading");
   const display = input.user.name ? `${input.user.name} (${input.user.login})` : input.user.login;
   // The choice rows carry the page's only actions: one zero-JS POST per
   // candidate, the preselected (or first) holding the single primary button.
@@ -6679,33 +6482,17 @@ ${input.candidates
             <input type="hidden" name="intent" value="${escapeHtml(input.intentToken)}">
             <button type="submit" class="btn btn-sm ${
               selected ? "btn-primary" : "btn-secondary"
-            }" aria-label="${escapeHtml(`${t(input.locale, "settings.claimAction")}: ${workspace.name}`)}">${escapeHtml(t(input.locale, "settings.claimAction"))}</button>
+            }" aria-label="${escapeHtml(`${t(input.locale, "settings.setupAttachAction")}: ${workspace.name}`)}">${escapeHtml(t(input.locale, "settings.setupAttachAction"))}</button>
           </form>
         </li>`;
   })
   .join("\n")}
       </ul>
 `;
-  const repoGroup =
-    input.repositories === null
-      ? ""
-      : `      <div class="task-group">
-        <h2>${escapeHtml(t(input.locale, "settings.claimRepoListHeading"))}</h2>
-        <p class="task-lede">${escapeHtml(t(input.locale, "settings.claimRepoWillClaim"))}</p>
-${repositoryRows(input.repositories, {
-  label: t(input.locale, "settings.installPending"),
-  tone: "accent",
-})}        <p class="task-note">${escapeHtml(t(input.locale, "settings.claimRepoNote"))}</p>
-      </div>
-`;
-  // The legacy face promises the installation as a whole; the repo face
-  // describes a shared installation and an eligibility preview instead.
   return taskPage({
     title,
     heading: title,
-    lede: input.repoFace
-      ? t(input.locale, "settings.claimRepoEligibility")
-      : t(input.locale, "settings.claimExclusive"),
+    lede: t(input.locale, "settings.setupConfirmLede"),
     facts: [
       {
         label: t(input.locale, "settings.installationsAccount"),
@@ -6717,18 +6504,11 @@ ${repositoryRows(input.repositories, {
         mono: true,
       },
     ],
-    content: `${repoGroup}${choices}`,
+    content: choices,
     notice:
-      input.unprobed === true
-        ? { tone: "warn", text: escapeHtml(t(input.locale, "settings.claimProbeNoPreview")) }
-        : input.repoFace === false
-          ? { tone: "neutral", text: escapeHtml(t(input.locale, "settings.claimConflict")) }
-          : undefined,
-    actions:
-      input.unprobed === true
-        ? `<a class="btn btn-secondary" href="${escapeHtml(input.retryHref)}">${escapeHtml(t(input.locale, "settings.claimProbeRetry"))}</a>`
-        : undefined,
-    meta: `<p>${escapeHtml(t(input.locale, "settings.claimIrreversible"))}</p>`,
+      input.legacyBind === false
+        ? undefined
+        : { tone: "neutral", text: escapeHtml(t(input.locale, "settings.setupLegacyNotice")) },
     who: t(input.locale, "nav.signedInAs", { name: display }),
     locale: input.locale,
   });
@@ -6817,130 +6597,22 @@ async function readSetupIntent(
   }
 }
 
-/** Above this many repositories the per-repository probe answers `complete: false`. */
-const ADMIN_PROBE_MAX_REPOS = 200;
-/** Probes in flight at once; each is one GitHub permission read. */
-const ADMIN_PROBE_CONCURRENCY = 8;
-/** Same 5s ceiling the repository listing itself runs under. */
-const ADMIN_PROBE_BUDGET_MS = 5_000;
-
-/**
- * This ONE installation's repositories through its installation token, plus
- * that token — the probe needs the same credential. `null` is "no usable
- * answer" (unreadable key, no token, an unusable listing), never "no
- * repositories": the caller renders the generic list rather than claiming
- * nothing.
- */
-async function installationRepoListing(
-  app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "private_key_enc">,
-  installationId: number,
-  encryptionKey: string | undefined,
-): Promise<{ token: string; repositories: InstallationRepository[] } | null> {
-  if (!encryptionKey) return null;
-  let token: string | null;
-  try {
-    const pem = await createSecretbox(encryptionKey).decryptSecret(
-      app.private_key_enc,
-      `github_apps.private_key_enc:${app.id}`,
-    );
-    token = await mintInstallationAccessToken(
-      installationId,
-      await mintInstallationJwt(app.github_app_id, pem),
-    );
-  } catch (err) {
-    logSettingsFailure("installation_repo_probe_key", app.id, err);
-    return null;
-  }
-  if (token === null) return null;
-  const repositories = await fetchInstallationRepositories(token);
-  return repositories === null ? null : { token, repositories };
-}
-
-/**
- * Which of the installation's repositories this login administers — the only
- * pre-authorization source of that fact, so a user with none is told before any
- * OAuth starts.
- *
- * `complete` is the answer's honesty flag, and it is never optimistic: `false`
- * means an `"unknown"` probe, the budget ran out, or the installation is above
- * `ADMIN_PROBE_MAX_REPOS` (nothing was probed because nothing can be). A
- * partial verdict is NOT downgraded to "here are the admins so far" — the
- * caller offers the claim anyway and the callback, which re-checks every
- * repository's admin bit with the user token, decides.
- *
- * Every request is bounded by what the deadline leaves (`AbortSignal.timeout`
- * inside `probeRepoAdmin`), which is checked before AND after each await, so a
- * slow GitHub cannot outlive `ADMIN_PROBE_BUDGET_MS` by one fetch. At most
- * `ADMIN_PROBE_CONCURRENCY` are in flight; above `ADMIN_PROBE_MAX_REPOS` the
- * walk is skipped entirely.
- */
-export async function adminRepoProbe(
-  installationToken: string,
-  login: string,
-  repositories: InstallationRepository[],
-): Promise<{ admin: InstallationRepository[]; complete: boolean }> {
-  if (repositories.length > ADMIN_PROBE_MAX_REPOS) {
-    return { admin: [], complete: false };
-  }
-  const deadline = Date.now() + ADMIN_PROBE_BUDGET_MS;
-  const administered = new Set<number>();
-  let complete = true;
-  let next = 0;
-  const probe = async (): Promise<void> => {
-    while (next < repositories.length) {
-      // `next` advances before the await, so two workers never take one row.
-      const repository = repositories[next++]!;
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
-        complete = false;
-        return;
-      }
-      const answer = await probeRepoAdmin(
-        installationToken,
-        repository.owner,
-        repository.name,
-        login,
-        remainingMs,
-      );
-      // The answer may have landed after the budget closed: it is not evidence.
-      if (Date.now() > deadline) {
-        complete = false;
-        return;
-      }
-      if (answer === "admin") administered.add(repository.repo_id);
-      if (answer === "unknown") {
-        complete = false;
-        return;
-      }
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(ADMIN_PROBE_CONCURRENCY, repositories.length) }, probe),
-  );
-  // The installation's own order, so the page reads the same on every load.
-  return {
-    admin: complete
-      ? repositories.filter((repository) => administered.has(repository.repo_id))
-      : [],
-    complete,
-  };
-}
-
 /**
  * `GET /setup/{appId}`: the manifest's `setup_url`. GitHub returns a fresh
  * installation here with the untrusted `installation_id`. The URL names the App
  * only — one GitHub App has one setup URL, so every consumer installing a
  * shared App arrives here — and the route resolves WHICH of the caller's managed
- * workspaces may claim it. It never starts OAuth: it renders a confirmation page
- * whose zero-JS forms POST the chosen workspace back. Nothing here writes; the
- * row is recorded by `completeInstallationBind`, after the account-admin proof.
+ * workspaces may receive it. It never starts OAuth: it renders a confirmation
+ * page whose zero-JS forms POST the chosen workspace back. Nothing here writes;
+ * the row is recorded by `completeInstallationBind` or `attachInstallations`,
+ * after the account-admin proof.
  *
  * Three faces follow the refusals:
  *  - a live legacy binding owns the installation outright (compass D9), so the
- *    page only reports who owns it — it offers no claim and writes nothing;
+ *    page only reports who owns it — it offers nothing and writes nothing;
  *  - an App without a stored secret keeps the installation-wide org-admin step;
- *  - an App with a stored secret shows the repositories this caller
- *    administers — the repo-claim face — because only those can be claimed.
+ *  - an App with a stored secret starts the App-user authorization, which only
+ *    attaches (repositories are added later from the Apps page).
  *
  * A secret with a NULL `client_id` is an INCOMPLETE credential (the App-user
  * authorization has no client to start with), so it answers its own notice
@@ -6970,9 +6642,9 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
   if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(setupPath)}`, 302);
 
-  // Refusals come first and write nothing; the probe below is read-only too, but
-  // a caller with no claimable workspace — or with a `workspace` it does not
-  // manage — is turned away before any GitHub call.
+  // Refusals come first and write nothing: a caller with no claimable
+  // workspace — or with a `workspace` it does not manage — is turned away
+  // before any GitHub call.
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
   const preselected = c.req.query("workspace");
@@ -6987,9 +6659,9 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   if (app.client_secret_enc !== null && app.client_id === null) {
     c.header("Cache-Control", "private, no-store");
     return c.html(
-      claimNoticePage({
-        titleKey: "settings.claimCredentialIncompleteTitle",
-        messageKey: "settings.claimCredentialIncomplete",
+      setupNoticePage({
+        titleKey: "settings.setupCredentialsTitle",
+        messageKey: "settings.setupCredentials",
         locale,
       }),
       409,
@@ -7016,65 +6688,11 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
     // A live legacy binding owns the WHOLE installation (compass D9): the
     // repositories are its own, so this page reports that and offers nothing.
     // A caller who manages the owning workspace keeps the old landing; anyone
-    // else is told the installation is claimed without learning by whom.
+    // else is told the installation is bound without learning by whom.
     c.header("Cache-Control", "private, no-store");
-    return c.html(fullyClaimedNotice(app, binding.bound_workspace_id, candidates, locale));
+    return c.html(boundNotice(app, binding.bound_workspace_id, candidates, locale));
   } else {
     accountLogin = (await apps.getInstallation(app.id, installationId))?.account_login ?? null;
-  }
-
-  // The repo-claim face: the installation's repositories, then the caller's
-  // per-repository admin bit. An App without a stored secret has no way to
-  // authorize per repository, so it keeps the installation-wide org-admin face.
-  const repoFace = app.client_secret_enc !== null;
-  let repositories: InstallationRepository[] | null = null;
-  // No preview is not a dead end: a listing or probe that did not finish in
-  // budget (including the page ceiling on a very large installation) keeps the
-  // workspace form, because the callback re-checks every admin bit with the
-  // user token and decides. Only a COMPLETE "you administer nothing" refuses.
-  let unprobed = false;
-  if (repoFace) {
-    const listing = await installationRepoListing(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
-    const probed =
-      listing === null
-        ? null
-        : await adminRepoProbe(listing.token, session.login, listing.repositories);
-    if (probed === null || !probed.complete) {
-      // An unconfirmed verdict never becomes a list: showing the installation's
-      // repositories here would promise claims the callback cannot deliver.
-      unprobed = true;
-    } else if (probed.admin.length === 0) {
-      c.header("Cache-Control", "private, no-store");
-      return c.html(
-        claimNoticePage({
-          titleKey: "settings.claimNoAdminTitle",
-          messageKey: "settings.claimNoAdmin",
-          params: {
-            account:
-              accountLogin ??
-              t(locale, "settings.installPendingUnknownAccount", { id: String(installationId) }),
-          },
-          locale,
-        }),
-      );
-    } else {
-      // A claim is globally exclusive per repository, so any workspace's row
-      // makes it unavailable here — not just this caller's own claims.
-      const claimedRepoIds = new Set(
-        (await apps.listRepoClaims(app.id, installationId)).map((claim) => claim.repoId),
-      );
-      repositories = probed.admin.filter((repo) => !claimedRepoIds.has(repo.repo_id));
-      if (repositories.length === 0) {
-        c.header("Cache-Control", "private, no-store");
-        return c.html(
-          claimNoticePage({
-            titleKey: "settings.claimNoClaimableTitle",
-            messageKey: "settings.claimNoClaimable",
-            locale,
-          }),
-        );
-      }
-    }
   }
 
   // A second tab or a reload must not silently invalidate the first page's
@@ -7097,7 +6715,7 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
       : null;
   const intentToken =
     reusableIntent ?? (await mintSetupIntent(secrets.sessionSecret, session.login, installationId));
-  // The page carries a signed token and the caller's claim scope: never cache it.
+  // The page carries a signed token and the caller's workspace scope: never cache it.
   c.header("Cache-Control", "private, no-store");
   if (reusableIntent === null) {
     c.header("Set-Cookie", serializeCookie(SETUP_INTENT_COOKIE, intentToken, SETUP_INTENT_MAX_AGE_SEC));
@@ -7111,10 +6729,7 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
       candidates,
       preselected: preselected ?? null,
       intentToken,
-      repoFace,
-      repositories,
-      unprobed,
-      retryHref: setupPath,
+      legacyBind: app.client_secret_enc === null,
       locale,
     }),
   );
@@ -7123,14 +6738,13 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
 /**
  * `POST /setup/{appId}`: the explicit confirmation. The intent cookie, the
  * hidden token, the session login and the chosen workspace must all agree
- * before any claim starts — otherwise 403 with no write and no OAuth. This is
- * the only half that can start the claim.
+ * before anything starts — otherwise 403 with no write and no OAuth. This is
+ * the only half that can start an install.
  *
- * Three starts follow the refusals: a live legacy binding answers the
- * fully-claimed notice (nothing to start), an App without a stored secret keeps
- * today's installation-wide org-admin step-up, and an App with a stored secret
- * starts the App USER authorization whose callback claims exactly the
- * repositories that caller administers.
+ * Three starts follow the refusals: a live legacy binding answers the bound
+ * notice (nothing to start), an App without a stored secret keeps today's
+ * installation-wide org-admin step-up, and an App with a stored secret starts
+ * the App USER authorization, whose `attach` intent only attaches.
  */
 export async function installationSetupConfirmRoute(c: DashboardContext): Promise<Response> {
   const secrets = dashboardSecrets(c.env);
@@ -7169,11 +6783,11 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   if (chosen === undefined) {
     // The page's list is a suggestion. With NO candidate left, this is the same
     // refusal the GET guard answers; with others still available, the caller has
-    // a real next step, so it gets the claim-unavailable notice. Either way:
-    // never the sign-in-failed face, no write, no OAuth.
+    // a real next step, so it gets the unavailable notice. Either way: never
+    // the sign-in-failed face, no write, no OAuth.
     if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
     return c.html(
-      noticePage("settings.claimCandidateGoneTitle", "settings.claimCandidateGone", locale),
+      noticePage("settings.setupCandidateGoneTitle", "settings.setupCandidateGone", locale),
       403,
     );
   }
@@ -7189,7 +6803,7 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   } else if (binding.bound_workspace_id !== null) {
     // A live legacy binding owns the installation in full (compass D9): this
     // start has nothing to offer, whatever App secret state the App is in.
-    return c.html(fullyClaimedNotice(app, binding.bound_workspace_id, candidates, locale));
+    return c.html(boundNotice(app, binding.bound_workspace_id, candidates, locale));
   }
 
   // The intent is single-use: the step-up starts and the confirmation form must
@@ -7214,9 +6828,9 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
     logOAuthFailure("app_user_claim", "credentials_incomplete");
     c.header("Cache-Control", "private, no-store");
     return c.html(
-      claimNoticePage({
-        titleKey: "settings.claimCredentialIncompleteTitle",
-        messageKey: "settings.claimCredentialIncomplete",
+      setupNoticePage({
+        titleKey: "settings.setupCredentialsTitle",
+        messageKey: "settings.setupCredentials",
         locale,
       }),
       409,
@@ -7236,9 +6850,9 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
     logOAuthFailure("app_user_claim", "credentials_incomplete");
     c.header("Cache-Control", "private, no-store");
     return c.html(
-      claimNoticePage({
-        titleKey: "settings.claimCredentialIncompleteTitle",
-        messageKey: "settings.claimCredentialIncomplete",
+      setupNoticePage({
+        titleKey: "settings.setupCredentialsTitle",
+        messageKey: "settings.setupCredentials",
         locale,
       }),
       409,
@@ -7248,92 +6862,39 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   return c.redirect(started.authorizeUrl, 302);
 }
 
+
 /**
- * `GET /setup/{appId}/result`: where the App user callback lands. It renders
- * THIS installation's claim rows for the chosen workspace, plus the attempt
- * the signed result cookie carries (counts only, bound to this visit) — the
- * skipped-conflict line exists only when the attempt that just landed skipped
- * something. Reads only, and never cached: the page carries the caller's
- * workspace scope, and it expires the attempt cookie on its way out.
+ * `POST /api/apps/{appId}/connect-installations`: the App detail's connect
+ * entry. It starts the App-user authorization with Task 2's `connect` intent,
+ * whose callback attaches every installation GitHub says this user can reach.
+ * Manager-only; a secret-less App (or a stored secret without its client id)
+ * has no authorization to start, so it refuses instead of redirecting.
  */
-export async function installationSetupResultRoute(c: DashboardContext): Promise<Response> {
+const appConnectInstallationsRoute = async (c: DashboardContext): Promise<Response> => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const apps = createReviewBotsStore(member.db);
+  const githubAppId = parseGithubAppId(c.req.param("appId") ?? "");
+  if (githubAppId === null) return c.json({ error: "unknown app" }, 404);
+  // A shared App this workspace has NOT installed yet is exactly the consumer
+  // that needs its first attachment: the scoped read cannot see it, so fall
+  // back to the claimable/shared visibility (`APP_BINDABLE_SQL`).
+  const app =
+    (await resolveScopedApp(apps, String(githubAppId), member.scope)) ??
+    (await apps.getBindableAppByGithubId(githubAppId));
+  if (app === null) return c.json({ error: "unknown app" }, 404);
   const secrets = dashboardSecrets(c.env);
   if (!secrets) return c.text("dashboard OAuth is not configured", 500);
-  const locale = requestLocale(c);
-  const db = dashboardD1(c.env);
-  if (!db) return c.text("dashboard storage is not configured", 500);
-  const apps = createReviewBotsStore(db);
-  const appPath = c.req.param("appId") ?? "";
-  const app = await apps.getAppById(appPath);
-  if (app === null || app.deleted_at !== null) return c.html(notFoundPage(locale), 404);
-
-  const resultRequest = new URL(c.req.url);
-  const resultPath = `${resultRequest.pathname}${resultRequest.search}`;
-  const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
-  if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(resultPath)}`, 302);
-
-  const installationId = Number(c.req.query("installation_id") ?? "");
-  if (!Number.isSafeInteger(installationId) || installationId <= 0) {
-    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 400);
-  }
-  // The workspace must still be one this caller manages: a role removed since
-  // the callback ran must not read that workspace's claim report.
-  const workspaceId = c.req.query("workspace") ?? "";
-  const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
-  const chosen = candidates.find((workspace) => workspace.id === workspaceId);
-  if (chosen === undefined) return c.html(forbiddenPage(session.login, locale), 403);
-
-  // THIS attempt's outcome, signed by the callback that just landed and bound
-  // to this login, App, installation and workspace. It is the ONLY source of
-  // the skipped-conflict line: another installation's rows must not invent a
-  // conflict this attempt never hit, and a moved repository's conflict — which
-  // no installation-scoped read can see — still rides the cookie's counts. A
-  // MATCHING receipt dies with the page that rendered it; a mismatched one is
-  // another visit's valid attempt receipt and is left alone.
-  const attempt = await readClaimResult(getCookie(c, CLAIM_RESULT_COOKIE), secrets.sessionSecret, {
-    login: session.login,
-    appId: app.id,
-    installationId,
-    workspaceId: chosen.id,
+  const started = await mintAppUserState(c, secrets, {
+    login: member.session.login,
+    workspaceId: member.scope.workspaceId,
+    app,
+    intent: "connect",
   });
-  if (attempt !== null) c.header("Set-Cookie", expireCookie(CLAIM_RESULT_COOKIE));
-
-  // The claim table: THIS installation's rows for THIS workspace. A repository
-  // the workspace claims through another installation is that page's row, not
-  // this one's; another workspace's claims stay a bare fact — their
-  // repositories, names and count are not this caller's information.
-  const claims = await apps.listRepoClaims(app.id, installationId);
-  const claimed = claims
-    .filter((claim) => claim.workspaceId === chosen.id)
-    .map((claim) => ({ owner: claim.repoOwner, name: claim.repoName }));
-
-  // The empty verdict is ONE of two facts, never both: an attempt that claimed
-  // nothing says so itself; without an attempt (or with a landed one), the
-  // line describes THIS installation's current emptiness — so an older claim
-  // on another installation can never contradict the page.
-  const noneKey =
-    attempt !== null
-      ? attempt.claimed === 0
-        ? attempt.skipped > 0
-          ? "settings.claimResultAttemptNone"
-          : "settings.claimResultNone"
-        : null
-      : claimed.length === 0
-        ? "settings.claimResultNone"
-        : null;
-
-  c.header("Cache-Control", "private, no-store");
-  return c.html(
-    claimResultPage({
-      locale,
-      workspaceName: chosen.name,
-      claimed,
-      attemptSkipped: (attempt?.skipped ?? 0) > 0,
-      noneKey,
-      appHref: `/dashboard/${encodeURIComponent(chosen.id)}/apps?install=${app.github_app_id}`,
-    }),
-  );
-}
+  if (started === null) return c.json({ error: "credentials_incomplete" }, 409);
+  return c.json({ authorize_url: started.authorizeUrl });
+};
 
 /** The wire form of the client secret: 1–256 characters once trimmed, no control characters. */
 const CLIENT_SECRET_MAX_LENGTH = 256;
@@ -7450,23 +7011,22 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
   const app = githubAppId === null ? null : await apps.getBindableAppByGithubId(githubAppId);
   if (app === null) return c.json({ error: "unknown app" }, 404);
-  // An App with a stored client secret claims per repository through the setup
-  // flow; its installation-wide bind would overlap that claim surface (compass
-  // D9). The refusal names the one supported recovery — the scoped setup URL,
-  // complete with the installation and the caller's workspace, because the
-  // setup GET refuses a path without an `installation_id` and pre-selects the
-  // workspace it names. The secret-less App keeps the org-admin bind this
-  // route has always served.
+  // An App with complete App-user credentials attaches through the setup URL
+  // (or the connect start), never through the installation-wide bind: that
+  // surface is the secret-less compatibility path only. The refusal names the
+  // supported recovery — the scoped setup URL, complete with the installation
+  // and the caller's workspace, because the setup GET refuses a path without an
+  // `installation_id` and pre-selects the workspace it names.
   if (app.client_secret_enc !== null) {
     // A secret with a NULL client id cannot start the App-user authorization:
     // the credential is incomplete, and the setup page itself refuses — so the
-    // direction is the App creator's settings, not the claim handoff.
+    // direction is the App creator's settings, not the attach handoff.
     if (app.client_id === null) {
       return c.json({ error: "credentials_incomplete" }, 409);
     }
     return c.json(
       {
-        error: "repo_claims_available",
+        error: "setup_attaches_only",
         setup_path: `/setup/${app.id}?installation_id=${installationId}&workspace=${encodeURIComponent(member.scope.workspaceId)}`,
       },
       409,
@@ -7585,18 +7145,13 @@ async function completeInstallationBind(
       installation_id: state.installationId,
     });
     // A permission refusal, not a sign-in failure: the account is named and the
-    // reader is told which account can manage it. Without a stored secret the
-    // repo-claim path is unavailable, so the notice also says who unblocks it.
+    // reader is told which account can manage it.
     return c.html(
-      claimNoticePage({
+      setupNoticePage({
         titleKey: "common.error.forbiddenTitle",
         messageKey: "common.oauth.accountAdminRequired",
         params: { account: account.login },
         locale,
-        hint:
-          app.client_secret_enc === null
-            ? t(locale, "settings.claimCreatorSetupPending")
-            : undefined,
       }),
       403,
     );
@@ -7666,8 +7221,8 @@ function repositoryAuthorizationResultPage(input: {
   added: ReadonlyArray<{ owner: string; name: string }>;
   refused: ReadonlyArray<AuthorizationResultRow>;
 }): string {
-  const heading = t(input.locale, "settings.claimResultHeading", { workspace: input.workspaceName });
-  const addedLabel = escapeHtml(t(input.locale, "settings.claimResultOwned"));
+  const heading = t(input.locale, "settings.authorizationResultHeading", { workspace: input.workspaceName });
+  const addedLabel = escapeHtml(t(input.locale, "settings.authorizationResultAdded"));
   const refusedLabel = escapeHtml(t(input.locale, "apps.health.outcome.refused"));
   const duplicateLabel = escapeHtml(t(input.locale, "targets.addDialog.alreadyAdded"));
   const rows = [
@@ -7687,7 +7242,7 @@ function repositoryAuthorizationResultPage(input: {
     heading,
     lede:
       input.added.length > 0
-        ? t(input.locale, "settings.claimResultClaimed", { workspace: input.workspaceName })
+        ? t(input.locale, "settings.authorizationResultLede", { workspace: input.workspaceName })
         : undefined,
     content: rows.length === 0 ? undefined : `      <ul class="rows">\n${rows.join("\n")}\n      </ul>\n`,
     actions: `<a class="btn btn-primary" href="/dashboard/${encodeURIComponent(input.workspaceId)}/repos">${escapeHtml(t(input.locale, "targets.heading"))}</a>`,
@@ -7718,7 +7273,7 @@ function repositoryAuthorizationResultPage(input: {
  * only; it is dropped here and never stored or logged. Neither is the App
  * secret.
  */
-export async function appUserClaimCallback(c: DashboardContext): Promise<Response> {
+export async function appUserOAuthCallback(c: DashboardContext): Promise<Response> {
   c.header("Set-Cookie", expireCookie(APP_USER_STATE_COOKIE));
   const secrets = dashboardSecrets(c.env);
   if (!secrets) return c.text("dashboard OAuth is not configured", 500);
@@ -7733,9 +7288,9 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
   };
   const tooLarge = (id: number): Response =>
     c.html(
-      claimNoticePage({
-        titleKey: "settings.claimInstallationTooLargeTitle",
-        messageKey: "settings.claimInstallationTooLarge",
+      setupNoticePage({
+        titleKey: "settings.setupTooLargeTitle",
+        messageKey: "settings.setupTooLarge",
         params: { id: String(id) },
         locale,
       }),
@@ -7790,7 +7345,7 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
       `github_apps.client_secret_enc:${app.id}`,
     );
   } catch (err) {
-    logSettingsFailure("app_user_claim_secret", app.id, err);
+    logSettingsFailure("app_user_secret", app.id, err);
     return fail("common.oauth.bindUnavailable", 500, "credentials_unreadable");
   }
 
@@ -7980,7 +7535,7 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
     };
     const key = copy[outcome.error];
     return c.html(
-      claimNoticePage({
+      setupNoticePage({
         titleKey: key,
         messageKey: key,
         params: outcome.error === "shared_bot_not_in_plan" ? { plan: outcome.plan ?? "" } : undefined,
@@ -9323,6 +8878,12 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   },
   { method: "post", path: "/api/apps/:appId/refresh-metadata", handler: appRefreshMetadataRoute, access: "write" },
   { method: "post", path: "/api/apps/:appId/bind-installation", handler: appBindInstallationRoute, access: "write" },
+  {
+    method: "post",
+    path: "/api/apps/:appId/connect-installations",
+    handler: appConnectInstallationsRoute,
+    access: "write",
+  },
   { method: "post", path: "/api/apps/:appId/client-secret", handler: appClientSecretRoute, access: "write" },
   { method: "get", path: "/api/apps/:appId/installation-setup", handler: appInstallationSetupRoute, access: "write" },
   { method: "patch", path: "/api/apps/:appId/chain", handler: appChainRoute, access: "write" },

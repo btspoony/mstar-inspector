@@ -67,7 +67,6 @@ import {
   type BlockedReason,
   type SettingsPayload,
   type TargetSettingsPayload,
-  type WorkspaceRepoClaim,
 } from "./data";
 import type { PendingAction } from "./SettingsPage";
 
@@ -954,40 +953,6 @@ function AddBotDialog({
   );
 }
 /**
- * The repositories THIS workspace has claimed on the App. A repo claim never
- * binds an installation, so the install block cannot name it — this section is
- * the receipt the claim result page leaves behind. An empty list renders
- * nothing: an App with no claim shows no empty state, only the install block.
- */
-export function WorkspaceClaimsSection({
-  locale,
-  claims,
-}: {
-  locale: SpaBoot["locale"];
-  claims: WorkspaceRepoClaim[];
-}) {
-  if (claims.length === 0) return null;
-  const columns: DataTableColumn<WorkspaceRepoClaim>[] = [
-    {
-      header: t(locale, "targets.columnRepository"),
-      cell: (row) => <span className="font-mono">{`${row.repo_owner}/${row.repo_name}`}</span>,
-    },
-    {
-      header: t(locale, "settings.installationsId"),
-      cell: (row) => <span className="font-mono tabular-nums">{row.installation_id}</span>,
-    },
-  ];
-  return (
-    <FlowSection title={t(locale, "settings.claimOwnedRepos")}>
-      <DataTable
-        columns={columns}
-        rows={claims}
-        rowKey={(row) => `${row.installation_id}:${row.repo_owner}/${row.repo_name}`}
-      />
-    </FlowSection>
-  );
-}
-/**
  * The installed face: an App opened from 已安装的应用 is a mount, not a
  * creation. Read-only identity header (name, creator, GitHub App ID — each
  * once), the mount metric band, the install/bind block and the workspace's
@@ -1017,6 +982,7 @@ export function InstalledAppFace({
 }) {
   const pill = appStatusPill(locale, payload.app);
   const chain = payload.chain ?? [];
+  const installations = payload.installations ?? [];
   const monthSpendRp = chain.reduce((sum, row) => sum + row.month_used_rp, 0);
   const monthValue =
     chain.length === 0
@@ -1075,16 +1041,38 @@ export function InstalledAppFace({
           appId={appId}
           app={payload.app}
           installation={payload.installation}
-          pendingInstallations={payload.pending_installations ?? []}
-          claimSetupUrl={payload.claim_setup_url ?? null}
           blocked={payload.blocked}
           showIdentity={false}
-          onReload={onReload}
         />
       ) : null}
-      <WorkspaceClaimsSection locale={locale} claims={payload.workspace_claims ?? []} />
-      {chain.length === 0 && (payload.pending_installations ?? []).length > 0 ? (
-        <p className="py-3 text-sm text-muted-foreground">{t(locale, "apps.chain.pendingBind")}</p>
+      {installations.length > 0 ? (
+        // The consumer's own attached accounts: this workspace's roster, never
+        // another workspace's name or id.
+        <FlowSection
+          title={t(locale, "settings.installations")}
+          subtitle={t(
+            locale,
+            installations.length === 1
+              ? "settings.installationsCountOne"
+              : "settings.installationsCount",
+            { count: installations.length },
+          )}
+        >
+          <ul data-slot="installed-roster" className="flex flex-col gap-1">
+            {installations.map((row) => (
+              <li
+                key={row.installation_id}
+                data-installation-id={String(row.installation_id)}
+                className="flex flex-wrap items-center justify-between gap-2 text-sm"
+              >
+                <span>{row.account_login ?? t(locale, "common.time.unknown")}</span>
+                <span className="font-mono text-muted-foreground tabular-nums">
+                  {row.installation_id}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </FlowSection>
       ) : null}
       <InstalledChainSection
         locale={locale}
@@ -1355,13 +1343,9 @@ export function AppDetailView({
                 appId={appId}
                 app={payload.app}
                 installation={payload.installation}
-                pendingInstallations={payload.blocked ? [] : payload.pending_installations}
-                claimSetupUrl={payload.claim_setup_url ?? null}
                 blocked={payload.blocked}
                 showIdentity={false}
-                onReload={onReload}
               />
-              <WorkspaceClaimsSection locale={locale} claims={payload.workspace_claims ?? []} />
               {bot === null ? null : (
                 <AppInstallationsSection locale={locale} installations={bot.installations} />
               )}

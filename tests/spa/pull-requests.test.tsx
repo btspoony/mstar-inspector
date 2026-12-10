@@ -64,7 +64,6 @@ const managePayload: SettingsManagePayload = {
   blocked_reason: null,
   target_id: "rt-501",
   installation: null,
-  pending_installations: [],
   app: {
     ...IDENTITY_APP,
     last_webhook_at: null,

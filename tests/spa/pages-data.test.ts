@@ -39,7 +39,6 @@ import {
   type AppChainEntry,
   type AppChainSavePayload,
   type InstallationBotChoice,
-  type PendingBindRow,
   type CatalogProvider,
   type ConfiguredProvider,
   type ModelChainEntry,
@@ -287,7 +286,6 @@ describe("members/apps/settings parsers", () => {
       official_workspace: true,
       can_configure_bot: true,
       installation: null,
-      pending_installations: [],
       workspace_id: "ws_0123456789abcdefghijkl",
       target_id: "rt-501",
       blocked: false as const,
@@ -345,7 +343,6 @@ describe("members/apps/settings parsers", () => {
       official_workspace: true,
       can_configure_bot: true,
       installation: null,
-      pending_installations: [],
       workspace_id: "ws_0123456789abcdefghijkl",
       target_id: "rt-501",
       blocked: false as const,
@@ -402,7 +399,6 @@ describe("members/apps/settings parsers", () => {
       official_workspace: true,
       can_configure_bot: true,
       installation: null,
-      pending_installations: [],
       workspace_id: "ws_0123456789abcdefghijkl",
       target_id: "rt-501",
       blocked: false as const,
@@ -465,7 +461,6 @@ describe("members/apps/settings parsers", () => {
       official_workspace: true,
       can_configure_bot: true,
       installation: null,
-      pending_installations: [],
       workspace_id: "ws_0123456789abcdefghijkl",
       target_id: "rt-501",
       blocked: false as const,
@@ -534,7 +529,6 @@ describe("members/apps/settings parsers", () => {
     workspace_id: "ws_0123456789abcdefghijkl",
     targets_many: false,
     installation: null,
-    pending_installations: [],
     blocked: false,
     blocked_reason: null,
     target_id: "rt-501",
@@ -654,7 +648,6 @@ describe("members/apps/settings parsers", () => {
       official_workspace: true,
       can_configure_bot: true,
       installation: null,
-      pending_installations: [],
       workspace_id: "ws_0123456789abcdefghijkl",
       target_id: "rt-501",
       blocked: false as const,
@@ -809,7 +802,6 @@ describe("members/apps/settings parsers", () => {
         official_workspace: true,
         can_configure_bot: true,
         installation: null,
-        pending_installations: [],
         workspace_id: "ws_0123456789abcdefghijkl",
         target_id: "rt-501",
         blocked: false as const,
@@ -890,7 +882,6 @@ describe("provider catalog rows + add selection", () => {
     official_workspace: true,
     can_configure_bot: true,
     installation: null,
-    pending_installations: [],
     workspace_id: "ws_0123456789abcdefghijkl",
     target_id: "rt-501",
     blocked: false as const,
@@ -1321,8 +1312,7 @@ describe("available App catalog parsing", () => {
     avatar_url: null, description: null, owner_workspace_name: "Official",
     owned: false, is_platform: true,
     installation: { state: "not_installed" as const, next_step: "github" as const, confirmed: false, ready_bot_count: 0 },
-    pending_installations: [],
-  };
+    };
   const base = { available_apps: [card], month_plan_rp: null, default_app: null,
     viewer: { login: "reader", role: "member" }, apps: [] };
 
@@ -1345,24 +1335,10 @@ describe("available App catalog parsing", () => {
     { installation: { ...card.installation, ready_bot_count: 0.5 } },
     { installation: { ...card.installation, state: "installed", next_step: null } },
     { installation: { ...card.installation, next_step: null } },
-    { pending_installations: undefined }, { pending_installations: [{}] },
   ])("rejects malformed card %j", (patch) => {
     expect(parseApps({ ...base, available_apps: [{ ...card, ...patch }] })).toBeNull();
   });
 
-  test("preserves explicit pending authority and refuses missing or foreign identity", () => {
-    const pending = { installation_id: 9001, account_login: "org", seen_at: "2026-01-01",
-      app_id: card.id, app_github_app_id: card.github_app_id, app_name: card.name,
-      can_bind: false, claim_mode: "repo" as const };
-    const pendingCard = { ...card, installation: { ...card.installation, state: "pending", next_step: "claim" },
-      pending_installations: [pending] };
-    expect(parseApps({ ...base, available_apps: [pendingCard] })?.available_apps[0]?.pending_installations)
-      .toEqual([pending]);
-    for (const patch of [{ can_bind: undefined }, { claim_mode: undefined }, { app_id: "other" }, { installation_id: 0 }]) {
-      expect(parseApps({ ...base, available_apps: [{ ...pendingCard, pending_installations: [{ ...pending, ...patch }] }] }))
-        .toBeNull();
-    }
-  });
 
   test("accepts confirmed ready and confirmed-but-incomplete server states", () => {
     for (const installation of [
@@ -1379,12 +1355,11 @@ describe("installation setup and saved chain parsers", () => {
   const bot: InstallationBotChoice = { id: "bot-ready", name: "Ready", description: null, owned: true, can_manage: true,
     readiness: { ready: true, reason: null } };
   const installed: AppInstallation = { state: "installed", next_step: null, confirmed: true, ready_bot_count: 1 };
-  const pending: PendingBindRow = { installation_id: 101, account_login: null, seen_at: "2026-01-01", app_id: "app",
-    app_github_app_id: 1001, app_name: "App", can_bind: true, claim_mode: "repo" };
   const setup: AppInstallationSetupPayload = { app: { id: "app", github_app_id: 1001, name: "App", slug: null, avatar_url: null,
     description: null, owner_workspace_name: null, owned: true, is_platform: false,
-    installation: installed, pending_installations: [pending] }, can_manage: true,
-    selected_bot_ids: [bot.id], bots: [bot], pending_installations: [pending] };
+    installation: installed, }, can_manage: true,
+    connect_available: true, legacy_bind_available: false,
+    selected_bot_ids: [bot.id], bots: [bot], };
   const chainRow: AppChainEntry = { position: 1, bot_id: bot.id, name: bot.name, description: null, provider_workspace: "Mine",
     owned: true, available: true, multiplier: 1, month_used_rp: 0, effective_monthly_rp: null,
     archived: false, default_chain: "openai/example", runtime: "omp" };
@@ -1397,9 +1372,7 @@ describe("installation setup and saved chain parsers", () => {
     const repair: AppInstallationSetupPayload = { ...setup, selected_bot_ids: ["missing", bot.id], bots: [draft],
       app: { ...setup.app, installation: { state: "pending", next_step: "bots", confirmed: true, ready_bot_count: 0 } } };
     expect(parseAppInstallationSetup(repair)).toEqual(repair);
-    const memberPending = { ...pending, can_bind: false };
-    const member = { ...setup, can_manage: false, bots: [{ ...bot, can_manage: false }], pending_installations: [memberPending],
-      app: { ...setup.app, pending_installations: [memberPending] } };
+    const member = { ...setup, can_manage: false, bots: [{ ...bot, can_manage: false }] };
     expect(parseAppInstallationSetup(member)).toEqual(member);
   });
 
@@ -1419,10 +1392,7 @@ describe("installation setup and saved chain parsers", () => {
       { bots: [{ ...bot, readiness: undefined }] }, { bots: [{ ...bot, owned: false }] },
       { bots: [{ ...bot, owned: false, can_manage: false, readiness: { ready: false, reason: "model_chain_missing" } }] },
       { bots: [{ ...bot, readiness: { ready: false, reason: "archived" } }] },
-      { can_manage: false }, { pending_installations: [] },
-      { pending_installations: [{ ...pending, can_bind: undefined }] },
-      { pending_installations: [{ ...pending, app_id: "foreign" }] },
-      { pending_installations: [{ ...pending, account_login: "different" }] },
+      { can_manage: false },
       { app: { ...setup.app, installation: { ...installed, ready_bot_count: 2 } } },
       { app: { ...setup.app, installation: { ...installed, state: "pending", next_step: "bots" } } },
     ]) expect(parseAppInstallationSetup({ ...setup, ...patch })).toBeNull();

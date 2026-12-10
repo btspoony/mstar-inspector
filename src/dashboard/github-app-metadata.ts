@@ -783,57 +783,6 @@ export async function fetchUserInstallationRepositories(
 }
 
 /**
- * Whether one login is an admin of `owner/repo` — `GET
- * /repos/{owner}/{repo}/collaborators/{login}/permission` with the
- * installation token.
- *
- * Tri-state on purpose: `"admin"` and `"other"` are ANSWERS (200 with
- * `permission: "admin"`, and 200 with anything else or a 404 — outside the
- * installation, hence not admin), while `"unknown"` means GitHub could not
- * tell us. A caller may treat `"unknown"` as "ask again later"; it must never
- * read it as `"other"`.
- *
- * `timeoutMs` is the caller's remaining budget: a batch probe passes what its
- * own deadline leaves, so one slow repository cannot outlive the whole walk
- * (and a spent budget aborts immediately rather than waiting the default).
- */
-export async function probeRepoAdmin(
-  installationToken: string,
-  owner: string,
-  repo: string,
-  login: string,
-  timeoutMs = FETCH_TIMEOUT_MS,
-): Promise<"admin" | "other" | "unknown"> {
-  try {
-    const res = await fetch(
-      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/collaborators/${encodeURIComponent(login)}/permission`,
-      {
-        signal: AbortSignal.timeout(Math.max(1, Math.min(FETCH_TIMEOUT_MS, timeoutMs))),
-        headers: {
-          Authorization: `Bearer ${installationToken}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": "mstar-inspector",
-        },
-      },
-    );
-    if (res.status === 404) {
-      await res.body?.cancel();
-      return "other";
-    }
-    if (!res.ok) {
-      await res.body?.cancel();
-      return "unknown";
-    }
-    const data = (await res.json().catch(() => null)) as { permission?: unknown } | null;
-    if (typeof data?.permission !== "string") return "unknown";
-    return data.permission === "admin" ? "admin" : "other";
-  } catch {
-    return "unknown";
-  }
-}
-
-/**
  * The two states an anonymous `GET /apps/{slug}` can prove. `null` from
  * {@link fetchAppVisibility} is not a third state — it means "no answer", and
  * every caller keeps the stored value on it.

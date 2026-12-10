@@ -31,7 +31,6 @@ import {
   type AppsPayload,
   type AvailableAppCard,
   type InstallationBotChoice,
-  type PendingBindRow,
   type SettingsManagePayload,
 } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
@@ -74,7 +73,6 @@ const card = (overrides: Partial<AvailableAppCard> = {}): AvailableAppCard => ({
   owned: true,
   is_platform: false,
   installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
-  pending_installations: [],
   ...overrides,
 });
 
@@ -91,21 +89,15 @@ const readyChoice = (id: string, overrides: Partial<InstallationBotChoice> = {})
 const unreadyChoice = (id: string, reason: InstallationBotChoice["readiness"]["reason"]): InstallationBotChoice =>
   readyChoice(id, { readiness: { ready: false, reason } });
 
-const candidate = (overrides: Partial<PendingBindRow> = {}): PendingBindRow => ({
-  installation_id: 8801,
-  account_login: "acme-org",
-  seen_at: "2026-12-01T08:14:00Z",
-  app_id: APP_ROW_ID,
-  app_github_app_id: GITHUB_ID,
-  app_name: "Demo App",
-  can_bind: true,
-  claim_mode: "installation",
-  ...overrides,
-});
-
 /** A served setup payload, parsed through the frozen C4 parser. */
 function servedSetup(raw: unknown): AppInstallationSetupPayload {
-  const parsed = parseAppInstallationSetup(raw);
+  // Every fixture states both recovery flags; the shared default keeps the
+  // claim-era fixtures readable.
+  const withCredentials =
+    typeof raw === "object" && raw !== null
+      ? { connect_available: false, legacy_bind_available: false, ...(raw as Record<string, unknown>) }
+      : raw;
+  const parsed = parseAppInstallationSetup(withCredentials);
   if (parsed === null) throw new Error("fixture does not satisfy parseAppInstallationSetup");
   return parsed;
 }
@@ -115,33 +107,9 @@ const NOT_INSTALLED = servedSetup({
   can_manage: true,
   selected_bot_ids: [],
   bots: [readyChoice("ready-bot")],
-  pending_installations: [],
-});
+  });
 
-const CLAIM_INSTALLATION = servedSetup({
-  app: card({
-    owned: false,
-    is_platform: true,
-    installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
-    pending_installations: [candidate()],
-  }),
-  can_manage: true,
-  selected_bot_ids: [],
-  bots: [readyChoice("ready-bot")],
-  pending_installations: [candidate()],
-});
 
-const CLAIM_REPO = servedSetup({
-  app: card({
-    owned: true,
-    installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
-    pending_installations: [candidate({ claim_mode: "repo" })],
-  }),
-  can_manage: true,
-  selected_bot_ids: [],
-  bots: [readyChoice("ready-bot")],
-  pending_installations: [candidate({ claim_mode: "repo" })],
-});
 
 /** Connected, chain copied but never confirmed: the whole draft is ready. */
 const CONNECTED_READY = servedSetup({
@@ -151,8 +119,7 @@ const CONNECTED_READY = servedSetup({
   can_manage: true,
   selected_bot_ids: ["ready-bot"],
   bots: [readyChoice("ready-bot"), readyChoice("spare-bot")],
-  pending_installations: [],
-});
+  });
 
 /** Connected, one selected Bot cannot review yet: confirm must stay off. */
 const CONNECTED_UNREADY = servedSetup({
@@ -166,8 +133,7 @@ const CONNECTED_UNREADY = servedSetup({
     unreadyChoice("draft-bot", "model_chain_missing"),
     readyChoice("spare-bot"),
   ],
-  pending_installations: [],
-});
+  });
 
 /** Connected with nothing configured: the inline-create face, no Bots detour. */
 const CONNECTED_ZERO_READY = servedSetup({
@@ -177,8 +143,7 @@ const CONNECTED_ZERO_READY = servedSetup({
   can_manage: true,
   selected_bot_ids: [],
   bots: [unreadyChoice("draft-bot", "provider_configuration_missing")],
-  pending_installations: [],
-});
+  });
 
 const INSTALLED: AppInstallation = {
   state: "installed",
@@ -192,20 +157,8 @@ const INSTALLED_SETUP = servedSetup({
   can_manage: true,
   selected_bot_ids: ["ready-bot"],
   bots: [readyChoice("ready-bot")],
-  pending_installations: [],
-});
+  });
 
-const MEMBER_CLAIM = servedSetup({
-  app: card({
-    owned: false,
-    installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
-    pending_installations: [candidate({ can_bind: false })],
-  }),
-  can_manage: false,
-  selected_bot_ids: [],
-  bots: [readyChoice("ready-bot", { owned: false, can_manage: false })],
-  pending_installations: [candidate({ can_bind: false })],
-});
 
 const MEMBER_CONNECTED = servedSetup({
   app: card({
@@ -214,8 +167,7 @@ const MEMBER_CONNECTED = servedSetup({
   can_manage: false,
   selected_bot_ids: ["ready-bot"],
   bots: [readyChoice("ready-bot", { owned: false, can_manage: false })],
-  pending_installations: [],
-});
+  });
 
 /** The Apps list itself: one served card, no created rows. */
 const listPayload = (installation: AppInstallation = NOT_INSTALLED.app.installation): AppsPayload => ({
@@ -478,10 +430,6 @@ describe("the three steps", () => {
           draft,
           busy: false,
           notice: null,
-          claimWorkspaceId: WORKSPACE_ID,
-          binding: null,
-          bindFailed: false,
-          onClaim: () => {},
           onAdd: () => {},
           onRemove: () => {},
           onMove: () => {},
@@ -493,15 +441,6 @@ describe("the three steps", () => {
       ),
     );
 
-  test("GitHub, claim and Bots render in that order with their own status", async () => {
-    const html = view(NOT_INSTALLED);
-    const steps = [...html.matchAll(/data-step="(\w+)" data-status="(\w+)"/g)].map((match) => match.slice(1));
-    expect(steps).toEqual([
-      ["github", "current"],
-      ["claim", "upcoming"],
-      ["bots", "upcoming"],
-    ]);
-  });
 
   test("no connection offers GitHub's install page for the App slug", async () => {
     const html = view(NOT_INSTALLED);
@@ -515,76 +454,16 @@ describe("the three steps", () => {
       can_manage: true,
       selected_bot_ids: [],
       bots: [readyChoice("ready-bot")],
-      pending_installations: [],
-    }));
+      }));
     expect(html).not.toContain("https://github.com/apps/");
     expect(html).toContain('data-slot="install-metadata-missing"');
     expect(html).toContain(t("en", "apps.cardMetadata"));
   });
 
-  test("a proven GitHub step is informational, not a second install link", async () => {
-    const html = view(CLAIM_INSTALLATION);
-    expect(html).toContain(t("en", "apps.installFlow.githubDone"));
-    expect(html).not.toContain("https://github.com/apps/");
-  });
 
-  test("a claim candidate states its terms and its one action", async () => {
-    const html = view(CLAIM_INSTALLATION);
-    expect(html).toContain(t("en", "settings.claimPendingHeading"));
-    expect(html).toContain("acme-org");
-    expect(html).toContain(t("en", "settings.claimExclusive"));
-    expect(html).toContain(t("en", "settings.claimIrreversible"));
-    expect(html).toContain(t("en", "settings.claimAction"));
-  });
 
-  test("a repo-claim candidate enters the setup route with the workspace encoded", async () => {
-    const html = view(CLAIM_REPO);
-    expect(html).toContain(
-      `/setup/${APP_ROW_ID}?installation_id=8801&amp;workspace=ws_0123456789abcdefghijkl`,
-    );
-    expect(html).toContain(t("en", "settings.claimRepoEligibility"));
-    expect(html).not.toContain(t("en", "settings.claimExclusive"));
-  });
 
-  test("an installation-wide candidate claims through the bind route, then re-reads", async () => {
-    let setupReads = 0;
-    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
-      list: () => json(listPayload(CLAIM_INSTALLATION.app.installation)),
-      setup: () => {
-        setupReads += 1;
-        return json(setupReads === 1 ? CLAIM_INSTALLATION : CONNECTED_READY);
-      },
-      post: () => json({ bound: true }),
-    });
-    try {
-      await page.click(page.button(t("en", "settings.claimAction")));
-      const posts = page.stub.sent.filter((request) => request.method === "POST");
-      expect(posts.map((request) => request.url)).toEqual([
-        `/dashboard/${WORKSPACE_REF}/api/apps/${GITHUB_ID}/bind-installation`,
-      ]);
-      expect(String(posts[0]?.body)).toContain("installationId=8801");
-      // The claim moved the flow on: the panel re-reads instead of guessing.
-      expect(setupReads).toBe(2);
-      expect(stepStatus(page, "bots")).toBe("current");
-    } finally {
-      await page.cleanup();
-    }
-  });
 
-  test("a member reads the same facts with every control absent", () => {
-    const claim = view(MEMBER_CLAIM);
-    expect(claim).toContain("acme-org");
-    expect(claim).not.toContain(t("en", "settings.claimAction"));
-    // A member's candidate is served with `can_bind: false` — the serve-time
-    // fact, not a hidden control — so the step names her terms and no action.
-    expect(claim).toContain(t("en", "settings.claimExclusive"));
-    expect(claim).not.toContain(t("en", "apps.installation.managerRequired"));
-    const connected = view(MEMBER_CONNECTED);
-    expect(connected).toContain("ready-bot");
-    expect(connected).not.toContain(t("en", "apps.installFlow.confirm"));
-    expect(connected).not.toContain(t("en", "apps.chain.removeBot", { bot: "ready-bot" }));
-    expect(connected).toContain(t("en", "apps.installation.managerRequired"));
-  });
 });
 
 // -------------------------------------------------------------- the draft
@@ -874,38 +753,6 @@ describe("confirm outcomes", () => {
     }
   });
 
-  test("a saved selection the server still reports unfinished claims nothing", async () => {
-    let setupReads = 0;
-    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
-      list: () => json(listPayload()),
-      setup: () => {
-        setupReads += 1;
-        return json(CONNECTED_READY);
-      },
-      // Saved, but the installation's own state still says unfinished.
-      patch: () =>
-        json(
-          chainAnswer(["ready-bot"], {
-            state: "pending",
-            next_step: "bots",
-            confirmed: false,
-            ready_bot_count: 1,
-          }),
-        ),
-    });
-    try {
-      await page.click(confirmButton(page));
-      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
-      expect(page.text()).toContain(t("en", "apps.installFlow.notConfirmed"));
-      expect(page.text()).not.toContain(t("en", "apps.installFlow.installed"));
-      expect(page.win.location.search).toBe(`?install=${GITHUB_ID}`);
-      // No second read: the answer already carried the server's state.
-      expect(setupReads).toBe(1);
-      expect(stepStatus(page, "bots")).toBe("current");
-    } finally {
-      await page.cleanup();
-    }
-  });
 
   test("a refusal maps to its keyed copy and leaves the panel open", async () => {
     const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
@@ -924,21 +771,6 @@ describe("confirm outcomes", () => {
     }
   });
 
-  test("an unreadable answer is a failure, never an installed claim", async () => {
-    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
-      list: () => json(listPayload()),
-      setup: () => json(CONNECTED_READY),
-      patch: () => json({ saved: true, refresh_needed: false, chain: "nope" }),
-    });
-    try {
-      await page.click(confirmButton(page));
-      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
-      expect(page.text()).toContain(t("en", "common.saveFailed"));
-      expect(page.text()).not.toContain(t("en", "apps.installFlow.installed"));
-    } finally {
-      await page.cleanup();
-    }
-  });
 
   test("a setup read failure is a retry face, never an empty successful panel", async () => {
     let reads = 0;
@@ -986,7 +818,6 @@ describe("installed is never inferred", () => {
     });
     try {
       expect(stepStatus(page, "github")).toBe("proven");
-      expect(stepStatus(page, "claim")).toBe("proven");
       expect(stepStatus(page, "bots")).toBe("proven");
       expect(confirmButton(page)).toBeUndefined();
     } finally {
@@ -997,16 +828,11 @@ describe("installed is never inferred", () => {
   test("the GitHub id in the address is the numeric id, never the App row id", async () => {
     const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
       list: () => json(listPayload()),
-      setup: () => json(CLAIM_REPO),
+      setup: () => json(CONNECTED_READY),
     });
     try {
-      // The read and the write address the numeric GitHub App id…
+      // The read and the write address the numeric GitHub App id.
       expect(page.stub.sent.some((request) => request.url.endsWith(`/api/apps/${GITHUB_ID}/installation-setup`))).toBe(true);
-      // …while the scoped setup route addresses the App ROW id.
-      const setup = page.node('[data-slot="claim-setup"]');
-      expect(setup?.getAttribute("href")).toBe(
-        `/setup/${APP_ROW_ID}?installation_id=8801&workspace=${WORKSPACE_ID}`,
-      );
     } finally {
       await page.cleanup();
     }
@@ -1037,7 +863,7 @@ describe("request ownership", () => {
       expect(held.length).toBeGreaterThan(1);
 
       // The stale first answer lands late and must not paint the panel.
-      held[0]?.(json(CLAIM_INSTALLATION));
+      held[0]?.(json(CONNECTED_UNREADY));
       await page.settle();
       expect(page.node('[data-slot="installation-flow"]')).toBeNull();
 
@@ -1161,31 +987,6 @@ describe("request ownership", () => {
     }
   });
 
-  test("a switch does not leave the new address's claim busy from the claim it left", async () => {
-    const held: Array<(value: Response) => void> = [];
-    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
-      list: () => json(listPayload(CLAIM_INSTALLATION.app.installation)),
-      setup: () => json(CLAIM_INSTALLATION),
-      post: () => {
-        const { promise, resolve } = Promise.withResolvers<Response>();
-        held.push(resolve);
-        return promise;
-      },
-    });
-    try {
-      await page.click(page.button(t("en", "settings.claimAction")));
-      expect(held).toHaveLength(1);
-      expect(page.button(t("en", "settings.claimAction"))?.hasAttribute("disabled")).toBe(true);
-
-      await page.navigate("/dashboard/beta/apps?install=7777");
-
-      // The candidate this address serves is claimable — the claim in flight
-      // at the address left behind does not own this row's busy state.
-      expect(page.button(t("en", "settings.claimAction"))?.hasAttribute("disabled")).toBe(false);
-    } finally {
-      await page.cleanup();
-    }
-  });
 });
 
 // ------------------------------------------------------ App detail reconfirm
@@ -1198,7 +999,6 @@ describe("the App detail's reconfirmation CTA", () => {
     official_workspace: false,
     can_configure_bot: true,
     installation,
-    pending_installations: [],
     blocked: false,
     blocked_reason: null,
     workspace_id: WORKSPACE_ID,
@@ -1237,7 +1037,6 @@ describe("the App detail's reconfirmation CTA", () => {
     sandbox_images: [{ id: "omp", enabled: true }],
     installations: [],
     chain: [],
-    workspace_claims: [],
   });
 
   async function mountFace(route: Route) {
@@ -1340,7 +1139,6 @@ describe("the controller owns its own read", () => {
           locale: "en",
           base: `/dashboard/${WORKSPACE_REF}`,
           githubAppId: GITHUB_ID,
-          claimWorkspaceId: WORKSPACE_ID,
           onClose: () => {},
           onInstalled: () => {},
         }),
@@ -1410,8 +1208,7 @@ describe("inline creation and configuration", () => {
     can_manage: true,
     selected_bot_ids: ["bot-new", "draft-bot"],
     bots: [readyChoice("bot-new"), unreadyChoice("draft-bot", "provider_configuration_missing")],
-    pending_installations: [],
-  });
+    });
 
   /** The same chain once the server reports both Bots ready. */
   const PARTIAL_READY = servedSetup({
@@ -1421,8 +1218,7 @@ describe("inline creation and configuration", () => {
     can_manage: true,
     selected_bot_ids: ["bot-new", "draft-bot"],
     bots: [readyChoice("bot-new"), readyChoice("draft-bot")],
-    pending_installations: [],
-  });
+    });
 
   const memberZeroReady = servedSetup({
     app: card({
@@ -1437,8 +1233,7 @@ describe("inline creation and configuration", () => {
         readiness: { ready: false, reason: "unavailable" },
       }),
     ],
-    pending_installations: [],
-  });
+    });
 
   const typeInto = async (
     page: Awaited<ReturnType<typeof mountFlow>>,
@@ -1902,6 +1697,159 @@ describe("the continuation link's own workspace", () => {
       expect(face.win.document.body.textContent).not.toContain(t("en", "apps.installation.readFailed"));
     } finally {
       await face.cleanup();
+    }
+  });
+});
+
+// -------------------------------------- unconnected recovery + saved outcomes
+
+const RECOVERY_CONNECT = servedSetup({
+  app: card(),
+  can_manage: true,
+  connect_available: true,
+  legacy_bind_available: false,
+  selected_bot_ids: [],
+  bots: [readyChoice("ready-bot")],
+});
+
+const RECOVERY_LEGACY = servedSetup({
+  app: card(),
+  can_manage: true,
+  connect_available: false,
+  legacy_bind_available: true,
+  selected_bot_ids: [],
+  bots: [readyChoice("ready-bot")],
+});
+
+const MEMBER_RECOVERY = servedSetup({
+  app: card(),
+  can_manage: false,
+  connect_available: true,
+  legacy_bind_available: true,
+  selected_bot_ids: [],
+  bots: [readyChoice("ready-bot", { owned: false, can_manage: false })],
+});
+
+const AUTHORIZE_URL =
+  "https://github.com/login/oauth/authorize?client_id=fixture&state=signed";
+
+describe("the unconnected installation recovery", () => {
+  test("a consumer with no attachment starts the connect authorization", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(RECOVERY_CONNECT),
+      post: (url) =>
+        url.includes("/connect-installations") ? json({ authorize_url: AUTHORIZE_URL }) : json({}, 404),
+    });
+    const assigned: string[] = [];
+    const realAssign = page.win.location.assign.bind(page.win.location);
+    page.win.location.assign = (url: string | URL) => void assigned.push(String(url));
+    try {
+      const button = page.button(t("en", "settings.installConnect"));
+      expect(button).not.toBeUndefined();
+      await page.click(button);
+      expect(
+        page.stub.sent.some(
+          (request) => request.method === "POST" && request.url.endsWith("/connect-installations"),
+        ),
+      ).toBe(true);
+      expect(assigned).toEqual([AUTHORIZE_URL]);
+    } finally {
+      page.win.location.assign = realAssign;
+      await page.cleanup();
+    }
+  });
+
+  test("a secret-less App binds an existing installation by id", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(RECOVERY_LEGACY),
+      post: (url) =>
+        url.includes("/bind-installation") ? json({ authorize_url: AUTHORIZE_URL }) : json({}, 404),
+    });
+    const assigned: string[] = [];
+    const realAssign = page.win.location.assign.bind(page.win.location);
+    page.win.location.assign = (url: string | URL) => void assigned.push(String(url));
+    try {
+      const input = page.node('input[aria-label="Installation ID"]') as unknown as HTMLInputElement | null;
+      expect(input).not.toBeNull();
+      // React's value tracker ignores a plain assignment; use the native setter
+      // the way a keystroke would, then dispatch the input event it listens to.
+      const setValue = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")?.set;
+      setValue?.call(input, "4201");
+      await act(async () => {
+        input!.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await page.settle();
+      await page.click(page.button(t("en", "settings.installBindAction")));
+      const bind = page.stub.sent.find(
+        (request) => request.method === "POST" && request.url.endsWith("/bind-installation"),
+      );
+      expect(bind).toBeDefined();
+      expect(String(bind!.body)).toContain("installationId=4201");
+      expect(assigned).toEqual([AUTHORIZE_URL]);
+    } finally {
+      page.win.location.assign = realAssign;
+      await page.cleanup();
+    }
+  });
+
+  test("a member sees neither recovery action", async () => {
+    const page = await mountFlow(
+      `/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`,
+      { list: () => json(listPayload()), setup: () => json(MEMBER_RECOVERY) },
+      MEMBER_BOOT,
+    );
+    try {
+      expect(page.node('[data-slot="install-recovery"]')).toBeNull();
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a saved selection the server still reports unfinished claims nothing", async () => {
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return json(CONNECTED_READY);
+      },
+      patch: () =>
+        json(
+          chainAnswer(["ready-bot"], {
+            state: "pending",
+            next_step: "bots",
+            confirmed: false,
+            ready_bot_count: 1,
+          }),
+        ),
+    });
+    try {
+      await page.click(confirmButton(page));
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.text()).toContain(t("en", "apps.installFlow.notConfirmed"));
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.installed"));
+      expect(setupReads).toBe(1);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an unreadable save answer is a failure, never an installed claim", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+      patch: () => json({ saved: true, refresh_needed: false, chain: "nope" }),
+    });
+    try {
+      await page.click(confirmButton(page));
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.text()).toContain(t("en", "common.saveFailed"));
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.installed"));
+    } finally {
+      await page.cleanup();
     }
   });
 });

@@ -216,9 +216,7 @@ describe("F2-1 — the write re-checks the App's bindability, not only the route
     const apps = createReviewBotsStore(db);
     // The admission the callback ran a moment ago.
     expect(await apps.getLiveSharedAppById(APP_ROW)).not.toBeNull();
-    expect((await apps.listPendingInstallations(APP_ROW, true, CALLER_WS)).map((r) => r.installation_id)).toEqual([
-      INSTALLATION,
-    ]);
+    expect((await apps.getInstallationBinding(APP_ROW, INSTALLATION))?.bound_workspace_id).toBeNull();
 
     // The owner unshares between the check and the write.
     db.raw.run(`UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = '${APP_ROW}'`);

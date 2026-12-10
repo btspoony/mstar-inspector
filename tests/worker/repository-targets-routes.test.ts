@@ -1267,17 +1267,13 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
     // The claim batch rides APP_CLAIMABLE_SQL: a shared App with a live
     // workspace association is claimable by any live workspace's manager.
     db.raw.prepare("UPDATE github_apps SET scope = 'shared' WHERE id = ?").run(botId);
-    const apps = createReviewBotsStore(db);
-    const claim = await apps.claimInstallationRepos({
-      appId: botId,
-      installationId: 12,
-      workspaceId: OTHER_WS,
-      actorUserId: holder,
-      repos: [{ repoId: 803, owner: "acme", name: "docs" }],
-      stamp: await apps.currentTimestamp(),
-    });
-    expect(claim.refused).toBeNull();
-    expect(claim.claimed.map((row) => row.repoId)).toEqual([803]);
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 12, 803, ?, 'acme', 'docs', ?, datetime('now'))`,
+      )
+      .run(botId, OTHER_WS, holder);
     db.raw
       .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = 12")
       .run();
@@ -1672,15 +1668,13 @@ describe("POST /webhook/:workspaceId/:appId — claim enforcement", () => {
     // delivery now admits, binds the placeholder's identity, and enqueues.
     const holder = seedWorkspaceMember(db, OTHER_WS, "carl", "admin");
     db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = datetime('now') WHERE id = ?").run(botId);
-    const claim = await createReviewBotsStore(db).claimInstallationRepos({
-      appId: botId,
-      installationId: 12,
-      workspaceId: OTHER_WS,
-      actorUserId: holder,
-      repos: [{ repoId: 801, owner: "acme", name: "api" }],
-      stamp: await createReviewBotsStore(db).currentTimestamp(),
-    });
-    expect(claim.refused).toBeNull();
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 12, 801, ?, 'acme', 'api', ?, datetime('now'))`,
+      )
+      .run(botId, OTHER_WS, holder);
 
     const admitted = await signedDelivery(db, botId, prPayload(801, 12), queue);
 

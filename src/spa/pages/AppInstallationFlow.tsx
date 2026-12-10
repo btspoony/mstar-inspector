@@ -2,13 +2,13 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { ExternalLink } from "lucide-react";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { Button, FlowSection, StatusBadge, type StatusTone } from "@design-system";
-import { fetchJson, patchJson } from "../api";
+import { fetchJson, patchJson, postForm } from "../api";
 import { requestOwnership } from "../request-ownership";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageNotice, type NoticeKind } from "./PageNotice";
-import { postInstallationBind, settingsErrorMessage } from "./settings-helpers";
+import { settingsErrorMessage } from "./settings-helpers";
 import { appInstallHref } from "../components/AppInstallIdentity";
 import { CreateBotDialog } from "./BotsPage";
 import { BotSettingsView } from "./BotSettingsPage";
@@ -25,14 +25,12 @@ import {
   type InstallationBotChoice,
   type InstallationStep,
   type ModelOptionGroup,
-  type PendingBindRow,
 } from "./data";
 import { installationContinueHref } from "./app-install-intent";
 /**
- * The C4 setup read: what this App's installation needs NEXT, the Bots the
- * workspace may mount, and the installations still waiting to be claimed. A
- * body that does not parse is a failed read — never an empty success, because
- * an empty success would read as "nothing to do".
+ * The C4 setup read: what this App's installation needs NEXT and the Bots the
+ * workspace may mount. A body that does not parse is a failed read — never an
+ * empty success, because an empty success would read as "nothing to do".
  */
 export async function loadInstallationSetup(
   base: string,
@@ -84,7 +82,7 @@ function InstallationStep({
   children,
 }: {
   locale: Locale;
-  step: "github" | "claim" | "bots";
+  step: "github" | "bots";
   status: InstallationStep;
   title: string;
   children?: ReactNode;
@@ -122,7 +120,7 @@ export type InstallationFlowNotice = { kind: NoticeKind; message: string; retry:
 
 /**
  * The panel's markup, with every decision passed in. Split out of the
- * controller so the three steps can be asserted on rendered markup and so a
+ * controller so the steps can be asserted on rendered markup and so a
  * member's read-only face is the same component with `can_manage` false.
  */
 export function InstallationFlowView({
@@ -131,12 +129,8 @@ export function InstallationFlowView({
   draft,
   busy,
   notice,
-  claimWorkspaceId,
-  binding,
-  bindFailed,
   createEntry = null,
   configPanel = null,
-  onClaim,
   onAdd,
   onRemove,
   onMove,
@@ -150,9 +144,6 @@ export function InstallationFlowView({
   draft: string[];
   busy: boolean;
   notice: InstallationFlowNotice | null;
-  claimWorkspaceId: string | null;
-  binding: number | null;
-  bindFailed: boolean;
   /**
    * The creation entry — the reusable create dialog plus one resume action per
    * owned Bot this workspace can still configure. Rendered inside the empty
@@ -164,7 +155,6 @@ export function InstallationFlowView({
    * entry is not offered again: the reader is already on the next step.
    */
   configPanel?: ReactNode;
-  onClaim: (row: PendingBindRow) => void;
   onAdd: (botId: string) => void;
   onRemove: (botId: string) => void;
   onMove: (from: number, to: number) => void;
@@ -176,6 +166,76 @@ export function InstallationFlowView({
 }) {
   const { app, can_manage: canManage } = payload;
   const installation = app.installation;
+  // The unconnected recovery entries: the App-user connect start and the
+  // retained secret-less org-admin bind. Both are manager-only, and both only
+  // matter while the GitHub step is still the current one.
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryFailed, setRecoveryFailed] = useState(false);
+  const [bindInstallationId, setBindInstallationId] = useState("");
+  const authorizeHref = (body: string, key: "authorize_url"): string | null => {
+    try {
+      const value = (JSON.parse(body) as Record<string, unknown>)[key];
+      return typeof value === "string" && value.startsWith("https://github.com/login/oauth/authorize")
+        ? value
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  async function startConnect(): Promise<void> {
+    if (recoveryBusy) return;
+    setRecoveryBusy(true);
+    setRecoveryFailed(false);
+    try {
+      const { status, body: answer } = await postForm(
+        `${apiBase()}/api/apps/${app.github_app_id}/connect-installations`,
+        {},
+      );
+      const href = status === 200 ? authorizeHref(answer, "authorize_url") : null;
+      if (href === null) {
+        setRecoveryFailed(true);
+        return;
+      }
+      window.location.assign(href);
+    } catch {
+      setRecoveryFailed(true);
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }
+  async function bindExisting(): Promise<void> {
+    const installationId = Number(bindInstallationId);
+    if (recoveryBusy || !Number.isSafeInteger(installationId) || installationId <= 0) return;
+    setRecoveryBusy(true);
+    setRecoveryFailed(false);
+    try {
+      const { status, body: answer } = await postForm(
+        `${apiBase()}/api/apps/${app.github_app_id}/bind-installation`,
+        { installationId: String(installationId) },
+      );
+      if (status === 200) {
+        const href = authorizeHref(answer, "authorize_url");
+        if (href !== null) {
+          window.location.assign(href);
+          return;
+        }
+        // A completed legacy bind writes the installation; re-read the setup.
+        try {
+          if ((JSON.parse(answer) as { bound?: unknown }).bound === true) {
+            onRetryRead();
+            return;
+          }
+        } catch {
+          // fall through to the failure face
+        }
+      }
+      setRecoveryFailed(true);
+    } catch {
+      setRecoveryFailed(true);
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }
   const steps = installationStepFacts(installation);
   const installHref = appInstallHref(app.slug);
   const readyBots = payload.bots.filter((bot) => bot.readiness.ready);
@@ -248,42 +308,55 @@ export function InstallationFlowView({
               </span>
             </span>
           )}
-        </InstallationStep>
-        <InstallationStep
-          locale={locale}
-          step="claim"
-          status={steps.claim}
-          title={t(locale, "apps.installFlow.stepClaim")}
-        >
-          {steps.claim === "proven" ? (
-            <p className="text-sm text-muted-foreground">{t(locale, "apps.installFlow.claimDone")}</p>
-          ) : steps.claim === "upcoming" ? (
-            <p className="text-sm text-muted-foreground">
-              {t(locale, "apps.installFlow.claimUpcoming")}
-            </p>
-          ) : (
-            <div data-slot="install-candidates" className="flex flex-col gap-2">
-              <p className="text-sm font-medium">{t(locale, "settings.claimPendingHeading")}</p>
-              <ul className="flex flex-col gap-2">
-                {payload.pending_installations.map((row) => (
-                  <InstallationCandidateLine
-                    key={row.installation_id}
-                    locale={locale}
-                    row={row}
-                    canManage={canManage}
-                    binding={binding}
-                    claimWorkspaceId={claimWorkspaceId}
-                    onClaim={onClaim}
-                  />
-                ))}
-              </ul>
-              {bindFailed ? (
+          {canManage && (payload.connect_available || payload.legacy_bind_available) ? (
+            <div data-slot="install-recovery" className="mt-2 flex flex-col gap-2">
+              {payload.connect_available ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={recoveryBusy}
+                    onClick={() => void startConnect()}
+                  >
+                    {t(locale, "settings.installConnect")}
+                  </Button>
+                  <span className="text-xs text-muted-foreground">{t(locale, "settings.installConnectBody")}</span>
+                </div>
+              ) : null}
+              {payload.legacy_bind_available ? (
+                <div className="flex flex-col gap-1">
+                  <span className="text-sm font-medium">{t(locale, "settings.installBindExisting")}</span>
+                  <span className="text-xs text-muted-foreground">{t(locale, "settings.installBindHint")}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      value={bindInstallationId}
+                      aria-label={t(locale, "settings.installationsId")}
+                      placeholder={t(locale, "settings.installationsId")}
+                      onChange={(event) => setBindInstallationId(event.target.value)}
+                      className="w-40 rounded-sm border border-border bg-(--surface-inset) px-2 py-1 text-sm tabular-nums"
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={recoveryBusy || bindInstallationId.trim() === ""}
+                      onClick={() => void bindExisting()}
+                    >
+                      {t(locale, "settings.installBindAction")}
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+              {recoveryFailed ? (
                 <p role="status" className="text-sm text-(--tone-warn-fg)">
-                  {t(locale, "settings.installBindFailed")}
+                  {t(locale, "settings.installConnectFailed")}
                 </p>
               ) : null}
             </div>
-          )}
+          ) : null}
         </InstallationStep>
         <InstallationStep
           locale={locale}
@@ -496,82 +569,6 @@ export function InstallationFlowView({
   );
 }
 
-/**
- * One installation waiting to be claimed. The row's `claim_mode` is the SAME
- * fact the server branches on: an App holding a client secret is claimed per
- * repository on the scoped setup page, so its action links there; the other
- * mode binds the whole installation through the bind route.
- */
-function InstallationCandidateLine({
-  locale,
-  row,
-  canManage,
-  binding,
-  claimWorkspaceId,
-  onClaim,
-}: {
-  locale: Locale;
-  row: PendingBindRow;
-  canManage: boolean;
-  binding: number | null;
-  claimWorkspaceId: string | null;
-  onClaim: (row: PendingBindRow) => void;
-}) {
-  const repoClaim = row.claim_mode === "repo";
-  const setupParams = new URLSearchParams({ installation_id: String(row.installation_id) });
-  if (claimWorkspaceId !== null) setupParams.set("workspace", claimWorkspaceId);
-  const setupHref = `/setup/${encodeURIComponent(row.app_id)}?${setupParams.toString()}`;
-  return (
-    <li
-      data-slot="install-candidate"
-      data-claim-mode={row.claim_mode}
-      className="flex flex-col gap-1 rounded-md border border-border p-3"
-    >
-      <span className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium">
-          {row.account_login ??
-            t(locale, "settings.installPendingUnknownAccount", { id: row.installation_id })}
-        </span>
-        <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
-      </span>
-      {repoClaim ? (
-        <>
-          <span className="text-xs text-muted-foreground">
-            {t(locale, "settings.claimRepoEligibility")}
-          </span>
-          <span className="text-xs text-muted-foreground">{t(locale, "settings.claimRepoNote")}</span>
-        </>
-      ) : (
-        <>
-          <span className="text-xs text-muted-foreground">{t(locale, "settings.claimExclusive")}</span>
-          <span className="text-xs text-muted-foreground">{t(locale, "settings.claimConflict")}</span>
-        </>
-      )}
-      <span className="text-xs text-muted-foreground">{t(locale, "settings.claimIrreversible")}</span>
-      {row.can_bind && canManage ? (
-        repoClaim ? (
-          <Button asChild variant="secondary" size="sm">
-            <a data-slot="claim-setup" href={setupHref}>
-              {t(locale, "settings.claimAction")}
-            </a>
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={binding !== null}
-            onClick={() => onClaim(row)}
-          >
-            {t(locale, "settings.claimAction")}
-          </Button>
-        )
-      ) : null}
-    </li>
-  );
-}
-
-// ------------------------------------------------------- the embedded config
 
 /**
  * The readiness reasons this panel cannot repair in place. Every other reason
@@ -749,27 +746,26 @@ function FlowBotConfigurator({
   );
 }
 
+
 // ---------------------------------------------------------------- controller
 
 /**
  * The `?install=` continuation panel: it READS what this App's installation
  * needs next every time it opens or is refreshed, and it confirms only through
- * the C5 chain write. Nothing here claims an installation because the address
- * asked, because a Bot exists, or because the list row looked installed — the
- * panel's every claim is the server's.
+ * the C5 chain write. Nothing here installs because the address asked, because
+ * a Bot exists, or because the list row looked installed — the panel's every
+ * state is the server's.
  */
 export function AppInstallationFlow({
   locale,
   base,
   githubAppId,
-  claimWorkspaceId,
   onClose,
   onInstalled,
 }: {
   locale: Locale;
   base: string;
   githubAppId: number;
-  claimWorkspaceId: string | null;
   onClose: () => void;
   onInstalled: () => void;
 }) {
@@ -781,18 +777,16 @@ export function AppInstallationFlow({
   const [draft, setDraft] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<InstallationFlowNotice | null>(null);
-  const [binding, setBinding] = useState<number | null>(null);
-  const [bindFailed, setBindFailed] = useState(false);
   // The Bot this panel is configuring in place. It survives a failed save or a
   // failed re-read — that is what lets the reader continue the same Bot — and
   // it is dropped only by the reader's own Leave action or a new address.
   const [configBotId, setConfigBotId] = useState<string | null>(null);
-  // Monotonic ownership, exactly like the bind and default-App writes: an
-  // answer addressed elsewhere — or to an earlier visit to the same address —
-  // may not paint this panel.
+  // Monotonic ownership, exactly like the default-App write: an answer
+  // addressed elsewhere — or to an earlier visit to the same address — may not
+  // paint this panel.
   const [ownership] = useState(requestOwnership);
   // The setup reads own a second, independent token: a background readiness
-  // refresh must not retire an in-flight claim or confirm (which would leave
+  // refresh must not retire an in-flight confirm (which would leave
   // its busy flag set), and a stale refresh must not paint over a newer read.
   const [readOwnership] = useState(requestOwnership);
   // The ready ids the last served payload listed. A configuration step's
@@ -804,7 +798,6 @@ export function AppInstallationFlow({
   const load = useCallback(async (): Promise<void> => {
     const request = readOwnership.begin();
     setRead({ kind: "loading" });
-    setBindFailed(false);
     const payload = await loadInstallationSetup(base, githubAppId);
     if (!readOwnership.owns(request) || apiBase() !== base) return;
     if (payload === null) {
@@ -859,8 +852,6 @@ export function AppInstallationFlow({
   useEffect(() => {
     ownership.retire();
     setBusy(false);
-    setBinding(null);
-    setBindFailed(false);
     setNotice(null);
     setConfigBotId(null);
     // Leaving the page retires this visit as well: an unmounted panel has no
@@ -928,32 +919,6 @@ export function AppInstallationFlow({
       if (isCurrent()) setBusy(false);
     }
   }, [base, draft, githubAppId, locale, onInstalled, ownership, read]);
-  const claim = useCallback(
-    async (row: PendingBindRow): Promise<void> => {
-      const request = ownership.begin();
-      const isCurrent = (): boolean => ownership.owns(request) && apiBase() === addressed.current;
-      setBinding(row.installation_id);
-      setBindFailed(false);
-      try {
-        const outcome = await postInstallationBind(
-          base,
-          row.app_github_app_id,
-          row.installation_id,
-          isCurrent,
-        );
-        if (!isCurrent()) return;
-        if (outcome === "failed") {
-          setBindFailed(true);
-          return;
-        }
-        // "setup" and "authorize" already navigated the caller.
-        if (outcome === "bound") await load();
-      } finally {
-        if (isCurrent()) setBinding(null);
-      }
-    },
-    [base, load, ownership],
-  );
   // The creation entry: the reusable create dialog plus one resume action per
   // owned Bot this workspace can still configure. Both hand a Bot id to the
   // same embedded editor — neither navigates away from the installation. A Bot
@@ -967,8 +932,8 @@ export function AppInstallationFlow({
     setNotice(null);
     setConfigBotId(botId);
   };
-  // The creation's own answer is judged by the same token the claim and the
-  // confirm use: an id that arrives after the reader left this App belongs to
+  // The creation's own answer is judged by the same token the confirm uses: an
+  // id that arrives after the reader left this App belongs to
   // the address that asked, so it may not join this draft or open this editor.
   const createRequest = useRef<number | null>(null);
   const createEntry = (
@@ -1049,12 +1014,8 @@ export function AppInstallationFlow({
         draft={draft}
         busy={busy}
         notice={notice}
-        claimWorkspaceId={claimWorkspaceId}
-        binding={binding}
-        bindFailed={bindFailed}
         createEntry={createEntry}
         configPanel={configPanel}
-        onClaim={(row) => void claim(row)}
         onAdd={(botId) => edit([...draft, botId])}
         onRemove={(botId) => edit(draft.filter((id) => id !== botId))}
         onConfigure={configure}
@@ -1114,7 +1075,7 @@ export function ContinueInstallationCta({
   }, [load, ownership]);
   if (state.kind === "idle") return null;
   if (state.kind === "failed") {
-    // One quiet line and its recovery — never a claim about the installation.
+    // One quiet line and its recovery — never a guess about the installation.
     return (
       <div data-slot="continue-installation-failed" className="flex flex-wrap items-center gap-2">
         <ErrorState
