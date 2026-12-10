@@ -486,6 +486,9 @@ const DOC_CHECKS: DocCheck[] = [
       const publication = blocks.find((block) => block.includes("FROM review_publications"));
       if (publication === undefined) failures.push("the publication read is missing");
       else if (!/LIMIT 10;/.test(publication)) failures.push("the publication read is not capped at ten rows");
+      else if (!publication.includes("created_ms >= '<window-start>'")) {
+        failures.push("the publication read has no incident window");
+      }
 
       const boundTerminal = blocks.find(
         (block) => block.includes("attempt_id = '<attempt>'") && block.includes("ORDER BY ts_ms DESC"),
@@ -594,18 +597,41 @@ const DOC_CHECKS: DocCheck[] = [
       if (!text.includes("Phases 3, 4 and 7 do not run")) {
         failures.push("the admission route does not exclude the bound-attempt phases");
       }
+      const noCheckRow = text.split(/\r?\n/).find((line) => line.startsWith("| No eligible Check"));
+      if (noCheckRow === undefined) failures.push("the no-eligible-check row is missing");
+      else {
+        if (!noCheckRow.includes("A head-matched handoff was recorded")) {
+          failures.push("the positive admission outcome is missing");
+        }
+        if (!noCheckRow.includes("no such handoff was observed")) {
+          failures.push("the absent-handoff outcome is missing");
+        }
+      }
       return failures;
     },
   },
   {
     id: "doc.head-scoped-handoff",
-    run: ({ text }) => {
+    run: (doc) => {
       const failures: string[] = [];
-      if (!text.includes("json_extract(payload_json, '$.head_sha') = '<head>'")) {
-        failures.push("the handoff query does not require payload head equality");
+      const blocks = doc.block("sql");
+      const headProbe = blocks.find((block) =>
+        block.includes("json_extract(payload_json, '$.head_sha') = '<head>'"),
+      );
+      const nullHead = blocks.find((block) => block.includes("json_extract(payload_json, '$.head_sha') IS NULL"));
+      if (headProbe === undefined) failures.push("the head-matched handoff probe is missing");
+      else if (
+        !headProbe.includes("created_ms >= '<window-start>'") ||
+        !headProbe.includes("created_ms < '<window-end>'")
+      ) {
+        failures.push("the head-matched handoff probe has no incident window");
       }
-      if (!text.includes("json_extract(payload_json, '$.head_sha') IS NULL")) {
-        failures.push("null-head deliveries are not counted separately");
+      if (nullHead === undefined) failures.push("the null-head preview is missing");
+      else if (
+        !nullHead.includes("created_ms >= '<window-start>'") ||
+        !nullHead.includes("created_ms < '<window-end>'")
+      ) {
+        failures.push("the null-head preview has no incident window");
       }
       return failures;
     },
@@ -1026,6 +1052,38 @@ const SELF_TESTS: SelfTest[] = [
         "json_extract(payload_json, '$.head_sha') = '<head>'",
         "json_extract(payload_json, '$.head_sha') IS NOT NULL",
       ),
+  },
+  {
+    id: "handoff-window-removed",
+    check: "doc.head-scoped-handoff",
+    mutate: (text) =>
+      text.replace(
+        "  AND json_extract(payload_json, '$.head_sha') = '<head>'\n  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'\n",
+        "  AND json_extract(payload_json, '$.head_sha') = '<head>'\n",
+      ),
+  },
+  {
+    id: "null-head-window-removed",
+    check: "doc.head-scoped-handoff",
+    mutate: (text) =>
+      text.replace(
+        "  AND json_extract(payload_json, '$.head_sha') IS NULL\n  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'\n",
+        "  AND json_extract(payload_json, '$.head_sha') IS NULL\n",
+      ),
+  },
+  {
+    id: "publication-window-removed",
+    check: "doc.query-caps",
+    mutate: (text) =>
+      text.replace(
+        "    OR json_extract(payload_json, '$.attemptId') = '<attempt>')\n  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'\n",
+        "    OR json_extract(payload_json, '$.attemptId') = '<attempt>')\n",
+      ),
+  },
+  {
+    id: "no-check-row-nonarrival",
+    check: "doc.admission-boundary",
+    mutate: (text) => text.replace("A head-matched handoff was recorded", "The delivery never arrived"),
   },
   {
     id: "eligibility-removed",

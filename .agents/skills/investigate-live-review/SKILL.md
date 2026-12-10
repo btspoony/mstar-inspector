@@ -48,6 +48,8 @@ Then freeze one row of this table for the whole investigation. It mirrors the ru
 
 State the five resolved resource names and `ENV_FLAG` in the report header before the first cloud read. A production read that omits `--env production` reads staging: its rows are discarded, never reported. Carry the resolved values as shell variables — `OWNER`, `REPO`, `PR`, `HEAD`, `ATTEMPT`, `D1`, `WORKFLOW`, `ENV_FLAG` — and reuse them verbatim; a resource name is never retyped from memory.
 
+**Incident window.** `<window-start>` is 24 hours before the Check run's `started_at`; `<window-end>` is the later of its `completed_at` and now, or — when `completed_at` is null — the later of `started_at` and now. On the admission route the anchor is the newest Check run observed on this head for this PR, whichever class it fell in. When the head has no Check run at all, or its timestamps are unreadable, there is no defensible anchor: stop with `Unconfirmed` rather than scanning `review_attempt_handoffs` or `review_publications`. Every query that carries this window uses it as its **work** bound — `LIMIT` bounds returned rows, never rows scanned.
+
 Run every D1 statement below in **Workers & Pages → D1 → the resolved database → Console**, or from a shell with `SQL` set to that one statement:
 
 ```bash
@@ -144,6 +146,7 @@ WHERE json_extract(payload_json, '$.owner') = '<owner>'
   AND json_extract(payload_json, '$.repo') = '<repo>'
   AND json_extract(payload_json, '$.pr_number') = <number>
   AND json_extract(payload_json, '$.head_sha') = '<head>'
+  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'
 LIMIT 20;
 ```
 
@@ -158,6 +161,7 @@ WHERE json_extract(payload_json, '$.owner') = '<owner>'
   AND json_extract(payload_json, '$.repo') = '<repo>'
   AND json_extract(payload_json, '$.pr_number') = <number>
   AND json_extract(payload_json, '$.head_sha') IS NULL
+  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'
 ORDER BY created_ms DESC
 LIMIT 20;
 ```
@@ -303,15 +307,16 @@ SELECT id, kind, phase, recovery_state, attempts, next_attempt_ms,
        length(last_error) AS last_error_len,
        created_ms, updated_ms, confirmed_ms, applied_ms
 FROM review_publications
-WHERE json_extract(payload_json, '$.admittedAttemptId') = '<attempt>'
-   OR json_extract(payload_json, '$.attemptId') = '<attempt>'
+WHERE (json_extract(payload_json, '$.admittedAttemptId') = '<attempt>'
+    OR json_extract(payload_json, '$.attemptId') = '<attempt>')
+  AND created_ms >= '<window-start>' AND created_ms < '<window-end>'
 ORDER BY created_ms
 LIMIT 10;
 ```
 
 `review_publications` has no attempt column: `$.admittedAttemptId` (older rows: `$.attemptId`) is the only binding, and the phase is the evidence. Never select `payload_json` or `proof_json` content — the payload is private and the row's phase already answers whether the publication was prepared, sent, confirmed, applied, failed, unknown or superseded. `last_error` is read as existence plus length; its redacted detail is already in the attempt's events. The scope-plus-head uniqueness leaves at most two rows per head, and ten rows is the cap: ten returned means `partial`.
 
-The two coarse tables are read with a time window and a row cap. `<window-end>` is the later of the Check run's `completed_at` and the current time; when `completed_at` is null it is the later of `started_at` and now. The window starts 24 hours before the Check run's `started_at`:
+The two coarse tables are read with the incident window and a row cap:
 
 ```sql
 SELECT id, stage, error_code, created_at
@@ -345,7 +350,7 @@ Choose the branch the ledger supports, not the branch the symptom suggests.
 
 | Symptom | Read first | What it proves, and what it does not |
 |---|---|---|
-| No eligible Check for this PR and head | Phase 3b: the head-matched handoff and its chronology | No eligible Check was observed for this head in this environment, and the ledger's delivery admission was refused, skipped or not observed. The handoff and consumer facts prove only the recorded delivery outcome — not that nothing arrived, and not that the pipeline is absent. |
+| No eligible Check for this PR and head | Phase 3b: the head-matched handoff and its admission chronology | A head-matched handoff was recorded — admitted (`created`), still owed, or ambiguous — or no such handoff was observed for this head in this environment. Those are the ledger's own statements: the row does not claim nonarrival, and it does not prove the pipeline absent. |
 | Queued or in flight | `enqueued_ms`, `claimed_at_ms`, `launched_at_ms`, `deadline_ms`, `consumer_admission_decided`, `consumer_guard_retry` | The attempt is waiting or held. A deadline still in the future is not a failure, and a run still `in_progress` is not a failed run. |
 | Launch terminal (`launch_state = failed`) | `failed_at_ms`, `result_outcome`, then the attempt's `sandbox_command_finished` and `sandbox_process_observed` | Only that the launch reached a terminal failed state. It is **not** proof that paid execution ran or returned nonzero. `paid exit` requires `sandbox_command_finished` with `data.paid = true`, `data.method = 'run_marked'` and a non-zero `data.exit_code`; a `run_command` or unpaid command's exit says nothing about the paid step. `container loss` requires a positive `lost` observation — `unavailable` is not loss, and on its own it stays `unknown`, as does absent execution-start evidence. |
 | Paid exit proven | that `sandbox_command_finished` row's `exit_code` | The paid call returned non-zero. The runner's own error class, read from D1, names the cause; the wrapper's status does not. |
