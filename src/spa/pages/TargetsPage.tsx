@@ -1326,9 +1326,6 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const requestRef = useRef(0);
-  // A submit's ownership: closing/unmounting bumps it, so a late
-  // `authorization_required` answer can never navigate after the dialog closed.
-  const submitRef = useRef(0);
   const appsRequestRef = useRef(0);
   const load = useCallback(async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
     const stamp = ++requestRef.current;
@@ -1528,9 +1525,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
     pr: "",
   });
   const requestRef = useRef(0);
-  // A submit's ownership: closing/unmounting bumps it, so a late
-  // `authorization_required` answer can never navigate after the dialog closed.
-  const submitRef = useRef(0);
   const load = useCallback(
     async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<boolean> => {
       const stamp = ++requestRef.current;
