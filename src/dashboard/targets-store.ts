@@ -247,7 +247,7 @@ export function repoAdmissionSql(app: string, repo: string, inst: string, ws: st
  * identity. One text for the INSERT, the revival UPDATE and the classifier, so
  * "already admitted" has one spelling.
  */
-function duplicateRepoSql(app: string, repo: string, owner: string, name: string): string {
+export function duplicateRepoSql(app: string, repo: string, owner: string, name: string): string {
   return `t.app_id = ${app} AND t.deleted_at IS NULL
    AND (t.repo_id = ${repo}
         OR (t.repo_id IS NULL AND t.repo_owner = ${owner} COLLATE NOCASE
@@ -264,7 +264,7 @@ const DUPLICATE_REPO = duplicateRepoSql("?3", "?4", "?5", "?6");
  * so a downgrade or a lost installation mid-walk must find the gate already
  * false at the write itself.
  */
-function targetPlanOrPlatformGate(workspace: string, app: string, selfHosted: string): string {
+export function targetPlanOrPlatformGate(workspace: string, app: string, selfHosted: string): string {
   return `(${selfHosted} = 1
      OR EXISTS (SELECT 1 FROM workspace_subscriptions s
                  WHERE s.workspace_id = ${workspace} AND s.status = 'active' AND s.plan_id <> 'free')
@@ -325,14 +325,17 @@ function targetClaimGate(workspace: string, app: string, repo: string, installat
 
 const TARGET_CLAIM_GATE = targetClaimGate("?2", "?3", "?4", "?9");
 
-const CREATE_TARGET_SQL = `
+function createTargetInsertSql(guard: string | null): string {
+  return `
   INSERT INTO review_targets
     (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
      follow_workspace_defaults, created_by, created_at, updated_at)
   SELECT ?1, ?2, ?3, ?6, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now')
    WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})
      AND ${TARGET_PLAN_OR_PLATFORM_GATE}
-     AND ${TARGET_CLAIM_GATE}`;
+     AND ${TARGET_CLAIM_GATE}${guard === null ? "" : `
+     AND ${guard}`}`;
+}
 
 /**
  * The revival half of creation: the newest row this workspace removed for the
@@ -349,7 +352,7 @@ const CREATE_TARGET_SQL = `
  * integer in the INSERT, and this statement carries only the values revival
  * needs.
  */
-function createTargetReviveSql(selfHosted: boolean): string {
+function createTargetReviveSql(selfHosted: boolean, guard: string | null): string {
   return `
   UPDATE review_targets
      SET name = ?5, repo_owner = ?4, repo_name = ?5,
@@ -361,8 +364,25 @@ function createTargetReviveSql(selfHosted: boolean): string {
                 LIMIT 1)
      AND NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${duplicateRepoSql("?2", "?3", "?4", "?5")})
      AND ${targetPlanOrPlatformGate("?1", "?2", selfHosted ? "1" : "0")}
-     AND ${targetClaimGate("?1", "?2", "?3", "?6")}`;
+     AND ${targetClaimGate("?1", "?2", "?3", "?6")}${guard === null ? "" : `
+     AND ${guard}`}`;
 }
+
+/**
+ * An extra `AND (...)` a caller adds to BOTH target writes, with the values its
+ * placeholders need. The callback's writes use it for the acting manager and
+ * App-claimability proof, so a demotion or an unshared App between the callback's
+ * checks and the write refuses the row inside the same batch. `insert` reads the
+ * INSERT's numbering (`?2` workspace, `?3` App, `?10` the first extra bind);
+ * `revive` reads the revival's (`?1` workspace, `?2` App, `?7` the extra bind).
+ * The classifier is unguarded on purpose: a zero-change write reads the probe
+ * first, which names the guard that refused.
+ */
+export type CreateTargetWriteGuard = {
+  insert: string;
+  revive: string;
+  bind: readonly unknown[];
+};
 
 /**
  * The write pair every target creation runs, exported so `create` and the
@@ -374,6 +394,7 @@ function createTargetReviveSql(selfHosted: boolean): string {
 export function createTargetStatements<S extends TargetsStoreStatement>(
   db: { prepare(query: string): { bind(...values: unknown[]): S } },
   input: CreateTargetInput,
+  guard: CreateTargetWriteGuard | null = null,
 ): { write: [S, S]; classify: S } {
   const repoOwner = input.repoOwner.trim();
   const repoName = input.repoName.trim();
@@ -390,10 +411,10 @@ export function createTargetStatements<S extends TargetsStoreStatement>(
   return {
     write: [
       db
-        .prepare(createTargetReviveSql(selfHosted))
-        .bind(input.workspaceId, input.botId, input.repoId, repoOwner, repoName, installationId),
+        .prepare(createTargetReviveSql(selfHosted, guard?.revive ?? null))
+        .bind(input.workspaceId, input.botId, input.repoId, repoOwner, repoName, installationId, ...(guard?.bind ?? [])),
       db
-        .prepare(CREATE_TARGET_SQL)
+        .prepare(createTargetInsertSql(guard?.insert ?? null))
         .bind(
           crypto.randomUUID(),
           input.workspaceId,
@@ -404,6 +425,7 @@ export function createTargetStatements<S extends TargetsStoreStatement>(
           input.createdBy,
           selfHosted ? 1 : 0,
           installationId,
+          ...(guard?.bind ?? []),
         ),
     ],
     classify: db

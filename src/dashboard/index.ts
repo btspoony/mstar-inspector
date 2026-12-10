@@ -7964,10 +7964,15 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
           actorUserId,
           actorLogin: user.login,
           app,
+          guarded: true,
           repositories: admissions,
         });
   if (!outcome.ok) {
-    const copy: Record<typeof outcome.error, Parameters<typeof t>[1]> = {
+    if (outcome.error === "not_manager") return fail("common.oauth.bindDenied", 403, "not_manager");
+    if (outcome.error === "app_unavailable") {
+      return fail("common.oauth.bindUnavailable", 404, "app_unavailable");
+    }
+    const copy: Record<"platform_app_unavailable" | "platform_app_required" | "platform_app_not_installed" | "shared_bot_not_in_plan", Parameters<typeof t>[1]> = {
       platform_app_unavailable: "targets.addDialog.platformUnavailable",
       platform_app_required: "targets.addDialog.platformFixed",
       platform_app_not_installed: "targets.addDialog.platformInstallRequired",
@@ -8305,8 +8310,12 @@ type WalkedInstallationRepos = {
 type InstallationReposCacheBucket = {
   /** Bumped by every invalidation, so an older in-flight walk cannot reinsert. */
   version: number;
-  /** Keys are `workspaceId\0appId\0scope`: the walk's answer depends on all three. */
-  entries: Map<string, { expiresAt: number; value: WalkedInstallationRepos }>;
+  /**
+   * Keys are `appId\0installationId`: ONLY GitHub's own listing is cached.
+   * Workspace facts (claims, live targets, legacy bindings) are re-read on
+   * every response, so another isolate's claim cannot leak through this cache.
+   */
+  entries: Map<string, { expiresAt: number; value: InstallationRepository[] }>;
 };
 
 const installationReposCache = new WeakMap<object, InstallationReposCacheBucket>();
@@ -8344,9 +8353,9 @@ export function invalidateInstallationReposCacheFor(base: object | null, appId: 
   if (host === null) return;
   const bucket = installationReposCacheBucket(host);
   bucket.version += 1;
-  const suffix = `\u0000${appId}\u0000`;
+  const prefix = `${appId}\u0000`;
   for (const key of bucket.entries.keys()) {
-    if (key.includes(suffix)) bucket.entries.delete(key);
+    if (key.startsWith(prefix)) bucket.entries.delete(key);
   }
 }
 
@@ -8381,43 +8390,19 @@ async function walkInstallationRepositories(
   encryptionKey: string | undefined,
   options: { refresh?: boolean; cacheHost?: object | null } = {},
 ): Promise<WalkedInstallationRepos | null> {
-  if (!encryptionKey) return null;
   const cacheHost = options.cacheHost ?? null;
-  // The scope is part of the identity: sharing or unsharing an App changes the
-  // installation-visibility rule the walk applied, not only the rows behind it.
-  const cacheKey = `${workspaceId}\u0000${app.id}\u0000${app.scope}`;
   const nowMs = Date.now();
-  let bucket: InstallationReposCacheBucket | null = null;
-  let version = 0;
-  if (cacheHost !== null) {
-    bucket = installationReposCacheBucket(cacheHost);
-    version = bucket.version;
-    if (!options.refresh) {
-      const cached = bucket.entries.get(cacheKey);
-      if (cached !== undefined) {
-        if (cached.expiresAt > nowMs) return cached.value;
-        bucket.entries.delete(cacheKey);
-      }
-    }
-  }
-
-  let jwt: string;
-  try {
-    const pem = await createSecretbox(encryptionKey).decryptSecret(
-      app.private_key_enc,
-      `github_apps.private_key_enc:${app.id}`,
-    );
-    jwt = await mintInstallationJwt(app.github_app_id, pem);
-  } catch (err) {
-    logSettingsFailure("installation_repositories_key", app.id, err);
-    return null;
-  }
+  const bucket = cacheHost === null ? null : installationReposCacheBucket(cacheHost);
+  const version = bucket?.version ?? 0;
   const apps = createReviewBotsStore(db);
   const owner = app.workspace_id === workspaceId;
   const [visibleInstallations, claimIds, takenRepoIds, boundElsewhere] = await Promise.all([
     installationsVisibleTo(apps, app, workspaceId),
     owner ? Promise.resolve(null) : apps.listWorkspaceRepoClaimIds(app.id, workspaceId),
-    owner ? Promise.resolve(null) : apps.listTakenRepoIds(app.id, workspaceId),
+    // Repository-level ownership filtering applies to the App owner too: an
+    // installation's account does not make another workspace's claim this
+    // workspace's option.
+    apps.listTakenRepoIds(app.id, workspaceId),
     apps.listInstallationsBoundElsewhere(app.id, workspaceId),
   ]);
   // Another live workspace's legacy binding owns that installation outright
@@ -8426,69 +8411,21 @@ async function walkInstallationRepositories(
     (installation) => !boundElsewhere.has(installation.installation_id),
   );
 
-  const walkedInstallations = installations.map((installation) => ({
-    installationId: installation.installation_id,
-    legacy: installation.legacy,
-  }));
-  const perInstallation = await mapBounded(
-    installations,
-    INSTALLATION_REPOS_CONCURRENCY,
-    async (installation) => {
-      const token = await mintInstallationAccessToken(installation.installation_id, jwt);
-      if (token === null) return null;
-      return fetchInstallationRepositories(token);
-    },
-  );
-
-  const byRepoId = new Map<number, InstallationRepository>();
-  const usableRepoIds = new Set<number>();
-  const availableRepoIds = new Set<number>();
-  const taken = new Set<number>();
-  const admittedBy = new Map<number, number>();
-  const installationByRepo = new Map<number, number>();
-  let failures = 0;
-  for (let i = 0; i < installations.length; i += 1) {
-    const installation = installations[i]!;
-    const repositories = perInstallation[i] ?? null;
-    if (repositories === null) {
-      failures += 1;
-      continue;
+  const listingKey = (installationId: number): string => `${app.id}\u0000${installationId}`;
+  const cachedListing = (installationId: number): InstallationRepository[] | null => {
+    if (bucket === null || options.refresh === true) return null;
+    const cached = bucket.entries.get(listingKey(installationId));
+    if (cached === undefined) return null;
+    if (cached.expiresAt <= nowMs) {
+      bucket.entries.delete(listingKey(installationId));
+      return null;
     }
-    for (const repository of repositories) {
-      // Another workspace's claim or live target is not this workspace's
-      // option: keep the id (so a submit answers 404) and nothing else.
-      if (takenRepoIds !== null && takenRepoIds.has(repository.repo_id)) {
-        taken.add(repository.repo_id);
-        continue;
-      }
-      if (!byRepoId.has(repository.repo_id)) byRepoId.set(repository.repo_id, repository);
-      if (!installationByRepo.has(repository.repo_id)) {
-        installationByRepo.set(repository.repo_id, installation.installation_id);
-      }
-      if (installation.legacy || owner || (claimIds !== null && claimIds.has(repository.repo_id))) {
-        usableRepoIds.add(repository.repo_id);
-        admittedBy.set(repository.repo_id, installation.installation_id);
-      } else {
-        availableRepoIds.add(repository.repo_id);
-      }
-    }
-  }
-  const result: WalkedInstallationRepos = {
-    byRepoId,
-    installations: walkedInstallations,
-    usableRepoIds,
-    availableRepoIds,
-    takenRepoIds: taken,
-    admittedBy,
-    installationByRepo,
-    failures,
+    return cached.value;
   };
-  // An invalidation that landed while this walk was in flight owns the entry:
-  // its answer predates the change the invalidation was about, so it may not
-  // be reinserted. `refresh` walks still return their result to the caller.
-  if (failures === 0 && bucket !== null && bucket.version === version) {
+  const rememberListing = (installationId: number, repositories: InstallationRepository[]): void => {
+    if (bucket === null || bucket.version !== version) return;
     const entries = bucket.entries;
-    entries.delete(cacheKey);
+    entries.delete(listingKey(installationId));
     for (const [key, entry] of entries) {
       if (entry.expiresAt <= nowMs) entries.delete(key);
     }
@@ -8499,9 +8436,94 @@ async function walkInstallationRepositories(
       if (oldest.done === true) break;
       entries.delete(oldest.value);
     }
-    entries.set(cacheKey, { expiresAt: Date.now() + INSTALLATION_REPOS_CACHE_TTL_MS, value: result });
+    entries.set(listingKey(installationId), {
+      expiresAt: Date.now() + INSTALLATION_REPOS_CACHE_TTL_MS,
+      value: repositories,
+    });
+  };
+
+  const needsFetch = installations.some(
+    (installation) => cachedListing(installation.installation_id) === null,
+  );
+  let jwt = "";
+  if (needsFetch) {
+    if (!encryptionKey) return null;
+    try {
+      const pem = await createSecretbox(encryptionKey).decryptSecret(
+        app.private_key_enc,
+        `github_apps.private_key_enc:${app.id}`,
+      );
+      jwt = await mintInstallationJwt(app.github_app_id, pem);
+    } catch (err) {
+      logSettingsFailure("installation_repositories_key", app.id, err);
+      return null;
+    }
   }
-  return result;
+
+  const perInstallation = await mapBounded(
+    installations,
+    INSTALLATION_REPOS_CONCURRENCY,
+    async (installation) => {
+      const cached = cachedListing(installation.installation_id);
+      if (cached !== null) return cached;
+      const token = await mintInstallationAccessToken(installation.installation_id, jwt);
+      if (token === null) return null;
+      const repositories = await fetchInstallationRepositories(token);
+      if (repositories !== null) rememberListing(installation.installation_id, repositories);
+      return repositories;
+    },
+  );
+
+  const byRepoId = new Map<number, InstallationRepository>();
+  const usableRepoIds = new Set<number>();
+  const availableRepoIds = new Set<number>();
+  const taken = new Set<number>();
+  const admittedBy = new Map<number, number>();
+  const installationByRepo = new Map<number, number>();
+  const legacyInstallation = new Map(
+    installations.map((installation) => [installation.installation_id, installation.legacy]),
+  );
+  let failures = 0;
+  for (let i = 0; i < installations.length; i += 1) {
+    const installation = installations[i]!;
+    const repositories = perInstallation[i] ?? null;
+    if (repositories === null) {
+      failures += 1;
+      continue;
+    }
+    for (const repository of repositories) {
+      // Another workspace's claim or live target is not this workspace's
+      // option — for the App owner as well: keep the id (so a submit answers
+      // 404) and nothing else.
+      if (takenRepoIds.has(repository.repo_id)) {
+        taken.add(repository.repo_id);
+        continue;
+      }
+      if (!byRepoId.has(repository.repo_id)) byRepoId.set(repository.repo_id, repository);
+      if (!installationByRepo.has(repository.repo_id)) {
+        installationByRepo.set(repository.repo_id, installation.installation_id);
+      }
+      if (legacyInstallation.get(installation.installation_id) === true || owner || (claimIds !== null && claimIds.has(repository.repo_id))) {
+        usableRepoIds.add(repository.repo_id);
+        admittedBy.set(repository.repo_id, installation.installation_id);
+      } else {
+        availableRepoIds.add(repository.repo_id);
+      }
+    }
+  }
+  return {
+    byRepoId,
+    installations: installations.map((installation) => ({
+      installationId: installation.installation_id,
+      legacy: installation.legacy,
+    })),
+    usableRepoIds,
+    availableRepoIds,
+    takenRepoIds: taken,
+    admittedBy,
+    installationByRepo,
+    failures,
+  };
 }
 
 const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Response> => {
@@ -8594,7 +8616,13 @@ type RefusedRepository = { repo_id: number; owner: string; name: string; reason:
 type AddRepositoriesOutcome =
   | {
       ok: false;
-      error: "platform_app_unavailable" | "platform_app_required" | "platform_app_not_installed" | "shared_bot_not_in_plan";
+      error:
+        | "platform_app_unavailable"
+        | "platform_app_required"
+        | "platform_app_not_installed"
+        | "shared_bot_not_in_plan"
+        | "not_manager"
+        | "app_unavailable";
       plan?: string;
     }
   | {
@@ -8622,6 +8650,13 @@ async function addRepositories(input: {
   actorUserId: string;
   actorLogin: string;
   app: Pick<GithubAppRow, "id">;
+  /**
+   * `true` for the App-user callback: the acting manager and the App's
+   * claimability are re-checked INSIDE each target write. The route already
+   * holds those facts for the request and keeps the compatibility path for a
+   * claim whose App was unshared (the claim itself is the admission).
+   */
+  guarded: boolean;
   repositories: readonly RepositoryAdmissionRef[];
 }): Promise<AddRepositoriesOutcome> {
   const platform = await resolveAddRepositoryApp(input.db, input.workspaceId, input.mode, input.app.id);
@@ -8650,27 +8685,43 @@ async function addRepositories(input: {
       refused.push({ ...repo, reason: "not_admin" });
       continue;
     }
-    const outcome = repository.admitted
-      ? await store.create({
-          workspaceId: input.workspaceId,
-          botId: input.app.id,
-          repoId: repository.repo_id,
-          repoOwner: repository.owner,
-          repoName: repository.name,
-          createdBy: input.actorLogin,
-          installationId: repository.installation_id,
-          mode: input.mode,
-        })
-      : await apps.claimAndCreateTarget({
+    const outcome =
+      repository.admitted && !input.guarded
+        ? await store.create({
+            workspaceId: input.workspaceId,
+            botId: input.app.id,
+            repoId: repository.repo_id,
+            repoOwner: repository.owner,
+            repoName: repository.name,
+            createdBy: input.actorLogin,
+            installationId: repository.installation_id,
+            mode: input.mode,
+          })
+        : repository.admitted
+          ? await apps.createAdmittedTarget({
+              appId: input.app.id,
+              installationId: repository.installation_id,
+              workspaceId: input.workspaceId,
+              actorUserId: input.actorUserId,
+              actorLogin: input.actorLogin,
+              repo: claimRepo,
+              mode: input.mode,
+            })
+          : await apps.claimAndCreateTarget({
           appId: input.app.id,
           installationId: repository.installation_id,
           workspaceId: input.workspaceId,
           actorUserId: input.actorUserId,
           actorLogin: input.actorLogin,
           repo: claimRepo,
-          mode: input.mode,
-          stamp,
-        });
+              mode: input.mode,
+              stamp,
+            });
+    // A demotion or an unshared App refuses the WRITE, not just the pre-check:
+    // the actor is shared by the whole attempt, so the loop stops here.
+    if (outcome.outcome === "not_manager" || outcome.outcome === "app_unavailable") {
+      return { ok: false, error: outcome.outcome };
+    }
     if (outcome.outcome === "created") {
       created.push({
         target_id: outcome.target.id,
@@ -8764,13 +8815,21 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   if (missingRepoIds.length > 0) {
     return c.json({ error: "repository_not_installed", repo_ids: [...new Set(missingRepoIds)] }, 400);
   }
+  // Owner and name come from GitHub's walked row, never from the request: a
+  // crafted pair must not land in a target or evade the legacy name-only
+  // duplicate guard.
+  const canonical = repositories.map((repository) => {
+    const row = walked.byRepoId.get(repository.repo_id);
+    if (row === undefined) throw new Error("dashboards: walked repository lost its identity");
+    return row;
+  });
   // Any unclaimed selection sends the WHOLE batch through one authorization:
   // the batch is all-or-nothing before the callback, which then reports each
   // repository's outcome. Zero writes happen here.
-  if (repositories.some((repository) => walked.availableRepoIds.has(repository.repo_id))) {
+  if (canonical.some((repository) => walked.availableRepoIds.has(repository.repo_id))) {
     const secrets = dashboardSecrets(c.env);
     if (!secrets) return c.text("dashboard OAuth is not configured", 500);
-    const pairs = repositories.map((repository) => {
+    const pairs = canonical.map((repository) => {
       const installationId = walked.installationByRepo.get(repository.repo_id);
       if (installationId === undefined) {
         throw new Error("dashboards: walked repository lost its installation");
@@ -8788,7 +8847,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     return c.json({
       authorization_required: true,
       authorize_url: started.authorizeUrl,
-      repo_ids: [...new Set(repositories.map((repository) => repository.repo_id))],
+      repo_ids: [...new Set(canonical.map((repository) => repository.repo_id))],
     });
   }
   const outcome = await addRepositories({
@@ -8798,7 +8857,8 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     actorUserId: member.user.id,
     actorLogin: member.user.github_login,
     app,
-    repositories: repositories.map((repository) => {
+    guarded: false,
+    repositories: canonical.map((repository) => {
       // The admission's own installation (legacy binding or claim) wins over
       // the listing's: the write gate's legacy branch is bound to it.
       const installationId =
@@ -8823,6 +8883,8 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     if (outcome.error === "shared_bot_not_in_plan") {
       return keyed400(c, "targets.addDialog.sharedBotNotInPlan", { plan: outcome.plan ?? "" });
     }
+    if (outcome.error === "not_manager") return c.json({ error: "forbidden" }, 403);
+    if (outcome.error === "app_unavailable") return c.json({ error: "unknown app" }, 404);
     return c.json({ error: outcome.error }, 409);
   }
   // The write re-checked the plan/platform and claim rules inside its own

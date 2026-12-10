@@ -742,9 +742,10 @@ describe("the app-callback workspace and installation checks", () => {
       withState(minted).query,
       `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
     );
-    // The batch's guarded claim insert refuses on the retired workspace, so the
-    // repository is reported refused and no row is written.
-    expect(res.status).toBe(200);
+    // The guarded claim/target batch re-reads the workspace and App inside the
+    // write: a retired workspace's membership no longer grants manager
+    // authority, so the attempt is refused and no row is written.
+    expect(res.status).toBe(403);
     expect(claimCount(db)).toBe(0);
     expect(targetRepoIds(db)).toEqual([]);
   });

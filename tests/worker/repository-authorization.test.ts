@@ -35,6 +35,7 @@ import { createUser } from "../../src/dashboard/users";
 import {
   createMigratedTestD1,
   seedDefaultMemberships,
+  seedTarget,
   seedWorkspaceMember,
   type TestD1,
 } from "../store/helpers";
@@ -158,7 +159,7 @@ const claim = (db: TestD1, repoId: number, workspaceId: string): void => {
     .run(APP, INSTALLATION, repoId, workspaceId, `repo-${repoId}`, user.id);
 };
 
-const targetRows = (db: TestD1): Array<{ id: string; repo_id: number; workspace_id: string; deleted_at: string | null }> =>
+const targetRows = (db: TestD1): Array<{ id: string; repo_id: number | null; workspace_id: string; deleted_at: string | null }> =>
   db.raw
     .query("SELECT id, repo_id, workspace_id, deleted_at FROM review_targets WHERE app_id = ? ORDER BY repo_id")
     .all(APP) as Array<{ id: string; repo_id: number; workspace_id: string; deleted_at: string | null }>;
@@ -184,6 +185,8 @@ type GhOptions = {
   user?: string;
   /** Which login each exchanged code's token belongs to. */
   usersByCode?: Record<string, string>;
+  /** Runs before a user repository listing answers (mid-callback mutations). */
+  onUserRepos?: (installationId: number) => void;
 };
 
 const origFetch = globalThis.fetch;
@@ -226,6 +229,7 @@ function stubGithub(options: GhOptions = {}): string[] {
     const repoPage = /^https:\/\/api\.github\.com\/user\/installations\/(\d+)\/repositories\?/.exec(url);
     if (repoPage) {
       const installationId = Number(repoPage[1]);
+      options.onUserRepos?.(installationId);
       const answer = options.userRepos?.[installationId];
       if (answer === "unusable" || answer === undefined) return json({ message: "nope" }, 500);
       // The burn fixture answers page 1 with a next link and spends the budget,
@@ -733,5 +737,150 @@ describe("attach and connect", () => {
         reason: "state_mismatch",
       });
     }
+  });
+});
+
+/** A live target that predates `repo_id` (legacy name-only identity). */
+function legacyTarget(db: TestD1, workspaceId: string, owner: string, name: string): string {
+  const id = crypto.randomUUID();
+  db.raw
+    .prepare(
+      `INSERT INTO review_targets
+         (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
+          check_min_score, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, ?, ?, 70, 'fixture', datetime('now'), datetime('now'))`,
+    )
+    .run(id, workspaceId, APP, name, owner, name);
+  return id;
+}
+
+/** A second isolate's cache host: same storage, its OWN in-memory WeakMap. */
+function separateCacheHost(db: TestD1): TestD1 {
+  return { prepare: db.prepare.bind(db), batch: db.batch.bind(db) } as unknown as TestD1;
+}
+
+describe("review round regressions", () => {
+  test("a refused target write leaves no NEW orphan claim and preserves an existing one", async () => {
+    const db = await world();
+    claim(db, 9003, "default");
+    // Another workspace's legacy live target (no claim row) owns 9011 by name.
+    const legacy = legacyTarget(db, OTHER_WS, ACCOUNT, "repo-9011");
+    stubGithub({
+      walk: { [INSTALLATION]: [repo(9003), repo(9011)] },
+      userRepos: { [INSTALLATION]: [repo(9003), repo(9011)] },
+    });
+    const started = await startAuthorization(db, [
+      { repo_id: 9003, owner: ACCOUNT, name: "repo-9003" },
+      { repo_id: 9011, owner: ACCOUNT, name: "repo-9011" },
+    ]);
+
+    const res = await finish(db, started.state, started.cookie, LOGIN, "code-partial");
+
+    expect(res.status).toBe(200);
+    // 9003 (already admitted) landed; 9011 hit the duplicate gate and wrote
+    // nothing — no new claim for it, and the pre-existing 9003 claim survives.
+    expect(claimRows(db)).toEqual([{ repo_id: 9003, workspace_id: "default" }]);
+    const rows = targetRows(db);
+    expect(rows.filter((row) => row.repo_id === 9003)).toHaveLength(1);
+    expect(rows.find((row) => row.repo_id === null)?.id).toBe(legacy);
+    expect(rows.some((row) => row.repo_id === 9011)).toBe(false);
+  });
+
+  test("an admitted repository cannot be created after the acting manager is demoted mid-callback", async () => {
+    const db = await world();
+    claim(db, 9003, "default");
+    stubGithub({
+      walk: { [INSTALLATION]: [repo(9003), repo(9001)] },
+      userRepos: { [INSTALLATION]: [repo(9003), repo(9001)] },
+      onUserRepos: () => {
+        db.raw
+          .prepare(
+            "UPDATE workspace_members SET role = 'member' WHERE workspace_id = 'default' AND user_id = (SELECT id FROM users WHERE github_login = ?)",
+          )
+          .run(LOGIN);
+      },
+    });
+    // The admitted repository is FIRST, so the guarded direct write is the one
+    // that meets the demotion.
+    const minted = await mint({
+      intent: "add-repositories",
+      repos: [[9003, INSTALLATION], [9001, INSTALLATION]],
+    });
+
+    const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-demoted");
+
+    expect(res.status).toBe(403);
+    // The pre-existing claim is untouched; no target/claim was written.
+    expect(claimRows(db)).toEqual([{ repo_id: 9003, workspace_id: "default" }]);
+    expect(targetRows(db)).toEqual([]);
+  });
+
+  test("the App owner still hides repositories another workspace holds", async () => {
+    const db = await world();
+    // Move ownership to `default`: the walk keeps owner-wide INSTALLATION
+    // discovery, but repository-level ownership still filters.
+    db.raw.prepare("UPDATE app_workspaces SET workspace_id = 'default' WHERE app_id = ?").run(APP);
+    claim(db, 9002, OTHER_WS);
+    seedTarget(db, APP, { workspaceId: OTHER_WS, repoId: 9008, repoOwner: ACCOUNT, repoName: "repo-9008" });
+    stubGithub({ walk: { [INSTALLATION]: [repo(9001), repo(9002), repo(9008)] } });
+
+    const listing = await get(db, listingPath());
+    expect(listing.status).toBe(200);
+    const body = (await listing.json()) as { repositories: Array<{ repo_id: number }> };
+    expect(body.repositories.map((row) => row.repo_id)).toEqual([9001]);
+
+    const taken = await post(db, targetsPath(), {
+      bot_id: APP,
+      repositories: [{ repo_id: 9002, owner: ACCOUNT, name: "repo-9002" }],
+    });
+    expect(taken.status).toBe(404);
+    expect(await taken.json()).toEqual({ error: "target_repo_unclaimed", repo_ids: [9002] });
+    expect(claimRows(db)).toEqual([{ repo_id: 9002, workspace_id: OTHER_WS }]);
+  });
+
+  test("another isolate's claim invalidates this isolate's cached availability on the next response", async () => {
+    const db = await world();
+    const calls = stubGithub({ walk: { [INSTALLATION]: [repo(9001)] } });
+    const envB = { ...makeEnv(db), DB: separateCacheHost(db) } as unknown as Env;
+    const list = async (): Promise<Response> =>
+      worker.fetch(
+        new Request(`https://worker.local${listingPath()}`, {
+          headers: { Cookie: await sessionCookie(LOGIN) },
+        }),
+        envB,
+      );
+
+    const first = await list();
+    expect(((await first.json()) as { repositories: Array<{ repo_id: number }> }).repositories.map((row) => row.repo_id)).toEqual([9001]);
+    const walkCalls = calls.filter((url) => url.includes("/installation/repositories")).length;
+
+    // Isolate A claims the repository; isolate B still has its cached GitHub
+    // listing but must re-read the workspace facts and drop the row.
+    claim(db, 9001, OTHER_WS);
+    const second = await list();
+    expect(second.status).toBe(200);
+    expect(((await second.json()) as { repositories: Array<{ repo_id: number }> }).repositories).toEqual([]);
+    // The GitHub listing itself was reused — only the authorization facts refreshed.
+    expect(calls.filter((url) => url.includes("/installation/repositories")).length).toBe(walkCalls);
+  });
+
+  test("direct creation uses the walked owner/name, so a crafted pair cannot evade the legacy duplicate guard", async () => {
+    const db = await world();
+    claim(db, 9003, "default");
+    const legacy = legacyTarget(db, OTHER_WS, ACCOUNT, "repo-9003");
+    stubGithub({ walk: { [INSTALLATION]: [repo(9003)] } });
+
+    const res = await post(db, targetsPath(), {
+      bot_id: APP,
+      repositories: [{ repo_id: 9003, owner: "evil", name: "wrong" }],
+    });
+
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({
+      created: [],
+      duplicates: [{ repo_id: 9003, owner: ACCOUNT, name: "repo-9003" }],
+    });
+    // Only the pre-existing legacy row exists; the crafted identity never landed.
+    expect(targetRows(db)).toEqual([{ id: legacy, repo_id: null, workspace_id: OTHER_WS, deleted_at: null }]);
   });
 });

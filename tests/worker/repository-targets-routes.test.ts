@@ -539,10 +539,10 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
       repositories: Array<{ repo_id: number; claimed: boolean; claim_state: string }>;
     };
     const byId = new Map(body.repositories.map((row) => [row.repo_id, row]));
-    // `claimed` is THIS workspace's live target; another workspace's target is
-    // not this workspace's row (it only matters at the write gate).
+    // The App owner sees its own rows; another workspace's target is hidden
+    // (the owner-wide walk never widens repository-level ownership).
+    expect(byId.has(777001)).toBe(false);
     expect(byId.get(555001)?.claimed).toBe(true);
-    expect(byId.get(777001)?.claimed).toBe(false);
     expect(byId.get(556001)?.claimed).toBe(false);
     // The App owner is admitted to every walked repository without a claim.
     expect([...byId.values()].every((row) => row.claim_state === "claimed")).toBe(true);

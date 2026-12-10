@@ -17,10 +17,13 @@ import {
 import {
   classifyCreateTargetFacts,
   createTargetStatements,
+  duplicateRepoSql,
   repoAdmissionSql,
+  targetPlanOrPlatformGate,
   type CreateTargetFacts,
   type CreateTargetInput,
   type CreateTargetOutcome,
+  type CreateTargetWriteGuard,
   type ReviewTargetRow,
 } from "./targets-store";
 import { readBotSetupReadiness } from "./bot-setup-readiness";
@@ -818,7 +821,21 @@ function installChainCopy(
  */
 function repoClaimInsert(
   db: AppsStoreD1,
-  input: { appId: string; installationId: number; workspaceId: string; actorUserId: string; stamp: string; reposJson: string },
+  input: {
+    appId: string;
+    installationId: number;
+    workspaceId: string;
+    actorUserId: string;
+    stamp: string;
+    reposJson: string;
+    /**
+     * Extra target-eligibility predicates (`?1` App, `?2` installation, `?3`
+     * workspace, `?6` the JSON candidates). The authorization batch adds the
+     * duplicate and plan/platform gates here, so a claim is never written for a
+     * repository whose target write will refuse — no orphan claim.
+     */
+    extraGuard?: string;
+  },
 ): AppsStoreStatement {
   return db
     .prepare(
@@ -827,7 +844,8 @@ function repoClaimInsert(
        SELECT ?1, ?2, json_extract(j.value, '$.repo_id'), ?3,
               json_extract(j.value, '$.owner'), json_extract(j.value, '$.name'), ?4, ?5
          FROM json_each(?6) AS j
-        WHERE ${REPO_CLAIM_GUARD_SQL}
+        WHERE ${REPO_CLAIM_GUARD_SQL}${input.extraGuard === undefined ? "" : `
+          AND (${input.extraGuard})`}
        ON CONFLICT (app_id, repo_id) DO UPDATE SET
          installation_id = excluded.installation_id,
          claimed_by = excluded.claimed_by,
@@ -1636,6 +1654,62 @@ const SHARED_APP_LIST_SQL = `
    ORDER BY name, b.id`;
 
 /** Create the github_apps / github_app_installations store over one D1 handle. */
+/**
+ * The acting-user and App-claimability predicates the callback's target writes
+ * carry: a demotion or an App that stopped being reachable between the
+ * callback's manager check and the write refuses the row inside the same batch.
+ * Placeholders are the caller's (the INSERT and the revival number them
+ * differently).
+ */
+function targetActorGateSql(app: string, workspace: string, actor: string): string {
+  return `(EXISTS (SELECT 1 FROM workspace_members wm
+                     JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
+                    WHERE wm.workspace_id = ${workspace} AND wm.user_id = ${actor}
+                      AND wm.role IN ('owner','admin'))
+          AND EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ${app} AND ${appClaimableSql(workspace)}))`;
+}
+
+/** The batch's read of those same two guards, so a zero-change write names its refuser. */
+function targetActorProbe(
+  db: AppsStoreD1,
+  appId: string,
+  workspaceId: string,
+  actorUserId: string,
+): AppsStoreStatement {
+  return db
+    .prepare(
+      `SELECT EXISTS (SELECT 1 FROM workspace_members wm
+                        JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
+                       WHERE wm.workspace_id = ?2 AND wm.user_id = ?3 AND wm.role IN ('owner','admin')) AS manager,
+              EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${appClaimableSql("?2")}) AS claimable`,
+    )
+    .bind(appId, workspaceId, actorUserId);
+}
+
+/** `create`'s outcomes plus the two guards the callback's writes re-check. */
+export type GuardedCreateOutcome =
+  | CreateTargetOutcome
+  | { outcome: "not_manager" }
+  | { outcome: "app_unavailable" };
+
+/** The live target a created/revived write landed, read back in the same request. */
+async function readCreatedTarget(
+  db: AppsStoreD1,
+  workspaceId: string,
+  appId: string,
+  repoId: number,
+): Promise<ReviewTargetRow> {
+  const row = await db
+    .prepare(
+      `SELECT * FROM review_targets
+        WHERE workspace_id = ? AND app_id = ? AND repo_id = ? AND deleted_at IS NULL`,
+    )
+    .bind(workspaceId, appId, repoId)
+    .first<ReviewTargetRow>();
+  if (!row) throw new Error("apps-store: guarded target write left no live row on read-back");
+  return row;
+}
+
 export function createReviewBotsStore(db: AppsStoreD1) {
   async function sweepTerminalPullRequests({ days, cap }: PullRequestRetention): Promise<number> {
     const res = await db
@@ -2725,16 +2799,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
 
     /**
      * ONE authorized repository, claimed and admitted in ONE batch: the guarded
-     * claim insert, then the shared target write pair and its classifier. The
-     * claim row is written by this same batch (not trusted from the walk or the
-     * signed state), so the target's claim gate reads the row this statement
-     * just wrote — or the row another workspace wrote first, which then refuses
-     * the target too.
+     * claim insert, then the shared target write pair and its classifier, then
+     * the actor probe. The claim insert carries the SAME duplicate and
+     * plan/platform gates as the target write, so an unsuccessful add cannot
+     * leave a NEW orphan claim; a claim that already existed is untouched.
      *
-     * The claim insert may legitimately change no row: a replay on the same
-     * workspace, or an installation whose legacy binding already admits the
-     * repository (D9 refuses a repo claim there). The target write is the
-     * outcome's authority; a zero-change target pair reads the classifier.
+     * The target writes also re-check the acting manager and the App's
+     * claimability inside the batch, so a demotion or an unshared App between
+     * the callback's checks and this write refuses the row itself.
      */
     async claimAndCreateTarget(input: {
       appId: string;
@@ -2745,7 +2817,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       repo: RepoClaimRef;
       mode: DeploymentMode;
       stamp: string;
-    }): Promise<CreateTargetOutcome> {
+    }): Promise<GuardedCreateOutcome> {
       const createInput: CreateTargetInput = {
         workspaceId: input.workspaceId,
         botId: input.appId,
@@ -2756,7 +2828,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         installationId: input.installationId,
         mode: input.mode,
       };
-      const { write, classify } = createTargetStatements(db, createInput);
+      const selfHosted = input.mode === "self-hosted";
+      const guard: CreateTargetWriteGuard = {
+        insert: targetActorGateSql("?3", "?2", "?10"),
+        revive: targetActorGateSql("?2", "?1", "?7"),
+        bind: [input.actorUserId],
+      };
+      const { write, classify } = createTargetStatements(db, createInput, guard);
       const results = await db.batch([
         repoClaimInsert(db, {
           appId: input.appId,
@@ -2767,22 +2845,80 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           reposJson: JSON.stringify([
             { repo_id: input.repo.repoId, owner: input.repo.owner, name: input.repo.name },
           ]),
+          // The claim may only land when the target would too: no live target
+          // for this App/repository (id or legacy owner/name) and the same
+          // plan/platform eligibility.
+          extraGuard: `NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${duplicateRepoSql(
+            "?1",
+            "json_extract(j.value, '$.repo_id')",
+            "json_extract(j.value, '$.owner')",
+            "json_extract(j.value, '$.name')",
+          )})
+            AND ${targetPlanOrPlatformGate("?3", "?1", selfHosted ? "1" : "0")}`,
         }),
         ...write,
         classify,
+        targetActorProbe(db, input.appId, input.workspaceId, input.actorUserId),
       ]);
       if ((results[1]!.meta.changes ?? 0) + (results[2]!.meta.changes ?? 0) > 0) {
-        const row = await db
-          .prepare(
-            `SELECT * FROM review_targets
-              WHERE workspace_id = ? AND app_id = ? AND repo_id = ? AND deleted_at IS NULL`,
-          )
-          .bind(input.workspaceId, input.appId, input.repo.repoId)
-          .first<ReviewTargetRow>();
-        if (!row) throw new Error("apps-store: claimAndCreateTarget wrote no live target row on read-back");
-        return { outcome: "created", target: row };
+        return {
+          outcome: "created",
+          target: await readCreatedTarget(db, input.workspaceId, input.appId, input.repo.repoId),
+        };
       }
+      const probe = results[4]!.results?.[0] as { manager: number; claimable: number } | undefined;
+      if (probe?.manager !== 1) return { outcome: "not_manager" };
+      if (probe?.claimable !== 1) return { outcome: "app_unavailable" };
       const facts = results[3]!.results?.[0] as CreateTargetFacts | undefined;
+      return classifyCreateTargetFacts(facts);
+    },
+
+    /**
+     * The callback's DIRECT path for an already-admitted repository (claim,
+     * legacy binding or App ownership): the shared target write pair with the
+     * same acting-manager / App-claimability guard, so a demotion during the
+     * GitHub listing cannot create or revive a target.
+     */
+    async createAdmittedTarget(input: {
+      appId: string;
+      installationId: number;
+      workspaceId: string;
+      actorUserId: string;
+      actorLogin: string;
+      repo: RepoClaimRef;
+      mode: DeploymentMode;
+    }): Promise<GuardedCreateOutcome> {
+      const createInput: CreateTargetInput = {
+        workspaceId: input.workspaceId,
+        botId: input.appId,
+        repoId: input.repo.repoId,
+        repoOwner: input.repo.owner,
+        repoName: input.repo.name,
+        createdBy: input.actorLogin,
+        installationId: input.installationId,
+        mode: input.mode,
+      };
+      const guard: CreateTargetWriteGuard = {
+        insert: targetActorGateSql("?3", "?2", "?10"),
+        revive: targetActorGateSql("?2", "?1", "?7"),
+        bind: [input.actorUserId],
+      };
+      const { write, classify } = createTargetStatements(db, createInput, guard);
+      const results = await db.batch([
+        ...write,
+        classify,
+        targetActorProbe(db, input.appId, input.workspaceId, input.actorUserId),
+      ]);
+      if ((results[0]!.meta.changes ?? 0) + (results[1]!.meta.changes ?? 0) > 0) {
+        return {
+          outcome: "created",
+          target: await readCreatedTarget(db, input.workspaceId, input.appId, input.repo.repoId),
+        };
+      }
+      const probe = results[3]!.results?.[0] as { manager: number; claimable: number } | undefined;
+      if (probe?.manager !== 1) return { outcome: "not_manager" };
+      if (probe?.claimable !== 1) return { outcome: "app_unavailable" };
+      const facts = results[2]!.results?.[0] as CreateTargetFacts | undefined;
       return classifyCreateTargetFacts(facts);
     },
 
