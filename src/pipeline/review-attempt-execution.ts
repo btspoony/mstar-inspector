@@ -86,6 +86,7 @@ import {
   landAdoptionExpiryFailure,
   readWorkflowInput,
   recordForeignPublication,
+  storeWorkflowInput,
   readAttemptSettledMs,
   readAttemptCheckProof,
   recordSuccessorIntent,
@@ -5142,7 +5143,7 @@ async function preparePhase(
     }
   }
 
-  return { kind: "prepared", prepared: admittedSnapshot };
+  return { kind: "prepared", prepared: admission.prepared };
 }
 
 /**
@@ -7295,6 +7296,13 @@ export type WorkflowInputSnapshot = {
   prepared: PreparedAttempt;
 };
 
+/**
+ * The quiet window the adoption lane waits after the snapshot is stored: the
+ * live Workflow owns the attempt's adoption right until its own frozen deadline,
+ * and the scheduled lane may not race a running instance.
+ */
+export const SETTLEMENT_ADOPTION_QUIET_MS = 60_000;
+
 export const WORKFLOW_INPUT_VERSION = 1;
 
 /**
@@ -7429,7 +7437,17 @@ export function inspectWorkflowInput(
 }
 
 /** What the prepare's ONE input admission concluded. */
-export type InputAdmission = { kind: "admitted" } | { kind: "refused"; failure: PhaseFailure };
+export type InputAdmission =
+  | {
+      kind: "admitted";
+      /**
+       * The snapshot the paid step runs on: the rebuilt one on a first decision,
+       * the STORED ARTIFACT on any replay. A rebuilt snapshot never replaces an
+       * admitted artifact.
+       */
+      prepared: PreparedAttempt;
+    }
+  | { kind: "refused"; failure: PhaseFailure };
 
 /** The terminal record for a measured refusal, through the ONE classifier. */
 export function inputRefusalPhaseFailure(
@@ -7509,27 +7527,34 @@ async function recordInputRefusalAtomic(
 /**
  * The ONE input admission, decided BEFORE billing and before any paid step.
  *
- * An already-recorded refusal is CONSUMED first: its frozen measurements are the
- * attempt's first durable decision, so a replay never re-reads the mutable
- * workspace bound and never re-measures a different answer. Otherwise the
- * effective workspace bound is read once, the snapshot is inspected once, and an
- * overflow commits its two facts atomically before the terminal record is
- * returned. A serialization failure stays an ordinary retryable fault.
+ * The admitted ARTIFACT is authoritative, not a rebuilt object: a fresh decision
+ * serializes the snapshot once, stores it as the attempt's workflow input, and
+ * records the admission (head, measured bytes, effective limit and the artifact's
+ * digest) before the charge. Any replay — after a charge fault, a lost reply or a
+ * host restart — DECODES that stored artifact and runs on ITS prepared attempt,
+ * so a rebuilt snapshot that differs (in size or content) can never silently
+ * inherit the admission or replace the admitted bytes. A changed-but-smaller
+ * rebuild is therefore still not admitted: the stored artifact is used instead.
+ *
+ * A recorded refusal is consumed first and wins over everything. A refused
+ * snapshot whose attempt already owns a stored artifact is the same rule: the
+ * stored artifact is the admitted one, so no second decision is taken.
  */
 export async function admitAttemptInput(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
 ): Promise<InputAdmission> {
-  const recorded = await readInputRefusal(deps.env.DB, ref.attemptId);
+  const db = deps.env.DB as unknown as D1Like;
+  const recorded = await readInputRefusal(db, ref.attemptId);
   if (recorded !== null) {
     return { kind: "refused", failure: inputRefusalPhaseFailure(ref, recorded.headSha, recorded) };
   }
-  // An ADMITTED decision is consumed next: it was measured against the bound in
-  // force before the charge, so a retry never re-reads a bound that may since
-  // have changed.
-  if ((await readInputAdmission(deps.env.DB, ref.attemptId)) !== null) return { kind: "admitted" };
-  const bound = await getWorkspaceAdoptionInputMaxBytes(deps.env.DB, ref.usageWorkspaceId);
+  const stored = await readStoredAdmission(deps, ref);
+  if (stored.kind === "artifact") return { kind: "admitted", prepared: stored.prepared };
+  if (stored.kind === "fault") throw new Error(stored.detail);
+
+  const bound = await getWorkspaceAdoptionInputMaxBytes(db, ref.usageWorkspaceId);
   const inspection = inspectWorkflowInput(ref, prepared, bound.maxBytes);
   if (inspection.kind === "unserializable") {
     throw new Error("the adoption input did not serialize — refusing the paid step");
@@ -7538,26 +7563,119 @@ export async function admitAttemptInput(
     await recordInputRefusalAtomic(deps, ref, prepared.headSha, inspection);
     return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, inspection) };
   }
+  // Artifact FIRST, then the decision: a crash between them leaves an artifact
+  // the next pass adopts (and records), never a decision with no bytes to run.
+  const written = await storeWorkflowInput(db, {
+    attemptId: ref.attemptId,
+    deliveryKey: deliveryKeyOf(ref.payload),
+    json: inspection.json,
+    dueMs: Date.now() + SETTLEMENT_ADOPTION_QUIET_MS,
+    nowMs: Date.now(),
+  });
+  if (written === "missing") {
+    // Only an attempt that owns NO handoff can reach this (a bare pipeline call;
+    // the Workflow creates the row before prepare). There is nothing to store on
+    // and nothing that could adopt the attempt.
+    if ((await readAttemptHandoffByAttempt(db, ref.attemptId)) !== null) {
+      throw new Error("the attempt's adoption input could not be stored — refusing the paid step");
+    }
+    return { kind: "admitted", prepared };
+  }
+  if (written === "conflict") {
+    // Another writer stored different bytes first: adopt THEM, never ours.
+    const adopted = await readStoredAdmission(deps, ref);
+    if (adopted.kind !== "artifact") throw new Error("the stored adoption input could not be adopted");
+    return { kind: "admitted", prepared: adopted.prepared };
+  }
+  await recordInputAdmissionOnce(deps, ref, prepared.headSha, inspection, inspection.json);
+  return { kind: "admitted", prepared };
+}
+
+/**
+ * The attempt's stored artifact, decoded and (when a decision exists) matched
+ * against its recorded digest. `null` means there is nothing durable yet.
+ */
+async function readStoredAdmission(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+): Promise<
+  | { kind: "artifact"; prepared: PreparedAttempt }
+  | { kind: "none" }
+  | { kind: "fault"; detail: string }
+> {
   const db = deps.env.DB as unknown as D1Like;
-  const recordedAdmission = await recordInputAdmission(db, {
+  const json = await readWorkflowInput(db, ref.attemptId);
+  const admission = await readInputAdmission(db, ref.attemptId);
+  if (json === null) {
+    if (admission !== null) {
+      return {
+        kind: "fault",
+        detail: "the admitted adoption input is missing from the attempt — refusing the paid step",
+      };
+    }
+    return { kind: "none" };
+  }
+  const handoff = await readAttemptHandoff(db, deliveryKeyOf(ref.payload));
+  const decoded = decodeWorkflowInput(json, {
+    attemptId: ref.attemptId,
+    payload: ref.payload,
+    deadlineMs: ref.deadlineMs,
+    reviewedHeadSha: handoff?.reviewedHeadSha ?? null,
+  });
+  if (decoded === null) {
+    return {
+      kind: "fault",
+      detail: "the stored adoption input does not round-trip to this attempt — refusing the paid step",
+    };
+  }
+  const digest = await sha256Hex(json);
+  const bytes = new TextEncoder().encode(json).byteLength;
+  if (admission !== null) {
+    if (admission.digest !== digest || admission.headSha !== decoded.prepared.headSha) {
+      return {
+        kind: "fault",
+        detail: "the rebuilt adoption input does not match its admitted artifact — refusing the paid step",
+      };
+    }
+    return { kind: "artifact", prepared: decoded.prepared };
+  }
+  // An artifact without a decision: record the decision for THESE bytes.
+  const bound = await getWorkspaceAdoptionInputMaxBytes(db, ref.usageWorkspaceId);
+  if (bytes > bound.maxBytes) {
+    return {
+      kind: "fault",
+      detail: "the stored adoption input exceeds the current bound — refusing the paid step",
+    };
+  }
+  await recordInputAdmissionOnce(deps, ref, decoded.prepared.headSha, { bytes, limit: bound.maxBytes }, json);
+  return { kind: "artifact", prepared: decoded.prepared };
+}
+
+/** Record the admission once; a write that cannot prove the decision is a fault. */
+async function recordInputAdmissionOnce(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  headSha: string,
+  measurements: { bytes: number; limit: number },
+  json: string,
+): Promise<void> {
+  const db = deps.env.DB as unknown as D1Like;
+  const recorded = await recordInputAdmission(db, {
     attemptId: ref.attemptId,
     admission: {
       code: "review.input.admitted",
-      headSha: prepared.headSha,
-      bytes: inspection.bytes,
-      limit: inspection.limit,
+      headSha,
+      bytes: measurements.bytes,
+      limit: measurements.limit,
+      digest: await sha256Hex(json),
     },
     nowMs: Date.now(),
   });
-  // The decision must be durable BEFORE the charge; a write that matched no
-  // handoff row cannot be consumed by a retry. Only an attempt that owns no
-  // handoff (a bare pipeline call; the Workflow always creates one) is exempt.
-  if (!recordedAdmission && (await readInputAdmission(db, ref.attemptId)) === null) {
+  if (!recorded && (await readInputAdmission(db, ref.attemptId)) === null) {
     if ((await readAttemptHandoffByAttempt(db, ref.attemptId)) !== null) {
       throw new Error("the input admission was not recorded on the attempt — retrying the prepare step");
     }
   }
-  return { kind: "admitted" };
 }
 
 /**

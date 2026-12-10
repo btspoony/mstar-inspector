@@ -575,6 +575,8 @@ export type KnownInputAdmission = {
   headSha: string;
   bytes: number;
   limit: number;
+  /** SHA-256 of the admitted artifact: a rebuilt snapshot never inherits it. */
+  digest: string;
 };
 
 const KNOWN_ADMISSION_KEY = "knownInputAdmission";
@@ -609,11 +611,13 @@ function toKnownInputAdmission(raw: unknown): KnownInputAdmission | null {
   if (value.code !== "review.input.admitted") return null;
   if (typeof value.headSha !== "string" || value.headSha === "") return null;
   if (!Number.isInteger(value.bytes) || !Number.isInteger(value.limit)) return null;
+  if (typeof value.digest !== "string" || value.digest === "") return null;
   return {
     code: value.code,
     headSha: value.headSha,
     bytes: value.bytes as number,
     limit: value.limit as number,
+    digest: value.digest,
   };
 }
 

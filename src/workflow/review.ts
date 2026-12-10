@@ -80,7 +80,7 @@ import {
   deliveryKeyOf,
   releaseAdoptionFence,
   reserveAttemptHandoff,
-  storeWorkflowInput,
+  readWorkflowInput,
   markSuccessorDelivered,
   readAttemptHandoff,
   recordSuccessorIntent,
@@ -119,7 +119,7 @@ const SECRETS_READ_BUDGET_MS = 500;
 const SETTLEMENT_ADOPTION_PASSES = 2;
 
 /** The scheduled adoption lane's first quiet period, mirroring the route's. */
-const SETTLEMENT_ADOPTION_QUIET_MS = 60_000;
+import { SETTLEMENT_ADOPTION_QUIET_MS } from "../pipeline/review-attempt-execution";
 
 /** Recorded diagnostics + an explicit statement of what was dropped to fit. */
 type DiagnosticHandoff = {
@@ -1093,22 +1093,15 @@ async function ensureHandoffRow(deps: ProcessDeps, ref: AttemptRef): Promise<voi
 async function persistAdoptionInput(
   deps: ProcessDeps,
   ref: AttemptRef,
-  prepared: PreparedAttempt,
 ): Promise<void> {
-  // Admission already ran inside prepare, BEFORE billing and before any paid
-  // step: this call only serializes, round-trips, stores and fences the
-  // ADMITTED snapshot. It never re-reads the mutable workspace bound, never
-  // re-decides the refusal and never records a second fact.
-  const inspection = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
-  if (inspection.kind !== "ok") {
-    // The admitted bound is at most the platform ceiling, so this is a defect in
-    // the value rather than a policy answer; refuse the paid step.
-    throw new Error("the admitted adoption input no longer fits its bound — refusing the paid step");
+  // Admission stored this attempt's artifact BEFORE the charge, and the prepare
+  // step ran on exactly that artifact. This step only proves the durable bytes
+  // still round-trip to this attempt and takes the adoption fence; it never
+  // re-serializes, re-reads the bound or stores a second value.
+  const json = await readWorkflowInput(deps.env.DB, ref.attemptId);
+  if (json === null) {
+    throw new Error("the admitted adoption input is missing from the attempt — refusing the paid step");
   }
-  const { json } = inspection;
-  // An `issue_comment` delivery carries no payload head: the reviewed head the
-  // prepare phase already recorded on the handoff is the authority the round-trip
-  // check must use. It is never inferred from the snapshot.
   const handoff = await readAttemptHandoff(deps.env.DB, deliveryKeyOf(ref.payload));
   if (
     decodeWorkflowInput(json, {
@@ -1118,39 +1111,16 @@ async function persistAdoptionInput(
       reviewedHeadSha: handoff?.reviewedHeadSha ?? null,
     }) === null
   ) {
-    throw new Error("the adoption input did not round-trip — refusing the paid step");
+    throw new Error("the admission input did not round-trip — refusing the paid step");
   }
-  const nowMs = Date.now();
-  let stored: Awaited<ReturnType<typeof storeWorkflowInput>>;
-  try {
-    stored = await storeWorkflowInput(deps.env.DB, {
-      attemptId: ref.attemptId,
-      deliveryKey: deliveryKeyOf(ref.payload),
-      json,
-      dueMs: nowMs + SETTLEMENT_ADOPTION_QUIET_MS,
-      nowMs,
-    });
-  } catch {
-    throw new Error("the adoption input could not be stored — refusing the paid step");
-  }
-  if (stored === "stored" || stored === "unchanged") {
-    // The live host OWNS the adoption right until its own frozen deadline: the
-    // scheduled lane may not race a running Workflow for the same attempt.
-    await acquireAdoptionFence(deps.env.DB, {
-      attemptId: ref.attemptId,
-      owner: ref.attemptId,
-      untilMs: ref.deadlineMs,
-      nowMs: Date.now(),
-    });
-    return;
-  }
-  if (stored === "missing") {
-    // No handoff row means no route row, so nothing could ever adopt this
-    // attempt. That is the state the record exists to prevent: refuse the paid
-    // step instead of paying for a result nobody can publish.
-    throw new Error("the attempt has no handoff row — the adoption input cannot be stored");
-  }
-  throw new Error("the adoption input already stored for this attempt differs — refusing to redefine it");
+  // The live host OWNS the adoption right until its own frozen deadline: the
+  // scheduled lane may not race a running Workflow for the same attempt.
+  await acquireAdoptionFence(deps.env.DB, {
+    attemptId: ref.attemptId,
+    owner: ref.attemptId,
+    untilMs: ref.deadlineMs,
+    nowMs: Date.now(),
+  });
 }
 
 /**
@@ -1248,7 +1218,7 @@ export async function runReviewAttemptWorkflow(
           const outcome = await prepareAttempt(deps, ref);
           // The adoption input is durable BEFORE any paid work: a later host can
           // collect the result even if this instance dies after the paid step.
-          if (outcome.kind === "prepared") await persistAdoptionInput(deps, ref, outcome.prepared);
+          if (outcome.kind === "prepared") await persistAdoptionInput(deps, ref);
           // The recorded step result is the durable handoff: a replay reuses it.
           return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
         } catch (err) {

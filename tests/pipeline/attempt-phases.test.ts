@@ -96,6 +96,7 @@ const {
   settleAttemptFailure,
   settleAttemptFailureResult,
   decodeWorkflowInput,
+  admitAttemptInput,
   inspectWorkflowInput,
   failureCodeOf,
   WorkflowInputOverflowError,
@@ -11200,6 +11201,95 @@ describe("the adoption-input inspection and its typed refusal", () => {
     });
     if (failure === null) throw new Error("the typed refusal produced no record");
     expect(FAILURE_SUMMARIES[failureCodeOf(failure)]).toContain("Nothing was charged");
+  });
+
+  /** A prepared attempt on a db that owns its handoff and its admitted artifact. */
+  async function admittedFixture() {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    if (stored.json === null) throw new Error("the admitted artifact was not stored");
+    return { deps, db, ref, prepared: step.prepared, artifact: stored.json };
+  }
+
+  /** The same snapshot with a heavy target set a rebuild could produce. */
+  function largerSnapshot(prepared: PreparedAttempt): PreparedAttempt {
+    const targets = Array.from({ length: 60 }, (_, index) => ({
+      rowId: `row-${index}`,
+      findingId: `finding-${index}`,
+      original: {
+        title: "t",
+        body: "",
+        filePath: "src/a.ts",
+        lineStart: 1,
+        lineEnd: 1,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: null,
+      associationIds: Array.from({ length: 30 }, (_, id) => `association-${index}-${id}-${"y".repeat(60)}`),
+    }));
+    return { ...prepared, targets };
+  }
+
+  test("a LARGER rebuild never replaces the admitted artifact", async () => {
+    const { deps, db, ref, prepared, artifact } = await admittedFixture();
+    const larger = largerSnapshot(prepared);
+    const measured = inspectWorkflowInput(ref, larger, WORKFLOW_INPUT_MAX_BYTES);
+    if (measured.kind !== "ok") throw new Error("the larger fixture must stay below the platform cap");
+    expect(measured.bytes).toBeGreaterThan(new TextEncoder().encode(artifact).byteLength);
+
+    const admission = await admitAttemptInput(deps, ref, larger);
+    expect(admission.kind).toBe("admitted");
+    if (admission.kind !== "admitted") throw new Error("the larger rebuild was refused");
+    // The paid step runs on the ADMITTED artifact, never on the larger rebuild.
+    expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
+    const after = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(after.json).toBe(artifact);
+  });
+
+  test("a changed but SMALLER rebuild never inherits the admission", async () => {
+    const { deps, db, ref, prepared, artifact } = await admittedFixture();
+    const smaller: PreparedAttempt = { ...prepared, diffText: "tiny", targets: [] };
+    const measured = inspectWorkflowInput(ref, smaller, WORKFLOW_INPUT_MAX_BYTES);
+    if (measured.kind !== "ok") throw new Error("the smaller fixture does not fit");
+    expect(measured.bytes).toBeLessThan(new TextEncoder().encode(artifact).byteLength);
+
+    const admission = await admitAttemptInput(deps, ref, smaller);
+    expect(admission.kind).toBe("admitted");
+    if (admission.kind !== "admitted") throw new Error("the smaller rebuild was refused");
+    // The stored artifact still wins; the smaller rebuild is discarded.
+    expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
+    const after = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(after.json).toBe(artifact);
+    // And no refusal was recorded for the changed rebuild.
+    const refusal = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(refusal.leaf).toBeNull();
   });
 
   test("a replayed admission keeps the FIRST refusal after the bound is raised", async () => {

@@ -7871,6 +7871,9 @@ describe("the frozen input-refused category survives recovery", () => {
     expect(row.terminal_failure_status).toBe("input-refused");
     expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["input-refused"]);
     expect(row.observed).toBe("failure");
+    // A FROZEN refusal is classified before the proof wait: no generic
+    // publication-deadline unconfirmed diagnostic is emitted for it.
+    expect(checkFactsOf(db).filter((fact) => fact.outcome === "unconfirmed")).toHaveLength(0);
     // A matched remote completion PROVES the frozen conclusion on every pass,
     // including this re-send of an intent frozen by an earlier host.
     const concluded = checkFactsOf(db).filter((fact) => fact.outcome === "concluded");
