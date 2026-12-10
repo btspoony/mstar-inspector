@@ -410,6 +410,52 @@ describe("the category is frozen with the intent (migration 0087)", () => {
     }
   });
 
+  test("a give-up before the intent freezes the inherited baselines verdict, never a generic fault", async () => {
+    const db = seededDb();
+    const { attemptId, lease } = await claimed(db);
+    const baseline = "fedcba9876543210fedcba9876543210fedcba98";
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, app_id, installation_id, owner, repo, pr_number, head_sha, verdict, envelope)
+         VALUES ('review-baseline', ?, ?, ?, ?, ?, ?, 'needs fixes', ?)`,
+      )
+      .run(
+        APP_ID,
+        SCOPE.installationId,
+        SCOPE.owner,
+        SCOPE.repo,
+        SCOPE.prNumber,
+        baseline,
+        JSON.stringify({ verdict: "needs fixes", tally: { scorePct: 40 } }),
+      );
+
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => T0,
+      getAdapter: () => null,
+      getCheckGate: async () => GATE,
+    });
+    expect(
+      await lifecycle.abandonTerminalize({
+        handle: { attemptId, scope: SCOPE, githubAppId: GITHUB_APP_ID, headSha: SHA, lease },
+        outcome: "skipped",
+        inheritedHeadSha: baseline,
+        reason: "terminalize hook threw: adapter exploded",
+      }),
+    ).toBe(true);
+
+    const stored = (await db
+      .prepare("SELECT desired, desired_summary, terminal_failure_status FROM review_checks WHERE id = ?")
+      .bind(attemptId)
+      .first()) as { desired: string; desired_summary: string; terminal_failure_status: string | null };
+    // An inherited missed gate is a VERDICT: failure, the baseline's own text,
+    // and no failure category (which would claim a fault that never happened).
+    expect(stored.desired).toBe("failure");
+    expect(stored.desired_summary).toContain("was missed");
+    expect(stored.desired_summary).toContain(baseline.slice(0, 7));
+    expect(stored.terminal_failure_status).toBeNull();
+  });
+
   test("the schema refuses a category outside the approved five", async () => {
     const db = seededDb();
     const { attemptId } = await claimed(db);

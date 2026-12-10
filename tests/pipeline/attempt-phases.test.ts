@@ -325,17 +325,23 @@ describe("createCheckSettlement", () => {
   });
 
   /** The give-up lane freezes its category from the outcome the send carried. */
-  async function giveUpOutcome(
+  async function giveUp(
     terminalize: () => Promise<void>,
     checkBudgets: { terminalizeMs: number; updateMs: number; degraded: boolean } | null,
-  ): Promise<string | undefined> {
+    call: (settlement: ReturnType<typeof createCheckSettlement>) => Promise<unknown> = (settlement) =>
+      settlement.terminalize(null, "input-refused"),
+  ): Promise<{ outcome?: string; inheritedHeadSha?: string; budgetExhaustion?: unknown } | undefined> {
     const { deps } = await makeDeps();
-    let abandoned: { outcome?: string; budgetExhaustion?: unknown } | undefined;
+    let abandoned: { outcome?: string; inheritedHeadSha?: string; budgetExhaustion?: unknown } | undefined;
     deps.checks = {
       begin: async () => HANDLE,
       terminalize,
       abandonTerminalize: async (input) => {
-        abandoned = { outcome: input.outcome, budgetExhaustion: input.budgetExhaustion };
+        abandoned = {
+          outcome: input.outcome,
+          inheritedHeadSha: input.inheritedHeadSha,
+          budgetExhaustion: input.budgetExhaustion,
+        };
         return true;
       },
     };
@@ -347,18 +353,35 @@ describe("createCheckSettlement", () => {
       deadlineMs: Date.now() + 900_000,
     });
     settlement.handle = HANDLE;
-    await settlement.terminalize(null, "input-refused");
-    return abandoned?.outcome;
+    await call(settlement);
+    return abandoned;
   }
 
   test("a terminalize hook fault hands the refusal outcome to the give-up freeze", async () => {
-    expect(await giveUpOutcome(async () => { throw new Error("hook exploded"); }, null)).toBe("input-refused");
+    expect((await giveUp(async () => { throw new Error("hook exploded"); }, null))?.outcome).toBe("input-refused");
   });
 
   test("a terminalize budget timeout hands the refusal outcome to the give-up freeze", async () => {
     expect(
-      await giveUpOutcome(() => new Promise<void>(() => {}), { terminalizeMs: 5, updateMs: 5, degraded: false }),
+      (await giveUp(() => new Promise<void>(() => {}), { terminalizeMs: 5, updateMs: 5, degraded: false }))?.outcome,
     ).toBe("input-refused");
+  });
+
+  test("a give-up keeps the inherited head, so an inherited verdict is not downgraded", async () => {
+    const inheritedHeadSha = "fedcba9876543210fedcba9876543210fedcba98";
+    for (const terminalize of [
+      async () => {
+        throw new Error("hook exploded");
+      },
+      () => new Promise<void>(() => {}),
+    ]) {
+      const abandoned = await giveUp(
+        terminalize,
+        { terminalizeMs: 5, updateMs: 5, degraded: false },
+        (settlement) => settlement.terminalize(null, "skipped", inheritedHeadSha),
+      );
+      expect(abandoned).toMatchObject({ outcome: "skipped", inheritedHeadSha });
+    }
   });
 });
 

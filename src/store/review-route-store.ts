@@ -503,6 +503,113 @@ export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string):
 }
 
 /**
+ * The typed input refusal a Check must conclude when the attempt that decided it
+ * never settled: the deterministic size refusal has no publication and no paid
+ * step, so recovery cannot derive its category from execution state. The
+ * measurements are the operator's fixed facts; the head binds the refusal to the
+ * commit the prepare phase resolved.
+ */
+export type KnownInputRefusal = {
+  code: "review.input.oversized";
+  headSha: string;
+  bytes: number;
+  limit: number;
+  sections: string[];
+};
+
+const KNOWN_REFUSAL_KEY = "knownInputRefusal";
+
+/**
+ * Record the refusal ONCE, on the attempt's own handoff row: the same
+ * fixed-point carrier the known stop uses, so a resumed host and the scheduled
+ * recovery lane read one durable fact instead of an in-memory measurement. `AND
+ * ... IS NULL` makes the write apply-once, and a redelivery never rewrites it.
+ */
+export async function recordInputRefusal(
+  db: D1Like,
+  input: { attemptId: string; refusal: KnownInputRefusal; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET payload_json = json_set(payload_json, '$.${KNOWN_REFUSAL_KEY}', json(?)),
+              updated_ms = ?
+        WHERE attempt_id = ?
+          AND json_extract(payload_json, '$.${KNOWN_REFUSAL_KEY}') IS NULL`,
+    )
+    .bind(JSON.stringify(input.refusal), input.nowMs, input.attemptId)
+    .run();
+  return written.meta.changes === 1;
+}
+
+/** The refusal a stored leaf names, or null when the leaf is not one. */
+function toKnownInputRefusal(raw: unknown): KnownInputRefusal | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Partial<KnownInputRefusal>;
+  if (value.code !== "review.input.oversized") return null;
+  if (typeof value.headSha !== "string" || value.headSha === "") return null;
+  if (!Number.isInteger(value.bytes) || !Number.isInteger(value.limit)) return null;
+  if (!Array.isArray(value.sections) || value.sections.some((section) => typeof section !== "string")) return null;
+  return {
+    code: value.code,
+    headSha: value.headSha,
+    bytes: value.bytes as number,
+    limit: value.limit as number,
+    sections: value.sections as string[],
+  };
+}
+
+/** The attempt's own refusal fact, unassociated. */
+export async function readInputRefusal(db: D1Like, attemptId: string): Promise<KnownInputRefusal | null> {
+  const row = await db
+    .prepare(
+      `SELECT payload_json -> '$.${KNOWN_REFUSAL_KEY}' AS leaf,
+              json_type(payload_json, '$.${KNOWN_REFUSAL_KEY}') AS leaf_type
+         FROM review_attempt_handoffs WHERE attempt_id = ?`,
+    )
+    .bind(attemptId)
+    .first<{ leaf: string | null; leaf_type: string | null }>();
+  if (row === null || row.leaf === null || row.leaf_type !== "object") return null;
+  return toKnownInputRefusal(parseStoredJson(row.leaf));
+}
+
+/**
+ * The refusal read through a Check attempt id: the pair the Check froze at
+ * creation resolves exactly one launch, and the launch names the attempt whose
+ * handoff carries the fact — the same association rule as the known stop. A
+ * missing hop, a rival launch or a non-object leaf answers `null`, so nothing is
+ * inferred from a head or from "the latest attempt".
+ */
+export async function readInputRefusalForCheck(
+  db: D1Like,
+  checkAttemptId: string,
+): Promise<KnownInputRefusal | null> {
+  const row = await db
+    .prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM review_launches l
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS launches,
+         (SELECT h.payload_json -> '$.${KNOWN_REFUSAL_KEY}'
+            FROM review_launches l
+            JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS leaf,
+         (SELECT json_type(h.payload_json, '$.${KNOWN_REFUSAL_KEY}')
+            FROM review_launches l
+            JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS leaf_type
+         FROM review_checks c
+        WHERE c.id = ?`,
+    )
+    .bind(checkAttemptId)
+    .first<{ launches: number; leaf: string | null; leaf_type: string | null }>();
+  if (row === null || (row.launches ?? 0) !== 1 || row.leaf_type !== "object" || row.leaf === null) return null;
+  return toKnownInputRefusal(parseStoredJson(row.leaf));
+}
+
+/**
  * The review attempt a Check row belongs to: `review_checks.id` → its frozen
  * `(attempt_key, generation)` → `review_launches.attempt_id`. The Check row id
  * is never an attempt id; only exactly one matching launch identifies it, so

@@ -3010,6 +3010,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
             // send carried: dropping it would freeze `unknown-failure` over a
             // refusal the settlement already classified.
             outcome,
+            ...(inheritedHeadSha === undefined ? {} : { inheritedHeadSha }),
             ...(outcome === "budget-exhausted" && budgetExhaustion !== undefined ? { budgetExhaustion } : {}),
             ...(failureDetail === undefined ? {} : { failureDetail }),
           });
@@ -3036,6 +3037,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
       await record("hook-failed");
       const release = abandonCheck(handle, `terminalize hook threw: ${detail}`, {
         outcome,
+        ...(inheritedHeadSha === undefined ? {} : { inheritedHeadSha }),
         ...(outcome === "budget-exhausted" && budgetExhaustion !== undefined ? { budgetExhaustion } : {}),
         ...(failureDetail === undefined ? {} : { failureDetail }),
       });
