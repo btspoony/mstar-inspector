@@ -1251,3 +1251,165 @@ describe("create (claim gate)", () => {
     expect(targetCount(db)).toBe(2);
   });
 });
+
+describe("create revives a removed target", () => {
+  const input = (botId: string, repoId: number, repoName = "widgets") => ({
+    workspaceId: WS,
+    botId,
+    repoId,
+    repoOwner: "acme",
+    repoName,
+    createdBy: "octocat",
+    mode: "self-hosted" as const,
+  });
+
+  const rawTarget = (db: TestD1, targetId: string) =>
+    db.raw
+      .query("SELECT created_at, created_by, deleted_at FROM review_targets WHERE id = ?")
+      .get(targetId) as { created_at: string; created_by: string; deleted_at: string | null };
+
+  test("a re-added repository revives its removed row: same id and history, refreshed names, kept policy", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-revive");
+    const removedId = seedTarget(db, {
+      id: "t-revive",
+      botId: "bot-revive",
+      repoId: 9800,
+      repoOwner: "acme",
+      repoName: "widgets",
+      follow: 0,
+      reviewEnabled: 0,
+      triggerMode: "manual",
+      level: "deep",
+      minScore: 42,
+      verdicts: '["ship it","blocked"]',
+      deleted: true,
+    });
+    // The row's own creation record is what a re-add must not rewrite: reviews,
+    // pull requests and findings all hang off this id.
+    db.raw
+      .prepare("UPDATE review_targets SET created_at = '2026-01-01 00:00:00', created_by = 'original' WHERE id = ?")
+      .run(removedId);
+    const store = createTargetsStore(db);
+
+    const result = await store.create(input("bot-revive", 9800, "renamed"));
+    expect(result.outcome).toBe("created");
+    if (result.outcome !== "created") throw new Error("unreachable");
+    expect(result.target.id).toBe(removedId);
+    expect(result.target).toMatchObject({
+      repo_id: 9800,
+      repo_owner: "acme",
+      repo_name: "renamed",
+      name: "renamed",
+      deleted_at: null,
+      follow_workspace_defaults: 0,
+      review_enabled: 0,
+      review_trigger_mode: "manual",
+      review_level: "deep",
+      check_min_score: 42,
+      check_pass_verdicts: '["ship it","blocked"]',
+    });
+    expect(rawTarget(db, removedId)).toEqual({
+      created_at: "2026-01-01 00:00:00",
+      created_by: "original",
+      deleted_at: null,
+    });
+    expect(targetCount(db)).toBe(1);
+  });
+
+  test("the newest removed row for the repository is the one revived", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-newest");
+    const older = seedTarget(db, {
+      id: "t-removed-older",
+      botId: "bot-newest",
+      repoId: 9810,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+    const newer = seedTarget(db, {
+      id: "t-removed-newer",
+      botId: "bot-newest",
+      repoId: 9810,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+    db.raw.prepare("UPDATE review_targets SET deleted_at = '2026-01-01 00:00:00' WHERE id = ?").run(older);
+    db.raw.prepare("UPDATE review_targets SET deleted_at = '2026-02-01 00:00:00' WHERE id = ?").run(newer);
+
+    const result = await createTargetsStore(db).create(input("bot-newest", 9810));
+    if (result.outcome !== "created") throw new Error("unreachable");
+    expect(result.target.id).toBe(newer);
+    expect(targetRow(db, older).deleted_at).toBe("2026-01-01 00:00:00");
+    expect(targetRow(db, newer).deleted_at).toBeNull();
+  });
+
+  test("a sibling workspace's live row still refuses: the removed row stays removed", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-competing");
+    const removedId = seedTarget(db, {
+      id: "t-competed",
+      botId: "bot-competing",
+      repoId: 9820,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+    // The same App already reviews this repository for another workspace: one
+    // live target per (App, repository) is global, so revival is refused exactly
+    // like the insert path.
+    seedTarget(db, {
+      id: "t-holder",
+      botId: "bot-competing",
+      workspaceId: OTHER_WS,
+      repoId: 9820,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+
+    expect(await createTargetsStore(db).create(input("bot-competing", 9820))).toEqual({ outcome: "duplicate" });
+    expect(targetRow(db, removedId).deleted_at).not.toBeNull();
+    expect(db.raw.query("SELECT id FROM review_targets WHERE deleted_at IS NULL").all()).toEqual([
+      { id: "t-holder" },
+    ]);
+  });
+
+  test("revival re-checks the claim gate: a vanished claim leaves the row removed", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    // The App belongs to another workspace, so only a claim admits creation.
+    seedBot(db, "bot-revive-claim", OTHER_WS);
+    const removedId = seedTarget(db, {
+      id: "t-revive-claim",
+      botId: "bot-revive-claim",
+      repoId: 9830,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('bot-revive-claim', 77, 9830, ?, 'acme', 'widgets', ?, datetime('now'))`,
+      )
+      .run(WS, seedUserRow(db, "octocat"));
+    db.raw.prepare("DELETE FROM installation_repo_claims").run();
+
+    expect(await createTargetsStore(db).create(input("bot-revive-claim", 9830))).toEqual({
+      outcome: "repo_unclaimed",
+    });
+    expect(targetRow(db, removedId).deleted_at).not.toBeNull();
+  });
+
+  /** The `claimed_by` FK needs a users row. */
+  function seedUserRow(db: TestD1, login: string): string {
+    db.raw
+      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES (?, ?, 'member', datetime('now'))")
+      .run(login, login);
+    return login;
+  }
+});

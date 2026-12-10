@@ -241,32 +241,46 @@ export function repoAdmissionSql(app: string, repo: string, inst: string, ws: st
            WHERE aw.app_id = ${app} AND aw.workspace_id = ${ws})))`;
 }
 
-const DUPLICATE_REPO = `t.app_id = ?3 AND t.deleted_at IS NULL
-   AND (t.repo_id = ?4
-        OR (t.repo_id IS NULL AND t.repo_owner = ?5 COLLATE NOCASE
-            AND t.repo_name = ?6 COLLATE NOCASE))`;
+/**
+ * The duplicate rule, in the placeholders the caller binds: the same App holds
+ * a LIVE row for this repository, by id or by the pre-migration owner/name
+ * identity. One text for the INSERT, the revival UPDATE and the classifier, so
+ * "already admitted" has one spelling.
+ */
+function duplicateRepoSql(app: string, repo: string, owner: string, name: string): string {
+  return `t.app_id = ${app} AND t.deleted_at IS NULL
+   AND (t.repo_id = ${repo}
+        OR (t.repo_id IS NULL AND t.repo_owner = ${owner} COLLATE NOCASE
+            AND t.repo_name = ${name} COLLATE NOCASE))`;
+}
+
+const DUPLICATE_REPO = duplicateRepoSql("?3", "?4", "?5", "?6");
 
 /**
- * The plan/platform rule stated INSIDE the insert: a workspace may add a
- * repository either on a paid plan (`?8 = 1` is self-hosted, unlimited by
- * definition) or through the platform App while that App is still visible to
- * this workspace (`?2`). The route's pre-check cannot hold this across the
- * GitHub installation walk, so a downgrade or a lost installation mid-walk must
- * find the gate already false here. `?3` is the requested App.
+ * The plan/platform rule stated INSIDE the write: a workspace may add a
+ * repository either on a paid plan (self-hosted is unlimited by definition) or
+ * through the platform App while that App is still visible to this workspace.
+ * The route's pre-check cannot hold this across the GitHub installation walk,
+ * so a downgrade or a lost installation mid-walk must find the gate already
+ * false at the write itself.
  */
-const TARGET_PLAN_OR_PLATFORM_GATE = `(?8 = 1
+function targetPlanOrPlatformGate(workspace: string, app: string, selfHosted: string): string {
+  return `(${selfHosted} = 1
      OR EXISTS (SELECT 1 FROM workspace_subscriptions s
-                 WHERE s.workspace_id = ?2 AND s.status = 'active' AND s.plan_id <> 'free')
+                 WHERE s.workspace_id = ${workspace} AND s.status = 'active' AND s.plan_id <> 'free')
      OR EXISTS (SELECT 1 FROM review_runtime_settings rs
                   JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                   JOIN github_apps pa ON pa.id = ow.default_app_id
                  WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
-                   AND pa.id = ?3 AND pa.deleted_at IS NULL
+                   AND pa.id = ${app} AND pa.deleted_at IS NULL
                    AND pa.scope = 'shared' AND pa.status = 'active'
                    AND (EXISTS (SELECT 1 FROM app_workspaces aw
-                                 WHERE aw.app_id = pa.id AND aw.workspace_id = ?2)
+                                 WHERE aw.app_id = pa.id AND aw.workspace_id = ${workspace})
                      OR EXISTS (SELECT 1 FROM app_installations ai
-                                 WHERE ai.github_app_id = pa.id AND ai.workspace_id = ?2))))`;
+                                 WHERE ai.github_app_id = pa.id AND ai.workspace_id = ${workspace}))))`;
+}
+
+const TARGET_PLAN_OR_PLATFORM_GATE = targetPlanOrPlatformGate("?2", "?3", "?8");
 
 /**
  * The repo-claim rule stated INSIDE the insert (`?2` workspace, `?3` App,
@@ -309,6 +323,92 @@ const CREATE_TARGET_SQL = `
    WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})
      AND ${TARGET_PLAN_OR_PLATFORM_GATE}
      AND ${TARGET_CLAIM_GATE}`;
+
+/**
+ * The revival half of creation: the newest row this workspace removed for the
+ * same repository becomes live again, so its reviews, pull requests, findings
+ * and failures keep their `target_id` — removal is a detach, not a delete.
+ * Names and the write stamp refresh; the policy columns
+ * (`follow_workspace_defaults`, the review gates) and `created_at`/`created_by`
+ * stay, because they are the record a re-add must not rewrite. The duplicate,
+ * plan and claim gates are the INSERT's, restated inside the UPDATE (transition
+ * numbering `?1` workspace, `?2` App, `?3` repo, `?4` owner, `?5` name, `?6`
+ * installation).
+ *
+ * Self-hosted is a literal here: the plan gate's other operand is a bound
+ * integer in the INSERT, and this statement carries only the values revival
+ * needs.
+ */
+function createTargetReviveSql(selfHosted: boolean): string {
+  return `
+  UPDATE review_targets
+     SET name = ?5, repo_owner = ?4, repo_name = ?5,
+         deleted_at = NULL, updated_at = datetime('now')
+   WHERE id = (SELECT rt.id FROM review_targets rt
+                WHERE rt.workspace_id = ?1 AND rt.app_id = ?2 AND rt.repo_id = ?3
+                  AND rt.deleted_at IS NOT NULL
+                ORDER BY rt.deleted_at DESC, rt.id DESC
+                LIMIT 1)
+     AND NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${duplicateRepoSql("?2", "?3", "?4", "?5")})
+     AND ${targetPlanOrPlatformGate("?1", "?2", selfHosted ? "1" : "0")}
+     AND ${targetClaimGate("?1", "?2", "?3", "?6")}`;
+}
+
+/**
+ * The write pair every target creation runs, exported so `create` and the
+ * authorization callback's claim-plus-create batch share ONE path. Revival runs
+ * FIRST and the INSERT second: after a revival the INSERT's duplicate gate sees
+ * that live row and writes nothing, so the pair needs no `changes()` coupling
+ * and a caller may put its own statements (the repo claim) before it.
+ */
+export function createTargetStatements<S extends TargetsStoreStatement>(
+  db: { prepare(query: string): { bind(...values: unknown[]): S } },
+  input: CreateTargetInput,
+): { write: [S, S]; classify: S } {
+  const repoOwner = input.repoOwner.trim();
+  const repoName = input.repoName.trim();
+  if (!Number.isInteger(input.repoId) || input.repoId <= 0) {
+    throw new Error(
+      `targets-store: create needs a positive integer repo id (got ${JSON.stringify(input.repoId)}) — zero rows written`,
+    );
+  }
+  if (repoOwner === "" || repoName === "") {
+    throw new Error("targets-store: create needs a repository owner and name — zero rows written");
+  }
+  const selfHosted = input.mode === "self-hosted";
+  const installationId = input.installationId ?? null;
+  return {
+    write: [
+      db
+        .prepare(createTargetReviveSql(selfHosted))
+        .bind(input.workspaceId, input.botId, input.repoId, repoOwner, repoName, installationId),
+      db
+        .prepare(CREATE_TARGET_SQL)
+        .bind(
+          crypto.randomUUID(),
+          input.workspaceId,
+          input.botId,
+          input.repoId,
+          repoOwner,
+          repoName,
+          input.createdBy,
+          selfHosted ? 1 : 0,
+          installationId,
+        ),
+    ],
+    classify: db
+      .prepare(CREATE_TARGET_CLASSIFY_SQL)
+      .bind(
+        input.workspaceId,
+        selfHosted ? 1 : 0,
+        input.botId,
+        input.repoId,
+        repoOwner,
+        repoName,
+        installationId,
+      ),
+  };
+}
 
 /**
  * Classifies a zero-change insert in the same batch: an already-existing row is
@@ -632,55 +732,27 @@ export async function readEffectiveTargetSettings(
 export function createTargetsStore(db: TargetsStoreBatchD1) {
   return {
     async create(input: CreateTargetInput): Promise<CreateTargetOutcome> {
-      const repoOwner = input.repoOwner.trim();
-      const repoName = input.repoName.trim();
-      if (!Number.isInteger(input.repoId) || input.repoId <= 0) {
-        throw new Error(
-          `targets-store: create needs a positive integer repo id (got ${JSON.stringify(input.repoId)}) — zero rows written`,
-        );
-      }
-      if (repoOwner === "" || repoName === "") {
-        throw new Error("targets-store: create needs a repository owner and name — zero rows written");
-      }
-      const id = crypto.randomUUID();
-      // The gate and its classifier run in ONE batch with the insert, so a plan
+      const { write, classify } = createTargetStatements(db, input);
+      // Revival, the insert and the classifier run in ONE batch, so a plan
       // change during the caller's GitHub walk cannot slip between a check and
       // the write.
-      const [write, classify] = await db.batch([
-        db
-          .prepare(CREATE_TARGET_SQL)
-          .bind(
-            id,
-            input.workspaceId,
-            input.botId,
-            input.repoId,
-            repoOwner,
-            repoName,
-            input.createdBy,
-            input.mode === "self-hosted" ? 1 : 0,
-            input.installationId ?? null,
-          ),
-        db
-          .prepare(CREATE_TARGET_CLASSIFY_SQL)
-          .bind(
-            input.workspaceId,
-            input.mode === "self-hosted" ? 1 : 0,
-            input.botId,
-            input.repoId,
-            repoOwner,
-            repoName,
-            input.installationId ?? null,
-          ),
-      ]);
-      if ((write?.meta.changes ?? 0) > 0) {
+      const results = await db.batch([...write, classify]);
+      const written = write.reduce(
+        (total, _statement, index) => total + (results[index]?.meta.changes ?? 0),
+        0,
+      );
+      if (written > 0) {
         const row = await db
-          .prepare(`SELECT * FROM review_targets WHERE id = ? AND deleted_at IS NULL`)
-          .bind(id)
+          .prepare(
+            `SELECT * FROM review_targets
+              WHERE workspace_id = ? AND app_id = ? AND repo_id = ? AND deleted_at IS NULL`,
+          )
+          .bind(input.workspaceId, input.botId, input.repoId)
           .first<ReviewTargetRow>();
-        if (!row) throw new Error("targets-store: create target row vanished on read-back");
+        if (!row) throw new Error("targets-store: create wrote no live target row on read-back");
         return { outcome: "created", target: row };
       }
-      const facts = classify?.results?.[0] as
+      const facts = results[write.length]?.results?.[0] as
         | {
             plan_open: number;
             platform_exists: number;

@@ -3827,3 +3827,227 @@ describe("the Apps list visible set (Task 4)", () => {
     expect(rows.map((row) => row.id)).not.toContain("app-other");
   });
 });
+
+describe("installation facts (attach, read, sweep)", () => {
+  const OWNER = "ws-owner";
+  const CONSUMER = "ws-consumer";
+  const STAMP = "2026-05-01T00:00:00.000Z";
+
+  /**
+   * An App of OWNER with the owner's state and chain `createApp` writes, plus
+   * one live installation. `shared` is how CONSUMER may reach it; `owned` is
+   * how it may not.
+   */
+  function factWorld(scope: "owned" | "shared" = "shared"): TestD1 {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OWNER);
+    seedWorkspace(db, CONSUMER);
+    seedScopedBot(db, "app-facts", { workspaceId: OWNER, scope });
+    db.raw.run(
+      `INSERT INTO app_installations (github_app_id, workspace_id, created_at)
+         VALUES ('app-facts', '${OWNER}', '2026-01-01T00:00:00.000Z');
+       INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
+         VALUES ('app-facts', '${OWNER}', 1, 'app-facts');`,
+    );
+    seedInstallation(db, "app-facts", 7301);
+    return db;
+  }
+
+  const facts = (db: TestD1): unknown =>
+    db.raw
+      .query("SELECT app_id, installation_id, workspace_id, installed_at FROM workspace_installations ORDER BY 3, 2")
+      .all();
+
+  const states = (db: TestD1, workspaceId: string): unknown =>
+    db.raw
+      .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = 'app-facts' AND workspace_id = ?")
+      .all(workspaceId);
+
+  const chain = (db: TestD1, workspaceId: string): unknown =>
+    db.raw
+      .query("SELECT position, bot_id FROM app_install_bots WHERE github_app_id = 'app-facts' AND workspace_id = ?")
+      .all(workspaceId);
+
+  const counts = (db: TestD1): unknown => ({
+    claims: (db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims").get() as { n: number }).n,
+    targets: (db.raw.query("SELECT COUNT(*) AS n FROM review_targets").get() as { n: number }).n,
+  });
+
+  test("attach writes the fact, the state and the chain — never a claim or a target", async () => {
+    const db = factWorld();
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    const store = createReviewBotsStore(db);
+
+    expect(
+      await store.attachInstallations({
+        appId: "app-facts",
+        installationIds: [7301],
+        workspaceId: CONSUMER,
+        actorUserId: actor,
+        stamp: STAMP,
+      }),
+    ).toEqual({ attached: [7301], refused: null });
+    expect(facts(db)).toEqual([
+      { app_id: "app-facts", installation_id: 7301, workspace_id: CONSUMER, installed_at: STAMP },
+    ]);
+    expect(states(db, CONSUMER)).toEqual([{ present: 1 }]);
+    expect(chain(db, CONSUMER)).toEqual([{ position: 1, bot_id: "app-facts" }]);
+    expect(counts(db)).toEqual({ claims: 0, targets: 0 });
+
+    // A replay is a fixed point: one fact, one state, one chain.
+    expect(
+      await store.attachInstallations({
+        appId: "app-facts",
+        installationIds: [7301],
+        workspaceId: CONSUMER,
+        actorUserId: actor,
+        stamp: STAMP,
+      }),
+    ).toEqual({ attached: [7301], refused: null });
+    expect(facts(db)).toHaveLength(1);
+    expect(states(db, CONSUMER)).toHaveLength(1);
+    expect(chain(db, CONSUMER)).toHaveLength(1);
+  });
+
+  const attachRefused = (
+    db: TestD1,
+    actor: string,
+  ): Promise<{ attached: number[]; refused: string | null }> =>
+    createReviewBotsStore(db).attachInstallations({
+      appId: "app-facts",
+      installationIds: [7301],
+      workspaceId: CONSUMER,
+      actorUserId: actor,
+      stamp: STAMP,
+    });
+
+  const expectNothingWritten = (db: TestD1): void => {
+    expect(facts(db)).toEqual([]);
+    expect(states(db, CONSUMER)).toEqual([]);
+    expect(chain(db, CONSUMER)).toEqual([]);
+    expect(counts(db)).toEqual({ claims: 0, targets: 0 });
+  };
+
+  test("a member cannot attach: not_manager, zero rows", async () => {
+    const db = factWorld();
+    expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-member", "member"))).toEqual({
+      attached: [],
+      refused: "not_manager",
+    });
+    expectNothingWritten(db);
+  });
+
+  test("an App the workspace cannot reach: app_unavailable, zero rows", async () => {
+    const db = factWorld("owned");
+    expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner"))).toEqual({
+      attached: [],
+      refused: "app_unavailable",
+    });
+    expectNothingWritten(db);
+  });
+
+  test("an installation legacy-bound to another live workspace: legacy_bound, zero rows", async () => {
+    const db = factWorld();
+    db.raw.run("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = 'app-facts'", [OWNER]);
+    expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner"))).toEqual({
+      attached: [],
+      refused: "legacy_bound",
+    });
+    expectNothingWritten(db);
+  });
+
+  test("a binding to the attaching workspace is not a competing binding", async () => {
+    const db = factWorld();
+    db.raw.run("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = 'app-facts'", [CONSUMER]);
+    expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner"))).toEqual({
+      attached: [7301],
+      refused: null,
+    });
+    expect(facts(db)).toHaveLength(1);
+  });
+
+  test("a removal tombstone: removed, zero rows", async () => {
+    const db = factWorld();
+    await createReviewBotsStore(db).markInstallationRemoved("app-facts", 7301);
+    expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner"))).toEqual({
+      attached: [],
+      refused: "removed",
+    });
+    expect(facts(db)).toEqual([]);
+  });
+
+  test("a state kept alive only by its installation fact survives a reconcile", async () => {
+    const db = factWorld();
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    const store = createReviewBotsStore(db);
+    await store.attachInstallations({
+      appId: "app-facts",
+      installationIds: [7301],
+      workspaceId: CONSUMER,
+      actorUserId: actor,
+      stamp: STAMP,
+    });
+
+    // No ownership, no binding, no claim — only the attachment. The sweep must
+    // keep the consumer's state and chain, or attaching would lose the App.
+    await store.reconcileInstallations("app-facts", [7301], STAMP);
+
+    expect(states(db, CONSUMER)).toEqual([{ present: 1 }]);
+    expect(chain(db, CONSUMER)).toEqual([{ position: 1, bot_id: "app-facts" }]);
+
+    // The installation is gone: the attachment no longer vouches for anything.
+    await store.markInstallationRemoved("app-facts", 7301);
+    expect(states(db, CONSUMER)).toEqual([]);
+    expect(chain(db, CONSUMER)).toEqual([]);
+  });
+
+  test("the installation reads answer accounts and drop known-removed ids", async () => {
+    const db = factWorld();
+    seedInstallation(db, "app-facts", 7302);
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    const store = createReviewBotsStore(db);
+    await store.attachInstallations({
+      appId: "app-facts",
+      installationIds: [7301, 7302],
+      workspaceId: CONSUMER,
+      actorUserId: actor,
+      stamp: STAMP,
+    });
+    db.raw.run(
+      "UPDATE github_app_installations SET removed_at = datetime('now') WHERE app_id = 'app-facts' AND installation_id = 7302",
+    );
+
+    expect((await store.listWorkspaceInstallations("app-facts", CONSUMER)).map((row) => row.installation_id)).toEqual([
+      7301, 7302,
+    ]);
+    expect(await store.listWorkspaceInstallationIds("app-facts", CONSUMER)).toEqual([7301]);
+    expect(await store.listWorkspaceInstallationIds("app-facts", OWNER)).toEqual([]);
+  });
+
+  test("taken repositories are every other workspace's claim or live target", async () => {
+    const db = factWorld();
+    const ownerActor = seedWorkspaceMember(db, OWNER, "owner-manager", "owner");
+    const consumerActor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('app-facts', 7301, 9101, ?, 'acme', 'claimed', ?, datetime('now'))`,
+      )
+      .run(OWNER, ownerActor);
+    seedTarget(db, "app-facts", { workspaceId: OWNER, repoId: 9102, repoOwner: "acme", repoName: "targeted" });
+    // This workspace's own rows are not taken — they are its own.
+    seedTarget(db, "app-facts", { workspaceId: CONSUMER, repoId: 9103, repoOwner: "acme", repoName: "mine" });
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('app-facts', 7301, 9104, ?, 'acme', 'mine-claim', ?, datetime('now'))`,
+      )
+      .run(CONSUMER, consumerActor);
+
+    expect([...(await createReviewBotsStore(db).listTakenRepoIds("app-facts", CONSUMER))].sort()).toEqual([
+      9101, 9102,
+    ]);
+  });
+});
