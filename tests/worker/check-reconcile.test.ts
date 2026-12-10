@@ -54,7 +54,7 @@ import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import worker from "../../src/worker/index";
 import { sha256Hex } from "../../src/pipeline/review-threads";
 import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
-import { recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
+import { recordInputRefusal, recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
@@ -7868,5 +7868,98 @@ describe("the frozen input-refused category survives recovery", () => {
     expect(row.terminal_failure_status).toBe("input-refused");
     expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["input-refused"]);
     expect(row.observed).toBe("failure");
+  });
+});
+
+describe("a dead instance's input refusal is concluded from its own durable fact", () => {
+  const REFUSAL = {
+    code: "review.input.oversized" as const,
+    headSha: SHA,
+    bytes: 2_048,
+    limit: 1_024,
+    sections: ["diffText"],
+  };
+
+  test("a live consumer lease is never stolen; recovery delivers input-refused on the SAME Check", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db, { nowMs: T0, holder: "consumer:x", executionDeadlineMs: T0 + 900_000 });
+    const attemptId = attempt.identity.attemptId;
+    // The pair a live prepare freezes, and the attempt's own handoff carrier.
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attemptId, T0, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-refusal', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attemptId, T0, T0);
+    expect(await recordInputRefusal(db, { attemptId, refusal: REFUSAL, nowMs: T0 })).toBe(true);
+
+    // Pass 1, while the consumer's lease is still live: nothing is sent and the
+    // row keeps its holder and its open intent.
+    const fetchStub = stubFetch();
+    try {
+      await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async () => ({ kind: "unavailable", reason: "network" }),
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    const live = await rawRow(db, attemptId);
+    expect(live.holder).toBe("consumer:x");
+    expect(live.desired).toBe("in_progress");
+    expect(live.terminal_failure_status).toBeNull();
+
+    // Pass 2, after the frozen deadline: the same Check is concluded from the
+    // typed fact alone — no publication, no stop fact, no second Check row.
+    let delivered: { status?: string | null; summary: string } | null = null;
+    const secondStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0 + 900_001,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async (identity) => ({
+            kind: "ready",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          fetch: async (identity) => ({
+            kind: "found",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          complete: async (identity, _id, conclusion) => {
+            delivered = { status: conclusion.failureStatus, summary: conclusion.summary };
+            return {
+              kind: "completed",
+              remote: remoteFor(identity, { conclusion: "failure", summary: conclusion.summary }),
+            };
+          },
+        }),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      secondStub.restore();
+    }
+
+    const seen = delivered as { status?: string | null; summary: string } | null;
+    expect(seen).toEqual({
+      status: "input-refused",
+      summary: TERMINAL_FAILURE_TEXT["input-refused"],
+    });
+    const done = await rawRow(db, attemptId);
+    expect(done.desired).toBe("failure");
+    expect(done.terminal_failure_status).toBe("input-refused");
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_checks").get()).toEqual({ n: 1 });
   });
 });

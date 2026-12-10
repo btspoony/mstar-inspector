@@ -60,7 +60,11 @@ import {
   readAttemptEventClock,
   releaseAttemptEventClock,
 } from "../pipeline/sandbox-observer";
-import { appendAttemptEvents, appendSettlementFinished, readAttemptEvents } from "../store/attempt-log-store";
+import {
+  appendAttemptEvents,
+  appendRequiredClassifiedEvent,
+  appendSettlementFinished,
+} from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
 import {
   attemptPostRunnerReserveMs,
@@ -70,6 +74,8 @@ import {
 } from "../review-budget";
 import {
   acquireAdoptionFence,
+  readInputRefusal,
+  recordInputRefusal,
   beginAttemptSettlement,
   deliveryKeyOf,
   releaseAdoptionFence,
@@ -1088,61 +1094,59 @@ async function ensureHandoffRow(deps: ProcessDeps, ref: AttemptRef): Promise<voi
 const INPUT_OVERFLOW_CLASS = "adoption_input_overflow";
 
 /**
- * The ONE measurement an input refusal owes: fixed integers and the heaviest
- * field NAMES, written before the terminal record settles the attempt.
+ * The refusal's durable facts, written BEFORE the terminal record settles the
+ * attempt. Two carriers, on purpose:
  *
- * Returns whether the fact is durably present. `appendAttemptEvents` answers 0
- * — without throwing — for a refused build, a spent budget, a timeout and a
- * store fault, so a caller must read the answer: settling without the row would
- * lose the only evidence of the size. Idempotent per attempt + class, so a
- * retry after a lost reply (the row landed, the call answered nothing) never
- * writes a second measurement.
- *
- * The read-then-insert window cannot duplicate the row: one Workflow instance
- * owns one attempt, its step callbacks run one at a time, and this write is the
- * single awaited call between the read and the typed refusal — so no second
- * writer for the same attempt + class can interleave. A new attempt is a new
- * attempt id, which is a different measurement by definition.
+ * 1. the attempt's own handoff row (`knownInputRefusal`) is AUTHORITATIVE: a
+ *    host that dies before settlement, or whose Check lease is still live, leaves
+ *    the scheduled lane a typed fact it can map to `input-refused` through the
+ *    Check's frozen identity. A failed write is transient — the step retries
+ *    rather than settling with its only measurement lost;
+ * 2. the classified catalog event is the operator diagnostic. It is best-effort:
+ *    the ordinary event budget may already be spent, and the dedicated insert is
+ *    atomically once-per-attempt (partial unique index), so a lost reply or an
+ *    overlapping retry can never double it.
  */
 async function recordInputOverflow(
   deps: ProcessDeps,
   ref: AttemptRef,
+  prepared: PreparedAttempt,
   overflow: { bytes: number; limit: number; sections: readonly string[] },
-): Promise<boolean> {
-  let present: boolean;
-  try {
-    const events = await readAttemptEvents(deps.env.DB, ref.attemptId);
-    present = events.some(
-      (event) => event.event === "workflow_review_classified" && event.data.class === INPUT_OVERFLOW_CLASS,
-    );
-  } catch {
-    // An unreadable log cannot prove the fact is there, so it is not assumed.
-    return false;
+): Promise<void> {
+  const refusal = {
+    code: "review.input.oversized" as const,
+    headSha: prepared.headSha,
+    bytes: overflow.bytes,
+    limit: overflow.limit,
+    sections: [...overflow.sections],
+  };
+  const recorded = await recordInputRefusal(deps.env.DB, {
+    attemptId: ref.attemptId,
+    refusal,
+    nowMs: Date.now(),
+  }).catch(() => false);
+  // `false` also means "already recorded": only an absent fact after the write
+  // is a failure the retry must answer, and the answer is this module's fixed
+  // sentence rather than whatever the store reported.
+  if (!recorded && (await readInputRefusal(deps.env.DB, ref.attemptId).catch(() => null)) === null) {
+    throw new Error("the adoption input refusal could not be recorded — retrying the prepare step");
   }
-  if (present) return true;
-  const landed = await appendAttemptEvents(
-    deps.env.DB,
-    [
-      {
-        source: "workflow",
-        event: "workflow_review_classified",
-        attempt_id: ref.attemptId,
-        delivery_key: deliveryKeyOf(ref.payload),
-        workflow_instance: ref.attemptId,
-        phase: "prepare",
-        outcome: "refused",
-        error_code: "review.input.oversized",
-        data: {
-          class: INPUT_OVERFLOW_CLASS,
-          max_bytes: overflow.limit,
-          required_bytes: overflow.bytes,
-          overflow_sections: [...overflow.sections],
-        },
-      },
-    ],
-    { require: "workflow_review_classified" },
-  );
-  return landed > 0;
+  await appendRequiredClassifiedEvent(deps.env.DB, {
+    source: "workflow",
+    event: "workflow_review_classified",
+    attempt_id: ref.attemptId,
+    delivery_key: deliveryKeyOf(ref.payload),
+    workflow_instance: ref.attemptId,
+    phase: "prepare",
+    outcome: "refused",
+    error_code: "review.input.oversized",
+    data: {
+      class: INPUT_OVERFLOW_CLASS,
+      max_bytes: overflow.limit,
+      required_bytes: overflow.bytes,
+      overflow_sections: [...overflow.sections],
+    },
+  });
 }
 
 async function persistAdoptionInput(
@@ -1159,11 +1163,7 @@ async function persistAdoptionInput(
     throw new Error("the adoption input did not serialize — refusing the paid step");
   }
   if (inspection.kind === "overflow") {
-    if (!(await recordInputOverflow(deps, ref, inspection))) {
-      // A transient fault, deliberately NOT the typed refusal: the step retries
-      // and re-measures rather than settling with its evidence lost.
-      throw new Error("the adoption input refusal's diagnostic could not be stored — retrying the prepare step");
-    }
+    await recordInputOverflow(deps, ref, prepared, inspection);
     throw new WorkflowInputOverflowError(
       inspection.bytes,
       inspection.limit,

@@ -56,8 +56,10 @@ import type {
   PublishedReview,
 } from "../store/review-checks";
 import {
+  readInputRefusalForCheck,
   readReviewAttemptIdForCheck,
   readStopEvidenceForCheck,
+  type KnownInputRefusal,
   type KnownStop,
   type StopEvidenceSnapshot,
 } from "../store/review-route-store";
@@ -1420,6 +1422,10 @@ async function reconcileCheckAttempt(
   let stopSnapshot: StopEvidenceSnapshot | null = null;
   let conclusion: CheckConclusion;
   if (stopDerived) {
+    // A deterministic input refusal is decided before any paid step, so it has
+    // no publication and no budget stop. Its own durable fact, read through the
+    // Check's frozen pair, is the classification: without it, a host that died
+    // before settling would leave the refusal as a generic unconfirmed failure.
     const evidence = await readStopEvidence(db, attemptId, log, {
       desired: owned.desired,
       observed: null,
@@ -1440,7 +1446,30 @@ async function reconcileCheckAttempt(
       return;
     }
     stopSnapshot = evidence.snapshot;
-    conclusion = terminalConclusion(owned, proof, gate, review, executor, evidence.stop);
+    if (evidence.stop !== null) {
+      conclusion = terminalConclusion(owned, proof, gate, review, executor, evidence.stop);
+    } else {
+      // No paid stop exists, so the attempt may instead have refused the input
+      // before any paid step. Its own typed fact (read through the Check's
+      // frozen pair) then supplies the category; a fault on that read is
+      // unreadable evidence, never absence, and freezes nothing.
+      let refusal: KnownInputRefusal | null;
+      try {
+        refusal = await readInputRefusalForCheck(db, attemptId);
+      } catch (err) {
+        await releaseCheckClaim(db, attemptId, lease, now());
+        log.warn(
+          {
+            event: "ops_check_refusal_fact_unreadable",
+            detail: `attempt=${attemptId} ${err instanceof Error ? err.message : String(err)}`,
+          },
+          "the recorded input refusal could not be read — the open intent is left for a later pass",
+        );
+        return;
+      }
+      if (outOfOrdinaryTime(budget, now())) return;
+      conclusion = terminalConclusion(owned, proof, gate, review, executor, null, refusal);
+    }
   } else {
     conclusion = terminalConclusion(owned, proof, gate, review, executor, null);
   }
@@ -2143,9 +2172,13 @@ function terminalConclusion(
   review: PublishedReview | null,
   executor: CheckExecutor | null,
   stop: KnownStop | null,
+  refusal: KnownInputRefusal | null = null,
 ): CheckConclusion {
   if (proof !== null) return decideConclusion({ proof, outcome: "expired", gate, review, executor });
   if (owned.desired === "in_progress") {
+    if (refusal !== null) {
+      return decideConclusion({ proof: null, outcome: "input-refused", gate, review, executor });
+    }
     if (stop !== null) {
       // The stop fact outranks the deadline's unconfirmed default: the live and
       // recovery lanes map their category from this one typed record.

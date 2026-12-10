@@ -1013,15 +1013,26 @@ a DETERMINISTIC refusal: one classified `workflow_review_classified` fact names 
 limit and the heaviest retained field names, and the prepare step returns its terminal
 `review.input.oversized` record instead of throwing, so the platform never retries the attempt and
 nothing paid or published starts. The Check carries the distinct `input-refused` category and the
-approved sentence; no byte count or field name reaches it. The measurement is durable BEFORE the
-terminal record: an event store that refuses the write makes the prepare step retry rather than settle
-with its only size evidence lost, and the classified fact is idempotent per attempt + class so a lost
-reply never doubles it. A replayed instance that no longer holds the in-memory settlement re-adopts the
-attempt's FROZEN Check identity (never a head-derived guess), so the same terminal record still
-concludes the exact Check; and a Check send that cannot run — its budget spent, or its hook faulted
-before the intent froze — freezes the SAME outcome-derived category, so recovery re-sends
-`input-refused` instead of a generic fault. A value that cannot be serialized stays an ordinary
-retryable failure. A persisted result whose instance died is then collected and published
+approved sentence; no byte count or field name reaches it.
+
+The refusal's measurement is durable BEFORE the terminal record, on two carriers. Its AUTHORITATIVE
+copy is a typed fact on the attempt's own handoff row (`knownInputRefusal`: code, resolved head, bytes,
+limit, section names), written once and re-read by any host; a refused write is transient, so the
+prepare step retries instead of settling with its only size evidence lost. The classified
+`workflow_review_classified` event is the operator diagnostic and is atomically once per attempt and
+class (a partial UNIQUE index plus `ON CONFLICT DO NOTHING`), so a lost reply or an overlapping retry
+cannot double it; it bypasses the ordinary event budget because the budget may already be spent when a
+deterministic refusal is decided, while remaining bounded to that one row.
+
+That fact is what closes the dead-instance case. A resumed instance re-adopts the attempt's FROZEN
+Check identity when the lease is free (never a head-derived guess), so its terminal record concludes
+the exact Check. When the original instance still holds a LIVE consumer lease, the resumed host steals
+nothing: recovery later reads the refusal through the Check's frozen `(attempt_key, generation)` pair
+(the same association rule as a known stop) and concludes that SAME Check with `input-refused`, never a
+second Check and never a generic unconfirmed failure. A Check send that cannot run — its budget spent,
+or its hook faulted before the intent froze — freezes the SAME outcome-derived category and keeps the
+send's inherited-head evidence, so an inherited verdict is never downgraded to a generic fault. A value
+that cannot be serialized stays an ordinary retryable failure. A persisted result whose instance died is then collected and published
 by the scheduled route host: same journal resolution, same `collect`/`publish`, no prepare and no paid
 call. A definitive pre-send rejection remains that publication's conclusion; a transient fault only
 re-arms the lane. Rows written before this column existed keep the old behavior and cannot be

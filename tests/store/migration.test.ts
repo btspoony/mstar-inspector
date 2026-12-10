@@ -3803,6 +3803,33 @@ describe("migrations/0160_review_check_input_refused.sql", () => {
     ).toThrow(/UNIQUE constraint failed/);
   });
 
+  test("applies through the production transactional path, not only the script runner", () => {
+    const db = preMigration();
+    const appId = insertApp(db);
+    insertCheck(db, appId, "check-tx", "cap-stop");
+    const before = snapshot(db);
+
+    // `applyMigration` is what production and every migrated fixture use.
+    applyMigration(db.raw, [MIGRATION]);
+
+    const after = snapshot(db);
+    expect(after.columns).toEqual(before.columns);
+    expect(after.foreignKeys).toEqual(before.foreignKeys);
+    expect(after.indexes).toEqual(before.indexes);
+    expect(after.rows).toEqual(before.rows);
+    expect((db.raw.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
+    expect(() =>
+      db.raw
+        .prepare("UPDATE review_checks SET terminal_failure_status = 'runner-timeout' WHERE id = 'check-tx'")
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      db.raw
+        .prepare("UPDATE review_checks SET terminal_failure_status = 'input-refused' WHERE id = 'check-tx'")
+        .run(),
+    ).not.toThrow();
+  });
+
   test("a second application preserves the same shape and rows", () => {
     const db = preMigration();
     const appId = insertApp(db);

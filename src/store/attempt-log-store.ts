@@ -609,6 +609,56 @@ export async function appendAttemptEvents(
 }
 
 /**
+ * The ONE classified fact an attempt cannot lose to the ordinary event budget:
+ * the input refusal's measurement. It is inserted WITHOUT the ordinary count
+ * guard (that budget may already be spent when the refusal is decided) and
+ * depends instead on a partial UNIQUE index over
+ * `(attempt_id, event, data.class) = adoption_input_overflow` (migration 0161):
+ * `ON CONFLICT DO NOTHING` makes the write atomically once-per-attempt even when
+ * a first attempt's insert is still pending when the retry starts, so no
+ * read-then-insert window exists and a lost reply cannot double the row.
+ *
+ * Returns whether THIS call inserted the row; a conflict, a refused envelope or
+ * a failed write answers false (the durable carrier on the handoff row is the
+ * authoritative copy).
+ */
+export async function appendRequiredClassifiedEvent(
+  db: D1Like,
+  input: AttemptEventInput,
+): Promise<boolean> {
+  const envelope = buildAttemptEvent(input, Date.now());
+  if (envelope === null) return false;
+  try {
+    const result = await db
+      .prepare(
+        `INSERT INTO review_attempt_events ${COLUMNS}
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+      )
+      .bind(
+        envelope.attempt_id,
+        Date.parse(envelope.ts),
+        envelope.source,
+        envelope.event,
+        envelope.delivery_key,
+        envelope.workflow_instance,
+        envelope.phase,
+        envelope.stage,
+        envelope.outcome,
+        envelope.error_code,
+        envelope.duration_ms,
+        JSON.stringify(envelope.data),
+        envelope.content ?? null,
+      )
+      .run<{ id: number }>();
+    return result.results.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Record one settlement fact with an atomic self-guard, so overlapping resumed
  * invocations cannot insert the same fact twice and a lost real settlement can
  * still be recovered later. The matrix:

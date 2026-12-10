@@ -18,6 +18,8 @@ import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
+import { appendRequiredClassifiedEvent } from "../../src/store/attempt-log-store";
+import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // module (and its pipeline graph) is evaluated.
@@ -538,11 +540,20 @@ describe("the refusal's measurement is durable before anything settles", () => {
     lease: { holder: "recorder", epoch: 1, untilMs: Date.now() + 900_000 },
   };
 
+  const recorder = (terminalized: string[]) => ({
+    begin: async () => RECORDER_HANDLE,
+    markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+    terminalize: async (input: { outcome: string }) => {
+      terminalized.push(input.outcome);
+    },
+  });
+
   /**
-   * A DB seam that faults exactly the batch carrying the classified fact — the
-   * statement SQL is generic, so the identification is the bound event data.
+   * A DB seam that faults the FIRST handoff write carrying the refusal carrier
+   * (the authoritative measurement). The classified event is best-effort by
+   * design, so only the carrier decides whether the step retries.
    */
-  function overflowBatchFault(db: TestD1, mode: "reject" | "land-then-lose"): { DB: unknown; faults: () => number } {
+  function carrierFault(db: TestD1, mode: "reject" | "land-then-lose"): { DB: unknown; faults: () => number } {
     const base = db as never as {
       prepare: (query: string) => Record<string, unknown>;
       batch: (statements: unknown[]) => Promise<unknown>;
@@ -552,37 +563,30 @@ describe("the refusal's measurement is durable before anything settles", () => {
       DB: {
         prepare: (query: string) => {
           const statement = base.prepare(query);
-          if (!query.includes("INSERT INTO review_attempt_events")) return statement;
-          let values: unknown[] = [];
-          const bind = (statement.bind as (...args: unknown[]) => unknown).bind(statement);
-          statement.bind = (...args: unknown[]) => {
-            values = args;
-            return bind(...args);
+          if (!query.includes("knownInputRefusal")) return statement;
+          const run = (statement.run as (...args: unknown[]) => Promise<unknown>).bind(statement);
+          statement.run = (...args: unknown[]) => {
+            if (faults > 0) return run(...args);
+            faults += 1;
+            return mode === "reject"
+              ? Promise.reject(new Error("the handoff store refused the carrier"))
+              : run(...args).then(() => {
+                  throw new Error("the handoff store lost its reply");
+                });
           };
-          statement.__overflow = () =>
-            values.some((value) => typeof value === "string" && value.includes("adoption_input_overflow"));
           return statement;
         },
-        batch: (statements: unknown[]) => {
-          const flooded = statements.some(
-            (statement) =>
-              typeof (statement as { __overflow?: unknown }).__overflow === "function" &&
-              (statement as { __overflow: () => boolean }).__overflow(),
-          );
-          if (flooded && faults === 0) {
-            faults += 1;
-            // `reject` never writes; `land-then-lose` writes and then loses the reply.
-            return mode === "reject"
-              ? Promise.reject(new Error("the event store refused the write"))
-              : base.batch(statements).then(() => {
-                  throw new Error("the event store lost its reply");
-                });
-          }
-          return base.batch(statements);
-        },
+        batch: (statements: unknown[]) => base.batch(statements),
       },
       faults: () => faults,
     };
+  }
+
+  function carrier(db: TestD1): Record<string, unknown> | null {
+    const row = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null } | null;
+    return row?.leaf == null ? null : (JSON.parse(row.leaf) as Record<string, unknown>);
   }
 
   function classifiedRows(db: TestD1): number {
@@ -591,44 +595,32 @@ describe("the refusal's measurement is durable before anything settles", () => {
       .get() as { n: number }).n;
   }
 
-  function wiring(h: ReturnType<typeof createConsumerHarness>, db: TestD1, terminalized: string[]) {
-    return {
-      register: () => {
-        h.sandbox.resolvedSha = SHA;
-        h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-      },
-      checks: {
-        begin: async () => RECORDER_HANDLE,
-        markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
-        terminalize: async (input: { outcome: string }) => {
-          terminalized.push(input.outcome);
-        },
-      },
-      db,
-    };
-  }
-
-  test("a refused diagnostic write propagates instead of settling the refusal", async () => {
+  async function refusalDeps(terminalized: string[]) {
     const h = createConsumerHarness();
     const { deps, db } = await makeWorkflowDeps(h);
     db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
     const payload = makePayload();
     registerGitOpsCommands(h.sandbox, payload);
-    const terminalized: string[] = [];
-    const wiringUp = wiring(h, db, terminalized);
-    wiringUp.register();
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     deps.background = { waitUntil: () => {} };
-    deps.checks = wiringUp.checks as never;
-    const fault = overflowBatchFault(db, "reject");
+    deps.checks = recorder(terminalized) as never;
+    return { h, deps, db, payload };
+  }
+
+  test("a refused carrier write propagates instead of settling the refusal", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    const fault = carrierFault(db, "reject");
     deps.env = { ...deps.env, DB: fault.DB as never };
 
     // The step-level fault reaches the platform, which is what retries it: the
     // refusal itself must never settle on a lost measurement.
     await expect(
       runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble([]), async () => {}),
-    ).rejects.toThrow(/diagnostic could not be stored/);
+    ).rejects.toThrow(/could not be recorded/);
     expect(fault.faults()).toBe(1);
-    expect(classifiedRows(db)).toBe(0);
+    expect(carrier(db)).toBeNull();
     expect(terminalized).not.toContain("input-refused");
     const classifiedFailures = db.raw
       .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
@@ -636,64 +628,96 @@ describe("the refusal's measurement is durable before anything settles", () => {
     expect(classifiedFailures.n).toBe(0);
   });
 
-  test("a lost reply is retried without writing the measurement twice", async () => {
-    const h = createConsumerHarness();
-    const { deps, db } = await makeWorkflowDeps(h);
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
-    const payload = makePayload();
-    registerGitOpsCommands(h.sandbox, payload);
+  test("a carrier lost reply is resolved by the read-back, with one measurement", async () => {
     const terminalized: string[] = [];
-    const wiringUp = wiring(h, db, terminalized);
-    wiringUp.register();
-    deps.background = { waitUntil: () => {} };
-    deps.checks = wiringUp.checks as never;
-    const fault = overflowBatchFault(db, "land-then-lose");
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    const fault = carrierFault(db, "land-then-lose");
     deps.env = { ...deps.env, DB: fault.DB as never };
 
-    // The platform's retry, modelled by the step double: the same prepare
-    // callback runs again over the same attempt.
+    let prepares = 0;
     const base = inlineWorkflowStep();
     const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
-    let prepares = 0;
-    // Count CALLBACK invocations: the retry below re-enters the same callback,
-    // exactly as the platform's step retry does.
-    const counted = (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
-      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as
-        | ((ctx: unknown) => Promise<unknown>)
-        | undefined;
-      if (typeof callback !== "function") return [configOrCallback, maybeCallback] as const;
-      const wrapped = async (ctx: unknown) => {
-        if (name === "prepare") prepares += 1;
-        return callback(ctx);
-      };
-      return typeof configOrCallback === "function"
-        ? ([wrapped, maybeCallback] as const)
-        : ([configOrCallback, wrapped] as const);
-    };
-    const retrying = {
+    const counting = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
-        const [first, second] = counted(name, configOrCallback, maybeCallback);
-        try {
-          return await inner(name, first, second);
-        } catch (err) {
-          if (name !== "prepare") throw err;
-          return inner(name, first, second);
-        }
+        if (name === "prepare") prepares += 1;
+        return inner(name, configOrCallback, maybeCallback);
       },
     } as unknown as typeof base;
 
-    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), retrying, async () => {});
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), counting, async () => {});
 
-    // The lost reply really drove a retry, not a lucky single pass.
-    expect(prepares).toBe(2);
+    // The write landed and only its reply was lost: the read-back answers, so
+    // the step neither retries nor loses the fact.
+    expect(prepares).toBe(1);
     expect(fault.faults()).toBe(1);
-    // The row landed once; the retry recognised it instead of writing again.
+    // One carrier, one classified row, one terminal record.
+    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA, limit: 1 });
+    expect(classifiedRows(db)).toBe(1);
+    expect(terminalized).toEqual(["input-refused"]);
+    const failures = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .get() as { n: number };
+    expect(failures.n).toBe(1);
+  });
+
+  test("a spent ordinary event budget cannot drop the required measurement", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    // Spend the ordinary budget before the refusal exists.
+    const insert = db.raw.prepare(
+      `INSERT INTO review_attempt_events
+         (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase, stage, outcome,
+          error_code, duration_ms, data_json, content)
+       VALUES (?, ?, 'workflow', 'runner_fact', NULL, ?, NULL, NULL, NULL, NULL, NULL, '{}', NULL)`,
+    );
+    for (let index = 0; index < ATTEMPT_MAX_EVENTS; index += 1) {
+      insert.run(ATTEMPT_ID, index, ATTEMPT_ID);
+    }
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble([]), async () => {});
+
+    // The carrier is authoritative and the dedicated insert bypasses the cap.
+    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA });
     expect(classifiedRows(db)).toBe(1);
     expect(terminalized).toContain("input-refused");
-    const failures = db.raw
-      .prepare("SELECT error_code FROM review_failures WHERE error_code = 'review.input.oversized'")
-      .all() as Array<{ error_code: string }>;
-    expect(failures).toHaveLength(1);
+  });
+
+  test("overlapping required inserts cannot double the classified fact", async () => {
+    const terminalized: string[] = [];
+    const { db } = await refusalDeps(terminalized);
+    const event = {
+      source: "workflow" as const,
+      event: "workflow_review_classified" as const,
+      attempt_id: ATTEMPT_ID,
+      workflow_instance: ATTEMPT_ID,
+      phase: "prepare" as const,
+      outcome: "refused" as const,
+      error_code: "review.input.oversized" as const,
+      data: { class: "adoption_input_overflow", max_bytes: 1, required_bytes: 2_048, overflow_sections: ["diffText"] },
+    };
+    // The second call starts while the first statement is still pending: only
+    // the partial UNIQUE index can decide this, not a read-then-insert.
+    const delayedDb = {
+      prepare: (query: string) => {
+        const statement = db.prepare(query) as never as Record<string, unknown> & {
+          run: (...args: unknown[]) => Promise<unknown>;
+        };
+        if (!query.includes("INSERT INTO review_attempt_events")) return statement;
+        const run = statement.run.bind(statement);
+        statement.run = async (...args: unknown[]) => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return run(...args);
+        };
+        return statement;
+      },
+      batch: (statements: unknown[]) => db.batch(statements as never),
+    };
+    const results = await Promise.all([
+      appendRequiredClassifiedEvent(delayedDb as never, event),
+      appendRequiredClassifiedEvent(delayedDb as never, event),
+    ]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(classifiedRows(db)).toBe(1);
   });
 });
