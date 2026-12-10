@@ -5,6 +5,6 @@
   "type": "module",
   "dependencies": {
     "@mstar-harness/engine": "5.5.0",
-    "@oh-my-pi/pi-coding-agent": "19.4.9"
+    "@oh-my-pi/pi-coding-agent": "19.4.10"
   }
 }
