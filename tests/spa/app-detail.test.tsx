@@ -1360,8 +1360,10 @@ describe("the mount chooser never offers an archived bot (mounted behaviour)", (
         addButton?.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
       });
       expect(win.document.querySelector('[data-slot="dialog-content"]')).not.toBeNull();
-      expect(win.document.querySelector('[aria-label="Add Live Bot"]')).not.toBeNull();
-      expect(win.document.querySelector('[aria-label="Add Archived Bot"]')).toBeNull();
+      expect(
+        win.document.querySelector('[data-slot="bot-option"][data-bot-id="bot-live"]'),
+      ).not.toBeNull();
+      expect(win.document.querySelector('[data-slot="bot-option"][data-bot-id="bot-old"]')).toBeNull();
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;

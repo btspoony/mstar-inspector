@@ -13,6 +13,7 @@ import {
   type SettingsReadOnlyPayload,
 } from "../../src/spa/pages/data";
 import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
+import { computeAccessibleName } from "dom-accessibility-api";
 import { installDom, withMarkup } from "./dom";
 
 const WORKSPACE_ID = "ws_0123456789abcdefghijkl";
@@ -707,7 +708,6 @@ describe("installed face — member", () => {
     const empty = renderFace({ ...memberPayload(), chain: [] });
     await withMarkup(empty, (container) => {
       expect(container.querySelector('[data-slot="app-chain-add"]')).toBeNull();
-      expect(container.querySelector('[aria-label="Add Extra Bot"]')).toBeNull();
     });
   });
 });
@@ -1160,12 +1160,19 @@ describe("the installed chain's write path", () => {
     await surface.openAdd();
     const mounted = surface.option("bot-a")!;
     expect(mounted.hasAttribute("disabled")).toBe(true);
-    expect(mounted.textContent).toContain(t("en", "appDetail.installed.mounted"));
+    // The accessible name is computed from the content, so it must state the
+    // name, provider, id and the mounted badge.
+    const mountedName = computeAccessibleName(mounted);
+    expect(mountedName).toContain("Alpha");
+    expect(mountedName).toContain("Acme");
+    expect(mountedName).toContain("bot-a");
+    expect(mountedName).toContain(t("en", "appDetail.installed.mounted"));
     const candidate = surface.option("bot-c")!;
     expect(candidate.hasAttribute("disabled")).toBe(false);
-    expect(candidate.textContent).toContain("Gamma");
-    expect(candidate.textContent).toContain("Official");
-    expect(candidate.textContent).toContain("bot-c");
+    const candidateName = computeAccessibleName(candidate);
+    expect(candidateName).toContain("Gamma");
+    expect(candidateName).toContain("Official");
+    expect(candidateName).toContain("bot-c");
 
     await surface.click(candidate);
     await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));

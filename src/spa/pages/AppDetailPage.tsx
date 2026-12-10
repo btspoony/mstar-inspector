@@ -882,7 +882,6 @@ function AddBotDialog({
                         data-slot="bot-option"
                         data-bot-id={bot.id}
                         data-mounted={String(mounted)}
-                        aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
                         aria-selected={selected}
                         aria-disabled={mounted || busy || undefined}
                         disabled={mounted || busy}
