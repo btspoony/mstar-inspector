@@ -2441,6 +2441,8 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     let row = await rawRow(db, attemptId);
     expect(row.terminal_ms).not.toBeNull();
     expect(row.publication_id).toBe(journalId);
+    // No publication proof exists yet, so the ROW stays recoverable for one;
+    // the recorded fact still states the matched remote as confirmed.
     expect(row.recovery_state).toBe("remote-unconfirmed");
 
     db.raw
@@ -7869,6 +7871,12 @@ describe("the frozen input-refused category survives recovery", () => {
     expect(row.terminal_failure_status).toBe("input-refused");
     expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["input-refused"]);
     expect(row.observed).toBe("failure");
+    // A matched remote completion PROVES the frozen conclusion on every pass,
+    // including this re-send of an intent frozen by an earlier host.
+    const concluded = checkFactsOf(db).filter((fact) => fact.outcome === "concluded");
+    expect(concluded).toEqual([
+      expect.objectContaining({ failure_status: "input-refused", conclusion_unproven: false }),
+    ]);
   });
 });
 
@@ -7994,6 +8002,53 @@ describe("a dead instance's input refusal is concluded from its own durable fact
         conclusion_unproven: false,
       }),
     ]);
+  });
+
+  test("a derived refusal whose send is unavailable stays UNPROVEN", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db, { nowMs: T0, holder: "consumer:x", executionDeadlineMs: T0 + 900_000 });
+    const attemptId = attempt.identity.attemptId;
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attemptId, T0, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-refusal-unavailable', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attemptId, T0, T0);
+    await recordRefusalPair(db, attemptId);
+
+    const fetchStub = stubFetch();
+    try {
+      await run(db, {
+        now: () => T0 + 900_001,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          // The transport never becomes available: nothing was confirmed.
+          begin: async () => ({ kind: "unavailable", reason: "network" }),
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+
+    // The refusal is the CLASSIFICATION (the frozen intent carries it), while the
+    // transport never confirmed anything: the row must stay unobserved and no
+    // concluded fact may exist.
+    const facts = checkFactsOf(db);
+    expect(facts.filter((fact) => fact.outcome === "concluded")).toHaveLength(0);
+    const row = await rawRow(db, attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("input-refused");
+    expect(row.observed).not.toBe("failure");
+    expect(row.recovery_state).toBe("remote-unconfirmed");
   });
 
   test("half the pair never concludes input-refused", async () => {

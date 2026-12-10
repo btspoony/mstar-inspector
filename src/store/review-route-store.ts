@@ -565,6 +565,72 @@ function toKnownInputRefusal(raw: unknown): KnownInputRefusal | null {
   };
 }
 
+/**
+ * The ADMITTED decision, on the same carrier: the workspace bound this attempt's
+ * snapshot was measured against. Written BEFORE the charge, so a retry consumes
+ * the decision instead of re-reading a bound that may since have changed.
+ */
+export type KnownInputAdmission = {
+  code: "review.input.admitted";
+  headSha: string;
+  bytes: number;
+  limit: number;
+};
+
+const KNOWN_ADMISSION_KEY = "knownInputAdmission";
+
+/** The admission's apply-once statement (exposed for batch composition). */
+export function inputAdmissionStatement(
+  db: D1Like,
+  input: { attemptId: string; admission: KnownInputAdmission; nowMs: number },
+): D1StatementLike {
+  return db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET payload_json = json_set(payload_json, '$.${KNOWN_ADMISSION_KEY}', json(?)),
+              updated_ms = ?
+        WHERE attempt_id = ?
+          AND json_extract(payload_json, '$.${KNOWN_ADMISSION_KEY}') IS NULL`,
+    )
+    .bind(JSON.stringify(input.admission), input.nowMs, input.attemptId);
+}
+
+export async function recordInputAdmission(
+  db: D1Like,
+  input: { attemptId: string; admission: KnownInputAdmission; nowMs: number },
+): Promise<boolean> {
+  const written = await inputAdmissionStatement(db, input).run();
+  return written.meta.changes === 1;
+}
+
+function toKnownInputAdmission(raw: unknown): KnownInputAdmission | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Partial<KnownInputAdmission>;
+  if (value.code !== "review.input.admitted") return null;
+  if (typeof value.headSha !== "string" || value.headSha === "") return null;
+  if (!Number.isInteger(value.bytes) || !Number.isInteger(value.limit)) return null;
+  return {
+    code: value.code,
+    headSha: value.headSha,
+    bytes: value.bytes as number,
+    limit: value.limit as number,
+  };
+}
+
+/** The attempt's own admitted decision, or null. */
+export async function readInputAdmission(db: D1Like, attemptId: string): Promise<KnownInputAdmission | null> {
+  const row = await db
+    .prepare(
+      `SELECT payload_json -> '$.${KNOWN_ADMISSION_KEY}' AS leaf,
+              json_type(payload_json, '$.${KNOWN_ADMISSION_KEY}') AS leaf_type
+         FROM review_attempt_handoffs WHERE attempt_id = ?`,
+    )
+    .bind(attemptId)
+    .first<{ leaf: string | null; leaf_type: string | null }>();
+  if (row === null || row.leaf === null || row.leaf_type !== "object") return null;
+  return toKnownInputAdmission(parseStoredJson(row.leaf));
+}
+
 /** The attempt's own refusal fact, unassociated. */
 export async function readInputRefusal(db: D1Like, attemptId: string): Promise<KnownInputRefusal | null> {
   const row = await db

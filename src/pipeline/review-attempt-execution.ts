@@ -69,8 +69,12 @@ import {
   readRecheckAttribution,
   markRefusalPending,
   recordAttemptObservation,
+  inputAdmissionStatement,
   inputRefusalStatement,
+  readAttemptHandoffByAttempt,
+  readInputAdmission,
   readInputRefusal,
+  recordInputAdmission,
   recordKnownStop,
   recordReviewedHead,
   attemptFailureStoryExists,
@@ -7351,7 +7355,7 @@ const OVERFLOW_SECTIONS_MAX = 3;
  * because it is a defect in the value, not a size decision.
  */
 export type WorkflowInputInspection =
-  | { kind: "ok"; json: string }
+  | { kind: "ok"; json: string; bytes: number; limit: number }
   | {
       kind: "overflow";
       bytes: number;
@@ -7420,7 +7424,7 @@ export function inspectWorkflowInput(
   }
   const bytes = new TextEncoder().encode(json).byteLength;
   const limit = Math.min(limitBytes, WORKFLOW_INPUT_MAX_BYTES);
-  if (bytes <= limit) return { kind: "ok", json };
+  if (bytes <= limit) return { kind: "ok", json, bytes, limit };
   return { kind: "overflow", bytes, limit, sections: heaviestSections(snapshot.prepared) };
 }
 
@@ -7428,7 +7432,7 @@ export function inspectWorkflowInput(
 export type InputAdmission = { kind: "admitted" } | { kind: "refused"; failure: PhaseFailure };
 
 /** The terminal record for a measured refusal, through the ONE classifier. */
-function inputRefusalFailure(
+export function inputRefusalPhaseFailure(
   ref: AttemptRef,
   headSha: string,
   measurements: { bytes: number; limit: number; sections: readonly string[] },
@@ -7492,9 +7496,13 @@ async function recordInputRefusalAtomic(
   const db = deps.env.DB as unknown as D1Like;
   const results = await db.batch([carrier, event]);
   // The carrier's UPDATE is the authority: a batch that matched no handoff row
-  // (and left no fact behind) is a store fault, never a refusal without evidence.
+  // (and left no fact behind) is a store fault, never a refusal without
+  // evidence. An attempt that owns no handoff at all has nowhere to record it —
+  // the Workflow creates that row before prepare in every real path.
   if ((results[0]?.meta.changes ?? 0) === 0 && (await readInputRefusal(db, ref.attemptId)) === null) {
-    throw new Error("the input refusal was not recorded on the attempt — retrying the prepare step");
+    if ((await readAttemptHandoffByAttempt(db, ref.attemptId)) !== null) {
+      throw new Error("the input refusal was not recorded on the attempt — retrying the prepare step");
+    }
   }
 }
 
@@ -7515,16 +7523,41 @@ export async function admitAttemptInput(
 ): Promise<InputAdmission> {
   const recorded = await readInputRefusal(deps.env.DB, ref.attemptId);
   if (recorded !== null) {
-    return { kind: "refused", failure: inputRefusalFailure(ref, recorded.headSha, recorded) };
+    return { kind: "refused", failure: inputRefusalPhaseFailure(ref, recorded.headSha, recorded) };
   }
+  // An ADMITTED decision is consumed next: it was measured against the bound in
+  // force before the charge, so a retry never re-reads a bound that may since
+  // have changed.
+  if ((await readInputAdmission(deps.env.DB, ref.attemptId)) !== null) return { kind: "admitted" };
   const bound = await getWorkspaceAdoptionInputMaxBytes(deps.env.DB, ref.usageWorkspaceId);
   const inspection = inspectWorkflowInput(ref, prepared, bound.maxBytes);
   if (inspection.kind === "unserializable") {
     throw new Error("the adoption input did not serialize — refusing the paid step");
   }
-  if (inspection.kind === "ok") return { kind: "admitted" };
-  await recordInputRefusalAtomic(deps, ref, prepared.headSha, inspection);
-  return { kind: "refused", failure: inputRefusalFailure(ref, prepared.headSha, inspection) };
+  if (inspection.kind === "overflow") {
+    await recordInputRefusalAtomic(deps, ref, prepared.headSha, inspection);
+    return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, inspection) };
+  }
+  const db = deps.env.DB as unknown as D1Like;
+  const recordedAdmission = await recordInputAdmission(db, {
+    attemptId: ref.attemptId,
+    admission: {
+      code: "review.input.admitted",
+      headSha: prepared.headSha,
+      bytes: inspection.bytes,
+      limit: inspection.limit,
+    },
+    nowMs: Date.now(),
+  });
+  // The decision must be durable BEFORE the charge; a write that matched no
+  // handoff row cannot be consumed by a retry. Only an attempt that owns no
+  // handoff (a bare pipeline call; the Workflow always creates one) is exempt.
+  if (!recordedAdmission && (await readInputAdmission(db, ref.attemptId)) === null) {
+    if ((await readAttemptHandoffByAttempt(db, ref.attemptId)) !== null) {
+      throw new Error("the input admission was not recorded on the attempt — retrying the prepare step");
+    }
+  }
+  return { kind: "admitted" };
 }
 
 /**
