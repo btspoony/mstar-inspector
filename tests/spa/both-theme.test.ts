@@ -174,7 +174,6 @@ const APPS_PAYLOAD: AppsPayload = {
       owned: true,
       is_platform: true,
       installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
-      pending_installations: [],
     },
   ],
   apps: [
@@ -204,7 +203,6 @@ const SETTINGS_PAYLOAD: SettingsManagePayload = {
   can_edit_chain: false,
   viewer_relation: "created",
   installation: null,
-  pending_installations: [],
   workspace_id: "ws_0123456789abcdefghijkl",
   target_id: "rt-501",
   blocked: false as const,

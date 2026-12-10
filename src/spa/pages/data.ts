@@ -116,7 +116,6 @@ export type AppsPayload = {
   shared_bots?: SharedBotRow[];
   available_apps: AvailableAppCard[];
   default_app: ResolvedDefaultAppPayload | null;
-  pending_installations?: PendingBindRow[];
   month_plan_rp?: number | null;
   quota_error?: boolean;
   rp_per_credit?: number;
@@ -130,38 +129,6 @@ function isAppsRowMonth(
     typeof value.owned === "boolean" &&
     (value.multiplier === null || isServedChainProduct(value.multiplier))
   );
-}
-/** One unbound physical installation of an App the workspace may install through. */
-export type PendingBindRow = {
-  installation_id: number;
-  account_login: string | null;
-  seen_at: string;
-  app_id: string;
-  app_github_app_id: number;
-  app_name: string;
-  can_bind: boolean;
-  claim_mode: ClaimMode;
-};
-function isPendingBindRow(value: unknown): value is PendingBindRow {
-  return (
-    isRecord(value) &&
-    typeof value.installation_id === "number" &&
-    Number.isSafeInteger(value.installation_id) &&
-    typeof value.app_id === "string" &&
-    typeof value.app_github_app_id === "number" &&
-    typeof value.app_name === "string" &&
-    isNullableString(value.account_login) &&
-    typeof value.seen_at === "string" &&
-    (value.can_bind === undefined || typeof value.can_bind === "boolean") &&
-    (value.claim_mode === undefined || isClaimMode(value.claim_mode))
-  );
-}
-function pendingBindRow(value: PendingBindRow): PendingBindRow {
-  return {
-    ...value,
-    can_bind: value.can_bind === true,
-    claim_mode: value.claim_mode ?? "installation",
-  };
 }
 /** One row of the "Bots I can use" read (D6): the bot plus the caller's month. */
 export type UsableBotRow = {
@@ -237,7 +204,7 @@ export type SharedBotRow = {
 };
 export type AppInstallation = {
   state: "not_installed" | "pending" | "installed";
-  next_step: "github" | "claim" | "bots" | null;
+  next_step: "github" | "bots" | null;
   confirmed: boolean;
   ready_bot_count: number;
 };
@@ -252,7 +219,6 @@ export type AvailableAppCard = {
   owned: boolean;
   is_platform: boolean;
   installation: AppInstallation;
-  pending_installations: PendingBindRow[];
 };
 function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -262,7 +228,7 @@ function isAppInstallation(value: unknown): value is AppInstallation {
       typeof value.ready_bot_count !== "number" || !Number.isSafeInteger(value.ready_bot_count) ||
       value.ready_bot_count < 0) return false;
   return (value.state === "not_installed" && value.next_step === "github") ||
-    (value.state === "pending" && (value.next_step === "claim" || value.next_step === "bots")) ||
+    (value.state === "pending" && value.next_step === "bots") ||
     (value.state === "installed" && value.next_step === null && value.confirmed && value.ready_bot_count > 0);
 }
 function isAvailableAppCard(value: unknown): value is AvailableAppCard {
@@ -271,11 +237,7 @@ function isAvailableAppCard(value: unknown): value is AvailableAppCard {
     isNullableString(value.slug) && isNullableString(value.avatar_url) &&
     isNullableString(value.description) && isNullableString(value.owner_workspace_name) &&
     typeof value.owned === "boolean" && typeof value.is_platform === "boolean" &&
-    isAppInstallation(value.installation) && Array.isArray(value.pending_installations) &&
-    value.pending_installations.every((row: unknown) => isPendingBindRow(row) &&
-      isPositiveSafeInteger(row.installation_id) && row.app_id === value.id &&
-      row.app_github_app_id === value.github_app_id && typeof row.can_bind === "boolean" &&
-      isClaimMode(row.claim_mode));
+    isAppInstallation(value.installation);
 }
 export type BotSetupReadiness = {
   ready: boolean;
@@ -295,7 +257,6 @@ export type AppInstallationSetupPayload = {
   can_manage: boolean;
   selected_bot_ids: string[];
   bots: InstallationBotChoice[];
-  pending_installations: PendingBindRow[];
 };
 export type AppChainSavePayload =
   | { saved: true; refresh_needed: false; chain: AppChainEntry[]; installation: AppInstallation }
@@ -322,29 +283,14 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
       new Set(data.selected_bot_ids).size !== data.selected_bot_ids.length ||
       !Array.isArray(data.bots) || !data.bots.every(isInstallationBotChoice) ||
       new Set(data.bots.map((bot) => bot.id)).size !== data.bots.length ||
-      data.bots.some((bot) => bot.can_manage && !data.can_manage) ||
-      !Array.isArray(data.pending_installations) || !data.pending_installations.every(isPendingBindRow)) return null;
-  const { app, pending_installations } = data;
-  const pending = app.pending_installations;
-  if (pending.length !== pending_installations.length ||
-      new Set(pending.map((row) => row.installation_id)).size !== pending.length ||
-      pending.some((row, index) => {
-        const other = pending_installations[index]!;
-        return row.can_bind !== data.can_manage || row.app_name !== app.name ||
-          row.installation_id !== other.installation_id || row.account_login !== other.account_login ||
-          row.seen_at !== other.seen_at || row.app_id !== other.app_id || row.app_github_app_id !== other.app_github_app_id ||
-          row.app_name !== other.app_name || row.can_bind !== other.can_bind || row.claim_mode !== other.claim_mode;
-      })) return null;
+      data.bots.some((bot) => bot.can_manage && !data.can_manage)) return null;
   const ready = new Set(data.bots.filter((bot) => bot.readiness.ready).map((bot) => bot.id));
   const installation = data.app.installation;
   if (installation.ready_bot_count !== data.selected_bot_ids.filter((id) => ready.has(id)).length ||
       (installation.state === "installed" && installation.ready_bot_count !== data.selected_bot_ids.length) ||
       (installation.next_step === "bots" && installation.confirmed && data.selected_bot_ids.length > 0 &&
-        installation.ready_bot_count === data.selected_bot_ids.length) ||
-      (installation.next_step === "claim" && pending.length === 0) ||
-      (installation.state === "not_installed" && pending.length !== 0)) return null;
-  return { app: data.app, can_manage: data.can_manage, selected_bot_ids: data.selected_bot_ids,
-    bots: data.bots, pending_installations: data.pending_installations };
+        installation.ready_bot_count === data.selected_bot_ids.length)) return null;
+  return { app: data.app, can_manage: data.can_manage, selected_bot_ids: data.selected_bot_ids, bots: data.bots };
 }
 export function parseAppChainSave(data: unknown): AppChainSavePayload | null {
   if (!isRecord(data) || data.saved !== true) return null;
@@ -366,28 +312,24 @@ export function parseAppChainSave(data: unknown): AppChainSavePayload | null {
 }
 
 /**
- * How far along the three-step install one served installation fact has
- * travelled. `proven` is a step the server's own state has passed — no local
- * inference — `current` is the step that fact names, and `upcoming` is a step
- * whose work depends on the current one.
+ * How far along the two-step install (GitHub install, then Bot choice) one
+ * served installation fact has travelled. `proven` is a step the server's own
+ * state has passed — no local inference — `current` is the step that fact
+ * names, and `upcoming` is a step whose work depends on the current one.
  */
 export type InstallationStep = "proven" | "current" | "upcoming";
 
 export function installationStepFacts(installation: AppInstallation): {
   github: InstallationStep;
-  claim: InstallationStep;
   bots: InstallationStep;
 } {
   if (installation.state === "installed") {
-    return { github: "proven", claim: "proven", bots: "proven" };
+    return { github: "proven", bots: "proven" };
   }
   if (installation.state === "not_installed" || installation.next_step === "github") {
-    return { github: "current", claim: "upcoming", bots: "upcoming" };
+    return { github: "current", bots: "upcoming" };
   }
-  if (installation.next_step === "claim") {
-    return { github: "proven", claim: "current", bots: "upcoming" };
-  }
-  return { github: "proven", claim: "proven", bots: "current" };
+  return { github: "proven", bots: "current" };
 }
 /**
  * Whether this draft may be confirmed: the caller manages the workspace, the
@@ -691,28 +633,24 @@ export type AppChainEntry = {
   runtime: string | null;
 };
 /**
- * One live installation of the App as the settings read serves it.
- * `bound_workspace_name` names the live workspace that claimed it — an owner
- * reads "taken by another workspace" off this field, so it is null exactly
- * when nobody claims the installation.
+ * One live installation of the App as the settings read serves it. An owner
+ * reads the physical roster and sees who attached each installation
+ * (`installed_workspaces`); a consumer reads the accounts its own workspace
+ * attached, where `seen_at` is null until GitHub's webhook reports the row.
  */
 export type InstallationRow = {
   installation_id: number;
   account_login: string | null;
-  seen_at: string;
-  bound_workspace_name?: string | null;
+  seen_at: string | null;
+  installed_workspaces?: string | null;
 };
 /**
- * The install-state slice every App face carries: the workspace's own live
- * installations of this App and its ordered chain. `pending_installations` is
- * what tells "the chain appears once an installation is bound" from "nothing is
- * mounted": it holds only UNBOUND installations of a SHARED App — an owned App
- * never binds (D47), so it carries none.
+ * The install-state slice every App face carries: this workspace's live
+ * installations of this App and its ordered chain.
  */
 export type AppChain = {
   chain?: AppChainEntry[];
   installations?: InstallationRow[];
-  pending_installations?: PendingInstallation[];
 };
 function isAppChainEntry(value: unknown): value is AppChainEntry {
   return (
@@ -806,34 +744,6 @@ export type BoundInstallation = {
   removed: boolean;
 };
 /**
- * How a pending installation would be claimed: per repository for an App with
- * a stored client secret, the whole installation for a legacy App. Older
- * payloads omit it; an unlabelled row keeps the conservative whole-installation
- * copy rather than promising repository claims it may not honour.
- */
-export type ClaimMode = "repo" | "installation";
-export function claimModeOf(row: { claim_mode?: ClaimMode } | undefined): ClaimMode {
-  return row?.claim_mode ?? "installation";
-}
-/**
- * One installation the bot already carries that no live target references —
- * the install block's bind source. `account_login` is NULL until the webhook
- * reports it, exactly like the bound row.
- */
-export type PendingInstallation = {
-  installation_id: number;
-  account_login: string | null;
-  /** Null for a claim-only roster row the App's webhook has never reported. */
-  seen_at: string | null;
-  claim_mode?: ClaimMode;
-};
-/**
- * A pending installation plus the server's own answer to "may THIS caller bind
- * it" — the manager gate the bind route applies first. A member sees the row
- * (it names what GitHub reported) and never the action.
- */
-export type PendingBindInstallation = PendingInstallation & { can_bind: boolean };
-/**
  * Why a target's bot no longer serves it, as the server derives it on every
  * read (no stored status): the bot is `owned` and the target belongs to
  * another workspace. Closed vocabulary — a re-share clears it.
@@ -890,35 +800,20 @@ export type TargetReviewSlice = {
   >;
   check_gate: CheckGateSettings | null;
 };
-/** A roster row; `bound_workspace_name` is optional so older fixture shapes parse. */
+/** A roster row: `seen_at` may be null until a webhook reports the row. */
 function isInstallationRow(value: unknown): value is InstallationRow {
-  return isPendingInstallationList([value]) && isNullableString((value as Record<string, unknown>).bound_workspace_name ?? null);
-}
-function isClaimMode(value: unknown): value is ClaimMode {
-  return value === "repo" || value === "installation";
-}
-function isPendingInstallationList(value: unknown): value is PendingInstallation[] {
   return (
-    Array.isArray(value) &&
-    value.every(
-      (row) =>
-        isRecord(row) &&
-        typeof row.installation_id === "number" &&
-        Number.isSafeInteger(row.installation_id) &&
-        row.installation_id > 0 &&
-        isNullableString(row.account_login) &&
-        // A claim-only roster row has never been seen by a webhook: its
-        // `seen_at` is null, and the UI renders `common.time.never` for it.
-        isNullableString(row.seen_at ?? null) &&
-        (row.claim_mode === undefined || isClaimMode(row.claim_mode)),
-    )
+    isRecord(value) &&
+    typeof value.installation_id === "number" &&
+    Number.isSafeInteger(value.installation_id) &&
+    value.installation_id > 0 &&
+    isNullableString(value.account_login) &&
+    isNullableString(value.seen_at ?? null) &&
+    (value.installed_workspaces === undefined || isNullableString(value.installed_workspaces))
   );
 }
-function isPendingBindInstallationList(value: unknown): value is PendingBindInstallation[] {
-  return (
-    isPendingInstallationList(value) &&
-    (value as readonly Record<string, unknown>[]).every((row) => typeof row.can_bind === "boolean")
-  );
+function isInstallationRowList(value: unknown): value is InstallationRow[] {
+  return Array.isArray(value) && value.every(isInstallationRow);
 }
 /**
  * The manager face's App meta: the bot's identity plus the review policy the
@@ -1117,12 +1012,6 @@ type AppDetailViewerFacts = {
   rp_per_credit?: number;
   can_edit_chain: boolean;
   /**
-   * The repositories THIS workspace has claimed on the App — the receipt a
-   * repo-level claim leaves (claims never bind an installation, so the install
-   * block cannot show them). Optional: an older payload omits the field.
-   */
-  workspace_claims?: WorkspaceRepoClaim[];
-  /**
    * The App's OAuth client secret as the server states it: whether one is
    * stored, and whether THIS viewer may set it (the App creator who manages
    * the workspace). Optional because a payload that omits them degrades to
@@ -1133,28 +1022,6 @@ type AppDetailViewerFacts = {
   /** The numeric App a save targets when `app.github_app_id` is null (bot face). */
   client_secret_github_app_id?: number | null;
 };
-/**
- * One repository THIS workspace has claimed on the App: the identity the claim
- * result page shows, kept on the detail so a claim outlives its one-time page.
- * `installation_id` is the installation the repository is reached through.
- */
-export type WorkspaceRepoClaim = {
-  installation_id: number;
-  repo_owner: string;
-  repo_name: string;
-};
-function isWorkspaceRepoClaim(value: unknown): value is WorkspaceRepoClaim {
-  return (
-    isRecord(value) &&
-    typeof value.installation_id === "number" &&
-    Number.isSafeInteger(value.installation_id) &&
-    value.installation_id > 0 &&
-    typeof value.repo_owner === "string" &&
-    value.repo_owner.length > 0 &&
-    typeof value.repo_name === "string" &&
-    value.repo_name.length > 0
-  );
-}
 /** (spec §2): a non-manager gets the identity-only face (no ops stores). */
 export type SettingsReadOnlyPayload = AppDetailViewerFacts & {
   can_manage: false;
@@ -1183,23 +1050,16 @@ export function appDisplayName(app: {
     (app.github_app_id === null ? "the app" : String(app.github_app_id))
   );
 }
-/**
- * The manifest `setup_url` this App would register today, present only for a
- * manager (the URL is an operator action, not a reading). Apps created before
- * the field shipped keep claiming through the pending list.
- */
-type ClaimSetupUrl = { claim_setup_url?: string | null };
 type SettingsManageBase = AppDetailViewerFacts & {
   can_manage: true;
   workspace_id: string;
   installation: BoundInstallation | null;
-  pending_installations: PendingBindInstallation[];
   blocked: false;
   blocked_reason: null;
   targets_many?: boolean;
   official_workspace?: boolean;
   can_configure_bot?: boolean;
-} & ClaimSetupUrl & AppChain & BotConfigSections;
+} & AppChain & BotConfigSections;
 /**
  * The manager face of an App whose workspace holds a repository under it: the
  * App's own facts, the bot's sections and the target-owned review policy.
@@ -1225,7 +1085,7 @@ export type SettingsUntargetedPayload = SettingsManageBase & {
  * chains, custom providers, sandbox image or metadata. Those belong to the
  * owning workspace, so their absence is the contract, not a degradation.
  */
-export type SettingsBlockedPayload = AppDetailViewerFacts & ClaimSetupUrl & {
+export type SettingsBlockedPayload = AppDetailViewerFacts & {
   can_manage: true;
   blocked: true;
   blocked_reason: BlockedReason;
@@ -1241,7 +1101,7 @@ export type SettingsBlockedPayload = AppDetailViewerFacts & ClaimSetupUrl & {
  * target-owned slice is absent and `target_id` is an explicit `null` — the
  * shape the SPA's `targets_many` notice reads.
  */
-export type SettingsBlockedManyPayload = AppDetailViewerFacts & ClaimSetupUrl & AppChain & {
+export type SettingsBlockedManyPayload = AppDetailViewerFacts & AppChain & {
   can_manage: true;
   blocked: true;
   blocked_reason: BlockedReason;
@@ -1262,7 +1122,7 @@ export type SettingsBlockedManyPayload = AppDetailViewerFacts & ClaimSetupUrl & 
  * The installed face renders for it: the blocked warning, the installation
  * roster and the chain the workspace still mounts.
  */
-export type SettingsBlockedInstallPayload = AppDetailViewerFacts & ClaimSetupUrl & AppChain & {
+export type SettingsBlockedInstallPayload = AppDetailViewerFacts & AppChain & {
   can_manage: true;
   blocked: true;
   blocked_reason: BlockedReason;
@@ -2343,17 +2203,13 @@ export function parseApps(data: unknown): AppsPayload | null {
     }
     if (app.scope !== undefined && app.scope !== "owned" && app.scope !== "shared") return null;
     if (app.month !== undefined && app.month !== null && !isAppsRowMonth(app.month)) return null;
-    if (app.installations !== undefined && !isPendingInstallationList(app.installations)) return null;
+    if (app.installations !== undefined && !isInstallationRowList(app.installations)) return null;
   }
-  const pending = Array.isArray(data.pending_installations)
-    ? data.pending_installations.filter(isPendingBindRow).map(pendingBindRow)
-    : [];
   return {
     ...(data as AppsPayload),
     default_app: defaultApp,
     shared_bots: parseSharedBots(data.shared_bots),
     available_apps: data.available_apps,
-    pending_installations: pending,
   };
 }
 /** One repository target row of `GET /:ref/api/targets` (product spec J1). */
@@ -2974,11 +2830,6 @@ export function formatCredits(rp: number, rpPerCredit?: number): string {
 }
 export function parseSettings(data: unknown): SettingsPayload | null {
   if (!isRecord(data)) return null;
-  // Claim rows are filtered, never trusted: a row that cannot name its
-  // installation and repository is dropped, and a non-array is no rows at all.
-  data.workspace_claims = Array.isArray(data.workspace_claims)
-    ? data.workspace_claims.filter(isWorkspaceRepoClaim)
-    : [];
   if (!isViewerRelation(data.viewer_relation)) return null;
   if (data.rp_per_credit !== undefined && !isStoredRpPerCredit(data.rp_per_credit)) return null;
   if (!isRecord(data.app)) return null;
@@ -3067,9 +2918,7 @@ export function parseSettings(data: unknown): SettingsPayload | null {
   if (data.app.sandbox_image_id !== undefined && typeof data.app.sandbox_image_id !== "string") return null;
   if (!isBotScope(data.app.scope)) return null;
   if (data.installation !== null && !isBoundInstallation(data.installation)) return null;
-  if (data.claim_setup_url !== undefined && !isNullableString(data.claim_setup_url)) return null;
-  if (!isPendingBindInstallationList(data.pending_installations)) return null;
-  if (!Array.isArray(data.installations) || !data.installations.every(isInstallationRow)) return null;
+  if (!isInstallationRowList(data.installations)) return null;
   if (!isProviderKeyRowList(data.keys)) return null;
   if (!Array.isArray(data.model_role_ids) || !isStringArray(data.model_role_ids)) return null;
   if (!Array.isArray(data.custom_provider_api_ids) || !isStringArray(data.custom_provider_api_ids)) return null;
@@ -3129,7 +2978,7 @@ export function parseBotSettings(data: unknown): BotSettingsPayload | null {
   ) {
     return null;
   }
-  if (!isPendingInstallationList(data.installations)) return null;
+  if (!isInstallationRowList(data.installations)) return null;
   if (!isProviderKeyRowList(data.keys)) return null;
   if (data.model_chain !== null && typeof data.model_chain !== "string") return null;
   if (!isRecord(data.model_roles) || !Array.isArray(data.model_chains)) return null;

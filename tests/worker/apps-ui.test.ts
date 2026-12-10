@@ -876,99 +876,6 @@ describe("a target on a shared bot is visible to the workspace that created it",
   });
 });
 
-describe("the settings payload's pending installations", () => {
-  const SHARED_APP_ID = 1099;
-  const SHARED_BOT_ID = "app-platform";
-
-  function seedInstallation(
-    db: ReturnType<typeof createAppsUiD1>,
-    botId: string,
-    installationId: number,
-    removed = false,
-  ): void {
-    db.raw
-      .prepare(
-        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
-         VALUES (?, ?, ?, 'acme', '2026-01-01 00:00:00', ${removed ? "datetime('now')" : "NULL"})`,
-      )
-      .run(`install-${installationId}`, botId, installationId);
-  }
-
-  function seedWorldWithBot(db: ReturnType<typeof createAppsUiD1>): void {
-    db.raw
-      .prepare(
-        `INSERT INTO workspaces (id, slug, name, created_by, created_at)
-         VALUES ('ws-other', 'ws-other', 'ws-other', NULL, datetime('now'))`,
-      )
-      .run();
-    db.raw.prepare(
-      `INSERT INTO github_apps
-           (id, github_slug, github_app_id, name, private_key_enc, webhook_secret_enc,
-            created_by, status, scope, shared_at, created_at, updated_at)
-         VALUES ('app-platform', 'platform-app', ?, 'Platform App', 'enc', 'enc', 'hubot',
-                 'active', 'shared', datetime('now'), datetime('now'), datetime('now'))`,
-    )
-    .run(SHARED_APP_ID);
-    db.raw
-      .prepare("INSERT OR REPLACE INTO app_workspaces (app_id, workspace_id) VALUES ('app-platform', 'ws-other')")
-      .run();
-  // The split pair AFTER the ws-other mapping, and the share scope on the
-  // bot row — the list keys on review_bots.scope.
-  syncSplitPair(db);
-    db.raw
-      .prepare("UPDATE review_bots SET scope = 'shared', shared_at = datetime('now') WHERE id = 'app-platform'")
-      .run();
-    db.raw
-      .prepare(
-        `INSERT INTO review_targets
-           (id, workspace_id, app_id, name, created_by, created_at, updated_at)
-         VALUES ('target-default', 'default', 'app-platform', 'Platform App', 'hubot',
-                 datetime('now'), datetime('now'))`,
-      )
-      .run();
-  }
-
-  async function settingsOf(db: ReturnType<typeof createAppsUiD1>): Promise<Record<string, unknown>> {
-    const res = await get(
-      `/dashboard/default/api/review-bots/${SHARED_BOT_ID}/settings`,
-      `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
-      makeEnv(db),
-    );
-    expect(res.status).toBe(200);
-    return (await res.json()) as Record<string, unknown>;
-  }
-
-  test("the bot payload carries no installation data — empty even when rows exist (D44)", async () => {
-    const db = await seededWorld();
-    seedWorldWithBot(db);
-    seedInstallation(db, "app-platform", 500);
-    seedInstallation(db, "app-platform", 600, true);
-    seedInstallation(db, "app-platform", 700);
-
-    const body = await settingsOf(db);
-    // D44: installations are GitHub-App data, never Review-Bot data — the
-    // payload's installation keys stay empty however many rows the
-    // installations table holds.
-    expect(body.pending_installations).toEqual([]);
-    expect(body.installation).toBeNull();
-    expect(body.target_id).toBe("target-default");
-    expect(body.workspace_id).toBe("default");
-  });
-
-  test("an empty pending set is [], never omitted", async () => {
-    const db = await seededWorld();
-    seedWorldWithBot(db);
-    expect((await settingsOf(db)).pending_installations).toEqual([]);
-
-    const owned = await get(
-      `/dashboard/default/api/review-bots/${MALLORY_BOT_ID}/settings`,
-      `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
-      makeEnv(db),
-    );
-    expect(((await owned.json()) as Record<string, unknown>).pending_installations).toEqual([]);
-  });
-});
-
 describe("a retained target on another workspace's bot grants no bot-scope write", () => {
   const CONSUMER_WS = "ws-consumer";
   const FOREIGN_APP_ID = MALLORY_APP_ID;
@@ -1603,8 +1510,8 @@ describe("F1/F3/F4 — the list reads the install state, the chain reaches every
   // user's own token …"), where the OAuth callback really redirects.
 });
 
-describe("F4 — pending-bind is a shared-App fact (D47)", () => {
-  test("an owned App is never offered a pending bind", async () => {
+describe("F4 — App detail offers no pending bind", () => {
+  test("an owned App carries no claim candidates and still lists its live installations", async () => {
     const db = await seededWorld();
     const appRow = db.raw
       .query("SELECT id FROM github_apps WHERE github_app_id = ?")
@@ -1619,11 +1526,8 @@ describe("F4 — pending-bind is a shared-App fact (D47)", () => {
 
     const body = (await (
       await get(`/dashboard/default/api/apps/${MALLORY_APP_ID}`, cookie, makeEnv(db))
-    ).json()) as {
-      pending_installations: unknown[];
-      installations: unknown[];
-    };
-    expect(body.pending_installations).toEqual([]);
+    ).json()) as { installations: unknown[] };
+    expect("pending_installations" in body).toBe(false);
     // The owned App's live installations are still listed: they are its own rows,
     // not a bind this workspace could perform.
     expect(body.installations).toHaveLength(1);

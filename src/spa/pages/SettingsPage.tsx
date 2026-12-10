@@ -45,7 +45,6 @@ import {
   seatSelectValue,
   splitModelChain,
   chainRowKey,
-  claimModeOf,
   moveChainEntry,
   type ChainTab,
   type BotConfigSections,
@@ -62,7 +61,7 @@ import {
 } from "./data";
 import { useSaveSignal } from "../components/save-signal";
 import { LoadingNotice, LoadFailedNotice, NoticeRegion, PageNotice, SaveInFlight, type OpNotice } from "./PageNotice";
-import { postInstallationBind, settingsErrorMessage, settingsOpOutcome } from "./settings-helpers";
+import { settingsErrorMessage, settingsOpOutcome } from "./settings-helpers";
 export type PendingAction =
   | { kind: "pause" | "resume" | "disable" | "enable" | "delete" }
   | { kind: "share" | "unshare" }
@@ -453,55 +452,53 @@ export function AppCredentialsTable({
  * Both scopes keep the same plain share link (derived from the cached GitHub
  * slug; an App whose metadata has not synced explains that instead of
  * rendering a dead link). Installing on GitHub is what records the
- * installation — the `installation.created` webhook writes `bot_installations`,
- * and the operator binds it to this target afterwards from the pending list
- * below. The block also names the target's bound installation — its account,
- * and when GitHub no longer has it, that reviews stopped until it comes back.
+ * installation — the `installation.created` webhook writes the installation
+ * fact the workspace attaches from the setup page. The block also names the
+ * target's bound installation — its account, and when GitHub no longer has it,
+ * that reviews stopped until it comes back.
  */
 export function AppInstallSection({
   locale,
   appId,
   app,
   installation,
-  pendingInstallations,
-  claimSetupUrl = null,
   blocked,
   showIdentity = true,
-  onReload,
 }: {
   locale: SpaBoot["locale"];
   appId: string;
   app: AppInstallApp;
   installation: SettingsManagePayload["installation"];
-  pendingInstallations: SettingsManagePayload["pending_installations"];
-  claimSetupUrl?: string | null;
   blocked: boolean;
   showIdentity?: boolean;
-  onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   const slug = app.github_slug;
   const name = appDisplayName(app);
   const href = appInstallHref(slug);
-  const [binding, setBinding] = useState<number | null>(null);
-  const [bindFailed, setBindFailed] = useState(false);
-  // The bind busy row belongs to the request that owns it: an older request's
-  // `finally` must not re-enable the button a newer request still holds.
-  const [bindOwnership] = useState(requestOwnership);
-  async function bindInstallation(installationId: number): Promise<void> {
-    const request = bindOwnership.begin();
-    setBinding(installationId);
-    setBindFailed(false);
+  const [connectBusy, setConnectBusy] = useState(false);
+  const [connectFailed, setConnectFailed] = useState(false);
+  // The connect entry starts Task 2's `connect` intent: the callback attaches
+  // every installation of this App the caller's GitHub account can reach.
+  async function connect(): Promise<void> {
+    if (connectBusy) return;
+    setConnectBusy(true);
+    setConnectFailed(false);
     try {
-      const outcome = await postInstallationBind(apiBase(), app.github_app_id ?? Number.NaN, installationId);
-      if (outcome === "failed") {
-        setBindFailed(true);
+      const { status, body: answer } = await postForm(
+        `${apiBase()}/api/apps/${app.github_app_id}/connect-installations`,
+        {},
+      );
+      const authorizeUrl =
+        status === 200 ? (JSON.parse(answer) as { authorize_url?: unknown }).authorize_url : undefined;
+      if (typeof authorizeUrl !== "string" || !authorizeUrl.startsWith("https://github.com/login/oauth/authorize")) {
+        setConnectFailed(true);
         return;
       }
-      // "setup" and "authorize" have already navigated the caller.
-      if (outcome === "authorize" || outcome === "setup") return;
-      await onReload({ background: true });
+      window.location.assign(authorizeUrl);
+    } catch {
+      setConnectFailed(true);
     } finally {
-      if (bindOwnership.owns(request)) setBinding(null);
+      setConnectBusy(false);
     }
   }
   const body = (
@@ -523,66 +520,18 @@ export function AppInstallSection({
       )}
       {blocked ? null : href === null ? (
         <p className="text-sm text-muted-foreground">{t(locale, "settings.installNoSlug")}</p>
-      ) : app.scope !== "shared" || pendingInstallations.length === 0 ? null : (
-        // The pending list is its own block: an installation this workspace
-        // already claimed (or a claim GitHub has since removed) must not hide a
-        // DIFFERENT installation it could still claim. The scope test stays
-        // because only a shared App is claimable at all — an owned App's
-        // install state is written at creation.
-        <div className="flex flex-col gap-2">
-          <p className="text-sm font-medium">{t(locale, "settings.claimPendingHeading")}</p>
-          {/* The eligibility and the irreversibility are the claim's own facts, not a warning. */}
-          <p className="text-xs text-muted-foreground">
-            {t(
-              locale,
-              claimModeOf(pendingInstallations[0]) === "repo"
-                ? "settings.claimRepoEligibility"
-                : "settings.claimExclusive",
-            )}{" "}
-            {t(locale, "settings.claimIrreversible")}
-          </p>
-          <p className="text-xs text-muted-foreground">{t(locale, "apps.installReturnHint")}</p>
-          <ul className="flex flex-col gap-2">
-            {pendingInstallations.map((row) => (
-              <li key={row.installation_id} className="flex items-center gap-2 text-sm">
-                <span>
-                  {row.account_login === null
-                    ? t(locale, "settings.installPendingUnknownAccount", {
-                        id: String(row.installation_id),
-                      })
-                    : row.account_login}
-                </span>
-                <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
-                {row.can_bind ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    className="w-fit"
-                    disabled={binding !== null}
-                    onClick={() => void bindInstallation(row.installation_id)}
-                  >
-                    {t(locale, "settings.claimAction")}
-                  </Button>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-          {bindFailed ? (
+      ) : null}
+      {blocked ? null : (
+        <div className="flex flex-wrap items-center gap-2" data-slot="connect-installations">
+          <Button type="button" variant="secondary" disabled={connectBusy} onClick={() => void connect()}>
+            {t(locale, "settings.installConnect")}
+          </Button>
+          <span className="text-xs text-muted-foreground">{t(locale, "settings.installConnectBody")}</span>
+          {connectFailed ? (
             <p role="status" className="text-sm text-(--tone-warn-fg)">
-              {t(locale, "settings.installBindFailed")}
+              {t(locale, "settings.installConnectUnavailable")}
             </p>
           ) : null}
-        </div>
-      )}
-      {blocked || claimSetupUrl === null ? null : (
-        <div className="flex flex-col gap-1" data-slot="claim-setup-url">
-          <p className="text-xs text-muted-foreground">
-            {t(locale, "settings.setupUrlLabel")}{" "}
-            <code className="select-all rounded bg-muted px-1 py-0.5 font-mono text-foreground">
-              {claimSetupUrl}
-            </code>
-          </p>
-          <p className="text-xs text-muted-foreground">{t(locale, "settings.setupUrlHint")}</p>
         </div>
       )}
       {installation === null ? null : (
@@ -621,11 +570,9 @@ export function AppInstallSection({
  * already names. Both figures come from `installations`, the one array the
  * payload hands this page, so a row can never disagree with the band.
  *
- * The read carries LIVE rows only (`listInstallations` filters
- * `removed_at IS NULL`), and the state column says so instead of leaving the
- * table to read as the App's full install history: an uninstalled installation
- * still has its own face in the install block above (the bound row says
- * reviews stopped), so it is not lost, only out of this roster.
+ * The read carries this workspace's LIVE attachments only (a removed one stays
+ * out of the roster), and `seen_at` is null until GitHub's webhook reports the
+ * row — the cell says "never" instead of inventing a sync time.
  */
 export function AppInstallationsSection({
   locale,
@@ -646,23 +593,10 @@ export function AppInstallationsSection({
     {
       header: t(locale, "settings.installationsLastSync"),
       cell: (row) => (
-        <span className="text-muted-foreground tabular-nums" title={row.seen_at}>
+        <span className="text-muted-foreground tabular-nums" title={row.seen_at ?? undefined}>
           {formatRelativeTime(row.seen_at, locale)}
         </span>
       ),
-    },
-    {
-      header: t(locale, "settings.installationsState"),
-      cell: (row) =>
-        row.bound_workspace_name == null ? (
-          <StatusBadge tone="success">{t(locale, "settings.installationsLive")}</StatusBadge>
-        ) : (
-          // A claim by any workspace reads as a warn: the owner identifies a
-          // foreign claimer by the name it does not recognise.
-          <span className="text-(--tone-warn-fg)">
-            {t(locale, "settings.claimBoundTo", { workspace: row.bound_workspace_name })}
-          </span>
-        ),
     },
   ];
   return (

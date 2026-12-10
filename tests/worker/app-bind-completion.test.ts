@@ -548,10 +548,10 @@ describe("mutual exclusion — the manual bind is not a repo claim's sibling", (
     expect(html).toContain(`name="installation_id" value="${INSTALLATION}"`);
     expect(html).toContain(`name="workspace" value="${CALLER_WS}"`);
     expect(html).toMatch(/name="intent" value="[^"]+"/);
-    expect(html).toContain(t("en", "settings.claimAction"));
+    expect(html).toContain(t("en", "settings.setupAttachAction"));
   });
 
-  test("a secret with a NULL client id answers credentials_incomplete, not the claim handoff", async () => {
+  test("a secret with a NULL client id answers credentials_incomplete, not the install handoff", async () => {
     // The App-user authorization cannot start without the client id, so the
     // refusal must not point at the setup flow: the direction is the App
     // creator's settings (QC2 F-008).

@@ -523,7 +523,7 @@ describe("the add-repository callback", () => {
 
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimResultHeading", { workspace: "Default" }));
+    expect(html).toContain(t("en", "settings.authorizationResultHeading", { workspace: "Default" }));
     expect(html).toContain('<span class="repo">acme-org/repo-9001</span>');
     expect(html).toContain('<span class="repo">acme-org/repo-9005</span>');
     expect(html).toContain(`href="/dashboard/default/repos"`);

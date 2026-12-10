@@ -1,5 +1,4 @@
 import { isDictionaryKey, t, type DictionaryKey, type Locale } from "../../i18n";
-import { postForm } from "../api";
 import { removeChanged } from "./data";
 import type { OpNotice } from "./PageNotice";
 
@@ -136,64 +135,4 @@ export function settingsOpOutcome(
     return { kind: "warn", message: t(locale, "settings.removeNoChange") };
   }
   return { kind: "success", message: successMessage ?? t(locale, "settings.changesSaved") };
-}
-
-/**
- * THE pending-installation bind flow, shared by the Apps list and the App
- * detail's install block: POST the bind, follow GitHub's authorize redirect
- * when the route asks for the account proof, hand the caller to the scoped
- * repo-claim setup when the route answers `repo_claims_available` (an App with
- * a stored secret binds per repository, never installation-wide), else report
- * that the bind landed and let the caller reload what it shows.
- *
- * `appGithubAppId` is the numeric GitHub App id the route parses — never the
- * local App row id — and the path carries `/api`, which is where the route is
- * registered.
- */
-export async function postInstallationBind(
-  base: string,
-  appGithubAppId: number,
-  installationId: number,
-  /** Last check before a GitHub OAuth redirect; false leaves the page where it is. */
-  beforeAuthorize: () => boolean = () => true,
-): Promise<"authorize" | "bound" | "setup" | "failed"> {
-  let status: number;
-  let body: string;
-  try {
-    ({ status, body } = await postForm(`${base}/api/apps/${appGithubAppId}/bind-installation`, {
-      installationId: String(installationId),
-    }));
-  } catch {
-    return "failed";
-  }
-  if (status === 409) {
-    // The one refusal with a supported recovery: the server names the scoped
-    // setup page. Only a same-site setup path is followed — never an off-site
-    // or relative-to-elsewhere URL.
-    try {
-      const refusal = JSON.parse(body) as { error?: unknown; setup_path?: unknown };
-      const setupPath = refusal.setup_path;
-      if (refusal.error === "repo_claims_available" && typeof setupPath === "string" && setupPath.startsWith("/setup/")) {
-        if (beforeAuthorize()) window.location.assign(setupPath);
-        return "setup";
-      }
-    } catch {
-      // A body that is not the refusal JSON falls through to the generic failure.
-    }
-  }
-  if (status !== 200) return "failed";
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return "failed";
-  }
-  const authorizeUrl = (parsed as { authorize_url?: unknown } | null)?.authorize_url;
-  if (typeof authorizeUrl === "string") {
-    // A bind completing after a workspace switch must not navigate the user
-    // away from the workspace they are now in.
-    if (beforeAuthorize()) window.location.assign(authorizeUrl);
-    return "authorize";
-  }
-  return "bound";
 }

@@ -244,7 +244,6 @@ describe("parseSettings — viewer_relation on every App-detail face", () => {
     official_workspace: true,
     can_configure_bot: true,
     installation: null,
-    pending_installations: [],
     viewer_relation: "created",
     workspace_id: "ws-1",
     target_id: "rt-1",
@@ -468,30 +467,10 @@ describe("parseApps — a pending row without can_bind is shown, not dropped", (
     available_apps: [],
     month_plan_rp: null,
     default_app: null,
-    pending_installations: rows,
   });
 
-  test("an older row survives with the bind action withheld", () => {
-    const parsed = parseApps(payload([pending]));
-    expect(parsed?.pending_installations).toEqual([
-      { ...pending, can_bind: false, claim_mode: "installation" },
-    ]);
-  });
 
-  test("a stated true is preserved, and rows mix without losing either", () => {
-    const parsed = parseApps(
-      payload([pending, { ...pending, installation_id: 8802, can_bind: true }]),
-    );
-    expect(parsed?.pending_installations?.map((row) => [row.installation_id, row.can_bind])).toEqual([
-      [8801, false],
-      [8802, true],
-    ]);
-  });
 
-  test("a malformed can_bind is still a refusal — absence is the only thing tolerated", () => {
-    expect(parseApps(payload([{ ...pending, can_bind: "yes" }]))?.pending_installations).toEqual([]);
-    expect(parseApps(payload([{ ...pending, can_bind: null }]))?.pending_installations).toEqual([]);
-  });
 });
 
 /**
@@ -710,28 +689,6 @@ describe("amount guards — the parsers apply the writer's domain", () => {
 });
 
 describe("repository authorization handoff", () => {
-  test("claim_state is required and carried on every listed repository", () => {
-    const parsed = parseInstallationRepositories({
-      repositories: [
-        { repo_id: 1, owner: "acme", name: "api", claimed: false, claim_state: "unclaimed" },
-        { repo_id: 2, owner: "acme", name: "web", claimed: true, claim_state: "claimed" },
-      ],
-      degraded: true,
-    });
-    expect(parsed).toEqual({
-      repositories: [
-        { repo_id: 1, owner: "acme", name: "api", claimed: false, claim_state: "unclaimed" },
-        { repo_id: 2, owner: "acme", name: "web", claimed: true, claim_state: "claimed" },
-      ],
-      degraded: true,
-    });
-    expect(parseInstallationRepositories({ repositories: [{ repo_id: 1, owner: "acme", name: "api", claimed: false }] })).toBeNull();
-    expect(
-      parseInstallationRepositories({
-        repositories: [{ repo_id: 1, owner: "acme", name: "api", claimed: false, claim_state: "taken" }],
-      }),
-    ).toBeNull();
-  });
 
   test("parseTargetCreate reads the authorization handoff, and refuses a malformed one", () => {
     expect(

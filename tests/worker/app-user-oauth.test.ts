@@ -18,10 +18,7 @@ import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue, signValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
 import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
-import {
-  fetchUserInstallationRepositories,
-  probeRepoAdmin,
-} from "../../src/dashboard/github-app-metadata";
+import { fetchUserInstallationRepositories } from "../../src/dashboard/github-app-metadata";
 import { mintAppUserState } from "../../src/dashboard/index";
 import { createMigratedTestD1, seedDefaultMemberships, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
@@ -766,7 +763,7 @@ describe("the app-callback success path", () => {
     );
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimResultHeading", { workspace: "Default" }));
+    expect(html).toContain(t("en", "settings.authorizationResultHeading", { workspace: "Default" }));
     // The result page names what landed and what GitHub refused.
     expect(html).toContain('<span class="repo">acme-org/repo-11</span>');
     expect(html).toContain('<span class="repo">acme-org/repo-13</span>');
@@ -882,16 +879,14 @@ describe("a large installation is listed, not capped", () => {
     );
     expect(res.status).toBe(413);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimInstallationTooLargeTitle"));
+    expect(html).toContain(t("en", "settings.setupTooLargeTitle"));
     // The face is HTML-escaped; the copy itself must reach the reader intact.
     expect(html.replaceAll("&#39;", "'")).toContain(
-      t("en", "settings.claimInstallationTooLarge", { id: String(INSTALLATION) }),
+      t("en", "settings.setupTooLarge", { id: String(INSTALLATION) }),
     );
-    // Actionable: it names the split-installation remedy, and is not the
-    // sign-in-failed page with its retry-only copy.
-    expect(html).toContain("split the installation");
+    // Actionable: it names the remedy, and is not the sign-in-failed page.
+    expect(html).toContain("smaller groups of repositories");
     expect(html).not.toContain(t("en", "common.error.signInErrorTitle"));
-    expect(html).not.toContain(t("en", "settings.claimProbeRetry"));
     expect(claimCount(db)).toBe(0);
     expect(installStateRows(db, CALLER_WS)).toBe(0);
     // One page was read; the budget refusal happens before the next fetch.
@@ -1080,27 +1075,4 @@ describe("the GitHub helpers fail closed", () => {
     }
   });
 
-  test("probeRepoAdmin answers admin, other, other on 404, and unknown otherwise", async () => {
-    const responses: Array<Response | Error> = [
-      new Response(JSON.stringify({ permission: "admin" }), { status: 200 }),
-      new Response(JSON.stringify({ permission: "write" }), { status: 200 }),
-      new Response("{}", { status: 404 }),
-      new Response("{}", { status: 500 }),
-      new Response("{}", { status: 200 }),
-      new Error("timeout"),
-    ];
-    let call = 0;
-    globalThis.fetch = (async () => {
-      const next = responses[call];
-      call += 1;
-      if (next instanceof Error) throw next;
-      return next;
-    }) as unknown as typeof fetch;
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("admin");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("other");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("other");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("unknown");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("unknown");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("unknown");
-  });
 });

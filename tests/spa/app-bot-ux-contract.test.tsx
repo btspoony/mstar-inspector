@@ -119,7 +119,6 @@ function managerPayload(): SettingsManagePayload {
     official_workspace: true,
     can_configure_bot: true,
     installation: null,
-    pending_installations: [],
     blocked: false,
     blocked_reason: null,
     workspace_id: WORKSPACE_ID,

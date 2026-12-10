@@ -7,46 +7,40 @@
 <!--
   Out-of-console flow family — the standalone operation shell (proposal).
 
-  Origin: the setup/claim faces (GET /setup/{appId}, /setup/{appId}/result) render
-  as unstyled raw HTML — setupDocument() in src/dashboard/index.ts emits no
-  stylesheet — while the rest of the console paints Signal-Cyan surfaces (owner
-  report, 2026-12-01). This page is the layout reference for restyling them.
+  Origin: the App installation setup face (GET /setup/{appId}) renders as
+  unstyled raw HTML while the rest of the console paints Signal-Cyan surfaces.
+  This page is the layout reference for restyling it.
 
   Status: proposal. A static reference page — not built, not a shipped component.
-  Shipped faces it converges: src/dashboard/index.ts — setupConfirmPage (~5810),
-  claimResultPage (~5739), claimNoticePage (~5704), fullyClaimedNotice (~5677) —
-  plus the shared error surface errorPage() in src/dashboard/views.ts (~606).
+  Shipped faces it converges: src/dashboard/index.ts — setupConfirmPage,
+  setupNoticePage, boundNotice — plus the shared error surface errorPage() in
+  src/dashboard/views.ts.
 
   Shape of this file:
   1. the shell anatomy — the nine regions every member of the class gets, each
      marked required or optional, drawn once on a specimen;
-  2. four claim-family screens on that shell: setup confirmation, claim result
-     (with the mixed yours/others variant), the notices, the refusal face.
+  2. the setup confirmation and its notices: choose a workspace, attach, or read
+     why the installation cannot be attached.
+
+  The face installs only: confirming attaches the installation to the chosen
+  workspace, and repositories are added later from the Apps page. There is no
+  repository table, claim CTA or result page here.
 
   Theme: dark is the console default (unset = dark). The light face is this same
   document with data-theme="light" on <html>; no toggle ships in the prototype.
 
   Copy: every product string is the shipped value from src/i18n/zh-CN.ts
-  (settings.claim*, settings.install*, common.oauth.*, nav.*, appDetail.documentPage),
-  so this reference cannot teach a label the product never renders — change one,
-  change both. Two copy facts the owner corrected here:
-  - a claim is PER REPOSITORY and bound to one workspace, so the retired
-    installation-exclusive wording (claimExclusive / claimConflict) is absent from
-    every repo-claim face; eligibility and residue are settings.claimRepoEligibility
-    + settings.claimRepoNote;
-  - "已认领" has no shipped badge string: an owned row carries the shipped
-    settings.claimBoundTo ("已由 {workspace} 占用"), a taken row carries
-    targets.addDialog.claimedElsewhere, and the result face states ownership with
-    settings.claimResultClaimed.
+  (settings.setup*, settings.install*, common.oauth.*, nav.*), so this reference
+  cannot teach a label the product never renders — change one, change both.
 
-  Illustrative only: App, installation, repository and workspace data. The anatomy
-  legend and the footnote are this page's own chrome, not product copy.
+  Illustrative only: App, installation and workspace data. The anatomy legend
+  and the footnote are this page's own chrome, not product copy.
 
   Zero-JS POST semantics stay visible: one <form method="post"> per workspace,
   carrying the signed intent, installation id and workspace id. A GET never starts
   OAuth, exactly like the shipped face.
 -->
-<title>此安装可被认领 — Morning Star Inspector</title>
+<title>将此应用安装到工作区 — Morning Star Inspector</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -326,8 +320,8 @@
 
         <div class="card" data-region="3">
           <div data-region="4">
-            <h1>此安装可被认领</h1>
-            <p class="lede">此安装为多个工作区服务：认领只会把你具有 admin 权限的仓库取到你选择的工作区，其余仓库仍留在原处。</p>
+            <h1>将此 App 安装到工作区</h1>
+            <p class="lede">此安装会归属你选择的工作区。其仓库稍后在应用页面添加。</p>
           </div>
 
           <dl class="facts" data-region="5">
@@ -336,22 +330,27 @@
           </dl>
 
           <div class="group" data-region="6">
-            <h2>你具有 admin 权限的仓库</h2>
-            <ul class="rows">
-              <li><span class="repo">acme-enterprise/platform-api</span><span class="pill accent">可认领</span></li>
-              <li><span class="repo">acme-enterprise/web-console</span><span class="pill">已被其他工作区占用</span></li>
+            <h2>工作区</h2>
+            <ul class="ws">
+              <li class="selected" aria-current="true">
+                <span class="radio" aria-hidden="true"></span>
+                <span class="ws-name">晨星平台组</span>
+              </li>
+              <li>
+                <span class="radio" aria-hidden="true"></span>
+                <span class="ws-name">平台运维组</span>
+              </li>
             </ul>
           </div>
 
-          <div class="notice neutral" data-region="7">只有你具有 admin 权限的仓库会被认领；已被其他工作区认领的仓库仍归该工作区所有。</div>
+          <div class="notice neutral" data-region="7">此 App 未保存 OAuth client secret，因此该安装整体绑定给账号管理员。</div>
 
           <div class="actions" data-region="8">
-            <button class="btn btn-primary" type="button">认领到本工作区</button>
-            <a class="btn btn-secondary" href="#">重新检查仓库列表</a>
+            <button class="btn btn-primary" type="button">安装到本工作区</button>
             <a class="link" href="#">应用</a>
           </div>
 
-          <div class="meta" data-region="9"><p>认领无法在此撤销——本页不提供解绑，也不提供转移。</p></div>
+          <div class="meta" data-region="9"><p>安装后，仓库在应用页面逐个添加。</p></div>
         </div>
       </figure>
 
@@ -384,7 +383,7 @@
         <li>
           <span class="n">6</span>
           <span class="term">内容槽 <span class="tag opt">可选</span></span>
-          <p>仓库行或工作区选择；行落在 <code>surface-inset</code> 上、以细线分隔，每行最多一个 tone 药丸，三态各自成色：可认领（accent）、已被其他工作区占用（neutral）、已由本工作区占用（success）。</p>
+          <p>工作区选择行；行落在 <code>surface-inset</code> 上、以细线分隔。每个候选各带一个零 JS 的 <code>&lt;form method="post"&gt;</code>，只有预选那行的按钮是 primary。</p>
         </li>
         <li>
           <span class="n">7</span>
@@ -406,32 +405,20 @@
   </section>
 
   <!-- ============================================================ -->
-  <!-- 2 · THE CLAIM FAMILY ON THAT SHELL                           -->
+  <!-- 2 · THE SETUP FACE ON THAT SHELL                             -->
   <!-- ============================================================ -->
 
-  <!-- ---- setup confirmation: the repo-claim face (screenshot case) ---- -->
-  <h2 class="section-h">认领 · 安装确认</h2>
+  <!-- ---- setup confirmation: choose the workspace that receives it ---- -->
+  <h2 class="section-h">安装 · 工作区确认</h2>
 
   <div class="card">
-    <h1>此安装可被认领</h1>
-    <p class="lede">此安装为多个工作区服务：认领只会把你具有 admin 权限的仓库取到你选择的工作区，其余仓库仍留在原处。</p>
+    <h1>将此 App 安装到工作区</h1>
+    <p class="lede">此安装会归属你选择的工作区。其仓库稍后在应用页面添加。</p>
 
     <dl class="facts">
       <dt>账号</dt><dd>acme-enterprise</dd>
       <dt>安装 ID</dt><dd class="id">51234567</dd>
     </dl>
-
-    <div class="group">
-      <h2>你具有 admin 权限的仓库</h2>
-      <p class="lede">你具有 admin 权限的仓库具备认领资格，可认领到你选择的工作区——回调只认领 GitHub 当时仍授予你的那些仓库。</p>
-      <ul class="rows">
-        <li><span class="repo">acme-enterprise/platform-api</span><span class="pill accent">可认领</span></li>
-        <li><span class="repo">acme-enterprise/web-console</span><span class="pill accent">可认领</span></li>
-        <li><span class="repo">acme-enterprise/docs-site</span><span class="pill">已被其他工作区占用</span></li>
-        <li><span class="repo">acme-enterprise/console-docs</span><span class="pill ok">已由 晨星平台组 占用</span></li>
-      </ul>
-      <p class="note">只有你具有 admin 权限的仓库会被认领；已被其他工作区认领的仓库仍归该工作区所有。</p>
-    </div>
 
     <ul class="ws">
       <li class="selected" aria-current="true">
@@ -441,7 +428,7 @@
           <input type="hidden" name="installation_id" value="51234567" />
           <input type="hidden" name="workspace" value="ws-morning" />
           <input type="hidden" name="intent" value="signed-intent-token" />
-          <button class="btn btn-primary btn-sm" type="submit">认领到本工作区</button>
+          <button class="btn btn-primary btn-sm" type="submit">安装到本工作区</button>
         </form>
       </li>
       <li>
@@ -451,126 +438,49 @@
           <input type="hidden" name="installation_id" value="51234567" />
           <input type="hidden" name="workspace" value="ws-ops" />
           <input type="hidden" name="intent" value="signed-intent-token" />
-          <button class="btn btn-secondary btn-sm" type="submit">认领到本工作区</button>
-        </form>
-      </li>
-      <li>
-        <span class="radio" aria-hidden="true"></span>
-        <span class="ws-name">设计系统组</span>
-        <form method="post" action="/setup/01j9app">
-          <input type="hidden" name="installation_id" value="51234567" />
-          <input type="hidden" name="workspace" value="ws-design" />
-          <input type="hidden" name="intent" value="signed-intent-token" />
-          <button class="btn btn-secondary btn-sm" type="submit">认领到本工作区</button>
+          <button class="btn btn-secondary btn-sm" type="submit">安装到本工作区</button>
         </form>
       </li>
     </ul>
-
-    <div class="meta">
-      <p>认领无法在此撤销——本页不提供解绑，也不提供转移。</p>
-    </div>
   </div>
 
-  <!-- the no-preview body: the listing/probe did not finish in budget -->
-  <p class="state-h">同一确认页 · 未能在预算内列出仓库</p>
+  <!-- the secret-less App: the whole installation binds to one workspace -->
+  <p class="state-h">同一确认页 · App 未保存 OAuth client secret</p>
   <div class="card flat">
-    <div class="notice warn" style="margin-top: 0;">
-      GitHub 未能在本页允许的时间内列完此安装的仓库，因此此处不显示仓库列表。提交后仍只会认领你具有 admin 权限的仓库，由回调决定结果。
-    </div>
-    <div class="actions">
-      <a class="btn btn-secondary" href="#">重新检查仓库列表</a>
-      <a class="link" href="#">应用</a>
-    </div>
-  </div>
-
-  <!-- ---- claim result ---- -->
-  <h2 class="section-h">认领 · 结果</h2>
-
-  <div class="card">
-    <h1>晨星平台组 已认领的仓库</h1>
-    <p class="lede">当前由 晨星平台组 认领</p>
-
-    <div class="group">
-      <ul class="rows">
-        <li><span class="repo">acme-enterprise/platform-api</span></li>
-        <li><span class="repo">acme-enterprise/web-console</span></li>
-        <li><span class="repo">acme-enterprise/design-tokens</span></li>
-      </ul>
-      <p class="note">本次尝试跳过了已被其他工作区认领的仓库。</p>
-    </div>
-
-    <div class="actions">
-      <a class="btn btn-primary" href="#">应用</a>
-    </div>
-  </div>
-
-  <!-- revisit variant: this workspace owns some rows; the rest sit with others -->
-  <p class="state-h">结果变体 · 本工作区持有部分仓库，其余仍在别的工作区</p>
-  <div class="card flat">
-    <h1>晨星平台组 已认领的仓库</h1>
-    <p class="lede">当前由 晨星平台组 认领</p>
-    <div class="group">
-      <ul class="rows">
-        <li><span class="repo">acme-enterprise/platform-api</span><span class="pill ok">已由 晨星平台组 占用</span></li>
-        <li><span class="repo">acme-enterprise/web-console</span><span class="pill ok">已由 晨星平台组 占用</span></li>
-      </ul>
-    </div>
-    <div class="group">
-      <p class="note" style="margin-top: 0;">本次尝试跳过了已被其他工作区认领的仓库。</p>
-      <ul class="rows" style="margin-top: var(--spacing-2);">
-        <li><span class="repo">acme-enterprise/design-tokens</span><span class="pill">已被其他工作区占用</span></li>
-        <li><span class="repo">acme-enterprise/docs-site</span><span class="pill">已被其他工作区占用</span></li>
-      </ul>
-    </div>
-    <div class="actions">
-      <a class="btn btn-secondary" href="#">应用</a>
-    </div>
-  </div>
-
-  <!-- empty verdict: nothing landed for this workspace -->
-  <p class="state-h">结果变体 · 本次尝试没有认领到任何仓库</p>
-  <div class="card flat">
-    <h1>晨星平台组 已认领的仓库</h1>
-    <p class="lede">本次尝试没有为 晨星平台组 认领到任何仓库：它尝试的仓库已被其他工作区认领。</p>
-    <div class="actions">
-      <a class="btn btn-secondary" href="#">应用</a>
+    <div class="notice neutral" style="margin-top: 0;">
+      此 App 未保存 OAuth client secret，因此该安装整体绑定给账号管理员。
     </div>
   </div>
 
   <!-- ---- notices ---- -->
-  <h2 class="section-h">通知 · 拒绝与无事可做</h2>
+  <h2 class="section-h">通知 · 已绑定与拒绝</h2>
 
   <div class="card">
-    <h1>此安装已被认领</h1>
-    <p class="lede">此安装已整体归属 晨星平台组。其仓库都属于该工作区，此处没有可认领的内容。</p>
+    <h1>此安装已被绑定</h1>
+    <p class="lede">此安装已整体绑定给 晨星平台组。其仓库都属于该工作区，此处没有可执行的操作。</p>
     <div class="actions">
-      <a class="btn btn-secondary" href="#">应用</a>
+      <a class="btn btn-secondary" href="#">继续安装</a>
     </div>
   </div>
 
   <div class="card warn">
-    <h1>此安装已被认领</h1>
-    <p class="lede">此安装已被其他工作区整体认领，其仓库不可在此认领。</p>
+    <h1>此安装已被绑定</h1>
+    <p class="lede">此安装已整体绑定给其他工作区，其仓库不在此处可用。</p>
   </div>
 
   <div class="card warn">
-    <h1>没有可认领的仓库</h1>
-    <p class="lede">此安装属于 GitHub 账号 acme-enterprise，但你不是其中任何仓库的管理员。认领需要至少一个仓库的 admin 权限，因此未写入任何认领。</p>
+    <h1>尚未配置 App 授权</h1>
+    <p class="lede">此 App 已保存 OAuth client secret，但还没有 client id，因此暂时无法安装。请由 App 的创建者重新保存一次 client secret，以同时写入 client id，之后 setup 链接即可恢复正常。</p>
   </div>
 
   <div class="card warn">
-    <h1>尚未配置仓库级认领</h1>
-    <p class="lede">此 App 已保存 OAuth client secret，但还没有 client id，因此无法开始仓库级认领。请由 App 的创建者重新保存一次 client secret，以同时写入 client id，之后 setup 链接即可恢复正常。</p>
+    <h1>此安装过大，无法在此列出</h1>
+    <p class="lede">GitHub 未能在本 Worker 允许的时间内列出安装 51234567 的仓库，因此没有安装任何内容。请让该组织 owner 把 App 安装到更小的仓库分组后再试。</p>
   </div>
 
   <div class="card warn">
-    <h1>此安装过大，无法在此认领</h1>
-    <p class="lede">GitHub 未能在本 Worker 允许的时间内列出安装 51234567 的仓库，因此没有写入任何认领。请让该组织 owner 把 App 安装到更小的仓库分组（拆分安装），再从新的 setup 链接重新认领。</p>
-  </div>
-
-  <div class="card warn">
-    <h1>无法完成认领</h1>
-    <p class="lede">该工作区已不能再认领此安装。请重新打开 setup 链接并选择其他工作区。</p>
+    <h1>工作区不可用</h1>
+    <p class="lede">该工作区已不能再接收此安装。请重新打开 setup 链接并选择其他工作区。</p>
   </div>
 
   <!-- ---- the shared refusal face ---- -->
@@ -590,7 +500,7 @@
     </div>
   </div>
 
-  <p class="state-h">403 · 账号管理员拒绝，并带上唯一的解锁方式（claimNoticePage + claimCreatorSetupPending）</p>
+  <p class="state-h">403 · 账号管理员拒绝（setupNoticePage + common.oauth.accountAdminRequired）</p>
   <div class="refusal" style="padding-top: 0;">
     <div class="card">
       <span class="brand">
@@ -599,10 +509,7 @@
       </span>
       <h1 style="margin-top: var(--spacing-4);">禁止访问</h1>
       <div class="notice danger" style="margin-top: 0;">
-        该安装属于 GitHub 账号 acme-enterprise。请使用能够管理该安装的账号登录，然后重新认领。
-      </div>
-      <div class="meta">
-        <p>需由 App 的创建者先保存其 OAuth client secret，才能进行仓库级认领；在此之前，此安装只能由账号管理员整体认领。</p>
+        该安装属于 GitHub 账号 acme-enterprise。请使用能够管理该安装的账号登录，然后重新安装。
       </div>
     </div>
   </div>
@@ -625,15 +532,12 @@
 
   <div class="footnote">
     <p><b>原型说明</b>：内容列 880px；一个操作一张卡，标题在卡内（与 shipped 的 section&gt;h2 同构）；同一页的第二种正文收在卡下安静的变体卡里，不另起标题。</p>
-    <p><b>认领模型</b>：认领按仓库、绑定到工作区，不是整台安装归某个工作区独占。仓库行三态：<code>installPending</code>（可认领，accent 药丸）、<code>targets.addDialog.claimedElsewhere</code>（已被其他工作区占用，neutral 药丸）、<code>claimBoundTo</code>（已由本工作区占用，success 药丸）。结果页不重复药丸，改用 <code>claimResultClaimed</code> 整句说「当前由 … 认领」——i18n 没有独立的「已认领」徽标文案，故不造。</p>
-    <p><b>已删文案</b>：<code>claimExclusive</code> / <code>claimConflict</code> 属于旧的「整台安装独占」模型，认领面上不再出现；不可逆事实只保留 <code>claimIrreversible</code>，且只放在本页确实不提供解绑的位置（页脚说明）。</p>
+    <p><b>安装模型</b>：确认只做一件事——把该安装归属到所选工作区（<code>attachInstallations</code>）。仓库不在本页操作，之后在应用页面逐个添加（记得授权、认领、建 target）。本页没有仓库表、没有待认领列表、没有结果页。</p>
     <p><b>并发提交</b>：每个工作区一个 <code>&lt;form method="post"&gt;</code>（hidden 字段：installation_id / workspace / intent）。同一时刻只有选中的候选是 primary，其余为 secondary，因此永不出现两个 primary；GET 从不启动 OAuth。</p>
-    <p><b>不在本页的旧面</b>：shipped 的 <code>setupConfirmPage</code> 还有 <code>repoFace: false</code> 分支——没有存 client secret 的 App 仍按整台安装认领，那份文案（<code>claimExclusive</code> / <code>claimConflict</code>）在那里仍然成立。本原型只画按仓库认领的家族；改造时该分支单独处理，不要用这里的行级模型去套它。</p>
-    <p><b>信息边界</b>：shipped 结果页只列本工作区的仓库，其他工作区仅以 <code>claimResultSkipped</code> 一句带过、不点名。混排变体画的是两种行级状态的并置证明，他人仓库名不来自产品载荷。</p>
+    <p><b>两条启动</b>：App 保存了 OAuth client secret 时，提交启动 App 用户授权（<code>attach</code> 意图）；未保存时沿用账号管理员的整台绑定。两条路径都只写安装事实。</p>
     <p><b>主题</b>：默认 dark（未设置即 dark 的控制台约定）；light 面为同一文档把 <code>&lt;html&gt;</code> 改成 <code>data-theme="light"</code>，本页不带切换器。</p>
     <p><b>错误面的偏离</b>：shipped 的 <code>errorPage()</code> 把这句话再包进 <code>common.error.signInErrorBody</code>（「登录失败。{message} 未创建会话。请返回 /dashboard/login 重试。」），于是一段话里出现两句和两个返回目标。按「一句话 + 一个返回」的契约，这里只画 <code>common.oauth.bindUnavailable</code> 本身加一个返回控制台的链接；改造时把 <code>errorPage()</code> 的包裹句一并去掉。</p>
   </div>
-
 </main>
 </body>
 </html>

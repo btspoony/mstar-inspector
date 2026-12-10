@@ -14,7 +14,7 @@ import { type Element as DomElement } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppsPage, AppsView } from "../../src/spa/pages/AppsPage";
-import type { AppsPayload, AvailableAppCard, PendingBindRow } from "../../src/spa/pages/data";
+import type { AppsPayload, AvailableAppCard } from "../../src/spa/pages/data";
 import { PREFETCH_INTENT_MS } from "../../src/spa/query-cache";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
@@ -30,7 +30,6 @@ const card = (overrides: Partial<AvailableAppCard> = {}): AvailableAppCard => ({
   owned: true,
   is_platform: false,
   installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
-  pending_installations: [],
   ...overrides,
 });
 
@@ -80,22 +79,11 @@ const render = (data: AppsPayload, overrides: ViewOverrides = {}): string =>
         canCreate: overrides.canCreate ?? true,
         canManage: overrides.canManage,
         createBlock: overrides.createBlock,
-        claimWorkspaceId: overrides.claimWorkspaceId ?? "ws_a",
         onRetry: () => {},
       }),
     ),
   );
 
-const PENDING: PendingBindRow = {
-  installation_id: 88123,
-  account_login: "acme-org",
-  seen_at: "2026-12-01T08:14:00Z",
-  app_id: "app-1",
-  app_github_app_id: 101,
-  app_name: "Demo App",
-  can_bind: true,
-  claim_mode: "installation",
-};
 
 const BOOT: SpaBoot = {
   locale: "en",
@@ -183,19 +171,6 @@ describe("three installation facts and their actions", () => {
     expect(html).not.toContain(t("en", "apps.cardStatePending"));
   });
 
-  test("a claim step reads as incomplete and offers Continue", () => {
-    const html = render(
-      payload([
-        card({
-          installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
-        }),
-      ]),
-    );
-    expect(html).toContain(t("en", "apps.cardStatePending"));
-    expect(html).toContain(t("en", "apps.cardContinue"));
-    expect(html).toContain(t("en", "apps.cardNextClaim"));
-    expect(html).not.toContain(t("en", "apps.cardStateInstalled"));
-  });
 
   test("a Bot step reads as incomplete and names the Bot selection", () => {
     const html = render(
@@ -208,7 +183,6 @@ describe("three installation facts and their actions", () => {
     expect(html).toContain(t("en", "apps.cardStatePending"));
     expect(html).toContain(t("en", "apps.cardContinue"));
     expect(html).toContain(t("en", "apps.cardNextBots"));
-    expect(html).not.toContain(t("en", "apps.cardNextClaim"));
   });
 
   test("an installed App opens its existing detail face", () => {
@@ -265,25 +239,7 @@ describe("the card action is the scoped continuation", () => {
   });
 });
 
-describe("members read the cards without an action", () => {
-  test("no install, continue or claim control renders for a member", () => {
-    const html = render(
-      payload([
-        card({
-          installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
-          pending_installations: [{ ...PENDING, can_bind: false }],
-        }),
-      ]),
-      { canManage: false, canCreate: false, createBlock: "role" },
-    );
-    expect(html).toContain(t("en", "apps.cardStatePending"));
-    expect(html).toContain(t("en", "apps.cardManager"));
-    expect(html).not.toContain('data-slot="app-card-continue"');
-    expect(html).not.toContain(t("en", "settings.claimAction"));
-  });
-});
-
-/** Mount the page over a stubbed list read and return the claim controls. */
+/** Mount the page over a stubbed list read. */
 async function mountCards(data: AppsPayload, boot: SpaBoot = BOOT) {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
   const realFetch = globalThis.fetch;
@@ -298,14 +254,9 @@ async function mountCards(data: AppsPayload, boot: SpaBoot = BOOT) {
   const root = createRoot(container as unknown as Element);
   await act(async () => root.render(createElement(AppsPage, { boot })));
   await act(async () => {});
-  const claimButtons = (): DomElement[] =>
-    [...win.document.querySelectorAll("button")].filter(
-      (node) => node.textContent === t("en", "settings.claimAction"),
-    );
   return {
     win,
     sent,
-    claimButtons,
     link: (slot: string): DomElement | null => win.document.querySelector(`[data-slot="${slot}"]`),
     text: (): string => win.document.body.textContent ?? "",
     async click(node: DomElement | null | undefined) {
@@ -323,79 +274,10 @@ async function mountCards(data: AppsPayload, boot: SpaBoot = BOOT) {
 }
 
 describe("pending account candidates ride on their card", () => {
-  test("a legacy shared candidate carries the account and the installation-wide terms", () => {
-    const html = render(payload([card({ pending_installations: [PENDING] })]));
-    expect(html).toContain("acme-org");
-    expect(html).toContain(t("en", "settings.installPending"));
-    expect(html).toContain(t("en", "settings.claimExclusive"));
-    expect(html).toContain(t("en", "settings.claimIrreversible"));
-    expect(html).not.toContain(t("en", "settings.claimRepoEligibility"));
-    expect(html.split(t("en", "settings.claimAction")).length - 1).toBe(1);
-  });
 
-  test("one claim click posts to the registered bind route and stays on the page", async () => {
-    const page = await mountCards(payload([card({ pending_installations: [PENDING] })]));
-    try {
-      expect(page.claimButtons()).toHaveLength(1);
-      await page.click(page.claimButtons()[0]);
-      const posts = page.sent.filter((request) => request.method === "POST");
-      expect(posts.map((post) => post.url)).toEqual(["/dashboard/acme/api/apps/101/bind-installation"]);
-      expect(page.win.location.pathname).toBe("/dashboard/acme/apps");
-      expect(page.text()).toContain(t("en", "settings.installBindFailed"));
-    } finally {
-      await page.cleanup();
-    }
-  });
 
-  test("a repo-claim candidate enters the scoped setup page instead of binding", async () => {
-    const page = await mountCards(
-      payload([
-        card({
-          id: "app-repo",
-          pending_installations: [{ ...PENDING, app_id: "app-repo", claim_mode: "repo" }],
-        }),
-      ]),
-    );
-    try {
-      // No installation-wide bind for an App whose claims are per repository.
-      expect(page.claimButtons()).toHaveLength(0);
-      const link = page.link("claim-setup");
-      expect(link?.getAttribute("href")).toBe("/setup/app-repo?installation_id=88123&workspace=ws_a");
-      expect(link?.textContent).toBe(t("en", "settings.claimAction"));
-      expect(page.text()).toContain(t("en", "settings.claimRepoEligibility"));
-      expect(page.text()).toContain(t("en", "settings.claimIrreversible"));
-      await page.click(link);
-      expect(page.sent.filter((request) => request.method === "POST")).toHaveLength(0);
-    } finally {
-      await page.cleanup();
-    }
-  });
 
-  test("a candidate the server refuses to bind offers no action at all", () => {
-    const html = render(payload([card({ pending_installations: [{ ...PENDING, can_bind: false }] })]));
-    expect(html).toContain(t("en", "settings.installPending"));
-    expect(html).not.toContain(t("en", "settings.claimAction"));
-  });
 
-  test("two candidates of one App stay on that App's one card", async () => {
-    const html = render(
-      payload([
-        card({
-          pending_installations: [
-            { ...PENDING, installation_id: 88001, account_login: "acme-org" },
-            { ...PENDING, installation_id: 88002, account_login: "acme-labs" },
-          ],
-        }),
-      ]),
-    );
-    await withMarkup(html, (container) => {
-      const cards = container.querySelectorAll('[data-slot="available-app-card"]');
-      expect(cards).toHaveLength(1);
-      expect(cards[0]?.textContent).toContain("acme-org");
-      expect(cards[0]?.textContent).toContain("acme-labs");
-      expect(cards[0]?.querySelectorAll("button")).toHaveLength(2);
-    });
-  });
 });
 
 describe("the honest unavailable faces", () => {
