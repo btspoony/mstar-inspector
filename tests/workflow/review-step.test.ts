@@ -18,7 +18,7 @@ import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
-import { appendRequiredClassifiedEvent } from "../../src/store/attempt-log-store";
+import { appendRequiredClassifiedEvent, readAttemptEvents } from "../../src/store/attempt-log-store";
 import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
@@ -582,6 +582,36 @@ describe("the refusal's measurement is durable before anything settles", () => {
     };
   }
 
+  /**
+   * A DB seam that faults the FIRST required classified insert (the dedicated
+   * statement), leaving the handoff carrier untouched — the diagnostic, not the
+   * carrier, is what must be retried.
+   */
+  function classifiedInsertFault(db: TestD1): { DB: unknown; faults: () => number } {
+    const base = db as never as {
+      prepare: (query: string) => Record<string, unknown>;
+      batch: (statements: unknown[]) => Promise<unknown>;
+    };
+    let faults = 0;
+    return {
+      DB: {
+        prepare: (query: string) => {
+          const statement = base.prepare(query);
+          if (!query.includes("ON CONFLICT DO NOTHING")) return statement;
+          const run = (statement.run as (...args: unknown[]) => Promise<unknown>).bind(statement);
+          statement.run = (...args: unknown[]) => {
+            if (faults > 0) return run(...args);
+            faults += 1;
+            return Promise.reject(new Error("the event store is unavailable"));
+          };
+          return statement;
+        },
+        batch: (statements: unknown[]) => base.batch(statements),
+      },
+      faults: () => faults,
+    };
+  }
+
   function carrier(db: TestD1): Record<string, unknown> | null {
     const row = db.raw
       .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
@@ -681,6 +711,93 @@ describe("the refusal's measurement is durable before anything settles", () => {
     expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA });
     expect(classifiedRows(db)).toBe(1);
     expect(terminalized).toContain("input-refused");
+    // The SUPPORTED reader must show it even though the ordinary budget is spent
+    // and the row is the newest: the required fact displaces an ordinary row.
+    const events = await readAttemptEvents(db as never, ATTEMPT_ID);
+    expect(
+      events.filter(
+        (event) => event.event === "workflow_review_classified" && event.data.class === "adoption_input_overflow",
+      ),
+    ).toHaveLength(1);
+    expect(events.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+  });
+
+  test("a transient classified-insert failure does not conclude the refusal", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    const fault = classifiedInsertFault(db);
+    deps.env = { ...deps.env, DB: fault.DB as never };
+
+    // No platform retry in this double: the invocation surfaces the fault. What
+    // matters is that the refusal itself was NOT concluded on the lost diagnostic.
+    await runReviewAttemptWorkflow(
+      deps,
+      makeAttemptRef(payload, ATTEMPT_ID),
+      rpcStepDouble([]),
+      async () => {},
+    ).catch(() => {});
+    expect(fault.faults()).toBe(1);
+    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA });
+    expect(classifiedRows(db)).toBe(0);
+    expect(terminalized).not.toContain("input-refused");
+    const classifiedFailures = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .get() as { n: number };
+    expect(classifiedFailures.n).toBe(0);
+  });
+
+  test("the retry writes exactly one classified event and one refusal", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    const fault = classifiedInsertFault(db);
+    deps.env = { ...deps.env, DB: fault.DB as never };
+
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    let prepares = 0;
+    const counted = (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as
+        | ((ctx: unknown) => Promise<unknown>)
+        | undefined;
+      if (typeof callback !== "function") return [configOrCallback, maybeCallback] as const;
+      const wrapped = async (ctx: unknown) => {
+        if (name === "prepare") prepares += 1;
+        return callback(ctx);
+      };
+      return typeof configOrCallback === "function"
+        ? ([wrapped, maybeCallback] as const)
+        : ([configOrCallback, wrapped] as const);
+    };
+    const retrying = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const [first, second] = counted(name, configOrCallback, maybeCallback);
+        try {
+          return await inner(name, first, second);
+        } catch (err) {
+          if (name !== "prepare") throw err;
+          return inner(name, first, second);
+        }
+      },
+    } as unknown as typeof base;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), retrying, async () => {});
+
+    expect(prepares).toBe(2);
+    expect(fault.faults()).toBe(1);
+    expect(classifiedRows(db)).toBe(1);
+    const events = await readAttemptEvents(db as never, ATTEMPT_ID);
+    expect(
+      events.filter(
+        (event) => event.event === "workflow_review_classified" && event.data.class === "adoption_input_overflow",
+      ),
+    ).toHaveLength(1);
+    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA });
+    expect(terminalized).toEqual(["input-refused"]);
+    const failures = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .get() as { n: number };
+    expect(failures.n).toBe(1);
   });
 
   test("overlapping required inserts cannot double the classified fact", async () => {
@@ -717,7 +834,8 @@ describe("the refusal's measurement is durable before anything settles", () => {
       appendRequiredClassifiedEvent(delayedDb as never, event),
       appendRequiredClassifiedEvent(delayedDb as never, event),
     ]);
-    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(results.filter((result) => result === "written")).toHaveLength(1);
+    expect(results.filter((result) => result === "present")).toHaveLength(1);
     expect(classifiedRows(db)).toBe(1);
   });
 });

@@ -1102,10 +1102,11 @@ const INPUT_OVERFLOW_CLASS = "adoption_input_overflow";
  *    the scheduled lane a typed fact it can map to `input-refused` through the
  *    Check's frozen identity. A failed write is transient — the step retries
  *    rather than settling with its only measurement lost;
- * 2. the classified catalog event is the operator diagnostic. It is best-effort:
- *    the ordinary event budget may already be spent, and the dedicated insert is
- *    atomically once-per-attempt (partial unique index), so a lost reply or an
- *    overlapping retry can never double it.
+ * 2. the classified catalog event is the REQUIRED operator diagnostic, separate
+ *    from the carrier. Its dedicated insert bypasses the ordinary event budget and
+ *    is atomically once-per-attempt (partial unique index): a lost reply or an
+ *    overlapping retry is a successful no-op, while an invalid envelope or a
+ *    failed write THROWS, so the step retries instead of losing the diagnostic.
  */
 async function recordInputOverflow(
   deps: ProcessDeps,
