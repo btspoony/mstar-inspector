@@ -11201,6 +11201,89 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(FAILURE_SUMMARIES[failureCodeOf(failure)]).toContain("Nothing was charged");
   });
 
+  test("a replayed admission keeps the FIRST refusal after the bound is raised", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const ref = makeRef(payload);
+    // Production always owns the attempt's handoff before prepare; the carrier
+    // is written onto it.
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+
+    const first = await prepareAttempt(deps, ref);
+    expect(first.kind).toBe("failed");
+    const frozen = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(frozen.leaf).not.toBeNull();
+    const frozenMeasures = JSON.parse(frozen.leaf!) as { bytes: number; limit: number };
+
+    // The workspace widens the bound; the SAME attempt must not re-measure.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 100000 WHERE id = 'default'").run();
+    const replay = await prepareAttempt(deps, ref);
+    expect(replay.kind).toBe("failed");
+    if (replay.kind !== "failed") throw new Error(`the replay did not refuse: ${replay.kind}`);
+    expect(failureCodeOf(replay.failure)).toBe("review.input.oversized");
+    expect(replay.failure.message).toContain(`${frozenMeasures.bytes} bytes`);
+    expect(replay.failure.message).toContain(`${frozenMeasures.limit}-byte`);
+
+    // The carrier still names the FIRST decision.
+    const after = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(JSON.parse(after.leaf!)).toMatchObject(frozenMeasures);
+  });
+
+  test("an unrelated head-bearing failure never adopts a Check", async () => {
+    const { deps, db } = await makeDeps();
+    const begins: string[] = [];
+    const terminalized: string[] = [];
+    deps.checks = {
+      begin: async () => {
+        begins.push("begin");
+        return HANDLE;
+      },
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async (input: { outcome: string }) => {
+        terminalized.push(input.outcome);
+      },
+    } as never;
+    const ref = makeRef(makePayload());
+
+    expect(
+      await settleAttemptFailure(
+        deps,
+        ref,
+        {
+          class: "failure",
+          phase: "prepare",
+          stage: "pipeline",
+          headSha: SHA,
+          runnerReturned: false,
+          message: "an ordinary prepare fault after the head was known",
+          sendAttemptPublicationId: null,
+        },
+        null,
+      ),
+    ).toEqual({ kind: "ok" });
+
+    // Only the deterministic refusal may re-adopt a frozen Check identity.
+    expect(begins).toHaveLength(0);
+    expect(terminalized).toHaveLength(0);
+    expect(failureRows(db)).toHaveLength(1);
+  });
+
   test("settlement writes one failure row and one distinct Check conclusion for the refusal", async () => {
     const { deps, db } = await makeDeps();
     const terminalized: Array<{ publicationId: string | null; outcome: string }> = [];

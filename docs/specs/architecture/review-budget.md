@@ -679,13 +679,16 @@ tier table, the per-tier floors, the saturation point or the refusal vocabulary 
 A paid result can be durable while its Workflow instance is gone. `collect` needs the prepared attempt,
 which existed only in the step's recorded result, so the live path writes it down ONCE: the prepare
 step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_input_json` and arms
-`adoption_next_attempt_ms`, both BEFORE the paid step. The effective bound is the workspace's
-`adoption_input_max_bytes`, read ONCE at that point and clamped to the platform ceiling
-(`WORKFLOW_INPUT_MAX_BYTES`): an absent, retired or unreadable choice answers the SAME ceiling rather
-than inventing a stricter bound. A snapshot above that bound is a DETERMINISTIC refusal — the step
-returns a terminal `review.input.oversized` record, with one classified diagnostic carrying the measured
-bytes, the limit and the heaviest retained field NAMES (attribution hints, never a partition and never a
-value), so the platform retries nothing and no paid call starts. A snapshot that cannot be serialized,
+`adoption_next_attempt_ms`, both BEFORE the paid step. Input ADMISSION is decided inside the prepare phase BEFORE any billing: the
+exact snapshot is inspected against the workspace's `adoption_input_max_bytes`, read ONCE there and
+clamped to the platform ceiling (`WORKFLOW_INPUT_MAX_BYTES`); an absent, retired or unreadable choice
+answers the SAME ceiling rather than inventing a stricter bound. A snapshot above that bound is a
+DETERMINISTIC refusal — the phase returns a terminal `review.input.oversized` record without charging,
+so the reservation the preflight made is surrendered and no paid call starts. Its carrier and its one
+classified diagnostic (measured bytes, limit and the heaviest retained field NAMES — attribution hints,
+never a partition and never a value) commit in ONE D1 batch, and a replay CONSUMES the first recorded
+refusal instead of re-reading the mutable bound. An admitted snapshot keeps the existing charge path
+unchanged. A snapshot that cannot be serialized,
 does not round-trip, cannot be stored or would redefine an existing input also REFUSES the paid step;
 only the size refusal is terminal-by-classification — the others remain ordinary retryable failures.
 

@@ -69,6 +69,8 @@ import {
   readRecheckAttribution,
   markRefusalPending,
   recordAttemptObservation,
+  inputRefusalStatement,
+  readInputRefusal,
   recordKnownStop,
   recordReviewedHead,
   attemptFailureStoryExists,
@@ -234,7 +236,8 @@ import {
   type AttemptEventOutcome,
   type AttemptEventSource,
 } from "../contracts/log-event";
-import { appendAttemptEvents } from "../store/attempt-log-store";
+import { appendAttemptEvents, requiredClassifiedEventStatement } from "../store/attempt-log-store";
+import type { D1Like } from "../store/types";
 import { nextAttemptEventMs } from "./sandbox-observer";
 import {
   buildPreparedDegradedBody,
@@ -281,6 +284,7 @@ import {
   EXEC_TIMEOUT_GIT_MS,
   INLINE_RESOLVE_BUDGET_MS,
   POST_RUNNER_READ_BUDGET_MS,
+  getWorkspaceAdoptionInputMaxBytes,
   runnerTimeoutMs,
   WORKFLOW_INPUT_MAX_BYTES,
   parseNumstatSize,
@@ -4297,116 +4301,6 @@ async function preparePhase(
     await check.begin(lifecycleScope, githubAppId, headSha);
   }
 
-  const { reviewId, executionToken, authorization } = credit;
-  const usageNow = new Date();
-  const usageOccurredAt = usageNow.toISOString();
-  const usageMonth = quotaMonth(usageNow);
-  try {
-    // A SaaS execution settles the multiplier the preflight pinned, so a bot
-    // row that changed while the container was provisioned cannot split the
-    // reservation from the charge that must settle it.
-    const multiplier =
-      credit.multiplier ?? (await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId));
-    if (multiplier === null) {
-      throw new Error(`no live review bot '${payload.botRef.botId}' to price this execution`);
-    }
-    const { charged, refused } = await chargeUsage(deps.env.DB, {
-      reviewId,
-      executionToken,
-      workspaceId: usageWorkspaceId,
-      occurredAt: usageOccurredAt,
-      month: usageMonth.month,
-      level,
-      multiplier,
-      source: usageSource,
-      botId: payload.botRef.botId,
-      ...(authorization === null ? {} : { creditAuthorization: authorization }),
-    });
-    if (!charged) {
-      if (authorization !== null && refused !== undefined) {
-        // A settlement that did not land is a FINANCIAL answer: it blocks here
-        // instead of degrading to the RP-only "review continues" rule.
-        throw refused === "insufficient-credits"
-          ? new InsufficientCreditsError(`the workspace's Credits no longer cover this ${level} review`)
-          : new BillingAuthorizationError(
-              `the Credit charge was refused for this ${level} review (${refused})`,
-              "review.config.unresolved",
-            );
-      }
-      if (refused === "price-out-of-domain") {
-        throw new Error(
-          `charge refused: bot '${payload.botRef.botId}' prices this ${level} review outside the RP domain`,
-        );
-      }
-      if (!(await hasUsageEventForExecutionToken(deps.env.DB, executionToken))) {
-        throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
-      }
-      deps.log.info(
-        { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId },
-        "usage already charged for this execution token — nothing appended",
-      );
-      emitExecutionEvent(deps, attemptId, "workflow_usage_applied", {
-        applied: false,
-        reason: "already_charged",
-      });
-    }
-    // The usage fact holds (this charge or a replay), so the reservation is
-    // settled: `prepareAttempt`'s `finally` must not surrender it.
-    if (authorization !== null) credit.consumed = true;
-  } catch (err) {
-    if (authorization !== null) {
-      // Financial fail-closed: a refused or unproven SaaS debit ends the
-      // attempt terminally. The hold is surrendered by `prepareAttempt`'s
-      // `finally`, and nothing here may log a degraded usage row.
-      throw err instanceof InsufficientCreditsError || err instanceof BillingAuthorizationError
-        ? err
-        : new BillingAuthorizationError(
-            `the Credit charge could not be settled: ${err instanceof Error ? err.message : String(err)}`,
-          );
-    }
-    const detail = err instanceof Error ? err.message : String(err);
-    const applied: true | false | "unknown" = await hasUsageEventForExecutionToken(
-      deps.env.DB,
-      executionToken,
-    ).catch(() => "unknown" as const);
-    deps.log.warn(
-      { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId, usage_applied: applied },
-      `usage_events row not written (review continues): ${detail}`,
-    );
-    emitExecutionEvent(
-      deps,
-      attemptId,
-      "workflow_usage_applied",
-      { applied, reason: "row_not_written" },
-      { outcome: applied === true ? "ok" : applied === false ? "failed" : "unknown" },
-    );
-    try {
-      await deps.failureStore.record({
-        target_id: payload.targetId,
-        installation_id: payload.installation_id,
-        owner: payload.owner,
-        repo: payload.repo,
-        pr_number: payload.pr_number,
-        head_sha: headSha,
-        stage: "usage",
-        code: "review.metering.unrecorded",
-        trackId: attemptId,
-        message: FAILURE_SUMMARIES["review.metering.unrecorded"],
-        error: `usage_events row not written: ${detail} ${JSON.stringify({
-          reviewId,
-          workspaceId: usageWorkspaceId,
-          executionToken,
-          source: usageSource,
-          applied,
-        })}`,
-      });
-    } catch (recordErr) {
-      const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
-      deps.log.warn(fields, `review_failures insert failed (usage failure, review continues): ${recordDetail}`);
-      emitStoreFault(deps, attemptId, "review_failures", "write", recordDetail);
-    }
-  }
-
   const captureMs = Date.now();
   let pendingApplyFailed = false;
   try {
@@ -5098,9 +4992,7 @@ async function preparePhase(
     seats_reason: seatSelection.reason,
   };
   check.fields = fields;
-  return {
-    kind: "prepared",
-    prepared: {
+  const admittedSnapshot: PreparedAttempt = {
       headSha,
       runnerDeadlineMs: anchor.execDeadlineMs,
       runnerRequestedMs: anchor.requestedBudgetMs,
@@ -5131,8 +5023,122 @@ async function preparePhase(
       catalogExcluded: [...catalogExcluded],
       catalogBudgetExcluded: [...catalogBudgetExcluded],
       budgetExcluded: [...budgetExcluded],
-    },
   };
+  // Input admission is decided BEFORE any billing or paid step: a deterministic
+  // refusal must cost nothing and record itself once.
+  const admission = await admitAttemptInput(deps, ref, admittedSnapshot);
+  if (admission.kind === "refused") return { kind: "failed", failure: admission.failure };
+  const { reviewId, executionToken, authorization } = credit;
+  const usageNow = new Date();
+  const usageOccurredAt = usageNow.toISOString();
+  const usageMonth = quotaMonth(usageNow);
+  try {
+    // A SaaS execution settles the multiplier the preflight pinned, so a bot
+    // row that changed while the container was provisioned cannot split the
+    // reservation from the charge that must settle it.
+    const multiplier =
+      credit.multiplier ?? (await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId));
+    if (multiplier === null) {
+      throw new Error(`no live review bot '${payload.botRef.botId}' to price this execution`);
+    }
+    const { charged, refused } = await chargeUsage(deps.env.DB, {
+      reviewId,
+      executionToken,
+      workspaceId: usageWorkspaceId,
+      occurredAt: usageOccurredAt,
+      month: usageMonth.month,
+      level,
+      multiplier,
+      source: usageSource,
+      botId: payload.botRef.botId,
+      ...(authorization === null ? {} : { creditAuthorization: authorization }),
+    });
+    if (!charged) {
+      if (authorization !== null && refused !== undefined) {
+        // A settlement that did not land is a FINANCIAL answer: it blocks here
+        // instead of degrading to the RP-only "review continues" rule.
+        throw refused === "insufficient-credits"
+          ? new InsufficientCreditsError(`the workspace's Credits no longer cover this ${level} review`)
+          : new BillingAuthorizationError(
+              `the Credit charge was refused for this ${level} review (${refused})`,
+              "review.config.unresolved",
+            );
+      }
+      if (refused === "price-out-of-domain") {
+        throw new Error(
+          `charge refused: bot '${payload.botRef.botId}' prices this ${level} review outside the RP domain`,
+        );
+      }
+      if (!(await hasUsageEventForExecutionToken(deps.env.DB, executionToken))) {
+        throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
+      }
+      deps.log.info(
+        { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId },
+        "usage already charged for this execution token — nothing appended",
+      );
+      emitExecutionEvent(deps, attemptId, "workflow_usage_applied", {
+        applied: false,
+        reason: "already_charged",
+      });
+    }
+    // The usage fact holds (this charge or a replay), so the reservation is
+    // settled: `prepareAttempt`'s `finally` must not surrender it.
+    if (authorization !== null) credit.consumed = true;
+  } catch (err) {
+    if (authorization !== null) {
+      // Financial fail-closed: a refused or unproven SaaS debit ends the
+      // attempt terminally. The hold is surrendered by `prepareAttempt`'s
+      // `finally`, and nothing here may log a degraded usage row.
+      throw err instanceof InsufficientCreditsError || err instanceof BillingAuthorizationError
+        ? err
+        : new BillingAuthorizationError(
+            `the Credit charge could not be settled: ${err instanceof Error ? err.message : String(err)}`,
+          );
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    const applied: true | false | "unknown" = await hasUsageEventForExecutionToken(
+      deps.env.DB,
+      executionToken,
+    ).catch(() => "unknown" as const);
+    deps.log.warn(
+      { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId, usage_applied: applied },
+      `usage_events row not written (review continues): ${detail}`,
+    );
+    emitExecutionEvent(
+      deps,
+      attemptId,
+      "workflow_usage_applied",
+      { applied, reason: "row_not_written" },
+      { outcome: applied === true ? "ok" : applied === false ? "failed" : "unknown" },
+    );
+    try {
+      await deps.failureStore.record({
+        target_id: payload.targetId,
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        head_sha: headSha,
+        stage: "usage",
+        code: "review.metering.unrecorded",
+        trackId: attemptId,
+        message: FAILURE_SUMMARIES["review.metering.unrecorded"],
+        error: `usage_events row not written: ${detail} ${JSON.stringify({
+          reviewId,
+          workspaceId: usageWorkspaceId,
+          executionToken,
+          source: usageSource,
+          applied,
+        })}`,
+      });
+    } catch (recordErr) {
+      const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
+      deps.log.warn(fields, `review_failures insert failed (usage failure, review continues): ${recordDetail}`);
+      emitStoreFault(deps, attemptId, "review_failures", "write", recordDetail);
+    }
+  }
+
+  return { kind: "prepared", prepared: admittedSnapshot };
 }
 
 /**
@@ -7418,6 +7424,109 @@ export function inspectWorkflowInput(
   return { kind: "overflow", bytes, limit, sections: heaviestSections(snapshot.prepared) };
 }
 
+/** What the prepare's ONE input admission concluded. */
+export type InputAdmission = { kind: "admitted" } | { kind: "refused"; failure: PhaseFailure };
+
+/** The terminal record for a measured refusal, through the ONE classifier. */
+function inputRefusalFailure(
+  ref: AttemptRef,
+  headSha: string,
+  measurements: { bytes: number; limit: number; sections: readonly string[] },
+): PhaseFailure {
+  const failure = phaseFailureRecord(
+    {
+      phase: "prepare",
+      stage: "pipeline",
+      headSha,
+      runnerReturned: false,
+      tier: ref.level,
+      budgetMs: 0,
+      changedLines: null,
+      sendAttemptPublicationId: null,
+    },
+    new WorkflowInputOverflowError(measurements.bytes, measurements.limit, measurements.sections, headSha),
+  );
+  if (failure === null) throw new Error("the typed input refusal produced no phase record");
+  return failure;
+}
+
+/**
+ * Commit the refusal's TWO facts in ONE batch: the attempt's carrier and the
+ * required classified event. A failed batch leaves neither, so the caller's
+ * retry re-measures and commits the pair once; it never records half a pair.
+ */
+async function recordInputRefusalAtomic(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  headSha: string,
+  overflow: { bytes: number; limit: number; sections: readonly string[] },
+): Promise<void> {
+  const nowMs = Date.now();
+  const carrier = inputRefusalStatement(deps.env.DB, {
+    attemptId: ref.attemptId,
+    refusal: {
+      code: "review.input.oversized",
+      headSha,
+      bytes: overflow.bytes,
+      limit: overflow.limit,
+      sections: [...overflow.sections],
+    },
+    nowMs,
+  });
+  const event = requiredClassifiedEventStatement(deps.env.DB, {
+    source: "workflow",
+    event: "workflow_review_classified",
+    attempt_id: ref.attemptId,
+    delivery_key: deliveryKeyOf(ref.payload),
+    workflow_instance: ref.attemptId,
+    phase: "prepare",
+    outcome: "refused",
+    error_code: "review.input.oversized",
+    data: {
+      class: "adoption_input_overflow",
+      max_bytes: overflow.limit,
+      required_bytes: overflow.bytes,
+      overflow_sections: [...overflow.sections],
+    },
+  });
+  const db = deps.env.DB as unknown as D1Like;
+  const results = await db.batch([carrier, event]);
+  // The carrier's UPDATE is the authority: a batch that matched no handoff row
+  // (and left no fact behind) is a store fault, never a refusal without evidence.
+  if ((results[0]?.meta.changes ?? 0) === 0 && (await readInputRefusal(db, ref.attemptId)) === null) {
+    throw new Error("the input refusal was not recorded on the attempt — retrying the prepare step");
+  }
+}
+
+/**
+ * The ONE input admission, decided BEFORE billing and before any paid step.
+ *
+ * An already-recorded refusal is CONSUMED first: its frozen measurements are the
+ * attempt's first durable decision, so a replay never re-reads the mutable
+ * workspace bound and never re-measures a different answer. Otherwise the
+ * effective workspace bound is read once, the snapshot is inspected once, and an
+ * overflow commits its two facts atomically before the terminal record is
+ * returned. A serialization failure stays an ordinary retryable fault.
+ */
+export async function admitAttemptInput(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  prepared: PreparedAttempt,
+): Promise<InputAdmission> {
+  const recorded = await readInputRefusal(deps.env.DB, ref.attemptId);
+  if (recorded !== null) {
+    return { kind: "refused", failure: inputRefusalFailure(ref, recorded.headSha, recorded) };
+  }
+  const bound = await getWorkspaceAdoptionInputMaxBytes(deps.env.DB, ref.usageWorkspaceId);
+  const inspection = inspectWorkflowInput(ref, prepared, bound.maxBytes);
+  if (inspection.kind === "unserializable") {
+    throw new Error("the adoption input did not serialize — refusing the paid step");
+  }
+  if (inspection.kind === "ok") return { kind: "admitted" };
+  await recordInputRefusalAtomic(deps, ref, prepared.headSha, inspection);
+  return { kind: "refused", failure: inputRefusalFailure(ref, prepared.headSha, inspection) };
+}
+
 /**
  * Decode and VALIDATE a stored snapshot against the attempt it claims to be.
  * Anything that does not round-trip to the same attempt, head and version is a
@@ -7828,12 +7937,16 @@ async function settleAttemptFailureCore(
     "sendAttemptPublicationId" in failure && failure.sendAttemptPublicationId !== null
       ? { publicationId: failure.sendAttemptPublicationId }
       : null;
-  // A resumed step has no in-memory settlement: its prepare checkpoint (or a
-  // recorded handoff) is replayed without re-running preparePhase, so the Check
-  // authority must be re-adopted from the attempt's FROZEN identity — never
-  // inferred from the head alone.
+  // A resumed step has no in-memory settlement. Only the DETERMINISTIC input
+  // refusal, which must conclude the Check it already claimed before the host
+  // died, re-adopts the attempt's FROZEN identity; every other failure class
+  // keeps its existing rule (an in-memory settlement or nothing), so an
+  // unrelated head-bearing failure can never adopt a Check.
   const check =
-    maybeSettlement(deps, attemptId) ?? (headSha === null ? undefined : await settlementFor(deps, ref, headSha));
+    maybeSettlement(deps, attemptId) ??
+    (code === "review.input.oversized" && headSha !== null
+      ? await settlementFor(deps, ref, headSha)
+      : undefined);
   const sandboxMayExist = launch !== null;
   const runnerStartedAt = launch !== null && "launchedAtMs" in launch ? launch.launchedAtMs : undefined;
   const elapsed = runnerStartedAt === undefined ? {} : { elapsed_ms: Date.now() - runnerStartedAt };

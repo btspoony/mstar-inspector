@@ -78,7 +78,7 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
   "review.budget.runner_spent":
     "This review used up its time budget while analysing the changes. Nothing was published.",
   "review.input.oversized":
-    "This review was refused because the material prepared for it is larger than the review input limit allows. Nothing was charged. Reduce the size of this change, or ask a workspace owner to raise the review input limit, then trigger a new review.",
+    "This review was refused because the material prepared for it is larger than the review input limit allows. Nothing was charged. Reduce the size of this change, then trigger a new review; the limit can only be changed within the platform's maximum.",
   "review.paid.reply_lost":
     "The review process was started but its result never came back. Whether it finished is unknown, and nothing was published.",
   "review.output.invalid":

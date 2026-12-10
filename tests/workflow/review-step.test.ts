@@ -553,11 +553,15 @@ describe("the refusal's measurement is durable before anything settles", () => {
   });
 
   /**
-   * A DB seam that faults the FIRST handoff write carrying the refusal carrier
-   * (the authoritative measurement). The classified event is best-effort by
-   * design, so only the carrier decides whether the step retries.
+   * A DB seam that faults the FIRST batch carrying the refusal pair (tagged by
+   * the carrier statement's SQL). `reject` leaves the transaction untouched;
+   * `land-then-lose` commits the pair and then loses the reply — the window the
+   * atomic write and the replay consumption exist for.
    */
-  function carrierFault(db: TestD1, mode: "reject" | "land-then-lose"): { DB: unknown; faults: () => number } {
+  function refusalBatchFault(
+    db: TestD1,
+    mode: "reject" | "land-then-lose",
+  ): { DB: unknown; faults: () => number } {
     const base = db as never as {
       prepare: (query: string) => Record<string, unknown>;
       batch: (statements: unknown[]) => Promise<unknown>;
@@ -567,50 +571,20 @@ describe("the refusal's measurement is durable before anything settles", () => {
       DB: {
         prepare: (query: string) => {
           const statement = base.prepare(query);
-          if (!query.includes("knownInputRefusal")) return statement;
-          const run = (statement.run as (...args: unknown[]) => Promise<unknown>).bind(statement);
-          statement.run = (...args: unknown[]) => {
-            if (faults > 0) return run(...args);
-            faults += 1;
-            return mode === "reject"
-              ? Promise.reject(new Error("the handoff store refused the carrier"))
-              : run(...args).then(() => {
-                  throw new Error("the handoff store lost its reply");
-                });
-          };
+          statement.__refusalPair = query.includes("knownInputRefusal");
           return statement;
         },
-        batch: (statements: unknown[]) => base.batch(statements),
-      },
-      faults: () => faults,
-    };
-  }
-
-  /**
-   * A DB seam that faults the FIRST required classified insert (the dedicated
-   * statement), leaving the handoff carrier untouched — the diagnostic, not the
-   * carrier, is what must be retried.
-   */
-  function classifiedInsertFault(db: TestD1): { DB: unknown; faults: () => number } {
-    const base = db as never as {
-      prepare: (query: string) => Record<string, unknown>;
-      batch: (statements: unknown[]) => Promise<unknown>;
-    };
-    let faults = 0;
-    return {
-      DB: {
-        prepare: (query: string) => {
-          const statement = base.prepare(query);
-          if (!query.includes("ON CONFLICT DO NOTHING")) return statement;
-          const run = (statement.run as (...args: unknown[]) => Promise<unknown>).bind(statement);
-          statement.run = (...args: unknown[]) => {
-            if (faults > 0) return run(...args);
-            faults += 1;
-            return Promise.reject(new Error("the event store is unavailable"));
-          };
-          return statement;
+        batch: async (statements: unknown[]) => {
+          const carriesPair = statements.some(
+            (statement) => (statement as { __refusalPair?: unknown }).__refusalPair === true,
+          );
+          if (!carriesPair || faults > 0) return base.batch(statements);
+          faults += 1;
+          if (mode === "reject") throw new Error("the store refused the refusal pair");
+          // Commit, then lose the reply.
+          await base.batch(statements);
+          throw new Error("the store lost its reply for the refusal pair");
         },
-        batch: (statements: unknown[]) => base.batch(statements),
       },
       faults: () => faults,
     };
@@ -645,14 +619,14 @@ describe("the refusal's measurement is durable before anything settles", () => {
   test("a refused carrier write propagates instead of settling the refusal", async () => {
     const terminalized: string[] = [];
     const { deps, db, payload } = await refusalDeps(terminalized);
-    const fault = carrierFault(db, "reject");
+    const fault = refusalBatchFault(db, "reject");
     deps.env = { ...deps.env, DB: fault.DB as never };
 
     // The step-level fault reaches the platform, which is what retries it: the
     // refusal itself must never settle on a lost measurement.
     await expect(
       runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble([]), async () => {}),
-    ).rejects.toThrow(/could not be recorded/);
+    ).rejects.toThrow(/refused the refusal pair/);
     expect(fault.faults()).toBe(1);
     expect(carrier(db)).toBeNull();
     expect(terminalized).not.toContain("input-refused");
@@ -662,28 +636,47 @@ describe("the refusal's measurement is durable before anything settles", () => {
     expect(classifiedFailures.n).toBe(0);
   });
 
-  test("a carrier lost reply is resolved by the read-back, with one measurement", async () => {
+  test("a lost batch reply is retried and the committed pair is consumed once", async () => {
     const terminalized: string[] = [];
     const { deps, db, payload } = await refusalDeps(terminalized);
-    const fault = carrierFault(db, "land-then-lose");
+    const fault = refusalBatchFault(db, "land-then-lose");
     deps.env = { ...deps.env, DB: fault.DB as never };
 
     let prepares = 0;
     const base = inlineWorkflowStep();
     const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
-    const counting = {
+    // Count CALLBACK invocations: the retry re-enters the same callback.
+    const counted = (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as
+        | ((ctx: unknown) => Promise<unknown>)
+        | undefined;
+      if (typeof callback !== "function") return [configOrCallback, maybeCallback] as const;
+      const wrapped = async (ctx: unknown) => {
+        if (name === "prepare") prepares += 1;
+        return callback(ctx);
+      };
+      return typeof configOrCallback === "function"
+        ? ([wrapped, maybeCallback] as const)
+        : ([configOrCallback, wrapped] as const);
+    };
+    const retrying = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
-        if (name === "prepare") prepares += 1;
-        return inner(name, configOrCallback, maybeCallback);
+        const [first, second] = counted(name, configOrCallback, maybeCallback);
+        try {
+          return await inner(name, first, second);
+        } catch (err) {
+          if (name !== "prepare") throw err;
+          return inner(name, first, second);
+        }
       },
     } as unknown as typeof base;
 
-    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), counting, async () => {});
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), retrying, async () => {});
 
-    // The write landed and only its reply was lost: the read-back answers, so
-    // the step neither retries nor loses the fact.
-    expect(prepares).toBe(1);
+    // The batch committed and only its reply was lost: the retry consumes the
+    // recorded refusal instead of writing a second one.
+    expect(prepares).toBe(2);
     expect(fault.faults()).toBe(1);
     // One carrier, one classified row, one terminal record.
     expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA, limit: 1 });
@@ -786,7 +779,7 @@ describe("the refusal's measurement is durable before anything settles", () => {
   test("a transient classified-insert failure does not conclude the refusal", async () => {
     const terminalized: string[] = [];
     const { deps, db, payload } = await refusalDeps(terminalized);
-    const fault = classifiedInsertFault(db);
+    const fault = refusalBatchFault(db, "reject");
     deps.env = { ...deps.env, DB: fault.DB as never };
 
     // No platform retry in this double: the invocation surfaces the fault. What
@@ -798,7 +791,8 @@ describe("the refusal's measurement is durable before anything settles", () => {
       async () => {},
     ).catch(() => {});
     expect(fault.faults()).toBe(1);
-    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA });
+    // The pair commits atomically: the failed batch left NEITHER fact.
+    expect(carrier(db)).toBeNull();
     expect(classifiedRows(db)).toBe(0);
     expect(terminalized).not.toContain("input-refused");
     const classifiedFailures = db.raw
@@ -810,7 +804,7 @@ describe("the refusal's measurement is durable before anything settles", () => {
   test("the retry writes exactly one classified event and one refusal", async () => {
     const terminalized: string[] = [];
     const { deps, db, payload } = await refusalDeps(terminalized);
-    const fault = classifiedInsertFault(db);
+    const fault = refusalBatchFault(db, "reject");
     deps.env = { ...deps.env, DB: fault.DB as never };
 
     const base = inlineWorkflowStep();

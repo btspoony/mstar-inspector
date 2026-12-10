@@ -68,14 +68,12 @@ import {
 import type { AttemptEventInput } from "../contracts/log-event";
 import {
   attemptPostRunnerReserveMs,
-  getWorkspaceAdoptionInputMaxBytes,
   STEP_RESULT_MAX_BYTES,
   STEP_RESULT_SAFETY_BYTES,
+  WORKFLOW_INPUT_MAX_BYTES,
 } from "../review-budget";
 import {
   acquireAdoptionFence,
-  readInputRefusal,
-  recordInputRefusal,
   beginAttemptSettlement,
   deliveryKeyOf,
   releaseAdoptionFence,
@@ -1090,87 +1088,20 @@ async function ensureHandoffRow(deps: ProcessDeps, ref: AttemptRef): Promise<voi
   });
 }
 
-/** The refusal's catalog class: the attempt + class pair is the idempotency key. */
-const INPUT_OVERFLOW_CLASS = "adoption_input_overflow";
-
-/**
- * The refusal's durable facts, written BEFORE the terminal record settles the
- * attempt. Two carriers, on purpose:
- *
- * 1. the attempt's own handoff row (`knownInputRefusal`) is AUTHORITATIVE: a
- *    host that dies before settlement, or whose Check lease is still live, leaves
- *    the scheduled lane a typed fact it can map to `input-refused` through the
- *    Check's frozen identity. A failed write is transient — the step retries
- *    rather than settling with its only measurement lost;
- * 2. the classified catalog event is the REQUIRED operator diagnostic, separate
- *    from the carrier. Its dedicated insert bypasses the ordinary event budget and
- *    is atomically once-per-attempt (partial unique index): a lost reply or an
- *    overlapping retry is a successful no-op, while an invalid envelope or a
- *    failed write THROWS, so the step retries instead of losing the diagnostic.
- */
-async function recordInputOverflow(
-  deps: ProcessDeps,
-  ref: AttemptRef,
-  prepared: PreparedAttempt,
-  overflow: { bytes: number; limit: number; sections: readonly string[] },
-): Promise<void> {
-  const refusal = {
-    code: "review.input.oversized" as const,
-    headSha: prepared.headSha,
-    bytes: overflow.bytes,
-    limit: overflow.limit,
-    sections: [...overflow.sections],
-  };
-  const recorded = await recordInputRefusal(deps.env.DB, {
-    attemptId: ref.attemptId,
-    refusal,
-    nowMs: Date.now(),
-  }).catch(() => false);
-  // `false` also means "already recorded": only an absent fact after the write
-  // is a failure the retry must answer, and the answer is this module's fixed
-  // sentence rather than whatever the store reported.
-  if (!recorded && (await readInputRefusal(deps.env.DB, ref.attemptId).catch(() => null)) === null) {
-    throw new Error("the adoption input refusal could not be recorded — retrying the prepare step");
-  }
-  await appendRequiredClassifiedEvent(deps.env.DB, {
-    source: "workflow",
-    event: "workflow_review_classified",
-    attempt_id: ref.attemptId,
-    delivery_key: deliveryKeyOf(ref.payload),
-    workflow_instance: ref.attemptId,
-    phase: "prepare",
-    outcome: "refused",
-    error_code: "review.input.oversized",
-    data: {
-      class: INPUT_OVERFLOW_CLASS,
-      max_bytes: overflow.limit,
-      required_bytes: overflow.bytes,
-      overflow_sections: [...overflow.sections],
-    },
-  });
-}
-
 async function persistAdoptionInput(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
 ): Promise<void> {
-  // The effective bound is the workspace's own choice, read ONCE here — inside
-  // the prepare step, never cached on the instance — and clamped to the
-  // platform ceiling by the inspection.
-  const bound = await getWorkspaceAdoptionInputMaxBytes(deps.env.DB, ref.usageWorkspaceId);
-  const inspection = inspectWorkflowInput(ref, prepared, bound.maxBytes);
-  if (inspection.kind === "unserializable") {
-    throw new Error("the adoption input did not serialize — refusing the paid step");
-  }
-  if (inspection.kind === "overflow") {
-    await recordInputOverflow(deps, ref, prepared, inspection);
-    throw new WorkflowInputOverflowError(
-      inspection.bytes,
-      inspection.limit,
-      inspection.sections,
-      prepared.headSha,
-    );
+  // Admission already ran inside prepare, BEFORE billing and before any paid
+  // step: this call only serializes, round-trips, stores and fences the
+  // ADMITTED snapshot. It never re-reads the mutable workspace bound, never
+  // re-decides the refusal and never records a second fact.
+  const inspection = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
+  if (inspection.kind !== "ok") {
+    // The admitted bound is at most the platform ceiling, so this is a defect in
+    // the value rather than a policy answer; refuse the paid step.
+    throw new Error("the admitted adoption input no longer fits its bound — refusing the paid step");
   }
   const { json } = inspection;
   // An `issue_comment` delivery carries no payload head: the reviewed head the
