@@ -922,7 +922,6 @@ describe("legacy name-only identity", () => {
   test("a detached legacy row revives with its id, history and policy; ambiguity refuses", async () => {
     const db = await world();
     claim(db, 9008, "default");
-    claim(db, 9009, "default");
     const legacy = legacyTarget(db, "default", ACCOUNT, "Repo-9008");
     db.raw
       .prepare("UPDATE review_targets SET check_min_score = 42, deleted_at = datetime('now') WHERE id = ?")
@@ -933,7 +932,10 @@ describe("legacy name-only identity", () => {
     db.raw
       .prepare("UPDATE review_targets SET deleted_at = datetime('now') WHERE id IN (?, ?)")
       .run(firstDup, secondDup);
-    stubGithub({ walk: { [INSTALLATION]: [repo(9008), repo(9009)] } });
+    stubGithub({
+      walk: { [INSTALLATION]: [repo(9008), repo(9009)] },
+      userRepos: { [INSTALLATION]: [repo(9009, true)] },
+    });
 
     const revived = await post(db, targetsPath(), {
       bot_id: APP,
@@ -945,13 +947,15 @@ describe("legacy name-only identity", () => {
     const row = targetRows(db).find((target) => target.id === legacy)!;
     expect(row).toMatchObject({ repo_id: 9008, workspace_id: "default", deleted_at: null });
 
-    const ambiguous = await post(db, targetsPath(), {
-      bot_id: APP,
-      repositories: [{ repo_id: 9009, owner: ACCOUNT, name: "repo-9009" }],
-    });
-    expect(ambiguous.status).toBe(409);
-    expect(((await ambiguous.json()) as { error: string }).error).toBe("legacy_ambiguous");
-    // Neither candidate was guessed into service, and no new live row exists.
+    // No claim is seeded: the callback's claim-plus-create batch must refuse to
+    // write one when the target's own ambiguity gate refuses the target.
+    const minted = await mint({ intent: "add-repositories", repos: [[9009, INSTALLATION]] });
+    const ambiguous = await finish(db, minted.state, minted.cookie, LOGIN, "code-ambiguous");
+    expect(ambiguous.status).toBe(200);
+    expect(await ambiguous.text()).toContain(t("en", "apps.health.outcome.refused"));
+    // Neither candidate was guessed into service, no new live row exists, and
+    // no orphan claim was left behind.
+    expect(claimRows(db).some((row) => row.repo_id === 9009)).toBe(false);
     expect(targetRows(db).filter((target) => target.repo_id === 9009)).toHaveLength(0);
     expect(
       targetRows(db).filter((target) => target.id === firstDup || target.id === secondDup).every((target) => target.deleted_at !== null),

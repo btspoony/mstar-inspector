@@ -6418,7 +6418,7 @@ function boundNotice(
  * continuation. Refusal copy takes the warn tone;
  * a settled no-op face stays neutral.
  */
-function setupNoticePage(input: {
+export function setupNoticePage(input: {
   titleKey: Parameters<typeof t>[1];
   messageKey: Parameters<typeof t>[1];
   params?: Record<string, string>;

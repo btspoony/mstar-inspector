@@ -353,6 +353,27 @@ function legacyRevivalCountSql(
                AND ${alias}.deleted_at IS NOT NULL)`;
 }
 
+/**
+ * The legacy ambiguity the creation gates share: with no numeric candidate,
+ * MORE THAN ONE removed name-only row matching case-insensitively means the
+ * re-add cannot know which history/policy to keep — refuse instead of guessing.
+ * Embedded by the insert, the revival count and the claim insert, so no path
+ * can write half of the pair.
+ */
+export function legacyAmbiguitySql(
+  alias: string,
+  workspace: string,
+  app: string,
+  repo: string,
+  owner: string,
+  name: string,
+): string {
+  return `(NOT EXISTS (SELECT 1 FROM review_targets n
+              WHERE n.workspace_id = ${workspace} AND n.app_id = ${app} AND n.repo_id = ${repo}
+                AND n.deleted_at IS NOT NULL)
+          AND ${legacyRevivalCountSql(alias, workspace, app, owner, name)} > 1)`;
+}
+
 function createTargetInsertSql(guard: string | null): string {
   return `
   INSERT INTO review_targets
@@ -360,10 +381,7 @@ function createTargetInsertSql(guard: string | null): string {
      follow_workspace_defaults, created_by, created_at, updated_at)
   SELECT ?1, ?2, ?3, ?6, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now')
    WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})
-     AND (EXISTS (SELECT 1 FROM review_targets t
-                  WHERE t.workspace_id = ?2 AND t.app_id = ?3 AND t.repo_id = ?4
-                    AND t.deleted_at IS NOT NULL)
-          OR ${legacyRevivalCountSql("t", "?2", "?3", "?5", "?6")} <= 1)
+     AND NOT ${legacyAmbiguitySql("t", "?2", "?3", "?4", "?5", "?6")}
      AND ${TARGET_PLAN_OR_PLATFORM_GATE}
      AND ${TARGET_CLAIM_GATE}${guard === null ? "" : `
      AND ${guard}`}`;
@@ -516,10 +534,7 @@ const CREATE_TARGET_CLASSIFY_SQL = `
                      AND pa.scope = 'shared' AND pa.status = 'active')) AS is_platform,
          (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate,
          NOT ${targetClaimGate("?1", "?3", "?4", "?7")} AS unclaimed,
-         (NOT EXISTS (SELECT 1 FROM review_targets t
-                       WHERE t.workspace_id = ?1 AND t.app_id = ?3 AND t.repo_id = ?4
-                         AND t.deleted_at IS NOT NULL)
-          AND ${legacyRevivalCountSql("t", "?1", "?3", "?5", "?6")} > 1) AS legacy_ambiguous`;
+         (${legacyAmbiguitySql("t", "?1", "?3", "?4", "?5", "?6")}) AS legacy_ambiguous`;
 
 /** The classifier's answer, read as columns. */
 export type CreateTargetFacts = {

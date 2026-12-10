@@ -18,6 +18,7 @@ import {
   classifyCreateTargetFacts,
   createTargetStatements,
   duplicateRepoSql,
+  legacyAmbiguitySql,
   repoAdmissionSql,
   targetPlanOrPlatformGate,
   type CreateTargetFacts,
@@ -2699,6 +2700,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             "json_extract(j.value, '$.owner')",
             "json_extract(j.value, '$.name')",
           )})
+            AND NOT ${legacyAmbiguitySql(
+              "t",
+              "?3",
+              "?1",
+              "json_extract(j.value, '$.repo_id')",
+              "json_extract(j.value, '$.owner')",
+              "json_extract(j.value, '$.name')",
+            )}
             AND ${targetPlanOrPlatformGate("?3", "?1", selfHosted ? "1" : "0")}`,
         }),
         ...write,
