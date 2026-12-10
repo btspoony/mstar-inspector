@@ -1354,6 +1354,53 @@ describe("the bounded incomplete-settlement lane", () => {
     expect(replayed[0]!.data.landed).toContain("failure-row");
   });
 
+  test("a settlement whose attempt already published is never consumed by the failure replay", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const PUBLISHED = "attempt-already-published";
+    await seedIncomplete(db, PUBLISHED, payload, "[]");
+    // The review reached the PR: its journal is this attempt's own and applied.
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome)
+         VALUES (?, 'persisted', ?, ?, ?, '{"run":{"stdout":"","exitCode":0}}', 'persisted')`,
+      )
+      .run(PUBLISHED, NOW - 900_000, NOW - 800_000, NOW - 700_000);
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+         VALUES ('pub-applied', ?, ?, ?, ?, ?, ?, 'review', 'applied', ?, NULL, 1, 'pending', ?, ?)`,
+      )
+      .run(
+        payload.botRef!.appId,
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        payload.head_sha,
+        JSON.stringify({ admittedAttemptId: PUBLISHED }),
+        NOW - 600_000,
+        NOW - 600_000,
+      );
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    // No generic failure row, no abandonment, no settlement mark: the
+    // publication lane holds the outcome, and replaying it as a failure would
+    // record a failed review for a PR that already has the comment.
+    expect(failureRows(db)).toHaveLength(0);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(0);
+    const row = settlementRow(db, PUBLISHED);
+    expect(row.settled_ms).toBeNull();
+    expect(row.settle_attempt_ms).toBeNull();
+    expect(row.settlement_dead_letter).toBeNull();
+  });
+
   test("a dead-lettered row stops competing with fresh work", async () => {
     const db = await createSeededTestD1();
     const env = await h.makeEnv({ DB: db as never });
@@ -5398,5 +5445,115 @@ describe("the publication attempt reader", () => {
       expect(await readReviewAttemptIdForPublication(db as never, id)).toBeNull();
     }
     expect(await readReviewAttemptIdForPublication(db as never, "pub-missing")).toBeNull();
+  });
+});
+
+describe("the settled cleanup lane", () => {
+  const NOW = 10_000;
+
+  function settleCleanup(db: TestD1, dueMs: number): void {
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settled_ms = 1_000, cleanup_due_ms = ? WHERE attempt_id = ?")
+      .run(dueMs, ATTEMPT_ID);
+  }
+
+  function cleanupDue(db: TestD1): number | null {
+    const row = db.raw
+      .prepare("SELECT cleanup_due_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { cleanup_due_ms: number | null };
+    return row.cleanup_due_ms;
+  }
+
+  function launchState(db: TestD1): string {
+    const row = db.raw.prepare("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+      state: string;
+    };
+    return row.state;
+  }
+
+  function holdAdmission(db: TestD1, payload: ReviewJobPayload): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_inflight
+           (installation_id, owner, repo, pr_number, workspace_id, attempt_id, head_sha, acquired_at, expires_at)
+         VALUES (?, ?, ?, ?, 'default', ?, ?, ?, ?)`,
+      )
+      .run(
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        ATTEMPT_ID,
+        payload.head_sha ?? "",
+        new Date(1).toISOString(),
+        new Date(NOW + 900_000).toISOString(),
+      );
+  }
+
+  async function routeEnv(db: TestD1): Promise<never> {
+    const pipeline = await h.makeEnv({ DB: db as never });
+    return {
+      ...pipeline,
+      REVIEW_QUEUE: { send: async () => {} } as never,
+      pipeline,
+      log: h.testLog,
+      overrides: h.overrides,
+    } as never;
+  }
+
+  test("a settled row without an adoption snapshot is torn down once", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedHandoff(db, payload);
+    holdAdmission(db, payload);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, failed_at_ms, result_outcome, sandbox_id, activated_ms)
+         VALUES (?, 'failed', 900, 950, 990, 'failed', ?, 900)`,
+      )
+      .run(ATTEMPT_ID, `review-${ATTEMPT_ID.toLowerCase()}`);
+    settleCleanup(db, NOW);
+
+    const env = await routeEnv(db);
+    await reconcileReviewRoute(env, NOW);
+
+    // The handoff payload was enough identity: the launch is torn down, the
+    // admission row released and the lease cleared.
+    expect(h.sandbox.destroyCalls).toBe(1);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_inflight WHERE attempt_id = ?").get(ATTEMPT_ID)).toEqual({
+      n: 0,
+    });
+    expect(cleanupDue(db)).toBeNull();
+
+    // A second pass has nothing left to claim: no churn, no second teardown.
+    await reconcileReviewRoute(env, NOW + HANDOFF_RECOVERY_AFTER_MS);
+    expect(h.sandbox.destroyCalls).toBe(1);
+    expect(cleanupDue(db)).toBeNull();
+  });
+
+  test("an unproven teardown keeps the lease for the next pass", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedHandoff(db, payload);
+    const runs = h.sandbox.destroyCalls;
+    db.raw
+      .prepare(`INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms) VALUES (?, 'launched', 900, 950)`)
+      .run(ATTEMPT_ID);
+    settleCleanup(db, NOW);
+
+    const env = await routeEnv(db);
+    await reconcileReviewRoute(env, NOW);
+
+    // A launch with no readable paid outcome is never torn down: the row keeps
+    // its next due instant so a later pass retries, and the launch state stays
+    // exactly as the owed disposition names it.
+    expect(h.sandbox.destroyCalls).toBe(runs);
+    expect(launchState(db)).toBe("launched");
+    expect(cleanupDue(db)).toBe(NOW + HANDOFF_RECOVERY_AFTER_MS);
+
+    // Before that instant the row is not selected: no re-claim, no extra write.
+    await reconcileReviewRoute(env, NOW + 1);
+    expect(cleanupDue(db)).toBe(NOW + HANDOFF_RECOVERY_AFTER_MS);
   });
 });

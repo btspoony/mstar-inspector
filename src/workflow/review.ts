@@ -11,14 +11,18 @@ import {
   hydrateAttemptHost,
 } from "../pipeline/consumer";
 import {
+  boundedBestEffort,
   cleanupAttempt,
   collectAttempt,
   prepareAttempt,
   publishAttempt,
   reviewAttempt,
   readDurablePaid,
-  settleAttemptFailure,
+  settleAttemptFailureResult,
+  encodeWorkflowInput,
+  decodeWorkflowInput,
   phaseFailureRecord,
+  failureCodeOf,
   errorClassOf,
   safeStringify,
   PhaseTransientError,
@@ -35,11 +39,17 @@ import {
   type PreparedAttempt,
   type PrepareStep,
   type ProcessDeps,
-  type ProcessOutcome,
+  type PublishResult,
   type ReviewOutcome,
   type TransientFacts,
+  type PublishDischarge,
+  type SettlementFence,
+  settlementFenceOf,
+  diagnosticSanitizer,
+  sealedSecretValues,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
+import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import { RESULT_READ_NONCE_PLACEHOLDER } from "../pipeline/gitops";
 import type { SandboxStopReason, SandboxTeardownObservation } from "../pipeline/sandbox";
 import {
@@ -51,10 +61,19 @@ import {
 } from "../pipeline/sandbox-observer";
 import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
-import { POST_RUNNER_READ_BUDGET_MS, STEP_RESULT_MAX_BYTES, STEP_RESULT_SAFETY_BYTES } from "../review-budget";
 import {
+  attemptPostRunnerReserveMs,
+  POST_RUNNER_READ_BUDGET_MS,
+  STEP_RESULT_MAX_BYTES,
+  STEP_RESULT_SAFETY_BYTES,
+} from "../review-budget";
+import {
+  acquireAdoptionFence,
   beginAttemptSettlement,
   deliveryKeyOf,
+  releaseAdoptionFence,
+  reserveAttemptHandoff,
+  storeWorkflowInput,
   markSuccessorDelivered,
   readAttemptHandoff,
   recordSuccessorIntent,
@@ -86,6 +105,15 @@ const DIAGNOSTIC_TOTAL_MAX_BYTES = 256 * 1024;
 /** Best-effort prepare-path write budget when the handoff leaves the step result. */
 const PREPARE_DIAGNOSTIC_BUDGET_MS = 2_000;
 
+/** The sealed set is a diagnostic aid: a slow read is withheld, never awaited. */
+const SECRETS_READ_BUDGET_MS = 500;
+
+/** Bounded adoption passes: the settle-failure step's own retry limit is one less. */
+const SETTLEMENT_ADOPTION_PASSES = 2;
+
+/** The scheduled adoption lane's first quiet period, mirroring the route's. */
+const SETTLEMENT_ADOPTION_QUIET_MS = 60_000;
+
 /** Recorded diagnostics + an explicit statement of what was dropped to fit. */
 type DiagnosticHandoff = {
   diagnostics: AttemptEventInput[][];
@@ -106,6 +134,19 @@ type RecordedThrown = {
     observation?: SandboxTeardownObservation;
     stopReason?: SandboxStopReason;
   };
+};
+
+/**
+ * What the paid callback can still state about itself: the last application
+ * operation it ran and whether a durable paid result exists. It is written
+ * BEFORE the result returns, so a platform failure of the COMPLETED step is
+ * attributed instead of silent.
+ */
+type BoundaryFacts = {
+  lastOperation: string;
+  persisted: "persisted" | "unknown";
+  persistedAtMs: number | null;
+  checkpointed: boolean;
 };
 
 /** One phase step's recorded result: a normal outcome or a thrown failure. */
@@ -382,7 +423,11 @@ function recordThrownFailure(
   transient: TransientFacts | undefined,
   err: unknown,
   prepared: PreparedAttempt | null,
+  /** Exact-then-shape on COMPLETE text, or null when no usable set exists. */
+  sanitize?: (text: string) => string | null,
 ): RecordedThrown {
+  const clean = (text: string): string =>
+    sanitize === undefined ? text : (sanitize(text) ?? "withheld: no usable sealed credential set");
   const effective = err instanceof PhaseTransientError ? err.cause : err;
   const failure = phaseFailureRecord(
     {
@@ -404,18 +449,18 @@ function recordThrownFailure(
       ? null
       : {
           ...failure,
-          message: boundRecordedText(failure.message),
-          ...(failure.cause === undefined ? {} : { cause: boundRecordedText(failure.cause) }),
-          ...(failure.lastStage === undefined ? {} : { lastStage: boundRecordedText(failure.lastStage) }),
-          ...(failure.errorClass === undefined ? {} : { errorClass: boundRecordedText(failure.errorClass) }),
+          message: boundRecordedText(clean(failure.message)),
+          ...(failure.cause === undefined ? {} : { cause: boundRecordedText(clean(failure.cause)) }),
+          ...(failure.lastStage === undefined ? {} : { lastStage: boundRecordedText(clean(failure.lastStage)) }),
+          ...(failure.errorClass === undefined ? {} : { errorClass: boundRecordedText(clean(failure.errorClass)) }),
         };
   const boundedTransient =
     transient === undefined
       ? undefined
       : {
           ...transient,
-          ...(transient.lastStage === undefined ? {} : { lastStage: boundRecordedText(transient.lastStage) }),
-          ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(transient.errorClass) }),
+          ...(transient.lastStage === undefined ? {} : { lastStage: boundRecordedText(clean(transient.lastStage)) }),
+          ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(clean(transient.errorClass)) }),
         };
   const cause = errorCauseText(effective);
   // An unclassified throw keeps no PhaseFailure, so its process evidence must
@@ -425,12 +470,21 @@ function recordThrownFailure(
     failure: boundedFailure,
     transient: boundedTransient,
     error: {
-      name: boundRecordedText(effective instanceof Error ? effective.name : "Error"),
-      message: boundRecordedText(effective instanceof Error ? effective.message : String(effective)),
-      ...(cause === undefined ? {} : { cause: boundRecordedText(cause) }),
+      name: boundRecordedText(clean(effective instanceof Error ? effective.name : "Error")),
+      message: boundRecordedText(clean(effective instanceof Error ? effective.message : String(effective))),
+      ...(cause === undefined ? {} : { cause: boundRecordedText(clean(cause)) }),
       ...evidence,
     },
   };
+}
+
+/** A bounded exact-then-shape sanitizer for recorded step failures. */
+async function stepSanitizer(
+  deps: ProcessDeps,
+  attemptId: string,
+): Promise<(text: string) => string | null> {
+  const read = await boundedBestEffort(diagnosticSanitizer(deps, attemptId), SECRETS_READ_BUDGET_MS);
+  return read === null ? (): null => null : read.value;
 }
 
 /** Rebuild the live error, including the recorded cause, so ordinary settlement
@@ -580,6 +634,8 @@ function stepEventInput(
   name: string,
   attempt: number | null,
   data: Record<string, unknown> = {},
+  /** Exact credentials the writer must redact against — a TOP-LEVEL field. */
+  secrets?: readonly string[],
 ): AttemptEventInput {
   return {
     source: "workflow",
@@ -588,6 +644,7 @@ function stepEventInput(
     delivery_key: deliveryKeyOf(ref.payload),
     workflow_instance: ref.attemptId,
     data: { step: name, step_attempt: attempt, ...data },
+    ...(secrets === undefined ? {} : { secrets }),
   };
 }
 
@@ -619,6 +676,236 @@ function successorEventInput(
   };
 }
 
+function boundaryEventData(
+  step: string,
+  attempt: number | null,
+  facts: BoundaryFacts,
+): Record<string, unknown> {
+  return {
+    step,
+    step_attempt: attempt,
+    last_operation: boundRecordedText(facts.lastOperation),
+    persisted: facts.persisted,
+    persisted_at_ms: facts.persistedAtMs,
+  };
+}
+
+/**
+ * The application-owned pre-return checkpoint: one bounded, awaited row that
+ * states the last operation and whether the paid result is durable. It must
+ * land BEFORE the callback returns, because the platform can fail a completed
+ * step and nothing else of this invocation survives.
+ *
+ * A refused write is stated on the facts (the boundary event then says so) and
+ * escalates only at the boundary, where no actionable diagnostic exists.
+ */
+async function recordPreReturnCheckpoint(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  step: string,
+  attempt: number | null,
+  facts: BoundaryFacts,
+): Promise<void> {
+  try {
+    const written = await appendAttemptEvents(
+      deps.env.DB,
+      [
+        {
+          source: "workflow",
+          event: "workflow_pre_return_checkpoint",
+          attempt_id: ref.attemptId,
+          delivery_key: deliveryKeyOf(ref.payload),
+          workflow_instance: ref.attemptId,
+          data: boundaryEventData(step, attempt, facts),
+          ts_ms: nextAttemptEventMs(ref.attemptId),
+        },
+      ],
+      // A budget cut marker is not the checkpoint: only this row proves the
+      // fact landed, and `checkpointed` must never be claimed on a marker.
+      { require: "workflow_pre_return_checkpoint" },
+    );
+    facts.checkpointed = written > 0;
+  } catch {
+    // A diagnostic never changes the paid outcome.
+    facts.checkpointed = false;
+  }
+}
+
+/**
+ * A completed callback whose step the platform then rejected. This is the
+ * `WorkflowInternalError` boundary: the application work succeeded and the
+ * platform owns the failure, so one durable fact names both sides — IDs, last
+ * application operation, persisted-result status, platform error class.
+ *
+ * The write is awaited, not queued: the instance is about to fail and a
+ * `waitUntil` task may never run. A refused write is escalated to the error
+ * channel with the same IDs, because a live line is then the only record.
+ *
+ * The platform's CLASS is the only derived text kept: its message is dropped
+ * entirely (fixed facts over raw text), and the class goes through the exact
+ * sealed set before the shape pass. When the set cannot be opened neither is
+ * written.
+ */
+async function recordPlatformBoundaryFailure(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  step: string,
+  attempt: number | null,
+  facts: BoundaryFacts,
+  err: unknown,
+): Promise<void> {
+  const read = await boundedBestEffort(diagnosticSanitizer(deps, ref.attemptId), SECRETS_READ_BUDGET_MS);
+  const sanitize =
+    read === null ? (_text: string): string | null => null : read.value;
+  const platformClass = sanitize(errorClassOf(err) ?? "unknown");
+  /**
+   * Only a bare class NAME may be persisted. The raw platform class is free
+   * text (a nested message can ride in it), so anything that is not a plain
+   * `SomethingError` token collapses to the fixed `other`.
+   */
+  const safeClass = platformClass !== null && /^[A-Za-z][A-Za-z0-9.]*Error$/.test(platformClass)
+    ? platformClass
+    : "other";
+  let persisted = false;
+  try {
+    persisted =
+      (await appendAttemptEvents(
+        deps.env.DB,
+        [
+          {
+            source: "workflow",
+            event: "workflow_platform_boundary_failed",
+            attempt_id: ref.attemptId,
+            delivery_key: deliveryKeyOf(ref.payload),
+            workflow_instance: ref.attemptId,
+            data: {
+              ...boundaryEventData(step, attempt, facts),
+              checkpoint: facts.checkpointed ? "recorded" : "refused",
+              platform_error_class: safeClass,
+            },
+            ts_ms: nextAttemptEventMs(ref.attemptId),
+          },
+        ],
+        { require: "workflow_platform_boundary_failed" },
+      )) > 0;
+  } catch {
+    persisted = false;
+  }
+  if (persisted) return;
+  warnDiagnosticGap(
+    deps,
+    ref,
+    `workflow_diagnostic_gap step=${step} step_attempt=${attempt} last_operation=${facts.lastOperation} persisted=${facts.persisted} platform_error_class=${safeClass}`,
+    "the platform failed a completed step and no diagnostic could be persisted — this line is the only record",
+  );
+}
+
+/** The error channel is the last surface a refused diagnostic write can reach. */
+function warnDiagnosticGap(deps: ProcessDeps, ref: AttemptRef, cause: string, message: string): void {
+  deps.log.error(
+    { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId, error_cause: cause },
+    message,
+  );
+}
+
+type SettlementOwner = "incomplete-settlement" | "lost-reply-sweep" | "operator";
+
+/**
+ * The `unknown` settlement leaves the attempt unsettled on purpose — a paid
+ * child may still run, so nothing may be certified or released — but that
+ * disposition must be durable and correlated, or the handoff reads as an
+ * unexplained hold (PR #7 recurrence: `settling_ms` set, `settled_ms` NULL, no
+ * failure row, no reconcile event).
+ *
+ * The event names every ID an operator needs to join the records: attempt,
+ * Workflow, step, head and launch fence (the Check joins through the launch
+ * row's frozen attempt identity). A COMPOSITE Check key is deliberately not
+ * persisted — the redaction boundary would cut the head sha inside it, so the
+ * unfaded parts could not be trusted either. It carries NO failure message:
+ * classification and IDs are enough, and the settlement's own observation
+ * already holds the sanitized story.
+ *
+ * The fence, the sanitized class and the discharge come from the SETTLEMENT, so
+ * this never re-reads (or re-decodes) the paid execution to describe it.
+ */
+async function recordSettlementUnobserved(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  step: string,
+  attempt: number | null,
+  failure: PhaseFailure,
+  facts: {
+    fence: SettlementFence;
+    /** The launch's own persisted instant the settlement read, or null. */
+    persistedAtMs: number | null;
+    errorClass: string | null;
+    discharge: PublishDischarge;
+  },
+): Promise<void> {
+  const { fence } = facts;
+  const discharge = facts.discharge.discharged ? null : facts.discharge;
+  const owner = discharge === null ? fence.owner : discharge.owner;
+  const headSha = failure.headSha ?? ref.payload.head_sha ?? null;
+  let written = false;
+  try {
+    written =
+      (await appendAttemptEvents(
+        deps.env.DB,
+        [
+          {
+            source: "workflow",
+            event: "workflow_settlement_unobserved",
+            attempt_id: ref.attemptId,
+            delivery_key: deliveryKeyOf(ref.payload),
+            workflow_instance: ref.attemptId,
+            outcome: "unknown",
+            error_code: failureCodeOf(failure),
+            data: {
+              step,
+              step_attempt: attempt,
+              phase: failure.phase,
+              stage: failure.stage,
+              class: failure.class,
+              error_class: facts.errorClass,
+              launch: fence.launch,
+              launch_detail: fence.code,
+              persisted_at_ms: facts.persistedAtMs,
+              disposition: "owed",
+              owner,
+              ...(discharge === null ? {} : { discharge: discharge.reason }),
+              head_sha: headSha,
+            },
+            ts_ms: nextAttemptEventMs(ref.attemptId),
+          },
+        ],
+        { require: "workflow_settlement_unobserved" },
+      )) > 0;
+  } catch {
+    written = false;
+  }
+  if (written) {
+    // A state no selector reaches is the operator's to settle: the durable row
+    // states it, and this line makes it impossible to miss.
+    if (owner === "operator") {
+      warnDiagnosticGap(
+        deps,
+        ref,
+        `workflow_settlement_operator_owned step=${step} step_attempt=${attempt} launch=${fence.launch} ${
+          fence.code === null ? "" : `launch_detail=${fence.code} `
+        }code=${failureCodeOf(failure)}`,
+        "the settlement owes a conclusion and no automatic recovery lane selects this launch state — an operator must settle this attempt explicitly",
+      );
+    }
+    return;
+  }
+  warnDiagnosticGap(
+    deps,
+    ref,
+    `workflow_diagnostic_gap settlement_unobserved step=${step} step_attempt=${attempt} launch=${fence.launch} code=${failureCodeOf(failure)}`,
+    "a settlement concluded nothing and its disposition could not be persisted — this line is the only record",
+  );
+}
+
 /**
  * Wrap one domain `step.do` once: the original config object and callback
  * arguments pass through unchanged, the same error object is rethrown, and the
@@ -632,6 +919,7 @@ async function tracedStep<T>(
   name: string,
   configOrCallback: unknown,
   maybeCallback?: unknown,
+  boundary?: BoundaryFacts,
 ): Promise<T> {
   const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
     ctx: WorkflowStepContext,
@@ -643,12 +931,61 @@ async function tracedStep<T>(
   /** Attempts the platform failed while the callback was still in flight. */
   const platformFailed = new Set<number>();
 
-  const submitFailed = (attempt: number | null, err: unknown): void => {
+  /**
+   * The attempt's sealed credential set, read ONCE per traced step. A
+   * `workflow_step_failed` row is a durable free-text surface, so the message
+   * only joins it when the exact set is available to redact against; otherwise
+   * the fixed classification stands alone.
+   */
+  /** Unknown until a usable exact set is loaded; `unavailable` withholds all free text. */
+  let stepSecrets: readonly string[] | null = null;
+  let secretsState: "unknown" | "ready" | "unavailable" = "unknown";
+  let secretsRead = false;
+  const loadSecrets = async (force = false): Promise<void> => {
+    if (secretsRead && !force) return;
+    secretsRead = true;
+    try {
+      // Bounded: a slow key/D1 read must never delay the paid callback or a
+      // fixed-fact event. A timeout is the same "cannot be opened" answer.
+      const read = await boundedBestEffort(sealedSecretValues(deps, ref.attemptId), SECRETS_READ_BUDGET_MS);
+      if (read === null) {
+        stepSecrets = null;
+        secretsState = "unavailable";
+        return;
+      }
+      stepSecrets = read.value ?? null;
+      // An EMPTY set before the callback ran is not authoritative: the callback
+      // may create the seal, so the failure path reloads it.
+      secretsState = stepSecrets !== null && stepSecrets.length === 0 && !force ? "unknown" : "ready";
+    } catch {
+      stepSecrets = null;
+      secretsState = "unavailable";
+    }
+  };
+  const submitFailed = (attempt: number | null, err: unknown, message?: string): void => {
+    const raw = message ?? (err instanceof Error ? err.message : String(err));
+    const rawClass = errorClassOf(err) ?? null;
+    // Producer-side EXACT redaction on the COMPLETE text first (the writer's own
+    // pass is shape-first), then the bound. Until a USABLE exact set exists —
+    // unknown or unavailable — nothing derived is written at all.
+    const usable = secretsState === "ready" && stepSecrets !== null;
+    const exact = usable ? redactSecrets(redactExactSecrets(raw, stepSecrets!)) : null;
+    const exactClass =
+      usable && rawClass !== null ? redactSecrets(redactExactSecrets(rawClass, stepSecrets!)) : null;
     submitWorkflowEvents(deps, ref, [
-      stepEventInput(ref, "workflow_step_failed", name, attempt, {
-        error_class: errorClassOf(err) ?? null,
-        detail: boundRecordedText(err instanceof Error ? err.message : String(err)),
-      }),
+      stepEventInput(
+        ref,
+        "workflow_step_failed",
+        name,
+        attempt,
+        {
+          error_class: exactClass,
+          ...(exact === null
+            ? { detail: "withheld: no usable sealed credential set for this step" }
+            : { detail: boundRecordedText(exact) }),
+        },
+        usable ? stepSecrets! : undefined,
+      ),
     ]);
   };
 
@@ -656,8 +993,12 @@ async function tracedStep<T>(
     const attempt = ctx.attempt;
     latestAttempt = attempt;
     submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_started", name, attempt)]);
+    await loadSecrets();
     try {
       const result = await callback(ctx);
+      // The callback may have created the seal (prepare does): reload before any
+      // post-callback diagnostic decides there is nothing to redact against.
+      if (secretsState !== "ready") await loadSecrets(true);
       // The platform may already have failed this attempt (a timed-out
       // callback that settles late): it owns the single terminal fact.
       if (platformFailed.has(attempt)) return result;
@@ -668,16 +1009,14 @@ async function tracedStep<T>(
       if (recorded === null) {
         submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_completed", name, attempt)]);
       } else {
-        submitWorkflowEvents(deps, ref, [
-          stepEventInput(ref, "workflow_step_failed", name, attempt, {
-            error_class: recorded.error.name,
-            detail: boundRecordedText(recorded.error.message),
-          }),
-        ]);
+        submitFailed(attempt, rebuiltError(recorded.error), recorded.error.message);
       }
       terminal.add(attempt);
       return result;
     } catch (err) {
+      // The callback may have created the seal after the pre-callback lookup:
+      // never let a stale empty set stand in for a post-callback failure.
+      if (secretsState !== "ready") await loadSecrets(true);
       if (!platformFailed.has(attempt)) {
         submitFailed(attempt, err);
         terminal.add(attempt);
@@ -702,12 +1041,104 @@ async function tracedStep<T>(
     // its terminal event, so only a silent attempt is recorded here.
     if (latestAttempt === null) {
       submitFailed(null, err);
-    } else if (!terminal.has(latestAttempt) && !platformFailed.has(latestAttempt)) {
+    } else if (terminal.has(latestAttempt)) {
+      // The callback COMPLETED and the platform then rejected its result. The
+      // caller that states its boundary facts owns the terminal diagnostic;
+      // today that is the paid review step, where silence used to be the only
+      // record (WorkflowInternalError after a persisted run).
+      if (boundary !== undefined) {
+        await recordPlatformBoundaryFailure(deps, ref, name, latestAttempt, boundary, err);
+      }
+    } else if (!platformFailed.has(latestAttempt)) {
       platformFailed.add(latestAttempt);
       submitFailed(latestAttempt, err);
     }
     throw err;
   }
+}
+
+
+/**
+ * The immutable adoption input, written ONCE before the paid step. A persisted
+ * result whose instance is gone can then still be collected by the scheduled
+ * host instead of being reported as a failed review.
+ *
+ * A snapshot that cannot be encoded, does not round-trip, cannot be stored or
+ * would redefine an attempt's existing input REFUSES the paid step: paying for
+ * a result nobody can publish is the fault this record exists to prevent.
+ */
+/**
+ * The attempt's own route row. Admission writes it before the instance exists;
+ * a host that replays or constructs the instance directly must still own it,
+ * because the adoption snapshot lives there. Idempotent by delivery key.
+ */
+async function ensureHandoffRow(deps: ProcessDeps, ref: AttemptRef): Promise<void> {
+  const nowMs = Date.now();
+  await reserveAttemptHandoff(deps.env.DB, {
+    deliveryKey: deliveryKeyOf(ref.payload),
+    attemptId: ref.attemptId,
+    payload: ref.payload,
+    nowMs,
+    createdMs: nowMs,
+    enqueuedMs: null,
+    deadlineMs: ref.deadlineMs,
+  });
+}
+
+async function persistAdoptionInput(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  prepared: PreparedAttempt,
+): Promise<void> {
+  const json = encodeWorkflowInput(ref, prepared);
+  if (json === null) {
+    throw new Error("the adoption input exceeds its documented bound — refusing the paid step");
+  }
+  // An `issue_comment` delivery carries no payload head: the reviewed head the
+  // prepare phase already recorded on the handoff is the authority the round-trip
+  // check must use. It is never inferred from the snapshot.
+  const handoff = await readAttemptHandoff(deps.env.DB, deliveryKeyOf(ref.payload));
+  if (
+    decodeWorkflowInput(json, {
+      attemptId: ref.attemptId,
+      payload: ref.payload,
+      deadlineMs: ref.deadlineMs,
+      reviewedHeadSha: handoff?.reviewedHeadSha ?? null,
+    }) === null
+  ) {
+    throw new Error("the adoption input did not round-trip — refusing the paid step");
+  }
+  const nowMs = Date.now();
+  let stored: Awaited<ReturnType<typeof storeWorkflowInput>>;
+  try {
+    stored = await storeWorkflowInput(deps.env.DB, {
+      attemptId: ref.attemptId,
+      deliveryKey: deliveryKeyOf(ref.payload),
+      json,
+      dueMs: nowMs + SETTLEMENT_ADOPTION_QUIET_MS,
+      nowMs,
+    });
+  } catch {
+    throw new Error("the adoption input could not be stored — refusing the paid step");
+  }
+  if (stored === "stored" || stored === "unchanged") {
+    // The live host OWNS the adoption right until its own frozen deadline: the
+    // scheduled lane may not race a running Workflow for the same attempt.
+    await acquireAdoptionFence(deps.env.DB, {
+      attemptId: ref.attemptId,
+      owner: ref.attemptId,
+      untilMs: ref.deadlineMs,
+      nowMs: Date.now(),
+    });
+    return;
+  }
+  if (stored === "missing") {
+    // No handoff row means no route row, so nothing could ever adopt this
+    // attempt. That is the state the record exists to prevent: refuse the paid
+    // step instead of paying for a result nobody can publish.
+    throw new Error("the attempt has no handoff row — the adoption input cannot be stored");
+  }
+  throw new Error("the adoption input already stored for this attempt differs — refusing to redefine it");
 }
 
 /**
@@ -742,6 +1173,8 @@ export async function runReviewAttemptWorkflow(
     await readAttemptEventClock(deps.env.DB, ref.attemptId, deliveryKeyOf(ref.payload)),
   );
   const cleanup: CleanupInput = {};
+  let handedOff = false;
+  let settlementOwed = false;
   let prepared: PreparedAttempt | null = null;
   let inPhase: AttemptPhase = "prepare";
   /**
@@ -758,6 +1191,7 @@ export async function runReviewAttemptWorkflow(
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
       return;
     }
+    await ensureHandoffRow(deps, ref);
     const step1 = await tracedStep<PhaseStepResult<PrepareStep> | PrepareStep>(
       deps,
       ref,
@@ -788,11 +1222,21 @@ export async function runReviewAttemptWorkflow(
             throw err;
           }
           const outcome = await prepareAttempt(deps, ref);
+          // The adoption input is durable BEFORE any paid work: a later host can
+          // collect the result even if this instance dies after the paid step.
+          if (outcome.kind === "prepared") await persistAdoptionInput(deps, ref, outcome.prepared);
           // The recorded step result is the durable handoff: a replay reuses it.
           return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
         } catch (err) {
           const batches = drainSandboxDiagnostics(ref.attemptId);
-          const recorded = recordThrownFailure(ref, "prepare", transientFactsOf(err), err, null);
+          const recorded = recordThrownFailure(
+            ref,
+            "prepare",
+            transientFactsOf(err),
+            err,
+            null,
+            await stepSanitizer(deps, ref.attemptId),
+          );
           if (recorded.failure === null) {
             // Transient/unclassified: the step MUST fail so the platform retries
             // it, and the ORIGINAL error (cause included) is what the retry sees.
@@ -825,8 +1269,17 @@ export async function runReviewAttemptWorkflow(
     prepared = prepareOutcome.prepared;
     const handoff = prepared;
     cleanup.headSha = handoff.headSha;
-    const remainingMs = Math.max(1, handoff.runnerDeadlineMs - Date.now());
     inPhase = "review";
+    /**
+     * Facts the review callback states before its result returns. A platform
+     * failure of the COMPLETED step reads them instead of leaving silence.
+     */
+    const reviewBoundary: BoundaryFacts = {
+      lastOperation: "review.not_entered",
+      persisted: "unknown",
+      persistedAtMs: null,
+      checkpointed: false,
+    };
     const reviewed = await tracedStep<PhaseStepResult<ReviewOutcome> | ReviewOutcome>(
       deps,
       ref,
@@ -834,13 +1287,21 @@ export async function runReviewAttemptWorkflow(
       "review",
       {
         retries: { limit: 0, delay: 0 },
-        timeout: remainingMs + POST_RUNNER_READ_BUDGET_MS,
+        // The FULL post-runner reserve, not just its read windows: this step
+        // also checkpoints, persists diagnostics and hands its result back, and
+        // a timeout that drops the reserve kills those before they finish.
+        timeout: Math.max(
+          1,
+          handoff.runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) - Date.now(),
+        ),
       },
-      async (): Promise<PhaseStepResult<ReviewOutcome> | ReviewOutcome> => {
+      async (ctx: WorkflowStepContext): Promise<PhaseStepResult<ReviewOutcome> | ReviewOutcome> => {
         try {
+          reviewBoundary.lastOperation = "review.payable_read";
           if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
             await ensureRunnerConfig(ref.payload, deps);
           }
+          reviewBoundary.lastOperation = "review.runner";
           const outcome = await reviewAttempt(deps, ref, handoff);
           const bounded = boundPhaseStepResult(
             drainSandboxDiagnostics(ref.attemptId),
@@ -852,11 +1313,26 @@ export async function runReviewAttemptWorkflow(
             warnFallbackDiagnostics(deps, ref, bounded.handoff);
             persistFallbackDiagnostics(deps, bounded.outOfBand);
           }
+          const persistedOutcome = "state" in outcome ? outcome : null;
+          reviewBoundary.lastOperation = persistedOutcome === null ? "review.failed" : "review.persisted";
+          // A failure classification is NOT a durable-result status: only the
+          // paid outcome proves the row persisted; otherwise the fence is
+          // unknown and the boundary fact says so.
+          reviewBoundary.persisted = persistedOutcome === null ? "unknown" : "persisted";
+          reviewBoundary.persistedAtMs = persistedOutcome?.persistedAtMs ?? null;
+          await recordPreReturnCheckpoint(deps, ref, "review", ctx.attempt, reviewBoundary);
           return bounded.result;
         } catch (err) {
           // Review failures are not retried by policy: record them with the handoff.
           const transient = transientFactsOf(err);
-          const recorded = recordThrownFailure(ref, "review", transient, err, handoff);
+          const recorded = recordThrownFailure(
+            ref,
+            "review",
+            transient,
+            err,
+            handoff,
+            await stepSanitizer(deps, ref.attemptId),
+          );
           const bounded = boundPhaseStepResult<ReviewOutcome, PhaseStepResult<ReviewOutcome>>(
             drainSandboxDiagnostics(ref.attemptId),
             (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
@@ -866,9 +1342,12 @@ export async function runReviewAttemptWorkflow(
             warnFallbackDiagnostics(deps, ref, bounded.handoff);
             persistFallbackDiagnostics(deps, bounded.outOfBand);
           }
+          reviewBoundary.lastOperation = "review.threw";
+          await recordPreReturnCheckpoint(deps, ref, "review", ctx.attempt, reviewBoundary);
           return bounded.result;
         }
       },
+      reviewBoundary,
     );
     const reviewedIsResult = isPhaseStepResult<ReviewOutcome>(reviewed);
     if (reviewedIsResult) retainDiagnostics(reviewed.diagnostics);
@@ -881,16 +1360,47 @@ export async function runReviewAttemptWorkflow(
     const collected = await tracedStep<CollectStep>(deps, ref, step, "collect", () =>
       collectAttempt(deps, ref, handoff),
     );
-    if (collected.kind === "settled") return;
+    if (collected.kind === "settled") {
+      if (collected.discharge !== undefined && !collected.discharge.discharged) {
+        handedOff = true;
+        await recordSettlementUnobserved(deps, ref, "collect", null, {
+          class: "unknown",
+          phase: "collect",
+          stage: "pipeline",
+          headSha: handoff.headSha,
+          runnerReturned: true,
+          containerStateUnknown: false,
+          message: "collection handed the attempt to its current owner",
+          code: "review.internal.unclassified",
+        }, {
+          fence: settlementFenceOf(reviewOutcome.state === "persisted" ? {
+            state: "persisted",
+            claimedAtMs: 0,
+            launchedAtMs: 0,
+            persistedAtMs: reviewOutcome.persistedAtMs,
+            execution: { run: { stdout: "", stderr: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null },
+            checkOwedMs: null,
+          } : null),
+          persistedAtMs: reviewOutcome.state === "persisted" ? reviewOutcome.persistedAtMs : null,
+          errorClass: null,
+          discharge: collected.discharge,
+        });
+        return;
+      }
+      return;
+    }
     if (collected.kind === "failed") throw new PhaseFailed(collected.failure);
     inPhase = "publish";
-    const published = await tracedStep<ProcessOutcome | PhaseFailureStep>(
+    const published = await tracedStep<PublishResult | PhaseFailureStep>(
       deps,
       ref,
       step,
       "publish",
       () => publishAttempt(deps, ref, collected.collected.publicationId),
     );
+    // An `ok` here is a delivery acknowledgement: what it discharged is owed or
+    // not, and the publication/Check lanes hold whatever it left (their own
+    // durable marks were written by the phase).
     if ("failure" in published) throw new PhaseFailed(published.failure);
   } catch (err) {
     // A recorded thrown failure is re-raised OUTSIDE its step as plain data:
@@ -964,13 +1474,15 @@ export async function runReviewAttemptWorkflow(
         bounded,
       );
     }
-    await tracedStep<{ settled: true }>(
+    /** This invocation's settlement passes: the first one may hand back to the retry. */
+    let settlementAttempt = 0;
+    const settlementResult = await tracedStep<{ settled: boolean; settlement: "concluded" | "owed"; cleanupHeld?: boolean }>(
       deps,
       ref,
       step,
       "settle-failure",
       { retries: { limit: 1, delay: 1 }, timeout: "5 minutes" },
-      async () => {
+      async (ctx: WorkflowStepContext) => {
         const deliveryKey = deliveryKeyOf(ref.payload);
         const handoff = await readAttemptHandoff(deps.env.DB, deliveryKey);
         if (handoff !== null && handoff.settledMs !== null) {
@@ -991,15 +1503,31 @@ export async function runReviewAttemptWorkflow(
               ts_ms: tsMs,
             }),
           );
-          return { settled: true };
+          return { settled: true, settlement: "concluded" as const };
         }
         if (handoff !== null) await beginAttemptSettlement(deps.env.DB, deliveryKey, Date.now());
-        const outcome = await settleAttemptFailure(
-          deps,
-          ref,
-          settleFailure,
-          prepared,
-        );
+        // Adoption is a first-class result: a persisted paid result that this
+        // settlement published is a NORMAL step outcome, so the unrecognized
+        // error that brought the instance here is not rethrown afterwards.
+        const settledFailure = failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient);
+        const settlement = await settleAttemptFailureResult(deps, ref, settledFailure, prepared);
+        const outcome = settlement.outcome;
+        /**
+         * A persisted result whose adoption faulted BEFORE any journal existed:
+         * the step's own bounded `retries` are the no-paid-replay route that can
+         * still publish it, so every pass but the last hands the step back to
+         * the platform, and the last one states the owed outcome.
+         *
+         * The owed row is NOT a failure: the route's generic replay leaves a
+         * persisted result with no journal untouched (`adoptablePersistedSql`),
+         * so nothing forecloses a later adoption of the same paid work.
+         */
+        settlementAttempt += 1;
+        if (settlement.adoptionRetryable && settlementAttempt < SETTLEMENT_ADOPTION_PASSES) {
+          throw new Error(
+            "settlement adoption faulted before the publication journal existed — the step's one bounded retry re-attempts it",
+          );
+        }
         // A real return: the store's atomic guard decides whether the fact
         // lands and embeds the handoff's effects in the same statement. No
         // separate read runs in the ordered chain.
@@ -1014,10 +1542,37 @@ export async function runReviewAttemptWorkflow(
             ts_ms: tsMs,
           }),
         );
-        if (failure === null && outcome.kind !== "unknown") throw thrownError;
-        return { settled: true };
+        // Only a genuinely unadopted conclusion rethrows the step's own error:
+        // an adoption already published the durable result and the workflow
+        // must return normally from this step.
+        if (failure === null && outcome.kind !== "unknown" && !settlement.adopted) throw thrownError;
+        if (outcome.kind !== "unknown" && settlement.discharge.discharged) {
+          return { settled: true, settlement: "concluded" as const };
+        }
+        // The settlement did NOT discharge its work: a publish acknowledgment
+        // whose proof/lifecycle/Check effects are still owed, or a conclusion
+        // that reached none. Its handoff (`settling_ms`, written above) is the
+        // recovery lane's entry, and the owed row names that lane.
+        const handoffOwner = settlement.discharge.discharged ? null : settlement.discharge.owner;
+        // Every unobserved outcome stays owed, operator-owned included: the row that
+        // declares the attempt owed must not tear its own launch down.
+        if (outcome.kind === "unknown" || (handoffOwner !== null && settlement.fence.owner !== "operator")) {
+          settlementOwed = true;
+        }
+        await recordSettlementUnobserved(deps, ref, "settle-failure", ctx.attempt, settledFailure, {
+          fence: settlement.fence,
+          persistedAtMs: settlement.persistedAtMs,
+          errorClass: settlement.errorClass,
+          discharge: settlement.discharge,
+        });
+        return {
+          settled: false,
+          settlement: "owed" as const,
+          ...(settlementOwed ? { cleanupHeld: true } : {}),
+        };
       },
     );
+    settlementOwed = settlementOwed || settlementResult.cleanupHeld === true;
     if (moved !== null) {
       await tracedStep<{ recorded: true }>(
         deps,
@@ -1032,16 +1587,31 @@ export async function runReviewAttemptWorkflow(
       );
     }
   } finally {
+    // The live host's adoption right ends with its own instance; a successor
+    // host (the scheduled lane) may then take the attempt by CAS.
+    await releaseAdoptionFence(deps.env.DB, {
+      attemptId: ref.attemptId,
+      owner: ref.attemptId,
+      nowMs: Date.now(),
+    }).catch(() => false);
     try {
-      await tracedStep<{ cleaned: true }>(
+      await tracedStep<{ cleaned: boolean; skipped: boolean }>(
         deps,
         ref,
         step,
         "cleanup",
         { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
         async () => {
+          // An owed settlement keeps its launch for the lane that owns it — but
+          // stop evidence only THIS invocation holds is never held with it: a
+          // lost paid reply must still be stopped here, and a recovered process
+          // observation is the only proof of that stop any host will ever have.
+          const stopEvidence = cleanup.stopPaidChild === true || cleanup.observation != null;
+          if (handedOff || (settlementOwed && !stopEvidence)) {
+            return { cleaned: false, skipped: true };
+          }
           await cleanupAttempt(deps, ref, cleanup);
-          return { cleaned: true };
+          return { cleaned: true, skipped: false };
         },
       );
     } finally {

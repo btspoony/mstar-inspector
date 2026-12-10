@@ -4,7 +4,7 @@ import type { WorkflowStep } from "cloudflare:workers";
 import "../helpers/cloudflare-workers-mock";
 
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
-import { createSeededTestD1, TEST_APP_ID, VALID_OUTPUT } from "../helpers/consumer-fixtures";
+import { createSeededTestD1, TEST_APP_ID, SHA, VALID_OUTPUT } from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { acquireInflight } from "../../src/store/inflight-store";
@@ -1029,6 +1029,91 @@ describe("review route — workflow step results stay bound and survive throws",
       dropped_batches: prepare.diagnostics.dropped_batches,
       dropped_bytes: prepare.diagnostics.dropped_bytes,
     });
+  });
+
+  test("an unknown settlement states an owed, correlated disposition instead of claiming settled", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const db = await createSeededTestD1();
+    const steps: Array<{ name: string; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const platformError = Object.assign(new Error("Attempt failed due to internal workflows error"), {
+      name: "WorkflowInternalError",
+    });
+    const terminatedReview = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (name === "prepare") {
+          const result = await doStep(name, configOrCallback, maybeCallback);
+          // The incident shape: the paid exec was issued and its reply never
+          // arrived, so the launch row holds an unobservable paid state.
+          db.raw
+            .prepare("UPDATE review_launches SET state = 'launched', launched_at_ms = ?")
+            .run(Date.now());
+          return result;
+        }
+        // The platform terminates the step while the paid exec is in flight.
+        if (name === "review") throw platformError;
+        const result = await doStep(name, configOrCallback, maybeCallback);
+        steps.push({ name, result });
+        return result;
+      },
+    } as WorkflowStep;
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          await runReviewAttemptWorkflow(deps, ref, terminatedReview, async () => {});
+        },
+      },
+    );
+
+    await consumer(h.makeBatch(makePayload()));
+
+    const attemptId = started[0]!.attemptId;
+    const payload = makePayload();
+    // The handoff keeps its settlement-start marker and stays unsettled: the
+    // recovery lane's entry, never a completed settlement.
+    const handoff = await readAttemptHandoff(db as never, deliveryKeyOf(payload));
+    expect(handoff).not.toBeNull();
+    expect(handoff!.settlingMs).not.toBeNull();
+    expect(handoff!.settledMs).toBeNull();
+    // The step result states the disposition instead of `settled: true`.
+    expect(steps.find((step) => step.name === "settle-failure")!.result).toEqual({
+      settled: false,
+      settlement: "owed",
+      cleanupHeld: true,
+    });
+    // One durable, correlated disposition: attempt, Workflow, step, Check key
+    // and launch fence, plus the owning recovery lane.
+    const row = db.raw
+      .prepare(
+        "SELECT data_json, error_code FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_settlement_unobserved'",
+      )
+      .get(attemptId) as { data_json: string; error_code: string | null } | null;
+    expect(row).not.toBeNull();
+    expect(row!.error_code).toBe("review.internal.unclassified");
+    expect(JSON.parse(row!.data_json)).toMatchObject({
+      step: "settle-failure",
+      step_attempt: 1,
+      class: "failure",
+      phase: "review",
+      launch: "unpayable",
+      launch_detail: "review.paid.reply_lost",
+      disposition: "owed",
+      owner: "lost-reply-sweep",
+      head_sha: SHA,
+    });
+    // No definitive failure row is invented for an unobserved paid result.
+    expect(failureRows(db)).toHaveLength(0);
   });
 
   test("a near-deadline attempt publishes and cleans up while the diagnostic store is delayed", async () => {

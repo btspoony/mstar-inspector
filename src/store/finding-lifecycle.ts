@@ -309,7 +309,17 @@ export async function countRecheckableFindings(db: D1Like, scope: Scope): Promis
  */
 export async function stagePublication(
   db: D1Like,
-  input: { id: string; payload: PublicationPayload; nowMs: number },
+  input: {
+    id: string;
+    payload: PublicationPayload;
+    nowMs: number;
+    /**
+     * The exact adoption token this host holds. A PRESENT fence whose owner or
+     * until differs belongs to a replacement host, so this INSERT is refused.
+     * An absent fence is the legacy/no-route case and stages as before.
+     */
+    adoptionToken?: { owner: string; untilMs: number | null };
+  },
 ): Promise<PublicationRow | null> {
   const payloadJson = JSON.stringify(input.payload);
   const bytes = new TextEncoder().encode(payloadJson).length;
@@ -337,12 +347,28 @@ export async function stagePublication(
                OR h.settlement_dead_letter IS NOT NULL
              )
         )
+        -- One host stages: a PRESENT fence whose token is not the caller's
+        -- refuses this INSERT, so a replaced host cannot stage after a
+        -- takeover. An absent fence keeps the legacy behavior.
+        AND NOT EXISTS (
+          SELECT 1 FROM review_attempt_handoffs h2
+           WHERE h2.attempt_id = ?12
+             AND h2.adoption_fence IS NOT NULL
+             AND (
+               json_extract(h2.adoption_fence, '$.owner') <> ?14
+               OR COALESCE(json_extract(h2.adoption_fence, '$.until'), 0) <> COALESCE(?15, 0)
+             )
+        )
        ON CONFLICT DO NOTHING`,
     )
     .bind(
       input.id, scope.appId, scope.installationId, scope.owner, scope.repo,
       scope.prNumber, input.payload.headSha, input.payload.kind,
-      payloadJson, input.nowMs, input.nowMs, attemptId,
+      payloadJson, input.nowMs, input.nowMs, attemptId, input.nowMs,
+      // Omitted means "refuse any present fence": a scheduled host must never
+      // be treated as the live attempt by default.
+      input.adoptionToken?.owner ?? "",
+      input.adoptionToken?.untilMs ?? null,
     )
     .run();
 
@@ -362,6 +388,28 @@ export async function stagePublication(
     // fence and this read, and a caller that then treated the foreign row as a
     // conflict would go on to write losing Check/publication effects.
     if (attemptId !== null && (await attemptSettlementOwned(db, attemptId))) return null;
+    // Ownership transfer outranks any journal: a PRESENT fence whose owner/until
+    // is not this caller's token means another host owns the attempt now, so the
+    // row in front of us is not ours to join.
+    if (attemptId !== null && input.adoptionToken !== undefined) {
+      const fence = await db
+        .prepare(`SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?`)
+        .bind(attemptId)
+        .first<{ adoption_fence: string | null }>();
+      if (fence?.adoption_fence != null) {
+        let owner = "";
+        let untilMs: number | null = null;
+        try {
+          const parsed = JSON.parse(fence.adoption_fence) as { owner?: unknown; until?: unknown };
+          owner = typeof parsed.owner === "string" ? parsed.owner : "";
+          untilMs = typeof parsed.until === "number" ? parsed.until : null;
+        } catch {
+          owner = "";
+          untilMs = null;
+        }
+        if (owner !== input.adoptionToken.owner || untilMs !== input.adoptionToken.untilMs) return null;
+      }
+    }
     if (existing === null) {
       // Nothing was written and nothing already exists: the settlement fence
       // refused. Anything else is the unreadable-conflict fault it always was.

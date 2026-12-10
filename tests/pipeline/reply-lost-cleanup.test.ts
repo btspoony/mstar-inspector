@@ -271,7 +271,7 @@ describe("a lost paid reply stops the container before releasing the guard", () 
       )
       .run(ATTEMPT_ID, Date.now(), Date.now(), attemptSandboxId(ATTEMPT_ID), Date.now());
 
-    expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown", released: false });
     expect(h.sandbox.destroyCalls).toBe(0);
     // The veto leaves the admission row exactly where it was.
     expect(inflightRows(db)).toEqual([ATTEMPT_ID]);
@@ -288,7 +288,7 @@ describe("teardown records the final observation", () => {
 
     const pending: Promise<unknown>[] = [];
     run.deps.background = { waitUntil: (promise) => pending.push(promise) };
-    expect(await cleanupAttempt(run.deps, run.ref)).toEqual({ retention: "retained" });
+    expect(await cleanupAttempt(run.deps, run.ref)).toEqual({ retention: "retained", released: true });
     await Promise.allSettled(pending);
 
     expect(await teardownOf(run.db)).toEqual([

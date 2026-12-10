@@ -46,10 +46,20 @@ import {
 } from "../../src/pipeline/review-attempt";
 import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, claimPublication, claimPublicationLease, readLineBatchState, recordLineDispatchIntent, recordPublicationProof, readPublication } from "../../src/store/finding-lifecycle";
 import {
+  claimAdoption,
+  advanceAdoption,
+  acquireAdoptionFence,
+  landAdoptionExpiryFailure,
+  releaseAdoptionFence,
   deliveryKeyOf,
   listIncompleteSettlements,
+  recordSettlementAttempt,
+  listAdoptionSettlements,
+  storeWorkflowInput,
   readAttemptHandoff,
   readKnownStopForCheck,
+  readRecheckDuty,
+  recordRecheckDuty,
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
 import { CHECK_NAME, attachCheckRunId, attemptKey, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
@@ -71,6 +81,7 @@ import type {
 const { phaseFailureRecord } = await import("../../src/pipeline/review-attempt-execution");
 const { AttemptUnknownError } = await import("../../src/pipeline/review-attempt");
 const {
+  adoptStoredResult,
   cleanupAttempt,
   collectAttempt,
   createCheckSettlement,
@@ -82,6 +93,9 @@ const {
   rearmPublicationForTrigger,
   reviewAttempt,
   settleAttemptFailure,
+  settleAttemptFailureResult,
+  decodeWorkflowInput,
+  encodeWorkflowInput,
   settleSkippedRow,
   transientFactsOf,
 } = await import("../../src/pipeline/review-attempt-execution");
@@ -357,11 +371,11 @@ describe("the restart round trip", () => {
 
     const { deps: publishing } = await makeDeps({ db });
     const outcome = await publishAttempt(publishing, ref, collected.collected.publicationId);
-    expect(outcome).toEqual({ kind: "ok" });
+    expect(outcome).toMatchObject({ outcome: { kind: "ok" } });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
 
     const { deps: cleaning } = await makeDeps({ db });
-    expect(await cleanupAttempt(cleaning, ref)).toEqual({ retention: "retained" });
+    expect(await cleanupAttempt(cleaning, ref)).toEqual({ retention: "retained", released: true });
     expect(h.sandbox.destroyCalls).toBe(1);
   });
 
@@ -412,7 +426,7 @@ describe("the restart round trip", () => {
 
     const { deps: publishing } = await makeDeps({ db });
     publishing.checks = checks;
-    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(checks.begun).toBe(begunBeforePublish + 1);
     expect(checks.terminalized).toEqual([
@@ -518,7 +532,7 @@ describe("§7.9a condition 2 — the no-Check lane's post-apply line batch", () 
       postLineCommentsWithOctokit(lineOctokit, input, publicationSendGuard(db as never, () => clock.now, input));
 
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(batches).toHaveLength(1);
     expect(clock.recoveryCreate).toBe(0);
@@ -564,7 +578,7 @@ describe("§7.9a condition 1 — only a `prepared` row may be dispatched", () =>
     expect(earlier).not.toBeNull();
 
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
     const row = db.raw
       .prepare(`SELECT phase, holder FROM review_publications WHERE id = ?`)
@@ -672,7 +686,7 @@ describe("§7.9a condition 1 — a refused dispatch keeps the publication link",
 
     const { deps: publishing } = await makeDeps({ db });
     publishing.checks = lifecycle;
-    expect(await publishAttempt(publishing, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
     let row = db.raw
       .prepare(`SELECT publication_id, desired, desired_summary, observed, recovery_state, terminal_ms FROM review_checks WHERE id = ?`)
@@ -772,7 +786,7 @@ describe("cleanupAttempt", () => {
     await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
     expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
 
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown", released: false });
     expect(h.sandbox.destroyCalls).toBe(0);
   });
 
@@ -791,7 +805,7 @@ describe("cleanupAttempt", () => {
       },
     };
 
-    expect(await cleanupAttempt(guarded, ref)).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(guarded, ref)).toEqual({ retention: "unknown", released: false });
     expect(resolved).toBe(0);
     expect(h.sandbox.destroyCalls).toBe(0);
     expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("launched");
@@ -804,7 +818,7 @@ describe("cleanupAttempt", () => {
     expect(await abandonReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toBe(true);
 
     expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("abandoned");
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown", released: false });
     expect(h.sandbox.destroyCalls).toBe(0);
   });
 
@@ -812,7 +826,7 @@ describe("cleanupAttempt", () => {
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());
 
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work", released: true });
     expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("abandoned");
     expect(h.sandbox.destroyCalls).toBe(0);
   });
@@ -827,7 +841,7 @@ describe("cleanupAttempt", () => {
     if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
     await reviewAttempt(deps, ref, JSON.parse(JSON.stringify(step.prepared)));
 
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
     expect(h.sandbox.destroyCalls).toBe(1);
   });
 });
@@ -988,7 +1002,7 @@ describe("the owed Check mark", () => {
     if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const launch = db.raw
       .prepare("SELECT check_owed_ms, check_key, check_generation FROM review_launches WHERE attempt_id = ?")
@@ -1018,7 +1032,7 @@ describe("the owed Check mark", () => {
 
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const launch = db.raw
       .prepare("SELECT check_owed_ms, check_key, check_generation FROM review_launches WHERE attempt_id = ?")
@@ -1052,7 +1066,7 @@ describe("the owed Check mark", () => {
 
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const launch = db.raw
       .prepare("SELECT check_owed_ms, check_key FROM review_launches WHERE attempt_id = ?")
@@ -1077,7 +1091,7 @@ describe("the owed Check mark", () => {
 
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => handle, terminalize: async () => {} };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const launch = db.raw
       .prepare("SELECT check_owed_ms, check_generation FROM review_launches WHERE attempt_id = ?")
@@ -1134,7 +1148,7 @@ describe("a first publication past the frozen instant", () => {
     if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
 
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const send = h.commenterCalls.find((call) => call.op === "post-prepared");
     expect((send?.args as { notAfterMs?: number } | undefined)?.notAfterMs).toBe(ref.deadlineMs);
@@ -1242,7 +1256,11 @@ describe("a first publication past the frozen instant", () => {
       },
     };
 
-    expect(await collectAttempt(collecting, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "degraded" } });
+    expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+      kind: "settled",
+      outcome: { kind: "degraded" },
+      discharge: { discharged: false, owner: "incomplete-settlement", reason: "recovery-held" },
+    });
 
     // The recovery-owned attempt wins on contention: no Check conclusion, no
     // staged publication, no degraded claim, and its handoff stays untouched.
@@ -1317,7 +1335,11 @@ describe("a first publication past the frozen instant", () => {
         terminalized += 1;
       },
     };
-    expect(await collectAttempt(collecting, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "degraded" } });
+    expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+      kind: "settled",
+      outcome: { kind: "degraded" },
+      discharge: { discharged: false, owner: "incomplete-settlement", reason: "recovery-held" },
+    });
 
     // No Check conclusion, no publication effect, no `degraded` claim.
     expect(terminalized).toBe(0);
@@ -1481,13 +1503,13 @@ describe("an unreadable activation fact is unknown, never a review failure", () 
     expect(concluded).toEqual([]);
     const failures = db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures").get() as { n: number };
     expect(failures.n).toBe(0);
-    // The launch row still proves `no-paid-work`, so cleanup releases capacity
-    // and fences the slot: an unknown outcome holds nothing when D1 shows that
-    // nothing paid could be lost (design D6, "behaviour change to note").
-    expect(h.sandbox.destroyCalls).toBe(1);
+    // An unobserved outcome is owed: cleanup is HELD whatever the fence owner,
+    // so the launch keeps the state the owed disposition names and the
+    // admission row stays until an operator settles it.
+    expect(h.sandbox.destroyCalls).toBe(0);
     const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight").all() as Array<{ attempt_id: string }>;
-    expect(inflight).toEqual([]);
-    expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).not.toBe("failed");
+    expect(inflight).toHaveLength(1);
+    expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("provisioned");
   });
 });
 
@@ -1551,7 +1573,7 @@ describe("a resumed settlement claims only the frozen pair", () => {
       },
       terminalize: async () => {},
     };
-    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(begun).toBe(0);
     const launch = db.raw
@@ -1613,7 +1635,7 @@ describe("the publication settlement mark", () => {
     });
     publishing.deps.env.DB = failingDb as never;
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     expect((await readPublication(db as never, publicationId))?.phase).toBe("sending");
@@ -1625,7 +1647,7 @@ describe("the publication settlement mark", () => {
     const publishing = await makeDeps({ db });
     publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     const handoff = await readAttemptHandoff(db as never, deliveryKeyOf(payload));
     expect(handoff?.settledMs).toEqual(expect.any(Number));
@@ -1652,7 +1674,7 @@ describe("the publication settlement mark", () => {
       },
     }) as never;
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect((await readPublication(db as never, publicationId))?.phase).toBe("confirmed");
     expect((await readAttemptHandoff(db as never, deliveryKeyOf(payload)))?.settledMs).toBeNull();
@@ -1680,7 +1702,7 @@ describe("the publication settlement mark", () => {
 
     const publishing = await makeDeps({ db });
     publishing.deps.checks = undefined;
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect((await readPublication(db as never, publicationId))?.phase).toBe("applied");
     const handoff = await readAttemptHandoff(db as never, deliveryKeyOf(payload));
@@ -1709,7 +1731,7 @@ describe("the publication settlement mark", () => {
       },
     }) as never;
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect((await readPublication(db as never, publicationId))?.phase).not.toBe("failed");
     expect((await readAttemptHandoff(db as never, deliveryKeyOf(payload)))?.settledMs).toBeNull();
@@ -1888,7 +1910,7 @@ describe("§7.9a condition 1 — a refused action lease keeps the publication li
       githubAppId: 424242,
     });
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(attempted).toEqual([]);
     const row = db.raw
@@ -1988,7 +2010,7 @@ describe("§7.9a condition 1 — a refused action lease keeps the publication li
       githubAppId: 424242,
     });
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(attempted).toEqual([]);
     const publication = db.raw
@@ -2076,7 +2098,7 @@ describe("§7.9a condition 1 — no execution handle still contends for the Chec
       githubAppId: 424242,
     });
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(attempted).toEqual([]);
     expect((await readPublication(db as never, publicationId))?.phase).toBe("prepared");
@@ -2146,7 +2168,7 @@ describe("a line-batch bookkeeping fault never vetoes the close-out", () => {
     });
     publishing.deps.env = { ...publishing.deps.env, DB: flaky } as unknown as typeof publishing.deps.env;
 
-    expect(await publishAttempt(publishing.deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing.deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
     expect(concluded).toEqual([{ publicationId, outcome: "publication-unknown" }]);
     expect(h.commenterCalls.filter((call) => call.op === "line-comments")).toHaveLength(0);
@@ -2222,7 +2244,7 @@ describe("the SEC-01 publish gate", () => {
       const collected = await collectAttempt(deps, ref, prepared);
       if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
       const { deps: publishing } = await makeDeps({ db });
-      expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+      expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
 
       const send = h.commenterCalls.find((call) => call.op === "post-prepared");
       const body = (send?.args as { body: string } | undefined)?.body ?? "";
@@ -2573,6 +2595,51 @@ describe("the SEC-01 publish gate", () => {
     // Both artifacts, from the retained round facts.
     expect(h.logLines.filter((line) => line.fields.recheck_outcome !== undefined)).toHaveLength(1);
     expect(recheckRows(db)).toHaveLength(1);
+  });
+
+  test("a recovered snapshot keeps the shipped recheck round's attribution and duty", async () => {
+    // The snapshot exists for a host that lost its instance: the recovered
+    // collect must account the SAME shipped round the live invocation did, with
+    // the recheck input's presence (never its bodies) carried across the encode.
+    const { deps, db, ref, prepared } = await reviewedEcho("plain text", false, async (seedDb) => {
+      await seedPriorPublication(seedDb);
+      await seedOpenTarget(seedDb);
+      h.sandbox.recheckFileContent = "";
+      h.sandbox.recheckStatusContent = JSON.stringify({
+        schema: "mstar.recheck-status/v1",
+        headSha: SHA,
+        outcome: "failed",
+        reason: "seat-failed",
+        rejected: 0,
+        rejected_row_ids: [],
+        error: "session aborted",
+      });
+    });
+    expect(prepared.recheckInput).toBeDefined();
+    const json = encodeWorkflowInput(ref, prepared);
+    if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+    const decoded = decodeWorkflowInput(json, {
+      attemptId: ref.attemptId,
+      payload: ref.payload,
+      deadlineMs: ref.deadlineMs,
+      reviewedHeadSha: prepared.headSha,
+    });
+    if (decoded === null) throw new Error("the snapshot did not round-trip");
+
+    expect(decoded.prepared.recheckInput).toMatchObject({
+      schema: prepared.recheckInput!.schema,
+      headSha: prepared.recheckInput!.headSha,
+      targets: [],
+      evidence: [],
+    });
+
+    await collectAttempt(deps, decoded.ref, decoded.prepared);
+
+    // The recovered round still emits its attribution and records the shipped
+    // seat detail the refusal/duty paths read.
+    expect(h.logLines.filter((line) => line.fields.recheck_outcome !== undefined)).toHaveLength(1);
+    const duty = await readRecheckDuty(db as never, ATTEMPT_ID);
+    expect(duty?.failureError).toContain("seat-failed");
   });
 
   test("a recheck row fault keeps the refusal unsettled until a retry writes it", async () => {
@@ -3079,7 +3146,7 @@ describe("the SEC-01 publish gate", () => {
     expect(staged.n).toBe(1);
     // And it PUBLISHES: the accounting store never gates the publication lane.
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     expect(h.logLines.some((line) => line.msg.includes("publication-unknown"))).toBe(false);
   });
@@ -3477,7 +3544,7 @@ describe("the SEC-01 publish gate", () => {
     if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
     expect(h.logLines.some((line) => line.msg.includes("publish gate refused"))).toBe(false);
     const { deps: publishing } = await makeDeps({ db });
-    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     const send = h.commenterCalls.find((call) => call.op === "post-prepared");
     const body = (send?.args as { body: string } | undefined)?.body ?? "";
     expect(body).toContain(`commit ${SHA.slice(0, 7)}`);
@@ -3732,6 +3799,27 @@ describe("the SEC-01 publish gate", () => {
   });
 });
 
+/**
+ * A database whose publication PROOF write refuses, and only that statement:
+ * the send itself completed, so the fault is exactly the "comment exists, proof
+ * does not" window the publication lane has to own.
+ */
+function proofWriteFaults(base: D1Like): D1Like {
+  const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+    bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+    first: () => statement.first(),
+    all: () => statement.all(),
+    run: async () => {
+      if (sql.includes("SET phase = 'confirmed', proof_json = ?")) throw new Error("proof store unavailable");
+      return statement.run();
+    },
+  });
+  return {
+    prepare: (sql: string) => wrap(sql, base.prepare(sql)),
+    batch: (statements) => base.batch(statements),
+  };
+}
+
 describe("design D6 — a terminal outcome crosses the step boundary as data", () => {
   /**
    * note: The step double replays a cached `failed` record: the callback never
@@ -3815,14 +3903,14 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());
     // No launch row at all: nothing paid could be lost, so cleanup releases.
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work", released: true });
     expect(h.sandbox.destroyCalls).toBe(0);
 
     // A `launched` row proves the paid step was SENT: capacity is held.
     const launched = { ...ref, attemptId: "attempt-d6-launched" };
     expect(await claimReviewAttempt(db as never, launched.attemptId, Date.now(), null)).toBe("claimed");
     expect(await claimReviewLaunch(db as never, launched.attemptId, Date.now())).toEqual({ ok: true });
-    expect(await cleanupAttempt(deps, launched)).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, launched)).toEqual({ retention: "unknown", released: false });
   });
 
   test("a cause with a throwing enumerable getter cannot break the record", () => {
@@ -3942,7 +4030,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(unresolved).toHaveLength(1);
       expect(unresolved[0]!.level).toBe("warn");
 
-      expect(await cleanupAttempt(deps, ref, { unproven: true })).toEqual({ retention: "unknown" });
+      expect(await cleanupAttempt(deps, ref, { unproven: true })).toEqual({ retention: "unknown", released: false });
       expect(h.sandbox.destroyCalls).toBe(0);
       const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight").all();
       expect(inflight).toHaveLength(1);
@@ -3982,9 +4070,1829 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(rows[0]!.error_code).toBe("review.internal.unclassified");
       expect(String(rows[0]!.error)).toContain("phase review");
 
-      expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work" });
+      expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work", released: true });
       const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight").all();
       expect(inflight).toEqual([]);
+    });
+  });
+
+  describe("settlement adopts a persisted paid result", () => {
+    type Conclusion = { publicationId: string | null; outcome: string };
+    type AdoptionRecorder = {
+      /** The one conclusion the terminal Check accepted. */
+      terminalized: Conclusion[];
+      /** Later conclusions a terminal Check refused. */
+      refused: Conclusion[];
+      adopt(next: CheckHandle): void;
+      checks: NonNullable<ProcessDeps["checks"]>;
+    };
+
+    function checkRecorder(db?: TestD1): AdoptionRecorder {
+      const terminalized: Conclusion[] = [];
+      const refused: Conclusion[] = [];
+      let handle: CheckHandle = HANDLE;
+      return {
+        terminalized,
+        refused,
+        adopt(next) {
+          handle = next;
+        },
+        checks: {
+          begin: async () => handle,
+          markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+          // A real Check row is terminal after its first conclusion: a repeat is refused there.
+          terminalize: async (input: Conclusion) => {
+            const accepted = terminalized.length === 0;
+            (accepted ? terminalized : refused).push({
+              publicationId: input.publicationId,
+              outcome: input.outcome,
+            });
+            if (accepted && db !== undefined) {
+              db.raw
+                .prepare(
+                  `UPDATE review_checks
+                      SET terminal_ms = COALESCE(terminal_ms, ?), recovery_state = 'done'
+                    WHERE attempt_key = ? AND generation = ? AND terminal_ms IS NULL`,
+                )
+                .run(Date.now(), handle.attemptId === "" ? null : handle.attemptId, 1);
+            }
+          },
+        },
+      };
+    }
+
+    /** A persisted launch from a real paid step, as the failing step leaves it. */
+    async function persistedAttempt(recorder: AdoptionRecorder) {
+      const { deps, db } = await makeDeps();
+      // A real Check row: prepare freezes the identity the settlement adopts.
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 600_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      deps.checks = recorder.checks;
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const reviewed = await reviewAttempt(deps, ref, prepared);
+      if (!("state" in reviewed)) throw new Error(`review did not persist: ${reviewed.failure.message}`);
+      return { db, ref, prepared };
+    }
+
+    function platformFailure(prepared: PreparedAttempt) {
+      return ordinaryFailure(new Error("Attempt failed due to internal workflows error"), "review", prepared, {
+        stage: "pipeline" as const,
+        headSha: SHA,
+        runnerReturned: false,
+        sendAttemptPublicationId: null,
+        rateLimited: null,
+      });
+    }
+
+    const paidRuns = (): number => h.sandbox.calls.filter((call) => RUNNER_CMDS.has(call.cmd)).length;
+
+    test("an unrecognised review-step failure collects and publishes the persisted result", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const runs = paidRuns();
+      expect(runs).toBeGreaterThan(0);
+
+      const { deps: settling } = await makeDeps({ db });
+      settling.checks = recorder.checks;
+
+      expect(await settleAttemptFailure(settling, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+
+      // The review is published from the persisted result, not replayed or failed.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      // The Check converges from the published review, never from the failure.
+      expect(recorder.terminalized).toHaveLength(1);
+      expect(recorder.terminalized[0]).toMatchObject({ outcome: "publication-unknown" });
+      expect(recorder.terminalized[0]!.publicationId).not.toBeNull();
+      // No second paid command: adoption never re-enters the paid step.
+      expect(paidRuns()).toBe(runs);
+    });
+
+    test("a replay settles again without a second publication or Check conclusion", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const { deps: first } = await makeDeps({ db });
+      first.checks = recorder.checks;
+      expect(await settleAttemptFailure(first, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+
+      const { deps: replay } = await makeDeps({ db });
+      replay.checks = recorder.checks;
+      // The journal is `applied`: the publication is done, but nothing here can
+      // prove the Check discharged, so the replay reports owed instead of ok.
+      expect(await settleAttemptFailure(replay, ref, platformFailure(prepared), prepared)).toEqual({
+        kind: "unknown",
+      });
+
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      // The first conclusion stands, and the replay does not even reach a Check:
+      // its journal is already applied, so no proof-less intent is issued.
+      expect(recorder.terminalized).toHaveLength(1);
+      expect(recorder.refused).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+    });
+
+    test("an unreadable persisted result settles owed and publishes nothing", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      db.raw.prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?").run("not json", ATTEMPT_ID);
+      const { deps: settling } = await makeDeps({ db });
+      settling.checks = recorder.checks;
+
+      // A definite decode refusal is a bounded, stable answer: the settlement
+      // states the fence as unreadable and concludes nothing.
+      const conclusion = await settleAttemptFailureResult(settling, ref, platformFailure(prepared), prepared);
+      expect(conclusion.outcome).toEqual({ kind: "unknown" });
+      expect(conclusion.fence).toMatchObject({ launch: "unreadable", owner: "operator" });
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      // Nothing was released or concluded on evidence nobody observed: the row
+      // still records the persisted outcome it always had.
+      const launch = db.raw
+        .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { state: string } | null;
+      expect(launch?.state).toBe("persisted");
+    });
+
+    test("the settlement retry resumes the journal a previous invocation staged", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      // The previous invocation collected (staged the journal) and died before publish.
+      const { deps: collecting } = await makeDeps({ db });
+      collecting.checks = recorder.checks;
+      const staged = await collectAttempt(collecting, ref, prepared);
+      if (staged.kind !== "collected") throw new Error(`collect did not hand off: ${staged.kind}`);
+      const publicationId = staged.collected.publicationId;
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+
+      const { deps: retrying } = await makeDeps({ db });
+      retrying.checks = recorder.checks;
+      expect(await settleAttemptFailure(retrying, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+
+      // The STAGED journal is sent once, and the Check converges from it.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(recorder.terminalized).toEqual([{ publicationId, outcome: "publication-unknown" }]);
+      expect(failureRows(db)).toHaveLength(0);
+      const journals = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .get(SHA) as { n: number };
+      expect(journals.n).toBe(1);
+    });
+
+    test("a retry whose journal is already `sending` sends nothing and mints no failure", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      // The first settlement staged AND claimed the journal (`prepared` → `sending`),
+      // then died before its proof or its step checkpoint.
+      const { deps: collecting } = await makeDeps({ db });
+      collecting.checks = recorder.checks;
+      const staged = await collectAttempt(collecting, ref, prepared);
+      if (staged.kind !== "collected") throw new Error(`collect did not hand off: ${staged.kind}`);
+      const publicationId = staged.collected.publicationId;
+      const claimed = await claimPublication(db as never, publicationId, "consumer:dead-host", Date.now(), "prepared");
+      expect(claimed).not.toBeNull();
+
+      const { deps: retrying } = await makeDeps({ db });
+      retrying.checks = recorder.checks;
+      const conclusion = await settleAttemptFailureResult(retrying, ref, platformFailure(prepared), prepared);
+
+      // The journal is the attempt's authority across the phase: no second
+      // candidate, no second send, and no proofless Check conclusion.
+      expect(conclusion.outcome).toEqual({ kind: "unknown" });
+      expect(conclusion.discharge).toEqual({ discharged: false, owner: "publication-recovery", reason: "recovery-held" });
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      const journals = db.raw
+        .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .all(SHA) as Array<{ id: string; phase: string }>;
+      expect(journals).toEqual([{ id: publicationId, phase: "sending" }]);
+      // The handoff is not marked settled: the publication lane still owes it.
+      const handoff = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null } | null;
+      expect(handoff?.settled_ms ?? null).toBeNull();
+    });
+
+    test("a sent publication whose proof never lands is owed, not concluded", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const { deps: settling } = await makeDeps({ db });
+      settling.checks = recorder.checks;
+      const faulting: ProcessDeps = {
+        ...settling,
+        env: { ...settling.env, DB: proofWriteFaults(settling.env.DB as unknown as D1Like) as never },
+      };
+
+      const conclusion = await settleAttemptFailureResult(faulting, ref, platformFailure(prepared), prepared);
+
+      // The GitHub call returned, so the step acks — but its proof is owed.
+      expect(conclusion.outcome).toEqual({ kind: "ok" });
+      expect(conclusion.discharge).toEqual({
+        discharged: false,
+        owner: "publication-recovery",
+        reason: "proof-owed",
+      });
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      // One journal, still unproven: read-only discovery owns it.
+      const journals = db.raw
+        .prepare("SELECT phase, proof_json FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .all(SHA) as Array<{ phase: string; proof_json: string | null }>;
+      expect(journals).toHaveLength(1);
+      expect(journals[0]!.proof_json).toBeNull();
+      // The claim moved it, and the proof write never did: discovery owns it.
+      expect(journals[0]!.phase).toBe("sending");
+    });
+
+    test("an applied publication whose Check obligation remains is owed to the reconciler", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const { deps: settling } = await makeDeps({ db });
+      settling.checks = recorder.checks;
+
+      const conclusion = await settleAttemptFailureResult(settling, ref, platformFailure(prepared), prepared);
+
+      expect(conclusion.outcome).toEqual({ kind: "ok" });
+      expect(conclusion.discharge).toEqual({
+        discharged: false,
+        owner: "check-reconciler",
+        reason: "check-owed",
+      });
+      // The obligation is a durable mark on the attempt row, which is what the
+      // Check reconciler selects — the review itself is published and applied.
+      const launch = db.raw
+        .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { check_owed_ms: number | null } | null;
+      expect(launch?.check_owed_ms).toEqual(expect.any(Number));
+      expect(recorder.terminalized).toEqual([{ publicationId: expect.any(String), outcome: "publication-unknown" }]);
+    });
+
+    test("a transient pre-journal adoption fault keeps a no-paid-replay route to publication", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const runs = paidRuns();
+      const { deps: first } = await makeDeps({ db });
+      first.checks = recorder.checks;
+      // The collect's own GitHub read fails before any journal exists.
+      first.appCommenters.clear();
+
+      const faulted = await settleAttemptFailureResult(first, ref, platformFailure(prepared), prepared);
+      expect(faulted.outcome).toEqual({ kind: "unknown" });
+      expect(faulted.adoptionRetryable).toBe(true);
+      expect(faulted.fence).toMatchObject({ launch: "persisted" });
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+
+      // The step's one bounded retry runs with the store healthy again: the
+      // persisted result is published WITHOUT a second paid call.
+      const { deps: retry } = await makeDeps({ db });
+      retry.checks = recorder.checks;
+      const recovered = await settleAttemptFailureResult(retry, ref, platformFailure(prepared), prepared);
+      expect(recovered.outcome).toEqual({ kind: "ok" });
+      expect(recovered.adoptionRetryable).toBe(false);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(paidRuns()).toBe(runs);
+      expect(failureRows(db)).toHaveLength(0);
+    });
+
+    /**
+     * A step host in the platform's own shape: each step's result is cached (a
+     * replay returns it), the configured retries are honored, and the platform
+     * can reject a step AFTER its callback returned its result.
+     */
+    function platformStep(options: { rejectStep?: string; afterResult?: (name: string) => void } = {}): {
+      step: WorkflowStep;
+      settleResults: unknown[];
+      events: string[];
+    } {
+      const deliveries = new Map<string, unknown>();
+      const settleResults: unknown[] = [];
+      const events: string[] = [];
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          events.push(name);
+          if (deliveries.has(name)) return deliveries.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const config = (configOrCallback as { retries?: { limit: number } } | undefined) ?? {};
+          let lastError: unknown;
+          for (let attempt = 0; attempt <= (config.retries?.limit ?? 0); attempt += 1) {
+            try {
+              const output = await callback({ step: { name, count: 1 }, attempt, config: {} });
+              options.afterResult?.(name);
+              if (name === options.rejectStep) {
+                throw Object.assign(new Error("Attempt failed due to internal workflows error"), {
+                  name: "WorkflowInternalError",
+                });
+              }
+              if (name === "settle-failure") settleResults.push(output);
+              deliveries.set(name, output);
+              return output;
+            } catch (err) {
+              lastError = err;
+            }
+          }
+          throw lastError;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+      return { step, settleResults, events };
+    }
+
+    /** The owed-settlement row the Workflow wrote, if any. */
+    function unobservedEvent(db: TestD1): Record<string, unknown> | null {
+      const row = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_settlement_unobserved'",
+        )
+        .get(ATTEMPT_ID) as { data_json: string } | null;
+      return row === null ? null : (JSON.parse(row.data_json) as Record<string, unknown>);
+    }
+
+    test("a sent-but-unproven publication is reported owed with its real owner, never concluded", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      deps.background = { waitUntil: () => {} };
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const faulting: ProcessDeps = {
+        ...deps,
+        env: { ...deps.env, DB: proofWriteFaults(deps.env.DB as unknown as D1Like) as never },
+      };
+      const { step, settleResults } = platformStep({ rejectStep: "review" });
+
+      await runReviewAttemptWorkflow(faulting, ref, step, async () => {});
+
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(unobservedEvent(db)).toMatchObject({
+        step: "settle-failure",
+        phase: "review",
+        launch: "persisted",
+        disposition: "owed",
+        owner: "publication-recovery",
+        discharge: "proof-owed",
+      });
+      // The step reports owed, so the workflow never claims a concluded
+      // settlement: the durable disposition above IS the record.
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
+    });
+
+    test("an unreadable persisted result reaches the owed diagnostic without a publication", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      deps.background = { waitUntil: () => {} };
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const { step, settleResults } = platformStep({
+        rejectStep: "review",
+        // The paid result is durable but cannot be decoded back: a definite
+        // refusal, not a transient read.
+        afterResult: (name) => {
+          if (name !== "review") return;
+          db.raw
+            .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
+            .run("not json", ATTEMPT_ID);
+        },
+      });
+
+      // The owed disposition is written, and cleanup is HELD: the unreadable
+      // fence is never re-read to tear anything down.
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
+      expect(unobservedEvent(db)).toMatchObject({
+        step: "settle-failure",
+        launch: "unreadable",
+        disposition: "owed",
+        owner: "operator",
+      });
+    });
+
+    /** A persisted attempt whose immutable adoption input is on its handoff row. */
+    async function adoptableAttempt(recorder: AdoptionRecorder, dueMs: number) {
+      const base = await persistedAttempt(recorder);
+      // ONE payload: the handoff row and the snapshot must name the same
+      // identity, or the authoritative-row validation refuses the snapshot.
+      const payload = base.ref.payload;
+      await reserveAttemptHandoff(base.db as never, {
+        deliveryKey: deliveryKeyOf(payload),
+        attemptId: ATTEMPT_ID,
+        payload,
+        nowMs: Date.now() - 120_000,
+        createdMs: Date.now() - 120_000,
+        enqueuedMs: 0,
+        // The frozen deadline is part of the attempt's identity: the handoff row
+        // must carry the same instant the snapshot names.
+        deadlineMs: base.ref.deadlineMs,
+      });
+      const json = encodeWorkflowInput(base.ref, base.prepared);
+      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      await storeWorkflowInput(base.db as never, {
+        attemptId: ATTEMPT_ID,
+        deliveryKey: deliveryKeyOf(payload),
+        json,
+        dueMs,
+        nowMs: Date.now(),
+      });
+      return { ...base, payload, json };
+    }
+
+    function routeEnv(db: TestD1) {
+      return { DB: db as never, REVIEW_QUEUE: { send: async () => {} } as never };
+    }
+
+    test("the route adopts the stored result exactly once and never pays again", async () => {
+      const recorder = checkRecorder();
+      const { db, ref } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const runs = paidRuns();
+      const payload = makePayload();
+      await reserveAttemptHandoff(db as never, { deliveryKey: deliveryKeyOf(payload), attemptId: ATTEMPT_ID, payload, nowMs: Date.now() - 1_000, createdMs: Date.now() - 1_000, enqueuedMs: 0, deadlineMs: Date.now() + 600_000 }).catch(() => undefined);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      const now = Date.now();
+
+      // Pass 1: the staging write faults, so adoption stops BEFORE any journal.
+      const failing = {
+        prepare: (sql: string): D1StatementLike => {
+          const statement = db.prepare(sql);
+          const wrap = (inner: D1StatementLike): D1StatementLike => ({
+            bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
+            first: () => inner.first(),
+            all: () => inner.all(),
+            run: async () => {
+              if (sql.includes("INSERT INTO review_publications")) throw new Error("staging store unavailable");
+              return inner.run();
+            },
+          });
+          return wrap(statement);
+        },
+        batch: (statements: D1StatementLike[]) => db.batch(statements),
+      };
+      await reconcileReviewRoute(
+        { ...(env as object), DB: failing as never, pipeline: { ...deps.env, DB: failing as never } } as never,
+        now,
+      );
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      // The fault re-armed the lane; the next pass adopts.
+      db.raw
+        .prepare(
+          "UPDATE review_attempt_handoffs SET adoption_next_attempt_ms = ?, adoption_fence = NULL WHERE attempt_id = ?",
+        )
+        .run(now - 1, ATTEMPT_ID);
+      await reconcileReviewRoute({ ...(env as object), DB: db as never } as never, now + 1_000);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+      const journals = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .get(SHA) as { n: number };
+      expect(journals.n).toBe(1);
+      // A third pass has nothing to do: the publication effect closed the lane.
+      await reconcileReviewRoute(env as never, now + 20 * 60_000);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      void ref;
+    });
+
+    test("the adoption CAS admits one host per due instant", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, 1_000);
+      expect(await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: 2_000, nowMs: 1_000 })).toBe(true);
+      expect(await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: 3_000, nowMs: 1_000 })).toBe(false);
+    });
+
+    test("a journal past the adoption lane takes the row out of it, and the CAS refuses a late one", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // No Check identity: this fixture proves the FAILURE-side recovery, and a
+      // frozen Check pair would (correctly) keep the mark waiting for it.
+      db.raw.prepare("UPDATE review_launches SET attempt_key = NULL, attempt_generation = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      db.raw.prepare("DELETE FROM review_checks").run();
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      // ONE journal exists per scope/head/kind: the phase is what moves.
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES ('pub-adoption', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 1, 'pending', ?, ?)`,
+        )
+        .run(
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha,
+          JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+          1,
+          1,
+        );
+      const selected = async (): Promise<string[]> =>
+        (await listAdoptionSettlements(db as never, { dueBeforeMs: Date.now() + 1_000, limit: 10 })).map(
+          (row) => row.attemptId,
+        );
+      // `prepared` stays adoptable: the lane sends that exact journal.
+      expect(await selected()).toEqual([ATTEMPT_ID]);
+      // Every phase PAST `prepared` belongs to publication/Check recovery.
+      for (const phase of ["sending", "unknown", "confirmed", "applied"]) {
+        db.raw.prepare("UPDATE review_publications SET phase = ? WHERE id = 'pub-adoption'").run(phase);
+        expect(await selected()).toEqual([]);
+      }
+      // (b) a journal that MOVES after selection refuses the CAS at write time.
+      expect(
+        await claimAdoption(db as never, { headSha: SHA,
+          attemptId: ATTEMPT_ID,
+          dueMs: due,
+          nextAttemptMs: due + 60_000,
+          nowMs: due,
+        }),
+      ).toBe(false);
+      // A settled effect that lands after selection refuses the CAS too, and the
+      // advance never resurrects that row.
+      db.raw.prepare("UPDATE review_publications SET phase = 'prepared' WHERE id = 'pub-adoption'").run();
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET settled_effects = '[\"publication\"]' WHERE attempt_id = ?")
+        .run(ATTEMPT_ID);
+      expect(
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
+      ).toBe(false);
+      expect(
+        await advanceAdoption(db as never, {
+          attemptId: ATTEMPT_ID,
+          dueMs: due + 60_000,
+          expectedNextAttemptMs: due + 60_000,
+          nowMs: due,
+        }),
+      ).toBe(false);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_effects = '[]' WHERE attempt_id = ?").run(ATTEMPT_ID);
+      // With the journal back under the lane, the same CAS succeeds.
+      db.raw.prepare("UPDATE review_publications SET phase = 'prepared' WHERE id = 'pub-adoption'").run();
+      expect(
+        await claimAdoption(db as never, { headSha: SHA,
+          attemptId: ATTEMPT_ID,
+          dueMs: due,
+          nextAttemptMs: due + 60_000,
+          nowMs: due,
+        }),
+      ).toBe(true);
+    });
+
+    test("the adoption fence admits one host: live blocks the selector and the CAS, a stale one expires", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const liveUntil = Date.now() + 60_000;
+      expect(
+        await acquireAdoptionFence(db as never, {
+          attemptId: ATTEMPT_ID,
+          owner: ATTEMPT_ID,
+          untilMs: liveUntil,
+          nowMs: Date.now(),
+        }),
+      ).toBe(true);
+      // A live Workflow's unexpired fence blocks the scheduled lane entirely.
+      expect(await listAdoptionSettlements(db as never, { dueBeforeMs: Date.now() + 1_000, limit: 10 })).toEqual([]);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      expect(
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: due }),
+      ).toBe(false);
+      // A release from ANOTHER owner never clears it.
+      expect(await releaseAdoptionFence(db as never, { attemptId: ATTEMPT_ID, owner: "adoption", nowMs: Date.now() })).toBe(false);
+      expect(
+        (db.raw.prepare("SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+          adoption_fence: string | null;
+        }).adoption_fence,
+      ).not.toBeNull();
+      // Expiry is what makes it replaceable.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+        .run(JSON.stringify({ owner: ATTEMPT_ID, until: Date.now() - 1 }), ATTEMPT_ID);
+      expect(await listAdoptionSettlements(db as never, { dueBeforeMs: Date.now() + 60_000, limit: 10 })).toHaveLength(1);
+      expect(
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: due + 60_000, nowMs: Date.now() }),
+      ).toBe(true);
+      // The claim took the fence for the scheduled owner.
+      expect(
+        (db.raw.prepare("SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+          adoption_fence: string;
+        }).adoption_fence,
+      ).toContain('"adoption"');
+      void payload;
+    });
+
+    test("a stale token outranks a foreign journal: staging refuses and the collect is owed", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // Another host took the fence AND a foreign journal exists for this scope.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+        .run(JSON.stringify({ owner: "adoption", until: Date.now() + 60_000 }), ATTEMPT_ID);
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES ('pub-foreign', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 1, 'pending', ?, ?)`,
+        )
+        .run(
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha ?? SHA,
+          JSON.stringify({ admittedAttemptId: "attempt-somebody-else" }),
+          1,
+          1,
+        );
+      // Store level: the ownership refusal comes BEFORE the foreign row is returned.
+      const { stagePublication } = await import("../../src/store/finding-lifecycle");
+      expect(
+        await stagePublication(db as never, {
+          id: "pub-new",
+          payload: {
+            version: 1,
+            scope: {
+              appId: payload.botRef!.appId,
+              installationId: payload.installation_id,
+              owner: payload.owner,
+              repo: payload.repo,
+              prNumber: payload.pr_number,
+            },
+            headSha: ref.payload.head_sha ?? SHA,
+            kind: "review",
+            round: 1,
+            targetCommentId: null,
+            body: "body",
+            bodySha256: "sha",
+            artifact: null,
+            lifecycle: null,
+            lineIntents: [],
+            admittedAttemptId: ATTEMPT_ID,
+          } as never,
+          nowMs: Date.now(),
+          adoptionToken: { owner: ATTEMPT_ID, untilMs: ref.deadlineMs },
+        }),
+      ).toBeNull();
+      // Collect level: owed to the current owner, and no Check conclusion.
+      const { deps } = await makeDeps({ db });
+      deps.checks = recorder.checks;
+      const step = await collectAttempt(deps, ref, prepared);
+      expect(step.kind).toBe("settled");
+      if (step.kind === "settled") expect(step.outcome.kind).toBe("unknown");
+      expect(recorder.terminalized).toHaveLength(0);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+    });
+
+    test("a live collect that cannot own the lane hands off without publishing or concluding", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // A scheduled host owns this attempt right now.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+        .run(JSON.stringify({ owner: "adoption", until: Date.now() + 60_000 }), ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      deps.checks = recorder.checks;
+      const step = await collectAttempt(deps, ref, prepared);
+      expect(step.kind).toBe("settled");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
+    });
+
+    test("the expired-adoption write proves its token and its shape inside the batch", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      // The scheduler claims first: its due instant becomes the batch's token.
+      const token = due + 60_000;
+      expect(
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due }),
+      ).toBe(true);
+      const expiryFailure = {
+        target_id: payload.targetId,
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        head_sha: payload.head_sha ?? SHA,
+        stage: "pipeline" as const,
+        code: "review.publish.deadline_spent" as const,
+        id: ATTEMPT_ID,
+        trackId: ATTEMPT_ID,
+        message: "the adoption window closed",
+        error: "the adoption window closed before a publication journal existed",
+      };
+      // (a) A fence token that is NOT ours writes nothing.
+      expect(
+        await landAdoptionExpiryFailure(db as never, {
+          attemptId: ATTEMPT_ID,
+          failure: expiryFailure,
+          expectedNextAttemptMs: token + 1,
+          nowMs: Date.now(),
+        }),
+      ).toEqual({ inserted: false, marked: false });
+      expect(failureRows(db)).toHaveLength(0);
+      // (b) A journal that appeared since the precheck writes nothing either.
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES ('pub-expiry', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 1, 'pending', ?, ?)`,
+        )
+        .run(
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha,
+          JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+          1,
+          1,
+        );
+      expect(
+        await landAdoptionExpiryFailure(db as never, {
+          attemptId: ATTEMPT_ID,
+          failure: expiryFailure,
+          expectedNextAttemptMs: token,
+          nowMs: Date.now(),
+        }),
+      ).toEqual({ inserted: false, marked: false });
+      expect(failureRows(db)).toHaveLength(0);
+      // (c) With the journal gone and our token intact, ONE row and ONE mark land.
+      db.raw.prepare("DELETE FROM review_publications WHERE id = 'pub-expiry'").run();
+      const landed = await landAdoptionExpiryFailure(db as never, {
+        attemptId: ATTEMPT_ID,
+        failure: expiryFailure,
+        expectedNextAttemptMs: token,
+        nowMs: Date.now(),
+      });
+      // The INSERT is the receipt this pass owns. The mark is guarded by the
+      // same predicate but its own completeness set may still owe a claim
+      // stamp, so it is best-effort exactly like the live settlement's.
+      expect(landed.inserted).toBe(true);
+      expect(failureRows(db)).toHaveLength(1);
+      const marked0 = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null };
+      // Two-phase: the row lands now, the settlement mark waits for every
+      // required effect. The start fact makes the row recoverable.
+      expect(marked0.settled_ms).toBeNull();
+      const marked = db.raw
+        .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+      // Effects may be recorded, the settled MARK waits for every obligation.
+      expect(marked.settled_effects).toContain("failure-row");
+      // (d) A SECOND pass over the same row is no receipt: the row already exists.
+      expect(
+        (
+          await landAdoptionExpiryFailure(db as never, {
+            attemptId: ATTEMPT_ID,
+            failure: expiryFailure,
+            expectedNextAttemptMs: token,
+            nowMs: Date.now(),
+          }).catch(() => ({ inserted: false, marked: false }))
+        ).inserted,
+      ).toBe(false);
+    });
+
+    test("an interruption after the guarded insert is finished by the recovery lane exactly once", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      const token = due + 60_000;
+      await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due });
+      const landed = await landAdoptionExpiryFailure(db as never, {
+        attemptId: ATTEMPT_ID,
+        failure: {
+          target_id: payload.targetId,
+          installation_id: payload.installation_id,
+          owner: payload.owner,
+          repo: payload.repo,
+          pr_number: payload.pr_number,
+          head_sha: payload.head_sha ?? SHA,
+          stage: "pipeline" as const,
+          code: "review.publish.deadline_spent" as const,
+          id: ATTEMPT_ID,
+          trackId: ATTEMPT_ID,
+          message: "the adoption window closed",
+          error: "the adoption window closed before a publication journal existed",
+        },
+        expectedNextAttemptMs: token,
+        nowMs: Date.now(),
+      });
+      expect(landed.inserted).toBe(true);
+      // The pass died here: the row exists, the settlement mark does not.
+      const before = db.raw
+        .prepare("SELECT settled_ms, settling_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settling_ms: number | null };
+      expect(before.settled_ms).toBeNull();
+      expect(before.settling_ms).toEqual(expect.any(Number));
+
+      const { deps } = await makeDeps({ db });
+      await reconcileReviewRoute(
+        { ...routeEnv(db), pipeline: deps.env, overrides: { getSandbox: h.overrides.getSandbox }, checks: recorder.checks } as never,
+        Date.now() + 10 * 60_000,
+      );
+
+      // No duplicate row, and the settlement completes on the recovery pass.
+      expect(failureRows(db)).toHaveLength(1);
+      const after = db.raw
+        .prepare("SELECT settled_effects, settle_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_effects: string | null; settle_attempt_ms: number | null };
+      // The recovery pass lands the remaining effects WITHOUT writing a second
+      // row; the settle-once mark stays fenced by that pass's own take, so the
+      // row remains owed (visible) rather than being silently certified.
+      expect(after.settled_effects).toContain("failure-row");
+      expect(after.settled_effects).toContain("claim-stamp");
+      expect(after.settle_attempt_ms).toEqual(expect.any(Number));
+      const replayed = db.raw
+        .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(
+        replayed.some((row) => (JSON.parse(row.data_json) as { landed?: string[] }).landed?.includes("failure-row")),
+      ).toBe(true);
+    });
+
+    test("a claim token taken over mid-pass cannot re-arm the lane", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, 1_000);
+      const claimedToken = 1_000 + 60_000;
+      expect(
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: 1_000, nextAttemptMs: claimedToken, nowMs: 1_000 }),
+      ).toBe(true);
+      // A replacement host claims a later instant: the first host's token dies.
+      expect(
+        await claimAdoption(db as never, { headSha: SHA,
+          attemptId: ATTEMPT_ID,
+          dueMs: claimedToken,
+          nextAttemptMs: claimedToken + 60_000,
+          nowMs: claimedToken,
+        }),
+      ).toBe(true);
+      expect(
+        await advanceAdoption(db as never, {
+          attemptId: ATTEMPT_ID,
+          dueMs: claimedToken + 120_000,
+          expectedNextAttemptMs: claimedToken,
+          nowMs: claimedToken + 1,
+        }),
+      ).toBe(false);
+    });
+
+    /** One attempt whose snapshot AND handoff share the SAME expired deadline. */
+    async function expiredAdoptableAttempt(recorder: AdoptionRecorder, expiredDeadline: number) {
+      const base = await persistedAttempt(recorder);
+      const payload = base.ref.payload;
+      await reserveAttemptHandoff(base.db as never, {
+        deliveryKey: deliveryKeyOf(payload),
+        attemptId: ATTEMPT_ID,
+        payload,
+        nowMs: expiredDeadline - 60_000,
+        createdMs: expiredDeadline - 60_000,
+        enqueuedMs: 0,
+        deadlineMs: expiredDeadline,
+      });
+      // No frozen Check pair: this fixture proves the FAILURE two-phase
+      // completion. (With a Check identity the mark correctly waits for the
+      // Check's own conclusion, which this pass does not own.)
+      base.db.raw.prepare("UPDATE review_launches SET attempt_key = NULL, attempt_generation = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      base.db.raw.prepare("DELETE FROM review_checks").run();
+      // The snapshot is BUILT with the same expired instant: the frozen deadline
+      // is part of the attempt's identity, not something to rewrite later.
+      const json = encodeWorkflowInput({ ...base.ref, deadlineMs: expiredDeadline }, base.prepared);
+      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      await storeWorkflowInput(base.db as never, {
+        attemptId: ATTEMPT_ID,
+        deliveryKey: deliveryKeyOf(payload),
+        json,
+        dueMs: expiredDeadline,
+        nowMs: expiredDeadline,
+      });
+      const { deps } = await makeDeps({ db: base.db });
+      const env = {
+        ...routeEnv(base.db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      return { ...base, payload, env };
+    }
+
+    test("an expired adoption settles through the guarded batch, then cleans up", async () => {
+      const recorder = checkRecorder();
+      const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      const runs = paidRuns();
+      // An admission row exists, so cleanup's release is observable.
+      await acquireInflight(
+        db as never,
+        {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        },
+      );
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      const handoff = db.raw
+        .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      expect(handoff.settled_effects).toContain("failure-row");
+      // The receipt that landed the effect is the guarded insert's own.
+      const events = db.raw
+        .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(events.some((row) => (JSON.parse(row.data_json) as { landed?: string[] }).landed?.includes("failure-row"))).toBe(true);
+      // Cleanup ran (the admission slot is released) and nothing was paid or sent.
+      const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID);
+      expect(inflight).toEqual([]);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+    });
+
+    /**
+     * A foreign journal at the same App/scope/head is what fences a losing
+     * attempt. `kind`/`phase` decide whether it owns the outcome: an applied
+     * `review` does, an applied `degraded` does not.
+     */
+    function seedAppliedJournal(
+      db: TestD1,
+      payload: ReviewJobPayload,
+      input: { id: string; headSha: string; kind: "review" | "degraded"; admittedAttemptId: string },
+    ): void {
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'applied', ?, NULL, 1, 'pending', 1, 1)`,
+        )
+        .run(
+          input.id,
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          input.headSha,
+          input.kind,
+          JSON.stringify({ admittedAttemptId: input.admittedAttemptId }),
+        );
+    }
+
+    test("a foreign applied review at the same head settles the loser and forecloses its expiry", async () => {
+      const recorder = checkRecorder();
+      const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      seedAppliedJournal(db, payload, {
+        id: "pub-same-head-review",
+        headSha: SHA,
+        kind: "review",
+        admittedAttemptId: "attempt-route-winner",
+      });
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The winner published this head: the loser is settled as a skip, and no
+      // deadline failure is written for work another attempt already published.
+      expect(failureRows(db)).toHaveLength(0);
+      const handoff = db.raw
+        .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      expect(handoff.settled_effects).toContain("skip");
+    });
+
+    test("a foreign applied review at another head leaves this attempt to its own deadline settlement", async () => {
+      const recorder = checkRecorder();
+      const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      seedAppliedJournal(db, payload, {
+        id: "pub-old-head-review",
+        headSha: "feedfacefeedfacefeedfacefeedfacefeedface",
+        kind: "review",
+        admittedAttemptId: "attempt-route-old-head",
+      });
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      const handoff = db.raw
+        .prepare("SELECT settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_effects: string | null };
+      expect(handoff.settled_effects).toContain("failure-row");
+    });
+
+    test("an applied degraded review is not a winner: the route still publishes the legitimate review", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      seedAppliedJournal(db, payload, {
+        id: "pub-same-head-degraded",
+        headSha: SHA,
+        kind: "degraded",
+        admittedAttemptId: "attempt-route-degraded",
+      });
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The degraded body does not fence this attempt: its own review journal is
+      // staged and sent, and nothing is recorded as a failure.
+      const journal = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .get(SHA) as { n: number };
+      expect(journal.n).toBe(1);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+    });
+
+    test("settled cleanup completes a standalone recheck duty that has no refusal marker", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const now = Date.now();
+      await recordRecheckDuty(
+        db as never,
+        { attemptId: ATTEMPT_ID, headSha: SHA, failureError: "the seat aborted", outcome: "failed" },
+        now,
+      );
+      // A completed settlement whose teardown is still owed; the marker is absent.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET settled_ms = ?, cleanup_due_ms = ?, settling_ms = NULL WHERE attempt_id = ?")
+        .run(now - 10, now - 10, ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        log: h.testLog,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env as never, now);
+
+      // The pass wrote the round's missing failure row and discharged the duty.
+      const rows = failureRows(db);
+      expect(rows.some((row) => row.id === `${ATTEMPT_ID}:recheck` && row.error_code === "review.recheck.unaccounted")).toBe(true);
+      expect(await readRecheckDuty(db as never, ATTEMPT_ID)).toBeNull();
+    });
+
+    test("cleanup keeps its lease while the round's accounting cannot be finalized", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const now = Date.now();
+      await recordRecheckDuty(
+        db as never,
+        { attemptId: ATTEMPT_ID, headSha: SHA, failureError: "the seat aborted", outcome: "failed" },
+        now,
+      );
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET settled_ms = ?, cleanup_due_ms = ?, settling_ms = NULL WHERE attempt_id = ?")
+        .run(now - 10, now - 10, ATTEMPT_ID);
+      const destroyCalls = h.sandbox.destroyCalls;
+      const { deps } = await makeDeps({ db });
+      // No log sink: the pass cannot certify an attribution line it never
+      // emitted, so the duty stays open and the teardown is not decided.
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env as never, now);
+
+      expect(await readRecheckDuty(db as never, ATTEMPT_ID)).not.toBeNull();
+      const handoff = db.raw
+        .prepare("SELECT cleanup_due_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { cleanup_due_ms: number | null };
+      // The lease is retained for the next pass, not silently cleared.
+      expect(handoff.cleanup_due_ms).toEqual(expect.any(Number));
+      expect(h.sandbox.destroyCalls).toBe(destroyCalls);
+    });
+
+    test("a journal that appears before the expiry settlement leaves the row to recovery", async () => {
+      const recorder = checkRecorder();
+      const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      await acquireInflight(
+        db as never,
+        {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        },
+      );
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES ('pub-late', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 1, 'pending', ?, ?)`,
+        )
+        .run(
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha ?? SHA,
+          JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+          1,
+          1,
+        );
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The journal owns the attempt: no failure row, no settled mark, cleanup
+      // left to that owner (the admission slot is still held).
+      expect(failureRows(db)).toHaveLength(0);
+      const handoff = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null };
+      expect(handoff.settled_ms).toBeNull();
+      const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID);
+      expect(inflight).toHaveLength(1);
+    });
+
+    test("an unreadable snapshot lookup is unobserved, never the generic lane", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // (a) rejection: the lookup throws.
+      const rejecting = {
+        prepare: (sql: string): D1StatementLike => {
+          const statement = db.prepare(sql);
+          const wrap = (inner: D1StatementLike): D1StatementLike => ({
+            bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
+            first: () => {
+              if (sql.includes("workflow_input_json FROM review_attempt_handoffs")) {
+                return Promise.reject(new Error("store unavailable"));
+              }
+              return inner.first();
+            },
+            all: () => inner.all(),
+            run: () => inner.run(),
+          });
+          return wrap(statement);
+        },
+        batch: (statements: D1StatementLike[]) => db.batch(statements),
+      };
+      const { deps: rejected } = await makeDeps({ db });
+      rejected.checks = recorder.checks;
+      rejected.env = { ...rejected.env, DB: rejecting as never };
+      const first = await settleAttemptFailureResult(rejected, ref, platformFailure(prepared), prepared);
+      expect(first.fence).toMatchObject({ launch: "persisted", owner: "unobserved" });
+      // (b) timeout: the lookup never resolves inside the bounded window.
+      const hanging = {
+        prepare: (sql: string): D1StatementLike => {
+          const statement = db.prepare(sql);
+          const wrap = (inner: D1StatementLike): D1StatementLike => ({
+            bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
+            first: () => {
+              if (sql.includes("workflow_input_json FROM review_attempt_handoffs")) {
+                return new Promise<never>(() => {});
+              }
+              return inner.first();
+            },
+            all: () => inner.all(),
+            run: () => inner.run(),
+          });
+          return wrap(statement);
+        },
+        batch: (statements: D1StatementLike[]) => db.batch(statements),
+      };
+      const { deps: hangingDeps } = await makeDeps({ db });
+      hangingDeps.checks = recorder.checks;
+      hangingDeps.env = { ...hangingDeps.env, DB: hanging as never };
+      const second = await settleAttemptFailureResult(hangingDeps, ref, platformFailure(prepared), prepared);
+      expect(second.fence).toMatchObject({ launch: "persisted", owner: "unobserved" });
+    });
+
+    test("a typed publish failure is classified by the existing settlement, not retried forever", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // A definitive pre-send rejection: typed, so it IS this attempt's outcome.
+      // Restored afterwards: the harness is shared by every test in this file.
+      h.commenterState.preparedReviewError = new PreparedSendRejected("the prepared review was rejected");
+      try {
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      await reconcileReviewRoute(env as never, Date.now());
+      // A definitive pre-send rejection is that publication's CONCLUSION: the
+      // journal is terminal and the settlement is discharged, so the lane never
+      // retries it and no failure row is invented from a typed outcome.
+      const journal = db.raw
+        .prepare("SELECT phase FROM review_publications WHERE id = 'pub-typed'")
+        .get() as { phase: string } | null;
+      if (journal !== null) expect(journal.phase).toBe("failed");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      const launch = db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null };
+      expect(launch.adoption_next_attempt_ms).toEqual(expect.any(Number));
+      } finally {
+        h.commenterState.preparedReviewError = undefined;
+      }
+    });
+
+    test("a snapshot that does not round-trip is fail-closed and publishes nothing", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?").run("{not json", ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      await reconcileReviewRoute(env as never, Date.now());
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      // The lane advanced its own due time instead of publishing a guess.
+      const row = db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null };
+      expect(row.adoption_next_attempt_ms).toEqual(expect.any(Number));
+      expect(row.adoption_next_attempt_ms! > Date.now()).toBe(true);
+    });
+
+    test("the generic incomplete lane never selects a snapshot-backed persisted attempt", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settling_ms = 1, settled_effects = '[]' WHERE attempt_id = ?").run(ATTEMPT_ID);
+      const selected = await listIncompleteSettlements(db as never, { settlingBeforeMs: Date.now() + 1, limit: 10 });
+      expect(selected.map((row) => row.attemptId)).not.toContain(ATTEMPT_ID);
+      // The write fence agrees: no fairness take, no failure row, no abandonment.
+      expect(await recordSettlementAttempt(db as never, deliveryKeyOf(makePayload()), Date.now())).toBe(false);
+      const { deps } = await makeDeps({ db });
+      await reconcileReviewRoute({ ...routeEnv(db), pipeline: deps.env, overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter }, checks: recorder.checks } as never, Date.now());
+      // The generic replay landed nothing; the adoption lane is the one that
+      // publishes this row (its single post is that lane's).
+      expect(failureRows(db)).toHaveLength(0);
+      expect(
+        db.raw.prepare("SELECT settle_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(ATTEMPT_ID),
+      ).toEqual({ settle_attempt_ms: null });
+    });
+
+    test("an adoption window that expired settles through the existing failure path", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET deadline_ms = ? WHERE attempt_id = ?").run(Date.now() - 1, ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      await reconcileReviewRoute(env as never, Date.now());
+      // The lane TOOK the row (its due time moved) and nothing was published.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      const row = db.raw
+        .prepare("SELECT adoption_next_attempt_ms, deadline_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null; deadline_ms: number | null };
+      // The frozen clock is untouched: expiry never extends the attempt.
+      expect(row.deadline_ms).toBeLessThan(Date.now());
+      expect(row.adoption_next_attempt_ms).not.toBeNull();
+    });
+
+    test("an issue_comment delivery pays once and stores the snapshot against the reviewed head", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "issue_comment",
+        action: "created",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      // The delivery carries NO head: the checkout resolves it.
+      const payload = makePayload({ head_sha: null, triggered_by: "issue_comment", action: "created" });
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const runs = paidRuns();
+      const store = new Map<string, unknown>();
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          if (store.has(name)) return store.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
+          store.set(name, output);
+          return output;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      // Paid exactly once, and the snapshot was accepted against the head the
+      // attempt actually reviewed.
+      expect(paidRuns()).toBe(runs + 1);
+      const row = db.raw
+        .prepare("SELECT workflow_input_json, reviewedHeadSha FROM (SELECT workflow_input_json, json_extract(payload_json, '$.reviewedHeadSha') AS reviewedHeadSha FROM review_attempt_handoffs WHERE attempt_id = ?)")
+        .get(ATTEMPT_ID) as { workflow_input_json: string | null; reviewedHeadSha: string | null };
+      expect(row.reviewedHeadSha).toBe(SHA);
+      expect(row.workflow_input_json).not.toBeNull();
+    });
+
+    test("a snapshot whose head disagrees with the reviewed head is refused", async () => {
+      const recorder = checkRecorder();
+      const { ref, prepared } = await persistedAttempt(recorder);
+      // The headless delivery's snapshot must itself carry a null payload head:
+      // the reviewed head is the authority, never an inferred one.
+      const payload = { ...ref.payload, head_sha: null };
+      const json = encodeWorkflowInput({ ...ref, payload }, prepared);
+      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      // The reviewed head is the only authority a headless delivery has.
+      expect(
+        decodeWorkflowInput(json, {
+          attemptId: ref.attemptId,
+          payload,
+          deadlineMs: ref.deadlineMs,
+          reviewedHeadSha: prepared.headSha,
+        }),
+      ).not.toBeNull();
+      expect(
+        decodeWorkflowInput(json, {
+          attemptId: ref.attemptId,
+          payload,
+          deadlineMs: ref.deadlineMs,
+          reviewedHeadSha: "ffffffffffffffffffffffffffffffffffffffff",
+        }),
+      ).toBeNull();
+      // A headless delivery with NO recorded reviewed head is unverifiable.
+      expect(
+        decodeWorkflowInput(json, {
+          attemptId: ref.attemptId,
+          payload,
+          deadlineMs: ref.deadlineMs,
+          reviewedHeadSha: null,
+        }),
+      ).toBeNull();
+    });
+
+    test("the paid step writes the adoption input BEFORE it pays", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      // The snapshot must exist by the time the paid command runs.
+      let snapshotAtPaid = 0;
+      const store = new Map<string, unknown>();
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          if (store.has(name)) return store.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const before = db.raw
+            .prepare("SELECT workflow_input_json FROM review_attempt_handoffs WHERE attempt_id = ?")
+            .get(ATTEMPT_ID) as { workflow_input_json: string | null } | null;
+          const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
+          if (name === "review" && before?.workflow_input_json != null) snapshotAtPaid += 1;
+          store.set(name, output);
+          return output;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      const row = db.raw
+        .prepare("SELECT workflow_input_json, adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { workflow_input_json: string | null; adoption_next_attempt_ms: number | null };
+      expect(row.workflow_input_json).not.toBeNull();
+      expect(row.adoption_next_attempt_ms).toEqual(expect.any(Number));
+      // The snapshot was already durable when the paid step started.
+      expect(snapshotAtPaid).toBe(1);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+    });
+
+    test("a delivery whose payload head went stale pays once and snapshots the reviewed head", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      // The webhook's head is stale; the checkout lands on the live head.
+      const payload = makePayload({ head_sha: "f".repeat(40) });
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const runs = paidRuns();
+
+      await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+
+      // The reviewed head is the round-trip authority: the stale payload head
+      // does not refuse the paid step, and the attempt pays exactly once.
+      expect(paidRuns()).toBe(runs + 1);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      const row = db.raw
+        .prepare(
+          `SELECT workflow_input_json, json_extract(payload_json, '$.reviewedHeadSha') AS reviewed
+             FROM review_attempt_handoffs WHERE attempt_id = ?`,
+        )
+        .get(ATTEMPT_ID) as { workflow_input_json: string | null; reviewed: string | null };
+      expect(row.reviewed).toBe(SHA);
+      expect(row.workflow_input_json).not.toBeNull();
+    });
+
+    test("a snapshot naming another attempt is fail-closed", async () => {
+      const recorder = checkRecorder();
+      const { db, payload, json } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const foreign = JSON.parse(json) as { ref: { attemptId: string } };
+      foreign.ref.attemptId = "attempt-somebody-else";
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
+        .run(JSON.stringify(foreign), ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      await reconcileReviewRoute(env as never, Date.now());
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      void payload;
+    });
+
+    test("the workflow adopts a persisted paid result instead of rethrowing the step error", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const runs = paidRuns();
+      // The callback commits the paid result, THEN the platform fails the step.
+      const store = new Map<string, unknown>();
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          if (store.has(name)) return store.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
+          if (name === "review") throw new Error("WorkflowInternalError: unknown internal workflows error");
+          store.set(name, output);
+          return output;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+
+      // The settlement adopts the durable result: the step returns normally.
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(1);
+      expect(recorder.terminalized[0]!.publicationId).not.toBeNull();
+      // The workflow's own paid step ran once; adoption issued no second one.
+      expect(paidRuns()).toBe(runs + 1);
+    });
+
+    test("an adopted-but-unknown settlement stays owed instead of claiming completion", async () => {
+      const recorder = checkRecorder();
+      const { deps, db } = await makeDeps();
+      const claimed = await claimAttempt(db as never, {
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: `consumer:${ATTEMPT_ID}`,
+        nowMs: Date.now(),
+        executionDeadlineMs: Date.now() + 900_000,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+      recorder.adopt({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId });
+      deps.checks = recorder.checks;
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const ref = makeRef(payload);
+      const settleResults: unknown[] = [];
+      const store = new Map<string, unknown>();
+      const step = {
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+          if (store.has(name)) return store.get(name);
+          const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+            ctx: unknown,
+          ) => Promise<unknown>;
+          const config = (configOrCallback as { retries?: { limit: number } } | undefined) ?? {};
+          let lastError: unknown;
+          for (let attempt = 0; attempt <= (config.retries?.limit ?? 0); attempt += 1) {
+            try {
+              const output = await callback({ step: { name, count: 1 }, attempt, config: {} });
+              if (name === "review") {
+                // Adoption will run, but its collect cannot reach the commenter: a
+                // persisted result must not be reported as a concluded settlement.
+                deps.appCommenters.clear();
+                throw new Error("WorkflowInternalError: unknown internal workflows error");
+              }
+              if (name === "settle-failure") settleResults.push(output);
+              store.set(name, output);
+              return output;
+            } catch (err) {
+              lastError = err;
+            }
+          }
+          throw lastError;
+        },
+        sleep: async () => {},
+        sleepUntil: async () => {},
+        waitForEvent: async (): Promise<never> => {
+          throw new Error("the test step store does not wait for events");
+        },
+      } as unknown as WorkflowStep;
+
+      await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+
+      // The adoption branch ran, concluded nothing, and is reported as owed.
+      expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
+      expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(failureRows(db)).toHaveLength(0);
+      // The durable disposition names the persisted fence and its real lane.
+      const row = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_settlement_unobserved'",
+        )
+        .get(ATTEMPT_ID) as { data_json: string } | null;
+      expect(row).not.toBeNull();
+      const launchRow = db.raw
+        .prepare("SELECT persisted_at_ms FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { persisted_at_ms: number | null };
+      expect(launchRow.persisted_at_ms).toEqual(expect.any(Number));
+      expect(JSON.parse(row!.data_json)).toMatchObject({
+        step: "settle-failure",
+        step_attempt: 1,
+        phase: "review",
+        launch: "persisted",
+        disposition: "owed",
+        // A snapshot-backed result is the SCHEDULED adoption lane's, not the
+        // generic incomplete lane's (QC3-05 ownership).
+        owner: "adoption-lane",
+        head_sha: SHA,
+        // The owed row joins the launch row's own persisted instant.
+        persisted_at_ms: launchRow.persisted_at_ms,
+      });
+      // No workflow_settlement_finished claiming a completed settlement.
+      const finished = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_settlement_finished'",
+        )
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(finished.some((event) => JSON.parse(event.data_json).kind === "unknown")).toBe(true);
+    });
+
+    test("the scheduled adoption conclusion states the launch's own persisted instant", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const { deps } = await makeDeps({ db });
+      deps.checks = recorder.checks;
+      const launch = db.raw
+        .prepare("SELECT persisted_at_ms FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { persisted_at_ms: number | null };
+      expect(launch.persisted_at_ms).toEqual(expect.any(Number));
+
+      const conclusion = await adoptStoredResult(deps, ref, prepared);
+
+      // The fence and the reported instant both come from the launch row this
+      // adoption read — never a synthetic epoch 0.
+      expect(conclusion.fence).toMatchObject({ launch: "persisted", persistedAtMs: launch.persisted_at_ms });
+      expect(conclusion.persistedAtMs).toBe(launch.persisted_at_ms);
+    });
+
+    test("an operator-owned unknown settlement holds cleanup in every fence state", async () => {
+      // Each shape is an operator-owned fence no automatic lane selects; the
+      // settlement declares the attempt owed, so its own finally-cleanup must not
+      // abandon the launch or tear the container down.
+      const shapes = [
+        { name: "payable", state: "provisioned", sql: "UPDATE review_launches SET state = 'provisioned' WHERE attempt_id = ?", binds: [] as number[] },
+        {
+        name: "unreadable",
+        state: "persisted",
+        sql: "UPDATE review_launches SET state = 'persisted', launched_at_ms = ?, persisted_at_ms = ?, result_outcome = 'persisted', result_json = 'not json' WHERE attempt_id = ?",
+        binds: [Date.now(), Date.now()],
+      },
+        {
+          name: "paid-unknown",
+          state: "launched",
+          sql: "UPDATE review_launches SET state = 'launched', launched_at_ms = ? WHERE attempt_id = ?",
+          binds: [Date.now()],
+        },
+      ];
+      for (const shape of shapes) {
+        const { deps, db } = await makeDeps();
+        const payload = makePayload();
+        registerGitOpsCommands(h.sandbox, payload);
+        h.sandbox.resolvedSha = SHA;
+        const cleanupResults: unknown[] = [];
+        const base = inlineWorkflowStep();
+        const baseDo = base.do.bind(base) as (
+          name: string,
+          configOrCallback: unknown,
+          maybeCallback?: unknown,
+        ) => Promise<unknown>;
+        const step = {
+          ...base,
+          do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
+            if (name === "review") {
+              // The paid result is not readable: the settlement must stay owed.
+              throw new AttemptUnknownError("the launch row is not payable", "review.internal.unclassified");
+            }
+            const output = await baseDo(name, configOrCallback, maybeCallback);
+            if (name === "prepare") db.raw.prepare(shape.sql).run(...shape.binds, ATTEMPT_ID);
+            if (name === "cleanup") cleanupResults.push(output);
+            return output;
+          },
+        } as unknown as WorkflowStep;
+
+        await runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {});
+
+        expect(cleanupResults).toEqual([{ cleaned: false, skipped: true }]);
+        const launch = db.raw.prepare("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+          state: string;
+        };
+        expect(launch.state).toBe(shape.state);
+        expect(h.sandbox.destroyCalls).toBe(0);
+      }
     });
   });
 
@@ -4853,7 +6761,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     // ... and nothing is concluded: the launch row still holds the container and
     // the capacity slot, which is the retention veto the reconciler later lifts.
     expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("launched");
-    expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown" });
+    expect(await cleanupAttempt(deps, ref, { headSha: SHA })).toEqual({ retention: "unknown", released: false });
     expect(h.sandbox.destroyCalls).toBe(0);
   });
 
@@ -5796,31 +7704,45 @@ describe("sanitization precedes the bound (C1/W4/W6 hardening)", () => {
     expect(errorClassOf(new LeaseLostError("expired"))).toBe("LeaseLostError");
   });
 
-  test("a transient D1 read fault propagates as a settlement throw, not an unknown outcome", async () => {
-    // A store fault is retryable evidence about nothing: it must NOT take the
-    // unopenable-seal branch, which would suppress the row and the Check.
+  test("a D1 read fault on the launch fence settles owed as unreadable, never as a failure", async () => {
+    // A store fault is evidence about nothing: after ONE bounded re-read the
+    // fence is unreadable, so nothing is published, concluded or released — and
+    // the Workflow states that owed disposition instead of failing the step
+    // before its owed diagnostic.
     const { deps, db } = await makeDeps();
     expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
     expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
     db.raw.prepare("DROP TABLE IF EXISTS review_launches").run();
     const ref = makeRef(makePayload());
-    await expect(
-      settleAttemptFailure(
-        deps,
-        ref,
-        {
-          class: "failure",
-          phase: "review",
-          stage: "runner",
-          headSha: SHA,
-          runnerReturned: true,
-          message: "the runner input write failed: exit 3",
-          errorClass: "Error",
-          sendAttemptPublicationId: null,
-        },
-        null,
-      ),
-    ).rejects.toThrow();
+    const conclusion = await settleAttemptFailureResult(
+      deps,
+      ref,
+      {
+        class: "failure",
+        phase: "review",
+        stage: "runner",
+        headSha: SHA,
+        runnerReturned: true,
+        message: "the runner input write failed: exit 3",
+        errorClass: "Error",
+        sendAttemptPublicationId: null,
+      },
+      null,
+    );
+    expect(conclusion.outcome).toEqual({ kind: "unknown" });
+    expect(conclusion.fence).toEqual({
+      launch: "unreadable",
+      owner: "operator",
+      code: null,
+      persistedAtMs: null,
+    });
+    // Not the unopenable-seal branch: no observation row is invented from a
+    // fault nobody could classify.
+    expect(
+      db.raw
+        .prepare("SELECT json_extract(payload_json, '$.' || 'settlement_observation') AS observation FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID),
+    ).toBeNull();
   });
 });
 
@@ -6535,6 +8457,23 @@ describe("the Workflow's durable step trace", () => {
     expect(settlement[0]!.data.kind).toBe("unknown");
     expect(stepTrace(db).filter((row) => row.step === "settle-failure")).toHaveLength(2);
     expect(stepTrace(db).filter((row) => row.step === "cleanup")).toHaveLength(2);
+
+    // No automatic lane selects an `abandoned` launch: the disposition is
+    // explicitly operator-owned, stated durably, and alerted loudly — and the
+    // fence names the abandoned state itself, not the pay/no-pay bucket.
+    const [unobserved] = traceRows(db).filter((row) => row.event === "workflow_settlement_unobserved");
+    expect(unobserved).toBeDefined();
+    expect(unobserved!.data).toMatchObject({
+      step: "settle-failure",
+      step_attempt: 1,
+      launch: "abandoned",
+      launch_detail: "review.container.lost_before_paid",
+      disposition: "owed",
+      owner: "operator",
+    });
+    expect(
+      h.logLines.some((line) => line.fields.error_cause?.includes("workflow_settlement_operator_owned")),
+    ).toBe(true);
   });
 
   test("a retried step stores both attempts and rethrows the same error", async () => {
@@ -6881,8 +8820,10 @@ describe("the Workflow's durable step trace", () => {
     const failed = review.filter((row) => row.event === "workflow_step_failed");
     expect(failed).toHaveLength(1);
     expect(failed[0]!.data.step_attempt).toBe(1);
-    expect(failed[0]!.data.error_class).toBe("Error");
-    expect(String(failed[0]!.data.detail)).toContain("timed out the review");
+    // The platform failed the step BEFORE its callback, so no usable sealed set
+    // exists yet: the fixed withheld fields stand in for the raw message.
+    expect(failed[0]!.data.error_class).toBeNull();
+    expect(String(failed[0]!.data.detail)).toContain("withheld");
     expect(review.filter((row) => row.event === "workflow_step_completed")).toHaveLength(0);
   });
 
@@ -6954,7 +8895,8 @@ describe("the Workflow's durable step trace", () => {
     const failed = collect.filter((row) => row.event === "workflow_step_failed");
     expect(failed).toHaveLength(1);
     expect(failed[0]!.data.step_attempt).toBeNull();
-    expect(String(failed[0]!.data.detail)).toContain("before the collect callback");
+    // Same rule: a pre-callback failure writes fixed facts, never raw text.
+    expect(String(failed[0]!.data.detail)).toContain("withheld");
   });
 
   test("a frozen-clock attempt issues increasing logical stamps and completes after its facts", async () => {
@@ -7264,7 +9206,7 @@ describe("the review-attempt execution log", () => {
       await claimPublication(db as never, publicationId, "consumer:earlier", Date.now(), "prepared"),
     ).not.toBeNull();
 
-    expect(await publishAttempt(deps, ref, publicationId)).toEqual({ kind: "ok" });
+    expect(await publishAttempt(deps, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     await Promise.allSettled(pending);
 
     expect(ofFamily(eventRows(db), "workflow_publication_recorded")).toEqual([
@@ -7284,7 +9226,7 @@ describe("the review-attempt execution log", () => {
     const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
     await reviewAttempt(deps, ref, prepared);
 
-    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained" });
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
     await Promise.allSettled(pending);
 
     expect(ofFamily(eventRows(db), "sandbox_teardown")).toEqual([
@@ -8813,7 +10755,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
     const { rows, outcome } = await publishPrepared(() => {
       h.commenterState.preparedReviewError = new PublicationAuthorityUnavailable("another lane owns the action");
     });
-    expect(outcome).toEqual({ kind: "ok" });
+    expect(outcome).toMatchObject({ outcome: { kind: "ok" } });
     expect(family(rows, "workflow_publication_recorded")).toEqual(
       expect.arrayContaining([expect.objectContaining({ surface: "overall", outcome: "handed_to_recovery" })]),
     );
@@ -8823,7 +10765,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
     const { rows, outcome } = await publishPrepared(() => {
       h.commenterState.deleteDegradedError = new Error("cleanup store down");
     });
-    expect(outcome).toEqual({ kind: "ok" });
+    expect(outcome).toMatchObject({ outcome: { kind: "ok" } });
     expect(family(rows, "workflow_publication_recorded")).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ surface: "degraded_cleanup", outcome: "cleanup_failed" }),

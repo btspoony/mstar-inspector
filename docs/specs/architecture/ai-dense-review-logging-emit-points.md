@@ -6,17 +6,17 @@ One row per log call, classified as the parser sees it (a multi-line call is one
 
 ## Reconciliation
 
-Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <file>`, for the standard call forms. Calls are counted in the current source, with this command and, for the optional-call form, with the second command below. Rows classify those calls, in the tables below or in the last section; the two agree for every file. Seven further rows are catalog emit points without a log call; they are listed in the last section only. In scope: `src/pipeline/consumer.ts`, `src/workflow/`, `src/pipeline/review-attempt*.ts`, `checks.ts`, `comment.ts`, `review-threads.ts`, `route-reconcile.ts`, the three setting readers, the `src/worker` lanes (`handlers.ts`, `webhooks.ts`, `index.ts`, `check-reconcile.ts`, `lifecycle-reconcile.ts`, `sweep.ts`), `src/pipeline/sandbox.ts`, `src/pipeline/sandbox-observer.ts` and `packages/runner/src`. Out of scope: `src/dashboard/**`, `src/admin/**`, `src/spa/**`, `src/pipeline/smoke-entry.ts`, `*.test.ts`.
+Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <file>`, for the standard call forms. Calls are counted in the current source, with this command and, for the optional-call form, with the second command below. Rows classify those calls, in the tables below or in the last section; the two agree for every file. Ten further rows are catalog emit points without a log call; they are listed in the last section only. In scope: `src/pipeline/consumer.ts`, `src/workflow/`, `src/pipeline/review-attempt*.ts`, `checks.ts`, `comment.ts`, `review-threads.ts`, `route-reconcile.ts`, the three setting readers, the `src/worker` lanes (`handlers.ts`, `webhooks.ts`, `index.ts`, `check-reconcile.ts`, `lifecycle-reconcile.ts`, `sweep.ts`), `src/pipeline/sandbox.ts` and `packages/runner/src`. Out of scope: `src/dashboard/**`, `src/admin/**`, `src/spa/**`, `src/pipeline/smoke-entry.ts`, `*.test.ts`.
 
 | File | Calls now | Rows | Difference |
 |---|---|---|---|
 | `src/pipeline/consumer.ts` | 49 | 49 | — |
-| `src/workflow/review.ts` | 5 | 5 | — |
+| `src/workflow/review.ts` | 6 | 6 | — |
 | `src/worker/handlers.ts` | 14 | 14 | — |
 | `src/worker/webhooks.ts` | 6 | 6 | — |
 | `src/worker/index.ts` | 14 | 14 | — |
 | `src/pipeline/review-attempt.ts` | 26 | 26 | — |
-| `src/pipeline/review-attempt-execution.ts` | 129 | 129 | — |
+| `src/pipeline/review-attempt-execution.ts` | 133 | 134 | 1 |
 | `src/pipeline/checks.ts` | 4 | 4 | — |
 | `src/pipeline/comment.ts` | 0 | 0 | — |
 | `src/pipeline/review-threads.ts` | absent | — | the file does not exist |
@@ -35,13 +35,15 @@ Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <
 | `packages/runner/src/runtime-omp.ts` | 13 | 13 | — |
 | `packages/runner/src/seat-failover-probe.ts` | 0 | 0 | — |
 | `packages/runner/src/token-usage.ts` | 0 | 0 | — |
-| **Total** | **385** | **385** | — |
+| **Total** | **390** | **391** | **1** |
 
 Files whose count-command output is 0 and that have no rows in either section carry no emit point: `src/pipeline/comment.ts`, `packages/runner/src/models-synthesis.ts`, `packages/runner/src/seat-failover-probe.ts`, `packages/runner/src/token-usage.ts`. `src/pipeline/route-reconcile.ts` also reports 0 by the count command, but its five optional-call rows are listed below and counted in the table. `src/pipeline/review-threads.ts` does not exist. `src/workflow/` holds only `review.ts`. `src/worker/spa-dispatch.ts` (1 call) is SPA and out of scope.
 
+The execution section has one more row than count-matched calls: the inventory retained a stale call-form row before this change, and the degraded-publication conflict warning adds one real call. The mismatch is reported rather than hidden as `—`; it is documentation debt, not an unclassified emit point.
+
 One row was removed after the source changed: the second held-check relabel warning in `src/pipeline/consumer.ts` (`:316` when written), the catch branch's own log call. That call no longer exists — one helper now logs every relabel failure and writes `check_update_finished` (`queued_relabel`, `failed`) beside it — so the fact keeps its row through that helper's call, written as `:274`.
 
-Eighteen emit points sit outside the per-file tables above and are listed under § Emit points outside the count-pattern rows: seven catalog emit points that have no log call (a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`, and one lost-reply observation probe), ten log calls — five in `src/pipeline/route-reconcile.ts`, written in the optional-call form `log?.info?.(` that the count command does not match, and five written after the per-file tables: two in `src/workflow/review.ts`, two in `src/worker/sweep.ts` and the attempt-log prune warning in `src/worker/index.ts` — and one Workers Logs mirror relay in `src/store/attempt-log-store.ts`. Count the optional-call form with `rg -c "log\?\.(info|warn|error)\?\.\(" <file>`. Every row, in the tables or below them, maps to a catalog event or to an exclusion.
+Twenty-three emit points sit outside the per-file tables above and are listed under § Emit points outside the count-pattern rows: ten catalog emit points that have no log call (a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`, and the paid review step's pre-return checkpoint, platform-boundary failure and owed-settlement disposition), twelve log calls — five in `src/pipeline/route-reconcile.ts`, written in the optional-call form `log?.info?.(` that the count command does not match, the degraded-publication conflict warning in `src/pipeline/review-attempt-execution.ts`, and six written after the per-file tables: three in `src/workflow/review.ts`, two in `src/worker/sweep.ts` and the attempt-log prune warning in `src/worker/index.ts` — and one Workers Logs mirror relay in `src/store/attempt-log-store.ts`. Count the optional-call form with `rg -c "log\?\.(info|warn|error)\?\.\(" <file>`. Every row, in the tables or below them, maps to a catalog event or to an exclusion.
 
 ## Mapping rules
 
@@ -50,9 +52,10 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 - **(b) `non-attempt`** — no in-scope emit point uses it; it covers the out-of-scope dashboard, admin, SPA, browser and smoke-entry logs.
 - **(b) `duplicated-detail`** — free text at a point whose fact the same point already records as a durable event, or a logger sink/relay that carries no fact of its own.
 - **(b) `runner-stderr-tail`** — a runner stderr line that is neither a milestone nor a deciding fact. The tail is best-effort and bounded: a line may be cut and is not guaranteed retained. A structured deciding line, or one of the three recognised plain-text seat lines, is collected into the evidence's `facts` and recorded as `runner_fact` by the sandbox observer; the other lines stay live-tail-only.
-- **Execution emit points beyond the log calls** — `src/pipeline/review-attempt-execution.ts` emits catalog events through seven helpers (`emitCheckUpdate`, `emitStoreFault`, `emitPublicationRecorded`, `emitInputCapture`, `emitExecutionEvent`, `emitSettlementPath`, `emitReviewClassified`). They cover branches that have no log call, so they are a superset of the 129 rows below for that file, which classify its log calls. Every helper writes through the invocation's ordered execution queue, stamped by the attempt's shared clock; a fact written before the attempt id exists keeps wall time and is correlated by `delivery_key`.
+- **Execution emit points beyond the log calls** — `src/pipeline/review-attempt-execution.ts` emits catalog events through seven helpers (`emitCheckUpdate`, `emitStoreFault`, `emitPublicationRecorded`, `emitInputCapture`, `emitExecutionEvent`, `emitSettlementPath`, `emitReviewClassified`). They cover branches that have no log call, so they are a superset of the 134 rows below for that file, which classify its log calls and emit sites. Every helper writes through the invocation's ordered execution queue, stamped by the attempt's shared clock; a fact written before the attempt id exists keeps wall time and is correlated by `delivery_key`.
+- **Workflow boundary emit points** — `src/workflow/review.ts` writes `workflow_pre_return_checkpoint`, `workflow_platform_boundary_failed` and `workflow_settlement_unobserved` directly with one awaited `appendAttemptEvents` call each, not through the ordered trace queue: the instance may fail immediately after the callback returns. They are the three catalog rows without a log call in the last section; the error line `warnDiagnosticGap` writes is the refused-write fallback for `workflow_platform_boundary_failed` and `workflow_settlement_unobserved`, while a refused `workflow_pre_return_checkpoint` is stated only by a later boundary row.
 - **Store warnings, outside the per-file tables** — `src/store/attempt-log-store.ts` writes two live-tail warnings. Both carry attempt-lifecycle facts and are durable first: `attempt_log_persist_failed` maps to (a) `side_store_fault` (`store` `attempt_log`, `op` `write`, redacted `detail` with counts and cause), and the warning is the supplemental fallback for when that durable write cannot succeed; `attempt_log_backfill_dropped` maps to (a) `log_budget_exhausted` (`cut` `backfill`, `limit` `512`, `events` the dropped count; the oldest excess row converted in place into the marker before the delete, keeping its `ts_ms` and `id`; a marker of its own, so it stays durable even after an event cut), and the warning is supplemental. `sandbox_output` has no `(a)` row here; its data-cut key list is `truncated_keys`, beside the stream's own boolean `truncated`.
-- **Workflow-boundary warnings, rows in the last section** — `src/workflow/review.ts` writes two live-tail warnings on the log's `error_cause` field (`ConsumerLogFields` is closed), each carrying three counts: `attempt_log_truncated batches=<n> events=<n> bytes=<n>` when whole diagnostic batches are dropped to keep a `prepare` / `review` step result under its bound — durable as (a) `log_budget_exhausted` with `cut` `handoff`, `limit` `DIAGNOSTIC_TOTAL_MAX_BYTES`, `events` the dropped-event count plus `dropped_batches` and `dropped_bytes`, written by the `attempt-log` step before the retained batches; and `attempt_log_fallback batches=<n> events=<n> bytes=<n>` when no wrapper fits and the valid outcome is returned unchanged so the diagnostics are persisted out of band instead; its counts are the actual out-of-band volume and it is emitted before the best-effort write, so it is the only record if that write is lost. The fallback warning is live-tail-only transport metadata: it drops no attempt fact, because the batches it names are persisted out of band as their own durable events, and a failed out-of-band write is recorded by the existing durable `side_store_fault` (`store` `attempt_log`) path or its live-tail fallback. A catalog event that only said the fallback transport was used would duplicate the batch events without adding attempt evidence.
+- **Workflow-boundary warnings, rows in the last section** — `src/workflow/review.ts` writes two live-tail warnings on the log's `error_cause` field (`ConsumerLogFields` is closed), each carrying three counts: `attempt_log_truncated batches=<n> events=<n> bytes=<n>` when whole diagnostic batches are dropped to keep a `prepare` / `review` step result under its bound — durable as (a) `log_budget_exhausted` with `cut` `handoff`, `limit` `DIAGNOSTIC_TOTAL_MAX_BYTES`, `events` the dropped-event count plus `dropped_batches` and `dropped_bytes`, written by the `attempt-log` step before the retained batches; and `attempt_log_fallback batches=<n> events=<n> bytes=<n>` when no wrapper fits and the valid outcome is returned unchanged so the diagnostics are persisted out of band instead; its counts are the actual out-of-band volume and it is emitted before the best-effort write, so it is the only record if that write is lost. The fallback warning is live-tail-only transport metadata: it drops no attempt fact, because the batches it names are persisted out of band as their own durable events, and a failed out-of-band write is recorded by the existing durable `side_store_fault` (`store` `attempt_log`) path or its live-tail fallback. A catalog event that only said the fallback transport was used would duplicate the batch events without adding attempt evidence. A third error-channel line, `warnDiagnosticGap`, carries `workflow_diagnostic_gap` or `workflow_settlement_operator_owned`; it is the refused-write fallback for the boundary and owed-settlement events and is listed in the last section.
 
 ## Rows
 
@@ -197,7 +200,7 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 | `src/pipeline/review-attempt.ts:2411` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
 | `src/pipeline/review-attempt.ts:2489` | (a) `side_store_fault` | launch completion write failed; the result is not confirmed durable |
 
-### `src/pipeline/review-attempt-execution.ts` — 129 emit points
+### `src/pipeline/review-attempt-execution.ts` — 133 table rows
 
 | Emit point | Mapping | Reason |
 |---|---|---|
@@ -228,6 +231,7 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 | `src/pipeline/review-attempt-execution.ts:2215` | (a) `check_update_finished` | check terminalize; `action` is `terminalize` |
 | `src/pipeline/review-attempt-execution.ts:2249` | (a) `check_update_finished` | check in-progress write; `action` is `in_progress` |
 | `src/pipeline/review-attempt-execution.ts:2318` | (a) `check_update_finished` | check begin; `action` is `begin` |
+| `src/pipeline/review-attempt-execution.ts:2352` | (a) `side_store_fault` | the idempotency KV read faulted, so the done-state check falls back to the D1 backstop; `store` is `idempotency_kv`, `op` is `read` |
 | `src/pipeline/review-attempt-execution.ts:2363` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
 | `src/pipeline/review-attempt-execution.ts:2463` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
 | `src/pipeline/review-attempt-execution.ts:2471` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
@@ -266,6 +270,7 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 | `src/pipeline/review-attempt-execution.ts:3669` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
 | `src/pipeline/review-attempt-execution.ts:3679` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
 | `src/pipeline/review-attempt-execution.ts:3938` | (b) `lane-ops` | the Credit reservation release failed while a prepare reservation was being surrendered; the sweep's TTL is the durable fallback and no catalog event carries the release fault, so this is the invocation's own cleanup diagnostic |
+| `src/pipeline/review-attempt-execution.ts:3985` | (b) `lane-ops` | the prepare path's unconsumed Credit reservation could not be released; only an `active` hold is flipped and the sweep's TTL is the durable fallback, so no catalog event carries the release fault and this is the invocation's own cleanup diagnostic |
 | `src/pipeline/review-attempt-execution.ts:4201` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:4236` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:4264` | (a) `workflow_review_degraded` | the review result is degraded; `reason` `settlement_started`, `data.phase` `settlement-owned` while the envelope `phase` stays `collect`, `detail` carries this line |
@@ -320,6 +325,7 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 | `src/pipeline/review-attempt-execution.ts:5393` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `failed`, `error_code` and `detail` from this line. Later writes can still change the returned `kind` |
 | `src/pipeline/review-attempt-execution.ts:5435` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:5441` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `unresolved`, `error_code` and `detail` from this line |
+| `src/pipeline/review-attempt-execution.ts:5492` | (b) `duplicated-detail` | free text when another host owns this attempt's adoption fence: collection hands off without publishing or concluding, and the `collect` step's `workflow_settlement_unobserved` states the owed disposition with its owner (`adoption-lane`). The line names the fact the durable row already carries |
 | `src/pipeline/review-attempt-execution.ts:5494` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:5573` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
 | `src/pipeline/review-attempt-execution.ts:5587` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
@@ -327,6 +333,7 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 | `src/pipeline/review-attempt-execution.ts:5614` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/review-attempt-execution.ts:6605` | (b) `duplicated-detail` | free text immediately after the owed-Check row was recorded for an accepted trigger that resolved no head (`cause` `head-unresolved`); the owed row is the durable fact and this line is the live-tail echo |
 | `src/pipeline/review-attempt-execution.ts:6646` | (b) `duplicated-detail` | free text while resolving an existing owed row: the row records another target, so this delivery neither re-arms nor resolves it; the durable fact is the owed row itself and the caller records the outcome it takes |
+| `src/pipeline/review-attempt-execution.ts:7002` | (b) `duplicated-detail` | free text in the persisted-adoption lane: the stage the persisted result could not reach, and whether the sealed set was openable, are live-tail only — when it cannot be opened no derived text is written either. The `settle-failure` step states the owed disposition as `workflow_settlement_unobserved` with its owner (`publication-recovery` or `operator`) |
 | `src/pipeline/review-attempt-execution.ts:7231` | (b) `lane-ops` | the terminal cleanup's Credit reservation release failed; the sweep's TTL is the durable fallback and the `sandbox_teardown` event records only the disposition, so this line is the invocation's own diagnostic |
 | `src/pipeline/review-attempt-execution.ts:7297` | (a) `sandbox_teardown` | free text for an unproven stop: `deps.log.warn` on the attempt fields plus `sandbox_id` and `event` `sandbox_teardown_unproven`, message `sandbox stop unproven: the final observation is <state> (<reason>) — capacity held, nothing released`. The same cleanup writes the `sandbox_teardown` event, whose fields are `result` `unproven`, `process_state`, `stop_reason` and `observation_complete` |
 | `src/pipeline/review-attempt-execution.ts:7319` | (b) `lane-ops` | the warning carries the concrete plain-destroy failure (the `reviewAttemptSandbox`/`destroy()` error), which is live-tail only; the later `sandbox_teardown` event records only the generic `result` `unproven` disposition — also produced where no destroy is attempted — so durable evidence cannot attribute the failure to this branch |
@@ -531,6 +538,12 @@ Eighteen emit points sit outside the per-file tables above and are listed under 
 
 Emit points the table above does not hold: catalog emit points that have no log call, and log calls the count command does not match or that were written after the rows. Their `path:line` is the line of the call or of the emit site when the row was written.
 
+### `src/pipeline/review-attempt-execution.ts` — 1 log call written after the count-pattern rows
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/review-attempt-execution.ts:5752` | (b) `duplicated-detail` | live-tail detail when a degraded publication journal conflicts with an existing immutable row; no send is attempted and the existing journal keeps ownership |
+
 ### `src/worker/check-reconcile.ts` — 2 emit points without a log call
 
 | Emit point | Mapping | Reason |
@@ -569,12 +582,21 @@ Emit points the table above does not hold: catalog emit points that have no log 
 |---|---|---|
 | `src/worker/index.ts:1276` | (b) `lane-ops` | the guarded fifteen-minute prune faulted: `ops_attempt_log_prune_failed`, a redacted live-tail warning, and the next pass retries. The lane's own run diagnostic; no delivery or attempt identity |
 
-### `src/workflow/review.ts` — 2 log calls written after the per-file tables
+### `src/workflow/review.ts` — 3 log calls written after the per-file tables
 
 | Emit point | Mapping | Reason |
 |---|---|---|
 | `src/workflow/review.ts:279` | (b) `duplicated-detail` | `attempt_log_fallback batches=<n> events=<n> bytes=<n>`: transport metadata for the near-limit fallback — no wrapper fits, the valid outcome is returned unchanged and the diagnostics are persisted out of band. The batches it counts are written as their own durable events by the same point; a failed out-of-band write is `side_store_fault` (`store` `attempt_log`). Live-tail only: no dedicated event exists for the transport |
 | `src/workflow/review.ts:300` | (b) `duplicated-detail` | `attempt_log_truncated batches=<n> events=<n> bytes=<n>`: free text for the diagnostic batches dropped to keep a `prepare` / `review` step result under its bound. The durable record is `log_budget_exhausted` with `cut` `handoff`, `limit` `DIAGNOSTIC_TOTAL_MAX_BYTES`, `events` the dropped-event count plus `dropped_batches` and `dropped_bytes`, written by the `attempt-log` step before the retained batches; the same counts sit in the step result |
+| `src/workflow/review.ts:663` | (b) `duplicated-detail` | logger sink or relay: `warnDiagnosticGap` carries no fact of its own, and its callers own the (a) rows for `workflow_platform_boundary_failed` and `workflow_settlement_unobserved`. When either of those two writes was refused, this error line (with `error_cause` `workflow_diagnostic_gap`, or `workflow_settlement_operator_owned` for a landed row whose launch state no automatic lane selects) is the only remaining record and the alert key. A refused `workflow_pre_return_checkpoint` does not reach this line; it is stated only by a later boundary row's `checkpoint` `refused` |
+
+### `src/workflow/review.ts` — 3 catalog emit points without a log call
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/workflow/review.ts:593` | (a) `workflow_pre_return_checkpoint` | the paid `review` callback records its last operation and persisted-result status before returning, on the normal and the recorded-thrown path. Awaited so the fact survives a platform failure of the completed step |
+| `src/workflow/review.ts:633` | (a) `workflow_platform_boundary_failed` | the platform rejected a completed step: names the last operation, the persisted-result status, whether the pre-return checkpoint landed, and the platform error class and message. Awaited; a refused write escalates on the error channel |
+| `src/workflow/review.ts:740` | (a) `workflow_settlement_unobserved` | the settlement concluded nothing: records the paid-state fence, the `owed` disposition and the recovery lane that actually selects it, so the handoff never reads as a completed settlement |
 
 ### `src/worker/sweep.ts` — 2 log calls written after the per-file tables
 
@@ -588,3 +610,10 @@ Emit points the table above does not hold: catalog emit points that have no log 
 | Emit point | Mapping | Reason |
 |---|---|---|
 | `src/store/attempt-log-store.ts:431` | (b) `duplicated-detail` | `mirrorAttemptEvent` relays the same validated envelope metadata to Workers Logs. It omits `data` and `content`; for `sandbox_teardown` only, the projection adds the allowlisted disposition fields `result`, `retention` and `inflight_released`. A best-effort projection, not a second catalog emit point. |
+
+Close-out note (adoption lane): the adoption lane adds no event NAME — it emits the existing
+`reconcile_settlement_replayed` with `lane` `adoption`, and the durable outcome it cannot conclude is
+stated by `workflow_settlement_unobserved` with its real owner. Its two log calls are the rows at
+`:5492` (another host owns the fence) and `:7002` (the persisted result could not be adopted), both
+live-tail detail over those durable facts; the workflow diagnostics whose text is withheld until a
+usable sealed set exists already own rows in the workflow-boundary section.

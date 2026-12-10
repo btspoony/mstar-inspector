@@ -1,10 +1,24 @@
 import type { D1Database, D1PreparedStatement, D1Result, KVNamespace, Queue } from "@cloudflare/workers-types";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import type { ReviewJobPayload } from "../contracts/review-job";
+import type { createProcessDeps } from "./consumer";
 import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
-import { createDiagnosticQueue, enqueueDiagnostic, payloadIdentityFields } from "./review-attempt-execution";
+import {
+  adoptStoredResult,
+  cleanupAttempt,
+  createDiagnosticQueue,
+  decodeWorkflowInput,
+  enqueueDiagnostic,
+  payloadIdentityFields,
+  phaseFailureRecord,
+  settleAttemptFailureResult,
+  type AttemptRef,
+  type CleanupRef,
+  type PipelineEnv,
+  type ProcessDeps,
+} from "./review-attempt-execution";
 import { readAttemptEventClock } from "./sandbox-observer";
 import type { ConsumerLogFields, DiagnosticQueue } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
@@ -40,6 +54,14 @@ import {
   readRecheckDuty,
   recheckRowExists,
   listOwedSuccessors,
+  listAdoptionSettlements,
+  listSettledCleanups,
+  listAppliedForeignLosers,
+  claimSettlementCleanup,
+  finishSettlementCleanupStatement,
+  settleForeignPublicationLoser,
+  claimAdoption,
+  advanceAdoption,
   listUnpublishedLaunchSettlements,
   markSuccessorDelivered,
   recordSettlementAttempt,
@@ -185,6 +207,17 @@ export type ReviewRouteEnv = {
    */
   log?: { info?(fields: ReviewRouteLogFields, msg: string): void };
   /**
+   * The pipeline bindings the persisted-adoption lane builds its own deps from.
+   * Absent in a caller that cannot pay or publish (tests of other lanes): the
+   * adoption family then does nothing and leaves every row to the next host
+   * that can.
+   */
+  pipeline?: PipelineEnv;
+  /** The Check settlement factory, when the host has one. */
+  checks?: ProcessDeps["checks"];
+  /** Host-supplied deps overrides (the sandbox handle factory), when any. */
+  overrides?: Parameters<typeof createProcessDeps>[2];
+  /**
    * The scheduled invocation's lifetime hook: a diagnostic write that outlives
    * this pass still finishes. Never awaited on the lane.
    */
@@ -311,7 +344,7 @@ async function landSettlementEffects(
    */
   replayEligible = false,
 ): Promise<boolean> {
-  await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
+  const finalizeRecheck = await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
   let owned = created === true;
   if (!landed.has("failure-row")) {
     const recorded = await landFailureEffect(
@@ -382,6 +415,10 @@ async function landSettlementEffects(
   // pass for an effect no replay can own; any other missing effect keeps it
   // selected. The replayer's launch shape is this lane's guard only — the
   // lost-reply lane reaches the same write over the `launched` launch it released.
+  // Only a settlement that actually landed clears its duties (before the dead
+  // letter reads the row's completeness); a refused mark keeps them so the next
+  // pass can retry with the same plan.
+  if (settled) await finalizeRecheck?.();
   await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned, replayEligible }, nowMs);
   return settled;
 }
@@ -463,9 +500,10 @@ async function ensureRecheckAccounting(
   handoff: AttemptHandoff,
   nowMs: number,
   replayEligible: boolean,
-): Promise<void> {
-  if (!(await readRefusalPending(env.DB, handoff.attemptId))) return;
+): Promise<(() => Promise<void>) | null> {
+  const refusalPending = await readRefusalPending(env.DB, handoff.attemptId);
   let duty = await readRecheckDuty(env.DB, handoff.attemptId);
+  if (duty === null && !refusalPending) return null;
   const owed: D1StatementLike[] = [];
   if (duty === null) {
     // The marker is all that survived: register the duty FIRST (so the row and
@@ -504,8 +542,8 @@ async function ensureRecheckAccounting(
   if (owed.length > 0) await env.DB.batch(owed as D1PreparedStatement[]);
   // The proof: this pass may only certify what a read-back shows durable.
   const proven = await readRecheckDuty(env.DB, handoff.attemptId);
-  if (proven === null) return;
-  if (proven.failureError !== null && !(await recheckRowExists(env.DB, proven.attemptId))) return;
+  if (proven === null) return null;
+  if (proven.failureError !== null && !(await recheckRowExists(env.DB, proven.attemptId))) return null;
   const attribution = await readRecheckAttribution(env.DB, proven.attemptId);
   if (!attribution) {
     // At-least-once, like the live emission: log first, then the fact. A pass
@@ -528,11 +566,27 @@ async function ensureRecheckAccounting(
   // The discharges re-check the attribution fact and the owed row inside their
   // DELETEs, so a row that lost eligibility between the batches keeps its duty
   // and marker for the next pass.
-  await env.DB.batch([
-    ...(attribution ? [] : [recheckAttributionStatement(env.DB, proven.attemptId, nowMs, replayEligible)]),
-    clearRecheckDutyStatement(env.DB, proven.attemptId, replayEligible),
-    clearRefusalPendingStatement(env.DB, proven.attemptId, replayEligible),
-  ] as D1PreparedStatement[]);
+  //
+  // ORDER MATTERS: the settlement plan READS these duties to decide what it still
+  // owes. Clearing them before the final mark made the plan blind and let it
+  // stamp a settlement whose recheck row it never saw. The caller therefore runs
+  // this batch only AFTER a successful settle; a failed settle leaves both in
+  // place for the next pass.
+  // The ATTRIBUTION is part of what the settlement plan must see, so it lands
+  // now; the clears wait for a successful settle (a refused mark keeps them).
+  if (!attribution) {
+    await env.DB.batch([
+      recheckAttributionStatement(env.DB, proven.attemptId, nowMs, replayEligible),
+    ] as D1PreparedStatement[]);
+  }
+  return async (): Promise<void> => {
+    // `replayEligible=false`: the settle already proved eligibility, and its own
+    // mark sets `settled_ms`, which the replay guard would now refuse.
+    await env.DB.batch([
+      clearRecheckDutyStatement(env.DB, proven.attemptId, false),
+      clearRefusalPendingStatement(env.DB, proven.attemptId, false),
+    ] as D1PreparedStatement[]);
+  };
 }
 
 /**
@@ -697,10 +751,413 @@ async function settlementRefusal(
   return !(await canReplaySettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed, "failure-row"] }));
 }
 
+/** The attempt's own journal phase, for an effect receipt (never a guess). */
+async function attemptPublicationPhase(env: ReviewRouteEnv, attemptId: string): Promise<string | null> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT phase FROM review_publications
+        WHERE COALESCE(json_extract(payload_json, '$.admittedAttemptId'),
+                       json_extract(payload_json, '$.attemptId')) = ?
+        ORDER BY created_ms DESC LIMIT 1`,
+    )
+      .bind(attemptId)
+      .first<{ phase: string }>();
+    return row?.phase ?? null;
+  } catch (err) {
+    throw new Error(`the attempt's publication phase could not be read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function readPublicationPhase(env: ReviewRouteEnv, publicationId: string): Promise<string | null> {
+  const row = await env.DB.prepare(`SELECT phase FROM review_publications WHERE id = ?`)
+    .bind(publicationId)
+    .first<{ phase: string }>();
+  return row?.phase ?? null;
+}
+
+/** Whether the settlement's own record exists — the only proof of `failure-row`. */
+async function attemptHasFailureRow(env: ReviewRouteEnv, attemptId: string): Promise<boolean> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT 1 AS present FROM review_failures WHERE id = ? OR track_id = ? LIMIT 1`,
+    )
+      .bind(attemptId, attemptId)
+      .first<{ present: number }>();
+    return row !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** The adoption lane's quiet period: the same window every other lane waits. */
+const ADOPTION_RETRY_MS = HANDOFF_RECOVERY_AFTER_MS;
+
+/**
+ * The persisted-adoption family: a durable paid result whose Workflow instance
+ * is gone is COLLECTED and PUBLISHED here, from the immutable snapshot its live
+ * path wrote before the paid step. It never prepares, reviews or resolves a
+ * runner config, so no paid work is replayed.
+ *
+ * Ownership is a compare-and-swap on `adoption_next_attempt_ms`; the generic
+ * settlement stamp stays untouched, so the publication and Check lanes keep
+ * their authority. A CAS loser does no work. A fault before any journal exists
+ * re-arms the due time and keeps the result adoptable; at/after the attempt's
+ * frozen deadline the lane settles through the existing failure classification
+ * and cleanup, without extending the clock.
+ */
+async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Promise<void> {
+  if (env.pipeline === undefined) return;
+  let candidates: Awaited<ReturnType<typeof listAdoptionSettlements>>;
+  try {
+    candidates = await listAdoptionSettlements(env.DB, { dueBeforeMs: nowMs, limit: ROUTE_RECOVERY_LIMIT });
+  } catch {
+    return;
+  }
+  for (const handoff of candidates) {
+    const dueMs = handoff.adoptionNextAttemptMs;
+    const snapshotJson = handoff.adoption?.json ?? null;
+    if (dueMs === null || snapshotJson === null) continue;
+    // The claim's own due instant IS this host's identity for the whole pass:
+    // staging, re-arming and the terminal write all carry it.
+    const claimToken = nowMs + ADOPTION_RETRY_MS;
+    try {
+      const claimed = await claimAdoption(env.DB, {
+        attemptId: handoff.attemptId,
+        dueMs,
+        nextAttemptMs: claimToken,
+        nowMs,
+        headSha: await settledHeadSha(env, handoff),
+      });
+      // A CAS loser does no adoption work: the winner owns this due instant.
+      if (!claimed) continue;
+      const snapshot = decodeWorkflowInput(snapshotJson, {
+        attemptId: handoff.attemptId,
+        payload: handoff.payload,
+        deadlineMs: handoff.deadlineMs,
+        reviewedHeadSha: handoff.reviewedHeadSha,
+      });
+      if (snapshot === null) {
+        // Fail closed: an unreadable or mismatched input is NEVER guessed. The
+        // due time was already advanced, so the row retries quietly instead of
+        // publishing something the snapshot does not name.
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "snapshot-invalid",
+        });
+        continue;
+      }
+      // Loaded lazily: the consumer graph reaches the sandbox binding, and the
+      // route module must stay importable by every caller that does not adopt.
+      const { createProcessDeps, hydrateAttemptHost } = await import("./consumer");
+      const deps = createProcessDeps(
+        env.pipeline,
+        env.log as never,
+        env.overrides ?? {},
+        env.waitUntil === undefined ? undefined : { waitUntil: env.waitUntil },
+      );
+      if (env.checks !== undefined) deps.checks = env.checks;
+      // Identity comes from the AUTHORITATIVE row, never from snapshot nesting:
+      // the handoff payload names the delivery, and the attempt id is the
+      // stored one. An unverifiable identity refuses (no side effects).
+      const authoritative = { ...snapshot.ref, attemptId: handoff.attemptId, payload: handoff.payload };
+      if (authoritative.inflight?.attemptId !== undefined && authoritative.inflight.attemptId !== handoff.attemptId) {
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "identity-mismatch",
+        });
+        continue;
+      }
+      const ref: AttemptRef = {
+        ...authoritative,
+        inflight: {
+          key: {
+            installation_id: handoff.payload.installation_id,
+            owner: handoff.payload.owner,
+            repo: handoff.payload.repo,
+            pr_number: handoff.payload.pr_number,
+            workspace_id: authoritative.inflight?.key.workspace_id ?? "default",
+          },
+          attemptId: handoff.attemptId,
+          ttlSeconds: authoritative.inflight?.ttlSeconds ?? 900,
+        },
+      };
+      if ((await hydrateAttemptHost(handoff.payload, deps)) === "paused") {
+        await advanceAdoption(env.DB, {
+          attemptId: handoff.attemptId,
+          dueMs: nowMs + ADOPTION_RETRY_MS,
+          expectedNextAttemptMs: claimToken,
+          nowMs,
+        });
+        continue;
+      }
+      const journalPhase = await attemptPublicationPhase(env, handoff.attemptId);
+      if (journalPhase === "failed") {
+        // A selected rejected journal is settlement-only BEFORE and AFTER the
+        // deadline. Never recollect, stage a degraded body or claim a new Check.
+        const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
+          adoptionToken: { owner: "adoption", untilMs: claimToken },
+          finalizeOnly: true,
+        });
+        if (!conclusion.discharge.discharged) {
+          if (conclusion.discharge.owner === "operator") {
+            const parked = await deadLetterSettlement(env.DB, {
+              attemptId: handoff.attemptId,
+              landed: ["publication"],
+              owned: true,
+            }, nowMs);
+            emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+              lane: "adoption",
+              landed: ["publication"],
+              reason: parked ?? "operator-review-required",
+            });
+            continue;
+          }
+          await advanceAdoption(env.DB, {
+            attemptId: handoff.attemptId,
+            dueMs: nowMs + ADOPTION_RETRY_MS,
+            expectedNextAttemptMs: claimToken,
+            nowMs,
+          });
+          continue;
+        }
+        const finalized = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+        if (finalized?.settledMs != null) await cleanupAttempt(deps, ref);
+        continue;
+      }
+      if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
+        if (handoff.foreignPublicationId !== null) {
+          const winner = await readPublicationPhase(env, handoff.foreignPublicationId);
+          if (winner === null || winner === "prepared" || winner === "sending" || winner === "unknown" || winner === "confirmed") {
+            emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+              lane: "adoption",
+              landed: [],
+              reason: "foreign-publication-owns-outcome",
+            });
+            continue;
+          }
+          // The winner is terminal (failed/superseded): it published no body.
+          // This losing attempt may now finish its own deadline settlement.
+        }
+        // Any non-failed journal that appeared after the CAS owns the outcome:
+        // a terminal settlement must not write failure effects over a publication.
+        if (journalPhase !== null && journalPhase !== "failed") {
+          emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+            lane: "adoption",
+            landed: [],
+            reason: "publication-appeared",
+          });
+          continue;
+        }
+        if (journalPhase !== null) continue;
+        // The frozen clock has run out: the existing failure settlement owns the
+        // attempt now. Nothing here extends the deadline or re-enters the paid
+        // step.
+        // An EXPLICIT, classifiable failure: a plain Error would classify as
+        // null and silently leave the row owed with its due time advanced. The
+        // closed `failure` class with a publish code is what the settlement can
+        // record, conclude and clean up.
+        const failure = {
+          class: "failure" as const,
+          phase: "publish" as const,
+          stage: "pipeline" as const,
+          headSha: snapshot.prepared.headSha,
+          runnerReturned: true,
+          message: "the adoption window closed before a publication journal existed",
+          code: "review.publish.deadline_spent" as const,
+          sendAttemptPublicationId: null,
+        };
+        const expired = await settleAttemptFailureResult(deps, ref, failure, snapshot.prepared, {
+          adoptPersisted: false,
+          expiry: { expectedNextAttemptMs: claimToken },
+        });
+        // The insert receipt proves only the failure row. Cleanup belongs to the
+        // final settlement: a deferred Check/claim keeps the attempt open.
+        const expiredHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+        if (expired.failureRowInserted === true && expired.outcome.kind === "ok" && expiredHandoff?.settledMs != null) {
+          await cleanupAttempt(deps, ref);
+        }
+        // Only THIS pass's own insert is a receipt: a pre-existing row or an
+        // ON CONFLICT no-op proves nothing.
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: expired.failureRowInserted === true ? ["failure-row"] : [],
+          reason: expired.failureRowInserted === true ? "adoption-window-closed" : "adoption-window-lost",
+        });
+        continue;
+      }
+      const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
+        adoptionToken: { owner: "adoption", untilMs: claimToken },
+      });
+      // Effects are only what a DURABLE receipt proves: an `ok`/unknown without
+      // a confirmed journal staged nothing this pass, so it lands no effect.
+      const adoptedJournalPhase = await attemptPublicationPhase(env, handoff.attemptId);
+      const published = adoptedJournalPhase === "confirmed" || adoptedJournalPhase === "applied";
+      emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+        lane: "adoption",
+        landed: published && conclusion.outcome.kind !== "unknown" ? ["publication"] : [],
+        reason: published ? "publication-confirmed" : conclusion.discharge.discharged ? "nothing-staged" : conclusion.discharge.reason,
+      });
+      if (conclusion.outcome.kind === "unknown" || !conclusion.discharge.discharged) {
+        // Still adoptable or owed: keep it under its own due time.
+        await advanceAdoption(env.DB, {
+          attemptId: handoff.attemptId,
+          dueMs: nowMs + ADOPTION_RETRY_MS,
+          expectedNextAttemptMs: claimToken,
+          nowMs,
+        });
+        continue;
+      }
+      const adoptedHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+      if (adoptedHandoff?.settledMs == null) continue;
+      await cleanupAttempt(deps, ref);
+    } catch {
+      // A transient fault is never a terminal decision: the result stays
+      // adoptable and the next pass retries it.
+      await advanceAdoption(env.DB, {
+        attemptId: handoff.attemptId,
+        dueMs: nowMs + ADOPTION_RETRY_MS,
+        expectedNextAttemptMs: claimToken,
+        nowMs,
+      }).catch(() => undefined);
+    }
+  }
+}
+
 /**
  * Deliver what the route owes. Per-row faults are isolated: one bad row never
  * stops the pass, and the row stays owed for the next one.
  */
+async function settleAppliedForeignLosers(env: ReviewRouteEnv, nowMs: number): Promise<void> {
+  for (const handoff of await listAppliedForeignLosers(env.DB, ROUTE_RECOVERY_LIMIT)) {
+    try {
+      const winnerId = handoff.appliedPublicationId;
+      const settled = await settleForeignPublicationLoser(env.DB, {
+        attemptId: handoff.attemptId,
+        deliveryKey: handoff.deliveryKey,
+        publicationId: winnerId,
+        nowMs,
+      });
+      if (!settled) continue;
+      emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+        lane: "adoption",
+        landed: ["skip"],
+        reason: "foreign-publication-applied",
+      });
+    } catch {
+      // The open pin remains selectable until the guarded skip lands.
+    }
+  }
+}
+
+/**
+ * The teardown identity a settled row still carries when its adoption snapshot
+ * was never written (an attempt settled after a prepare-phase failure, say).
+ * The authoritative handoff payload names the PR, its admission row and the
+ * attempt; the snapshot's extra fields are paid-step state cleanup never reads.
+ * An incomplete payload is not guessed: null keeps the cleanup lease due so a
+ * later pass retries, and teardown never runs on an identity nobody proved.
+ */
+function cleanupIdentityOf(handoff: AttemptHandoff): CleanupRef | null {
+  const { payload, attemptId } = handoff;
+  if (attemptId === "") return null;
+  if (typeof payload.installation_id !== "number" || typeof payload.pr_number !== "number") return null;
+  if (typeof payload.owner !== "string" || payload.owner === "") return null;
+  if (typeof payload.repo !== "string" || payload.repo === "") return null;
+  return {
+    attemptId,
+    payload,
+    inflight: {
+      key: {
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        // Scopes acquisition only; the release matches the PR tuple and the
+        // attempt id.
+        workspace_id: "default",
+      },
+      attemptId,
+      ttlSeconds: 900,
+    },
+  };
+}
+
+async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promise<void> {
+  for (const handoff of await listSettledCleanups(env.DB, { dueBeforeMs: nowMs, limit: ROUTE_RECOVERY_LIMIT })) {
+    try {
+      const dueMs = handoff.cleanupDueMs;
+      if (dueMs === null) continue;
+      const nextAttemptMs = nowMs + HANDOFF_RECOVERY_AFTER_MS;
+      if (!(await claimSettlementCleanup(env.DB, { attemptId: handoff.attemptId, dueMs, nextAttemptMs, nowMs }))) continue;
+      // Lazy: keep the sandbox binding out of callers that only reconcile rows.
+      const { createProcessDeps } = await import("./consumer");
+      if (env.pipeline === undefined) continue;
+      const deps = createProcessDeps(
+        env.pipeline,
+        env.log as never,
+        env.overrides ?? {},
+        env.waitUntil === undefined ? undefined : { waitUntil: env.waitUntil },
+      );
+      if (env.checks !== undefined) deps.checks = env.checks;
+      const finalizeRecheck = await ensureRecheckAccounting(env, handoff, nowMs, false);
+      if (finalizeRecheck !== null) await finalizeRecheck();
+      // A snapshot-less row still has an authoritative teardown identity; a row
+      // whose stored snapshot does not decode is never guessed.
+      let ref: CleanupRef | null;
+      if (handoff.adoption === null) {
+        ref = cleanupIdentityOf(handoff);
+      } else {
+        const decoded = decodeWorkflowInput(handoff.adoption.json, {
+          attemptId: handoff.attemptId,
+          payload: handoff.payload,
+          deadlineMs: handoff.deadlineMs,
+          reviewedHeadSha: handoff.reviewedHeadSha,
+        });
+        ref =
+          decoded === null
+            ? null
+            : {
+                ...decoded.ref,
+                attemptId: handoff.attemptId,
+                payload: handoff.payload,
+                inflight: {
+                  key: {
+                    installation_id: handoff.payload.installation_id,
+                    owner: handoff.payload.owner,
+                    repo: handoff.payload.repo,
+                    pr_number: handoff.payload.pr_number,
+                    workspace_id: decoded.ref.inflight?.key.workspace_id ?? "default",
+                  },
+                  attemptId: handoff.attemptId,
+                  ttlSeconds: decoded.ref.inflight?.ttlSeconds ?? 900,
+                },
+              };
+      }
+      // No identity, no teardown: the due instant stays durable.
+      if (ref === null) continue;
+      const cleaned = await cleanupAttempt(deps, ref, { headSha: handoff.reviewedHeadSha, settledCleanup: true });
+      // An unproven teardown KEEPS the lease: the next pass retries it.
+      if (!cleaned.released) continue;
+      const finished = await env.DB.batch([
+        clearRecheckDutyStatement(env.DB, handoff.attemptId, false),
+        clearRefusalPendingStatement(env.DB, handoff.attemptId, false),
+        finishSettlementCleanupStatement(env.DB, { attemptId: handoff.attemptId, expectedDueMs: nextAttemptMs, nowMs }),
+      ] as D1PreparedStatement[]);
+      if ((finished[2]?.meta.changes ?? 0) !== 1) {
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "incomplete",
+          landed: [],
+          reason: "accounting-still-owed",
+        });
+      }
+    } catch {
+      // The due instant remains durable; a later pass retries teardown.
+    }
+  }
+}
+
 export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now()): Promise<void> {
   env.eventQueue = createDiagnosticQueue();
   const queue = env.REVIEW_QUEUE;
@@ -722,6 +1179,9 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     } catch {
     }
   }
+  await settleAppliedForeignLosers(env, nowMs);
+  await cleanupSettledAttempts(env, nowMs);
+  await adoptPersistedSettlements(env, nowMs);
   for (const handoff of await listIncompleteSettlements(env.DB, {
     settlingBeforeMs: nowMs - HANDOFF_RECOVERY_AFTER_MS,
     limit: ROUTE_RECOVERY_LIMIT,
@@ -750,7 +1210,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
       // settlement").
       if (!(await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs))) continue;
       if (decision === "fault") continue;
-      await landSettlementEffects(
+      const completed = await landSettlementEffects(
         env,
         handoff,
         landed,
@@ -762,6 +1222,47 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         null,
         true,
       );
+      if (completed) {
+        const completedHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+        if (completedHandoff?.settledMs != null && completedHandoff.adoption !== null && env.pipeline !== undefined) {
+          // Lazy: importing consumer here would pull the sandbox binding into
+          // every reconciliation caller before it is needed.
+          const { createProcessDeps } = await import("./consumer");
+          const deps = createProcessDeps(
+            env.pipeline,
+            env.log as never,
+            env.overrides ?? {},
+            env.waitUntil === undefined ? undefined : { waitUntil: env.waitUntil },
+          );
+          if (env.checks !== undefined) deps.checks = env.checks;
+          const headSha = await settledHeadSha(env, completedHandoff);
+          const snapshot = completedHandoff.adoption.json;
+          const decoded = decodeWorkflowInput(snapshot, {
+            attemptId: completedHandoff.attemptId,
+            payload: completedHandoff.payload,
+            deadlineMs: completedHandoff.deadlineMs,
+            reviewedHeadSha: completedHandoff.reviewedHeadSha,
+          });
+          if (decoded !== null) {
+            await cleanupAttempt(deps, {
+              ...decoded.ref,
+              attemptId: completedHandoff.attemptId,
+              payload: completedHandoff.payload,
+              inflight: {
+                key: {
+                  installation_id: completedHandoff.payload.installation_id,
+                  owner: completedHandoff.payload.owner,
+                  repo: completedHandoff.payload.repo,
+                  pr_number: completedHandoff.payload.pr_number,
+                  workspace_id: decoded.ref.inflight?.key.workspace_id ?? "default",
+                },
+                attemptId: completedHandoff.attemptId,
+                ttlSeconds: decoded.ref.inflight?.ttlSeconds ?? 900,
+              },
+            }, { headSha });
+          }
+        }
+      }
       emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
         lane: "incomplete",
         landed: [...landed],

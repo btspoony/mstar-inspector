@@ -1,0 +1,19 @@
+-- 0156_review_adoption_fence.sql — one exclusive owner for an adoptable result.
+--
+-- The live Workflow (collect → publish) and the scheduled adoption lane can
+-- both observe "persisted launch, no journal" for the same attempt. Without an
+-- owner fact, the loser stages nothing but its journal-conflict branch could
+-- conclude a proof-less pre-publication failure while the winner is mid-send.
+--
+-- `adoption_fence` holds the owner and its lease as JSON:
+--   {"owner":"<attemptId>"}      a live Workflow holds it
+--   {"owner":"adoption"}         the scheduled lane holds it
+--   {"until":<ms>,"owner":...}   the instant after which another host may take it
+-- It is absent for every row that no host has entered (pre-0156 rows included),
+-- which reads as "nobody owns it".
+--
+-- The fence is liveness, never a clock: the live owner's lease ends at its own
+-- post-runner reserve, the scheduled lease at the route's retry window, and an
+-- expired owner is replaceable by compare-and-swap. Nothing here extends the
+-- attempt's frozen deadline.
+ALTER TABLE review_attempt_handoffs ADD COLUMN adoption_fence TEXT;

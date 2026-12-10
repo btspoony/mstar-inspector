@@ -29,9 +29,14 @@ export const ATTEMPT_EVENT_SOURCES = Object.freeze([
 export type AttemptEventSource = (typeof ATTEMPT_EVENT_SOURCES)[number];
 
 /**
- * The catalog's 50 unique names. `side_store_fault`, `consumer_settings_degraded`
+ * The catalog's 53 unique names. `side_store_fault`, `consumer_settings_degraded`
  * and `check_update_finished` have more than one `source`; the emit point picks
  * it, the name is stored once.
+ *
+ * `workflow_pre_return_checkpoint` and `workflow_platform_boundary_failed` are
+ * the paid step's own boundary record: the callback states what it last did and
+ * whether a durable result exists BEFORE returning, so a platform failure of a
+ * completed step is never silent.
  */
 export const ATTEMPT_EVENT_NAMES = Object.freeze([
   "webhook_enqueued",
@@ -54,6 +59,9 @@ export const ATTEMPT_EVENT_NAMES = Object.freeze([
   "workflow_step_started",
   "workflow_step_completed",
   "workflow_step_failed",
+  "workflow_pre_return_checkpoint",
+  "workflow_platform_boundary_failed",
+  "workflow_settlement_unobserved",
   "workflow_review_classified",
   "workflow_settlement_finished",
   "workflow_successor_recorded",
@@ -165,6 +173,12 @@ const WORKFLOW_STEPS = Object.freeze([
   "cleanup",
 ] as const);
 
+/** What the paid callback proved about its durable result at the boundary. */
+const WORKFLOW_PERSISTED_STATES = Object.freeze(["persisted", "unknown"] as const);
+
+/** Whether the pre-return checkpoint itself reached the store. */
+const WORKFLOW_CHECKPOINT_STATES = Object.freeze(["recorded", "refused"] as const);
+
 /**
  * The closed `data` enums of the catalog. A present value outside its set
  * refuses the whole event; an absent or `null` value is the caller's "not
@@ -196,6 +210,37 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
   workflow_step_started: { step: WORKFLOW_STEPS },
   workflow_step_completed: { step: WORKFLOW_STEPS },
   workflow_step_failed: { step: WORKFLOW_STEPS },
+  workflow_pre_return_checkpoint: {
+    step: WORKFLOW_STEPS,
+    persisted: WORKFLOW_PERSISTED_STATES,
+  },
+  workflow_platform_boundary_failed: {
+    step: WORKFLOW_STEPS,
+    persisted: WORKFLOW_PERSISTED_STATES,
+    checkpoint: WORKFLOW_CHECKPOINT_STATES,
+  },
+  workflow_settlement_unobserved: {
+    step: WORKFLOW_STEPS,
+    class: ["failure", "unknown", "moved-head", "container-lost", "config-unresolved", "budget"],
+    // The launch fence as the settlement saw it: `absent` (no row at all) is a
+    // state the incomplete lane selects, `abandoned` is cleanup's, and
+    // `unreadable` names a fence nothing could decode.
+    launch: ["persisted", "unpayable", "payable", "unreadable", "absent", "abandoned"],
+    disposition: ["owed"],
+    owner: [
+      "incomplete-settlement",
+      "lost-reply-sweep",
+      "operator",
+      "publication-recovery",
+      "check-reconciler",
+      "adoption-lane",
+      "unobserved",
+    ],
+    // Why a delivered publication is not a concluded settlement: proof or the
+    // lifecycle apply is owed to the publication lane, or the Check obligation
+    // is the reconciler's.
+    discharge: ["not-dispatchable", "recovery-held", "proof-owed", "apply-owed", "check-owed"],
+  },
   workflow_review_classified: {
     class: [
       "no_diff",
@@ -368,7 +413,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
       "deferred_recovery",
     ],
   },
-  reconcile_settlement_replayed: { lane: ["incomplete", "unpublished"] },
+  reconcile_settlement_replayed: { lane: ["incomplete", "unpublished", "adoption"] },
   log_budget_exhausted: { cut: ["events", "chunks", "backfill", "handoff"] },
   reconcile_publication_finished: {
     lane: ["publication", "line"],

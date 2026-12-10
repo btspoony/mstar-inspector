@@ -64,6 +64,19 @@ At the 20-minute default and the 10 000 ms terminalize default the reserve is
 254 000 ms and the cutoff is 946 000 ms. The tier table below is unchanged: every
 tier maximum fits inside the cutoff at each supported terminalize value.
 
+The paid `review` step's platform timeout is derived from the same ledger:
+`timeout = max(1, runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) − now)`,
+where `attemptPostRunnerReserveMs` is `postRunnerReserveMs` with the delivery's
+live `terminalizeMs` — the same value that attempt's own Check writes use,
+falling back together to `CHECK_TERMINALIZE_DEFAULT`. The timeout therefore
+covers the runner's deadline plus the COMPLETE post-runner reserve (bounded
+reads, inline resolution, Check begin hook, Worker tail slack and Check
+terminalize), never the 90 000 ms read window alone. A narrower step timeout
+would kill the pre-return checkpoint, the diagnostic handoff and the
+publication/Check tail the reserve exists to fund. A deadline already spent
+leaves the step its 1 ms minimum; the paid-entry ladder still refuses to start
+work past the cutoff.
+
 The paid exec is started with the remaining time to its anchored instant
 (`min(tier request, cutoff − anchor)`) and the sandbox's own timeout kills a hung
 child there. That bound is taken at the LAST possible instant — after the
@@ -588,7 +601,7 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
 ## Where it lives
 
 - `src/review-budget.ts` — the cap's read and structured warn, the derivation, constants and types
-  above.
+  above, and `attemptPostRunnerReserveMs`, the full-reserve helper the paid review step's timeout uses.
 - `src/dashboard/runtime-config-store.ts` — the `review.attempt.duration_cap_ms` row's parse, the
   absent-row default and the degraded answer.
 - `src/pipeline/consumer.ts` — freezes `deadlineMs` on the delivery's handoff row at admission, extends
@@ -639,3 +652,117 @@ tier table, the per-tier floors, the saturation point or the refusal vocabulary 
   retry is ack-recorded as held rather than reclaiming the row — never a second execution. That drop
   is not the end of the obligation: it is recorded once per delivery in the successor outbox, and the
   route's recovery pass re-enqueues it after the guard has had time to release (claim 8).
+
+## Settlement recovery owners (QC fix wave 1)
+
+- `incomplete-settlement` selects a handoff whose launch row is absent, `failed` or `persisted`, and
+  lost-reply-sweep selects `launched` without a result. A snapshot-backed row qualifies only through
+  its own guarded expiry record (`expiryRecoverableSql`) or a pending refusal; otherwise it is the
+  adoption lane's. A `provisioned` or `abandoned` row is selected by neither and is reported as
+  operator-owned; an absent row is NOT operator-owned (cleanup may later turn it abandoned, and the
+  diagnostic says which state was seen).
+- A failure replay may not consume an attempt that still owns its publication: a non-terminal
+  same-attempt journal, or a landed `publication` effect, keeps it out of both the selection and the
+  write fence.
+- A persisted result that never started publishing and landed no effect is adoption-capable, not a
+  failure: ownership is `adoptionOwnedSql` in `src/store/review-route-store.ts` — a stored adoption
+  input, a `persisted` launch, and neither a failure row nor a pending refusal — and
+  `listAdoptionSettlements` selects it under that predicate. The generic lanes leave it owed, so
+  nothing forecloses a later adoption of the same paid work. The settlement itself retries adoption
+  within its step's bounded `retries`, and a transient pre-journal fault therefore costs no paid work.
+- A persisted result whose publication never started and whose adoption faults on every pass keeps the
+  documented crash-window lane (the unpublished selector) — that lane's failure is the deliberate
+  terminal decision, not a generic replay of a caught read fault.
+
+## The persisted-adoption lane (QC3-05 decision)
+
+A paid result can be durable while its Workflow instance is gone. `collect` needs the prepared attempt,
+which existed only in the step's recorded result, so the live path writes it down ONCE: the prepare
+step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_input_json` (bounded by the
+prepare step-result bound) and arms `adoption_next_attempt_ms`, both BEFORE the paid step. A snapshot
+that cannot be encoded, does not round-trip, cannot be stored or would redefine an existing input
+REFUSES the paid step.
+
+`reconcileReviewRoute` runs the adoption family before the generic lanes:
+
+- Selection needs a `persisted` launch, a stored snapshot, a due
+  `adoption_next_attempt_ms <= now`, no landed `skip`/`publication` effect, and no journal past
+  `prepared` (`sending`/`unknown`/`confirmed`/`applied` belong to publication/Check recovery).
+- Ownership is a compare-and-swap on `adoption_next_attempt_ms`; `settle_attempt_ms` is untouched, so
+  the publication and Check lanes keep their authority. A CAS loser does no work.
+- The lane builds its own deps (`createProcessDeps` + `hydrateAttemptHost`) and calls the SAME journal
+  resolution, `collectAttempt` and `publishAttempt` the live settlement uses. It never prepares,
+  reviews or resolves a runner config, so it cannot pay again.
+- A fault before any journal re-arms the due time and keeps the result adoptable; a TYPED
+  collect/publish failure goes through the existing failure settlement. At/after the attempt's frozen
+  deadline the existing failure classification and `cleanupAttempt` own it — the clock is never
+  extended.
+
+Generic isolation: a snapshot-backed persisted attempt with no refusal, no failure record and no
+landed effect is excluded from `listIncompleteSettlements`, `replayEligibleSql`,
+`listUnpublishedLaunchSettlements` and their write guards, so generic failure replay can never consume
+it.
+
+Compatibility: historical rows have both columns NULL and keep the old behavior. They cannot
+reconstruct the prepared attempt — the Workflow checkpoint is not durable state — so the scheduled
+host never guesses one; only the live instance can still adopt them.
+
+### Exclusive adoption ownership and terminal rules
+
+`review_attempt_handoffs.adoption_fence` names the host that owns one attempt's adoption right now
+(JSON `{owner, until}`): the live Workflow (`owner` = the attempt id, `until` = its frozen deadline) or
+the scheduled lane (`owner` = `adoption`, `until` = its retry instant). The selector, the CAS and the
+live collect entry share ONE predicate: the fence is free when it is absent, expired, or already held
+by the asking owner. A live owner blocks the scheduled lane entirely; a stale owner is replaceable by
+CAS; a release only clears its own owner. The live collect entry acquires before it reads or stages,
+and a live host that cannot acquire hands off — it publishes nothing and concludes no Check.
+
+Terminal rules: `applied` is NOT a silent success — it is owed to the Check reconciler until the Check's
+own discharge is durable. A `failed` journal is owed to the publication lane until its terminal mark
+and settlement are durable. An expired journal-free row settles through an explicitly classifiable
+`failure`/`publish` record and cleanup, never a plain `Error` (which classifies as null); a journal
+that appeared since the CAS keeps its own recovery and receives no failure effects.
+
+Effects are emitted from durable receipts only: the route reports `publication` when the attempt's
+journal is `confirmed`/`applied`, and `failure-row` only when the settlement's record exists.
+
+### Claim tokens and the expiry write guard
+
+The adoption claim's due instant IS its identity: `claimAdoption` writes
+`adoption_next_attempt_ms = T` and `adoption_fence = {owner:'adoption', until:T}`, and every later write
+of that pass carries `T` as its token. `stagePublication` refuses an INSERT when a PRESENT fence's
+owner/until differs from the caller's token (a replaced host cannot stage after a takeover); an absent
+fence keeps the legacy behavior. `advanceAdoption` requires the same token before re-arming, and the
+expiry failure row plus its settle-once mark land in ONE guarded D1 batch whose predicate re-proves
+the snapshot, the persisted launch, the absence of any same-attempt journal, the absence of a
+`skip`/`publication` effect AND the exact claim token. The batch's `meta.changes === 1` is the only
+`failure-row` receipt: a pre-existing row or an ON CONFLICT no-op proves nothing. Cleanup runs only
+when that receipt exists; a lost guard leaves the row (and its container) to its actual owner.
+
+### Final adoption rules (QC3 close-out)
+
+- A host that cannot take the lane is OWED, never `ok`: a denied live collect entry and a same-attempt
+  staging loser both return an unknown/owed disposition carried through `adoptStoredResult` to the
+  Workflow, naming the publication/adoption owner that must finish the attempt.
+- A pre-send rejection discharges only when `markPublicationFailed` landed the terminal journal AND
+  the Check/handoff effects are durable; a refused mark stays owed to the publication lane.
+- An `applied`/`failed` journal is consulted together with the handoff's own `settled_ms`, never on
+  phase alone: `ok` requires a durable completion fact.
+- The snapshot is validated against the AUTHORITATIVE row: payload identity, frozen deadline, and the
+  handoff's `reviewedHeadSha` whenever it exists (the payload head otherwise) — a delivery whose event
+  head went stale still reviews, and snapshots, the head the checkout landed on. Cleanup's
+  inflight identity is rebuilt from the handoff payload and attempt id, never from snapshot nesting; an
+  unverifiable identity refuses with no side effects.
+- Diagnostics are withheld, not guessed: until a USABLE exact credential set is loaded (the read is
+  bounded at 500 ms), a failed step writes fixed fields only (`error_class` null, a fixed withheld
+  detail). Producer-side exact redaction runs on the complete text before any bound.
+
+### Terminal expiry is two-phase
+
+The guarded expiry batch records `failure-row` (and its effects) while leaving `settled_ms` NULL until
+every obligation the handoff's own plan requires is proven; the existing post-insert Check/KV steps and
+the final mark complete it, and cleanup follows only the final settled proof. If the pass is interrupted
+after the insert, the row stays recoverable through ONE narrow exception to the adoption exclusion: a
+snapshot-backed row with the exact attempt-keyed `review.publish.deadline_spent` failure row, a set
+`settling_ms`, no journal and an incomplete effect set may be finished by the generic incomplete lane.
+No other snapshot-backed row is reopened.

@@ -1,6 +1,6 @@
 /** Review attempt budget: see docs/specs/architecture/review-budget.md. */
 
-import { getReviewAttemptCap, type DegradedReason } from "./dashboard/runtime-config-store";
+import { CHECK_TERMINALIZE_DEFAULT, getReviewAttemptCap, type DegradedReason } from "./dashboard/runtime-config-store";
 import type { DashboardD1 } from "./dashboard/users";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../packages/shared/src/runtime";
 import type { LimitedBy } from "../packages/shared/src/budget-exhausted-wire";
@@ -177,6 +177,16 @@ export function postRunnerReserveMs(terminalizeMs: number): number {
     GUARD_SLACK_MS +
     terminalizeMs
   );
+}
+
+/**
+ * The full post-runner reserve ONE attempt owes after its runner deadline:
+ * the Check's live terminalize budget, or the documented default. The review
+ * step's timeout derives from this, so the window that kills a step is never
+ * narrower than the work still inside it.
+ */
+export function attemptPostRunnerReserveMs(checkBudgets: { terminalizeMs: number } | null): number {
+  return postRunnerReserveMs(checkBudgets?.terminalizeMs ?? CHECK_TERMINALIZE_DEFAULT);
 }
 
 /**
