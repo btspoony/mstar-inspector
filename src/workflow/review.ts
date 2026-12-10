@@ -19,6 +19,7 @@ import {
   reviewAttempt,
   readDurablePaid,
   settleAttemptFailureResult,
+  inputRefusalPhaseFailure,
   inspectWorkflowInput,
   WorkflowInputOverflowError,
   decodeWorkflowInput,
@@ -74,6 +75,7 @@ import {
 } from "../review-budget";
 import {
   acquireAdoptionFence,
+  readInputRefusal,
   beginAttemptSettlement,
   deliveryKeyOf,
   releaseAdoptionFence,
@@ -1209,6 +1211,18 @@ export async function runReviewAttemptWorkflow(
       "prepare",
       async (): Promise<PhaseStepResult<PrepareStep> | PrepareStep> => {
         try {
+          // A committed refusal is the attempt's first durable decision: consume
+          // it BEFORE resolving config, preflighting Credits or checking out a
+          // head, so a replay reports the same typed refusal even when the
+          // config has since broken.
+          const committed = await readInputRefusal(deps.env.DB, ref.attemptId);
+          if (committed !== null) {
+            const outcome: PrepareStep = {
+              kind: "failed",
+              failure: inputRefusalPhaseFailure(ref, committed.headSha, committed),
+            };
+            return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
+          }
           try {
             await ensureRunnerConfig(ref.payload, deps);
           } catch (err) {

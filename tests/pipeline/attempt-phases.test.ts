@@ -11094,7 +11094,8 @@ describe("the adoption-input inspection and its typed refusal", () => {
     const at = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
     if (at.kind !== "ok") throw new Error(`the fixture snapshot does not fit the ceiling: ${at.kind}`);
     const bytes = new TextEncoder().encode(at.json).byteLength;
-    expect(inspectWorkflowInput(ref, prepared, bytes)).toEqual(at);
+    expect(bytes).toBe(at.bytes);
+    expect(inspectWorkflowInput(ref, prepared, bytes)).toEqual({ ...at, limit: bytes });
     expect(inspectWorkflowInput(ref, prepared, bytes - 1)).toMatchObject({ kind: "overflow", bytes, limit: bytes - 1 });
   });
 

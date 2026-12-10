@@ -18,6 +18,7 @@ import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
+import { deliveryKeyOf, recordInputRefusal, reserveAttemptHandoff } from "../../src/store/review-route-store";
 import {
   appendRequiredClassifiedEvent,
   readAttemptEvents,
@@ -447,6 +448,60 @@ describe("the adoption input's effective bound is a workspace choice", () => {
     for (const value of Object.values(data)) {
       if (typeof value === "string") expect(value.length).toBeLessThan(64);
     }
+  });
+});
+
+describe("a committed refusal is consumed before config and preflight", () => {
+  test("a broken runner config cannot defeat the durable refusal", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    // The attempt already owns its handoff and a COMPLETE refusal pair from an
+    // earlier host.
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: Date.now() + 900_000,
+    });
+    const refused = await recordInputRefusal(db as never, {
+      attemptId: ATTEMPT_ID,
+      refusal: {
+        code: "review.input.oversized",
+        headSha: SHA,
+        bytes: 2_048,
+        limit: 1_024,
+        sections: ["diffText"],
+      },
+      nowMs: Date.now(),
+    });
+    expect(refused).toBe(true);
+    await appendRequiredClassifiedEvent(db as never, {
+      source: "workflow",
+      event: "workflow_review_classified",
+      attempt_id: ATTEMPT_ID,
+      workflow_instance: ATTEMPT_ID,
+      phase: "prepare",
+      outcome: "refused",
+      error_code: "review.input.oversized",
+      data: { class: "adoption_input_overflow", max_bytes: 1_024, required_bytes: 2_048, overflow_sections: ["diffText"] },
+    });
+    // The runner config is gone: resolving it now would fail.
+    deps.runnerConfigs.clear();
+    deps.background = { waitUntil: () => {} };
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble([]), async () => {});
+
+    // The typed refusal won: no config classification, no sandbox.
+    const rows = db.raw.prepare("SELECT error_code FROM review_failures").all() as Array<{ error_code: string }>;
+    expect(rows).toEqual([{ error_code: "review.input.oversized" }]);
+    expect(h.sandbox.provisionCalls).toBe(0);
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    expect(h.logLines.some((line) => line.fields.error_code === "review.config.unresolved")).toBe(false);
   });
 });
 

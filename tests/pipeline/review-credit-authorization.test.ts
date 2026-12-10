@@ -692,6 +692,66 @@ describe("prepareAttempt — the input admission happens before any charge", () 
     db.raw.close();
   });
 
+  test("the admitted decision survives a lowered bound on the retry", async () => {
+    const db = await newDatabase();
+    seedFundedPaidWorkspace(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+
+    // First callback: admitted and charged. The durable admission is written
+    // BEFORE the charge, so it already exists when the post-charge adoption
+    // persistence fails and the step retries.
+    const first = await prepareAttempt(deps, ref);
+    expect(first.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(1);
+    const admission = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputAdmission' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(admission.leaf).not.toBeNull();
+
+    // The workspace now lowers the bound; the SAME attempt must not re-measure.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    const retry = await prepareAttempt(deps, ref);
+    expect(retry.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(1);
+
+    // A DIFFERENT attempt with no recorded decision uses the current bound.
+    const freshDb = await newDatabase();
+    seedFundedPaidWorkspace(freshDb);
+    freshDb.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    const freshDeps = await buildDeps(freshDb, { deploymentMode: "saas" });
+    registerGitOpsCommands(h.sandbox, payload);
+    const freshRef = makeRef(payload);
+    await reserveAttemptHandoff(freshDb as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: freshRef.deadlineMs,
+    });
+    const refused = await prepareAttempt(freshDeps, freshRef);
+    expect(refused.kind).toBe("failed");
+    if (refused.kind !== "failed") throw new Error(`the fresh attempt was not refused: ${refused.kind}`);
+    expect(failureCodeOf(refused.failure)).toBe("review.input.oversized");
+    expect(usageRows(freshDb)).toHaveLength(0);
+    db.raw.close();
+    freshDb.raw.close();
+  });
+
   test("an admitted input keeps the existing charge behavior", async () => {
     const db = await newDatabase();
     seedFundedPaidWorkspace(db);
