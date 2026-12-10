@@ -2637,7 +2637,12 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
     const credentialApp = scoped ?? (await store.getBindableAppByGithubId(githubId));
     const connectAvailable =
       credentialApp !== null && credentialApp.client_secret_enc !== null && credentialApp.client_id !== null;
-    const legacyBindAvailable = credentialApp !== null && credentialApp.client_secret_enc === null;
+    // The secret-less recovery is the SHARED consumer's path: an owned
+    // secret-less App attaches through its own setup URL, and the retained
+    // bind endpoint only resolves shared Apps (`APP_BINDABLE_SQL`), so offering
+    // it for an owned App would be an action that always fails.
+    const legacyBindAvailable =
+      credentialApp !== null && credentialApp.client_secret_enc === null && identity.owned === false;
     const choices = await store.listUsableBots(member.scope.workspaceId);
     const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
       [...new Set([...appFacts.botIds, ...choices.map((bot) => bot.id)])]);
@@ -6451,7 +6456,7 @@ function setupNoticePage(input: {
  * is an App without a stored client secret — it has no App-user authorization
  * to start, so its installation binds as a whole to the account's admins.
  */
-function setupConfirmPage(input: {
+export function setupConfirmPage(input: {
   user: { login: string; name?: string };
   /** The installation's GitHub account, from the row or the App-JWT probe. */
   accountLogin: string | null;
@@ -7214,7 +7219,7 @@ type AuthorizationResultRow = {
  * result cookie or extra endpoint is needed; the page carries no cross-workspace
  * claim state.
  */
-function repositoryAuthorizationResultPage(input: {
+export function repositoryAuthorizationResultPage(input: {
   locale: Locale;
   workspaceName: string;
   workspaceId: string;

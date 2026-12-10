@@ -143,6 +143,22 @@ describe("GET App installation setup", () => {
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   });
 
+  test("the legacy bind recovery is offered only for a shared consumer App, never an owned one", async () => {
+    const { db, env } = await world();
+    // Both secret-less; only the SHARED App can use the retained bind endpoint
+    // (`APP_BINDABLE_SQL` excludes owned Apps).
+    app(db, "owned-legacy", 9201, "default");
+    app(db, "shared-legacy", 9202, "foreign", true);
+
+    const owned = await setupPayload(env, 9201);
+    expect(owned.legacy_bind_available).toBe(false);
+    expect(owned.connect_available).toBe(false);
+    // The owned App still attaches through its setup URL; no always-failing action.
+    const shared = await setupPayload(env, 9202);
+    expect(shared.legacy_bind_available).toBe(true);
+    expect(shared.connect_available).toBe(false);
+  });
+
   test("a zero-padded id parses to the same App id and cannot escape its scope", async () => {
     const { db, env } = await world();
     app(db, "internal-row", 9102, "foreign"); bot(db, "internal-row", true, "foreign", true);

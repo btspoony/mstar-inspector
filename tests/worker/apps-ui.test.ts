@@ -1544,6 +1544,65 @@ describe("F4 — App detail offers no pending bind", () => {
     expect(second.installations[0]?.installed_workspaces).toContain(workspaceName);
   });
 
+  test("a consumer detail carries only its own installation; the owner association names every workspace", async () => {
+    const db = await seededWorld();
+    const appRow = db.raw
+      .query("SELECT id FROM github_apps WHERE github_app_id = ?")
+      .get(MALLORY_APP_ID) as { id: string };
+    db.raw.run(`INSERT INTO workspaces (id, slug, name, created_at) VALUES ('consumer', 'consumer', 'Consumer', '2026-01-01T00:00:00.000Z')`);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+         SELECT 'consumer', id, 'owner', '2026-01-01T00:00:00.000Z' FROM users WHERE github_login = 'ada'`,
+      )
+      .run();
+    // The consumer attaches one installation; the owner also holds a legacy
+    // binding of it, and a second installation exists only for the owner.
+    db.raw
+      .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, 'consumer', '2026-01-01T00:00:00.000Z')")
+      .run(appRow.id);
+    db.raw
+      .prepare("INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at) VALUES (?, 7001, 'consumer', '2026-01-01T00:00:00.000Z')")
+      .run(appRow.id);
+    db.raw
+      .prepare(
+        "INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id) VALUES ('inst-7001', ?, 7001, 'consumer-org', '2026-01-01T00:00:00.000Z', 'default')",
+      )
+      .run(appRow.id);
+    db.raw
+      .prepare(
+        "INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id) VALUES ('inst-7002', ?, 7002, 'owner-only-org', '2026-01-01T00:00:00.000Z', 'default')",
+      )
+      .run(appRow.id);
+
+    const consumer = (await (
+      await get(
+        `/dashboard/consumer/api/apps/${MALLORY_APP_ID}`,
+        `${SESSION_COOKIE}=${await sessionCookie("ada")}`,
+        makeEnv(db),
+      )
+    ).json()) as { installations: Array<{ installation_id: number; account_login: string | null; installed_workspaces?: string | null }> };
+    expect(consumer.installations).toHaveLength(1);
+    expect(consumer.installations[0]).toMatchObject({ installation_id: 7001, account_login: "consumer-org" });
+    expect(consumer.installations[0]?.installed_workspaces).toBeUndefined();
+    // Neither the other installation's account nor any workspace name leaks.
+    const serialized = JSON.stringify(consumer);
+    expect(serialized).not.toContain("owner-only-org");
+    expect(serialized).not.toContain("Default");
+
+    const owner = (await (
+      await get(
+        `/dashboard/default/api/apps/${MALLORY_APP_ID}`,
+        `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
+        makeEnv(db),
+      )
+    ).json()) as { installations: Array<{ installation_id: number; installed_workspaces?: string | null }> };
+    const attached = owner.installations.find((row) => row.installation_id === 7001);
+    expect(attached?.installed_workspaces).toContain("Consumer");
+    expect(attached?.installed_workspaces).toContain("Default");
+    expect(owner.installations.some((row) => row.installation_id === 7002)).toBe(true);
+  });
+
   test("the bind route refuses an owned App outright", async () => {
     const db = await seededWorld();
     const cookie = `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;

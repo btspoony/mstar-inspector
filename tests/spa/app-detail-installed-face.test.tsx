@@ -13,6 +13,7 @@ import {
   type SettingsReadOnlyPayload,
 } from "../../src/spa/pages/data";
 import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
+import { AppInstallationsSection } from "../../src/spa/pages/SettingsPage";
 import { computeAccessibleName } from "dom-accessibility-api";
 import { installDom, withMarkup } from "./dom";
 
@@ -322,6 +323,25 @@ describe("installed face — manager", () => {
 
 
 
+
+  test("the owner installations section renders the workspace association beside the installation", () => {
+    const html = renderToStaticMarkup(
+      createElement(AppInstallationsSection, {
+        locale: "en",
+        installations: [
+          {
+            installation_id: 7001,
+            account_login: "consumer-org",
+            seen_at: "2026-01-01T00:00:00.000Z",
+            installed_workspaces: "Consumer, Default",
+          },
+        ],
+      }),
+    );
+    expect(html).toContain(t("en", "settings.installationsWorkspaces"));
+    expect(html).toContain("Consumer, Default");
+    expect(html).toContain("consumer-org");
+  });
 
   test("the consumer roster renders this workspace's own installation account and id", () => {
     expect(markup).toContain('data-slot="installed-roster"');
