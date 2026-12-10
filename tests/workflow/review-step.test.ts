@@ -18,7 +18,11 @@ import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
-import { appendRequiredClassifiedEvent, readAttemptEvents } from "../../src/store/attempt-log-store";
+import {
+  appendRequiredClassifiedEvent,
+  readAttemptEvents,
+  readDeliveryEvents,
+} from "../../src/store/attempt-log-store";
 import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
@@ -720,6 +724,63 @@ describe("the refusal's measurement is durable before anything settles", () => {
       ),
     ).toHaveLength(1);
     expect(events.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+  });
+
+  /** Seed ordinary delivery-only rows (no attempt yet), one per ts. */
+  function seedDeliveryRows(db: TestD1, deliveryKey: string, count: number): void {
+    const insert = db.raw.prepare(
+      `INSERT INTO review_attempt_events
+         (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase, stage, outcome,
+          error_code, duration_ms, data_json, content)
+       VALUES (NULL, ?, 'webhook', 'webhook_enqueued', ?, NULL, NULL, NULL, NULL, NULL, NULL, '{}', NULL)`,
+    );
+    for (let index = 0; index < count; index += 1) insert.run(index, deliveryKey);
+  }
+
+  test("an over-cap delivery with no required fact still reads its oldest rows", async () => {
+    const terminalized: string[] = [];
+    const { db } = await refusalDeps(terminalized);
+    seedDeliveryRows(db, "delivery-no-required", ATTEMPT_MAX_EVENTS + 8);
+
+    const events = await readDeliveryEvents(db as never, "delivery-no-required");
+
+    // The original reader shape: the FIRST 512 by time, oldest first.
+    expect(events).toHaveLength(ATTEMPT_MAX_EVENTS);
+    expect(Date.parse(events[0]!.ts)).toBe(0);
+    expect(Date.parse(events[events.length - 1]!.ts)).toBe(ATTEMPT_MAX_EVENTS - 1);
+  });
+
+  test("a delivery read always includes the required fact and keeps the cap", async () => {
+    const terminalized: string[] = [];
+    const { db } = await refusalDeps(terminalized);
+    const deliveryKey = "delivery-required";
+    seedDeliveryRows(db, deliveryKey, ATTEMPT_MAX_EVENTS);
+    // The required fact is newest: without the reservation it would be dropped.
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_events
+           (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase, stage, outcome,
+            error_code, duration_ms, data_json, content)
+         VALUES (?, ?, 'workflow', 'workflow_review_classified', ?, NULL, 'prepare', NULL, 'refused',
+                 'review.input.oversized', NULL, ?, NULL)`,
+      )
+      .run(
+        ATTEMPT_ID,
+        ATTEMPT_MAX_EVENTS + 100,
+        deliveryKey,
+        JSON.stringify({ class: "adoption_input_overflow", max_bytes: 1 }),
+      );
+
+    const events = await readDeliveryEvents(db as never, deliveryKey);
+
+    expect(events.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+    expect(
+      events.filter(
+        (event) => event.event === "workflow_review_classified" && event.data.class === "adoption_input_overflow",
+      ),
+    ).toHaveLength(1);
+    // Time order is preserved: the newest required row is last.
+    expect(Date.parse(events[events.length - 1]!.ts)).toBe(ATTEMPT_MAX_EVENTS + 100);
   });
 
   test("a transient classified-insert failure does not conclude the refusal", async () => {
