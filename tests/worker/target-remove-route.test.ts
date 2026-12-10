@@ -90,7 +90,9 @@ type World = {
   malloryUserId: string;
 };
 
-async function world(options: { beforeRemoveBatch?: (w: { db: TestD1; malloryUserId: string }) => void } = {}): Promise<World> {
+async function world(
+  options: { beforeRemoveBatch?: (w: { db: TestD1; appId: string; targetId: string; malloryUserId: string }) => void } = {},
+): Promise<World> {
   const db = createMigratedTestD1();
   await createUser(db, { login: "mallory", role: "member" });
   await createUser(db, { login: "trudy", role: "member" });
@@ -174,7 +176,8 @@ async function world(options: { beforeRemoveBatch?: (w: { db: TestD1; malloryUse
     .run();
   const onRemoveBatch = options.beforeRemoveBatch;
   const { env, sent } = makeEnv(db, {
-    beforeRemoveBatch: onRemoveBatch === undefined ? undefined : () => onRemoveBatch({ db, malloryUserId }),
+    beforeRemoveBatch:
+      onRemoveBatch === undefined ? undefined : () => onRemoveBatch({ db, appId, targetId, malloryUserId }),
   });
   return { db, env, sent, appId, targetId, foreignTargetId, malloryUserId };
 }
@@ -290,20 +293,27 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
   });
 
   test("a concurrent repeat after re-claiming cannot delete the newly acquired claim", async () => {
-    const w = await world();
-    expect((await post(removePath(w.targetId), "mallory", w.env)).status).toBe(200);
-    // Between the first detach and the refused repeat, the same workspace
-    // claims the repository again (the target row is still soft-deleted).
-    w.db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES (?, ?, ?, 'default', 'acme', 'api', ?, datetime('now'))`,
-      )
-      .run(w.appId, INSTALLATION, REPO_ID, w.malloryUserId);
+    let interleaved = false;
+    const w = await world({
+      beforeRemoveBatch: ({ db, appId, targetId, malloryUserId }) => {
+        // This request already passed the route's live-target lookup. Now the
+        // first request's detach lands, and the same workspace claims the repo
+        // again before this repeat's batch runs.
+        interleaved = true;
+        db.raw.prepare("UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?").run(targetId);
+        db.raw
+          .prepare(
+            `INSERT INTO installation_repo_claims
+               (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+             VALUES (?, ?, ?, 'default', 'acme', 'api', ?, datetime('now'))`,
+          )
+          .run(appId, INSTALLATION, REPO_ID, malloryUserId);
+      },
+    });
 
     const repeat = await post(removePath(w.targetId), "mallory", w.env);
 
+    expect(interleaved).toBe(true);
     expect(repeat.status).toBe(404);
     expect(claimCount(w.db, w.appId)).toBe(1);
   });
