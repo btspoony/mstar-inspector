@@ -54,8 +54,8 @@ import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import worker from "../../src/worker/index";
 import { sha256Hex } from "../../src/pipeline/review-threads";
 import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
-import { recordInputRefusal, recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
-import { appendRequiredClassifiedEvent } from "../../src/store/attempt-log-store";
+import { inputRefusalStatement, recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
+import { requiredClassifiedEventStatement } from "../../src/store/attempt-log-store";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
@@ -7886,23 +7886,23 @@ describe("the frozen input-refused category survives recovery", () => {
 describe("a dead instance's input refusal is concluded from its own durable fact", () => {
   /** The refusal pair, as the prepare's atomic batch commits it. */
   async function recordRefusalPair(db: TestD1, attemptId: string, headSha = SHA): Promise<void> {
-    expect(
-      await recordInputRefusal(db, {
+    await db.batch([
+      inputRefusalStatement(db, {
         attemptId,
         refusal: { code: "review.input.oversized", headSha, bytes: 2_048, limit: 1_024, sections: ["diffText"] },
         nowMs: T0,
       }),
-    ).toBe(true);
-    await appendRequiredClassifiedEvent(db, {
-      source: "workflow",
-      event: "workflow_review_classified",
-      attempt_id: attemptId,
-      workflow_instance: attemptId,
-      phase: "prepare",
-      outcome: "refused",
-      error_code: "review.input.oversized",
-      data: { class: "adoption_input_overflow", max_bytes: 1_024, required_bytes: 2_048, overflow_sections: ["diffText"] },
-    });
+      requiredClassifiedEventStatement(db, {
+        source: "workflow",
+        event: "workflow_review_classified",
+        attempt_id: attemptId,
+        workflow_instance: attemptId,
+        phase: "prepare",
+        outcome: "refused",
+        error_code: "review.input.oversized",
+        data: { class: "adoption_input_overflow", max_bytes: 1_024, required_bytes: 2_048, overflow_sections: ["diffText"] },
+      }),
+    ] as never);
   }
 
   const REFUSAL = {
@@ -8074,13 +8074,13 @@ describe("a dead instance's input refusal is concluded from its own durable fact
       )
       .run(attemptId, T0, T0);
     // Only the carrier: the required event has not committed.
-    expect(
-      await recordInputRefusal(db, {
+    await db.batch([
+      inputRefusalStatement(db, {
         attemptId,
         refusal: { code: "review.input.oversized", headSha: SHA, bytes: 2_048, limit: 1_024, sections: ["diffText"] },
         nowMs: T0,
       }),
-    ).toBe(true);
+    ] as never);
 
     const fetchStub = stubFetch();
     try {

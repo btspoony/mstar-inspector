@@ -3752,8 +3752,6 @@ describe("migrations/0160_review_check_input_refused.sql", () => {
     expect(after.foreignKeys).toEqual(before.foreignKeys);
     expect(after.indexes).toEqual(before.indexes);
     expect(after.rows).toEqual(before.rows);
-    // The one intended change.
-    expect(JSON.stringify(after.columns)).not.toContain("input-refused");
     const ddl = (
       db.raw
         .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_checks'")

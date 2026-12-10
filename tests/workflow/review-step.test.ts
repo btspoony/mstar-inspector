@@ -18,11 +18,15 @@ import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
-import { deliveryKeyOf, recordInputRefusal, reserveAttemptHandoff } from "../../src/store/review-route-store";
 import {
-  appendRequiredClassifiedEvent,
+  deliveryKeyOf,
+  inputRefusalStatement,
+  reserveAttemptHandoff,
+} from "../../src/store/review-route-store";
+import {
   readAttemptEvents,
   readDeliveryEvents,
+  requiredClassifiedEventStatement,
 } from "../../src/store/attempt-log-store";
 import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
 
@@ -468,28 +472,29 @@ describe("a committed refusal is consumed before config and preflight", () => {
       enqueuedMs: 0,
       deadlineMs: Date.now() + 900_000,
     });
-    const refused = await recordInputRefusal(db as never, {
-      attemptId: ATTEMPT_ID,
-      refusal: {
-        code: "review.input.oversized",
-        headSha: SHA,
-        bytes: 2_048,
-        limit: 1_024,
-        sections: ["diffText"],
-      },
-      nowMs: Date.now(),
-    });
-    expect(refused).toBe(true);
-    await appendRequiredClassifiedEvent(db as never, {
-      source: "workflow",
-      event: "workflow_review_classified",
-      attempt_id: ATTEMPT_ID,
-      workflow_instance: ATTEMPT_ID,
-      phase: "prepare",
-      outcome: "refused",
-      error_code: "review.input.oversized",
-      data: { class: "adoption_input_overflow", max_bytes: 1_024, required_bytes: 2_048, overflow_sections: ["diffText"] },
-    });
+    await db.batch([
+      inputRefusalStatement(db as never, {
+        attemptId: ATTEMPT_ID,
+        refusal: {
+          code: "review.input.oversized",
+          headSha: SHA,
+          bytes: 2_048,
+          limit: 1_024,
+          sections: ["diffText"],
+        },
+        nowMs: Date.now(),
+      }),
+      requiredClassifiedEventStatement(db as never, {
+        source: "workflow",
+        event: "workflow_review_classified",
+        attempt_id: ATTEMPT_ID,
+        workflow_instance: ATTEMPT_ID,
+        phase: "prepare",
+        outcome: "refused",
+        error_code: "review.input.oversized",
+        data: { class: "adoption_input_overflow", max_bytes: 1_024, required_bytes: 2_048, overflow_sections: ["diffText"] },
+      }),
+    ] as never);
     // The runner config is gone: resolving it now would fail.
     deps.runnerConfigs.clear();
     deps.background = { waitUntil: () => {} };
@@ -941,11 +946,11 @@ describe("the refusal's measurement is durable before anything settles", () => {
       batch: (statements: unknown[]) => db.batch(statements as never),
     };
     const results = await Promise.all([
-      appendRequiredClassifiedEvent(delayedDb as never, event),
-      appendRequiredClassifiedEvent(delayedDb as never, event),
+      requiredClassifiedEventStatement(delayedDb as never, event).run<{ id: number }>(),
+      requiredClassifiedEventStatement(delayedDb as never, event).run<{ id: number }>(),
     ]);
-    expect(results.filter((result) => result === "written")).toHaveLength(1);
-    expect(results.filter((result) => result === "present")).toHaveLength(1);
+    expect(results.filter((result) => result.results.length === 1)).toHaveLength(1);
+    expect(results.filter((result) => result.results.length === 0)).toHaveLength(1);
     expect(classifiedRows(db)).toBe(1);
   });
 });

@@ -20,8 +20,6 @@ import {
   readDurablePaid,
   settleAttemptFailureResult,
   inputRefusalPhaseFailure,
-  inspectWorkflowInput,
-  WorkflowInputOverflowError,
   decodeWorkflowInput,
   phaseFailureRecord,
   failureCodeOf,
@@ -61,17 +59,12 @@ import {
   readAttemptEventClock,
   releaseAttemptEventClock,
 } from "../pipeline/sandbox-observer";
-import {
-  appendAttemptEvents,
-  appendRequiredClassifiedEvent,
-  appendSettlementFinished,
-} from "../store/attempt-log-store";
+import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
 import {
   attemptPostRunnerReserveMs,
   STEP_RESULT_MAX_BYTES,
   STEP_RESULT_SAFETY_BYTES,
-  WORKFLOW_INPUT_MAX_BYTES,
 } from "../review-budget";
 import {
   acquireAdoptionFence,

@@ -656,15 +656,6 @@ export function requiredClassifiedEventStatement(db: D1Like, input: AttemptEvent
     );
 }
 
-/** The one-event form; the caller that batches it with a carrier uses the builder. */
-export async function appendRequiredClassifiedEvent(
-  db: D1Like,
-  input: AttemptEventInput,
-): Promise<"written" | "present"> {
-  const result = await requiredClassifiedEventStatement(db, input).run<{ id: number }>();
-  return result.results.length > 0 ? "written" : "present";
-}
-
 /**
  * Record one settlement fact with an atomic self-guard, so overlapping resumed
  * invocations cannot insert the same fact twice and a lost real settlement can
