@@ -1,0 +1,2118 @@
+{
+  "$comment": "Executable input for scripts/check-investigate-live-review-skill.ts. Every case drives the skill's decision procedure offline; no case contacts GitHub or Cloudflare. Run: bun scripts/check-investigate-live-review-skill.ts",
+  "skill": ".agents/skills/investigate-live-review/SKILL.md",
+  "environments": {
+    "staging": {
+      "env_flag": "",
+      "worker": "mstar-inspector",
+      "workflow": "mstar-inspector-review-attempt",
+      "d1": "mstar-inspector-db",
+      "queue": "review-queue",
+      "dlq": "review-dlq",
+      "container": "mstar-inspector-sandbox-v2"
+    },
+    "production": {
+      "env_flag": "--env production",
+      "worker": "mstar-inspector-production",
+      "workflow": "mstar-inspector-production-review-attempt",
+      "d1": "mstar-inspector-prod-db",
+      "queue": "review-queue-prod",
+      "dlq": "review-dlq-prod",
+      "container": "mstar-inspector-production-sandboxv1-sandbox"
+    }
+  },
+  "surface": {
+    "allowed_command_prefixes": [
+      "gh pr view ",
+      "gh api ",
+      "wrangler workflows instances describe ",
+      "wrangler d1 execute "
+    ],
+    "forbidden_arguments": [
+      "--force",
+      " --method POST",
+      "trigger",
+      "terminate",
+      "restart",
+      "pause",
+      "resume",
+      "send-event",
+      "delete",
+      "deploy",
+      "purge",
+      "replay",
+      "wrangler tail",
+      "INSERT ",
+      "UPDATE ",
+      "DELETE ",
+      "DROP ",
+      "ALTER ",
+      "CREATE "
+    ]
+  },
+  "cases": [
+    {
+      "id": "unsupported-environment-alias",
+      "facts": {
+        "environment": "prod",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G1",
+        "reason": "unsupported-environment"
+      }
+    },
+    {
+      "id": "unsupported-environment-empty",
+      "facts": {
+        "environment": "",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G1",
+        "reason": "unsupported-environment"
+      }
+    },
+    {
+      "id": "non-github-pr-url",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://gitlab.com/acme/widget/-/merge_requests/12",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "pull-url-without-number",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "staging-bound",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[\"app-a\",1,\"acme\",\"widget\",12,\"6f1c2b0e\",\"pull_request\",\"opened\"]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[\"app-a\",1,\"acme\",\"widget\",12,\"6f1c2b0e\",\"pull_request\",\"opened\"]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[\"1\",\"acme\",\"widget\",12,\"6f1c2b0e\",null,null,null,null,\"app-a\",\"target-a\",\"opened\",\"pull_request\"]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true
+      }
+    },
+    {
+      "id": "production-bound-with-url-suffix",
+      "facts": {
+        "environment": "production",
+        "pr_url": "https://github.com/acme/widget/pull/12/checks?diff=split",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": null,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "failed"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-a]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": null,
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true
+      }
+    },
+    {
+      "id": "newest-run-selected-among-generations",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          },
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:2",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "attempt_key": "[key-a]",
+            "generation": 2,
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:2",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "failed"
+          },
+          {
+            "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 2,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-1]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "delivery_key": "[dk-2]",
+            "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551230000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+        "selected_check_bound": true
+      }
+    },
+    {
+      "id": "same-generation-different-attempt-keys",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:2",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          },
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:2",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-pull-request]",
+            "generation": 2,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:2",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "attempt_key": "[key-check-run]",
+            "generation": 2,
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:2",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-pull-request]",
+            "attempt_generation": 2,
+            "state": "persisted"
+          },
+          {
+            "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "attempt_key": "[key-check-run]",
+            "attempt_generation": 2,
+            "state": "failed"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-pr]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "delivery_key": "[dk-cr]",
+            "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551220000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+        "selected_check_bound": true
+      }
+    },
+    {
+      "id": "superseded-head-is-foreign",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z",
+        "pr_updated_at": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "foreign": 1
+      }
+    },
+    {
+      "id": "stored-check-run-id-contradicts-selected-run",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 7001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G5",
+        "reason": "check-run-id-mismatch"
+      }
+    },
+    {
+      "id": "selected-run-unresolved-in-this-d1",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:3",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z",
+        "pr_updated_at": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "unresolved": 1
+      }
+    },
+    {
+      "id": "two-launches-share-the-pair",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "launched"
+          },
+          {
+            "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "abandoned"
+          }
+        ],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G6",
+        "reason": "multiple-launches"
+      }
+    },
+    {
+      "id": "no-launch-one-head-handoff",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "in_progress",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-head]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "owed",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "admission-only",
+        "gate": null,
+        "reason": "admission-only",
+        "admission_delivery_key": "[dk-head]",
+        "selected_check_bound": false
+      }
+    },
+    {
+      "id": "no-check-one-head-handoff",
+      "facts": {
+        "environment": "production",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-head]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "pr_updated_at": "2026-12-06T12:00:00Z",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "admission-only",
+        "gate": null,
+        "reason": "admission-only",
+        "admission_delivery_key": "[dk-head]",
+        "selected_check_bound": false,
+        "anchor": "pr"
+      }
+    },
+    {
+      "id": "foreign-external-id-is-not-a-candidate",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 7001,
+            "name": "mstar-inspector review",
+            "external_id": "other-tool:v1:abc",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-head]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z",
+        "pr_updated_at": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "admission-only",
+        "gate": null,
+        "reason": "admission-only",
+        "admission_delivery_key": "[dk-head]",
+        "selected_check_bound": false,
+        "unparsable": 1,
+        "anchor": "pr"
+      }
+    },
+    {
+      "id": "no-admission-for-head",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-other]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "delivery_key": "[dk-null]",
+            "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "payload_head_sha": null,
+            "state": "owed",
+            "created_ms": 1796551240000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "pr_updated_at": "2026-12-06T12:00:00Z",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "unattributable": 1,
+        "anchor": "pr"
+      }
+    },
+    {
+      "id": "two-head-handoffs-are-ambiguous",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-opened]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "delivery_key": "[dk-comment]",
+            "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551230000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "pr_updated_at": "2026-12-06T12:00:00Z",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "ambiguous-handoffs",
+        "anchor": "pr"
+      }
+    },
+    {
+      "id": "bound-attempt-handoff-for-another-head",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-other]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "handoff-head-mismatch"
+      }
+    },
+    {
+      "id": "check-row-id-mismatch",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G5",
+        "reason": "check-id-mismatch"
+      }
+    },
+    {
+      "id": "check-row-generation-mismatch",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:2",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:2",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G5",
+        "reason": "generation-mismatch"
+      }
+    },
+    {
+      "id": "check-row-scope-mismatch-is-foreign",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "gadget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z",
+        "pr_updated_at": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "foreign": 1
+      }
+    },
+    {
+      "id": "two-attempt-keys-one-handoff-stays-admission-only",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          },
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:1",
+            "status": "in_progress",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-pull-request]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "attempt_key": "[key-check-run]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-pr]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "admission-only",
+        "gate": null,
+        "reason": "admission-only",
+        "selected_check_bound": false,
+        "attempt_id": null,
+        "admission_delivery_key": "[dk-pr]"
+      }
+    },
+    {
+      "id": "url-unsupported-suffix",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12/not-a-pr-view",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "url-trailing-slash",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12/",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "url-lookalike-host",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com.evil.example/acme/widget/pull/12",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "url-encoded-separator",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme%2Fevil/widget/pull/12",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "url-zero-number",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/0",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "foreign-newer-run-does-not-hide-eligible",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          },
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-pr-12]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-pr-12]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-pr-12]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true,
+        "eligible": 1,
+        "foreign": 1
+      }
+    },
+    {
+      "id": "unresolved-run-ignored",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          },
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:4",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-a]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true,
+        "eligible": 1,
+        "unresolved": 1
+      }
+    },
+    {
+      "id": "only-foreign-runs-are-admission-only",
+      "facts": {
+        "environment": "production",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-pr-12]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z",
+        "pr_updated_at": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "admission-only",
+        "gate": null,
+        "reason": "admission-only",
+        "admission_delivery_key": "[dk-pr-12]",
+        "eligible": 0,
+        "foreign": 1,
+        "selected_check_bound": false,
+        "anchor": "pr"
+      }
+    },
+    {
+      "id": "page-partial-without-eligible",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "total": 45,
+        "check_runs": [
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G4",
+        "reason": "page-partial",
+        "foreign": 1,
+        "page_partial": true
+      }
+    },
+    {
+      "id": "url-dot-segment",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/../widget/pull/12",
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "matching-cap-without-eligible",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "total": 25,
+        "matching": 25,
+        "check_runs": [
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G4",
+        "reason": "page-partial",
+        "foreign": 1,
+        "page_partial": true
+      }
+    },
+    {
+      "id": "eligible-on-partial-page",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "total": 25,
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-a]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true,
+        "page_partial": true,
+        "eligible": 1
+      }
+    },
+    {
+      "id": "equal-total-returned-over-cap",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "total": 25,
+        "returned": 25,
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-a]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true,
+        "page_partial": true
+      }
+    },
+    {
+      "id": "eligible-beyond-the-cap",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "total": 21,
+        "returned": 21,
+        "check_runs": [
+          {
+            "id": 1,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 2,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 3,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 4,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 5,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 6,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 7,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 8,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 9,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 10,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 11,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 12,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 13,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 14,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 15,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 16,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 17,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 18,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 19,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 20,
+            "name": "ci/build",
+            "external_id": "other:run",
+            "status": "completed",
+            "started_at": "2026-12-06T09:00:00Z"
+          },
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G4",
+        "reason": "page-partial",
+        "page_partial": true
+      }
+    },
+    {
+      "id": "no-incident-anchor",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-head]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-incident-anchor"
+      }
+    },
+    {
+      "id": "handoff-outside-window",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-old]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796464799999,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z",
+        "pr_updated_at": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "anchor": "pr"
+      }
+    },
+    {
+      "id": "invalid-pr-anchor",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "pr_updated_at": "not-a-date",
+        "check_runs": [],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-head]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "now": "2026-12-06T12:00:00Z"
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-incident-anchor"
+      }
+    },
+    {
+      "id": "sibling-check-not-used-as-anchor",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "pr_updated_at": "2026-12-06T12:00:00Z",
+        "now": "2026-12-06T12:00:00Z",
+        "check_runs": [
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-11-01T00:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-sibling-era]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1794700800000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "anchor": "pr",
+        "foreign": 1
+      }
+    },
+    {
+      "id": "selected-check-beats-invalid-pr",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "pr_updated_at": "not-a-date",
+        "now": "2026-12-06T12:00:00Z",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-a]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "owed",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "admission-only",
+        "gate": null,
+        "reason": "admission-only",
+        "anchor": "check",
+        "admission_delivery_key": "[dk-a]",
+        "selected_check_bound": false
+      }
+    },
+    {
+      "id": "handoff-at-window-end",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "now": "2026-12-06T11:00:00Z",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-end]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796554800000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "anchor": "check"
+      }
+    },
+    {
+      "id": "missing-now",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "pr_updated_at": "2026-12-06T12:00:00Z",
+        "now": null,
+        "check_runs": [],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-head]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-incident-anchor"
+      }
+    },
+    {
+      "id": "eligible-check-empty-start-pr-fallback",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "pr_updated_at": "2026-12-06T12:00:00Z",
+        "now": "2026-12-06T12:30:00Z",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "",
+            "completed_at": "2026-12-06T11:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-a]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "owed",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "admission-only",
+        "gate": null,
+        "reason": "admission-only",
+        "anchor": "pr",
+        "admission_delivery_key": "[dk-a]",
+        "selected_check_bound": false
+      }
+    },
+    {
+      "id": "eligible-check-empty-start-outside-pr-window",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "pr_updated_at": "2026-12-06T12:00:00Z",
+        "now": "2026-12-06T12:30:00Z",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "",
+            "completed_at": "2026-12-06T11:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-old]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1794700800000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "anchor": "pr"
+      }
+    },
+    {
+      "id": "same-head-handoff-for-another-pr",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "pr_updated_at": "2026-12-06T12:00:00Z",
+        "now": "2026-12-06T12:30:00Z",
+        "check_runs": [],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-sibling]",
+            "attempt_id": "3b7de2af-5c22-4b46-8f10-2a91d4c7e005",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1796551200000,
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "anchor": "pr"
+      }
+    }
+  ]
+}

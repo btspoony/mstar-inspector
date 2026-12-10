@@ -4,7 +4,7 @@ Morning Star harness subtree rules. Root `AGENTS.md` keeps repo-level long-term 
 
 ## Paths
 
-Directory layout is declared in root `.mstarc` (`[config]`) — single source of truth; do not duplicate it here. Tracked results are `AGENTS.md`, `.agents/knowledge/**`, `.agents/adr/**`, `docs/specs/**`; everything else under `.mstar/` is gitignored process data. `workflows/` and `projects/` are created by engine writers on demand — never pre-create.
+Directory layout is declared in root `.mstarc` (`[config]`) — single source of truth; do not duplicate it here. Tracked results are `AGENTS.md`, `.agents/knowledge/**`, `.agents/adr/**`, `.agents/skills/**`, `docs/specs/**`; everything else under `.mstar/` is gitignored process data. `workflows/` and `projects/` are created by engine writers on demand — never pre-create.
 
 `{KNOWLEDGE_DIR}` holds captured engineering experience and reusable patterns. Before implement, review or planning work, read the entries whose area matches the task; the catalog (`mstar catalog list --kind document`) is the registry, not the README prose.
 
