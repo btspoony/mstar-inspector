@@ -459,7 +459,7 @@
       }
     },
     {
-      "id": "selected-run-names-no-check-row",
+      "id": "selected-run-unresolved-in-this-d1",
       "facts": {
         "environment": "staging",
         "pr_url": "https://github.com/acme/widget/pull/12",
@@ -479,8 +479,9 @@
       },
       "expect": {
         "outcome": "stop",
-        "gate": "G5",
-        "reason": "check-row-absent"
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "unresolved": 1
       }
     },
     {
@@ -639,7 +640,8 @@
         "gate": null,
         "reason": "admission-only",
         "admission_delivery_key": "[dk-head]",
-        "selected_check_bound": false
+        "selected_check_bound": false,
+        "unparsable": 1
       }
     },
     {
@@ -834,7 +836,7 @@
       }
     },
     {
-      "id": "check-row-scope-mismatch",
+      "id": "check-row-scope-mismatch-is-foreign",
       "facts": {
         "environment": "staging",
         "pr_url": "https://github.com/acme/widget/pull/12",
@@ -866,8 +868,9 @@
       },
       "expect": {
         "outcome": "stop",
-        "gate": "G5",
-        "reason": "scope-mismatch"
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "foreign": 1
       }
     },
     {
@@ -934,6 +937,291 @@
         "selected_check_bound": false,
         "attempt_id": null,
         "admission_delivery_key": "[dk-pr]"
+      }
+    },
+    {
+      "id": "url-unsupported-suffix",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12/not-a-pr-view"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "url-trailing-slash",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12/"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "url-lookalike-host",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com.evil.example/acme/widget/pull/12"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "url-encoded-separator",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme%2Fevil/widget/pull/12"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "url-zero-number",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/0"
+      },
+      "expect": {
+        "outcome": "reject",
+        "gate": "G2",
+        "reason": "unparsable-pr-url"
+      }
+    },
+    {
+      "id": "foreign-newer-run-does-not-hide-eligible",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          },
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-pr-12]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          },
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-pr-12]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-pr-12]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1765000000000
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true,
+        "eligible": 1,
+        "foreign": 1
+      }
+    },
+    {
+      "id": "unresolved-run-ignored",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          },
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:3b7de2af-5c22-4b46-8f10-2a91d4c7e005:4",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-a]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1765000000000
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true,
+        "eligible": 1,
+        "unresolved": 1
+      }
+    },
+    {
+      "id": "only-foreign-runs-are-admission-only",
+      "facts": {
+        "environment": "production",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-pr-12]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1765000000000
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "admission-only",
+        "gate": null,
+        "reason": "admission-only",
+        "admission_delivery_key": "[dk-pr-12]",
+        "eligible": 0,
+        "foreign": 1,
+        "selected_check_bound": false
+      }
+    },
+    {
+      "id": "page-partial-without-eligible",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "total": 45,
+        "check_runs": [
+          {
+            "id": 9002,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:05:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01",
+            "attempt_key": "[key-pr-13]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01:1",
+            "check_run_id": 9002,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 13
+          }
+        ],
+        "launches": [],
+        "handoffs": []
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G4",
+        "reason": "page-partial",
+        "foreign": 1
       }
     }
   ]

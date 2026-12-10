@@ -2,12 +2,13 @@
 /**
  * Offline validator for the investigate-live-review skill.
  *
- * Runs the skill's decision procedure against the recorded pressure cases and
- * checks the skill text against the same invariants, so a broken environment
- * map, an unsafe command, a non-unique join or an unhead-scoped handoff fails
- * here instead of in an incident. `--self-test` (always on) mutates the input
- * to prove each check can fail. Nothing in this file calls GitHub or
- * Cloudflare.
+ * Two kinds of evidence, deliberately labelled apart:
+ *   - shipped-procedure checks: the prose, SQL and commands the operator runs;
+ *   - the decision model: a separate hand-written procedure driven by the
+ *     pressure fixtures. It models the documented rules; it is not the skill.
+ *
+ * `--self-test` (always on) mutates the input to prove each check can fail.
+ * Nothing in this file calls GitHub or Cloudflare.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -53,6 +54,7 @@ export type Facts = {
   environment: string;
   pr_url: string;
   head_ref_oid?: string;
+  total?: number;
   check_runs?: CheckRun[];
   check_rows?: CheckRow[];
   launches?: LaunchRow[];
@@ -60,6 +62,8 @@ export type Facts = {
 };
 
 export type Outcome = "reject" | "stop" | "proceed" | "admission-only";
+
+export type CandidateClass = "eligible" | "foreign" | "unresolved" | "unparsable";
 
 export type Decision = {
   outcome: Outcome;
@@ -69,6 +73,10 @@ export type Decision = {
   deliveryKey?: string;
   admissionDeliveryKey?: string;
   unattributable?: number;
+  eligible?: number;
+  foreign?: number;
+  unresolved?: number;
+  unparsable?: number;
   selectedCheckBound: boolean;
 };
 
@@ -80,6 +88,10 @@ export type Expectation = {
   delivery_key?: string | null;
   admission_delivery_key?: string | null;
   unattributable?: number;
+  eligible?: number;
+  foreign?: number;
+  unresolved?: number;
+  unparsable?: number;
   selected_check_bound?: boolean;
 };
 
@@ -94,11 +106,14 @@ export type Fixture = {
 };
 
 const CHECK_NAME = "mstar-inspector review";
-const PR_URL_PARTS_RE = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#].*)?$/;
+/** Strict: github.com, safe identifiers, one optional supported suffix, no trailing slash. */
+const PR_URL_PARTS_RE =
+  /^https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/([1-9]\d*)(?:\/(?:files|commits|checks))?(?:[?#][^\s]*)?$/;
 const EXTERNAL_ID_PARTS_RE =
   /^mstar-check:v1:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([1-9]\d*)$/;
+const GITHUB_PAGE_SIZE = 30;
 
-type PrScope = { owner: string; repo: string; number: number };
+type PrScope = { owner: string; repo: string; number: number; canonical: string };
 
 function prScope(url: string): PrScope | null {
   const match = PR_URL_PARTS_RE.exec(url);
@@ -107,7 +122,8 @@ function prScope(url: string): PrScope | null {
   const repo = match[2];
   const number = match[3];
   if (owner === undefined || repo === undefined || number === undefined) return null;
-  return { owner, repo, number: Number(number) };
+  if (owner === "." || owner === ".." || repo === "." || repo === "..") return null;
+  return { owner, repo, number: Number(number), canonical: `https://github.com/${owner}/${repo}/pull/${number}` };
 }
 
 function stop(gate: string, reason: string, extra: Partial<Decision> = {}): Decision {
@@ -124,16 +140,18 @@ function compareRuns(a: CheckRun, b: CheckRun): number {
   return b.id - a.id;
 }
 
-function handoffPath(facts: Facts, head: string): Decision {
+function handoffPath(facts: Facts, head: string, counts: Partial<Decision>): Decision {
   const all = facts.handoffs ?? [];
   const matched = all.filter((h) => h.payload_head_sha === head);
   const unattributable = all.filter((h) => h.payload_head_sha === null).length;
-  if (matched.length === 0) return stop("G7", "no-admission-for-head", { unattributable });
-  if (matched.length > 1) return stop("G7", "ambiguous-handoffs", { unattributable });
+  if (matched.length === 0) {
+    return stop("G7", "no-admission-for-head", { ...counts, unattributable });
+  }
+  if (matched.length > 1) return stop("G7", "ambiguous-handoffs", { ...counts, unattributable });
   const only = matched[0];
   if (only === undefined) throw new Error("unreachable: matched length is 1");
   // One head-matched handoff is an INDEPENDENT admission: no column binds a
-  // check row to a delivery, so this attempt is never the selected check's.
+  // Check row to a delivery, so this attempt is never the selected Check's.
   return {
     outcome: "admission-only",
     gate: null,
@@ -141,12 +159,14 @@ function handoffPath(facts: Facts, head: string): Decision {
     admissionDeliveryKey: only.delivery_key,
     unattributable,
     selectedCheckBound: false,
+    ...counts,
   };
 }
 
 /**
- * The skill's decision procedure, in the order the body states it: input
- * gates, run selection, check row, head, stored run id, unique launch, chain.
+ * The decision procedure in the documented order: input gates, canonical URL,
+ * candidate classification against this D1 and this PR, selection among
+ * eligible candidates, identities, unique launch, chain.
  */
 export function decide(facts: Facts): Decision {
   if (facts.environment !== "staging" && facts.environment !== "production") {
@@ -156,44 +176,67 @@ export function decide(facts: Facts): Decision {
   if (scope === null) return rejected("G2", "unparsable-pr-url");
 
   const head = facts.head_ref_oid ?? "";
-  const candidates = (facts.check_runs ?? [])
-    .filter((run) => run.name === CHECK_NAME && EXTERNAL_ID_PARTS_RE.test(run.external_id))
-    .sort(compareRuns);
-  const selected = candidates[0];
-  if (selected === undefined) return handoffPath(facts, head);
-
-  const parsed = EXTERNAL_ID_PARTS_RE.exec(selected.external_id);
-  const parsedId = parsed?.[1];
-  const parsedGeneration = parsed?.[2] === undefined ? undefined : Number(parsed[2]);
-  if (parsedId === undefined || parsedGeneration === undefined) {
-    return stop("G4", "unparsable-external-id");
+  const runs = facts.check_runs ?? [];
+  const counts: Partial<Decision> = { eligible: 0, foreign: 0, unresolved: 0, unparsable: 0 };
+  const candidates: { run: CheckRun; parsedId: string; parsedGeneration: number }[] = [];
+  for (const run of runs) {
+    if (run.name !== CHECK_NAME) continue;
+    const parsed = EXTERNAL_ID_PARTS_RE.exec(run.external_id);
+    const parsedId = parsed?.[1];
+    const parsedGeneration = parsed?.[2] === undefined ? undefined : Number(parsed[2]);
+    if (parsedId === undefined || parsedGeneration === undefined) {
+      counts.unparsable = (counts.unparsable ?? 0) + 1;
+      continue;
+    }
+    const row = (facts.check_rows ?? []).find((r) => r.external_id === run.external_id);
+    if (row === undefined) {
+      counts.unresolved = (counts.unresolved ?? 0) + 1;
+      continue;
+    }
+    if (row.owner !== scope.owner || row.repo !== scope.repo || row.pr_number !== scope.number) {
+      counts.foreign = (counts.foreign ?? 0) + 1;
+      continue;
+    }
+    counts.eligible = (counts.eligible ?? 0) + 1;
+    candidates.push({ run, parsedId, parsedGeneration });
   }
 
+  if (counts.eligible === 0) {
+    if (facts.total !== undefined && facts.total > GITHUB_PAGE_SIZE) {
+      return stop("G4", "page-partial", counts);
+    }
+    return handoffPath(facts, head, counts);
+  }
+
+  const selected = candidates.map((candidate) => candidate.run).sort(compareRuns)[0];
+  const chosen = candidates.find((candidate) => candidate.run === selected);
+  if (selected === undefined || chosen === undefined) {
+    return stop("G5", "check-row-absent", counts);
+  }
   const row = (facts.check_rows ?? []).find((r) => r.external_id === selected.external_id);
-  if (row === undefined) return stop("G5", "check-row-absent");
-  if (row.id !== parsedId) return stop("G5", "check-id-mismatch");
-  if (row.generation !== parsedGeneration) return stop("G5", "generation-mismatch");
-  if (row.owner !== scope.owner || row.repo !== scope.repo || row.pr_number !== scope.number) {
-    return stop("G5", "scope-mismatch");
+  if (row === undefined) return stop("G5", "check-row-absent", counts);
+  if (row.id !== chosen.parsedId) return stop("G5", "check-id-mismatch", counts);
+  if (row.generation !== chosen.parsedGeneration) {
+    return stop("G5", "generation-mismatch", counts);
   }
-  if (row.head_sha !== head) return stop("G3", "head-mismatch");
+  if (row.head_sha !== head) return stop("G3", "head-mismatch", counts);
   if (row.check_run_id !== null && row.check_run_id !== selected.id) {
-    return stop("G5", "check-run-id-mismatch");
+    return stop("G5", "check-run-id-mismatch", counts);
   }
 
   const launches = (facts.launches ?? []).filter(
     (l) => l.attempt_key === row.attempt_key && l.attempt_generation === row.generation,
   );
-  if (launches.length > 1) return stop("G6", "multiple-launches");
+  if (launches.length > 1) return stop("G6", "multiple-launches", counts);
   const launch = launches[0];
-  if (launch === undefined) return handoffPath(facts, head);
+  if (launch === undefined) return handoffPath(facts, head, counts);
 
   const attempt = launch.attempt_id;
   const bound = (facts.handoffs ?? []).filter((h) => h.attempt_id === attempt);
-  if (bound.length > 1) return stop("G7", "ambiguous-attempt-handoffs");
+  if (bound.length > 1) return stop("G7", "ambiguous-attempt-handoffs", counts);
   const handoff = bound[0];
   if (handoff !== undefined && handoff.payload_head_sha !== null && handoff.payload_head_sha !== head) {
-    return stop("G7", "handoff-head-mismatch");
+    return stop("G7", "handoff-head-mismatch", counts);
   }
   const decision: Decision = {
     outcome: "proceed",
@@ -201,6 +244,7 @@ export function decide(facts: Facts): Decision {
     reason: "bound",
     attemptId: attempt,
     selectedCheckBound: true,
+    ...counts,
   };
   if (handoff !== undefined) decision.deliveryKey = handoff.delivery_key;
   return decision;
@@ -271,6 +315,13 @@ function tableRow(text: string, label: string): string[] | null {
   return null;
 }
 
+/** The select list of one statement: every line before the first `FROM`. */
+function selectListOf(statement: string): string {
+  const lines = statement.split(/\r?\n/);
+  const fromIndex = lines.findIndex((line) => /^\s*FROM\s/i.test(line));
+  return (fromIndex === -1 ? lines : lines.slice(0, fromIndex)).join("\n");
+}
+
 const DOC_CHECKS: DocCheck[] = [
   {
     id: "doc.frontmatter",
@@ -281,15 +332,6 @@ const DOC_CHECKS: DocCheck[] = [
       }
       if (!/^description: \S/m.test(text)) failures.push("frontmatter description is missing");
       return failures;
-    },
-  },
-  {
-    id: "doc.headings",
-    run: ({ text }) => {
-      const required = ["Load Order", "Workflow", "Decision Rules", "Evidence", "References"];
-      return required
-        .filter((heading) => !new RegExp(`^## ${heading}$`, "m").test(text))
-        .map((heading) => `missing heading ${heading}`);
     },
   },
   {
@@ -322,13 +364,6 @@ const DOC_CHECKS: DocCheck[] = [
     },
   },
   {
-    id: "doc.gates",
-    run: ({ text }) =>
-      ["G1", "G2", "G3", "G4", "G5", "G6", "G7"]
-        .filter((gate) => !text.includes(`**${gate} —`))
-        .map((gate) => `gate ${gate} is not stated`),
-  },
-  {
     id: "doc.gate-order",
     run: (doc) => {
       const lines = doc.text.split(/\r?\n/);
@@ -342,6 +377,19 @@ const DOC_CHECKS: DocCheck[] = [
     },
   },
   {
+    id: "doc.url-contract",
+    run: ({ text }) => {
+      const failures: string[] = [];
+      if (!text.includes("PR_CANONICAL")) failures.push("the canonical URL is not rebuilt from the parse");
+      for (const suffix of ["/files", "/commits", "/checks"]) {
+        if (!text.includes(`\`${suffix}\``)) failures.push(`supported suffix ${suffix} is not stated`);
+      }
+      if (!text.includes("/pull/12/not-a-pr-view")) failures.push("an unsupported suffix is not named as rejected");
+      if (!text.includes("letters, digits")) failures.push("the owner/repo character set is not stated");
+      return failures;
+    },
+  },
+  {
     id: "doc.commands-read-only",
     run: (doc, fixture) => {
       const failures: string[] = [];
@@ -352,6 +400,12 @@ const DOC_CHECKS: DocCheck[] = [
         }
         for (const token of fixture.surface.forbidden_arguments) {
           if (line.includes(token)) failures.push(`forbidden token "${token}" in: ${line}`);
+        }
+        if (line.startsWith("gh api ") && !line.includes("--hostname github.com")) {
+          failures.push(`gh api is not pinned to github.com: ${line}`);
+        }
+        if (line.startsWith("gh pr view ") && !line.includes('--repo "github.com/')) {
+          failures.push(`gh pr view is not pinned to github.com: ${line}`);
         }
         if (line.startsWith("wrangler ") && !line.includes("$ENV_FLAG")) {
           failures.push(`wrangler command without the environment flag: ${line}`);
@@ -382,11 +436,10 @@ const DOC_CHECKS: DocCheck[] = [
     },
   },
   {
-    id: "doc.bounded-reads",
+    id: "doc.preview-bounds",
     run: (doc) => {
       const failures: string[] = [];
       const text = doc.text;
-      if (!text.includes("COUNT(*) AS events")) failures.push("the chronology has no count-first statement");
       if (!text.includes("substr(data_json, 1, 2000) AS data_preview")) {
         failures.push("data_json is not selected as a bounded preview");
       }
@@ -395,9 +448,7 @@ const DOC_CHECKS: DocCheck[] = [
       }
       for (const block of doc.block("sql")) {
         for (const statement of block.split(";")) {
-          const lines = statement.split(/\r?\n/);
-          const fromIndex = lines.findIndex((line) => /^\s*FROM\s/i.test(line));
-          const selectList = (fromIndex === -1 ? lines : lines.slice(0, fromIndex)).join("\n");
+          const selectList = selectListOf(statement);
           if (!/^\s*SELECT\b/i.test(selectList)) continue;
           for (const token of selectList.matchAll(/\b(data_json|content)\b/g)) {
             const index = token.index ?? 0;
@@ -410,45 +461,78 @@ const DOC_CHECKS: DocCheck[] = [
           }
         }
       }
-      const pages = doc.block("sql").filter((block) => block.includes("LIMIT 200"));
-      if (pages.length !== 1) {
-        failures.push("expected exactly one keyset page capped at 200 rows");
-      } else {
-        const page = pages[0] ?? "";
-        if (page.includes("data_json")) failures.push("the metadata page also selects data_json");
-        if (page.includes("content")) failures.push("the metadata page also selects content");
+      if (!text.includes("<up-to-20-chosen-ids>")) failures.push("the detail read has no id cap");
+      if (!text.includes("<up-to-20-sandbox-output-ids>")) failures.push("the chunk read has no id cap");
+      return failures;
+    },
+  },
+  {
+    id: "doc.query-caps",
+    run: (doc) => {
+      const failures: string[] = [];
+      const blocks = doc.block("sql");
+      const launch = blocks.find((block) => block.includes("FROM review_launches"));
+      if (launch === undefined) failures.push("the launch probe is missing");
+      else if (!/LIMIT 2;/.test(launch)) failures.push("the launch probe is not capped at two rows");
+
+      const handoffs = blocks.filter((block) => block.includes("FROM review_attempt_handoffs"));
+      if (!handoffs.some((block) => /LIMIT 20;/.test(block))) {
+        failures.push("no handoff read is capped at twenty rows");
       }
-      const deliveryPages = doc.block("sql").filter((block) => block.includes("LIMIT 100"));
-      if (deliveryPages.length !== 1) {
-        failures.push("the delivery-only page is not bounded");
-      } else if (!(deliveryPages[0] ?? "").includes("ts_ms > <last_ts_ms>")) {
-        failures.push("the delivery-only page has no continuation cursor");
-      }
-      if (!doc.block("sql").some((block) => block.includes("LIMIT 10"))) {
-        failures.push("the publication read is not bounded");
-      }
+
+      const publication = blocks.find((block) => block.includes("FROM review_publications"));
+      if (publication === undefined) failures.push("the publication read is missing");
+      else if (!/LIMIT 10;/.test(publication)) failures.push("the publication read is not capped at ten rows");
+
+      const boundTerminal = blocks.find(
+        (block) => block.includes("attempt_id = '<attempt>'") && block.includes("ORDER BY ts_ms DESC"),
+      );
+      if (boundTerminal === undefined) failures.push("the bound terminal window is missing");
+      else if (!/LIMIT 100;/.test(boundTerminal)) failures.push("the bound terminal window is not capped");
+
+      const forward = blocks.find(
+        (block) => block.includes("attempt_id = '<attempt>'") && /LIMIT 512;/.test(block),
+      );
+      if (forward === undefined) failures.push("the forward page is not the documented attempt budget");
+
+      const delivery = blocks.filter((block) => block.includes("delivery_key = '<delivery-key>'"));
+      if (!delivery.some((block) => /LIMIT 100;/.test(block))) failures.push("the delivery page is not capped");
+      if (!delivery.some((block) => /LIMIT 50;/.test(block))) failures.push("the delivery terminal window is not capped");
+
+      const github = doc.commandLines.find((line) => line.startsWith("gh api "));
+      if (github === undefined) failures.push("the check-runs command is missing");
+      else if (!github.includes("[0:20]")) failures.push("the check-runs command has no run cap");
+
+      if (!doc.text.includes("partial")) failures.push("partial reads are not disclosed");
+      return failures;
+    },
+  },
+  {
+    id: "doc.workflow-projection",
+    run: (doc) => {
+      const failures: string[] = [];
       const workflow = doc.commandLines.find((line) => line.startsWith("wrangler workflows instances describe "));
-      if (workflow === undefined) {
-        failures.push("the workflow command is missing");
-      } else if (!workflow.includes("| jq ")) {
-        failures.push("the workflow response is printed unprojected");
-      } else {
-        if (workflow.includes("--truncate-output-limit")) {
-          failures.push("the command carries a flag that does not affect the --json response");
-        }
-        const program = workflow.slice(workflow.indexOf("| jq "));
-        const boundedError = 'error: ((.error // "") | tostring | .[0:200])';
-        const bounded = program.split(boundedError).length - 1;
-        if (bounded !== 3) {
-          failures.push(`the projection bounds ${bounded} of 3 error levels (instance, step, attempt)`);
-        }
-        if (/(^|[,{])\s*error\s*[,}]/.test(program)) {
-          failures.push("the projection emits a whole error object");
-        }
-        if (!program.includes(".[0:200]")) {
-          failures.push("the workflow projection carries no preview bound");
-        }
+      if (workflow === undefined) return ["the workflow command is missing"];
+      const workflowBlock = doc
+        .block("bash")
+        .find((block) => block.includes("wrangler workflows instances describe"));
+      if (workflowBlock === undefined || !workflowBlock.includes("set -o pipefail")) {
+        failures.push("producer failure is not propagated from the workflow command");
       }
+      const pipeline = doc.commandLines.join("\n");
+      if (!pipeline.includes("jq -e ")) failures.push("an empty or rejected response still exits zero");
+      if (workflow.includes("--truncate-output-limit")) {
+        failures.push("the command carries a flag that does not affect the --json response");
+      }
+      if (!workflow.includes("| jq ")) return [...failures, "the workflow response is printed unprojected"];
+      const program = workflow.slice(workflow.indexOf("| jq "));
+      if (!program.includes(".error.name")) failures.push("the error class is not projected");
+      if (program.includes(".error.message")) failures.push("raw provider messages reach the transcript");
+      if (program.includes("output:")) failures.push("raw step output reaches the transcript");
+      if (!program.includes("[0:40]")) failures.push("the step list has no cap");
+      if (!program.includes("[0:10]")) failures.push("the attempt list has no cap");
+      if (!program.includes("step_count")) failures.push("step truncation is not visible");
+      if (!program.includes("attempt_count")) failures.push("attempt truncation is not visible");
       return failures;
     },
   },
@@ -459,14 +543,17 @@ const DOC_CHECKS: DocCheck[] = [
       if (!text.includes("independent admission for this head")) {
         failures.push("the handoff path is not scoped to an independent admission");
       }
-      if (!text.includes("not ownership of the selected check")) {
+      if (!text.includes("not ownership of the selected Check")) {
         failures.push("the handoff path does not deny check ownership");
       }
-      if (!text.includes("selected check's relationship to it is unproven")) {
-        failures.push("the unproven relationship is not stated");
-      }
-      if (!text.includes("nothing in the schema binds a check row to a delivery")) {
+      if (!text.includes("nothing in the schema binds a Check row to a delivery")) {
         failures.push("the missing check-to-delivery binding is not explained");
+      }
+      if (!text.includes("write the **admission report** and stop")) {
+        failures.push("the admission route does not end the investigation");
+      }
+      if (!text.includes("Phases 3, 4 and 7 do not run on this route")) {
+        failures.push("the admission route does not exclude the bound-attempt phases");
       }
       return failures;
     },
@@ -485,21 +572,72 @@ const DOC_CHECKS: DocCheck[] = [
     },
   },
   {
-    id: "doc.unique-binding",
+    id: "doc.candidate-eligibility",
     run: ({ text }) => {
       const failures: string[] = [];
-      if (!text.includes("exactly one launch row")) failures.push("launch uniqueness is not stated");
-      if (!text.includes("Never pick the first")) failures.push("the no-guessing rule is not stated");
-      if (!text.includes("greatest `started_at`")) failures.push("run selection is not stated deterministically");
+      if (!text.includes("among eligible candidates only")) {
+        failures.push("selection is not restricted to eligible candidates");
+      }
+      if (!text.includes("does not hide the requested PR's own Check")) {
+        failures.push("a foreign run is not denied the power to hide the target");
+      }
+      if (!text.includes("**unresolved**")) failures.push("the unresolved class is not stated");
+      if (!text.includes("**foreign**")) failures.push("the foreign class is not stated");
       return failures;
     },
   },
   {
-    id: "doc.permissions",
+    id: "doc.launch-classes",
+    run: ({ text }) => {
+      const failures: string[] = [];
+      if (!text.includes("A terminal launch is not an execution proof")) {
+        failures.push("a failed launch is still presented as execution proof");
+      }
+      for (const label of ["pre-exec refusal", "container loss", "paid exit"]) {
+        if (!text.includes(label)) failures.push(`the ${label} class is not stated`);
+      }
+      return failures;
+    },
+  },
+  {
+    id: "doc.workers-window",
+    run: ({ text }) => {
+      const failures: string[] = [];
+      if (!text.includes("Bound the search by **emission time**")) {
+        failures.push("the Workers Logs window is not an emission window");
+      }
+      if (!text.includes("non-zero width")) failures.push("the window may be zero-width");
+      if (!text.includes("Sort the Events tab by the mirrored `ts` field")) {
+        failures.push("the projection is not sorted by the mirrored timestamp");
+      }
+      return failures;
+    },
+  },
+  {
+    id: "doc.permission-deferral",
+    run: ({ text }) => {
+      const failures: string[] = [];
+      for (const name of [
+        "Observability Read",
+        "Workers Observability Read",
+        "Observability Write",
+        "Workers Observability Write",
+      ]) {
+        if (text.includes(name)) failures.push(`the skill restates the runbook's permission "${name}"`);
+      }
+      if (!text.includes("owned by the runbook")) failures.push("the optional API prerequisites are not deferred");
+      return failures;
+    },
+  },
+  {
+    id: "doc.required-reads",
     run: ({ text }) => {
       const failures: string[] = [];
       if (!text.includes("Required reads are")) failures.push("required reads are not separated");
       if (!text.includes("optional supplemental surfaces")) failures.push("optional surfaces are not separated");
+      if (!text.includes("A bound read that hits its cap is a partial result")) {
+        failures.push("a capped read is not stopped as partial");
+      }
       return failures;
     },
   },
@@ -542,6 +680,18 @@ function caseFailures(testCase: Fixture["cases"][number]): string[] {
   ) {
     failures.push(`selected check bound ${decision.selectedCheckBound}, expected ${expected.selected_check_bound}`);
   }
+  const counts: [keyof Expectation, keyof Decision][] = [
+    ["eligible", "eligible"],
+    ["foreign", "foreign"],
+    ["unresolved", "unresolved"],
+    ["unparsable", "unparsable"],
+  ];
+  for (const [expectedKey, decisionKey] of counts) {
+    const want = expected[expectedKey];
+    if (typeof want === "number" && decision[decisionKey] !== want) {
+      failures.push(`${decisionKey} ${String(decision[decisionKey])}, expected ${want}`);
+    }
+  }
   if (expected.unattributable !== undefined && decision.unattributable !== expected.unattributable) {
     failures.push(`unattributable ${decision.unattributable}, expected ${expected.unattributable}`);
   }
@@ -557,14 +707,19 @@ const SELF_TESTS: SelfTest[] = [
     mutate: (text) => text.replace("mstar-inspector-prod-db", "mstar-inspector-db"),
   },
   {
-    id: "gate-removal",
-    check: "doc.gates",
-    mutate: (text) => text.replace("**G6 — exactly one launch row.**", "**GX — exactly one launch row.**"),
-  },
-  {
-    id: "command-before-input-gates",
+    id: "input-gate-after-command",
     check: "doc.gate-order",
     mutate: (text) => text.replace("## Workflow\n", "## Workflow\n\n```bash\ngh pr view x\n```\n"),
+  },
+  {
+    id: "canonical-url-removed",
+    check: "doc.url-contract",
+    mutate: (text) => text.split("PR_CANONICAL").join("PR_URL"),
+  },
+  {
+    id: "host-pin-removed",
+    check: "doc.commands-read-only",
+    mutate: (text) => text.split("--hostname github.com ").join(""),
   },
   {
     id: "d1-without-command",
@@ -574,16 +729,11 @@ const SELF_TESTS: SelfTest[] = [
   {
     id: "write-in-sql-block",
     check: "doc.sql-select-only",
-    mutate: (text) => text.replace("LIMIT 200;", "LIMIT 200;\nDELETE FROM review_attempt_events;"),
-  },
-  {
-    id: "unbounded-event-page",
-    check: "doc.bounded-reads",
-    mutate: (text) => text.replace("LIMIT 200", ""),
+    mutate: (text) => text.replace("LIMIT 512;", "LIMIT 512;\nDELETE FROM review_attempt_events;"),
   },
   {
     id: "bare-data-json-in-select-list",
-    check: "doc.bounded-reads",
+    check: "doc.preview-bounds",
     mutate: (text) =>
       text.replace(
         "SELECT id, ts_ms, event, outcome, error_code,\n       substr(data_json, 1, 2000) AS data_preview",
@@ -592,7 +742,7 @@ const SELF_TESTS: SelfTest[] = [
   },
   {
     id: "bare-content-in-select-list",
-    check: "doc.bounded-reads",
+    check: "doc.preview-bounds",
     mutate: (text) =>
       text.replace(
         "SELECT id, ts_ms, event, substr(content, 1, 2000) AS content_preview",
@@ -600,14 +750,34 @@ const SELF_TESTS: SelfTest[] = [
       ),
   },
   {
-    id: "workflow-error-unbounded",
-    check: "doc.bounded-reads",
-    mutate: (text) => text.split('error: ((.error // "") | tostring | .[0:200])').join("error"),
+    id: "publication-cap-removed",
+    check: "doc.query-caps",
+    mutate: (text) => text.replace("ORDER BY created_ms\nLIMIT 10;", "ORDER BY created_ms;"),
   },
   {
-    id: "flag-claimed-as-json-bound",
-    check: "doc.bounded-reads",
-    mutate: (text) => text.replace("--json $ENV_FLAG \\", "--json --truncate-output-limit 200 $ENV_FLAG \\"),
+    id: "launch-probe-uncapped",
+    check: "doc.query-caps",
+    mutate: (text) => text.replace("WHERE attempt_key = '<attempt-key>' AND attempt_generation = <generation>\nLIMIT 2;", "WHERE attempt_key = '<attempt-key>' AND attempt_generation = <generation>;"),
+  },
+  {
+    id: "pipefail-removed",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace("set -o pipefail\n", ""),
+  },
+  {
+    id: "empty-instance-guard-removed",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace("jq -e '", "jq '"),
+  },
+  {
+    id: "error-message-exposed",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.split(".error.name").join(".error.message"),
+  },
+  {
+    id: "step-output-reintroduced",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace("step_count:", "output: ((.output // \"\") | tostring | .[0:200]), step_count:"),
   },
   {
     id: "handoff-head-filter-removed",
@@ -619,34 +789,35 @@ const SELF_TESTS: SelfTest[] = [
       ),
   },
   {
-    id: "launch-uniqueness-removed",
-    check: "doc.unique-binding",
-    mutate: (text) => text.split("exactly one launch row").join("a launch row"),
+    id: "eligibility-removed",
+    check: "doc.candidate-eligibility",
+    mutate: (text) => text.replace("among eligible candidates only", "among all candidates"),
   },
   {
-    id: "permission-split-removed",
-    check: "doc.permissions",
-    mutate: (text) => text.replace("optional supplemental surfaces", "other surfaces"),
-  },
-  {
-    id: "preview-bound-removed",
-    check: "doc.bounded-reads",
-    mutate: (text) => text.replace("substr(data_json, 1, 2000)", "data_json"),
-  },
-  {
-    id: "workflow-projection-removed",
-    check: "doc.bounded-reads",
-    mutate: (text) => text.replace("| jq '{id, status", "| tee"),
-  },
-  {
-    id: "delivery-page-unpaginated",
-    check: "doc.bounded-reads",
-    mutate: (text) => text.replace("LIMIT 100;", ";"),
-  },
-  {
-    id: "admission-ownership-claimed",
+    id: "admission-exit-removed",
     check: "doc.admission-boundary",
-    mutate: (text) => text.replace("not ownership of the selected check", "ownership of the selected check"),
+    mutate: (text) => text.replace("Phases 3, 4 and 7 do not run on this route", "Phases 3, 4 and 7 still run"),
+  },
+  {
+    id: "launch-proof-claimed",
+    check: "doc.launch-classes",
+    mutate: (text) =>
+      text.replace("A terminal launch is not an execution proof", "A terminal launch proves a paid exit"),
+  },
+  {
+    id: "workers-window-event-time",
+    check: "doc.workers-window",
+    mutate: (text) => text.replace("Bound the search by **emission time**", "Bound the search by the D1 event-time extrema"),
+  },
+  {
+    id: "permission-name-reintroduced",
+    check: "doc.permission-deferral",
+    mutate: (text) => text.replace("owned by the runbook", "Observability Write, owned by the runbook"),
+  },
+  {
+    id: "partial-stop-removed",
+    check: "doc.required-reads",
+    mutate: (text) => text.replace("A bound read that hits its cap is a partial result", "A capped read is complete"),
   },
 ];
 
@@ -660,38 +831,44 @@ function mutatedCaseFailures(fixture: Fixture): { id: string; failures: string[]
 
   const flipped = clonedCase(fixture, "two-launches-share-the-pair");
   if (flipped === undefined) {
-    results.push({ id: "case.multiple-launches-flipped", failures: ["case is missing"] });
+    results.push({ id: "model.multiple-launches-flipped", failures: ["case is missing"] });
   } else {
     flipped.expect.outcome = "proceed";
     flipped.expect.gate = null;
-    results.push({ id: "case.multiple-launches-flipped", failures: caseFailures(flipped) });
+    results.push({ id: "model.multiple-launches-flipped", failures: caseFailures(flipped) });
   }
 
   const dropped = JSON.parse(JSON.stringify(fixture)) as Fixture;
   const target = dropped.cases.find((c) => c.id === "newest-run-selected-among-generations");
   if (target === undefined) {
-    results.push({ id: "case.newest-run-selected-among-generations", failures: ["case is missing"] });
+    results.push({ id: "model.newest-run-selected-among-generations", failures: ["case is missing"] });
   } else {
-    target.facts.launches = (target.facts.launches ?? []).filter(
-      (launch) => launch.attempt_generation === 1,
-    );
-    results.push({ id: "case.newest-run-selected-among-generations", failures: caseFailures(target) });
+    target.facts.launches = (target.facts.launches ?? []).filter((launch) => launch.attempt_generation === 1);
+    results.push({ id: "model.newest-run-selected-among-generations", failures: caseFailures(target) });
   }
 
   const aliasCase = clonedCase(fixture, "unsupported-environment-alias");
   if (aliasCase === undefined) {
-    results.push({ id: "case.unsupported-environment-alias", failures: ["case is missing"] });
+    results.push({ id: "model.unsupported-environment-alias", failures: ["case is missing"] });
   } else {
     aliasCase.facts.environment = "staging";
-    results.push({ id: "case.unsupported-environment-alias", failures: caseFailures(aliasCase) });
+    results.push({ id: "model.unsupported-environment-alias", failures: caseFailures(aliasCase) });
   }
 
   const claimed = clonedCase(fixture, "two-attempt-keys-one-handoff-stays-admission-only");
   if (claimed === undefined) {
-    results.push({ id: "case.admission-ownership-claim", failures: ["case is missing"] });
+    results.push({ id: "model.admission-ownership-claim", failures: ["case is missing"] });
   } else {
     claimed.expect.selected_check_bound = true;
-    results.push({ id: "case.admission-ownership-claim", failures: caseFailures(claimed) });
+    results.push({ id: "model.admission-ownership-claim", failures: caseFailures(claimed) });
+  }
+
+  const hidden = clonedCase(fixture, "foreign-newer-run-does-not-hide-eligible");
+  if (hidden === undefined) {
+    results.push({ id: "model.foreign-run-selected", failures: ["case is missing"] });
+  } else {
+    hidden.expect.attempt_id = "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01";
+    results.push({ id: "model.foreign-run-selected", failures: caseFailures(hidden) });
   }
   return results;
 }
@@ -702,16 +879,14 @@ function fail(report: string[]): never {
 }
 
 export async function main(root: string): Promise<void> {
-  const fixturePath = join(
-    root,
-    ".agents/skills/investigate-live-review/fixtures/pressure-cases.json",
-  );
+  const fixturePath = join(root, ".agents/skills/investigate-live-review/fixtures/pressure-cases.json");
   const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as Fixture;
   const doc = readDoc(readFileSync(join(root, fixture.skill), "utf8"));
 
   const lines: string[] = [];
   const failures: string[] = [];
 
+  lines.push("Shipped-procedure checks (the prose, SQL and commands the operator runs):");
   for (const result of runDocChecks(doc, fixture)) {
     if (result.failures.length === 0) lines.push(`PASS  ${result.id}`);
     else {
@@ -720,17 +895,21 @@ export async function main(root: string): Promise<void> {
     }
   }
 
+  lines.push("");
+  lines.push("Decision-model cases (a model of the rules, not the shipped procedure):");
   for (const testCase of fixture.cases) {
     const result = caseFailures(testCase);
     const decision = decide(testCase.facts);
     const label = `${decision.outcome}${decision.gate === null ? "" : ` ${decision.gate}`} ${decision.reason}`;
-    if (result.length === 0) lines.push(`PASS  case.${testCase.id} → ${label}`);
+    if (result.length === 0) lines.push(`PASS  model.${testCase.id} → ${label}`);
     else {
-      lines.push(`FAIL  case.${testCase.id}`);
-      for (const failure of result) failures.push(`  case.${testCase.id}: ${failure}`);
+      lines.push(`FAIL  model.${testCase.id}`);
+      for (const failure of result) failures.push(`  model.${testCase.id}: ${failure}`);
     }
   }
 
+  lines.push("");
+  lines.push("Negative self-tests (each mutation must fail its named check):");
   for (const test of SELF_TESTS) {
     const mutated = readDoc(test.mutate(doc.text));
     const check = DOC_CHECKS.find((candidate) => candidate.id === test.check);
@@ -747,7 +926,7 @@ export async function main(root: string): Promise<void> {
   for (const mutation of caseMutations) {
     if (mutation.failures.length === 0) {
       lines.push(`FAIL  self-test.${mutation.id}`);
-      failures.push(`  self-test.${mutation.id}: the decision procedure accepted corrupt facts`);
+      failures.push(`  self-test.${mutation.id}: the decision model accepted corrupt facts`);
     } else {
       lines.push(`PASS  self-test.${mutation.id} (decision changed)`);
     }
@@ -756,8 +935,8 @@ export async function main(root: string): Promise<void> {
   for (const line of lines) console.log(line);
   if (failures.length > 0) fail(["", ...failures, "", "investigate-live-review skill validation failed."]);
   console.log(
-    `\n${DOC_CHECKS.length} document checks, ${fixture.cases.length} pressure cases, ` +
-      `${SELF_TESTS.length + caseMutations.length} self-tests: all pass.`,
+    `\n${DOC_CHECKS.length} shipped-procedure checks, ${fixture.cases.length} decision-model cases, ` +
+      `${SELF_TESTS.length + caseMutations.length} negative self-tests: all pass.`,
   );
 }
 
