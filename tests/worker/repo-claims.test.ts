@@ -469,14 +469,33 @@ const chain = (db: TestD1, workspaceId: string, appId = APP): Array<{ position: 
     .query("SELECT position, bot_id FROM app_install_bots WHERE github_app_id = ? AND workspace_id = ? ORDER BY position")
     .all(appId, workspaceId) as Array<{ position: number; bot_id: string }>;
 
+/** The installations this workspace has attached to `appId`. */
+const attachedInstallations = (db: TestD1, workspaceId: string, appId = APP): number[] =>
+  (
+    db.raw
+      .query(
+        "SELECT installation_id FROM workspace_installations WHERE app_id = ? AND workspace_id = ? ORDER BY installation_id",
+      )
+      .all(appId, workspaceId) as Array<{ installation_id: number }>
+  ).map((row) => row.installation_id);
+
+/** The live targets this workspace holds on `appId`. */
+const targetCount = (db: TestD1, workspaceId: string, appId = APP): number =>
+  (
+    db.raw
+      .query("SELECT COUNT(*) AS n FROM review_targets WHERE app_id = ? AND workspace_id = ? AND deleted_at IS NULL")
+      .get(appId, workspaceId) as { n: number }
+  ).n;
+
 /**
- * The three tables a refused claim must leave untouched — every claim row of
- * the App, plus the workspace's install state and chain — so "writes nothing"
- * is compared against the real prior state, not against emptiness.
+ * The tables a refused authorization must leave untouched — every claim row of
+ * the App, plus the workspace's installation facts, install state and chain —
+ * so "writes nothing" is compared against the real prior state.
  */
 const claimSurfaces = (db: TestD1, workspaceId: string, appId = APP): string =>
   JSON.stringify({
     claims: claimRows(db, appId),
+    installations: attachedInstallations(db, workspaceId, appId),
     states: installStates(db, workspaceId, appId),
     chain: chain(db, workspaceId, appId),
   });
@@ -502,11 +521,11 @@ const installationRow = (db: TestD1, appId = APP, installationId = INSTALLATION)
 const boundTo = (db: TestD1, appId = APP, installationId = INSTALLATION): string | null =>
   installationRow(db, appId, installationId)?.bound_workspace_id ?? null;
 
-describe("AC-1: a repository admin who is no org owner claims through the setup routes", () => {
-  test("the setup page lists only the administered repositories and the claim lands on the result page", async () => {
+describe("AC-1: an installation confirmation attaches the installation, never a repository", () => {
+  test("the setup page previews administered repositories and the confirmation attaches only", async () => {
     const db = await world();
     // alice administers two of the installation's three repositories, and
-    // GitHub says she is NOT an org admin — the repo claim needs neither.
+    // GitHub says she is NOT an org admin — attachment needs neither.
     const github = stubGithub({ adminOf: (name) => name !== "repo-13", orgRole: "member" });
 
     const page = await getPath(db, setupPath(), "alice");
@@ -535,27 +554,18 @@ describe("AC-1: a repository admin who is no org owner claims through the setup 
       { repos: [repo(11), repo(12), repo(13, false)] },
     );
     expect(done.status).toBe(302);
-    expect(done.headers.get("Location")).toBe(resultPath(WS_A));
+    expect(done.headers.get("Location")).toBe(`/dashboard/${WS_A}/apps?install=${GITHUB_APP_ID}`);
 
-    expect(ownedIds(db, WS_A)).toEqual([11, 12]);
+    // The installation is the ONLY thing written: no claim, no target, no
+    // legacy binding, and the owner's install state and chain are copied once.
+    expect(attachedInstallations(db, WS_A)).toEqual([INSTALLATION]);
+    expect(claimRows(db)).toEqual([]);
+    expect(targetCount(db, WS_A)).toBe(0);
     expect(installStates(db, WS_A)).toHaveLength(1);
     expect(chain(db, WS_A)).toEqual([{ position: 1, bot_id: APP }]);
     expect(boundTo(db)).toBeNull();
-    // The repo-claim path never asks for the org membership: the admin bit per
-    // repository is the whole authorization.
+    // The attach path never asks for the org membership.
     expect(github.calls.some((url) => url.includes("/user/memberships/orgs/"))).toBe(false);
-
-    const result = await resultPage(db, resultPath(WS_A), "alice", attemptOf(done));
-    expect(result.status).toBe(200);
-    const resultHtml = await result.text();
-    expect(resultHtml).toContain(t("en", "settings.claimResultHeading", { workspace: "Alpha workspace" }));
-    expect(resultHtml).toContain(t("en", "settings.claimResultClaimed", { workspace: "Alpha workspace" }));
-    expect(resultHtml).toContain(`${ACCOUNT}/repo-11`);
-    expect(resultHtml).toContain(`${ACCOUNT}/repo-12`);
-    expect(resultHtml).not.toContain(`${ACCOUNT}/repo-13`);
-    expect(resultHtml).toContain(`href="/dashboard/${WS_A}/apps?install=${GITHUB_APP_ID}"`);
-    expect(resultHtml).toContain(">Continue installation</a>");
-    expect(resultHtml).not.toContain(`href="/dashboard/${WS_A}/apps/${GITHUB_APP_ID}`);
   });
 });
 
@@ -605,7 +615,8 @@ describe("read-your-writes bookmark propagation", () => {
     expect(res.headers.getSetCookie()).toContain(
       "X-D1-Bookmark=bm-claim-3; HttpOnly; SameSite=Lax; Path=/; Max-Age=60; Secure",
     );
-    expect(ownedIds(base, WS_A)).toEqual([11]);
+    expect(attachedInstallations(base, WS_A)).toEqual([INSTALLATION]);
+    expect(claimRows(base)).toEqual([]);
   });
 });
 
@@ -627,35 +638,33 @@ describe("AC-2: a user with no administered repository", () => {
     expect(installStates(db, WS_B)).toEqual([]);
   });
 
-  test("a callback that finds zero admin repositories renders the same notice and writes nothing", async () => {
+  test("a callback attaches the installation even when the user administers no repository", async () => {
     const db = await world();
     stubGithub();
     const flow = await startFlow(db, "bob", { workspaceId: WS_B });
 
     const done = await finish(db, "bob", flow, { repos: [repo(11, false), repo(12, "absent")] });
-    expect(done.status).toBe(200);
-    const html = await done.text();
-    expect(html).toContain(t("en", "settings.claimNoAdminTitle"));
-    expect(html).toContain(ACCOUNT);
-    // The copy names the permission the claim needs, not just the account: a
-    // notice that dropped the admin requirement would still contain the account.
-    expect(html).toContain("Claiming needs the admin permission");
+    // Attachment needs GitHub's answer that the user can reach the installation
+    // — not the per-repository admin bit a claim would need.
+    expect(done.status).toBe(302);
+    expect(done.headers.get("Location")).toBe(`/dashboard/${WS_B}/apps?install=${GITHUB_APP_ID}`);
+    expect(attachedInstallations(db, WS_B)).toEqual([INSTALLATION]);
     expect(claimRows(db)).toEqual([]);
-    expect(installStates(db, WS_B)).toEqual([]);
-    expect(chain(db, WS_B)).toEqual([]);
+    expect(installStates(db, WS_B)).toHaveLength(1);
+    expect(chain(db, WS_B)).toEqual([{ position: 1, bot_id: APP }]);
   });
 });
 
 describe("AC-4: the workspace choice", () => {
-  test("a user managing one workspace gets a single form and the claim lands there", async () => {
+  test("a user managing one workspace gets a single form and the attachment lands there", async () => {
     const db = await world();
     stubGithub();
     const flow = await startFlow(db, "alice", { workspaceId: WS_A });
     expect(flow.candidates).toEqual([WS_A]);
 
     expect((await finish(db, "alice", flow, { repos: [repo(11)] })).status).toBe(302);
-    expect(ownedIds(db, WS_A)).toEqual([11]);
-    expect(ownedBy(db, WS_B)).toEqual([]);
+    expect(attachedInstallations(db, WS_A)).toEqual([INSTALLATION]);
+    expect(attachedInstallations(db, WS_B)).toEqual([]);
   });
 
   test("several managed workspaces render one form each and only the chosen one receives the claim", async () => {
@@ -685,8 +694,8 @@ describe("AC-4: the workspace choice", () => {
     };
     expect((await finish(db, "carol", flow, { repos: [repo(11)] })).status).toBe(302);
 
-    expect(ownedIds(db, WS_B)).toEqual([11]);
-    expect(ownedBy(db, WS_A)).toEqual([]);
+    expect(attachedInstallations(db, WS_B)).toEqual([INSTALLATION]);
+    expect(attachedInstallations(db, WS_A)).toEqual([]);
     expect(installStates(db, WS_B)).toHaveLength(1);
     expect(installStates(db, WS_A)).toHaveLength(1); // the owner's seeded state, unchanged
   });
@@ -724,7 +733,7 @@ describe("AC-5: a callback with a bad state, App or code", () => {
       { headers: { Cookie: `${await sessionCookie("alice")}; ${STATE_COOKIE}=${flow.stateCookie}` } },
     );
     expect(honest.status).toBe(302);
-    expect(ownedIds(db, WS_A)).toEqual([11]);
+    expect(attachedInstallations(db, WS_A)).toEqual([INSTALLATION]);
 
     // The reverse direction: a forged QUERY against the real cookie is refused
     // too, so the callback compares both halves rather than trusting either.
@@ -735,7 +744,7 @@ describe("AC-5: a callback with a bad state, App or code", () => {
     );
     expect(forgedQuery.status).toBe(400);
     expect(await forgedQuery.text()).toContain(t("en", "common.oauth.stateInvalid"));
-    expect(claimRows(db)).toHaveLength(1);
+    expect(attachedInstallations(db, WS_A)).toEqual([INSTALLATION]);
   });
 
   test("finish() sends the authorize URL's state as the query, not the cookie", async () => {
@@ -817,8 +826,8 @@ describe("AC-5: a callback with a bad state, App or code", () => {
         login: "alice",
         workspaceId: WS_A,
         app: { id: FOREIGN_APP, github_app_id: FOREIGN_GITHUB_APP_ID, client_id: APP_CLIENT_ID },
+        intent: "attach",
         installationId: 4299,
-        returnTo: resultPath(WS_A, FOREIGN_APP, 4299),
       },
     );
     expect(minted).not.toBeNull();
@@ -1008,578 +1017,3 @@ describe("AC-7: an installation already bound through the legacy path", () => {
   });
 });
 
-describe("the claim chain", () => {
-  test("two workspaces claim disjoint sets from one installation, each getting state and chain once", async () => {
-    const db = await world();
-    stubGithub();
-
-    const alpha = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", alpha, { repos: [repo(11), repo(12), repo(13, false)] })).status).toBe(302);
-    const beta = await startFlow(db, "bob", { workspaceId: WS_B });
-    expect((await finish(db, "bob", beta, { repos: [repo(11), repo(13)] }, "code-2")).status).toBe(302);
-
-    expect(ownedIds(db, WS_A)).toEqual([11, 12]);
-    expect(ownedIds(db, WS_B)).toEqual([13]);
-    expect(claimRows(db).map((row) => [row.repo_id, row.workspace_id])).toEqual([
-      [11, WS_A],
-      [12, WS_A],
-      [13, WS_B],
-    ]);
-    expect(installStates(db, WS_B)).toHaveLength(1);
-    expect(chain(db, WS_B)).toEqual([{ position: 1, bot_id: APP }]);
-    expect(boundTo(db)).toBeNull();
-  });
-
-  test("a conflicting repository is skipped, reported, and the owner's row is byte-identical", async () => {
-    const db = await world();
-    stubGithub();
-    const alpha = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", alpha, { repos: [repo(11), repo(12)] })).status).toBe(302);
-    const ownerRows = ownedBy(db, WS_A);
-
-    const beta = await startFlow(db, "bob", { workspaceId: WS_B });
-    const betaDone = await finish(db, "bob", beta, { repos: [repo(11), repo(13)] }, "code-2");
-    expect(betaDone.status).toBe(302);
-    expect(ownedIds(db, WS_B)).toEqual([13]);
-    expect(ownedBy(db, WS_A)).toEqual(ownerRows);
-
-    const page = await (await resultPage(db, resultPath(WS_B), "bob", attemptOf(betaDone))).text();
-    expect(page).toContain(t("en", "settings.claimResultSkipped"));
-    expect(page).toContain(`${ACCOUNT}/repo-13`);
-    expect(page).not.toContain(`${ACCOUNT}/repo-11`);
-    expect(page).toContain(`href="/dashboard/${WS_B}/apps?install=${GITHUB_APP_ID}"`);
-    expect(page).toContain(">Continue installation</a>");
-  });
-
-  test("a workspace whose every candidate is taken lands on 'nothing was claimed'", async () => {
-    const db = await world();
-    stubGithub();
-    const alpha = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", alpha, { repos: [repo(11)] })).status).toBe(302);
-
-    const beta = await startFlow(db, "bob", { workspaceId: WS_B });
-    const betaDone = await finish(db, "bob", beta, { repos: [repo(11)] }, "code-2");
-    expect(betaDone.status).toBe(302);
-    expect(claimRows(db).map((row) => [row.repo_id, row.workspace_id])).toEqual([[11, WS_A]]);
-    // Nothing landed, so the batch's `changes() > 0` guard created no state.
-    expect(installStates(db, WS_B)).toEqual([]);
-    expect(chain(db, WS_B)).toEqual([]);
-
-    const page = await (await resultPage(db, resultPath(WS_B), "bob", attemptOf(betaDone))).text();
-    expect(page).toContain(t("en", "settings.claimResultAttemptNone", { workspace: "Beta workspace" }));
-    expect(page).not.toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
-    expect(page).toContain(t("en", "settings.claimResultSkipped"));
-    expect(page).not.toContain(`${ACCOUNT}/repo-11`);
-    expect(page).toContain(`href="/dashboard/${WS_B}/apps?install=${GITHUB_APP_ID}"`);
-    expect(page).toContain(">Continue installation</a>");
-    const setup = await getPath(db, `/dashboard/${WS_B}/api/apps/${GITHUB_APP_ID}/installation-setup`, "bob");
-    expect(setup.status).toBe(200);
-    const payload = await setup.json() as { app: { installation: unknown } };
-    expect(payload.app.installation).toMatchObject({ state: "pending", next_step: "claim", confirmed: false });
-    expect(installStates(db, WS_B)).toEqual([]);
-    expect(chain(db, WS_B)).toEqual([]);
-  });
-
-  test("a same-workspace replay writes nothing new and does not recopy the chain", async () => {
-    const db = await world();
-    stubGithub();
-    const first = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", first, { repos: [repo(11)] })).status).toBe(302);
-    const rows = claimRows(db);
-
-    // Move the copied chain away from the owner's shape: a recopy or replace
-    // would erase this row.
-    db.raw.prepare("DELETE FROM app_install_bots WHERE github_app_id = ? AND workspace_id = ?").run(APP, WS_A);
-    db.raw
-      .prepare("INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id) VALUES (?, ?, 7, ?)")
-      .run(APP, WS_A, APP);
-    const moved = chain(db, WS_A);
-
-    const replay = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", replay, { repos: [repo(11)] }, "code-2")).status).toBe(302);
-    expect(claimRows(db)).toEqual(rows);
-    expect(installStates(db, WS_A)).toHaveLength(1);
-    expect(chain(db, WS_A)).toEqual(moved);
-  });
-
-  test("a repository GitHub moved to another installation keeps its owner and reports the conflict", async () => {
-    // GitHub moved repo 11 from installation 4201 to a second installation of
-    // the same App. Alpha's row still names 4201 (the DDL has no FK), so beta's
-    // claim on the new installation collides at the App-and-repository
-    // identity and must leave alpha's row byte-identical.
-    const db = await world();
-    stubGithub();
-    const moved = INSTALLATION + 1;
-    db.raw
-      .prepare(
-        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
-         VALUES (?, ?, ?, ?, '2026-01-01T00:00:00.000Z')`,
-      )
-      .run(crypto.randomUUID(), APP, moved, ACCOUNT);
-
-    const alpha = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", alpha, { repos: [repo(11), repo(12)] })).status).toBe(302);
-    const alphaRows = ownedBy(db, WS_A);
-    expect(alphaRows.map((row) => row.installation_id)).toEqual([INSTALLATION, INSTALLATION]);
-
-    const beta = await startFlow(db, "bob", { workspaceId: WS_B, installationId: moved });
-    const betaDone = await finish(db, "bob", beta, { repos: [repo(11)] }, "code-2");
-    expect(betaDone.status).toBe(302);
-    // The move writes nothing: alpha keeps both rows and their old installation.
-    expect(ownedBy(db, WS_A)).toEqual(alphaRows);
-    expect(ownedIds(db, WS_B)).toEqual([]);
-    expect(installStates(db, WS_B)).toEqual([]);
-    expect(chain(db, WS_B)).toEqual([]);
-
-    // Beta's result on the NEW installation reports THIS attempt's conflict
-    // anonymously — the counts the callback's signed cookie carries, never the
-    // App-wide rows: no name, no id, and no repository of the winner reaches
-    // the page.
-    const page = await (await resultPage(db, resultPath(WS_B, APP, moved), "bob", attemptOf(betaDone))).text();
-    expect(page).toContain(t("en", "settings.claimResultAttemptNone", { workspace: "Beta workspace" }));
-    expect(page).not.toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
-    expect(page).toContain(t("en", "settings.claimResultSkipped"));
-    for (const leak of ["Alpha workspace", encodeURIComponent("Alpha workspace"), WS_A, `${ACCOUNT}/repo-11`]) {
-      expect(page, leak).not.toContain(leak);
-    }
-  });
-
-  test("a disjoint claim on another installation invents no skip for this one", async () => {
-    // Alpha's claims live on installation 4201; beta claims DIFFERENT
-    // repositories through installation 4202. Beta's result names its own
-    // claimed row only: another installation's rows must not fabricate a
-    // conflict this attempt never hit (the skip line is the attempt cookie's
-    // counts, not an App-wide read).
-    const db = await world();
-    stubGithub();
-    const moved = INSTALLATION + 1;
-    db.raw
-      .prepare(
-        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
-         VALUES (?, ?, ?, ?, '2026-01-01T00:00:00.000Z')`,
-      )
-      .run(crypto.randomUUID(), APP, moved, ACCOUNT);
-
-    const alpha = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", alpha, { repos: [repo(11), repo(12)] })).status).toBe(302);
-    const beta = await startFlow(db, "bob", { workspaceId: WS_B, installationId: moved });
-    const betaDone = await finish(db, "bob", beta, { repos: [repo(13)] }, "code-2");
-    expect(betaDone.status).toBe(302);
-    expect(ownedIds(db, WS_B)).toEqual([13]);
-
-    const page = await (await resultPage(db, resultPath(WS_B, APP, moved), "bob", attemptOf(betaDone))).text();
-    expect(page).toContain(`${ACCOUNT}/repo-13`);
-    expect(page).not.toContain(t("en", "settings.claimResultSkipped"));
-    expect(page).not.toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
-    // Alpha's rows never leak either.
-    expect(page).not.toContain(`${ACCOUNT}/repo-11`);
-    expect(page).not.toContain(`${ACCOUNT}/repo-12`);
-  });
-
-  test("a 520-repository installation claims through paginated listing, callback and result", async () => {
-    // Six pages of 100: the walk is budget-bounded, so this is an ordinary
-    // answer for it — and the claim must land in full, not stop at a preview.
-    const db = await world();
-    stubGithub();
-    const repos = Array.from({ length: 520 }, (_, index) => repo(20_000 + index));
-    const flow = await startFlow(db, "alice", { workspaceId: WS_A });
-    const resultDone = await finish(db, "alice", flow, { repos, pageSize: 100 });
-    expect(resultDone.status).toBe(302);
-    expect(resultDone.headers.get("Location")).toBe(resultPath(WS_A));
-
-    expect(ownedIds(db, WS_A)).toHaveLength(520);
-    expect(ownedIds(db, WS_A)).toContain(20_000);
-    expect(ownedIds(db, WS_A)).toContain(20_519);
-    expect(installStates(db, WS_A)).toHaveLength(1);
-    expect(chain(db, WS_A)).toEqual([{ position: 1, bot_id: APP }]);
-    // Six listing pages really were walked (the last one is the 20-row tail).
-    const pages = gh.calls.filter((url) => url.includes("/user/installations/4201/repositories?"));
-    expect(pages).toHaveLength(6);
-    expect(pages[5]).toContain("page=6");
-
-    const resultHtml = await (await resultPage(db, resultPath(WS_A), "alice", attemptOf(resultDone))).text();
-    expect(resultHtml).toContain(`${ACCOUNT}/repo-20000`);
-    expect(resultHtml).toContain(`${ACCOUNT}/repo-20519`);
-  });
-});
-
-/** One request's parking spot: `release` is awaited by the stub, `open` frees it. */
-function gate(): { release: Promise<void>; open: () => void; arrived: Promise<void>; arrive: () => void } {
-  const opened = Promise.withResolvers<void>();
-  const arrived = Promise.withResolvers<void>();
-  return { release: opened.promise, open: opened.resolve, arrived: arrived.promise, arrive: arrived.resolve };
-}
-
-describe("concurrency: two overlapping callbacks on one repository", () => {
-  test("both callbacks pass their checks before either batch writes; one claims, the other skips", async () => {
-    const db = await world();
-    stubGithub();
-    const alpha = await startFlow(db, "alice", { workspaceId: WS_A });
-    const beta = await startFlow(db, "bob", { workspaceId: WS_B });
-
-    // Both requests are held at their own repository listing — i.e. AFTER every
-    // refusal check and BEFORE the claim batch — so neither can have written
-    // when the other is admitted. D1 then runs the two batches serially on its
-    // single writer, which the releases below model: alpha commits, then beta's
-    // INSERT sees alpha's rows.
-    const alphaGate = gate();
-    const betaGate = gate();
-    const alphaHeld = finish(db, "alice", alpha, {
-      repos: [repo(11), repo(12)],
-      hold: alphaGate.release,
-      onListing: alphaGate.arrive,
-    });
-    const betaHeld = finish(db, "bob", beta, { repos: [repo(12), repo(13)], hold: betaGate.release, onListing: betaGate.arrive }, "code-2");
-    await Promise.all([alphaGate.arrived, betaGate.arrived]);
-    expect(claimRows(db)).toEqual([]);
-
-    alphaGate.open();
-    expect((await alphaHeld).status).toBe(302);
-    // Alpha is released first, so D1 committed its batch before beta's was
-    // admitted: the collision already belongs to alpha. Snapshot its rows here,
-    // so "the first writer's row survives" is row-for-row, not just an id.
-    const alphaRows = ownedBy(db, WS_A);
-    expect(alphaRows.map((row) => row.repo_id)).toEqual([11, 12]);
-    betaGate.open();
-    const betaRes = await betaHeld;
-    expect(betaRes.status).toBe(302);
-    // The first writer keeps the collision: beta's DO UPDATE is qualified by
-    // the claiming workspace, so it never takes alpha's row.
-    const rows = claimRows(db);
-    expect(rows.map((row) => row.repo_id).sort()).toEqual([11, 12, 13]);
-    expect(rows.find((row) => row.repo_id === 11)!.workspace_id).toBe(WS_A);
-    expect(rows.find((row) => row.repo_id === 12)!.workspace_id).toBe(WS_A);
-    expect(rows.find((row) => row.repo_id === 13)!.workspace_id).toBe(WS_B);
-    expect(ownedIds(db, WS_A)).toEqual([11, 12]);
-    expect(ownedIds(db, WS_B)).toEqual([13]);
-    expect(ownedBy(db, WS_A)).toEqual(alphaRows);
-    // Beta's page reports the collision without naming the winner: not its
-    // name, not the same name URL-encoded inside a link, not its workspace id.
-    const loserPage = await (await resultPage(db, resultPath(WS_B), "bob", attemptOf(betaRes))).text();
-    expect(loserPage).toContain(t("en", "settings.claimResultSkipped"));
-    expect(loserPage).toContain("Beta workspace");
-    for (const leak of ["Alpha workspace", encodeURIComponent("Alpha workspace"), WS_A]) {
-      expect(loserPage, leak).not.toContain(leak);
-    }
-    expect(loserPage).not.toContain("/dashboard/ws-claims-alpha");
-    expect(loserPage).not.toContain(`${ACCOUNT}/repo-12`);
-  });
-});
-
-describe("concurrency: workspace removed or manager demoted before the callback", () => {
-  test("a workspace retired during the callback is refused 403 and writes nothing", async () => {
-    const db = await world();
-    stubGithub();
-    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
-    const res = await finish(db, "bob", flow, {
-      repos: [repo(11)],
-      // Between step 9's manager check and the batch: the exact POST → callback race.
-      onListing: () => {
-        db.raw.prepare("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?").run(WS_B);
-      },
-    });
-    expect(res.status).toBe(403);
-    expect(await res.text()).toContain(t("en", "common.oauth.bindDenied"));
-    expect(claimRows(db)).toEqual([]);
-    expect(installStates(db, WS_B)).toEqual([]);
-  });
-
-  test("a manager demoted during the callback is refused 403 and writes nothing", async () => {
-    const db = await world();
-    stubGithub();
-    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
-    const res = await finish(db, "bob", flow, {
-      repos: [repo(11)],
-      onListing: () => {
-        db.raw
-          .prepare(
-            `UPDATE workspace_members SET role = 'member'
-              WHERE workspace_id = ? AND user_id = (SELECT id FROM users WHERE github_login = 'bob')`,
-          )
-          .run(WS_B);
-      },
-    });
-    expect(res.status).toBe(403);
-    expect(claimRows(db)).toEqual([]);
-    expect(installStates(db, WS_B)).toEqual([]);
-  });
-});
-
-describe("concurrency: the App secret rotated mid-flow", () => {
-  test("the state carries no secret; a re-saved secret is the one exchanged", async () => {
-    const db = await world();
-    stubGithub();
-    const flow = await startFlow(db, "alice", { workspaceId: WS_A });
-    const decoded = (await verifyValue(flow.stateCookie, SESSION_SECRET)) ?? "";
-    expect(decoded).not.toBe("");
-    expect(decoded).not.toContain(APP_SECRET);
-    expect(JSON.parse(decoded) as Record<string, unknown>).not.toHaveProperty("clientSecret");
-
-    // GitHub rotated the secret and the App was re-saved before the callback.
-    db.raw
-      .prepare("UPDATE github_apps SET client_secret_enc = ? WHERE id = ?")
-      .run(await BOX.encryptSecret(ROTATED_SECRET, `github_apps.client_secret_enc:${APP}`), APP);
-
-    const exchanged: Array<Record<string, unknown>> = [];
-    const original = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      if (String(input) === "https://github.com/login/oauth/access_token") {
-        exchanged.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
-      }
-      return await (original as typeof fetch)(input as never, init);
-    }) as unknown as typeof fetch;
-
-    expect((await finish(db, "alice", flow, { repos: [repo(11)] })).status).toBe(302);
-    expect(exchanged).toHaveLength(1);
-    expect(exchanged[0]!.client_secret).toBe(ROTATED_SECRET);
-    expect(exchanged[0]!.client_id).toBe(APP_CLIENT_ID);
-    expect(ownedIds(db, WS_A)).toEqual([11]);
-  });
-
-  test("a rotation GitHub knows about but mstar does not refuse 502 with zero claims", async () => {
-    const db = await world();
-    const warn = console.warn;
-    const logged: string[] = [];
-    console.warn = (line: string) => void logged.push(line);
-    try {
-      stubGithub({ exchangeError: "incorrect_client_credentials" });
-      const flow = await startFlow(db, "bob", { workspaceId: WS_B });
-      const res = await finish(db, "bob", flow, { repos: [repo(11)] });
-      expect(res.status).toBe(502);
-      expect(await res.text()).toContain(t("en", "common.oauth.codeRejected"));
-      expect(claimRows(db)).toEqual([]);
-      expect(installStates(db, WS_B)).toEqual([]);
-
-      const exchange = logged.find((line) => line.includes("dashboard_oauth"));
-      expect(exchange).toBeDefined();
-      expect(exchange).toContain("incorrect_client_credentials");
-      expect(exchange).not.toContain(APP_SECRET);
-      expect(exchange).not.toContain("token-for-");
-    } finally {
-      console.warn = warn;
-    }
-  });
-});
-
-describe("concurrency: the installation webhook lands around a claim", () => {
-  /** The real `/webhook/{workspaceId}/{appId}` delivery, signed as GitHub signs it. */
-  async function installationWebhook(db: TestD1, action: string): Promise<Response> {
-    const body = JSON.stringify({
-      action,
-      installation: { id: INSTALLATION, account: { login: ACCOUNT } },
-    });
-    return request(db, `/webhook/${WS_A}/${APP}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-hub-signature-256": await new Webhooks({ secret: WEBHOOK_SECRET }).sign(body),
-        "x-github-event": "installation",
-        "x-github-delivery": crypto.randomUUID(),
-      },
-      body,
-    });
-  }
-
-  test("the webhook before and after a claim leaves the claim rows untouched", async () => {
-    const db = await world();
-    stubGithub();
-    // Before the browser: the installation row is missing, the webhook records it.
-    db.raw
-      .prepare("DELETE FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
-      .run(APP, INSTALLATION);
-    const first = await installationWebhook(db, "created");
-    expect(first.status).toBe(200);
-    expect(await first.text()).toBe("accepted");
-    expect(boundTo(db)).toBeNull();
-
-    const flow = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", flow, { repos: [repo(11)] })).status).toBe(302);
-    const rows = claimRows(db);
-    expect(rows.map((row) => row.repo_id)).toEqual([11]);
-
-    // A redelivery (and a second created event) after the claim: idempotent on
-    // `(app_id, installation_id)` and never touches a claim — no FK ties them.
-    const again = await installationWebhook(db, "created");
-    expect(again.status).toBe(200);
-    expect(
-      db.raw
-        .query("SELECT COUNT(*) AS n FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
-        .get(APP, INSTALLATION) as { n: number },
-    ).toEqual({ n: 1 });
-    expect(claimRows(db)).toEqual(rows);
-    expect(boundTo(db)).toBeNull();
-  });
-
-  test("a claim landed before the webhook survives the row's arrival", async () => {
-    const db = await world();
-    stubGithub();
-    db.raw
-      .prepare("DELETE FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
-      .run(APP, INSTALLATION);
-    const flow = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", flow, { repos: [repo(11)] })).status).toBe(302);
-    const rows = claimRows(db);
-
-    expect((await installationWebhook(db, "created")).status).toBe(200);
-    expect(claimRows(db)).toEqual(rows);
-    expect(installationRow(db)?.installation_id).toBe(INSTALLATION);
-  });
-});
-
-describe("concurrency: a legacy bind lands between the POST and the callback", () => {
-  test("step 10 re-reads the binding, answers 409, and leaves the binding row unchanged", async () => {
-    const db = await world();
-    stubGithub();
-    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
-    // The bind lands after the POST and before the callback's step 10.
-    db.raw
-      .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = ? AND installation_id = ?")
-      .run(WS_A, APP, INSTALLATION);
-    const bound = installationRow(db);
-
-    const res = await finish(db, "bob", flow, { repos: [repo(11)] });
-    expect(res.status).toBe(409);
-    expect(await res.text()).toContain(t("en", "common.oauth.bindConflict"));
-    expect(claimRows(db)).toEqual([]);
-    expect(installationRow(db)).toEqual(bound);
-    expect(boundTo(db)).toBe(WS_A);
-  });
-
-  test("a shared App turning owned mid-flow writes nothing in all three tables", async () => {
-    // Step 4 read the App as shared; the owner unshares before the batch. The
-    // canonical claimability predicate rides the write, so the batch refuses.
-    const db = await world();
-    stubGithub();
-    // A live claim exists first, so "unchanged" is asserted over real rows: an
-    // unguarded batch would add beta's unclaimed candidate beside them.
-    const seed = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", seed, { repos: [repo(11)] })).status).toBe(302);
-    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
-    const before = claimSurfaces(db, WS_B);
-    const res = await finish(db, "bob", flow, {
-      repos: [repo(11), repo(12)],
-      onListing: () => {
-        db.raw.prepare("UPDATE github_apps SET scope = 'owned' WHERE id = ?").run(APP);
-        db.raw.prepare("UPDATE review_bots SET scope = 'owned', shared_at = NULL WHERE id = ?").run(APP);
-      },
-    });
-    expect(res.status).toBe(403);
-    expect(claimSurfaces(db, WS_B)).toBe(before);
-    expect(ownedIds(db, WS_A)).toEqual([11]);
-    expect(ownedIds(db, WS_B)).toEqual([]);
-    expect(installStates(db, WS_B)).toEqual([]);
-    expect(chain(db, WS_B)).toEqual([]);
-    expect(boundTo(db)).toBeNull();
-  });
-
-  test("a removal tombstone written after step 10 refuses the claim", async () => {
-    const db = await world();
-    stubGithub();
-    const seed = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", seed, { repos: [repo(11)] })).status).toBe(302);
-    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
-    const before = claimSurfaces(db, WS_B);
-    const res = await finish(db, "bob", flow, {
-      repos: [repo(12)],
-      onListing: () => {
-        db.raw
-          .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE app_id = ? AND installation_id = ?")
-          .run(APP, INSTALLATION);
-      },
-    });
-    expect(res.status).toBe(403);
-    expect(claimSurfaces(db, WS_B)).toBe(before);
-    expect(ownedIds(db, WS_B)).toEqual([]);
-    expect(installStates(db, WS_B)).toEqual([]);
-    expect(chain(db, WS_B)).toEqual([]);
-  });
-
-  test("a repo claim landing before the legacy step-up answers 409 bindConflict, not 403", async () => {
-    // The org-admin bind's step-up started on a secret-less App; the same
-    // installation's repositories were claimed meanwhile. The bind is refused by
-    // the mutual exclusion — a CONFLICT, so the reader is not told they lack a
-    // permission they hold.
-    const db = await world();
-    await seedApp(db, {
-      id: LEGACY_APP,
-      githubAppId: LEGACY_GITHUB_APP_ID,
-      secret: false,
-      installationId: LEGACY_INSTALLATION,
-    });
-    stubGithub({ orgRole: "admin", visibleInstallations: [LEGACY_INSTALLATION] });
-    gh.answers.set("abc123", { login: "alice", repos: [] });
-    const page = await getPath(db, setupPath(LEGACY_APP, LEGACY_INSTALLATION), "alice");
-    const form = formOf(page, await page.text());
-    const started = await confirm(db, "alice", form, WS_A, LEGACY_APP);
-    const authorize = new URL(started.headers.get("Location") ?? "");
-    const state = authorize.searchParams.get("state") ?? "";
-    const bindCookie = setCookie(started, BIND_COOKIE);
-
-    db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES (?, ?, 11, ?, ?, 'repo-11', ?, datetime('now'))`,
-      )
-      .run(LEGACY_APP, LEGACY_INSTALLATION, WS_B, ACCOUNT, seedWorkspaceMember(db, WS_B, "bob", "owner"));
-
-    const res = await request(
-      db,
-      `/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
-      { headers: { Cookie: `${await sessionCookie("alice")}; ${BIND_COOKIE}=${bindCookie}` } },
-    );
-    expect(res.status).toBe(409);
-    expect(await res.text()).toContain(t("en", "common.oauth.bindConflict"));
-    expect(boundTo(db, LEGACY_APP, LEGACY_INSTALLATION)).toBeNull();
-  });
-
-  test("a legacy bind slipping past step 10 answers 409 bindConflict, never 403", async () => {
-    const db = await world();
-    stubGithub();
-    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
-    const res = await finish(db, "bob", flow, {
-      repos: [repo(11)],
-      // Step 10 has already read "unbound"; the bind lands right before the
-      // batch. The batch's D9 guard names the cause, so the caller reads a
-      // CONFLICT with the binding that just landed — not a permission denial
-      // for a role they hold.
-      onListing: () => {
-        db.raw
-          .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = ? AND installation_id = ?")
-          .run(WS_B, APP, INSTALLATION);
-      },
-    });
-    expect(res.status).toBe(409);
-    expect(await res.text()).toContain(t("en", "common.oauth.bindConflict"));
-    // The refusal wrote nothing and left the binding alone.
-    expect(claimRows(db)).toEqual([]);
-    expect(installStates(db, WS_B)).toEqual([]);
-    expect(boundTo(db)).toBe(WS_B);
-  });
-
-  test("the shared App's owner workspace retiring mid-flow writes nothing in all three tables", async () => {
-    // The callback's step 4 read the App as claimable while its owner was
-    // live; the owner retires before the batch. The literal `scope = 'shared'`
-    // reading would still admit the write — the canonical claimability rule
-    // (a LIVE owner association) is what refuses it.
-    const db = await world();
-    stubGithub();
-    const seed = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", seed, { repos: [repo(11)] })).status).toBe(302);
-    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
-    const before = claimSurfaces(db, WS_B);
-    const res = await finish(db, "bob", flow, {
-      repos: [repo(12)],
-      onListing: () => {
-        db.raw.prepare("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?").run(WS_A);
-      },
-    });
-    expect(res.status).toBe(403);
-    expect(claimSurfaces(db, WS_B)).toBe(before);
-    expect(ownedIds(db, WS_A)).toEqual([11]);
-    expect(ownedIds(db, WS_B)).toEqual([]);
-    expect(installStates(db, WS_B)).toEqual([]);
-    expect(chain(db, WS_B)).toEqual([]);
-    expect(boundTo(db)).toBeNull();
-  });
-});

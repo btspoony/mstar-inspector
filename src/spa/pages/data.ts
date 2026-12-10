@@ -2481,12 +2481,16 @@ export function parseDefaultApp(value: unknown): ResolvedDefaultAppPayload | nul
 /** One repository an installation grants — the dialog's multi-select option. */
 export type InstallationRepositoryOption = { repo_id: number; owner: string; name: string };
 /**
- * One option of the installation-repositories walk: the repository plus
- * whether a live target of this BOT already holds it. The claim is bot-wide
- * (a sibling workspace's row on the same bot refuses the insert), so a claimed
- * row is never selectable.
+ * One option of the installation-repositories walk: the repository, whether
+ * THIS workspace already has a live target for it (the dialog's "added" lock),
+ * and whether the workspace already holds the claim. `claim_state: "unclaimed"`
+ * rows are selectable and start the GitHub authorization on submit; `claimed`
+ * ones are created directly.
  */
-export type InstallationRepository = InstallationRepositoryOption & { claimed: boolean };
+export type InstallationRepository = InstallationRepositoryOption & {
+  claimed: boolean;
+  claim_state: "claimed" | "unclaimed";
+};
 function parseTargetListRow(value: unknown): TargetListRow | null {
   if (!isRecord(value)) return null;
   const { target_id, bot_id, app_name } = value;
@@ -2544,18 +2548,48 @@ export function parseInstallationRepositories(
   const repositories: InstallationRepository[] = [];
   for (const value of data.repositories) {
     if (!isRecord(value)) return null;
-    const { repo_id, owner, name, claimed } = value;
+    const { repo_id, owner, name, claimed, claim_state } = value;
     if (typeof repo_id !== "number" || typeof owner !== "string" || typeof name !== "string") return null;
     if (typeof claimed !== "boolean") return null;
-    repositories.push({ repo_id, owner, name, claimed });
+    if (claim_state !== "claimed" && claim_state !== "unclaimed") return null;
+    repositories.push({ repo_id, owner, name, claimed, claim_state });
   }
   return { repositories, degraded: data.degraded === true };
 }
 /** One row `POST /api/targets` reports under `created` — a written target. */
 export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: string; repo_name: string };
+
 /**
- * `POST /api/targets` 201 body. `duplicates` is the partial outcome the dialog
+ * The add flow's authorization handoff: the GitHub App-user authorize URL and
+ * the repository ids the whole batch will be authorized for. The server writes
+ * nothing when it answers this; the dialog navigates and the App-user callback
+ * claims and creates the repositories.
+ */
+export type RepositoryAuthorization = { authorizeUrl: string; repoIds: number[] };
+
+/**
+ * The one URL the dialog may navigate to from a server answer. The response
+ * must belong to THIS workspace's dashboard base — a payload minted for another
+ * workspace (or a foreign URL) is refused rather than followed — and the target
+ * must be GitHub's own App-user authorization endpoint with a signed state.
+ */
+export function authorizationRedirectHref(base: string, authorizeUrl: string): string | null {
+  if (!/^\/dashboard\/[^/]+$/.test(base)) return null;
+  try {
+    const url = new URL(authorizeUrl);
+    if (url.origin !== "https://github.com" || url.pathname !== "/login/oauth/authorize") return null;
+    if ((url.searchParams.get("state") ?? "") === "") return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `POST /api/targets` body. `duplicates` is the partial outcome the dialog
  * reports: the rows in `created` are written, the listed repositories are not.
+ * `authorization` is the unclaimed-batch handoff (zero writes): the dialog
+ * validates its URL and navigates to GitHub.
  *
  * A refusal arrives in one of two shapes and both must survive parsing, or the
  * dialog loses the cause and can only say "could not save":
@@ -2574,6 +2608,8 @@ export function parseTargetCreate(body: string): {
   refused: InstallationRepositoryOption[];
   /** Repo ids the claim gate named (`target_repo_unclaimed`'s `repo_ids`). */
   unclaimedRepoIds: number[];
+  /** The unclaimed-batch authorization handoff, or `null` for an ordinary answer. */
+  authorization: RepositoryAuthorization | null;
   error: string | null;
   refusal: boolean;
 } | null {
@@ -2584,6 +2620,23 @@ export function parseTargetCreate(body: string): {
     return null;
   }
   if (!isRecord(parsed)) return null;
+  if (parsed.authorization_required !== undefined) {
+    if (typeof parsed.authorization_required !== "boolean") return null;
+    if (parsed.authorization_required) {
+      const { authorize_url, repo_ids } = parsed;
+      if (typeof authorize_url !== "string" || authorize_url === "") return null;
+      if (!Array.isArray(repo_ids) || !repo_ids.every((value) => typeof value === "number")) return null;
+      return {
+        created: [],
+        duplicates: [],
+        refused: [],
+        unclaimedRepoIds: [],
+        authorization: { authorizeUrl: authorize_url, repoIds: repo_ids as number[] },
+        error: null,
+        refusal: false,
+      };
+    }
+  }
   const refusal = typeof parsed.error === "string" || typeof parsed.key === "string";
   const written = Array.isArray(parsed.created) ? parsed.created : refusal ? [] : null;
   if (written === null) return null;
@@ -2619,6 +2672,7 @@ export function parseTargetCreate(body: string): {
     unclaimedRepoIds: Array.isArray(parsed.repo_ids)
       ? parsed.repo_ids.filter((value): value is number => typeof value === "number")
       : [],
+    authorization: null,
     error: typeof parsed.error === "string" ? parsed.error : null,
     // Only a body with no `created` list is a refusal. A partial outcome uses
     // the same `error` field to name the rule that cut it short.

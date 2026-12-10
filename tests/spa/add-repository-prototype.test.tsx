@@ -251,6 +251,7 @@ async function mountScenario(
           owner: repo.owner,
           name: repo.name,
           claimed: repo.claimed,
+          claim_state: repo.claimed ? "claimed" : "unclaimed",
         })),
         degraded: false,
       });
@@ -1074,6 +1075,7 @@ describe("add-repository dialog prototype acceptance contract", () => {
             owner: repo.owner,
             name: repo.name,
             claimed: repo.claimed,
+            claim_state: repo.claimed ? "claimed" : "unclaimed",
           })),
           degraded: false,
         });

@@ -14,7 +14,15 @@ import {
   OFFICIAL_WORKSPACE_KEY,
   getProAppLimit,
 } from "./runtime-config-store";
-import { repoAdmissionSql } from "./targets-store";
+import {
+  classifyCreateTargetFacts,
+  createTargetStatements,
+  repoAdmissionSql,
+  type CreateTargetFacts,
+  type CreateTargetInput,
+  type CreateTargetOutcome,
+  type ReviewTargetRow,
+} from "./targets-store";
 import { readBotSetupReadiness } from "./bot-setup-readiness";
 import { pendingUnknownPredicate } from "../store/inflight-store";
 import { runD1Batch } from "../store/d1-batch";
@@ -2713,6 +2721,87 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         }
       }
       return { claimed, skipped, refused: null };
+    },
+
+    /**
+     * ONE authorized repository, claimed and admitted in ONE batch: the guarded
+     * claim insert, then the shared target write pair and its classifier. The
+     * claim row is written by this same batch (not trusted from the walk or the
+     * signed state), so the target's claim gate reads the row this statement
+     * just wrote — or the row another workspace wrote first, which then refuses
+     * the target too.
+     *
+     * The claim insert may legitimately change no row: a replay on the same
+     * workspace, or an installation whose legacy binding already admits the
+     * repository (D9 refuses a repo claim there). The target write is the
+     * outcome's authority; a zero-change target pair reads the classifier.
+     */
+    async claimAndCreateTarget(input: {
+      appId: string;
+      installationId: number;
+      workspaceId: string;
+      actorUserId: string;
+      actorLogin: string;
+      repo: RepoClaimRef;
+      mode: DeploymentMode;
+      stamp: string;
+    }): Promise<CreateTargetOutcome> {
+      const createInput: CreateTargetInput = {
+        workspaceId: input.workspaceId,
+        botId: input.appId,
+        repoId: input.repo.repoId,
+        repoOwner: input.repo.owner,
+        repoName: input.repo.name,
+        createdBy: input.actorLogin,
+        installationId: input.installationId,
+        mode: input.mode,
+      };
+      const { write, classify } = createTargetStatements(db, createInput);
+      const results = await db.batch([
+        repoClaimInsert(db, {
+          appId: input.appId,
+          installationId: input.installationId,
+          workspaceId: input.workspaceId,
+          actorUserId: input.actorUserId,
+          stamp: input.stamp,
+          reposJson: JSON.stringify([
+            { repo_id: input.repo.repoId, owner: input.repo.owner, name: input.repo.name },
+          ]),
+        }),
+        ...write,
+        classify,
+      ]);
+      if ((results[1]!.meta.changes ?? 0) + (results[2]!.meta.changes ?? 0) > 0) {
+        const row = await db
+          .prepare(
+            `SELECT * FROM review_targets
+              WHERE workspace_id = ? AND app_id = ? AND repo_id = ? AND deleted_at IS NULL`,
+          )
+          .bind(input.workspaceId, input.appId, input.repo.repoId)
+          .first<ReviewTargetRow>();
+        if (!row) throw new Error("apps-store: claimAndCreateTarget wrote no live target row on read-back");
+        return { outcome: "created", target: row };
+      }
+      const facts = results[3]!.results?.[0] as CreateTargetFacts | undefined;
+      return classifyCreateTargetFacts(facts);
+    },
+
+    /**
+     * The installations of this App a DIFFERENT live workspace holds through a
+     * legacy `bound_workspace_id`. The walk subtracts them: an installation is
+     * one claim surface (D9), and another workspace's binding names no
+     * repository, so only the installation id can exclude it.
+     */
+    async listInstallationsBoundElsewhere(appId: string, workspaceId: string): Promise<Set<number>> {
+      const res = await db
+        .prepare(
+          `SELECT DISTINCT i.installation_id FROM github_app_installations i
+             JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+            WHERE i.app_id = ?1 AND i.bound_workspace_id <> ?2`,
+        )
+        .bind(appId, workspaceId)
+        .all<{ installation_id: number }>();
+      return new Set(res.results.map((row) => row.installation_id));
     },
 
     /**

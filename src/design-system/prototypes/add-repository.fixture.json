@@ -365,7 +365,7 @@
         { "fullName": "btspoony/lululand-pass-website", "disabled": false, "badgeKey": null },
         { "fullName": "btspoony/assets", "disabled": false, "badgeKey": null },
         { "fullName": "btspoony/peggedassets-server", "disabled": false, "badgeKey": null },
-        { "fullName": "btspoony/flow-assets", "disabled": true, "badgeKey": "targets.addDialog.claimedElsewhere" },
+        { "fullName": "btspoony/flow-assets", "disabled": true, "badgeKey": "targets.addDialog.alreadyAdded" },
         { "fullName": "btspoony/mstar-harness", "disabled": true, "badgeKey": "targets.addDialog.alreadyAdded" }
       ]
     },

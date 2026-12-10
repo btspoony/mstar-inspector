@@ -456,6 +456,39 @@ const CREATE_TARGET_CLASSIFY_SQL = `
          (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate,
          NOT ${targetClaimGate("?1", "?3", "?4", "?7")} AS unclaimed`;
 
+/** The classifier's answer, read as columns. */
+export type CreateTargetFacts = {
+  plan_open: number;
+  platform_exists: number;
+  platform_visible: number;
+  is_platform: number;
+  duplicate: number;
+  unclaimed: number;
+};
+
+/**
+ * The one precedence every zero-change creation reads, whichever path ran the
+ * batch (`create`'s own pair, or `claimAndCreateTarget`'s claim-plus-create).
+ */
+export function classifyCreateTargetFacts(facts: CreateTargetFacts | undefined): CreateTargetOutcome {
+  if (facts === undefined) {
+    throw new Error("targets-store: create changed no row and left no classification");
+  }
+  if (facts.duplicate === 1) return { outcome: "duplicate" };
+  if (facts.plan_open !== 1) {
+    // One precedence with the route's pre-check: no platform App, then a
+    // platform App this workspace cannot use, then the wrong App.
+    if (facts.platform_exists !== 1) return { outcome: "platform_app_unavailable" };
+    if (facts.platform_visible !== 1) return { outcome: "platform_app_not_installed" };
+    if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
+  }
+  // The claim gate answers last, the same order the route refuses in: the
+  // free/platform pre-check runs before its walk, so a workspace that is
+  // both off-plan and unclaimed hears the plan verdict first.
+  if (facts.unclaimed === 1) return { outcome: "repo_unclaimed" };
+  throw new Error("targets-store: create changed no row although every guard held");
+}
+
 /**
  * The workspace's review defaults, read once per decision (`effectiveTargetSettings`
  * callers batch them — a delivery reads one row). A missing or retired
@@ -762,32 +795,8 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         if (!row) throw new Error("targets-store: create wrote no live target row on read-back");
         return { outcome: "created", target: row };
       }
-      const facts = results[write.length]?.results?.[0] as
-        | {
-            plan_open: number;
-            platform_exists: number;
-            platform_visible: number;
-            is_platform: number;
-            duplicate: number;
-            unclaimed: number;
-          }
-        | undefined;
-      if (facts === undefined) {
-        throw new Error("targets-store: create changed no row and left no classification");
-      }
-      if (facts.duplicate === 1) return { outcome: "duplicate" };
-      if (facts.plan_open !== 1) {
-        // One precedence with the route's pre-check: no platform App, then a
-        // platform App this workspace cannot use, then the wrong App.
-        if (facts.platform_exists !== 1) return { outcome: "platform_app_unavailable" };
-        if (facts.platform_visible !== 1) return { outcome: "platform_app_not_installed" };
-        if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
-      }
-      // The claim gate answers last, the same order the route refuses in: the
-      // free/platform pre-check runs before its walk, so a workspace that is
-      // both off-plan and unclaimed hears the plan verdict first.
-      if (facts.unclaimed === 1) return { outcome: "repo_unclaimed" };
-      throw new Error("targets-store: create changed no row although every guard held");
+      const facts = results[write.length]?.results?.[0] as CreateTargetFacts | undefined;
+      return classifyCreateTargetFacts(facts);
     },
 
     async getInWorkspace(workspaceId: string, targetId: string): Promise<ReviewTargetRow | null> {

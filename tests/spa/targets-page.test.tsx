@@ -99,7 +99,7 @@ const availableCard = (
 const offered = (
   row: InstallationRepositoryOption,
   claimed = false,
-): InstallationRepository => ({ ...row, claimed });
+): InstallationRepository => ({ ...row, claimed, claim_state: "claimed" });
 
 const repositories = (...rows: InstallationRepository[]): RepositoryOptionsState => ({
   state: "ok",
@@ -558,6 +558,7 @@ describe("add-repository dialog (static SSR)", () => {
       duplicates: [],
       refused: [],
       unclaimedRepoIds: [802],
+      authorization: null,
       error: "target_repo_unclaimed",
       refusal: true,
     });
@@ -795,9 +796,17 @@ type Wire = { url: string; method: string; body: string | null };
 const wireJson = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
-const listing = (rows: Array<{ repo_id: number; owner: string; name: string; claimed?: boolean }>) =>
+const listing = (
+  rows: Array<{
+    repo_id: number;
+    owner: string;
+    name: string;
+    claimed?: boolean;
+    claim_state?: "claimed" | "unclaimed";
+  }>,
+) =>
   wireJson({
-    repositories: rows.map((row) => ({ claimed: false, ...row })),
+    repositories: rows.map((row) => ({ claimed: false, claim_state: "claimed", ...row })),
     degraded: false,
   });
 
@@ -1187,7 +1196,7 @@ describe("add-repository dialog (mounted)", () => {
     }
   });
 
-  test("a repository the bot already holds elsewhere renders claimed, never selectable", async () => {
+  test("a repository the server marks claimed renders Added and is never selectable", async () => {
     const view = await mountTargets(
       createElement(AddRepositoryDialog, {
         locale: "en",
@@ -1213,13 +1222,13 @@ describe("add-repository dialog (mounted)", () => {
       expect(options).toHaveLength(2);
       expect(options[0]?.hasAttribute("disabled")).toBe(true);
       expect(options[1]?.hasAttribute("disabled")).toBe(false);
-      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.claimedElsewhere"));
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.alreadyAdded"));
     } finally {
       await view.unmount();
     }
   });
 
-  test("this workspace's own repository is tagged Added, a foreign claim Taken", async () => {
+  test("an existing target and a server-claimed row are both tagged Added; an unclaimed row stays selectable", async () => {
     const view = await mountTargets(
       createElement(AddRepositoryDialog, {
         locale: "en",
@@ -1243,7 +1252,7 @@ describe("add-repository dialog (mounted)", () => {
       await filter(view.win, "acme/");
       const text = view.dialog()?.textContent ?? "";
       expect(text).toContain(t("en", "targets.addDialog.alreadyAdded"));
-      expect(text).toContain(t("en", "targets.addDialog.claimedElsewhere"));
+      expect(text).not.toContain(t("en", "targets.addDialog.claimedElsewhere"));
     } finally {
       await view.unmount();
     }
@@ -1435,6 +1444,74 @@ describe("target create parser", () => {
     expect(parseTargetCreate(JSON.stringify({ message: "Server prose" }))).toBeNull();
     expect(parseTargetCreate(JSON.stringify({ created: "nope" }))).toBeNull();
     expect(parseTargetCreate("not json")).toBeNull();
+  });
+});
+
+describe("add-repository authorization handoff", () => {
+  const AUTHORIZE_URL = "https://github.com/login/oauth/authorize?client_id=acme-app&state=signed-state";
+
+  async function submitAuthorization(view: Awaited<ReturnType<typeof mountTargets>>): Promise<void> {
+    const addButton = [...view.win.document.querySelectorAll("button")].find(
+      (button) => button.textContent === t("en", "targets.add"),
+    );
+    await view.click(addButton as unknown as DomElement | undefined);
+    await filter(view.win, "api");
+    await view.click(repoOption(view.dialog(), "acme/api"));
+    await view.click(confirmButton(view.win));
+  }
+
+  test("an authorization_required answer navigates to GitHub's authorize URL", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
+        return wireJson({ authorization_required: true, authorize_url: AUTHORIZE_URL, repo_ids: [501] });
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps")) return appsWirePayload();
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api", claim_state: "unclaimed" }]);
+      }
+      return wireJson({});
+    });
+    const assigned: string[] = [];
+    const realAssign = view.win.location.assign.bind(view.win.location);
+    view.win.location.assign = (url: string | URL) => void assigned.push(String(url));
+    try {
+      await submitAuthorization(view);
+      expect(assigned).toEqual([AUTHORIZE_URL]);
+      expect(view.sent.filter((wire) => wire.url.endsWith("/api/targets") && wire.method === "POST")).toHaveLength(1);
+    } finally {
+      view.win.location.assign = realAssign;
+      await view.unmount();
+    }
+  });
+
+  test("a foreign authorize URL is refused, with no navigation and no false success", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
+        return wireJson({
+          authorization_required: true,
+          authorize_url: "https://evil.example/steal?state=signed-state",
+          repo_ids: [501],
+        });
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps")) return appsWirePayload();
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api", claim_state: "unclaimed" }]);
+      }
+      return wireJson({});
+    });
+    const assigned: string[] = [];
+    const realAssign = view.win.location.assign.bind(view.win.location);
+    view.win.location.assign = (url: string | URL) => void assigned.push(String(url));
+    try {
+      await submitAuthorization(view);
+      expect(assigned).toEqual([]);
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "common.saveFailed"));
+    } finally {
+      view.win.location.assign = realAssign;
+      await view.unmount();
+    }
   });
 });
 

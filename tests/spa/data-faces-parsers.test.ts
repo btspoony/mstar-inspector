@@ -5,7 +5,16 @@
  * into the page's error face instead of rendering an undefined value.
  */
 import { describe, expect, test } from "bun:test";
-import { formatCredits, parseApps, parseBotSettings, parseSettings, parseUsableBots } from "../../src/spa/pages/data";
+import {
+  authorizationRedirectHref,
+  formatCredits,
+  parseApps,
+  parseBotSettings,
+  parseInstallationRepositories,
+  parseSettings,
+  parseTargetCreate,
+  parseUsableBots,
+} from "../../src/spa/pages/data";
 import { CHAIN_MULTIPLIER_MAX, RP_PER_CREDIT_MAX } from "../../src/contracts/rp-limits";
 
 const chainRow = {
@@ -697,5 +706,77 @@ describe("amount guards — the parsers apply the writer's domain", () => {
     expect(
       parseBotSettings({ ...botPayload, quota_overrides: [{ workspaceId: "ws-2", monthlyRp: 0 }] }),
     ).toBeNull();
+  });
+});
+
+describe("repository authorization handoff", () => {
+  test("claim_state is required and carried on every listed repository", () => {
+    const parsed = parseInstallationRepositories({
+      repositories: [
+        { repo_id: 1, owner: "acme", name: "api", claimed: false, claim_state: "unclaimed" },
+        { repo_id: 2, owner: "acme", name: "web", claimed: true, claim_state: "claimed" },
+      ],
+      degraded: true,
+    });
+    expect(parsed).toEqual({
+      repositories: [
+        { repo_id: 1, owner: "acme", name: "api", claimed: false, claim_state: "unclaimed" },
+        { repo_id: 2, owner: "acme", name: "web", claimed: true, claim_state: "claimed" },
+      ],
+      degraded: true,
+    });
+    expect(parseInstallationRepositories({ repositories: [{ repo_id: 1, owner: "acme", name: "api", claimed: false }] })).toBeNull();
+    expect(
+      parseInstallationRepositories({
+        repositories: [{ repo_id: 1, owner: "acme", name: "api", claimed: false, claim_state: "taken" }],
+      }),
+    ).toBeNull();
+  });
+
+  test("parseTargetCreate reads the authorization handoff, and refuses a malformed one", () => {
+    expect(
+      parseTargetCreate(
+        JSON.stringify({
+          authorization_required: true,
+          authorize_url: "https://github.com/login/oauth/authorize?state=s",
+          repo_ids: [1, 2],
+        }),
+      ),
+    ).toEqual({
+      created: [],
+      duplicates: [],
+      refused: [],
+      unclaimedRepoIds: [],
+      authorization: {
+        authorizeUrl: "https://github.com/login/oauth/authorize?state=s",
+        repoIds: [1, 2],
+      },
+      error: null,
+      refusal: false,
+    });
+    expect(
+      parseTargetCreate(JSON.stringify({ authorization_required: true, authorize_url: "", repo_ids: [1] })),
+    ).toBeNull();
+    expect(
+      parseTargetCreate(JSON.stringify({ authorization_required: true, authorize_url: "x", repo_ids: ["1"] })),
+    ).toBeNull();
+    expect(parseTargetCreate(JSON.stringify({ authorization_required: "yes" }))).toBeNull();
+  });
+
+  test("the navigation guard accepts only GitHub's authorization endpoint under this workspace's base", () => {
+    const base = "/dashboard/acme";
+    expect(
+      authorizationRedirectHref(base, "https://github.com/login/oauth/authorize?client_id=x&state=s"),
+    ).toBe("https://github.com/login/oauth/authorize?client_id=x&state=s");
+    for (const [workspaceBase, url] of [
+      [base, "https://evil.example/login/oauth/authorize?state=s"],
+      [base, "https://github.com/other/path?state=s"],
+      [base, "https://github.com/login/oauth/authorize"],
+      [base, "javascript:alert(1)"],
+      ["https://evil.example/dashboard/acme", "https://github.com/login/oauth/authorize?state=s"],
+      ["/dashboard", "https://github.com/login/oauth/authorize?state=s"],
+    ] as const) {
+      expect(authorizationRedirectHref(workspaceBase, url), `${workspaceBase} ${url}`).toBeNull();
+    }
   });
 });

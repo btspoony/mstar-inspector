@@ -581,6 +581,81 @@ export async function isInstallationVisibleToUser(
   return false;
 }
 
+/** The user's installation ids for ONE App, or why the walk could not answer completely. */
+export type FetchUserInstallationsResult =
+  | { ok: true; installationIds: number[] }
+  | { ok: false; reason: "unusable" | "too_many" };
+
+/**
+ * The installations of ONE App that `userToken` can see — `GET
+ * /user/installations`, walking `Link rel="next"` within this module's budget.
+ * This is GitHub's own answer to "which installations is this user associated
+ * with", filtered to the App the flow names; the caller never enumerates the
+ * App's installations instead (that would expose installations belonging to
+ * other accounts).
+ *
+ * All-or-nothing like its siblings: a malformed page, an HTTP failure or a
+ * foreign next link is `unusable`; a walk that runs out of budget or pages is
+ * `too_many`. A partial list is never returned, so "nothing attached" can never
+ * be a truncated answer.
+ */
+export async function fetchUserInstallations(
+  userToken: string,
+  githubAppId: number,
+  budgetMs: number = LISTING_BUDGET_MS,
+): Promise<FetchUserInstallationsResult> {
+  const base = USER_INSTALLATIONS_URL;
+  try {
+    const headers = {
+      Authorization: `Bearer ${userToken}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "mstar-inspector",
+    };
+    const installationIds: number[] = [];
+    let url: string | null = `${base}?per_page=${USER_INSTALLATIONS_PER_PAGE}`;
+    const deadline = Date.now() + budgetMs;
+    for (let page = 0; url !== null; page += 1) {
+      if (page >= LISTING_MAX_PAGES) return { ok: false, reason: "too_many" };
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return { ok: false, reason: "too_many" };
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          signal: AbortSignal.timeout(Math.min(FETCH_TIMEOUT_MS, remainingMs)),
+          headers,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") return { ok: false, reason: "too_many" };
+        throw err;
+      }
+      if (!res.ok) {
+        await res.body?.cancel();
+        return { ok: false, reason: "unusable" };
+      }
+      const data = (await res.json().catch(() => null)) as { installations?: unknown } | null;
+      if (!Array.isArray(data?.installations)) return { ok: false, reason: "unusable" };
+      for (const entry of data.installations) {
+        const row = entry as { id?: unknown; app_id?: unknown } | null;
+        if (typeof row?.id !== "number" || !Number.isSafeInteger(row.id) || row.id <= 0) {
+          return { ok: false, reason: "unusable" };
+        }
+        if (typeof row.app_id !== "number" || !Number.isSafeInteger(row.app_id) || row.app_id <= 0) {
+          return { ok: false, reason: "unusable" };
+        }
+        // Other Apps' installations are not this flow's business.
+        if (row.app_id === githubAppId) installationIds.push(row.id);
+      }
+      const next = nextListPage(res.headers.get("link"), `${base}?`);
+      if (next.kind === "unusable") return { ok: false, reason: "unusable" };
+      url = next.kind === "next" ? next.url : null;
+    }
+    return { ok: true, installationIds: [...new Set(installationIds)] };
+  } catch {
+    return { ok: false, reason: "unusable" };
+  }
+}
+
 /** Mint the App JWT these installation reads share (throws on an unusable key). */
 export async function mintInstallationJwt(githubAppId: number, decryptedPem: string): Promise<string> {
   return mintAppJwt(githubAppId, decryptedPem);

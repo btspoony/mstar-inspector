@@ -35,6 +35,7 @@ function isRowDisabled(
   repo: InstallationRepository,
   existingRepoIds: ReadonlySet<number>,
 ): boolean {
+  // `claimed` is THIS workspace's live target: the repository is already added.
   return existingRepoIds.has(repo.repo_id) || repo.claimed;
 }
 
@@ -198,9 +199,8 @@ export function RepositoryComboboxPanel({
       ) : (
         <div className="max-h-76 overflow-y-auto py-1">
           {visible.map((repo, idx) => {
-            const added = existingRepoIds.has(repo.repo_id);
-            const claimed = !added && repo.claimed;
-            const rowDisabled = added || claimed;
+            const added = existingRepoIds.has(repo.repo_id) || repo.claimed;
+            const rowDisabled = added;
             const checked = added || selectedRepoIds.has(repo.repo_id);
             const isActive = idx === activeIndex && !rowDisabled;
             const rowId = optionId(listboxId, repo.repo_id);
@@ -248,8 +248,6 @@ export function RepositoryComboboxPanel({
                 </span>
                 {added ? (
                   <StatusBadge tone="neutral">{t(locale, "targets.addDialog.alreadyAdded")}</StatusBadge>
-                ) : claimed ? (
-                  <StatusBadge tone="warn">{t(locale, "targets.addDialog.claimedElsewhere")}</StatusBadge>
                 ) : null}
               </button>
             );

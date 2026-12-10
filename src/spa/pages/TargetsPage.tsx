@@ -54,6 +54,7 @@ import {
   type TargetPolicyPayload,
 } from "./TargetSettingsTab";
 import {
+  authorizationRedirectHref,
   parseInstallationRepositories,
   parseRepositoryApps,
   parseTargetCreate,
@@ -1096,6 +1097,18 @@ export function AddRepositoryDialog({
       const parsed = parseTargetCreate(body);
       if (parsed === null) {
         setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+        return;
+      }
+      // An unclaimed batch answered with a GitHub authorization handoff and
+      // zero writes: this workspace's base and GitHub's own endpoint are the
+      // only navigations allowed, then the page leaves for GitHub.
+      if (parsed.authorization !== null) {
+        const href = authorizationRedirectHref(base, parsed.authorization.authorizeUrl);
+        if (href === null) {
+          setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+          return;
+        }
+        window.location.assign(href);
         return;
       }
       // The plan/platform refusal is the rule the dialog already states; the

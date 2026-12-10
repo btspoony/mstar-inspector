@@ -1854,18 +1854,17 @@ describe("POST /setup/{appId}, App with a stored secret: the App user start", ()
     expect(cookies.filter((v) => v.startsWith(`${INTENT_COOKIE}=`))[0]).toContain("Max-Age=0");
     expect(cookies.some((v) => v.startsWith(`${BIND_COOKIE}=`))).toBe(false);
 
-    // The signed state carries the result page as its landing.
+    // The signed state is the ATTACH intent, with no free-form landing URL.
     const state = location.searchParams.get("state") ?? "";
     const decoded = JSON.parse((await verifyValue(state, SESSION_SECRET)) ?? "{}") as Record<string, unknown>;
     expect(decoded.kind).toBe("app-user");
     expect(decoded.appId).toBe(APP);
     expect(decoded.githubAppId).toBe(GITHUB_APP_ID);
+    expect(decoded.intent).toBe("attach");
     expect(decoded.installationId).toBe(INSTALLATION);
     expect(decoded.workspaceId).toBe(SECOND);
     expect(decoded.login).toBe("alice");
-    expect(decoded.returnTo).toBe(
-      `/setup/${APP}/result?installation_id=${INSTALLATION}&workspace=${SECOND}`,
-    );
+    expect(decoded.returnTo).toBeUndefined();
   });
 
   test("a secret with a NULL client id answers the incomplete notice on the GET, with no GitHub call", async () => {
