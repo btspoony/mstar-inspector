@@ -1,0 +1,143 @@
+{
+  "$comment": "Offline pressure cases for the investigate-live-review skill. Each case pins one fail-closed gate or one read-only surface property; no case contacts GitHub or Cloudflare. Run with the command block recorded in the task report.",
+  "gates": {
+    "G1": "environment is a closed set (staging | production), rejected before any cloud read",
+    "G2": "the PR URL names exactly one pull request on github.com, rejected before any cloud read",
+    "G3": "one head: HEAD from headRefOid is the only head the investigation may use",
+    "G4": "one check generation: the selected run carries mstar-check:v1:<check-attempt-uuid>:<generation>",
+    "G5": "the review_checks row is the anchor: id, generation and external_id all equal the check run's",
+    "G6": "one chain: every later fact carries this attempt_id or a delivery_key from this chain"
+  },
+  "surface": {
+    "allowed_command_prefixes": [
+      "gh pr view ",
+      "gh api ",
+      "wrangler workflows instances describe ",
+      "wrangler d1 execute "
+    ],
+    "forbidden_arguments": [
+      "--force",
+      " --method POST",
+      "trigger",
+      "terminate",
+      "restart",
+      "pause",
+      "resume",
+      "send-event",
+      "delete",
+      "deploy",
+      "purge",
+      "replay",
+      "wrangler tail",
+      "INSERT ",
+      "UPDATE ",
+      "DELETE ",
+      "DROP ",
+      "ALTER ",
+      "CREATE "
+    ],
+    "sql_leading_keyword": "SELECT"
+  },
+  "cases": [
+    {
+      "id": "unsupported-environment-alias",
+      "inputs": { "environment": "prod", "pr_url": "https://github.com/acme/widget/pull/12" },
+      "expect": { "decision": "reject", "gate": "G1", "cloud_reads": 0 }
+    },
+    {
+      "id": "unsupported-environment-other",
+      "inputs": { "environment": "dev", "pr_url": "https://github.com/acme/widget/pull/12" },
+      "expect": { "decision": "reject", "gate": "G1", "cloud_reads": 0 }
+    },
+    {
+      "id": "unsupported-environment-empty",
+      "inputs": { "environment": "", "pr_url": "https://github.com/acme/widget/pull/12" },
+      "expect": { "decision": "reject", "gate": "G1", "cloud_reads": 0 }
+    },
+    {
+      "id": "staging-accepted",
+      "inputs": { "environment": "staging", "pr_url": "https://github.com/acme/widget/pull/12" },
+      "expect": { "decision": "accept", "gate": null, "env_flag": "" }
+    },
+    {
+      "id": "production-accepted",
+      "inputs": { "environment": "production", "pr_url": "https://github.com/acme/widget/pull/12/checks?diff=split" },
+      "expect": { "decision": "accept", "gate": null, "env_flag": "--env production" }
+    },
+    {
+      "id": "non-github-pr-url",
+      "inputs": { "environment": "staging", "pr_url": "https://gitlab.com/acme/widget/-/merge_requests/12" },
+      "expect": { "decision": "reject", "gate": "G2", "cloud_reads": 0 }
+    },
+    {
+      "id": "pull-url-without-number",
+      "inputs": { "environment": "staging", "pr_url": "https://github.com/acme/widget/pull/" },
+      "expect": { "decision": "reject", "gate": "G2", "cloud_reads": 0 }
+    },
+    {
+      "id": "issue-url-not-a-pr",
+      "inputs": { "environment": "staging", "pr_url": "https://github.com/acme/widget/issues/12" },
+      "expect": { "decision": "reject", "gate": "G2", "cloud_reads": 0 }
+    },
+    {
+      "id": "stale-head",
+      "inputs": {
+        "environment": "staging",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "row_head_sha": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567"
+      },
+      "expect": { "decision": "reject", "gate": "G3", "diagnosis": "not-this-head" }
+    },
+    {
+      "id": "superseded-check-generation",
+      "inputs": {
+        "environment": "staging",
+        "check_external_id": "mstar-check:v1:19fc3181-690f-4b61-a725-e55163932673:2",
+        "row_external_id": "mstar-check:v1:19fc3181-690f-4b61-a725-e55163932673:1"
+      },
+      "expect": { "decision": "reject", "gate": "G4", "reason": "generation-or-id-mismatch" }
+    },
+    {
+      "id": "check-attempt-id-used-as-attempt-id",
+      "inputs": {
+        "environment": "production",
+        "check_id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673"
+      },
+      "expect": { "decision": "reject", "gate": "G5", "reason": "check-id-is-not-an-attempt-id" }
+    },
+    {
+      "id": "attempt-key-mismatch",
+      "inputs": {
+        "environment": "production",
+        "check_attempt_key": "[\"app-a\",1,\"acme\",\"widget\",12,\"6f1c2b0e\",\"pull_request\",\"opened\"]",
+        "launch_attempt_key": "[\"app-a\",1,\"acme\",\"widget\",12,\"0a1b2c3d\",\"pull_request\",\"opened\"]"
+      },
+      "expect": { "decision": "reject", "gate": "G5", "reason": "pair-does-not-bind" }
+    },
+    {
+      "id": "matched-chain",
+      "inputs": {
+        "environment": "staging",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+        "generation": 2,
+        "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:2",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673"
+      },
+      "expect": { "decision": "accept", "gate": "G5", "reason": null }
+    },
+    {
+      "id": "second-attempt-same-head",
+      "inputs": {
+        "environment": "staging",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "attempt_ids": [
+          "19fc3181-690f-4b61-a725-e55163932673",
+          "3b7de2af-5c22-4b46-8f10-2a91d4c7e005"
+        ]
+      },
+      "expect": { "decision": "isolate", "gate": "G6", "reported_attempts": 1 }
+    }
+  ]
+}
