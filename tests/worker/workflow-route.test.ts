@@ -195,6 +195,37 @@ describe("review route — the workflow is the only paid route", () => {
   });
 });
 
+describe("review route — a deterministic input refusal is never retried", () => {
+  test("the oversized adoption input settles once: ack, no queue retry, one failure row", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const db = await createSeededTestD1();
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        startAttempt: async (deps, ref) => {
+          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
+        },
+      },
+    );
+
+    // No throw: the step's deterministic refusal is a recorded outcome, so the
+    // platform has nothing to retry and the message is acknowledged.
+    await consumer(h.makeBatch(makePayload() as ReviewJobPayload));
+
+    expect(h.messageRetryCalls).toHaveLength(0);
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(steps.filter((step) => step.name === "prepare")).toHaveLength(1);
+    expect(steps.map((step) => step.name)).not.toContain("review");
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    expect(failureRows(db)).toHaveLength(1);
+    expect(failureRows(db)[0]!.error_code).toBe("review.input.oversized");
+  });
+});
+
 describe("review route — every handoff is a durable record", () => {
   test("the handoff row is written before the instance is created", async () => {
     const db = await createSeededTestD1();

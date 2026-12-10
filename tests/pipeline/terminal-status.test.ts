@@ -34,7 +34,13 @@ const T0 = 1_700_000_000_000;
 const DEADLINE = T0 + CHECK_LEASE_MS;
 const GATE: ReviewGate = { minScore: 80, passVerdicts: ["ship it"] };
 
-const APPROVED: readonly CheckFailureStatus[] = ["paused", "unknown-failure", "budget-stop", "cap-stop"];
+const APPROVED: readonly CheckFailureStatus[] = [
+  "paused",
+  "unknown-failure",
+  "budget-stop",
+  "cap-stop",
+  "input-refused",
+];
 
 const BUDGET_RECORD = {
   kind: "budget-exhausted" as const,
@@ -98,9 +104,14 @@ async function claimed(db: TestD1, deliveryId?: string): Promise<{ attemptId: st
 }
 
 describe("the approved wording set (compass D9)", () => {
-  test("exactly four categories, each with its fixed approved text", () => {
-    expect(Object.keys(TERMINAL_FAILURE_TEXT).sort()).toEqual(["cap-stop", "paused", "unknown-failure"]);
-    expect(APPROVED).toHaveLength(4);
+  test("exactly five categories, each with its fixed approved text", () => {
+    expect(Object.keys(TERMINAL_FAILURE_TEXT).sort()).toEqual([
+      "cap-stop",
+      "input-refused",
+      "paused",
+      "unknown-failure",
+    ]);
+    expect(APPROVED).toHaveLength(5);
     for (const status of APPROVED) {
       const text = terminalFailureSummary(status, BUDGET_RECORD);
       expect(terminalFailureSummary(status, BUDGET_RECORD)).toBe(text);
@@ -111,6 +122,7 @@ describe("the approved wording set (compass D9)", () => {
     expect(TERMINAL_FAILURE_TEXT["unknown-failure"]).toContain("mentioning the review bot in a PR comment");
     expect(TERMINAL_FAILURE_TEXT["cap-stop"]).toContain("maximum review duration");
     expect(TERMINAL_FAILURE_TEXT["cap-stop"]).toContain("mentioning the review bot in a PR comment");
+    expect(TERMINAL_FAILURE_TEXT["input-refused"]).toContain("review input limit");
   });
 
   test("no approved text carries an error, a stack, a provider or an HTTP status", () => {
@@ -134,6 +146,7 @@ describe("every terminal path persists a category (or deliberately none)", () =>
 
   const paths: ReadonlyArray<{ path: string; decided: CheckConclusion; status: CheckFailureStatus | null }> = [
     { path: "pre-publication-failure", decided: decideConclusion({ executor: null, proof: null, outcome: "pre-publication-failure", gate: GATE, review: null }), status: "unknown-failure" },
+    { path: "input-refused", decided: decideConclusion({ executor: null, proof: null, outcome: "input-refused", gate: GATE, review: null }), status: "input-refused" },
     { path: "degraded-not-posted", decided: decideConclusion({ executor: null, proof: null, outcome: "degraded-not-posted", gate: GATE, review: null }), status: "unknown-failure" },
     { path: "publication-unknown", decided: decideConclusion({ executor: null, proof: null, outcome: "publication-unknown", gate: GATE, review: null }), status: "unknown-failure" },
     { path: "expired-without-proof", decided: decideConclusion({ executor: null, proof: null, outcome: "expired", gate: GATE, review: null }), status: "unknown-failure" },
@@ -397,7 +410,7 @@ describe("the category is frozen with the intent (migration 0087)", () => {
     }
   });
 
-  test("the schema refuses a category outside the approved four", async () => {
+  test("the schema refuses a category outside the approved five", async () => {
     const db = seededDb();
     const { attemptId } = await claimed(db);
     expect(() =>

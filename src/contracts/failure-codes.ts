@@ -21,6 +21,7 @@ export const FAILURE_CODES = [
   "review.container.retired",
   "review.budget.preparation_spent",
   "review.budget.runner_spent",
+  "review.input.oversized",
   "review.paid.reply_lost",
   "review.output.invalid",
   "review.output.degraded_published",
@@ -76,6 +77,8 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
     "This review did not get past its preparation within its time budget. Nothing was charged.",
   "review.budget.runner_spent":
     "This review used up its time budget while analysing the changes. Nothing was published.",
+  "review.input.oversized":
+    "This review was refused because the material prepared for it is larger than the review input limit allows. Nothing was charged. Reduce the size of this change, or ask a workspace owner to raise the review input limit, then trigger a new review.",
   "review.paid.reply_lost":
     "The review process was started but its result never came back. Whether it finished is unknown, and nothing was published.",
   "review.output.invalid":

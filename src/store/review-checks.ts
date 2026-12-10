@@ -78,7 +78,7 @@ export type CheckRecoveryState = "pending" | "done" | "remote-unconfirmed" | "lo
  * an error. A review that produced a verdict has no category — a missed gate is
  * a result, not a failure — and a waiting attempt has none either.
  */
-export type CheckFailureStatus = "paused" | "unknown-failure" | "budget-stop" | "cap-stop";
+export type CheckFailureStatus = "paused" | "unknown-failure" | "budget-stop" | "cap-stop" | "input-refused";
 
 /** The immutable identity of one attempt generation (spec §7.9). */
 export type CheckIdentity = {

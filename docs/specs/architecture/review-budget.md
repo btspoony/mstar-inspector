@@ -678,10 +678,16 @@ tier table, the per-tier floors, the saturation point or the refusal vocabulary 
 
 A paid result can be durable while its Workflow instance is gone. `collect` needs the prepared attempt,
 which existed only in the step's recorded result, so the live path writes it down ONCE: the prepare
-step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_input_json` (bounded by the
-prepare step-result bound) and arms `adoption_next_attempt_ms`, both BEFORE the paid step. A snapshot
-that cannot be encoded, does not round-trip, cannot be stored or would redefine an existing input
-REFUSES the paid step.
+step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_input_json` and arms
+`adoption_next_attempt_ms`, both BEFORE the paid step. The effective bound is the workspace's
+`adoption_input_max_bytes`, read ONCE at that point and clamped to the platform ceiling
+(`WORKFLOW_INPUT_MAX_BYTES`): an absent, retired or unreadable choice answers the SAME ceiling rather
+than inventing a stricter bound. A snapshot above that bound is a DETERMINISTIC refusal — the step
+returns a terminal `review.input.oversized` record, with one classified diagnostic carrying the measured
+bytes, the limit and the heaviest retained field NAMES (attribution hints, never a partition and never a
+value), so the platform retries nothing and no paid call starts. A snapshot that cannot be serialized,
+does not round-trip, cannot be stored or would redefine an existing input also REFUSES the paid step;
+only the size refusal is terminal-by-classification — the others remain ordinary retryable failures.
 
 `reconcileReviewRoute` runs the adoption family before the generic lanes:
 
