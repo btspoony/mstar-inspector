@@ -1,7 +1,7 @@
 ---
 module: review attempt lifecycle
 date: 2026-11-21
-last_updated: 2026-12-03
+last_updated: 2026-12-10
 problem_type: best_practice
 category: best-practices
 severity: high
@@ -106,3 +106,13 @@ The settlement replayer is a state machine over durable facts, not a retry loop 
 10. **A failed webhook has no automatic redelivery.** When a D1 admission fault rejects the request, document manual GitHub redelivery as the recovery owner or implement a durable retry path; never claim the platform will retry it.
 
 These rules make the recovery boundary explicit: the store proves ownership, the write enforces it, and admission honors the durable fact rather than a timing assumption.
+
+## Guarded claim and authorization writes
+
+Repository-claim and target writers apply the same rule at the other end of the lifecycle: a decision is durable only where the write enforces it. Five shapes recurred while the claim flow was rebuilt:
+
+1. **A guarded batch statement that changes zero rows is a refusal, not a no-op.** Each statement in a `db.batch` runs against the facts as of that statement, and a later success does not undo an earlier zero-change statement. Couple every dependent write to the statement it depends on (`... WHERE changes() > 0`) and end the batch with a probe that turns the zero-change refusal into a named outcome — `remove` in `src/dashboard/targets-store.ts` gates its claim release this way, and `targetActorProbe` plus `CREATE_TARGET_CLASSIFY_SQL` name the refusal instead of leaving a silent partial write.
+2. **A claim and the row it authorizes carry the same eligibility predicates.** `claimAndCreateTarget` in `src/dashboard/apps-store.ts` passes the target's duplicate, legacy-ambiguity and plan/platform gates into the claim insert (`extraGuard`) and re-checks the acting manager inside both target writes (`CreateTargetWriteGuard`). A predicate that lives only in the first statement leaves a new orphan claim behind when the second refuses.
+3. **Detach mirrors attach.** `remove` soft-deletes the live target and releases only that target's claim in one batch, with the live owner/admin membership guard on the soft delete itself. Re-checking authority only on the route's read lets a demotion between read and write release a claim the workspace no longer holds.
+4. **Read authorization facts per response; cache only upstream data.** `InstallationReposCacheBucket` in `src/dashboard/index.ts` holds GitHub's own repository listing, while claims, live targets and legacy bindings are re-read for every response. An in-memory claim view invalidated on write cannot be authoritative: another isolate's write never reaches this isolate's cache, so a page built from it offers a repository another workspace already took.
+5. **Association needs the strongest readable proof, and fails closed.** `proveInstallationAdmin` accepts the installation account being the acting login (`User`) or the login's org membership proven `active` + `admin`; a proven `member` is a refusal and an unreadable proof is a refusal. Readable membership is enough to see an installation and not enough to attach it.
