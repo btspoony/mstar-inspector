@@ -282,8 +282,7 @@ import {
   INLINE_RESOLVE_BUDGET_MS,
   POST_RUNNER_READ_BUDGET_MS,
   runnerTimeoutMs,
-  STEP_RESULT_MAX_BYTES,
-  STEP_RESULT_SAFETY_BYTES,
+  WORKFLOW_INPUT_MAX_BYTES,
   parseNumstatSize,
   requestRunnerBudget,
 } from "../review-budget";
@@ -3818,6 +3817,16 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
   if (err instanceof MovedHeadError && ctx.phase === "prepare") {
     return { ...base, class: "moved-head", phase: "prepare" };
   }
+  if (err instanceof WorkflowInputOverflowError) {
+    // A deterministic refusal, so it is a TERMINAL record rather than a throw:
+    // the platform's retry policy never sees it, and nothing paid was started.
+    return {
+      ...base,
+      class: "failure",
+      code: "review.input.oversized",
+      sendAttemptPublicationId: null,
+    };
+  }
   return null;
 }
 
@@ -7268,12 +7277,6 @@ export type WorkflowInputSnapshot = {
 };
 
 export const WORKFLOW_INPUT_VERSION = 1;
-/**
- * The snapshot is bounded exactly like the prepare step result it duplicates:
- * a prepared attempt that fits its step fits its snapshot, so the bound refuses
- * only a value the platform would already have refused.
- */
-export const WORKFLOW_INPUT_MAX_BYTES = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
 
 /**
  * The discussion fields recovery reads back: coverage, digest and the thread
@@ -7324,15 +7327,80 @@ function recoveryPrepared(prepared: PreparedAttempt): PreparedAttempt {
   };
 }
 
-/** Serialize the snapshot, or null when it cannot be stored within its bound. */
-export function encodeWorkflowInput(ref: AttemptRef, prepared: PreparedAttempt): string | null {
+/** How many heaviest retained fields an overflow attributes. */
+const OVERFLOW_SECTIONS_MAX = 3;
+
+/**
+ * One measured look at the adoption snapshot: the serialized form when it fits,
+ * or the measurements a refusal needs. `unserializable` stays a THIRD outcome
+ * because it is a defect in the value, not a size decision.
+ */
+export type WorkflowInputInspection =
+  | { kind: "ok"; json: string }
+  | {
+      kind: "overflow";
+      bytes: number;
+      limit: number;
+      /**
+       * Attribution HINTS, never a partition: the heaviest retained top-level
+       * prepared fields by serialized size. Names and integers only — no value
+       * ever leaves this function.
+       */
+      sections: string[];
+    }
+  | { kind: "unserializable" };
+
+/**
+ * The typed deterministic refusal: an adoption input above its effective bound
+ * is not a transient fault, so the phase settles it instead of retrying it.
+ * Carries measurements and field names only.
+ */
+export class WorkflowInputOverflowError extends Error {
+  constructor(
+    readonly bytes: number,
+    readonly limit: number,
+    readonly sections: readonly string[],
+  ) {
+    super(`the adoption input is ${bytes} bytes, above its ${limit}-byte bound (heaviest fields: ${sections.join(", ")})`);
+    this.name = "WorkflowInputOverflowError";
+  }
+}
+
+/** The heaviest retained prepared fields, by serialized UTF-8 size. */
+function heaviestSections(prepared: PreparedAttempt): string[] {
+  const encoder = new TextEncoder();
+  return Object.entries(prepared as unknown as Record<string, unknown>)
+    .map(([name, value]) => ({ name, bytes: encoder.encode(JSON.stringify(value) ?? "").byteLength }))
+    .sort((a, b) => b.bytes - a.bytes || (a.name < b.name ? -1 : 1))
+    .slice(0, OVERFLOW_SECTIONS_MAX)
+    .map((section) => section.name);
+}
+
+/**
+ * Serialize the snapshot and measure it ONCE against the effective bound. The
+ * platform ceiling still applies: a caller's limit is clamped to it, never
+ * raised past it.
+ */
+export function inspectWorkflowInput(
+  ref: AttemptRef,
+  prepared: PreparedAttempt,
+  limitBytes: number,
+): WorkflowInputInspection {
+  const snapshot: WorkflowInputSnapshot = {
+    version: WORKFLOW_INPUT_VERSION,
+    ref,
+    prepared: recoveryPrepared(prepared),
+  };
   let json: string;
   try {
-    json = JSON.stringify({ version: WORKFLOW_INPUT_VERSION, ref, prepared: recoveryPrepared(prepared) });
+    json = JSON.stringify(snapshot);
   } catch {
-    return null;
+    return { kind: "unserializable" };
   }
-  return new TextEncoder().encode(json).byteLength <= WORKFLOW_INPUT_MAX_BYTES ? json : null;
+  const bytes = new TextEncoder().encode(json).byteLength;
+  const limit = Math.min(limitBytes, WORKFLOW_INPUT_MAX_BYTES);
+  if (bytes <= limit) return { kind: "ok", json };
+  return { kind: "overflow", bytes, limit, sections: heaviestSections(snapshot.prepared) };
 }
 
 /**
@@ -8135,6 +8203,11 @@ async function settleAttemptFailureCore(
   await claimCheckForConclusion();
   if (sendAttempt !== null) {
     await check?.terminalize(sendAttempt.publicationId, "publication-unknown", undefined, undefined, failureDetail);
+  } else if (code === "review.input.oversized") {
+    // Its own category: a deterministic input refusal is neither an
+    // infrastructure fault nor a publication loss, and the approved sentence
+    // carries no measurement.
+    await check?.terminalize(null, "input-refused");
   } else {
     await check?.terminalize(null, "pre-publication-failure", undefined, undefined, failureDetail);
   }

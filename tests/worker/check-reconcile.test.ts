@@ -7793,3 +7793,80 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(debtRow(db).resolved_ms).not.toBeNull();
   });
 });
+
+describe("the frozen input-refused category survives recovery", () => {
+  test("a deferred re-send delivers the same category and the approved sentence", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db, {
+      nowMs: T0,
+      holder: "consumer:x",
+      executionDeadlineMs: T0 + 900_000,
+    });
+    const attemptId = attempt.identity.attemptId;
+    // The live settlement's freeze: the intent, its approved text and the
+    // category land in ONE fenced write; the send is still owed.
+    expect(
+      await setCheckDesired(
+        db,
+        attemptId,
+        lease,
+        {
+          desired: "failure",
+          title: CHECK_NAME,
+          summary: TERMINAL_FAILURE_TEXT["input-refused"],
+          failureStatus: "input-refused",
+        },
+        null,
+        T0,
+      ),
+    ).toBe(true);
+    // Hand the row to recovery exactly as a lapsed live lease does.
+    db.raw.prepare("UPDATE review_checks SET holder = NULL, lease_until_ms = NULL WHERE id = ?").run(attemptId);
+
+    let delivered: { status?: string | null; summary: string } | null = null;
+    const fetchStub = stubFetch();
+    try {
+      // Before its deadline a frozen failure waits for a publication proof, so
+      // the re-send is the post-deadline pass — the same instant the live lease
+      // would have lapsed.
+      const summary = await run(db, {
+        now: () => T0 + 900_001,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          // The remote run is still open, so the frozen conclusion must be SENT.
+          begin: async (identity) => ({
+            kind: "ready",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          fetch: async (identity) => ({
+            kind: "found",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          complete: async (identity, _id, conclusion) => {
+            delivered = { status: conclusion.failureStatus, summary: conclusion.summary };
+            return {
+              kind: "completed",
+              remote: remoteFor(identity, { conclusion: "failure", summary: conclusion.summary }),
+            };
+          },
+        }),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+
+    // The assignment happens inside the transport callback, so read it through
+    // a widening cast rather than the narrowed initialiser.
+    const seen = delivered as { status?: string | null; summary: string } | null;
+    expect(seen).toEqual({
+      status: "input-refused",
+      summary: TERMINAL_FAILURE_TEXT["input-refused"],
+    });
+    const row = await rawRow(db, attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("input-refused");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["input-refused"]);
+    expect(row.observed).toBe("failure");
+  });
+});

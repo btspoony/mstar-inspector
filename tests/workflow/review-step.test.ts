@@ -384,3 +384,52 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     expect(boundary).toBeNull();
   });
 });
+
+describe("the adoption input's effective bound is a workspace choice", () => {
+  test("an oversized input refuses the prepare ONCE: no review step, no paid command, one classified fact", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    // The workspace's own choice, below the platform ceiling, proves the bound
+    // is resolved from the workspace AT PREPARE TIME rather than hard-coded.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const calls: StepCall[] = [];
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble(calls), async () => {});
+    await Promise.allSettled(pending);
+
+    const names = calls.map((call) => call.name).filter((name) => name !== "attempt-log");
+    expect(names.filter((name) => name === "prepare")).toHaveLength(1);
+    expect(names).not.toContain("review");
+    expect(names).not.toContain("collect");
+    expect(names).not.toContain("publish");
+    // No paid work: the runner's marked command was never issued.
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+
+    const failures = db.raw.prepare("SELECT error_code FROM review_failures").all() as Array<{ error_code: string }>;
+    expect(failures).toEqual([{ error_code: "review.input.oversized" }]);
+
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_review_classified'",
+      )
+      .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+    expect(classified).toHaveLength(1);
+    const data = JSON.parse(classified[0]!.data_json) as Record<string, unknown>;
+    expect(data.class).toBe("adoption_input_overflow");
+    expect(data.max_bytes).toBe(1);
+    expect(Number.isInteger(data.required_bytes)).toBe(true);
+    expect(data.required_bytes as number).toBeGreaterThan(1);
+    expect(Array.isArray(data.overflow_sections)).toBe(true);
+    expect(data.overflow_sections as string[]).toContain("diffText");
+    // Names and counts only: every string is a short name, never input content.
+    for (const value of Object.values(data)) {
+      if (typeof value === "string") expect(value.length).toBeLessThan(64);
+    }
+  });
+});

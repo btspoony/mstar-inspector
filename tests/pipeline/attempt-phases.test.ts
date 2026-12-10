@@ -25,6 +25,7 @@ import { createConsumerHarness, failureRows, makePayload } from "../helpers/cons
 import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import {
@@ -95,7 +96,9 @@ const {
   settleAttemptFailure,
   settleAttemptFailureResult,
   decodeWorkflowInput,
-  encodeWorkflowInput,
+  inspectWorkflowInput,
+  failureCodeOf,
+  WorkflowInputOverflowError,
   settleSkippedRow,
   transientFactsOf,
 } = await import("../../src/pipeline/review-attempt-execution");
@@ -114,6 +117,16 @@ import type { ChecksOctokit } from "../../src/pipeline/checks";
 
 const TEST_RUNNER_KEY = `${TEST_APP_ID}:${TEST_APP_ID}`; // composite appId:botId — consumer.ts writes it so; both equal this release
 const ATTEMPT_ID = "attempt-4b-0001";
+
+/** The adoption snapshot as the stored JSON string, at the platform ceiling. */
+function snapshotJson(ref: AttemptRef, prepared: PreparedAttempt): string {
+  const inspected = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
+  if (inspected.kind !== "ok") {
+    throw new Error(`the test prepared attempt has no encodable snapshot (${inspected.kind})`);
+  }
+  return inspected.json;
+}
+
 const SCOPE: Scope = {
   appId: TEST_APP_ID,
   installationId: 123,
@@ -2616,8 +2629,7 @@ describe("the SEC-01 publish gate", () => {
       });
     });
     expect(prepared.recheckInput).toBeDefined();
-    const json = encodeWorkflowInput(ref, prepared);
-    if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+    const json = snapshotJson(ref, prepared);
     const decoded = decodeWorkflowInput(json, {
       attemptId: ref.attemptId,
       payload: ref.payload,
@@ -4544,8 +4556,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         // must carry the same instant the snapshot names.
         deadlineMs: base.ref.deadlineMs,
       });
-      const json = encodeWorkflowInput(base.ref, base.prepared);
-      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      const json = snapshotJson(base.ref, base.prepared);
       await storeWorkflowInput(base.db as never, {
         attemptId: ATTEMPT_ID,
         deliveryKey: deliveryKeyOf(payload),
@@ -5033,8 +5044,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       base.db.raw.prepare("DELETE FROM review_checks").run();
       // The snapshot is BUILT with the same expired instant: the frozen deadline
       // is part of the attempt's identity, not something to rewrite later.
-      const json = encodeWorkflowInput({ ...base.ref, deadlineMs: expiredDeadline }, base.prepared);
-      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      const json = snapshotJson({ ...base.ref, deadlineMs: expiredDeadline }, base.prepared);
       await storeWorkflowInput(base.db as never, {
         attemptId: ATTEMPT_ID,
         deliveryKey: deliveryKeyOf(payload),
@@ -5523,8 +5533,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // The headless delivery's snapshot must itself carry a null payload head:
       // the reviewed head is the authority, never an inferred one.
       const payload = { ...ref.payload, head_sha: null };
-      const json = encodeWorkflowInput({ ...ref, payload }, prepared);
-      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      const json = snapshotJson({ ...ref, payload }, prepared);
       // The reviewed head is the only authority a headless delivery has.
       expect(
         decodeWorkflowInput(json, {
@@ -11002,5 +11011,170 @@ describe("the review-attempt log · fix 2 regressions", () => {
       }),
     ]);
     expect(classified[0]!.required_bytes as number).toBeGreaterThan(8_192);
+  });
+});
+
+describe("the adoption-input inspection and its typed refusal", () => {
+  type Prepared = Awaited<ReturnType<typeof prepareAttempt>>;
+
+  async function preparedAttempt(): Promise<{ ref: AttemptRef; prepared: PreparedAttempt }> {
+    const { deps } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    const step: Prepared = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    return { ref, prepared: step.prepared };
+  }
+
+  test("the exact byte boundary is accepted and one byte over is refused with the measurement", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const at = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
+    if (at.kind !== "ok") throw new Error(`the fixture snapshot does not fit the ceiling: ${at.kind}`);
+    const bytes = new TextEncoder().encode(at.json).byteLength;
+    expect(inspectWorkflowInput(ref, prepared, bytes)).toEqual(at);
+    expect(inspectWorkflowInput(ref, prepared, bytes - 1)).toMatchObject({ kind: "overflow", bytes, limit: bytes - 1 });
+  });
+
+  test("the bound is measured in UTF-8 bytes, never in code units", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const ascii = { ...prepared, diffText: "a".repeat(20_000) };
+    const wide = { ...prepared, diffText: "é".repeat(20_000) };
+    const fitted = inspectWorkflowInput(ref, ascii, WORKFLOW_INPUT_MAX_BYTES);
+    if (fitted.kind !== "ok") throw new Error(`the ascii snapshot does not fit: ${fitted.kind}`);
+    const limit = new TextEncoder().encode(fitted.json).byteLength;
+    expect(inspectWorkflowInput(ref, ascii, limit).kind).toBe("ok");
+    const overflow = inspectWorkflowInput(ref, wide, limit);
+    if (overflow.kind !== "overflow") throw new Error(`the multibyte snapshot was not refused: ${overflow.kind}`);
+    expect(overflow.limit).toBe(limit);
+    // Same character count, two bytes per character: exactly 20,000 more bytes.
+    expect(overflow.bytes).toBe(limit + 20_000);
+  });
+
+  test("a caller's bound can never raise the platform ceiling", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const overflow = inspectWorkflowInput(
+      ref,
+      { ...prepared, diffText: "x".repeat(WORKFLOW_INPUT_MAX_BYTES) },
+      WORKFLOW_INPUT_MAX_BYTES * 10,
+    );
+    if (overflow.kind !== "overflow") throw new Error(`the oversized snapshot was not refused: ${overflow.kind}`);
+    expect(overflow.limit).toBe(WORKFLOW_INPUT_MAX_BYTES);
+  });
+
+  test("overflow attributes the heaviest retained fields by name, never by value", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const marker = "LEAK-MARKER-VALUE";
+    const diffHeavy = inspectWorkflowInput(ref, { ...prepared, diffText: marker.repeat(1_000) }, 1_024);
+    if (diffHeavy.kind !== "overflow") throw new Error("a diff-heavy snapshot was not refused");
+    expect(diffHeavy.sections[0]).toBe("diffText");
+    expect(JSON.stringify(diffHeavy)).not.toContain(marker);
+
+    const targets = Array.from({ length: 40 }, (_, index) => ({
+      rowId: `row-${index}`,
+      findingId: `finding-${index}`,
+      original: {
+        title: "t",
+        body: "",
+        filePath: "src/a.ts",
+        lineStart: 1,
+        lineEnd: 1,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: null,
+      associationIds: Array.from({ length: 20 }, (_, id) => `association-${index}-${id}-${"y".repeat(40)}`),
+    }));
+    const targetHeavy = inspectWorkflowInput(ref, { ...prepared, diffText: "", targets }, 1_024);
+    if (targetHeavy.kind !== "overflow") throw new Error("a target-heavy snapshot was not refused");
+    expect(targetHeavy.sections[0]).toBe("targets");
+  });
+
+  test("absent optional fields are never named, and the result carries integers only", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    expect(prepared.recheckInput).toBeUndefined();
+    expect(prepared.prContext).toBeUndefined();
+    const overflow = inspectWorkflowInput(ref, prepared, 1);
+    if (overflow.kind !== "overflow") throw new Error("a 1-byte bound did not refuse the snapshot");
+    expect(overflow.sections).not.toContain("recheckInput");
+    expect(overflow.sections).not.toContain("prContext");
+    expect(Number.isInteger(overflow.bytes)).toBe(true);
+    expect(Number.isInteger(overflow.limit)).toBe(true);
+    expect(overflow.sections.length).toBeLessThanOrEqual(3);
+  });
+
+  test("a value that cannot be serialized stays a distinct outcome, never an overflow", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(inspectWorkflowInput(ref, { ...prepared, modelChain: circular as unknown as string }, 1)).toEqual({
+      kind: "unserializable",
+    });
+  });
+
+  test("the typed refusal classifies as a terminal review.input.oversized failure", () => {
+    const failure = phaseFailureRecord(
+      {
+        phase: "prepare",
+        stage: "pipeline",
+        headSha: SHA,
+        runnerReturned: false,
+        tier: "default",
+        budgetMs: 0,
+        changedLines: null,
+        sendAttemptPublicationId: null,
+      },
+      new WorkflowInputOverflowError(2_048, 1_024, ["diffText"]),
+    );
+    expect(failure).toMatchObject({ class: "failure", code: "review.input.oversized", phase: "prepare" });
+    if (failure === null) throw new Error("the typed refusal produced no record");
+    expect(FAILURE_SUMMARIES[failureCodeOf(failure)]).toContain("Nothing was charged");
+  });
+
+  test("settlement writes one failure row and one distinct Check conclusion for the refusal", async () => {
+    const { deps, db } = await makeDeps();
+    const terminalized: Array<{ publicationId: string | null; outcome: string }> = [];
+    deps.checks = {
+      begin: async () => HANDLE,
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async (input: { publicationId: string | null; outcome: string }) => {
+        terminalized.push({ publicationId: input.publicationId, outcome: input.outcome });
+      },
+    } as never;
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    // The settlement object only exists once this attempt's prepare began its
+    // Check: the refusal's conclusion rides that same settlement.
+    const prepared = await prepareAttempt(deps, ref);
+    if (prepared.kind !== "prepared") throw new Error(`prepare did not hand off: ${prepared.kind}`);
+    const failure = phaseFailureRecord(
+      {
+        phase: "prepare",
+        stage: "pipeline",
+        headSha: SHA,
+        runnerReturned: false,
+        tier: "default",
+        budgetMs: 0,
+        changedLines: null,
+        sendAttemptPublicationId: null,
+      },
+      new WorkflowInputOverflowError(2_048, 1_024, ["diffText"]),
+    );
+    if (failure === null) throw new Error("the typed refusal produced no record");
+
+    expect(await settleAttemptFailure(deps, ref, failure, null)).toEqual({ kind: "ok" });
+
+    const rows = failureRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ error_code: "review.input.oversized" });
+    expect(String(rows[0]!.error)).toContain("2048 bytes");
+    expect(terminalized).toEqual([{ publicationId: null, outcome: "input-refused" }]);
   });
 });

@@ -19,7 +19,8 @@ import {
   reviewAttempt,
   readDurablePaid,
   settleAttemptFailureResult,
-  encodeWorkflowInput,
+  inspectWorkflowInput,
+  WorkflowInputOverflowError,
   decodeWorkflowInput,
   phaseFailureRecord,
   failureCodeOf,
@@ -63,6 +64,7 @@ import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-
 import type { AttemptEventInput } from "../contracts/log-event";
 import {
   attemptPostRunnerReserveMs,
+  getWorkspaceAdoptionInputMaxBytes,
   STEP_RESULT_MAX_BYTES,
   STEP_RESULT_SAFETY_BYTES,
 } from "../review-budget";
@@ -1082,15 +1084,54 @@ async function ensureHandoffRow(deps: ProcessDeps, ref: AttemptRef): Promise<voi
   });
 }
 
+/**
+ * The one diagnostic an input refusal owes: fixed integer measurements and the
+ * heaviest field NAMES, written before the terminal failure settles the
+ * attempt. Awaited, because the refusal's outcome is decided here.
+ */
+async function recordInputOverflow(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  overflow: { bytes: number; limit: number; sections: readonly string[] },
+): Promise<void> {
+  await appendAttemptEvents(deps.env.DB, [
+    {
+      source: "workflow",
+      event: "workflow_review_classified",
+      attempt_id: ref.attemptId,
+      delivery_key: deliveryKeyOf(ref.payload),
+      workflow_instance: ref.attemptId,
+      phase: "prepare",
+      outcome: "refused",
+      error_code: "review.input.oversized",
+      data: {
+        class: "adoption_input_overflow",
+        max_bytes: overflow.limit,
+        required_bytes: overflow.bytes,
+        overflow_sections: [...overflow.sections],
+      },
+    },
+  ]);
+}
+
 async function persistAdoptionInput(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
 ): Promise<void> {
-  const json = encodeWorkflowInput(ref, prepared);
-  if (json === null) {
-    throw new Error("the adoption input exceeds its documented bound — refusing the paid step");
+  // The effective bound is the workspace's own choice, read ONCE here — inside
+  // the prepare step, never cached on the instance — and clamped to the
+  // platform ceiling by the inspection.
+  const bound = await getWorkspaceAdoptionInputMaxBytes(deps.env.DB, ref.usageWorkspaceId);
+  const inspection = inspectWorkflowInput(ref, prepared, bound.maxBytes);
+  if (inspection.kind === "unserializable") {
+    throw new Error("the adoption input did not serialize — refusing the paid step");
   }
+  if (inspection.kind === "overflow") {
+    await recordInputOverflow(deps, ref, inspection);
+    throw new WorkflowInputOverflowError(inspection.bytes, inspection.limit, inspection.sections);
+  }
+  const { json } = inspection;
   // An `issue_comment` delivery carries no payload head: the reviewed head the
   // prepare phase already recorded on the handoff is the authority the round-trip
   // check must use. It is never inferred from the snapshot.

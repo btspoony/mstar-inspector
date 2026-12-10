@@ -1119,6 +1119,8 @@ export const TERMINAL_FAILURE_TEXT = {
     "Something went wrong while running this review. Nothing is wrong with your change. Re-trigger the review by mentioning the review bot in a PR comment.",
   "cap-stop":
     "This review was stopped because it ran longer than the platform's maximum review duration. Nothing is wrong with your change. Re-trigger the review by mentioning the review bot in a PR comment.",
+  "input-refused":
+    "This review did not run because the change is larger than the workspace's review input limit. Nothing is wrong with your change. Reduce the size of the change, or ask a workspace owner to raise the limit, then trigger a new review.",
 } as const satisfies Record<Exclude<CheckFailureStatus, "budget-stop">, string>;
 
 /** The approved text for a category: its fixed wording, or the trusted formatter. */
@@ -1210,7 +1212,8 @@ export type CheckTerminalOutcome =
   | "local-error"
   | "skipped"
   | "superseded"
-  | "budget-exhausted";
+  | "budget-exhausted"
+  | "input-refused";
 
 /**
  * Decide the Check conclusion from spec §7.9's matrix:
@@ -1283,6 +1286,10 @@ export function decideConclusion(input: {
     }
     return terminalFailure(STOP_CATEGORY[input.budgetExhaustion.limitedBy], input.budgetExhaustion);
   }
+  // A deterministic refusal before any paid step: the input never became a
+  // review, so no proof can exist and no detail is appended — the approved
+  // sentence is the whole public record.
+  if (outcome === "input-refused") return terminalFailure("input-refused");
   if (proof !== null) {
     if (proof.kind === "degraded") return terminalFailure("unknown-failure");
     const sha7 = proof.headSha.slice(0, 7);
