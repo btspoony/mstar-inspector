@@ -692,8 +692,11 @@ serialized snapshot is stored as the attempt's workflow input BEFORE the charge 
 its digest, head, bytes and effective limit. Any replay decodes the STORED artifact and runs the paid
 step on exactly those bytes, so a rebuilt snapshot that differs — larger or smaller — never inherits the
 admission or replaces the admitted input. The artifact keeps the FULL paid input (report context, target
-bodies, recheck targets and evidence); the COMPACT projection collect/publish work from stays at that
-boundary, never in the stored bytes. An admitted snapshot keeps the existing charge path
+bodies, recheck targets and evidence) whenever it fits the bound. A legitimate large recheck whose full
+form exceeds the bound is admitted on its COMPACT projection — the pre-existing recovery input — rather
+than refused, and the admission records exactly the bytes it approved; either way the paid replay runs
+on the stored artifact and nothing larger than the bound is stored. The COMPACT projection collect and
+publish consume is derived at that boundary. An admitted snapshot keeps the existing charge path
 unchanged. A snapshot that cannot be serialized,
 does not round-trip, cannot be stored or would redefine an existing input also REFUSES the paid step;
 only the size refusal is terminal-by-classification — the others remain ordinary retryable failures.

@@ -98,6 +98,7 @@ const {
   settleAttemptFailureResult,
   decodeWorkflowInput,
   admitAttemptInput,
+  WORKFLOW_INPUT_VERSION,
   inspectWorkflowInput,
   failureCodeOf,
   WorkflowInputOverflowError,
@@ -11101,12 +11102,15 @@ describe("the adoption-input inspection and its typed refusal", () => {
 
   test("the exact byte boundary is accepted and one byte over is refused with the measurement", async () => {
     const { ref, prepared } = await preparedAttempt();
-    const at = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
+    // Measure the COMPACT input, where the full form and the projection are the
+    // same bytes: the hard boundary is the refusal, not the compact fallback.
+    const plain = collectInputOf({ prepared });
+    const at = inspectWorkflowInput(ref, plain, WORKFLOW_INPUT_MAX_BYTES);
     if (at.kind !== "ok") throw new Error(`the fixture snapshot does not fit the ceiling: ${at.kind}`);
     const bytes = new TextEncoder().encode(at.json).byteLength;
     expect(bytes).toBe(at.bytes);
-    expect(inspectWorkflowInput(ref, prepared, bytes)).toEqual({ ...at, limit: bytes });
-    expect(inspectWorkflowInput(ref, prepared, bytes - 1)).toMatchObject({ kind: "overflow", bytes, limit: bytes - 1 });
+    expect(inspectWorkflowInput(ref, plain, bytes)).toEqual({ ...at, limit: bytes });
+    expect(inspectWorkflowInput(ref, plain, bytes - 1)).toMatchObject({ kind: "overflow", bytes, limit: bytes - 1 });
   });
 
   test("the bound is measured in UTF-8 bytes, never in code units", async () => {
@@ -11347,6 +11351,71 @@ describe("the adoption-input inspection and its typed refusal", () => {
       .get(ATTEMPT_ID) as { json: string | null };
     expect(stored.json).toContain("The PR body the report needs");
     expect(stored.json).toContain("the original finding body");
+  });
+
+  test("a large recheck body is admitted on the compact artifact, not refused", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const body = "a".repeat(520 * 1024);
+    const target = (rowId: string, title: string, text: string, filePath: string) => ({
+      rowId,
+      findingId: `finding-${rowId}`,
+      original: {
+        title,
+        body: text,
+        filePath,
+        lineStart: 1,
+        lineEnd: 1,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: null,
+      associationIds: [],
+    });
+    const full = {
+      ...prepared,
+      targets: [
+        target("row-big", "Oversized neighbour", body, "src/b01.ts"),
+        target("row-affordable", "Affordable row", "b".repeat(515_000), "src/other.ts"),
+      ],
+    } as unknown as PreparedAttempt;
+    // The full form is genuinely over the artifact bound.
+    expect(
+      new TextEncoder().encode(JSON.stringify({ version: WORKFLOW_INPUT_VERSION, ref, prepared: full })).byteLength,
+    ).toBeGreaterThan(WORKFLOW_INPUT_MAX_BYTES);
+
+    const admitted = await admitAttemptInput(deps, ref, full);
+    expect(admitted.kind).toBe("admitted");
+    if (admitted.kind !== "admitted") throw new Error("the large recheck was refused");
+
+    // The stored artifact is the compact projection — the same input recovery
+    // always consumed — and the attempt stays runnable.
+    const compact = inspectWorkflowInput(ref, collectInputOf({ prepared: full }), WORKFLOW_INPUT_MAX_BYTES);
+    if (compact.kind !== "ok") throw new Error("the compact input does not fit");
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(stored.json).toBe(compact.json);
+    expect(stored.json).not.toContain(body.slice(0, 1024));
+    const refusal = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(refusal.leaf).toBeNull();
   });
 
   test("a LARGER rebuild never replaces the admitted artifact", async () => {

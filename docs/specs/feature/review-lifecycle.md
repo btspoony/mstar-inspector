@@ -1027,8 +1027,10 @@ decision is bound to the bytes it approved: the snapshot is stored as the attemp
 before the charge and the decision records its digest, head, measured bytes and effective limit, so a
 rebuilt snapshot that differs in size or content never inherits the admission — the stored artifact is
 what the paid step runs on, and that artifact preserves the FULL prepared input (report context, target
-bodies, recheck targets and evidence); the compact projection is applied only where collect/publish
-consume it. The classified
+bodies, recheck targets and evidence) whenever it fits the bound; a large recheck whose full form
+exceeds it is admitted on its compact projection instead, so a legitimate large input is never refused
+and no oversized artifact is stored. The compact projection collect/publish consume is derived at that
+boundary. The classified
 `workflow_review_classified` event is the operator diagnostic and is atomically once per attempt and
 class (a partial UNIQUE index plus `ON CONFLICT DO NOTHING`), so a lost reply or an overlapping retry
 cannot double it; it bypasses the ordinary event budget because the budget may already be spent when a

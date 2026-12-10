@@ -7415,31 +7415,51 @@ function heaviestSections(prepared: PreparedAttempt): string[] {
     .map((section) => section.name);
 }
 
+/** Serialize one snapshot variant and measure its UTF-8 size. */
+function measureSnapshot(
+  ref: AttemptRef,
+  prepared: PreparedAttempt,
+): { json: string; bytes: number } {
+  const snapshot: WorkflowInputSnapshot = {
+    version: WORKFLOW_INPUT_VERSION,
+    ref,
+    prepared,
+  };
+  const json = JSON.stringify(snapshot);
+  return { json, bytes: new TextEncoder().encode(json).byteLength };
+}
+
 /**
- * Serialize the snapshot and measure it ONCE against the effective bound. The
- * platform ceiling still applies: a caller's limit is clamped to it, never
- * raised past it.
+ * Serialize the snapshot and measure it against the effective bound.
+ *
+ * The DURABLE ARTIFACT is what the paid replay runs on, so the full prepared
+ * input is preferred. For a legitimate large recheck (multi-hundred-KB target
+ * bodies) the full form can exceed the bound while the compact projection — the
+ * pre-existing recovery input — fits; admitting the compact one keeps such
+ * attempts runnable instead of refusing them, and the admission records exactly
+ * the bytes it approved. Nothing larger than the bound is ever stored.
  */
 export function inspectWorkflowInput(
   ref: AttemptRef,
   prepared: PreparedAttempt,
   limitBytes: number,
 ): WorkflowInputInspection {
-  const snapshot: WorkflowInputSnapshot = {
-    version: WORKFLOW_INPUT_VERSION,
-    ref,
-    prepared,
-  };
-  let json: string;
+  const limit = Math.min(limitBytes, WORKFLOW_INPUT_MAX_BYTES);
+  let full: { json: string; bytes: number };
   try {
-    json = JSON.stringify(snapshot);
+    full = measureSnapshot(ref, prepared);
   } catch {
     return { kind: "unserializable" };
   }
-  const bytes = new TextEncoder().encode(json).byteLength;
-  const limit = Math.min(limitBytes, WORKFLOW_INPUT_MAX_BYTES);
-  if (bytes <= limit) return { kind: "ok", json, bytes, limit };
-  return { kind: "overflow", bytes, limit, sections: heaviestSections(snapshot.prepared) };
+  if (full.bytes <= limit) return { kind: "ok", json: full.json, bytes: full.bytes, limit };
+  let compact: { json: string; bytes: number };
+  try {
+    compact = measureSnapshot(ref, recoveryPrepared(prepared));
+  } catch {
+    return { kind: "unserializable" };
+  }
+  if (compact.bytes <= limit) return { kind: "ok", json: compact.json, bytes: compact.bytes, limit };
+  return { kind: "overflow", bytes: full.bytes, limit, sections: heaviestSections(prepared) };
 }
 
 /** What the prepare's ONE input admission concluded. */
