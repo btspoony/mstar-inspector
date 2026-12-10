@@ -599,14 +599,16 @@
             "state": "created",
             "created_ms": 1765000000000
           }
-        ]
+        ],
+        "pr_updated_at": "2026-12-06T12:00:00Z"
       },
       "expect": {
         "outcome": "admission-only",
         "gate": null,
         "reason": "admission-only",
         "admission_delivery_key": "[dk-head]",
-        "selected_check_bound": false
+        "selected_check_bound": false,
+        "anchor": "pr"
       }
     },
     {
@@ -642,7 +644,8 @@
         "reason": "admission-only",
         "admission_delivery_key": "[dk-head]",
         "selected_check_bound": false,
-        "unparsable": 1
+        "unparsable": 1,
+        "anchor": "check"
       }
     },
     {
@@ -669,13 +672,15 @@
             "state": "owed",
             "created_ms": 1765000400000
           }
-        ]
+        ],
+        "pr_updated_at": "2026-12-06T12:00:00Z"
       },
       "expect": {
         "outcome": "stop",
         "gate": "G7",
         "reason": "no-admission-for-head",
-        "unattributable": 1
+        "unattributable": 1,
+        "anchor": "pr"
       }
     },
     {
@@ -702,12 +707,14 @@
             "state": "created",
             "created_ms": 1765000300000
           }
-        ]
+        ],
+        "pr_updated_at": "2026-12-06T12:00:00Z"
       },
       "expect": {
         "outcome": "stop",
         "gate": "G7",
-        "reason": "ambiguous-handoffs"
+        "reason": "ambiguous-handoffs",
+        "anchor": "pr"
       }
     },
     {
@@ -1183,7 +1190,8 @@
         "admission_delivery_key": "[dk-pr-12]",
         "eligible": 0,
         "foreign": 1,
-        "selected_check_bound": false
+        "selected_check_bound": false,
+        "anchor": "check"
       }
     },
     {
@@ -1571,6 +1579,31 @@
         "gate": "G4",
         "reason": "page-partial",
         "page_partial": true
+      }
+    },
+    {
+      "id": "no-incident-anchor",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "check_runs": [],
+        "check_rows": [],
+        "launches": [],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-head]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1765000000000
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "stop",
+        "gate": "G7",
+        "reason": "no-incident-anchor"
       }
     }
   ]

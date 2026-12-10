@@ -54,6 +54,7 @@ export type Facts = {
   environment: string;
   pr_url: string;
   head_ref_oid?: string;
+  pr_updated_at?: string;
   total?: number;
   returned?: number;
   matching?: number;
@@ -80,6 +81,7 @@ export type Decision = {
   unresolved?: number;
   unparsable?: number;
   pagePartial?: boolean;
+  anchor?: "check" | "pr";
   selectedCheckBound: boolean;
 };
 
@@ -96,6 +98,7 @@ export type Expectation = {
   unresolved?: number;
   unparsable?: number;
   page_partial?: boolean;
+  anchor?: "check" | "pr";
   selected_check_bound?: boolean;
 };
 
@@ -219,7 +222,11 @@ export function decide(facts: Facts): Decision {
 
   if (counts.eligible === 0) {
     if (pagePartial) return stop("G4", "page-partial", counts);
-    return handoffPath(facts, head, counts);
+    const hasCheckTime = runs.some((run) => run.started_at.length > 0);
+    if (!hasCheckTime && facts.pr_updated_at === undefined) {
+      return stop("G7", "no-incident-anchor", counts);
+    }
+    return handoffPath(facts, head, { ...counts, anchor: hasCheckTime ? "check" : "pr" });
   }
 
   const selected = candidates.map((candidate) => candidate.run).sort(compareRuns)[0];
@@ -256,6 +263,7 @@ export function decide(facts: Facts): Decision {
     gate: null,
     reason: "bound",
     attemptId: attempt,
+    anchor: "check",
     selectedCheckBound: true,
     ...counts,
   };
@@ -633,6 +641,17 @@ const DOC_CHECKS: DocCheck[] = [
       ) {
         failures.push("the null-head preview has no incident window");
       }
+      const windowLine = doc.text.split(/\r?\n/).find((line) => line.startsWith("**Incident window.**"));
+      if (windowLine === undefined) failures.push("the incident window is not defined");
+      else {
+        if (!windowLine.includes("fall back to the PR's `updatedAt`")) {
+          failures.push("the PR-activity fallback anchor is missing");
+        }
+        if (!windowLine.includes("**PR-activity window**")) failures.push("the fallback is not labelled");
+        if (!windowLine.includes("neither the Check timestamps nor `updatedAt` are usable")) {
+          failures.push("the unusable-anchor case is not stated");
+        }
+      }
       return failures;
     },
   },
@@ -920,6 +939,9 @@ function caseFailures(testCase: Fixture["cases"][number]): string[] {
   if (expected.page_partial !== undefined && (decision.pagePartial ?? false) !== expected.page_partial) {
     failures.push(`page partial ${decision.pagePartial}, expected ${expected.page_partial}`);
   }
+  if (expected.anchor !== undefined && decision.anchor !== expected.anchor) {
+    failures.push(`anchor ${decision.anchor}, expected ${expected.anchor}`);
+  }
   return failures;
 }
 
@@ -1086,6 +1108,11 @@ const SELF_TESTS: SelfTest[] = [
     mutate: (text) => text.replace("A head-matched handoff was recorded", "The delivery never arrived"),
   },
   {
+    id: "pr-fallback-removed",
+    check: "doc.head-scoped-handoff",
+    mutate: (text) => text.replace("fall back to the PR's `updatedAt` from Phase 1", "stop"),
+  },
+  {
     id: "eligibility-removed",
     check: "doc.candidate-eligibility",
     mutate: (text) => text.replace("among eligible candidates only", "among all candidates"),
@@ -1248,6 +1275,14 @@ function mutatedCaseFailures(fixture: Fixture): { id: string; failures: string[]
   } else {
     partial.expect.page_partial = false;
     results.push({ id: "model.partial-selection-hidden", failures: caseFailures(partial) });
+  }
+
+  const anchored = clonedCase(fixture, "no-check-one-head-handoff");
+  if (anchored === undefined) {
+    results.push({ id: "model.pr-anchor-claimed-as-check", failures: ["case is missing"] });
+  } else {
+    anchored.expect.anchor = "check";
+    results.push({ id: "model.pr-anchor-claimed-as-check", failures: caseFailures(anchored) });
   }
   return results;
 }
