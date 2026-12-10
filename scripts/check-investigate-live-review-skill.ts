@@ -146,15 +146,22 @@ function isoMs(value: string | null | undefined): number | null {
   return Number.isNaN(parsed) ? null : parsed;
 }
 
-/** Check-anchored window, PR-activity fallback, or null when neither is usable. */
-function incidentWindow(facts: Facts, runs: CheckRun[]): Window | null {
-  const starts = runs.map((run) => isoMs(run.started_at)).filter((ms): ms is number => ms !== null);
-  const anchorStart = starts.length > 0 ? Math.max(...starts) : isoMs(facts.pr_updated_at);
+/** Newest Check among the anchor set, else the PR fallback; null when nothing is usable. */
+function incidentWindow(
+  anchorRuns: CheckRun[],
+  prUpdatedAt: string | undefined,
+  now: string | undefined,
+): Window | null {
+  const nowMs = isoMs(now);
+  if (nowMs === null) return null;
+  const starts = anchorRuns.map((run) => isoMs(run.started_at)).filter((ms): ms is number => ms !== null);
+  const anchorStart = starts.length > 0 ? Math.max(...starts) : isoMs(prUpdatedAt);
   if (anchorStart === null) return null;
-  const completions = runs.map((run) => isoMs(run.completed_at)).filter((ms): ms is number => ms !== null);
+  const completions = anchorRuns
+    .map((run) => isoMs(run.completed_at))
+    .filter((ms): ms is number => ms !== null);
   const anchorEnd = completions.length > 0 ? Math.max(...completions) : anchorStart;
-  const now = isoMs(facts.now) ?? Number.POSITIVE_INFINITY;
-  return { start: anchorStart - DAY_MS, end: Math.max(anchorEnd, now) };
+  return { start: anchorStart - DAY_MS, end: Math.max(anchorEnd, nowMs) };
 }
 
 function stop(gate: string, reason: string, extra: Partial<Decision> = {}): Decision {
@@ -248,10 +255,10 @@ export function decide(facts: Facts): Decision {
 
   if (counts.eligible === 0) {
     if (pagePartial) return stop("G4", "page-partial", counts);
-    const window = incidentWindow(facts, runs);
+    // Only Check runs proven to belong to this PR and head may anchor the window.
+    const window = incidentWindow([], facts.pr_updated_at, facts.now);
     if (window === null) return stop("G7", "no-incident-anchor", counts);
-    const anchor: "check" | "pr" = runs.some((run) => isoMs(run.started_at) !== null) ? "check" : "pr";
-    return handoffPath(facts, head, { ...counts, anchor }, window);
+    return handoffPath(facts, head, { ...counts, anchor: "pr" }, window);
   }
 
   const selected = candidates.map((candidate) => candidate.run).sort(compareRuns)[0];
@@ -275,7 +282,7 @@ export function decide(facts: Facts): Decision {
   if (launches.length > 1) return stop("G6", "multiple-launches", counts);
   const launch = launches[0];
   if (launch === undefined) {
-    const window = incidentWindow(facts, runs);
+    const window = incidentWindow([selected], facts.pr_updated_at, facts.now);
     if (window === null) return stop("G7", "no-incident-anchor", counts);
     return handoffPath(facts, head, { ...counts, anchor: "check" }, window);
   }
@@ -527,8 +534,11 @@ const DOC_CHECKS: DocCheck[] = [
         failures.push("the publication read has no incident window");
       } else if (!publication.includes("COALESCE(json_extract(payload_json, '$.admittedAttemptId')")) {
         failures.push("the publication read does not use the indexed attempt identity");
-      } else if (!publication.includes("app_id = '<app-id>'")) {
-        failures.push("the publication read is not scope-prefixed");
+      } else if (
+        !publication.includes("app_id = '<app-id>'") ||
+        !publication.includes("installation_id = <installation-id>")
+      ) {
+        failures.push("the publication read is not prefixed by both scope columns");
       }
 
       const boundTerminal = blocks.find(
@@ -1139,6 +1149,11 @@ const SELF_TESTS: SelfTest[] = [
         "               json_extract(payload_json, '$.attemptId')) = '<attempt>'\n  AND created_ms >= <window-start-ms> AND created_ms < <window-end-ms>\n",
         "               json_extract(payload_json, '$.attemptId')) = '<attempt>'\n",
       ),
+  },
+  {
+    id: "publication-installation-prefix-removed",
+    check: "doc.query-caps",
+    mutate: (text) => text.replace(" AND installation_id = <installation-id>", ""),
   },
   {
     id: "utc-window-merged",
