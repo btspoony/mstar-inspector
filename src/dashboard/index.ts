@@ -9209,6 +9209,19 @@ const targetSettingsWriteRoute = async (c: DashboardContext): Promise<Response> 
   return c.json(await targetSettingsPayload(member.db, saved, defaults));
 };
 
+const targetRemoveRoute = async (c: DashboardContext): Promise<Response> => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const store = createTargetsStore(member.db);
+  const target = await store.getInWorkspace(member.scope.workspaceId, c.req.param("targetId") ?? "");
+  if (!target) return c.json({ error: "unknown target" }, 404);
+  if (!(await store.remove(member.scope.workspaceId, target.id))) {
+    return c.json({ error: "unknown target" }, 404);
+  }
+  return c.json({ removed: true });
+};
+
 const workspaceDefaultsWriteRoute = async (c: DashboardContext): Promise<Response> => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -9277,6 +9290,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "post", path: "/api/targets/defaults", handler: workspaceDefaultsWriteRoute, access: "write" },
   { method: "get", path: "/api/targets/:targetId", handler: targetSettingsReadRoute, access: "read" },
   { method: "post", path: "/api/targets/:targetId", handler: targetSettingsWriteRoute, access: "write" },
+  { method: "post", path: "/api/targets/:targetId/remove", handler: targetRemoveRoute, access: "write" },
   {
     method: "get",
     path: "/api/apps/:appId/installation-repositories",

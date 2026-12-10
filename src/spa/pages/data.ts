@@ -2153,12 +2153,16 @@ export function appDetailSearchQuery(search: AppDetailSearch): string {
   return query === "" ? "" : `?${query}`;
 }
 /**
- * The repository detail's three tabs, one vocabulary for BOTH detail variants
+ * The repository detail's tabs, one vocabulary for BOTH detail variants
  * (`…/repos/<uuid>` and `…/repos/all`). Kept apart from
  * {@link AppDetailTab}: the App detail's two faces are a different page.
- * `settings` is the bare path, so it has no `tab` param of its own.
+ * `settings` is the bare path, so it has no `tab` param of its own. The
+ * `connection` tab (仓库管理) renders only on the individual target — the
+ * 所有仓库 row has no App binding or target to detach — but stays in this
+ * shared vocabulary so `?tab=connection` parses on both instead of
+ * redirecting.
  */
-export type TargetDetailTab = "settings" | "insights" | "pull-requests";
+export type TargetDetailTab = "settings" | "insights" | "pull-requests" | "connection";
 /**
  * The search string as the repository detail states it: a `tab` value outside
  * the vocabulary (or its absence) is the 评审配置 default. The inverse is
@@ -2167,7 +2171,7 @@ export type TargetDetailTab = "settings" | "insights" | "pull-requests";
 export function parseTargetDetailTab(search: string): TargetDetailTab {
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const tab = params.get("tab");
-  return tab === "insights" || tab === "pull-requests" ? tab : "settings";
+  return tab === "insights" || tab === "pull-requests" || tab === "connection" ? tab : "settings";
 }
 /** The query string for a detail tab — the bare path IS 评审配置. */
 export function targetDetailTabQuery(tab: TargetDetailTab): string {

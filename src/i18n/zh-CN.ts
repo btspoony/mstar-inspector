@@ -303,6 +303,20 @@ export const zhCN: WorkspaceDictionary = {
       boundAppPlanned: "暂不支持更换已绑定的应用。",
       sectionState: "审查状态",
     },
+    connection: {
+      heading: "仓库管理",
+      boundApp: "绑定应用",
+      dangerTitle: "危险操作",
+      dangerBody:
+        "移除后将停止新的评审、释放该仓库的认领，任何工作区都可以重新添加。绑定的应用、其安装事实与全部评审历史都会保留。",
+      removeAction: "移除仓库",
+      removeTitle: "移除 {repo}？",
+      removeBody:
+        "新的评审会立即停止，仓库认领同时释放。应用绑定、安装事实以及以往所有评审、发现与失败记录都会保留——重新添加该仓库后会带着这些历史继续。",
+      removeConfirm: "移除",
+      removeFailed: "移除仓库失败，请重试。",
+      memberReadOnly: "仅工作区所有者与管理员可以移除仓库。",
+    },
     emptyTitle: "还没有仓库",
     emptyDescription: "添加一个你的应用已安装的仓库。",
     allRepositories: "所有仓库",

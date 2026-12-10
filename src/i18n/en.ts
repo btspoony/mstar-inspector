@@ -333,6 +333,20 @@ export const en = {
       boundAppPlanned: "Changing the bound App is not supported yet.",
       sectionState: "Review state",
     },
+    connection: {
+      heading: "Repository management",
+      boundApp: "Bound app",
+      dangerTitle: "Danger zone",
+      dangerBody:
+        "Detaching stops new reviews, releases this repository's claim, and lets any workspace add it again. The bound App, its installation and the complete review history are kept.",
+      removeAction: "Remove repository",
+      removeTitle: "Remove {repo}?",
+      removeBody:
+        "New reviews stop immediately and the repository's claim is released. The App binding, the installation, and every past review, finding and failure stay — re-adding the repository later resumes with this history.",
+      removeConfirm: "Remove",
+      removeFailed: "The repository could not be removed. Please try again.",
+      memberReadOnly: "Only workspace owners and admins can detach a repository.",
+    },
     emptyTitle: "No repositories yet",
     emptyDescription: "Add one of the repositories your App is installed on.",
     allRepositories: "All repositories",

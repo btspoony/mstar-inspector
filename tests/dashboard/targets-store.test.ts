@@ -157,7 +157,7 @@ describe("tenant reads bind workspace_id", () => {
     const store = createTargetsStore(db);
 
     expect(await store.setReviewEnabled(WS, targetId, false)).toBe(false);
-    expect(await store.delete(WS, targetId)).toBe(false);
+    expect(await store.remove(WS, targetId)).toBe(false);
     expect(await store.setReviewConfig(WS, targetId, { triggerMode: "manual" })).toBe(false);
     expect(await store.setReviewConfig(WS, targetId, { follow: 1 })).toBe(false);
     expect(await store.getInWorkspace(WS, targetId)).toBeNull();
@@ -950,16 +950,16 @@ describe("setReviewConfig", () => {
     expect(targetRow(db, targetId).review_enabled).toBe(1);
   });
 
-  test("delete is a soft delete that stamps deleted_at once", async () => {
+  test("remove is a soft delete that stamps deleted_at once", async () => {
     const db = createMigratedTestD1();
     seedBot(db, "bot-delete");
     const targetId = seedTarget(db, { id: "t-remove", botId: "bot-delete", repoId: 10600, repoOwner: "acme", repoName: "widgets" });
     const store = createTargetsStore(db);
 
-    expect(await store.delete(WS, targetId)).toBe(true);
+    expect(await store.remove(WS, targetId)).toBe(true);
     expect(targetRow(db, targetId).deleted_at).not.toBeNull();
     expect(await store.getInWorkspace(WS, targetId)).toBeNull();
-    expect(await store.delete(WS, targetId)).toBe(false);
+    expect(await store.remove(WS, targetId)).toBe(false);
   });
 });
 

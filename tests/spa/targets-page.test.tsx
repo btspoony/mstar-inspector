@@ -2540,7 +2540,7 @@ describe("repository detail page (mounted)", () => {
     }
   });
 
-  test("renders the three tabs and hands the loaded payload to the settings tab", async () => {
+  test("renders the four tabs and hands the loaded payload to the settings tab", async () => {
     const view = await mountDetail((wire) =>
       wire.url.endsWith("/api/targets/t-1") ? wireJson(targetPayload(1)) : wireJson({}, 500),
     );
@@ -2549,6 +2549,7 @@ describe("repository detail page (mounted)", () => {
         t("en", "targets.settings.heading"),
         t("en", "targets.tabInsights"),
         t("en", "targets.tabPullRequests"),
+        t("en", "targets.connection.heading"),
       ]);
       expect(view.text()).toContain("Every push");
       const score = view.win.document.querySelector('input[type="number"]');
@@ -2619,6 +2620,7 @@ describe("all-repositories detail (mounted)", () => {
         t("en", "targets.tabInsights"),
         t("en", "targets.tabPullRequests"),
       ]);
+      expect(view.tabs()).not.toContain(t("en", "targets.connection.heading"));
       expect(view.text()).toContain(t("en", "settings.triggerModeOpen"));
       expect(view.text()).toContain(t("en", "settings.pauseReviews"));
       expect(view.text()).not.toContain(t("en", "targets.settings.follow"));
@@ -2763,11 +2765,12 @@ describe("repository detail tab URL state", () => {
   test("parse and format round-trip, and the bare path is the settings tab", () => {
     expect(parseTargetDetailTab("")).toBe("settings");
     expect(parseTargetDetailTab("?tab=installations")).toBe("settings");
-    for (const tab of ["settings", "insights", "pull-requests"] as const) {
+    for (const tab of ["settings", "insights", "pull-requests", "connection"] as const) {
       expect(parseTargetDetailTab(targetDetailTabQuery(tab))).toBe(tab);
     }
     expect(targetDetailTabQuery("settings")).toBe("");
     expect(targetDetailTabQuery("insights")).toBe("?tab=insights");
+    expect(targetDetailTabQuery("connection")).toBe("?tab=connection");
   });
 });
 

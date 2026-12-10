@@ -1250,15 +1250,34 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       return res.meta.changes > 0;
     },
 
-    async delete(workspaceId: string, targetId: string): Promise<boolean> {
-      const res = await db
-        .prepare(
-          `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
-           WHERE ${LIVE_TARGET}`,
-        )
-        .bind(targetId, workspaceId)
-        .run();
-      return res.meta.changes > 0;
+    /**
+     * Detach, not delete: in ONE batch the live workspace target is
+     * soft-deleted and only ITS repo claim row is released. The installation
+     * association (`workspace_installations`), the App chain and every
+     * historical review/PR/finding/failure row stay — they keep `target_id`
+     * for the revival a re-add performs. Both statements carry the same
+     * workspace guard, so a foreign or already-removed target writes nothing
+     * (the claim DELETE matches through the target row's own columns, which
+     * do not exist for a row this workspace cannot see).
+     */
+    async remove(workspaceId: string, targetId: string): Promise<boolean> {
+      const results = await db.batch([
+        db
+          .prepare(
+            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE ${LIVE_TARGET}`,
+          )
+          .bind(targetId, workspaceId),
+        db
+          .prepare(
+            `DELETE FROM installation_repo_claims
+              WHERE workspace_id = ?
+                AND app_id = (SELECT app_id FROM review_targets WHERE id = ? AND workspace_id = ?)
+                AND repo_id = (SELECT repo_id FROM review_targets WHERE id = ? AND workspace_id = ?)`,
+          )
+          .bind(workspaceId, targetId, workspaceId, targetId, workspaceId),
+      ]);
+      return (results[0]?.meta.changes ?? 0) > 0;
     },
   };
 }

@@ -8,7 +8,7 @@ import { clearQueryCache, invalidateApiPrefix } from "./query-cache";
 const MUTATION_INVALIDATIONS: ReadonlyArray<{ match: RegExp; prefixes: readonly string[] }> = [
   {
     match: /\/api\/targets(?:\/|$|\?)/,
-    prefixes: ["/api/targets", "/api/insights", "/api/pull-requests"],
+    prefixes: ["/api/targets", "/api/insights", "/api/pull-requests", "/api/apps"],
   },
   {
     match: /\/api\/(?:apps|default-app)(?:\/|$|\?)/,

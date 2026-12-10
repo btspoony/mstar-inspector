@@ -53,6 +53,7 @@ import {
   parseTargetPolicyPayload,
   type TargetPolicyPayload,
 } from "./TargetSettingsTab";
+import { TargetConnectionTab } from "./TargetConnectionTab";
 import {
   authorizationRedirectHref,
   parseInstallationRepositories,
@@ -1449,9 +1450,12 @@ const ALL_TARGETS = "all";
  *   defaults (which every inheriting target runs with) and the live count,
  *   read from `GET /api/targets/all`, with no inheritance switch or pause.
  *
- * The tabs are the same three on both, and the active one lives in the address
- * bar (`?tab=insights|pull-requests`; the bare path is 评审配置), so a reload
- * keeps the operator where they were.
+ * The individual variant carries one tab the 所有仓库 row does not: 仓库管理
+ * (`?tab=connection`) — the bound App identity and the destructive detach,
+ * which need a target of their own. The other tabs are the same on both,
+ * and the active one lives in the address bar (`?tab=insights|pull-requests|
+ * connection`; the bare path is 评审配置), so a reload keeps the operator
+ * where they were.
  *
  * Data plane: the page owns the read and the background reload. A background
  * failure rides the page notice so the loaded tab tree never unmounts under a
@@ -1588,6 +1592,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
     warmData.kind === "all"
       ? { kind: "workspace" }
       : { kind: "target", targetId: warmData.payload.target.target_id };
+  const canManage = canManageHere(boot);
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -1604,13 +1609,16 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
           <TabsTrigger value="settings">{t(locale, "targets.settings.heading")}</TabsTrigger>
           <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>
           <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
+          {all ? null : (
+            <TabsTrigger value="connection">{t(locale, "targets.connection.heading")}</TabsTrigger>
+          )}
         </TabsList>
         <TabsContent value="settings" forceMount>
           {warmData.kind === "all" ? (
             <WorkspaceDefaultsTab
               locale={locale}
               payload={warmData.payload}
-              canManage={canManageHere(boot)}
+              canManage={canManage}
               onReload={load}
               onNotice={setNotice}
             />
@@ -1618,6 +1626,19 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
             <TargetSettingsTab locale={locale} payload={warmData.payload} onReload={load} onNotice={setNotice} />
           )}
         </TabsContent>
+        {warmData.kind === "target" ? (
+          <TabsContent value="connection" forceMount>
+            {tab === "connection" ? (
+              <TargetConnectionTab
+                locale={locale}
+                payload={warmData.payload}
+                canManage={canManage}
+                onNotice={setNotice}
+                onRemoved={() => navigate(`${apiBase()}/repos`)}
+              />
+            ) : null}
+          </TabsContent>
+        ) : null}
         <TabsContent value="insights" forceMount>
           {isActivated("insights") ? (
             <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
