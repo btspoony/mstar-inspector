@@ -89,8 +89,8 @@ WHERE attempt_key = '<attempt-key>' AND attempt_generation = <generation>;
 
 This statement is the uniqueness test, not a lookup: `review_launches` is keyed by `attempt_id`, not by the pair, so it can return zero or several rows for one check.
 
-- **G5 — the check row is the anchor.** The row must carry the selected run's `external_id` and `head_sha = HEAD`. Its `check_run_id` is either `NULL` (the remote run id was never proven — unproven, not absent) or equal to the selected run's `id`; a different non-null value is a stale or foreign mapping — stop with `Unconfirmed`. Report `check_id`, `generation` and `external_id` together, and state that the check-attempt id is not the attempt id.
-- **G6 — exactly one launch row.** One row → its `attempt_id` is the Workflow instance id. Zero rows → no paid launch was claimed: take the no-launch path in Phase 3b. Two or more rows share the pair → the association is unresolvable: report every candidate `attempt_id` with its state and timestamps, and stop with `Unconfirmed`. Never pick the first, the newest or the one that looks plausible.
+- **G5 — the check row is the anchor, and every identity must agree.** The row found by `external_id` must satisfy all of: `review_checks.id` equals the parsed `<check-attempt-uuid>`; `review_checks.generation` equals the parsed `<generation>`; `external_id` equals the selected run's value; `owner`, `repo` and `pr_number` equal the requested PR; and `head_sha = HEAD`. Each disagreement stops with its own reason — `check-id-mismatch`, `generation-mismatch`, `scope-mismatch`, `head-mismatch` — because `external_id` uniqueness proves none of them on its own. Its `check_run_id` is either `NULL` (the remote run id was never proven — unproven, not absent) or equal to the selected run's `id`; a different non-null value is a stale or foreign mapping — stop with `Unconfirmed`. Report `check_id`, `generation` and `external_id` together, and state that the check-attempt id is not the attempt id.
+- **G6 — exactly one launch row.** One row → its `attempt_id` is the Workflow instance id. Zero rows → no paid launch was claimed: take the no-launch path in Phase 3b, which can prove at most an independent admission for this head. Two or more rows share the pair → the association is unresolvable: report every candidate `attempt_id` with its state and timestamps, and stop with `Unconfirmed`. Never pick the first, the newest or the one that looks plausible.
 - **G7 — one chain.** Every later fact must carry the bound `attempt_id`, or a `delivery_key` from the head-scoped handoff of Phase 3b. A second attempt on the same head, or a check row for another head, is a second chain: label it, keep it out of the diagnosis, and say which chain the selected run points at.
 
 ```sql
@@ -107,10 +107,11 @@ LIMIT 2;
 ### Phase 3 — Workflow instance history (canonical for platform step and retry errors)
 
 ```bash
-wrangler workflows instances describe "$WORKFLOW" "$ATTEMPT" --json --truncate-output-limit 200 $ENV_FLAG
+wrangler workflows instances describe "$WORKFLOW" "$ATTEMPT" --json --truncate-output-limit 200 $ENV_FLAG \
+  | jq '{id, status, success, start, end, error, steps: [(.steps // [])[] | {name, type, success, error, output: ((.output // "") | tostring | .[0:200]), attempts: [(.attempts // [])[] | {start, end, success, error}]}]}'
 ```
 
-Read step names, step attempts, retries, error classes and each step's terminal state. Keep step output truncated at the command line, and never paste the JSON into the report or the transcript: cite the step and the error class, not the payload. This is the platform's own account and the only surface that holds retry and step-failure detail.
+The `jq` projection is what keeps the response out of the transcript: the pipeline prints only the instance status and error, and for each step its name, type, success, error, attempt boundaries and a 200-character output preview. `--truncate-output-limit 200` (default 5000, per `wrangler workflows instances describe --help`) is defense in depth, not the bound — never run the command without the projection, and never widen the projection to the whole step output. Read the retries and the error class from this, and cite the step, not the payload. This is the platform's own account and the only surface that holds retry and step-failure detail.
 
 `WorkflowInternalError` is a platform error class, not a Cloudflare-internal root cause. Pair it with the last persisted boundary fact of that step — `workflow_pre_return_checkpoint`, `workflow_platform_boundary_failed`, `workflow_step_failed` — before naming a cause, and say whether a durable result existed at that point.
 
@@ -132,7 +133,7 @@ WHERE json_extract(payload_json, '$.owner') = '<owner>'
 LIMIT 20;
 ```
 
-This filter is positive: a row is this head's only when its payload head equals `HEAD`. Exactly one row → the defensible delivery chain, and the investigation continues on its `delivery_key`. Zero rows → no admission is recorded for this head. Several rows → report each `delivery_key` with its state, `attempt_id` and `created_ms`, and stop with `Unconfirmed`; do not prefer the newest.
+This filter is positive: a row is this head's only when its payload head equals `HEAD`. Exactly one row proves an **independent admission for this head**, not ownership of the selected check: nothing in the schema binds a check row to a delivery before a launch row exists — `review_launches` is the only check-to-attempt association and this path has none, `review_checks.attach_delivery_id` holds the GitHub delivery id or a minted UUID rather than the handoff `delivery_key`, and a pre-admission Check fact is written with the delivery key but carries no check id. The outcome is therefore `admission-only`: report the handoff's `attempt_id` and `delivery_key` as the admission under study, state that the selected check's relationship to it is unproven, and never present that attempt as the check's execution. Zero rows → no admission is recorded for this head. Several rows → report each `delivery_key` with its state, `attempt_id` and `created_ms`, and stop with `Unconfirmed`; do not prefer the newest.
 
 Null-head deliveries are unattributable to any head. Count them separately and keep them out of this chain:
 
@@ -145,7 +146,7 @@ WHERE json_extract(payload_json, '$.owner') = '<owner>'
   AND json_extract(payload_json, '$.head_sha') IS NULL;
 ```
 
-With one proven handoff the conclusion is bounded to admission: `webhook_enqueued`, `webhook_delivery_refused`, `consumer_admission_decided`, `consumer_guard_retry`, `consumer_delivery_finished`, `consumer_drop_decided`, `check_update_finished`. Label that scope in the report; it is an admission finding, not a review diagnosis, and it is `Unconfirmed` about anything past admission.
+With one proven handoff the investigation continues on that admission alone: `webhook_enqueued`, `webhook_delivery_refused`, `consumer_admission_decided`, `consumer_guard_retry`, `consumer_delivery_finished`, `consumer_drop_decided`, `check_update_finished`. Label the scope in the report; it is an admission finding, not a review diagnosis, the selected check is **not** shown to own it, and everything past admission stays `Unconfirmed`.
 
 ### Phase 4 — Canonical D1 chronology, bounded
 
@@ -171,12 +172,19 @@ LIMIT 200;
 Start the cursor at `<last_ts_ms> = 0` and `<last_id> = 0`, then continue from the last returned row until fewer than 200 rows come back. This page carries no `data_json` and no `content`.
 
 ```sql
-SELECT id, ts_ms, event, outcome, error_code, data_json
+SELECT id, ts_ms, event, outcome, error_code,
+       substr(data_json, 1, 2000) AS data_preview
 FROM review_attempt_events
 WHERE id IN (<chosen-ids>);
 ```
 
-Fetch `content` in a separate statement, for `sandbox_output` ids only. A chunk is bounded but can still hold private review material: quote the bytes kept, never the whole chunk, and never write it to an artifact.
+```sql
+SELECT id, ts_ms, event, substr(content, 1, 2000) AS content_preview
+FROM review_attempt_events
+WHERE id IN (<sandbox-output-ids>);
+```
+
+Both are previews, and both are bounded in SQL because `wrangler d1 execute --json` prints whatever the statement returns: the `substr(..., 1, 2000)` is the bound, not an instruction to the reader. Name them `data_preview` and `content_preview` everywhere so nothing treats them as complete. A preview that ends mid-object was cut — say so, and if a named field decides the case, fetch that field alone with `json_extract` rather than widening the preview. A chunk can hold up to 65,536 bytes of private review material; it never reaches the report or an artifact.
 
 Settlement kind and cut kind exist only in D1 — the Workers Logs mirror carries neither:
 
@@ -197,15 +205,24 @@ ORDER BY ts_ms, id;
 
 A `log_budget_exhausted` row states which budget was spent, so a missing later detail is expected rather than a fault. `attempt_log_persist_failed` and `side_store_fault` rows mean the ledger itself recorded a failed write — quote them and declare the gap.
 
-With a handoff only (Phase 3b), read the delivery's own page instead, bounded the same way:
+With a handoff only (Phase 3b), read the delivery's own pages instead, bounded and paginated the same way:
+
+```sql
+SELECT COUNT(*) AS events, MIN(ts_ms) AS first_ts_ms, MAX(ts_ms) AS last_ts_ms
+FROM review_attempt_events
+WHERE delivery_key = '<delivery-key>';
+```
 
 ```sql
 SELECT id, ts_ms, source, event, phase, stage, outcome, error_code
 FROM review_attempt_events
 WHERE delivery_key = '<delivery-key>'
+  AND (ts_ms > <last_ts_ms> OR (ts_ms = <last_ts_ms> AND id > <last_id>))
 ORDER BY ts_ms, id
 LIMIT 100;
 ```
+
+A delivery's pre-admission rows are unbudgeted, so page to exhaustion with the same cursor and report the count beside the pages read. The first hundred rows are never the whole delivery, and stopping there without saying so would drop admission facts.
 
 ### Phase 5 — Workers Logs projection (supplemental, at most seven days)
 
@@ -250,7 +267,7 @@ Choose the branch the ledger supports, not the branch the symptom suggests.
 
 | Symptom | Read first | What it proves, and what it does not |
 |---|---|---|
-| No `mstar-inspector review` run on the head | Phase 3b: the one head-matched handoff, then its delivery page | The delivery was refused, skipped or never arrived, or no Check was ever created. It does not prove the pipeline is down, and it says nothing past admission. |
+| No `mstar-inspector review` run on the head | Phase 3b: the one head-matched handoff, then its delivery pages | The delivery was refused, skipped or never arrived, or no Check was ever created. It proves an admission for this head only — the selected check's relationship to that delivery stays unproven — and it does not prove the pipeline is down or say anything past admission. |
 | Queued or in flight | `enqueued_ms`, `claimed_at_ms`, `launched_at_ms`, `deadline_ms`, `consumer_admission_decided`, `consumer_guard_retry` | The attempt is waiting or held. A deadline still in the future is not a failure, and a run still `in_progress` is not a failed run. |
 | Paid call failed | `launch_state = failed`, `failed_at_ms`, `result_outcome`, then `runner_result`, `runner_fact` and the sandbox stderr tail | The paid call returned nonzero. The runner's own error token is the cause; the wrapper is not. |
 | Lost exec stream | `launched` with no `persisted_at_ms` and no outcome, plus `sandbox_process_observed` and `reconcile_lost_reply_settled` / `_deferred` / `_failed` | The result is unknown, never success. The lost-reply lane probes only and never re-runs the paid step. |
@@ -262,7 +279,7 @@ Choose the branch the ledger supports, not the branch the symptom suggests.
 
 ### Stop rules
 
-Return `Unconfirmed` and stop when the correlation is ambiguous or a required read is denied: the launch join returns two or more rows; more than one handoff matches `HEAD`; the selected run names no check row; a stored `check_run_id` contradicts the selected run; no row exists for this head inside the retention window; or the D1 database for the resolved environment cannot be read.
+Return `Unconfirmed` and stop when the correlation is ambiguous or a required read is denied: the check row disagrees with the parsed check id, generation or PR scope; a stored `check_run_id` contradicts the selected run; the launch join returns two or more rows; more than one handoff matches `HEAD`; the selected run names no check row; no row exists for this head inside the retention window; or the D1 database for the resolved environment cannot be read. An `admission-only` result is neither a stop nor a diagnosis: it is reported with the selected check's relationship to that admission left unproven.
 
 Required reads are the GitHub check-runs list for `HEAD` and the D1 rows in Phases 2, 3b, 4 and 7. Workflow instance history is required only when a platform step failure is the hypothesis: denied, continue on D1 and cap confidence at `Medium`, stating the gap. Workers Logs, the Observability query API, Queues, Containers and Issues are optional supplemental surfaces — a denial is recorded under missing evidence and never stops the investigation.
 
@@ -273,7 +290,8 @@ A stop is a result. Never substitute another head, attempt, generation or enviro
 - **Read-only, closed command set.** Allowed: `gh pr view`, `gh api` GET on `repos/<owner>/<repo>/commits/<sha>/check-runs`, `wrangler workflows instances describe`, `wrangler d1 execute <db> --remote --json --command "SELECT ..."`, and the Dashboard pages named above. Every D1 statement is a `SELECT`; every wrangler command carries the environment flag. No workflow trigger, delete, restart, pause, resume, send-event or terminate; no queue send, purge or replay; no deploy, no `wrangler tail` as evidence, and no review retry, rerun or paid execution.
 - `scripts/live-smoke-evidence.ts` is paid execution. It is never investigation, and `scripts/mstar-export-review.ts` exports an artifact rather than answering an incident query.
 - **One environment, one head, one selected run, one attempt id** per report. Staging reads carry no `--env`; production reads carry `--env production`. Never compare a fact from one against a fact from the other.
-- **Bounded reads.** Counts and metadata first, a keyset page of at most 200 events, and `data_json`/`content` only for the ids that decide the case. No full-table read, no unbounded export, no Workflow payload or event chunk pasted into the report.
+- **Bounded reads and previews.** Counts first, keyset pages, `data_json`/`content` only as `substr(..., 1, 2000)` previews for the ids that decide the case, and Workflow JSON only through the Phase 3 `jq` projection. No full-table read, no unbounded export, no payload or chunk pasted into the report or the transcript.
+- **Command shapes come from the CLI's own help.** Every documented flag exists in `wrangler workflows instances describe --help` or `wrangler d1 execute --help` for the installed version — `--truncate-output-limit` (default 5000) is the one that bounds step output, and the `jq` projection is what keeps the response out of the transcript. A flag the installed CLI does not expose is dropped, never guessed.
 - **Evidence hierarchy.** D1 `review_attempt_events` in `ORDER BY ts_ms, id` is the canonical chronology; Workflow instance history is canonical for platform step and retry errors; Workers Logs and Containers are supplemental projections; Queues is current state. A native log gap does not erase a D1 row, and a D1 row does not hold the platform's retry history.
 - **Unknown stays unknown.** A missing log, a pruned row, a truncated payload, a cut marker, a `launched` row without an outcome, or an unreadable surface is `unknown`. Absence of logs is never evidence of success.
 - **No root cause by string.** `SIGKILL` or exit `137` is not OOM; `WorkflowInternalError` alone is not a Cloudflare-internal cause; a `consumer_delivery_finished` reason token is the handler's return site, not a diagnosis.
@@ -284,8 +302,8 @@ A stop is a result. Never substitute another head, attempt, generation or enviro
 
 A correct investigation ends with this report, in this order.
 
-1. **Header.** Environment, PR URL, `OWNER/REPO#NUMBER`, head SHA, the selected check run's id and `external_id`, the rejected candidates, the attempt id (or the proven `delivery_key`), and the five resolved resource names with `ENV_FLAG`.
-2. **Correlation.** One table: `review_checks.id`, `generation`, `external_id`, `check_run_id` → the single `review_launches.attempt_id` with its state and `sandbox_id` → the handoff `delivery_key` → Workflow instance id. State explicitly that the check-attempt id is not the attempt id, and that exactly one launch row matched.
+1. **Header.** Environment, PR URL, `OWNER/REPO#NUMBER`, head SHA, the selected check run's id and `external_id`, the rejected candidates, the resolved attempt id — or, when the launch join was empty, the independent admission's `delivery_key` with that admission's `attempt_id` and the explicit statement that the selected check is not bound to it — and the five resolved resource names with `ENV_FLAG`.
+2. **Correlation.** One table: `review_checks.id`, `generation`, `external_id`, `check_run_id`, each compared against the selected run and the requested PR, with the comparison result stated → the single `review_launches.attempt_id` with its state and `sandbox_id` → the handoff `delivery_key` → Workflow instance id. State explicitly that the check-attempt id is not the attempt id, that exactly one launch row matched, and — on the admission-only path — that no launch exists and the selected check is not bound to the delivery.
 3. **Timeline.** One row per fact: UTC time, source, event or step, outcome, error code, and the surface it came from (D1, Workflow, Logs, GitHub, Dashboard). D1 order is the spine; supplemental facts are inserted at their own timestamps and marked as such. Report the event count and the pages read, not the event bodies.
 4. **Diagnosis.** One sentence naming the boundary that failed, then the confidence: `High` when the deciding fact is in D1 or Workflow history and the chain is unbroken; `Medium` when a surface is missing or truncated but the remaining facts agree; `Low` when the conclusion crosses a gap or rests on one non-canonical surface; `Unknown` when correlation failed.
 5. **Rejected alternatives.** Two or three other readings of the same evidence, each with the exact fact that rules it out.
