@@ -1141,18 +1141,19 @@ describe("Free add-repository gate (route mapping)", () => {
   test("Free naming the platform App passes the gate", async () => {
     const { env } = await gateWorld({ platform: "installed" });
 
-    // Past the gate the route walks installations, which fails on the fixture's
-    // encrypted key — the 502 is the pre-gate-free behaviour, not a refusal.
+    // Past the gate the route answers from the App's installation facts, which
+    // the fixture leaves empty: the repository is unknown to the walk. A gate
+    // refusal is a `platform_app_*` 409, so this 400 proves the gate passed.
     const res = await postTargets("octocat", env, PLATFORM_APP);
-    expect(res.status).toBe(502);
-    expect(await res.json()).toEqual({ error: "installation_repositories_unavailable" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "repository_not_installed", repo_ids: [501] });
   });
 
   test("Pro is unaffected by the platform-App conditions", async () => {
     const { env } = await gateWorld({ platform: "not_installed", plan: "pro" });
 
     const res = await postTargets("octocat", env, OTHER_APP);
-    expect(res.status).toBe(502);
-    expect(await res.json()).toEqual({ error: "installation_repositories_unavailable" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "repository_not_installed", repo_ids: [501] });
   });
 });
