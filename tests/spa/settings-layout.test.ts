@@ -63,7 +63,6 @@ const detailPayload = (): SettingsManagePayload => ({
   can_edit_chain: false,
   viewer_relation: "created",
   installation: null,
-  pending_installations: [],
   workspace_id: "ws_0123456789abcdefghijkl",
   target_id: "rt-501",
   blocked: false as const,

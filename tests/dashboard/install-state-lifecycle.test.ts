@@ -14,6 +14,29 @@ const CONSUMER = "ws-consumer";
 const OTHER = "ws-other";
 const TS = "2026-01-01T00:00:00.000Z";
 
+/** A repository claim row — the compatibility fact `installationConnectedSql`
+ * still admits, written the way the add-repository authorization writes it. */
+function seedRepoClaim(
+  db: TestD1,
+  input: { appId: string; installationId: number; workspaceId: string; actor: string; repoId: number },
+): void {
+  db.raw
+    .prepare(
+      `INSERT INTO installation_repo_claims
+         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+       VALUES (?, ?, ?, ?, 'acme', ?, ?, ?)`,
+    )
+    .run(
+      input.appId,
+      input.installationId,
+      input.repoId,
+      input.workspaceId,
+      `repo-${input.repoId}`,
+      input.actor,
+      TS,
+    );
+}
+
 function seedWorkspace(db: TestD1, id: string): void {
   db.raw
     .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?, ?, ?, ?)")
@@ -1033,8 +1056,8 @@ describe("installation setup connection facts", () => {
     seedInstallation(db, { appId: "app", installationId: 3103, bound: null, removed: true });
     const facts = await store.readInstallationSetupFacts(OWNER);
     expect(facts.get("app")).toMatchObject({ connected: false, botIds: ["a"], botSelectionConfirmedAt: null });
-    expect(facts.get("app")?.candidates.map((row) => row.installation_id)).toEqual([3101]);
-    expect(facts.get("shared")?.candidates.map((row) => row.installation_id)).toEqual([3101]);
+    expect(facts.get("app")?.connected).toBe(false);
+    expect(facts.get("shared")?.connected).toBe(false);
     expect(facts.has("private")).toBe(false);
     expect(await store.replaceInstallChain({ appId: "shared", workspaceId: OWNER, botIds: ["a"], confirmInstallation: true, actorUserId: binder(db, OWNER) })).toBe("not_installer");
   });
@@ -1044,8 +1067,7 @@ describe("installation setup connection facts", () => {
     seedWorkspace(db, OTHER);
     expect((await store.readInstallationSetupFacts(OWNER)).get("app")?.connected).toBe(true);
     db.raw.run("DELETE FROM github_app_installations");
-    await store.claimInstallationRepos({ appId: "app", installationId: 3201, workspaceId: OWNER,
-      actorUserId: input.actorUserId, repos: [{ repoId: 1, owner: "acme", name: "one" }], stamp: TS });
+    seedRepoClaim(db, { appId: "app", installationId: 3201, workspaceId: OWNER, actor: input.actorUserId, repoId: 1 });
     expect((await store.readInstallationSetupFacts(OWNER)).get("app")?.connected).toBe(true);
     expect(count(db, "github_app_installations")).toBe(0);
     seedInstallation(db, { appId: "app", installationId: 3201, bound: null, removed: true });
@@ -1087,9 +1109,10 @@ describe("installation setup connection facts", () => {
     seedInstallation(db, { appId: "app", installationId: 3301, bound: null });
     expect(await store.bindInstallation("app", 3301, CONSUMER, binder(db, CONSUMER))).toBe("bound");
     expect(selection(db, CONSUMER)).toEqual({ marker: null, bots: ["app"] });
-    await store.claimInstallationRepos({ appId: "app", installationId: 3302, workspaceId: OTHER,
-      actorUserId: binder(db, OTHER), repos: [{ repoId: 2, owner: "acme", name: "two" }], stamp: TS });
-    expect(selection(db, OTHER)).toEqual({ marker: null, bots: ["app"] });
+    // A repository claim is a compatibility connection fact only: it never
+    // copies the owner's chain (attach and target creation do that).
+    seedRepoClaim(db, { appId: "app", installationId: 3302, workspaceId: OTHER, actor: binder(db, OTHER), repoId: 2 });
+    expect(selection(db, OTHER)).toEqual({ marker: null, bots: [] });
   });
 });
 
@@ -1115,8 +1138,7 @@ describe("explicit installation confirmation", () => {
   test("repo-claim connection before webhook permits confirmation", async () => {
     const { db, store, input } = confirmationWorld();
     db.raw.run("DELETE FROM github_app_installations");
-    await store.claimInstallationRepos({ appId: "app", installationId: 3401, workspaceId: OWNER,
-      actorUserId: input.actorUserId, repos: [{ repoId: 3, owner: "acme", name: "three" }], stamp: TS });
+    seedRepoClaim(db, { appId: "app", installationId: 3401, workspaceId: OWNER, actor: input.actorUserId, repoId: 3 });
     expect(await store.replaceInstallChain(input)).toBe("ok");
     expect(selection(db).marker).not.toBeNull();
   });
@@ -1199,8 +1221,7 @@ describe("explicit installation confirmation", () => {
   test("losing the last repository claim inside the write boundary refuses confirmation", async () => {
     const { db, store, input } = confirmationWorld();
     db.raw.run("DELETE FROM github_app_installations");
-    await store.claimInstallationRepos({ appId: "app", installationId: 3501, workspaceId: OWNER,
-      actorUserId: input.actorUserId, repos: [{ repoId: 4, owner: "acme", name: "four" }], stamp: TS });
+    seedRepoClaim(db, { appId: "app", installationId: 3501, workspaceId: OWNER, actor: input.actorUserId, repoId: 4 });
     expect(await store.replaceInstallChain({ ...input, botIds: ["a"] })).toBe("ok");
     const before = selection(db);
     const raced = createReviewBotsStore(beforeChainBatch(db, () => db.raw.run("DELETE FROM installation_repo_claims")));

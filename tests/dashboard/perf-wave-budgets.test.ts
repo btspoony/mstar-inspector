@@ -677,18 +677,23 @@ describe("installation repository cache ownership", () => {
     return (await res.json()) as { repositories: unknown[] };
   }
 
-  test("the cache key carries the App scope, so a scope change re-walks", async () => {
+  test("a listing cache hit still re-reads the authorization facts", async () => {
     const { db, appId } = await warmWorld();
     const github = stubInstallationWalk();
     expect((await readPicker(db)).repositories).toHaveLength(1);
     expect(github.listings()).toBe(1);
 
+    // Only GitHub's listing is cached: another workspace's claim is a workspace
+    // fact and must be read on this response, not replayed from the entry.
     db.raw
-      .prepare("UPDATE github_apps SET scope = 'shared', shared_at = ? WHERE id = ?")
-      .run("2026-10-02T00:00:00.000Z", appId);
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 501, 5001, 'ws-other', 'acme', 'api', (SELECT id FROM users LIMIT 1),
+                 '2026-10-02T00:00:00.000Z')`,
+      )
+      .run(appId);
 
-    // A fresh walk under the shared rule finds no bound installation; the
-    // cached owned-scope answer would have offered the unclaimed repository.
     expect((await readPicker(db)).repositories).toEqual([]);
     expect(github.listings()).toBe(1);
   });

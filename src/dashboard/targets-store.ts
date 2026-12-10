@@ -198,7 +198,8 @@ export type CreateTargetOutcome =
   | { outcome: "platform_app_unavailable" }
   | { outcome: "platform_app_required" }
   | { outcome: "platform_app_not_installed" }
-  | { outcome: "repo_unclaimed" };
+  | { outcome: "repo_unclaimed" }
+  | { outcome: "legacy_ambiguous" };
 
 /**
  * `setReviewConfig`'s input: the columns to write. An absent key is left
@@ -241,32 +242,46 @@ export function repoAdmissionSql(app: string, repo: string, inst: string, ws: st
            WHERE aw.app_id = ${app} AND aw.workspace_id = ${ws})))`;
 }
 
-const DUPLICATE_REPO = `t.app_id = ?3 AND t.deleted_at IS NULL
-   AND (t.repo_id = ?4
-        OR (t.repo_id IS NULL AND t.repo_owner = ?5 COLLATE NOCASE
-            AND t.repo_name = ?6 COLLATE NOCASE))`;
+/**
+ * The duplicate rule, in the placeholders the caller binds: the same App holds
+ * a LIVE row for this repository, by id or by the pre-migration owner/name
+ * identity. One text for the INSERT, the revival UPDATE and the classifier, so
+ * "already admitted" has one spelling.
+ */
+export function duplicateRepoSql(app: string, repo: string, owner: string, name: string): string {
+  return `t.app_id = ${app} AND t.deleted_at IS NULL
+   AND (t.repo_id = ${repo}
+        OR (t.repo_id IS NULL AND t.repo_owner = ${owner} COLLATE NOCASE
+            AND t.repo_name = ${name} COLLATE NOCASE))`;
+}
+
+const DUPLICATE_REPO = duplicateRepoSql("?3", "?4", "?5", "?6");
 
 /**
- * The plan/platform rule stated INSIDE the insert: a workspace may add a
- * repository either on a paid plan (`?8 = 1` is self-hosted, unlimited by
- * definition) or through the platform App while that App is still visible to
- * this workspace (`?2`). The route's pre-check cannot hold this across the
- * GitHub installation walk, so a downgrade or a lost installation mid-walk must
- * find the gate already false here. `?3` is the requested App.
+ * The plan/platform rule stated INSIDE the write: a workspace may add a
+ * repository either on a paid plan (self-hosted is unlimited by definition) or
+ * through the platform App while that App is still visible to this workspace.
+ * The route's pre-check cannot hold this across the GitHub installation walk,
+ * so a downgrade or a lost installation mid-walk must find the gate already
+ * false at the write itself.
  */
-const TARGET_PLAN_OR_PLATFORM_GATE = `(?8 = 1
+export function targetPlanOrPlatformGate(workspace: string, app: string, selfHosted: string): string {
+  return `(${selfHosted} = 1
      OR EXISTS (SELECT 1 FROM workspace_subscriptions s
-                 WHERE s.workspace_id = ?2 AND s.status = 'active' AND s.plan_id <> 'free')
+                 WHERE s.workspace_id = ${workspace} AND s.status = 'active' AND s.plan_id <> 'free')
      OR EXISTS (SELECT 1 FROM review_runtime_settings rs
                   JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                   JOIN github_apps pa ON pa.id = ow.default_app_id
                  WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
-                   AND pa.id = ?3 AND pa.deleted_at IS NULL
+                   AND pa.id = ${app} AND pa.deleted_at IS NULL
                    AND pa.scope = 'shared' AND pa.status = 'active'
                    AND (EXISTS (SELECT 1 FROM app_workspaces aw
-                                 WHERE aw.app_id = pa.id AND aw.workspace_id = ?2)
+                                 WHERE aw.app_id = pa.id AND aw.workspace_id = ${workspace})
                      OR EXISTS (SELECT 1 FROM app_installations ai
-                                 WHERE ai.github_app_id = pa.id AND ai.workspace_id = ?2))))`;
+                                 WHERE ai.github_app_id = pa.id AND ai.workspace_id = ${workspace}))))`;
+}
+
+const TARGET_PLAN_OR_PLATFORM_GATE = targetPlanOrPlatformGate("?2", "?3", "?8");
 
 /**
  * The repo-claim rule stated INSIDE the insert (`?2` workspace, `?3` App,
@@ -280,6 +295,13 @@ const TARGET_PLAN_OR_PLATFORM_GATE = `(?8 = 1
  * this gate is the TOCTOU backstop: a claim removed during the walk finds the
  * gate already false at the write itself — and a binding of a DIFFERENT
  * installation never rescues it.
+ *
+ * The last clause is the global one-workspace-per-repository invariant: a claim
+ * owned by ANOTHER workspace refuses the write even before that workspace has a
+ * live target (or ever creates one). App ownership and a legacy binding never
+ * outvote a claim someone else holds, and the claim-plus-create batch stays
+ * safe: a claim insert that loses its `(app_id, repo_id)` conflict leaves the
+ * other workspace's row in place, which this clause then reads.
  */
 function targetClaimGate(workspace: string, app: string, repo: string, installation: string): string {
   // One parenthesized unit: callers splice it after AND / NOT, and the
@@ -296,19 +318,186 @@ function targetClaimGate(workspace: string, app: string, repo: string, installat
             WHERE c.app_id = ${app} AND c.repo_id = ${repo} AND c.workspace_id = ${workspace}))
  AND NOT (${installation} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations ri
              WHERE ri.app_id = ${app} AND ri.installation_id = ${installation}
-               AND ri.removed_at IS NOT NULL)))`;
+               AND ri.removed_at IS NOT NULL))
+ AND NOT EXISTS (SELECT 1 FROM installation_repo_claims other
+                  WHERE other.app_id = ${app} AND other.repo_id = ${repo}
+                    AND other.workspace_id <> ${workspace}))`;
 }
 
 const TARGET_CLAIM_GATE = targetClaimGate("?2", "?3", "?4", "?9");
 
-const CREATE_TARGET_SQL = `
+/**
+ * The identities a revival may match: the numeric repository id, or a legacy
+ * row that predates `repo_id` and matches by owner/name case-insensitively.
+ * A re-add of a name-only repository must keep its original row, history and
+ * policy; ambiguity (more than one removed candidate) refuses instead of
+ * guessing.
+ */
+function legacyRevivalSql(alias: string, owner: string, name: string): string {
+  return `(${alias}.repo_id IS NULL
+            AND ${alias}.repo_owner = ${owner} COLLATE NOCASE
+            AND ${alias}.repo_name = ${name} COLLATE NOCASE)`;
+}
+
+/** The legacy name-only count for this workspace/App/repository identity. */
+function legacyRevivalCountSql(
+  alias: string,
+  workspace: string,
+  app: string,
+  owner: string,
+  name: string,
+): string {
+  return `(SELECT COUNT(*) FROM review_targets ${alias}
+             WHERE ${alias}.workspace_id = ${workspace} AND ${alias}.app_id = ${app}
+               AND ${legacyRevivalSql(alias, owner, name)}
+               AND ${alias}.deleted_at IS NOT NULL)`;
+}
+
+/**
+ * The legacy ambiguity the creation gates share: with no numeric candidate,
+ * MORE THAN ONE removed name-only row matching case-insensitively means the
+ * re-add cannot know which history/policy to keep — refuse instead of guessing.
+ * Embedded by the insert, the revival count and the claim insert, so no path
+ * can write half of the pair.
+ */
+export function legacyAmbiguitySql(
+  alias: string,
+  workspace: string,
+  app: string,
+  repo: string,
+  owner: string,
+  name: string,
+): string {
+  return `(NOT EXISTS (SELECT 1 FROM review_targets n
+              WHERE n.workspace_id = ${workspace} AND n.app_id = ${app} AND n.repo_id = ${repo}
+                AND n.deleted_at IS NOT NULL)
+          AND ${legacyRevivalCountSql(alias, workspace, app, owner, name)} > 1)`;
+}
+
+function createTargetInsertSql(guard: string | null): string {
+  return `
   INSERT INTO review_targets
     (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
      follow_workspace_defaults, created_by, created_at, updated_at)
   SELECT ?1, ?2, ?3, ?6, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now')
    WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})
+     AND NOT ${legacyAmbiguitySql("t", "?2", "?3", "?4", "?5", "?6")}
      AND ${TARGET_PLAN_OR_PLATFORM_GATE}
-     AND ${TARGET_CLAIM_GATE}`;
+     AND ${TARGET_CLAIM_GATE}${guard === null ? "" : `
+     AND ${guard}`}`;
+}
+
+/**
+ * The revival half of creation: the newest row this workspace removed for the
+ * same repository becomes live again, so its reviews, pull requests, findings
+ * and failures keep their `target_id` — removal is a detach, not a delete.
+ * Names and the write stamp refresh; the policy columns
+ * (`follow_workspace_defaults`, the review gates) and `created_at`/`created_by`
+ * stay, because they are the record a re-add must not rewrite. The duplicate,
+ * plan and claim gates are the INSERT's, restated inside the UPDATE (transition
+ * numbering `?1` workspace, `?2` App, `?3` repo, `?4` owner, `?5` name, `?6`
+ * installation).
+ *
+ * Self-hosted is a literal here: the plan gate's other operand is a bound
+ * integer in the INSERT, and this statement carries only the values revival
+ * needs.
+ */
+function createTargetReviveSql(selfHosted: boolean, guard: string | null): string {
+  return `
+  UPDATE review_targets
+     SET repo_id = ?3, name = ?5, repo_owner = ?4, repo_name = ?5,
+         deleted_at = NULL, updated_at = datetime('now')
+   WHERE id = COALESCE(
+           (SELECT rt.id FROM review_targets rt
+             WHERE rt.workspace_id = ?1 AND rt.app_id = ?2 AND rt.repo_id = ?3
+               AND rt.deleted_at IS NOT NULL
+             ORDER BY rt.deleted_at DESC, rt.id DESC
+             LIMIT 1),
+           (SELECT rt.id FROM review_targets rt
+             WHERE rt.workspace_id = ?1 AND rt.app_id = ?2 AND ${legacyRevivalSql("rt", "?4", "?5")}
+               AND rt.deleted_at IS NOT NULL
+               AND ${legacyRevivalCountSql("rt", "?1", "?2", "?4", "?5")} = 1
+             ORDER BY rt.deleted_at DESC, rt.id DESC
+             LIMIT 1))
+     AND NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${duplicateRepoSql("?2", "?3", "?4", "?5")})
+     AND ${targetPlanOrPlatformGate("?1", "?2", selfHosted ? "1" : "0")}
+     AND ${targetClaimGate("?1", "?2", "?3", "?6")}${guard === null ? "" : `
+     AND ${guard}`}`;
+}
+
+/**
+ * An extra `AND (...)` a caller adds to BOTH target writes, with the values its
+ * placeholders need. The callback's writes use it for the acting manager and
+ * App-claimability proof, so a demotion or an unshared App between the callback's
+ * checks and the write refuses the row inside the same batch. `insert` reads the
+ * INSERT's numbering (`?2` workspace, `?3` App, `?10` the first extra bind);
+ * `revive` reads the revival's (`?1` workspace, `?2` App, `?7` the extra bind).
+ * The classifier is unguarded on purpose: a zero-change write reads the probe
+ * first, which names the guard that refused.
+ */
+export type CreateTargetWriteGuard = {
+  insert: string;
+  revive: string;
+  bind: readonly unknown[];
+};
+
+/**
+ * The write pair every target creation runs, exported so `create` and the
+ * authorization callback's claim-plus-create batch share ONE path. Revival runs
+ * FIRST and the INSERT second: after a revival the INSERT's duplicate gate sees
+ * that live row and writes nothing, so the pair needs no `changes()` coupling
+ * and a caller may put its own statements (the repo claim) before it.
+ */
+export function createTargetStatements<S extends TargetsStoreStatement>(
+  db: { prepare(query: string): { bind(...values: unknown[]): S } },
+  input: CreateTargetInput,
+  guard: CreateTargetWriteGuard | null = null,
+): { write: [S, S]; classify: S } {
+  const repoOwner = input.repoOwner.trim();
+  const repoName = input.repoName.trim();
+  if (!Number.isInteger(input.repoId) || input.repoId <= 0) {
+    throw new Error(
+      `targets-store: create needs a positive integer repo id (got ${JSON.stringify(input.repoId)}) — zero rows written`,
+    );
+  }
+  if (repoOwner === "" || repoName === "") {
+    throw new Error("targets-store: create needs a repository owner and name — zero rows written");
+  }
+  const selfHosted = input.mode === "self-hosted";
+  const installationId = input.installationId ?? null;
+  return {
+    write: [
+      db
+        .prepare(createTargetReviveSql(selfHosted, guard?.revive ?? null))
+        .bind(input.workspaceId, input.botId, input.repoId, repoOwner, repoName, installationId, ...(guard?.bind ?? [])),
+      db
+        .prepare(createTargetInsertSql(guard?.insert ?? null))
+        .bind(
+          crypto.randomUUID(),
+          input.workspaceId,
+          input.botId,
+          input.repoId,
+          repoOwner,
+          repoName,
+          input.createdBy,
+          selfHosted ? 1 : 0,
+          installationId,
+          ...(guard?.bind ?? []),
+        ),
+    ],
+    classify: db
+      .prepare(CREATE_TARGET_CLASSIFY_SQL)
+      .bind(
+        input.workspaceId,
+        selfHosted ? 1 : 0,
+        input.botId,
+        input.repoId,
+        repoOwner,
+        repoName,
+        installationId,
+      ),
+  };
+}
 
 /**
  * Classifies a zero-change insert in the same batch: an already-existing row is
@@ -344,7 +533,45 @@ const CREATE_TARGET_CLASSIFY_SQL = `
                      AND pa.id = ?3 AND pa.deleted_at IS NULL
                      AND pa.scope = 'shared' AND pa.status = 'active')) AS is_platform,
          (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate,
-         NOT ${targetClaimGate("?1", "?3", "?4", "?7")} AS unclaimed`;
+         NOT ${targetClaimGate("?1", "?3", "?4", "?7")} AS unclaimed,
+         (${legacyAmbiguitySql("t", "?1", "?3", "?4", "?5", "?6")}) AS legacy_ambiguous`;
+
+/** The classifier's answer, read as columns. */
+export type CreateTargetFacts = {
+  plan_open: number;
+  platform_exists: number;
+  platform_visible: number;
+  is_platform: number;
+  duplicate: number;
+  unclaimed: number;
+  legacy_ambiguous: number;
+};
+
+/**
+ * The one precedence every zero-change creation reads, whichever path ran the
+ * batch (`create`'s own pair, or `claimAndCreateTarget`'s claim-plus-create).
+ */
+export function classifyCreateTargetFacts(facts: CreateTargetFacts | undefined): CreateTargetOutcome {
+  if (facts === undefined) {
+    throw new Error("targets-store: create changed no row and left no classification");
+  }
+  if (facts.duplicate === 1) return { outcome: "duplicate" };
+  // Two removed rows could both be the intended legacy target: refuse rather
+  // than guess which history/policy to keep.
+  if (facts.legacy_ambiguous === 1) return { outcome: "legacy_ambiguous" };
+  if (facts.plan_open !== 1) {
+    // One precedence with the route's pre-check: no platform App, then a
+    // platform App this workspace cannot use, then the wrong App.
+    if (facts.platform_exists !== 1) return { outcome: "platform_app_unavailable" };
+    if (facts.platform_visible !== 1) return { outcome: "platform_app_not_installed" };
+    if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
+  }
+  // The claim gate answers last, the same order the route refuses in: the
+  // free/platform pre-check runs before its walk, so a workspace that is
+  // both off-plan and unclaimed hears the plan verdict first.
+  if (facts.unclaimed === 1) return { outcome: "repo_unclaimed" };
+  throw new Error("targets-store: create changed no row although every guard held");
+}
 
 /**
  * The workspace's review defaults, read once per decision (`effectiveTargetSettings`
@@ -632,80 +859,28 @@ export async function readEffectiveTargetSettings(
 export function createTargetsStore(db: TargetsStoreBatchD1) {
   return {
     async create(input: CreateTargetInput): Promise<CreateTargetOutcome> {
-      const repoOwner = input.repoOwner.trim();
-      const repoName = input.repoName.trim();
-      if (!Number.isInteger(input.repoId) || input.repoId <= 0) {
-        throw new Error(
-          `targets-store: create needs a positive integer repo id (got ${JSON.stringify(input.repoId)}) — zero rows written`,
-        );
-      }
-      if (repoOwner === "" || repoName === "") {
-        throw new Error("targets-store: create needs a repository owner and name — zero rows written");
-      }
-      const id = crypto.randomUUID();
-      // The gate and its classifier run in ONE batch with the insert, so a plan
+      const { write, classify } = createTargetStatements(db, input);
+      // Revival, the insert and the classifier run in ONE batch, so a plan
       // change during the caller's GitHub walk cannot slip between a check and
       // the write.
-      const [write, classify] = await db.batch([
-        db
-          .prepare(CREATE_TARGET_SQL)
-          .bind(
-            id,
-            input.workspaceId,
-            input.botId,
-            input.repoId,
-            repoOwner,
-            repoName,
-            input.createdBy,
-            input.mode === "self-hosted" ? 1 : 0,
-            input.installationId ?? null,
-          ),
-        db
-          .prepare(CREATE_TARGET_CLASSIFY_SQL)
-          .bind(
-            input.workspaceId,
-            input.mode === "self-hosted" ? 1 : 0,
-            input.botId,
-            input.repoId,
-            repoOwner,
-            repoName,
-            input.installationId ?? null,
-          ),
-      ]);
-      if ((write?.meta.changes ?? 0) > 0) {
+      const results = await db.batch([...write, classify]);
+      const written = write.reduce(
+        (total, _statement, index) => total + (results[index]?.meta.changes ?? 0),
+        0,
+      );
+      if (written > 0) {
         const row = await db
-          .prepare(`SELECT * FROM review_targets WHERE id = ? AND deleted_at IS NULL`)
-          .bind(id)
+          .prepare(
+            `SELECT * FROM review_targets
+              WHERE workspace_id = ? AND app_id = ? AND repo_id = ? AND deleted_at IS NULL`,
+          )
+          .bind(input.workspaceId, input.botId, input.repoId)
           .first<ReviewTargetRow>();
-        if (!row) throw new Error("targets-store: create target row vanished on read-back");
+        if (!row) throw new Error("targets-store: create wrote no live target row on read-back");
         return { outcome: "created", target: row };
       }
-      const facts = classify?.results?.[0] as
-        | {
-            plan_open: number;
-            platform_exists: number;
-            platform_visible: number;
-            is_platform: number;
-            duplicate: number;
-            unclaimed: number;
-          }
-        | undefined;
-      if (facts === undefined) {
-        throw new Error("targets-store: create changed no row and left no classification");
-      }
-      if (facts.duplicate === 1) return { outcome: "duplicate" };
-      if (facts.plan_open !== 1) {
-        // One precedence with the route's pre-check: no platform App, then a
-        // platform App this workspace cannot use, then the wrong App.
-        if (facts.platform_exists !== 1) return { outcome: "platform_app_unavailable" };
-        if (facts.platform_visible !== 1) return { outcome: "platform_app_not_installed" };
-        if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
-      }
-      // The claim gate answers last, the same order the route refuses in: the
-      // free/platform pre-check runs before its walk, so a workspace that is
-      // both off-plan and unclaimed hears the plan verdict first.
-      if (facts.unclaimed === 1) return { outcome: "repo_unclaimed" };
-      throw new Error("targets-store: create changed no row although every guard held");
+      const facts = results[write.length]?.results?.[0] as CreateTargetFacts | undefined;
+      return classifyCreateTargetFacts(facts);
     },
 
     async getInWorkspace(workspaceId: string, targetId: string): Promise<ReviewTargetRow | null> {
@@ -900,6 +1075,23 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
            ORDER BY created_at, id`,
         )
         .bind(botId)
+        .all<ReviewTargetRow>();
+      return res.results;
+    },
+
+    /**
+     * The live targets ONE workspace holds on this App. The add-repository
+     * dialog's "already added" answer is workspace-scoped, so its route reads
+     * this instead of every workspace's rows.
+     */
+    async listLiveByWorkspaceBot(appId: string, workspaceId: string): Promise<ReviewTargetRow[]> {
+      const res = await db
+        .prepare(
+          `SELECT * FROM review_targets
+            WHERE app_id = ?1 AND workspace_id = ?2 AND deleted_at IS NULL
+            ORDER BY created_at, id`,
+        )
+        .bind(appId, workspaceId)
         .all<ReviewTargetRow>();
       return res.results;
     },
@@ -1137,15 +1329,57 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       return res.meta.changes > 0;
     },
 
-    async delete(workspaceId: string, targetId: string): Promise<boolean> {
-      const res = await db
-        .prepare(
-          `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
-           WHERE ${LIVE_TARGET}`,
-        )
-        .bind(targetId, workspaceId)
-        .run();
-      return res.meta.changes > 0;
+    /**
+     * Detach, not delete: in ONE batch the live workspace target is
+     * soft-deleted and only ITS repo claim row is released. The installation
+     * association (`workspace_installations`), the App chain and every
+     * historical review/PR/finding/failure row stay — they keep `target_id`
+     * for the revival a re-add performs.
+     *
+     * Both guards live INSIDE the batch: the soft-delete re-checks that the
+     * actor still holds a live owner/admin membership (a demotion between the
+     * route's check and this write changes zero rows), and the claim DELETE
+     * runs only when the immediately preceding UPDATE changed that live row
+     * (`changes() > 0`) — so a refused concurrent repeat can never release a
+     * claim re-acquired after the first detach. The probe names a zero-change
+     * refusal as `forbidden` (lost authority) vs `not_found` (already gone).
+     */
+    async remove(
+      workspaceId: string,
+      targetId: string,
+      actorUserId: string,
+    ): Promise<"removed" | "not_found" | "forbidden"> {
+      const results = await db.batch([
+        db
+          .prepare(
+            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL
+               AND EXISTS (SELECT 1 FROM workspace_members wm
+                             JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
+                            WHERE wm.workspace_id = review_targets.workspace_id
+                              AND wm.user_id = ? AND wm.role IN ('owner','admin'))`,
+          )
+          .bind(targetId, workspaceId, actorUserId),
+        db
+          .prepare(
+            `DELETE FROM installation_repo_claims
+              WHERE changes() > 0
+                AND workspace_id = ?
+                AND app_id = (SELECT app_id FROM review_targets WHERE id = ? AND workspace_id = ?)
+                AND repo_id = (SELECT repo_id FROM review_targets WHERE id = ? AND workspace_id = ?)`,
+          )
+          .bind(workspaceId, targetId, workspaceId, targetId, workspaceId),
+        db
+          .prepare(
+            `SELECT EXISTS (SELECT 1 FROM workspace_members wm
+                              JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
+                             WHERE wm.workspace_id = ? AND wm.user_id = ? AND wm.role IN ('owner','admin')) AS manager`,
+          )
+          .bind(workspaceId, actorUserId),
+      ]);
+      if ((results[0]?.meta.changes ?? 0) > 0) return "removed";
+      const verdict = results[2]?.results?.[0] as { manager: number } | undefined;
+      return verdict?.manager === 1 ? "not_found" : "forbidden";
     },
   };
 }

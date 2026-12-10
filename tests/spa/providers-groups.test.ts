@@ -35,7 +35,6 @@ function payload(overrides: Partial<SettingsManagePayload & ProviderManagementPa
     can_edit_chain: false,
     viewer_relation: "created",
     installation: null,
-    pending_installations: [],
     workspace_id: "ws_test",
     target_id: "rt-501",
     blocked: false as const,

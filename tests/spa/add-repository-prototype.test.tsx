@@ -25,7 +25,7 @@ type FixtureApp = {
   is_platform: boolean;
   installation: {
     state: "installed" | "pending" | "not_installed";
-    next_step: "github" | "claim" | "bots" | null;
+    next_step: "github" | "bots" | null;
     confirmed: boolean;
     ready_bot_count: number;
   };
@@ -149,7 +149,6 @@ function buildAppsApiPayload(scenario: FixtureScenario) {
       owned: app.owned,
       is_platform: app.is_platform,
       installation: app.installation,
-      pending_installations: [],
     })),
     default_app: {
       bot_id: defaultCard?.id ?? null,
@@ -251,6 +250,7 @@ async function mountScenario(
           owner: repo.owner,
           name: repo.name,
           claimed: repo.claimed,
+          claim_state: repo.claimed ? "claimed" : "unclaimed",
         })),
         degraded: false,
       });
@@ -954,7 +954,6 @@ describe("add-repository dialog prototype acceptance contract", () => {
             confirmed: false,
             ready_bot_count: 0,
           },
-          pending_installations: [],
         },
       ],
       default_app: null,
@@ -1074,6 +1073,7 @@ describe("add-repository dialog prototype acceptance contract", () => {
             owner: repo.owner,
             name: repo.name,
             claimed: repo.claimed,
+            claim_state: repo.claimed ? "claimed" : "unclaimed",
           })),
           degraded: false,
         });

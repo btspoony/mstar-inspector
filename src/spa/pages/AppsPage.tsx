@@ -27,21 +27,17 @@ import { spaClick } from "../spa-click";
 import {
   appDisplayName,
   appStatusPill,
-  claimModeOf,
   parseApps,
   parseDefaultApp,
   parseUsableBots,
   type AppsPayload,
   type AvailableAppCard,
-  type PendingBindRow,
   type ResolvedDefaultAppPayload,
   type UsableBotsPayload,
 } from "./data";
-import { postInstallationBind } from "./settings-helpers";
 import { NoticeRegion, type OpNotice } from "./PageNotice";
 import { parseInstallIntent, withoutInstallIntent } from "./app-install-intent";
 import { legacyBotsTabRedirect } from "../routes";
-import { requestOwnership } from "../request-ownership";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
 
@@ -84,7 +80,7 @@ export function appCreateBlockFor(
 }
 /**
  * Role-only management eligibility: the plan never blocks it. Creating a
- * Review Bot and installing/claiming an App stay open to a Free owner or admin;
+ * Review Bot and installing an App stay open to a Free owner or admin;
  * only creating a GitHub App carries the plan gate.
  */
 export function canManageWorkspaceFor(boot: SpaBoot, addressedRef: string | null): boolean {
@@ -167,12 +163,6 @@ export function withoutRetiredListTab(): string | null {
   const query = params.toString();
   return `${window.location.pathname}${query === "" ? "" : `?${query}`}${window.location.hash}`;
 }
-/** The list's pending-bind flow, threaded from the stateful page. */
-export type PendingBindFlow = {
-  binding: boolean;
-  failed: boolean;
-  onBind: (row: PendingBindRow) => void;
-};
 export type AppsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: AppsPayload }
@@ -405,47 +395,6 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     },
     [base, locale],
   );
-  const [binding, setBinding] = useState<number | null>(null);
-  const [bindFailed, setBindFailed] = useState(false);
-  // Monotonic bind request id, like the default-App write: an A→B→A switch
-  // leaves the first A bind stale even though its base matches again.
-  const [bindOwnership] = useState(requestOwnership);
-  useEffect(() => {
-    bindOwnership.retire();
-    setBinding(null);
-    setBindFailed(false);
-  }, [base, bindOwnership]);
-  const bindPendingInstallation = useCallback(
-    async (row: PendingBindRow): Promise<void> => {
-      const request = bindOwnership.begin();
-      const addressed = base;
-      const isCurrent = (): boolean => bindOwnership.owns(request) && apiBase() === addressed;
-      setBinding(row.installation_id);
-      setBindFailed(false);
-      try {
-        const outcome = await postInstallationBind(
-          base,
-          row.app_github_app_id,
-          row.installation_id,
-          isCurrent,
-        );
-        // A bind that completes after a workspace switch belongs to the
-        // workspace left behind: it must not refresh (or blank) this page.
-        if (!isCurrent()) return;
-        if (outcome === "failed") {
-          setBindFailed(true);
-          return;
-        }
-        // "setup" and "authorize" have already navigated the caller.
-        if (outcome === "bound") await load({ background: true });
-      } finally {
-        // Only the owning request may clear busy: a stale one landing after a
-        // newer bind started would re-enable the row the newer one owns.
-        if (isCurrent()) setBinding(null);
-      }
-    },
-    [base, load, bindOwnership],
-  );
   /**
    * The two retired address spellings both land here: `?tab=bots` is a whole
    * surface redirect, an Installed/Created tab is just a dropped parameter.
@@ -518,16 +467,8 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       canCreate={canCreate}
       canManage={canManage}
       createBlock={createBlock}
-      // The setup route pre-selects a workspace; the param is optional, so an
-      // unknown workspace omits it instead of inventing an id.
-      claimWorkspaceId={membership?.id ?? null}
       onRetry={() => void load()}
       defaultApp={defaultAppControl}
-      pendingBind={{
-        binding: binding !== null,
-        failed: bindFailed,
-        onBind: (row) => void bindPendingInstallation(row),
-      }}
       installationFlow={
         <>
           <NoticeRegion notice={loadNotice ?? installNotice} />
@@ -537,7 +478,6 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
                 locale={locale}
                 base={base}
                 githubAppId={installIntent}
-                claimWorkspaceId={membership?.id ?? null}
                 onClose={closeInstallFlow}
                 onInstalled={installedInstallFlow}
               />
@@ -565,9 +505,7 @@ export function AppsView({
   canCreate,
   canManage = canCreate,
   createBlock = canCreate ? null : "role",
-  claimWorkspaceId = null,
   onRetry,
-  pendingBind,
   defaultApp,
   installationFlow,
 }: {
@@ -576,14 +514,11 @@ export function AppsView({
   payload?: AppsPayload | null;
   apps?: AppsReadState;
   canCreate: boolean;
-  /** Role-only: may install/claim the available Apps (defaults to the create gate). */
+  /** Role-only: may install the available Apps (defaults to the create gate). */
   canManage?: boolean;
   /** Which fact blocks creation — the copy arm, not a second gate. */
   createBlock?: "plan" | "role" | "workspace" | null;
-  /** The addressed workspace id, pre-selected on the scoped setup page. */
-  claimWorkspaceId?: string | null;
   onRetry: () => void;
-  pendingBind?: PendingBindFlow;
   /** Stateful page only; the write state it owns. */
   defaultApp?: DefaultAppWrite;
   /** The `?install=` continuation panel, when the address asks for one. */
@@ -648,11 +583,6 @@ export function AppsView({
                 write={defaultApp}
               />
             ) : null}
-            {pendingBind?.failed === true ? (
-              <p role="status" className="text-sm text-(--tone-warn-fg)">
-                {t(locale, "settings.installBindFailed")}
-              </p>
-            ) : null}
             {available.length === 0 ? (
               platformMissing ? (
                 <p data-slot="platform-unavailable" className="text-sm text-muted-foreground">
@@ -671,8 +601,6 @@ export function AppsView({
                     locale={locale}
                     app={app}
                     canManage={canManage}
-                    claimWorkspaceId={claimWorkspaceId}
-                    pendingBind={pendingBind}
                   />
                 ))}
               </ul>
@@ -712,14 +640,10 @@ function AvailableAppCardView({
   locale,
   app,
   canManage,
-  claimWorkspaceId,
-  pendingBind,
 }: {
   locale: SpaBoot["locale"];
   app: AvailableAppCard;
   canManage: boolean;
-  claimWorkspaceId: string | null;
-  pendingBind?: PendingBindFlow;
 }) {
   const installation = app.installation;
   const detailHref = `${apiBase()}/apps/${app.github_app_id}?from=installed`;
@@ -758,9 +682,6 @@ function AvailableAppCardView({
               <span>{t(locale, "apps.cardOwner", { workspace: app.owner_workspace_name })}</span>
             ) : null}
           </span>
-          {installation.state === "pending" && installation.next_step === "claim" ? (
-            <span className="text-xs text-muted-foreground">{t(locale, "apps.cardNextClaim")}</span>
-          ) : null}
           {installation.state === "pending" && installation.next_step === "bots" ? (
             <span className="text-xs text-muted-foreground">{t(locale, "apps.cardNextBots")}</span>
           ) : null}
@@ -797,98 +718,6 @@ function AvailableAppCardView({
           )}
         </span>
       </div>
-      {app.pending_installations.length > 0 ? (
-        <ul
-          data-slot="pending-candidates"
-          className="flex flex-col gap-2 border-t border-border pt-3"
-        >
-          {app.pending_installations.map((row) => (
-            <PendingCandidateLine
-              key={row.installation_id}
-              locale={locale}
-              row={row}
-              canManage={canManage}
-              claimWorkspaceId={claimWorkspaceId}
-              pendingBind={pendingBind}
-            />
-          ))}
-        </ul>
-      ) : null}
-    </li>
-  );
-}
-/**
- * One unbound installation of this App. The server states `can_bind` (the same
- * manager fact the bind route checks first), so the action appears only then.
- * The claim path follows the row's `claim_mode`, which is the SAME fact the
- * server branches on — whether the App holds a client secret: its
- * installation-wide bind refuses that App and answers with this setup URL. The
- * setup page serves both faces, so it honours either mode. Ownership is not the
- * discriminator: a manifest-created App always stores a secret, so an owned
- * candidate is a repo claim too.
- */
-function PendingCandidateLine({
-  locale,
-  row,
-  canManage,
-  claimWorkspaceId,
-  pendingBind,
-}: {
-  locale: SpaBoot["locale"];
-  row: PendingBindRow;
-  canManage: boolean;
-  claimWorkspaceId: string | null;
-  pendingBind?: PendingBindFlow;
-}) {
-  const repoClaim = claimModeOf(row) === "repo";
-  const setupParams = new URLSearchParams({ installation_id: String(row.installation_id) });
-  // `workspace` only pre-selects one of the claimable workspaces; an unknown
-  // id is omitted rather than guessed.
-  if (claimWorkspaceId !== null) setupParams.set("workspace", claimWorkspaceId);
-  const setupHref = `/setup/${encodeURIComponent(row.app_id)}?${setupParams.toString()}`;
-  return (
-    <li
-      data-slot="pending-candidate"
-      className="flex flex-col gap-1.5 text-xs text-muted-foreground"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="flex flex-wrap items-center gap-2">
-          <span className="text-sm font-medium text-foreground">
-            {row.account_login ??
-              t(locale, "settings.installPendingUnknownAccount", { id: row.installation_id })}
-          </span>
-          <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
-        </span>
-        {row.can_bind && canManage ? (
-          repoClaim ? (
-            <Button asChild variant="secondary" size="sm">
-              <a data-slot="claim-setup" href={setupHref} onClick={(event) => spaClick(setupHref, event)}>
-                {t(locale, "settings.claimAction")}
-              </a>
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              disabled={pendingBind?.binding === true}
-              onClick={() => pendingBind?.onBind(row)}
-            >
-              {t(locale, "settings.claimAction")}
-            </Button>
-          )
-        ) : null}
-      </div>
-      <p className="text-xs text-muted-foreground">
-        {(repoClaim
-          ? [t(locale, "settings.claimRepoEligibility"), t(locale, "settings.claimIrreversible")]
-          : [
-              t(locale, "settings.claimExclusive"),
-              t(locale, "settings.claimConflict"),
-              t(locale, "settings.claimIrreversible"),
-            ]
-        ).join(locale === "zh_CN" ? "" : " ")}
-      </p>
     </li>
   );
 }

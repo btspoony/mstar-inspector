@@ -876,99 +876,6 @@ describe("a target on a shared bot is visible to the workspace that created it",
   });
 });
 
-describe("the settings payload's pending installations", () => {
-  const SHARED_APP_ID = 1099;
-  const SHARED_BOT_ID = "app-platform";
-
-  function seedInstallation(
-    db: ReturnType<typeof createAppsUiD1>,
-    botId: string,
-    installationId: number,
-    removed = false,
-  ): void {
-    db.raw
-      .prepare(
-        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
-         VALUES (?, ?, ?, 'acme', '2026-01-01 00:00:00', ${removed ? "datetime('now')" : "NULL"})`,
-      )
-      .run(`install-${installationId}`, botId, installationId);
-  }
-
-  function seedWorldWithBot(db: ReturnType<typeof createAppsUiD1>): void {
-    db.raw
-      .prepare(
-        `INSERT INTO workspaces (id, slug, name, created_by, created_at)
-         VALUES ('ws-other', 'ws-other', 'ws-other', NULL, datetime('now'))`,
-      )
-      .run();
-    db.raw.prepare(
-      `INSERT INTO github_apps
-           (id, github_slug, github_app_id, name, private_key_enc, webhook_secret_enc,
-            created_by, status, scope, shared_at, created_at, updated_at)
-         VALUES ('app-platform', 'platform-app', ?, 'Platform App', 'enc', 'enc', 'hubot',
-                 'active', 'shared', datetime('now'), datetime('now'), datetime('now'))`,
-    )
-    .run(SHARED_APP_ID);
-    db.raw
-      .prepare("INSERT OR REPLACE INTO app_workspaces (app_id, workspace_id) VALUES ('app-platform', 'ws-other')")
-      .run();
-  // The split pair AFTER the ws-other mapping, and the share scope on the
-  // bot row — the list keys on review_bots.scope.
-  syncSplitPair(db);
-    db.raw
-      .prepare("UPDATE review_bots SET scope = 'shared', shared_at = datetime('now') WHERE id = 'app-platform'")
-      .run();
-    db.raw
-      .prepare(
-        `INSERT INTO review_targets
-           (id, workspace_id, app_id, name, created_by, created_at, updated_at)
-         VALUES ('target-default', 'default', 'app-platform', 'Platform App', 'hubot',
-                 datetime('now'), datetime('now'))`,
-      )
-      .run();
-  }
-
-  async function settingsOf(db: ReturnType<typeof createAppsUiD1>): Promise<Record<string, unknown>> {
-    const res = await get(
-      `/dashboard/default/api/review-bots/${SHARED_BOT_ID}/settings`,
-      `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
-      makeEnv(db),
-    );
-    expect(res.status).toBe(200);
-    return (await res.json()) as Record<string, unknown>;
-  }
-
-  test("the bot payload carries no installation data — empty even when rows exist (D44)", async () => {
-    const db = await seededWorld();
-    seedWorldWithBot(db);
-    seedInstallation(db, "app-platform", 500);
-    seedInstallation(db, "app-platform", 600, true);
-    seedInstallation(db, "app-platform", 700);
-
-    const body = await settingsOf(db);
-    // D44: installations are GitHub-App data, never Review-Bot data — the
-    // payload's installation keys stay empty however many rows the
-    // installations table holds.
-    expect(body.pending_installations).toEqual([]);
-    expect(body.installation).toBeNull();
-    expect(body.target_id).toBe("target-default");
-    expect(body.workspace_id).toBe("default");
-  });
-
-  test("an empty pending set is [], never omitted", async () => {
-    const db = await seededWorld();
-    seedWorldWithBot(db);
-    expect((await settingsOf(db)).pending_installations).toEqual([]);
-
-    const owned = await get(
-      `/dashboard/default/api/review-bots/${MALLORY_BOT_ID}/settings`,
-      `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
-      makeEnv(db),
-    );
-    expect(((await owned.json()) as Record<string, unknown>).pending_installations).toEqual([]);
-  });
-});
-
 describe("a retained target on another workspace's bot grants no bot-scope write", () => {
   const CONSUMER_WS = "ws-consumer";
   const FOREIGN_APP_ID = MALLORY_APP_ID;
@@ -1603,8 +1510,8 @@ describe("F1/F3/F4 — the list reads the install state, the chain reaches every
   // user's own token …"), where the OAuth callback really redirects.
 });
 
-describe("F4 — pending-bind is a shared-App fact (D47)", () => {
-  test("an owned App is never offered a pending bind", async () => {
+describe("F4 — App detail offers no pending bind", () => {
+  test("an owned App carries no claim candidates and still lists its live installations", async () => {
     const db = await seededWorld();
     const appRow = db.raw
       .query("SELECT id FROM github_apps WHERE github_app_id = ?")
@@ -1617,30 +1524,146 @@ describe("F4 — pending-bind is a shared-App fact (D47)", () => {
     );
     const cookie = `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;
 
-    const body = (await (
+    const first = (await (
       await get(`/dashboard/default/api/apps/${MALLORY_APP_ID}`, cookie, makeEnv(db))
-    ).json()) as {
-      pending_installations: unknown[];
-      installations: unknown[];
-    };
-    expect(body.pending_installations).toEqual([]);
+    ).json()) as { installations: Array<{ installed_workspaces?: string | null }> };
+    expect("pending_installations" in first).toBe(false);
     // The owned App's live installations are still listed: they are its own rows,
     // not a bind this workspace could perform.
-    expect(body.installations).toHaveLength(1);
+    expect(first.installations).toHaveLength(1);
+
+    // A legacy installation-wide binding is an owner association too: the
+    // owner's roster names that workspace beside the account.
+    const workspaceName = (db.raw.query("SELECT name FROM workspaces WHERE id = 'default'").get() as { name: string }).name;
+    db.raw
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = 'default' WHERE id = 'inst-unbound'")
+      .run();
+    const second = (await (
+      await get(`/dashboard/default/api/apps/${MALLORY_APP_ID}`, cookie, makeEnv(db))
+    ).json()) as { installations: Array<{ installed_workspaces?: string | null }> };
+    expect(second.installations[0]?.installed_workspaces).toContain(workspaceName);
   });
 
-  test("the bind route refuses an owned App outright", async () => {
+  test("a consumer detail carries only its own installation; the owner association names every workspace", async () => {
     const db = await seededWorld();
-    const cookie = `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;
-    const res = await postForm(
+    const appRow = db.raw
+      .query("SELECT id FROM github_apps WHERE github_app_id = ?")
+      .get(MALLORY_APP_ID) as { id: string };
+    db.raw.run(`INSERT INTO workspaces (id, slug, name, created_at) VALUES ('consumer', 'consumer', 'Consumer', '2026-01-01T00:00:00.000Z')`);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+         SELECT 'consumer', id, 'owner', '2026-01-01T00:00:00.000Z' FROM users WHERE github_login = 'ada'`,
+      )
+      .run();
+    // The consumer attaches one installation; the owner also holds a legacy
+    // binding of it, and a second installation exists only for the owner.
+    db.raw
+      .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, 'consumer', '2026-01-01T00:00:00.000Z')")
+      .run(appRow.id);
+    db.raw
+      .prepare("INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at) VALUES (?, 7001, 'consumer', '2026-01-01T00:00:00.000Z')")
+      .run(appRow.id);
+    db.raw
+      .prepare(
+        "INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id) VALUES ('inst-7001', ?, 7001, 'consumer-org', '2026-01-01T00:00:00.000Z', 'default')",
+      )
+      .run(appRow.id);
+    db.raw
+      .prepare(
+        "INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id) VALUES ('inst-7002', ?, 7002, 'owner-only-org', '2026-01-01T00:00:00.000Z', 'default')",
+      )
+      .run(appRow.id);
+
+    const consumer = (await (
+      await get(
+        `/dashboard/consumer/api/apps/${MALLORY_APP_ID}`,
+        `${SESSION_COOKIE}=${await sessionCookie("ada")}`,
+        makeEnv(db),
+      )
+    ).json()) as { installations: Array<{ installation_id: number; account_login: string | null; installed_workspaces?: string | null }> };
+    expect(consumer.installations).toHaveLength(1);
+    expect(consumer.installations[0]).toMatchObject({ installation_id: 7001, account_login: "consumer-org" });
+    expect(consumer.installations[0]?.installed_workspaces).toBeUndefined();
+    // Neither the other installation's account nor any workspace name leaks.
+    const serialized = JSON.stringify(consumer);
+    expect(serialized).not.toContain("owner-only-org");
+    expect(serialized).not.toContain("Default");
+
+    const owner = (await (
+      await get(
+        `/dashboard/default/api/apps/${MALLORY_APP_ID}`,
+        `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
+        makeEnv(db),
+      )
+    ).json()) as { installations: Array<{ installation_id: number; installed_workspaces?: string | null }> };
+    const attached = owner.installations.find((row) => row.installation_id === 7001);
+    expect(attached?.installed_workspaces).toContain("Consumer");
+    expect(attached?.installed_workspaces).toContain("Default");
+    expect(owner.installations.some((row) => row.installation_id === 7002)).toBe(true);
+  });
+
+  test("an owned secret-less App starts the bind; only the owner's managers and its own workspace may", async () => {
+    const db = await seededWorld();
+    const appRow = db.raw
+      .query("SELECT id FROM github_apps WHERE github_app_id = ?")
+      .get(MALLORY_APP_ID) as { id: string };
+    // A live installation owned by nobody yet: the recoverable state.
+    db.raw
+      .prepare(
+        "INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at) VALUES ('inst-bind', ?, 4201, 'acme', '2026-01-01T00:00:00.000Z')",
+      )
+      .run(appRow.id);
+
+    const owner = await postForm(
       `/dashboard/default/api/apps/${MALLORY_APP_ID}/bind-installation`,
-      cookie,
+      `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
       makeEnv(db),
       { installationId: "4201" },
     );
-    // One opaque answer for every non-bindable App: an owned App must not be
-    // distinguishable from a missing one (`bot is not shared` said which it was).
-    expect(res.status).toBe(404);
-    expect(await res.json()).toEqual({ error: "unknown app" });
+    expect(owner.status).toBe(200);
+    const body = (await owner.json()) as { authorize_url: string };
+    expect(new URL(body.authorize_url).origin).toBe("https://github.com");
+
+    // A workspace member is not a manager.
+    const member = await postForm(
+      `/dashboard/default/api/apps/${MALLORY_APP_ID}/bind-installation`,
+      `${SESSION_COOKIE}=${await sessionCookie("hubot")}`,
+      makeEnv(db),
+      { installationId: "4201" },
+    );
+    expect(member.status).toBe(403);
+
+    // A foreign workspace's manager cannot reach a private owned App.
+    db.raw.run(
+      `INSERT INTO workspaces (id, slug, name, created_at) VALUES ('ws-foreign', 'ws-foreign', 'Foreign', '2026-01-01T00:00:00.000Z')`,
+    );
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+         SELECT 'ws-foreign', id, 'owner', '2026-01-01T00:00:00.000Z' FROM users WHERE github_login = 'hubot'`,
+      )
+      .run();
+    const foreign = await postForm(
+      `/dashboard/ws-foreign/api/apps/${MALLORY_APP_ID}/bind-installation`,
+      `${SESSION_COOKIE}=${await sessionCookie("hubot")}`,
+      makeEnv(db),
+      { installationId: "4201" },
+    );
+    expect(foreign.status).toBe(404);
+    expect(await foreign.json()).toEqual({ error: "unknown app" });
+
+    // A credentialed App still routes through setup, never the bind.
+    db.raw
+      .prepare("UPDATE github_apps SET client_id = 'cid', client_secret_enc = 'enc' WHERE id = ?")
+      .run(appRow.id);
+    const credentialed = await postForm(
+      `/dashboard/default/api/apps/${MALLORY_APP_ID}/bind-installation`,
+      `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
+      makeEnv(db),
+      { installationId: "4201" },
+    );
+    expect(credentialed.status).toBe(409);
+    expect(((await credentialed.json()) as { error: string }).error).toBe("setup_attaches_only");
   });
 });

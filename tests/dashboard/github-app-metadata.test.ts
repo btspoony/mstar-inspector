@@ -33,6 +33,7 @@ import {
   fetchAppInstallations,
   fetchAppMetadata,
   fetchAppVisibility,
+  fetchUserInstallations,
   githubAppSlugFromHtmlUrl,
   GITHUB_METADATA_TTL_MS,
   isGithubMetadataStale,
@@ -612,5 +613,109 @@ describe("fetchAppInstallations (the reconcile face)", () => {
       throw new DOMException("The operation was aborted.", "TimeoutError");
     });
     expect(await fetchAppInstallations(1001, pem)).toEqual({ ok: false });
+  });
+});
+
+describe("fetchUserInstallations (the connect discovery face)", () => {
+  const USER_INSTALLATIONS_URL = "https://api.github.com/user/installations?per_page=100";
+
+  test("one page keeps only this App's installations, with the user's own Bearer token", async () => {
+    const { calls } = stubFetch(() =>
+      jsonResponse({
+        total_count: 3,
+        installations: [
+          { id: 500, app_id: 1001, account: { login: "octo-org" } },
+          { id: 501, app_id: 2002, account: { login: "other" } },
+          { id: 502, app_id: 1001, account: { login: "octocat" } },
+        ],
+      }),
+    );
+
+    expect(await fetchUserInstallations("user-token", 1001)).toEqual({
+      ok: true,
+      installationIds: [500, 502],
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(USER_INSTALLATIONS_URL);
+    const headers = new Headers(calls[0]!.init!.headers);
+    expect(headers.get("authorization")).toBe("Bearer user-token");
+    expect(headers.get("user-agent")).toBe("mstar-inspector");
+    expect(calls[0]!.init!.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  test("follows Link rel=next and merges the pages in order", async () => {
+    const page2 = "https://api.github.com/user/installations?per_page=100&page=2";
+    const { calls } = stubFetch((url) => {
+      if (url === USER_INSTALLATIONS_URL) {
+        return new Response(JSON.stringify({ installations: [{ id: 1, app_id: 1001 }] }), {
+          status: 200,
+          headers: { "content-type": "application/json", link: `<${page2}>; rel="next"` },
+        });
+      }
+      if (url === page2) return jsonResponse({ installations: [{ id: 2, app_id: 1001 }] });
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    expect(await fetchUserInstallations("user-token", 1001)).toEqual({
+      ok: true,
+      installationIds: [1, 2],
+    });
+    expect(calls.map((call) => call.url)).toEqual([USER_INSTALLATIONS_URL, page2]);
+  });
+
+  test("a malformed row or payload fails the WHOLE answer closed", async () => {
+    const malformed = [
+      { installations: [{ id: 1 }] },
+      { installations: [{ app_id: 1001 }] },
+      { installations: [{ id: 0, app_id: 1001 }] },
+      { installations: [{ id: 1, app_id: "1001" }] },
+      { installations: "nope" },
+      {},
+    ];
+    for (const payload of malformed) {
+      stubFetch(() => jsonResponse(payload));
+      expect(await fetchUserInstallations("user-token", 1001), JSON.stringify(payload)).toEqual({
+        ok: false,
+        reason: "unusable",
+      });
+    }
+    stubFetch(() => new Response("<html>gateway error</html>", { status: 200 }));
+    expect(await fetchUserInstallations("user-token", 1001)).toEqual({ ok: false, reason: "unusable" });
+  });
+
+  test("a foreign next link fails the answer closed rather than following it", async () => {
+    const { calls } = stubFetch(() =>
+      new Response(JSON.stringify({ installations: [{ id: 7, app_id: 1001 }] }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          link: '<https://evil.example/steal>; rel="next"',
+        },
+      }),
+    );
+
+    expect(await fetchUserInstallations("user-token", 1001)).toEqual({ ok: false, reason: "unusable" });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("a walk that runs out of budget with a page still queued is too_many, never a partial list", async () => {
+    const page2 = "https://api.github.com/user/installations?per_page=100&page=2";
+    let clock = Date.now();
+    Date.now = () => clock;
+    const { calls } = stubFetch(() => {
+      clock += 5_000;
+      return new Response(JSON.stringify({ installations: [{ id: 1, app_id: 1001 }] }), {
+        status: 200,
+        headers: { "content-type": "application/json", link: `<${page2}>; rel="next"` },
+      });
+    });
+
+    expect(await fetchUserInstallations("user-token", 1001)).toEqual({ ok: false, reason: "too_many" });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("a non-2xx answer is unusable, never an empty installation set", async () => {
+    stubFetch(() => jsonResponse({ message: "Bad credentials" }, 401));
+    expect(await fetchUserInstallations("user-token", 1001)).toEqual({ ok: false, reason: "unusable" });
   });
 });

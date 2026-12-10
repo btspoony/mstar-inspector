@@ -254,7 +254,7 @@ async function openRepositoryComboboxPopover(): Promise<string> {
       root.render(
         createElement(RepositoryCombobox, {
           locale: "en",
-          repositories: [{ repo_id: 1, owner: "acme", name: "api", claimed: false }],
+          repositories: [{ repo_id: 1, owner: "acme", name: "api", claimed: false, claim_state: "unclaimed" }],
           existingRepoIds: new Set<number>(),
           selectedRepoIds: new Set<number>(),
           onToggleRepo: () => {},

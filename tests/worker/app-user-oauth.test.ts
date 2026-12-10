@@ -18,10 +18,7 @@ import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue, signValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
 import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
-import {
-  fetchUserInstallationRepositories,
-  probeRepoAdmin,
-} from "../../src/dashboard/github-app-metadata";
+import { fetchUserInstallationRepositories } from "../../src/dashboard/github-app-metadata";
 import { mintAppUserState } from "../../src/dashboard/index";
 import { createMigratedTestD1, seedDefaultMemberships, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
@@ -42,7 +39,6 @@ const APP_CLIENT_ID = "app-store-client-id";
 /** The DASHBOARD's own OAuth app id — a different app; using it is the F-001 bug. */
 const GLOBAL_OAUTH_CLIENT_ID = "oauth-client-id";
 const ACCOUNT = "acme-org";
-const RETURN_TO = `/setup/${APP_ROW}/result?installation_id=${INSTALLATION}&workspace=${CALLER_WS}`;
 
 function makeEnv(db: TestD1): Env {
   return {
@@ -50,7 +46,7 @@ function makeEnv(db: TestD1): Env {
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
     GITHUB_OAUTH_CLIENT_ID: GLOBAL_OAUTH_CLIENT_ID,
     GITHUB_OAUTH_CLIENT_SECRET: OAUTH_CLIENT_SECRET,
-    DEPLOYMENT_MODE: "saas",
+    DEPLOYMENT_MODE: "self-hosted",
     DASHBOARD_SESSION_SECRET: SESSION_SECRET,
     DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
     DB: db,
@@ -149,6 +145,13 @@ const claimRows = (db: TestD1): Array<{ repo_id: number; workspace_id: string }>
     .query("SELECT repo_id, workspace_id FROM installation_repo_claims WHERE app_id = ? ORDER BY repo_id")
     .all(APP_ROW) as Array<{ repo_id: number; workspace_id: string }>;
 
+const targetRepoIds = (db: TestD1): number[] =>
+  (
+    db.raw
+      .query("SELECT repo_id FROM review_targets WHERE app_id = ? AND deleted_at IS NULL ORDER BY repo_id")
+      .all(APP_ROW) as Array<{ repo_id: number }>
+  ).map((row) => row.repo_id);
+
 const installStateRows = (db: TestD1, workspaceId: string): number =>
   (
     db.raw
@@ -173,8 +176,7 @@ type Minted = { state: string; cookie: string };
 type MintOverrides = Partial<{
   login: string;
   workspaceId: string;
-  returnTo: string;
-  installationId: number;
+  repos: Array<[number, number]>;
   clientId: string | null;
 }>;
 
@@ -201,8 +203,8 @@ async function mint(overrides: MintOverrides = {}): Promise<Minted> {
       github_app_id: GITHUB_APP_ID,
       client_id: overrides.clientId === undefined ? APP_CLIENT_ID : overrides.clientId,
     },
-    installationId: overrides.installationId ?? INSTALLATION,
-    returnTo: overrides.returnTo ?? RETURN_TO,
+    intent: "add-repositories",
+    repos: overrides.repos ?? [[11, INSTALLATION]],
   });
   if (minted === null) throw new Error("mint refused: no App client id");
   const state = new URL(minted.authorizeUrl).searchParams.get("state") ?? "";
@@ -320,11 +322,6 @@ function stubGithub(
   return { calls };
 }
 
-/** One response's cookie value, by name. */
-function setCookieValue(res: Response, name: string): string {
-  return (res.headers.getSetCookie().find((value) => value.startsWith(`${name}=`)) ?? "").split(";")[0]!.slice(name.length + 1);
-}
-
 const callback = async (
   db: TestD1,
   query: string,
@@ -352,8 +349,8 @@ describe("the app-callback state", () => {
       login: "alice",
       workspaceId: CALLER_WS,
       app: { id: APP_ROW, github_app_id: GITHUB_APP_ID, client_id: APP_CLIENT_ID },
-      installationId: INSTALLATION,
-      returnTo: RETURN_TO,
+      intent: "add-repositories",
+      repos: [[11, INSTALLATION]],
     });
     expect(minted).not.toBeNull();
     const url = new URL(minted!.authorizeUrl);
@@ -385,8 +382,8 @@ describe("the app-callback state", () => {
       login: "alice",
       workspaceId: CALLER_WS,
       app: { id: APP_ROW, github_app_id: GITHUB_APP_ID, client_id: null },
-      installationId: INSTALLATION,
-      returnTo: RETURN_TO,
+      intent: "add-repositories",
+      repos: [[11, INSTALLATION]],
     });
     expect(minted).toBeNull();
     expect(headers).toEqual([]);
@@ -427,8 +424,8 @@ describe("the app-callback state", () => {
           workspaceId: CALLER_WS,
           appId: APP_ROW,
           githubAppId: GITHUB_APP_ID,
-          installationId: INSTALLATION,
-          returnTo: RETURN_TO,
+          intent: "add-repositories",
+          repos: [[11, INSTALLATION]],
           exp: Math.floor(Date.now() / 1000) - 1,
         }),
         SESSION_SECRET,
@@ -648,28 +645,23 @@ describe("the app-callback workspace and installation checks", () => {
     expect(boundTo(db)).toBe(OWNER_WS);
   });
 
-  test("an installation row that is missing while GitHub disowns it answers 404", async () => {
+  test("a missing installation row never invents a repository: the user listing is the only proof", async () => {
     const db = await world();
     stubGithub();
     db.raw
       .prepare("DELETE FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
       .run(APP_ROW, INSTALLATION);
     const minted = await mint();
-    // The App-JWT probe is what proves a missing row; make it answer nothing.
-    const inner = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      if (new RegExp(`^https://api\\.github\\.com/app/installations/${INSTALLATION}$`).test(String(input))) {
-        return new Response("{}", { status: 500 });
-      }
-      return await (inner as typeof fetch)(input as never, init);
-    }) as unknown as typeof fetch;
     const res = await callback(
       db,
       withState(minted).query,
       `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
     );
-    expect(res.status).toBe(404);
+    // The listing grants no repository, so the selected id is refused as
+    // not-installed; no claim and no target are written off the state alone.
+    expect(res.status).toBe(200);
     expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
   });
 
   test("an unusable repository listing answers 502", async () => {
@@ -709,10 +701,12 @@ describe("the app-callback workspace and installation checks", () => {
     );
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimNoAdminTitle"));
-    expect(html).toContain(ACCOUNT);
+    // Both selected repositories are named as refused: GitHub does not call
+    // this login an admin of either, so neither is claimed.
+    expect(html).toContain('<span class="repo">acme-org/repo-11</span>');
+    expect(html).toContain(t("en", "apps.health.outcome.refused"));
     expect(claimCount(db)).toBe(0);
-    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
   });
 
   test("the maintenance window refuses 503 right before the write", async () => {
@@ -729,10 +723,10 @@ describe("the app-callback workspace and installation checks", () => {
     expect(claimCount(db)).toBe(0);
   });
 
-  test("a workspace retired during the callback is refused 403 and writes nothing", async () => {
+  test("a workspace retired during the callback writes nothing", async () => {
     const db = await world();
-    // The listing runs after step 9's manager check and before the batch, so
-    // retiring the workspace here models the POST→callback race exactly.
+    // The listing runs after step 9's manager check and before the write
+    // batch, so retiring the workspace here models the POST→callback race.
     stubGithub({
       repos: [repo(11)],
       onRepos: () => {
@@ -745,27 +739,37 @@ describe("the app-callback workspace and installation checks", () => {
       withState(minted).query,
       `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
     );
+    // The guarded claim/target batch re-reads the workspace and App inside the
+    // write: a retired workspace's membership no longer grants manager
+    // authority, so the attempt is refused and no row is written.
     expect(res.status).toBe(403);
     expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
   });
 });
 
 describe("the app-callback success path", () => {
-  test("claims exactly the admin repositories, once, and never writes bound_workspace_id", async () => {
+  test("claims and creates exactly the selected admin repositories, once, and never writes bound_workspace_id", async () => {
     const db = await world();
     const exchanged: Array<{ client_id?: unknown; client_secret?: unknown; redirect_uri?: unknown }> = [];
     stubGithub({
       repos: [repo(11, true), repo(12, false), repo(13, true)],
       onExchange: (body) => exchanged.push(body),
     });
-    const minted = await mint();
+    const minted = await mint({ repos: [[11, INSTALLATION], [12, INSTALLATION], [13, INSTALLATION]] });
     const res = await callback(
       db,
       withState(minted).query,
       `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
     );
-    expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(RETURN_TO);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.authorizationResultHeading", { workspace: "Default" }));
+    // The result page names what landed and what GitHub refused.
+    expect(html).toContain('<span class="repo">acme-org/repo-11</span>');
+    expect(html).toContain('<span class="repo">acme-org/repo-13</span>');
+    expect(html).toContain('<span class="repo">acme-org/repo-12</span>');
+    expect(html).toContain(`href="/dashboard/${CALLER_WS}/repos"`);
     // F-001's other half: the code is exchanged with the SAME App the
     // authorize URL named — its stored client id and secret, not the
     // dashboard's OAuth app.
@@ -774,13 +778,12 @@ describe("the app-callback success path", () => {
     expect(exchanged[0]!.client_id).not.toBe(GLOBAL_OAUTH_CLIENT_ID);
     expect(exchanged[0]!.client_secret).toBe(secrets.clientSecret);
     expect(exchanged[0]!.redirect_uri).toBe("https://worker.local/dashboard/oauth/app-callback");
+    // Only the admin repositories were claimed and admitted; repo 12 is refused.
     expect(claimRows(db)).toEqual([
       { repo_id: 11, workspace_id: CALLER_WS },
       { repo_id: 13, workspace_id: CALLER_WS },
     ]);
-    // Install state and the owner's chain, created once for the claimant.
-    expect(installStateRows(db, CALLER_WS)).toBe(1);
-    expect(chainRows(db, CALLER_WS)).toEqual([{ position: 1, bot_id: APP_ROW }]);
+    expect(targetRepoIds(db)).toEqual([11, 13]);
     // The legacy installation-wide claim surface is untouched.
     expect(boundTo(db)).toBeNull();
   });
@@ -794,7 +797,7 @@ describe("the app-callback success path", () => {
       withState(minted).query,
       `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
     );
-    expect(first.status).toBe(302);
+    expect(first.status).toBe(200);
     const rows = claimRows(db);
     // The browser obeys the expired cookie: the replay arrives without it.
     const replay = await callback(db, withState(minted).query, await sessionCookie("alice"));
@@ -812,7 +815,7 @@ describe("the app-callback success path", () => {
       withState(minted).query,
       `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
     );
-    expect(first.status).toBe(302);
+    expect(first.status).toBe(200);
     const rows = claimRows(db);
     // Same code, same cookie: GitHub's single-use code is what refuses it.
     const replay = await callback(
@@ -846,56 +849,24 @@ describe("a large installation is listed, not capped", () => {
       Array.from({ length: 100 }, (_, index) => repo(page * 100 + index + 1)),
     );
 
-  test("a 6-page installation (>500 repositories) lists fully and claims every admin repository", async () => {
+  test("a 6-page installation is listed fully, and only the selected repository is claimed", async () => {
     const db = await world();
     const pages = pagedRepos(6);
     const github = stubGithub({ paged: { pages } });
-    const minted = await mint();
+    // The state names one repository on the last page; the walk must read every
+    // page to prove it exists and is administered.
+    const minted = await mint({ repos: [[600, INSTALLATION]] });
     const res = await callback(
       db,
       withState(minted).query,
       `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
     );
-    expect(res.status).toBe(302);
+    expect(res.status).toBe(200);
     // All six pages were read: the old 5-page ceiling would have refused here.
     expect(github.calls.filter((url) => url.includes("/user/installations/"))).toHaveLength(6);
     const rows = claimRows(db);
-    expect(rows).toHaveLength(600);
-    expect(rows.every((row) => row.workspace_id === CALLER_WS)).toBe(true);
-    expect(rows.at(-1)!.repo_id).toBe(600);
-    // The install state and the chain are still created exactly once.
-    expect(installStateRows(db, CALLER_WS)).toBe(1);
-    expect(chainRows(db, CALLER_WS)).toEqual([{ position: 1, bot_id: APP_ROW }]);
+    expect(rows).toEqual([{ repo_id: 600, workspace_id: CALLER_WS }]);
     expect(boundTo(db)).toBeNull();
-  });
-
-  test("the result page reads the 600 claims back for the claiming workspace", async () => {
-    const db = await world();
-    stubGithub({ paged: { pages: pagedRepos(6) } });
-    const minted = await mint();
-    const claimed = await callback(
-      db,
-      withState(minted).query,
-      `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
-    );
-    expect(claimed.status).toBe(302);
-    const result = await worker.fetch(
-      new Request(`https://worker.local${RETURN_TO}`, {
-        method: "GET",
-        headers: {
-          Cookie: `${await sessionCookie("alice")}; __Host-mstar-claim-result=${setCookieValue(claimed, "__Host-mstar-claim-result")}`,
-        },
-        redirect: "manual",
-      }),
-      makeEnv(db),
-    );
-    expect(result.status).toBe(200);
-    const html = await result.text();
-    expect(html).toContain(t("en", "settings.claimResultHeading", { workspace: "Default" }));
-    // The page reports the workspace's own claims; spot-check the first and last.
-    expect(html).toContain('<span class="repo">acme-org/repo-1</span>');
-    expect(html).toContain('<span class="repo">acme-org/repo-600</span>');
-    expect(html).not.toContain(t("en", "settings.claimResultNone", { workspace: "Default" }));
   });
 
   test("an installation whose listing outruns the budget answers an actionable notice, not a retry loop", async () => {
@@ -909,16 +880,14 @@ describe("a large installation is listed, not capped", () => {
     );
     expect(res.status).toBe(413);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimInstallationTooLargeTitle"));
+    expect(html).toContain(t("en", "settings.setupTooLargeTitle"));
     // The face is HTML-escaped; the copy itself must reach the reader intact.
     expect(html.replaceAll("&#39;", "'")).toContain(
-      t("en", "settings.claimInstallationTooLarge", { id: String(INSTALLATION) }),
+      t("en", "settings.setupTooLarge", { id: String(INSTALLATION) }),
     );
-    // Actionable: it names the split-installation remedy, and is not the
-    // sign-in-failed page with its retry-only copy.
-    expect(html).toContain("split the installation");
+    // Actionable: it names the remedy, and is not the sign-in-failed page.
+    expect(html).toContain("smaller groups of repositories");
     expect(html).not.toContain(t("en", "common.error.signInErrorTitle"));
-    expect(html).not.toContain(t("en", "settings.claimProbeRetry"));
     expect(claimCount(db)).toBe(0);
     expect(installStateRows(db, CALLER_WS)).toBe(0);
     // One page was read; the budget refusal happens before the next fetch.
@@ -1107,27 +1076,4 @@ describe("the GitHub helpers fail closed", () => {
     }
   });
 
-  test("probeRepoAdmin answers admin, other, other on 404, and unknown otherwise", async () => {
-    const responses: Array<Response | Error> = [
-      new Response(JSON.stringify({ permission: "admin" }), { status: 200 }),
-      new Response(JSON.stringify({ permission: "write" }), { status: 200 }),
-      new Response("{}", { status: 404 }),
-      new Response("{}", { status: 500 }),
-      new Response("{}", { status: 200 }),
-      new Error("timeout"),
-    ];
-    let call = 0;
-    globalThis.fetch = (async () => {
-      const next = responses[call];
-      call += 1;
-      if (next instanceof Error) throw next;
-      return next;
-    }) as unknown as typeof fetch;
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("admin");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("other");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("other");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("unknown");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("unknown");
-    expect(await probeRepoAdmin("tok", "acme", "repo", "alice")).toBe("unknown");
-  });
 });

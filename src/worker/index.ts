@@ -63,7 +63,6 @@ import {
   dashboardMaintenanceGate,
   dashboardTenantGate,
   installationSetupConfirmRoute,
-  installationSetupResultRoute,
   installationSetupRoute,
 } from "../dashboard/index";
 import { adminApp } from "../admin/index";
@@ -463,10 +462,8 @@ app.route("/dashboard", dashboardApp);
  * the maintenance window still closes it, exactly as it closes the dashboard.
  */
 app.get("/setup/:appId", dashboardMaintenanceGate, installationSetupRoute);
-/** The explicit confirmation: the only half that starts the claim's OAuth. */
+/** The explicit confirmation: the only half that starts the install's OAuth. */
 app.post("/setup/:appId", dashboardMaintenanceGate, installationSetupConfirmRoute);
-/** Where the App user callback lands: the claim report for the chosen workspace. */
-app.get("/setup/:appId/result", dashboardMaintenanceGate, installationSetupResultRoute);
 app.post("/webhook/:workspaceId/:appId", async (c) => {
   const contentLength = Number(c.req.header("content-length") ?? "0");
   if (contentLength > WEBHOOK_BODY_LIMIT) {

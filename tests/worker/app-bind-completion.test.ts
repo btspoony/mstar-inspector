@@ -548,10 +548,10 @@ describe("mutual exclusion — the manual bind is not a repo claim's sibling", (
     expect(html).toContain(`name="installation_id" value="${INSTALLATION}"`);
     expect(html).toContain(`name="workspace" value="${CALLER_WS}"`);
     expect(html).toMatch(/name="intent" value="[^"]+"/);
-    expect(html).toContain(t("en", "settings.claimAction"));
+    expect(html).toContain(t("en", "settings.setupAttachAction"));
   });
 
-  test("a secret with a NULL client id answers credentials_incomplete, not the claim handoff", async () => {
+  test("a secret with a NULL client id answers credentials_incomplete, not the install handoff", async () => {
     // The App-user authorization cannot start without the client id, so the
     // refusal must not point at the setup flow: the direction is the App
     // creator's settings (QC2 F-008).
@@ -648,5 +648,26 @@ describe("F2-8 — an installation-only manager reads the blocked zero-target fa
     expect(parseSettings({ ...body, targets_many: true })).not.toBeNull();
     // Neither stated: refused — a blocked null target must say which it is.
     expect(parseSettings({ ...body, targets_many: undefined })).toBeNull();
+  });
+});
+
+describe("C2 — an owned secret-less App keeps the recovery", () => {
+  test("the owner completes the installation-wide bind through the POST route", async () => {
+    const db = await orphanWorld();
+    stubGithub();
+    // The App belongs to the caller's workspace and has no OAuth credentials:
+    // its GitHub setup URL may be unavailable for an existing installation, so
+    // the installation-wide bind is its recovery.
+    db.raw.prepare("UPDATE app_workspaces SET workspace_id = ? WHERE app_id = ?").run(CALLER_WS, APP_ROW);
+    db.raw
+      .prepare("UPDATE review_bots SET workspace_id = ?, scope = 'owned' WHERE id = ?")
+      .run(CALLER_WS, APP_ROW);
+    db.raw.prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = ?").run(APP_ROW);
+
+    const { started, callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+
+    expect(started.status).toBe(200);
+    expect(callback.status).toBe(302);
+    expect(boundTo(db)).toBe(CALLER_WS);
   });
 });

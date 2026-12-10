@@ -91,7 +91,8 @@ test("a successful targets write drops exactly the reads it moved", async () => 
   expect(cachedApiJson("/dashboard/acme/api/targets").snapshot).toBeNull();
   expect(cachedApiJson("/dashboard/acme/api/insights?window=30").snapshot).toBeNull();
   expect(cachedApiJson("/dashboard/acme/api/pull-requests").snapshot).toBeNull();
-  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).not.toBeNull();
+  // A target's repository facts show in the Apps read, so the write drops it too.
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).toBeNull();
 });
 
 test("the default-App write drops the App and bot reads", async () => {

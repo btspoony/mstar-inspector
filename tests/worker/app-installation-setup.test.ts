@@ -127,7 +127,6 @@ describe("GET App installation setup", () => {
         expect(body.bots.find((row) => row.id === "shared-unready")).toEqual({ id: "shared-unready", name: "shared-unready",
           description: null, owned: false, can_manage: false, readiness: { ready: false, reason: "unavailable" } });
         expect(body.bots.find((row) => row.id === "archived")?.can_manage).toBe(false);
-        expect(body.pending_installations).toEqual([]);
         expect(JSON.stringify(body)).not.toMatch(/key_enc|private-fixture|webhook-fixture|nondecryptable|"model_chain":|"providers":/);
       }
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -142,6 +141,30 @@ describe("GET App installation setup", () => {
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ key: "apps.installation.appUnavailable" });
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+  });
+
+  test("the legacy bind recovery is offered for every secret-less App the route admits", async () => {
+    const { db, env } = await world();
+    // The owner keeps the installation-wide bind for its own secret-less App
+    // (its setup URL may be unavailable); a consumer keeps it for a shared one.
+    app(db, "owned-legacy", 9201, "default");
+    app(db, "shared-legacy", 9202, "foreign", true);
+
+    const owned = await setupPayload(env, 9201);
+    expect(owned.legacy_bind_available).toBe(true);
+    expect(owned.connect_available).toBe(false);
+    const shared = await setupPayload(env, 9202);
+    expect(shared.legacy_bind_available).toBe(true);
+    expect(shared.connect_available).toBe(false);
+
+    // A credentialed App never offers the installation-wide bind: it attaches
+    // through the App-user handoff.
+    db.raw
+      .prepare("UPDATE github_apps SET client_id = 'cid', client_secret_enc = 'enc' WHERE github_app_id = 9202")
+      .run();
+    const credentialed = await setupPayload(env, 9202);
+    expect(credentialed.legacy_bind_available).toBe(false);
+    expect(credentialed.connect_available).toBe(true);
   });
 
   test("a zero-padded id parses to the same App id and cannot escape its scope", async () => {
@@ -171,17 +194,16 @@ describe("GET App installation setup", () => {
       .toEqual({ stamp: "2026-01-01T00:00:00Z" });
   });
 
-  test.each([false, true])("candidate claims remain explicit and safe in repo mode %s", async (repoMode) => {
+  test.each([false, true])("unconnected Apps ask for GitHub only and expose no claim candidates (repo mode %s)", async (repoMode) => {
     const { db, env } = await world();
     app(db, "shared", 9104, "official", true);
     if (repoMode) db.raw.run("UPDATE github_apps SET client_secret_enc = 'hidden-client-secret'");
     installation(db, "shared", 101); installation(db, "shared", 102, "foreign");
     installation(db, "shared", 103, null, true);
     const body = await setupPayload(env, 9104, "member");
-    expect(body.app.installation.next_step).toBe("claim");
-    expect(body.pending_installations).toEqual(body.app.pending_installations);
-    expect(body.pending_installations).toEqual([{ installation_id: 101, account_login: "fixture-org", seen_at: expect.any(String),
-      app_id: "shared", app_github_app_id: 9104, app_name: "shared", can_bind: false, claim_mode: repoMode ? "repo" : "installation" }]);
+    expect(body.app.installation).toMatchObject({ state: "not_installed", next_step: "github" });
+    expect("pending_installations" in body).toBe(false);
+    expect("pending_installations" in body.app).toBe(false);
     expect(JSON.stringify(body)).not.toMatch(/hidden-client-secret|bound_workspace|foreign/);
   });
 
@@ -287,10 +309,8 @@ describe("available App installation catalog", () => {
     for (const login of ["manager", "member"]) {
       const body = await catalog(env, login);
       for (const card of body.available_apps) {
-        expect(card.installation).toMatchObject({ state: "pending", next_step: "claim", confirmed: false });
-        expect(card.pending_installations).toEqual([{ installation_id: 101, account_login: "fixture-org",
-          seen_at: expect.any(String), app_id: card.id, app_github_app_id: card.github_app_id,
-          app_name: card.name, can_bind: login === "manager", claim_mode: repoMode ? "repo" : "installation" }]);
+        expect(card.installation).toMatchObject({ next_step: "github", confirmed: false });
+        expect("pending_installations" in card).toBe(false);
       }
       expect(body.available_apps).not.toContainEqual(expect.objectContaining({ client_secret_enc: expect.anything() }));
     }

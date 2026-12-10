@@ -5,7 +5,16 @@
  * into the page's error face instead of rendering an undefined value.
  */
 import { describe, expect, test } from "bun:test";
-import { formatCredits, parseApps, parseBotSettings, parseSettings, parseUsableBots } from "../../src/spa/pages/data";
+import {
+  authorizationRedirectHref,
+  formatCredits,
+  parseApps,
+  parseBotSettings,
+  parseInstallationRepositories,
+  parseSettings,
+  parseTargetCreate,
+  parseUsableBots,
+} from "../../src/spa/pages/data";
 import { CHAIN_MULTIPLIER_MAX, RP_PER_CREDIT_MAX } from "../../src/contracts/rp-limits";
 
 const chainRow = {
@@ -235,7 +244,6 @@ describe("parseSettings — viewer_relation on every App-detail face", () => {
     official_workspace: true,
     can_configure_bot: true,
     installation: null,
-    pending_installations: [],
     viewer_relation: "created",
     workspace_id: "ws-1",
     target_id: "rt-1",
@@ -459,30 +467,10 @@ describe("parseApps — a pending row without can_bind is shown, not dropped", (
     available_apps: [],
     month_plan_rp: null,
     default_app: null,
-    pending_installations: rows,
   });
 
-  test("an older row survives with the bind action withheld", () => {
-    const parsed = parseApps(payload([pending]));
-    expect(parsed?.pending_installations).toEqual([
-      { ...pending, can_bind: false, claim_mode: "installation" },
-    ]);
-  });
 
-  test("a stated true is preserved, and rows mix without losing either", () => {
-    const parsed = parseApps(
-      payload([pending, { ...pending, installation_id: 8802, can_bind: true }]),
-    );
-    expect(parsed?.pending_installations?.map((row) => [row.installation_id, row.can_bind])).toEqual([
-      [8801, false],
-      [8802, true],
-    ]);
-  });
 
-  test("a malformed can_bind is still a refusal — absence is the only thing tolerated", () => {
-    expect(parseApps(payload([{ ...pending, can_bind: "yes" }]))?.pending_installations).toEqual([]);
-    expect(parseApps(payload([{ ...pending, can_bind: null }]))?.pending_installations).toEqual([]);
-  });
 });
 
 /**
@@ -697,5 +685,55 @@ describe("amount guards — the parsers apply the writer's domain", () => {
     expect(
       parseBotSettings({ ...botPayload, quota_overrides: [{ workspaceId: "ws-2", monthlyRp: 0 }] }),
     ).toBeNull();
+  });
+});
+
+describe("repository authorization handoff", () => {
+
+  test("parseTargetCreate reads the authorization handoff, and refuses a malformed one", () => {
+    expect(
+      parseTargetCreate(
+        JSON.stringify({
+          authorization_required: true,
+          authorize_url: "https://github.com/login/oauth/authorize?state=s",
+          repo_ids: [1, 2],
+        }),
+      ),
+    ).toEqual({
+      created: [],
+      duplicates: [],
+      refused: [],
+      unclaimedRepoIds: [],
+      authorization: {
+        authorizeUrl: "https://github.com/login/oauth/authorize?state=s",
+        repoIds: [1, 2],
+      },
+      error: null,
+      refusal: false,
+    });
+    expect(
+      parseTargetCreate(JSON.stringify({ authorization_required: true, authorize_url: "", repo_ids: [1] })),
+    ).toBeNull();
+    expect(
+      parseTargetCreate(JSON.stringify({ authorization_required: true, authorize_url: "x", repo_ids: ["1"] })),
+    ).toBeNull();
+    expect(parseTargetCreate(JSON.stringify({ authorization_required: "yes" }))).toBeNull();
+  });
+
+  test("the navigation guard accepts only GitHub's authorization endpoint under this workspace's base", () => {
+    const base = "/dashboard/acme";
+    expect(
+      authorizationRedirectHref(base, "https://github.com/login/oauth/authorize?client_id=x&state=s"),
+    ).toBe("https://github.com/login/oauth/authorize?client_id=x&state=s");
+    for (const [workspaceBase, url] of [
+      [base, "https://evil.example/login/oauth/authorize?state=s"],
+      [base, "https://github.com/other/path?state=s"],
+      [base, "https://github.com/login/oauth/authorize"],
+      [base, "javascript:alert(1)"],
+      ["https://evil.example/dashboard/acme", "https://github.com/login/oauth/authorize?state=s"],
+      ["/dashboard", "https://github.com/login/oauth/authorize?state=s"],
+    ] as const) {
+      expect(authorizationRedirectHref(workspaceBase, url), `${workspaceBase} ${url}`).toBeNull();
+    }
   });
 });

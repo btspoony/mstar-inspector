@@ -704,6 +704,13 @@ export async function deleteWorkspace(
               WHERE workspace_id = ?1 AND deleted_at IS NULL AND ${retirable}`,
           )
           .bind(workspaceId, deletedAt),
+        // A retired workspace's repository claims are admission facts: left
+        // behind, the cross-workspace "taken" filters would lock those
+        // repositories out of every other workspace forever. Same retirement
+        // guard as the target detach keeps a competing revival safe.
+        db
+          .prepare(`DELETE FROM installation_repo_claims WHERE workspace_id = ?1 AND ${retirable}`)
+          .bind(workspaceId),
         db
           .prepare(`UPDATE workspaces SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL AND ${retirable}`)
           .bind(workspaceId, deletedAt),
@@ -724,8 +731,8 @@ export async function deleteWorkspace(
       }
       continue;
     }
-    if ((results[billing.length + 3]?.meta.changes ?? 0) > 0) return "deleted";
-    const facts = results[billing.length + 4]?.results[0] as
+    if ((results[billing.length + 4]?.meta.changes ?? 0) > 0) return "deleted";
+    const facts = results[billing.length + 5]?.results[0] as
       | { live: number; official: number }
       | undefined;
     // Live but not stamped: the official-workspace veto is the only guard the

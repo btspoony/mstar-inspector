@@ -492,18 +492,21 @@ describe("shared bot installations are bound to one workspace", () => {
     expect(boundTo(db, 99)).toBeNull();
   });
 
-  test("a bound installation is no longer pending, and re-binding it here is a no-op", async () => {
+  test("a bound installation is recorded, and re-binding it here is a no-op", async () => {
     const db = await twoTenantWorld();
     stubGithub(world());
     expect(
       (await bindThroughOAuth(db, WS_A, "alice", INSTALLATION_A)).status,
     ).toBe(302);
-    const pending = await createReviewBotsStore(db).listPendingInstallations(
-      SHARED_BOT,
-      true,
-      WS_A,
-    );
-    expect(pending.map((row) => row.installation_id)).toEqual([INSTALLATION_B]);
+    const apps = createReviewBotsStore(db);
+    expect(await apps.getInstallationBinding(SHARED_BOT, INSTALLATION_A)).toEqual({
+      bound_workspace_id: WS_A,
+      removed_at: null,
+    });
+    expect(await apps.getInstallationBinding(SHARED_BOT, INSTALLATION_B)).toEqual({
+      bound_workspace_id: null,
+      removed_at: null,
+    });
     const again = await postBind(db, WS_A, "alice", INSTALLATION_A);
     expect(again.status).toBe(200);
     expect(await again.json()).toEqual({
@@ -530,7 +533,7 @@ describe("shared bot installations are bound to one workspace", () => {
       )
       .run(WS_A);
     expect(
-      (await apps.listPendingInstallations(SHARED_BOT, true, WS_B)).map(
+      (await apps.listInstallationsClaimedOrUnclaimed(SHARED_BOT, WS_B)).map(
         (r) => r.installation_id,
       ),
     ).toContain(INSTALLATION_A);

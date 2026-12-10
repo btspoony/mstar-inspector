@@ -27,7 +27,6 @@ const card = (overrides: Partial<AvailableAppCard> = {}): AvailableAppCard => ({
   owned: true,
   is_platform: false,
   installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
-  pending_installations: [],
   ...overrides,
 });
 
@@ -64,7 +63,6 @@ const render = (data: AppsPayload): string =>
         state: "ok",
         payload: data,
         canCreate: true,
-        claimWorkspaceId: "ws_a",
         onRetry: () => {},
       }),
     ),
@@ -156,37 +154,6 @@ describe("membership is a card fact, never inferred locally", () => {
     });
   });
 
-  test("a pending candidate names its App from the card, never a local id", async () => {
-    const html = render(
-      payload([
-        card({
-          id: "app-local-1",
-          pending_installations: [
-            {
-              installation_id: 9,
-              account_login: "acme",
-              seen_at: "2026-12-01T00:00:00Z",
-              app_id: "app-local-1",
-              app_github_app_id: 101,
-              app_name: "Row Label",
-              can_bind: true,
-              claim_mode: "installation",
-            },
-          ],
-        }),
-      ]),
-    );
-    await withMarkup(html, (container) => {
-      const rendered = container.querySelector('[data-slot="available-app-card"]')?.textContent ?? "";
-      // The App identity is the served card's; the candidate row contributes
-      // only the account it belongs to.
-      expect(rendered).toContain("Demo App");
-      expect(rendered).toContain("acme");
-      // The row's local ids address data, never copy.
-      expect(rendered).not.toContain("Row Label");
-      expect(rendered).not.toContain("app-local-1");
-    });
-  });
 });
 
 describe("the two section headings", () => {

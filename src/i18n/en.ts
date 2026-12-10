@@ -92,7 +92,7 @@ export const en = {
       bindConflict: "This installation is already bound to another workspace.",
       bindUnavailable: "The installation could not be verified with GitHub. Reload the App page and try again.",
       accountAdminRequired:
-        "This installation belongs to the GitHub account {account}. Sign in with an account that can manage that installation, then claim it again.",
+        "This installation belongs to the GitHub account {account}. Sign in with an account that can manage that installation, then install it again.",
     },
     loading: "Loading…",
     loadFailed: "Could not load this page.",
@@ -333,6 +333,20 @@ export const en = {
       boundAppPlanned: "Changing the bound App is not supported yet.",
       sectionState: "Review state",
     },
+    connection: {
+      heading: "Repository management",
+      boundApp: "Bound app",
+      dangerTitle: "Danger zone",
+      dangerBody:
+        "Detaching stops new reviews, releases this repository's claim, and lets any workspace add it again. The bound App, its installation and the complete review history are kept.",
+      removeAction: "Remove repository",
+      removeTitle: "Remove {repo}?",
+      removeBody:
+        "New reviews stop immediately and the repository's claim is released. The App binding, the installation, and every past review, finding and failure stay — re-adding the repository later resumes with this history.",
+      removeConfirm: "Remove",
+      removeFailed: "The repository could not be removed. Please try again.",
+      memberReadOnly: "Only workspace owners and admins can detach a repository.",
+    },
     emptyTitle: "No repositories yet",
     emptyDescription: "Add one of the repositories your App is installed on.",
     allRepositories: "All repositories",
@@ -389,11 +403,14 @@ export const en = {
       refreshRepos: "Refresh repositories",
       loadReposFailed: "Could not load this App's repositories.",
       alreadyAdded: "Added",
+    limitHint: "You can add up to {limit} repositories at once.",
+    tooManyRepositories: "Select at most {limit} repositories.",
+    legacyAmbiguous: "This repository matches more than one removed legacy row; it cannot be re-added until the duplicates are resolved.",
       claimedElsewhere: "Taken by another workspace",
       degraded: "Some installations could not be read — this list may be incomplete.",
       duplicates: "Already added: {names}",
       unclaimed:
-        "These repositories are not claimed by this workspace yet: {names}. Claim them on the App page first.",
+        "These repositories are not granted to this workspace yet: {names}. Submit again to start the GitHub authorization.",
       notInstalled:
         "These repositories are not granted by any installation of this App yet: {names}. Re-check after GitHub grants them.",
       platformFixed: "Repositories in this workspace are reviewed through the platform App.",
@@ -600,19 +617,17 @@ export const en = {
     cardInstall: "Install",
     cardContinue: "Continue",
     cardOpen: "Open",
-    cardManager: "Only a workspace owner or admin can install or claim this App.",
+    cardManager: "Only a workspace owner or admin can install this App.",
     cardStateNotInstalled: "Not installed",
     cardStatePending: "Setup incomplete",
     cardStateInstalled: "Installed",
-    cardNextClaim: "Claim this installation on GitHub.",
     cardNextBots: "Choose the Bots this App reviews with.",
     cardMetadata: "GitHub details not synced yet — open App detail to refresh.",
     platformUnavailable:
       "This deployment provides no platform App. Contact the platform operator to have one configured.",
-    installReturnHint: "After installing on GitHub, return here to claim if not redirected automatically.",
+    installReturnHint: "After installing on GitHub, return here if you are not redirected automatically.",
     chain: {
       empty: "This App mounts no bot yet.",
-      pendingBind: "Another installation is still pending. The bot chain in this workspace is unaffected.",
       title: "Bot chain",
       copy: "Runs the first available bot in order.",
       columnPosition: "Order",
@@ -657,7 +672,7 @@ export const en = {
       appUnavailable: "This App is not available in this workspace. Refresh Apps and choose an available App.",
       managerRequired: "Only a current workspace owner or admin can save Bot selection. Ask one to continue installation.",
       invalidSelection: "Send botIds as distinct, nonblank Bot IDs and confirmInstallation as a boolean when supplied. To confirm installation, select at least one ready Bot.",
-      connectionRequired: "No live GitHub installation is connected to this workspace. Refresh installation setup and claim an installation before confirming Bots.",
+      connectionRequired: "No live GitHub installation is connected to this workspace. Install the App in this workspace before confirming Bots.",
       botNotReady: "A selected Bot is unavailable or not configured. Refresh installation setup, configure an owned Bot there, or select another ready Bot.",
       chainTooLarge: "The chain's combined multiplier exceeds the supported limit. Remove a Bot or select Bots with lower multipliers, then save again.",
       saveFailed: "The save could not be completed. Refresh installation setup to check the saved selection before trying again.",
@@ -666,15 +681,12 @@ export const en = {
     installFlow: {
       title: "Finish installation",
       stepGithub: "Install on GitHub",
-      stepClaim: "Claim the installation",
       stepBots: "Choose the Bots",
       statusProven: "Done",
       statusCurrent: "Next",
       statusUpcoming: "Later",
       githubDone: "GitHub reports an installation of this App.",
-      claimDone: "This installation belongs to this workspace.",
-      claimUpcoming: "Claim the installation once GitHub reports it — install on GitHub first.",
-      botsUpcoming: "Choose the Bots after the installation is claimed.",
+      botsUpcoming: "Choose the Bots once GitHub reports the installation.",
       botsInstalled: "This App reviews with these Bots.",
       draftTitle: "Bots this App reviews with",
       draftHint: "A delivery walks this list in order and uses the first ready Bot.",
@@ -984,9 +996,9 @@ export const en = {
     installationsAccount: "Account",
     installationsId: "Installation ID",
     installationsLastSync: "Last sync",
+    installationsWorkspaces: "Workspaces",
     installationsState: "State (live only)",
     installationsLive: "Live",
-    claimOwnedRepos: "Repositories claimed by this workspace",
     noInstallations: "No installations yet.",
     metricKeys: "Keys",
     addToChain: "Add to chain",
@@ -1346,56 +1358,40 @@ export const en = {
     installBoundNoAccount: "Bound to installation {id}; GitHub has not reported its account yet.",
     installRemoved:
       "GitHub no longer has this installation, so reviews are paused. Installing it again resumes them on this target.",
-    installPending: "Available to claim",
-    installPendingUnknownAccount: "Installation {id} (account not reported yet)",
-    claimPendingHeading: "This installation is available to claim",
-    claimExclusive: "Exclusive to one workspace.",
-    claimIrreversible: "Cannot be undone, unbound, or transferred here.",
-    claimAction: "Claim for this workspace",
-    claimConflict: "Refused if another workspace claims it first.",
-    claimBoundTo: "Taken by {workspace}",
-    claimCandidateGoneTitle: "Claim unavailable",
-    claimCandidateGone:
-      "This workspace can no longer claim this installation. Re-open the setup link and choose another workspace.",
-    claimNoAdminTitle: "No repository to claim",
-    claimNoAdmin:
-      "This installation belongs to the GitHub account {account}, but you do not administer any of its repositories. Claiming needs the admin permission on at least one repository, so nothing was claimed.",
-    claimNoClaimableTitle: "No claimable repositories",
-    claimNoClaimable:
-      "Every repository you administer in this installation is already claimed by a workspace.",
-    claimRepoEligibility: "Claims only repositories you administer; others stay unchanged.",
-    claimRepoListHeading: "Repositories you administer",
-    claimRepoWillClaim:
-      "The repositories you administer are eligible to be claimed for the workspace you choose — the callback claims exactly those GitHub still grants you.",
-    claimRepoNote: "Repositories already claimed elsewhere stay with their workspace.",
-    claimProbeNoPreview:
-      "GitHub did not finish listing the repositories of this installation within the time this page allows, so no repository list is shown here. Submitting still claims only the repositories you administer; the callback decides.",
-    claimProbeRetry: "Check the repository list again",
-    claimInstallationTooLargeTitle: "This installation is too large to claim here",
-    claimInstallationTooLarge:
-      "GitHub's repository listing for installation {id} did not finish within the time this Worker allows, so nothing was claimed. Ask the organization owner to install the App on smaller groups of repositories (split the installation), then claim again from the new setup link.",
-    claimContinueInstallation: "Continue installation",
-    claimResultHeading: "Repositories claimed by {workspace}",
-    claimResultClaimed: "Currently claimed by {workspace}",
-    claimResultOwned: "Claimed",
-    claimResultSkipped: "This attempt skipped repositories that other workspaces already claim.",
-    claimResultAttemptNone:
-      "This attempt claimed nothing for {workspace}: the repositories it tried are already claimed by other workspaces.",
-    claimResultNone: "{workspace} currently claims no repository of this installation.",
-    claimFullyClaimedTitle: "Installation already claimed",
-    claimFullyClaimed:
-      "This installation is claimed in full by {workspace}. Its repositories belong to that workspace, so there is nothing to claim here.",
-    claimFullyClaimedOther:
-      "This installation is claimed in full by another workspace. Its repositories are not available to claim here.",
-    claimCreatorSetupPending:
-      "Repository claims start once the App's creator stores its OAuth client secret; until then this App is claimed installation-wide, by the account's admins.",
-    claimCredentialIncompleteTitle: "Repository claims are not configured yet",
-    claimCredentialIncomplete:
-      "This App stores its OAuth client secret but not its OAuth client id, so no repository claim can start. The App's creator re-saves the client secret to store the client id as well, then the setup link works again.",
-    setupUrlLabel: "GitHub setup URL",
-    setupUrlHint:
-      "Set this as the App's Setup URL on GitHub so every fresh install returns here automatically. Existing shared Apps can still be claimed from the pending list; owned Apps need no claim.",
-    installBindFailed: "The installation could not be claimed. Reload this page and try again.",
+    setupConfirmHeading: "Install this App in a workspace",
+    setupConfirmLede:
+      "This installation is attached to the workspace you choose. Add its repositories later from the Apps page.",
+    setupAttachAction: "Install in this workspace",
+    setupLegacyNotice:
+      "This App stores no OAuth client secret, so the installation binds as a whole to the account's admins.",
+    setupCandidateGoneTitle: "Workspace unavailable",
+    setupCandidateGone:
+      "This workspace can no longer receive this installation. Re-open the setup link and choose another workspace.",
+    setupCredentialsTitle: "App authorization not configured",
+    setupCredentials:
+      "This App stores its OAuth client secret but not its OAuth client id, so the installation cannot be attached yet. The App's creator re-saves the client secret to store the client id as well, then the setup link works again.",
+    setupTooLargeTitle: "This installation is too large to list here",
+    setupTooLarge:
+      "GitHub's listing for installation {id} did not finish within the time this Worker allows, so nothing was attached. Ask the organization owner to install the App on smaller groups of repositories, then try again.",
+    setupBoundTitle: "Installation already bound",
+    setupBound:
+      "This installation is bound in full to {workspace}. Its repositories belong to that workspace, so there is nothing to do here.",
+    setupBoundOther:
+      "This installation is bound in full to another workspace. Its repositories are not available here.",
+    installContinue: "Continue installation",
+    installConnect: "Connect installations",
+    installConnectBody: "Connect every installation of this App your GitHub account can reach.",
+    installBindExisting: "Bind an existing installation",
+    installBindHint:
+      "This App has no OAuth client secret, so an installation binds installation-wide through its account's admins. Enter the installation id GitHub shows in the App's installation settings.",
+    installBindAction: "Bind installation",
+    installConnectFailed: "The GitHub authorization could not start. Reload this page and try again.",
+    installConnectUnavailable:
+      "Connecting needs the App's OAuth client secret and client id. The App's creator can add them in App settings.",
+    installBindFailed: "The installation could not be attached. Reload this page and try again.",
+    authorizationResultHeading: "Repositories added to {workspace}",
+    authorizationResultAdded: "Added",
+    authorizationResultLede: "Currently added to {workspace}",
     reviewGate: "Review gate",
     reviewGateScore: "Minimum score (0–100)",
     reviewGateVerdicts: "Verdicts that pass",

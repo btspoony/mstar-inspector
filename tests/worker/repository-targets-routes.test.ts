@@ -132,6 +132,13 @@ async function seededWorld(opts: { installations?: number[]; target?: boolean } 
       accountLogin: `org-${installationId}`,
       authoritative: true,
     });
+    // The installation fact the add-repository walk reads: the workspace has
+    // attached this installation, so its repositories are in scope.
+    db.raw
+      .prepare(
+        "INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at) VALUES (?, ?, 'default', datetime('now'))",
+      )
+      .run(id, installationId);
   }
   db.raw
     .prepare("UPDATE github_app_installations SET seen_at = '2026-01-01 00:00:00.000' WHERE app_id = ?")
@@ -329,9 +336,9 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       repositories: [
-        { repo_id: 501, owner: "acme", name: "api", claimed: false },
-        { repo_id: 502, owner: "acme", name: "web", claimed: false },
-        { repo_id: 503, owner: "other", name: "docs", claimed: false },
+        { repo_id: 501, owner: "acme", name: "api", claimed: false, claim_state: "claimed" },
+        { repo_id: 502, owner: "acme", name: "web", claimed: false, claim_state: "claimed" },
+        { repo_id: 503, owner: "other", name: "docs", claimed: false, claim_state: "claimed" },
       ],
       degraded: false,
     });
@@ -409,7 +416,7 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
     const consumer = await get(db, `/dashboard/default/api/apps/9501/installation-repositories`, "mallory");
     expect(consumer.status).toBe(200);
     expect(await consumer.json()).toEqual({
-      repositories: [{ repo_id: 990003, owner: "acme", name: "own", claimed: false }],
+      repositories: [{ repo_id: 990003, owner: "acme", name: "own", claimed: false, claim_state: "claimed" }],
       degraded: false,
     });
     const consumerMints = calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.url);
@@ -420,8 +427,8 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
     const owner = await get(db, `/dashboard/${OTHER_WS}/api/apps/9501/installation-repositories`, "mallory");
     expect(owner.status).toBe(200);
     const ownerMints = calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.url);
-    // The owner walks its OWN claim (43) and the unclaimed row (41) — never the
-    // former consumer's claim (42).
+    // The owner walks its OWN claim (43) and the unclaimed row (41) — never
+    // the former consumer's claim (42).
     expect(ownerMints.sort()).toEqual([
       "https://api.github.com/app/installations/41/access_tokens",
       "https://api.github.com/app/installations/43/access_tokens",
@@ -451,8 +458,8 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       repositories: [
-        { repo_id: 401, owner: "acme", name: "own", claimed: false },
-        { repo_id: 402, owner: "acme", name: "free", claimed: false },
+        { repo_id: 401, owner: "acme", name: "own", claimed: false, claim_state: "claimed" },
+        { repo_id: 402, owner: "acme", name: "free", claimed: false, claim_state: "claimed" },
       ],
       degraded: false,
     });
@@ -472,7 +479,7 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
-      repositories: [{ repo_id: 611, owner: "acme", name: "api", claimed: false }],
+      repositories: [{ repo_id: 611, owner: "acme", name: "api", claimed: false, claim_state: "claimed" }],
       degraded: true,
     });
     expect(calls.filter((call) => call.url.includes("/installation/repositories"))).toHaveLength(1);
@@ -489,7 +496,7 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
-      repositories: [{ repo_id: 802, owner: "acme", name: "web", claimed: false }],
+      repositories: [{ repo_id: 802, owner: "acme", name: "web", claimed: false, claim_state: "claimed" }],
       degraded: true,
     });
     expect(calls.filter((call) => call.url.includes("/installation/repositories"))).toHaveLength(2);
@@ -529,12 +536,16 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
 
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
-      repositories: Array<{ repo_id: number; claimed: boolean }>;
+      repositories: Array<{ repo_id: number; claimed: boolean; claim_state: string }>;
     };
-    const byId = new Map(body.repositories.map((row) => [row.repo_id, row.claimed]));
-    expect(byId.get(555001)).toBe(true);
-    expect(byId.get(777001)).toBe(true);
-    expect(byId.get(556001)).toBe(false);
+    const byId = new Map(body.repositories.map((row) => [row.repo_id, row]));
+    // The App owner sees its own rows; another workspace's target is hidden
+    // (the owner-wide walk never widens repository-level ownership).
+    expect(byId.has(777001)).toBe(false);
+    expect(byId.get(555001)?.claimed).toBe(true);
+    expect(byId.get(556001)?.claimed).toBe(false);
+    // The App owner is admitted to every walked repository without a claim.
+    expect([...byId.values()].every((row) => row.claim_state === "claimed")).toBe(true);
   });
 
   test("an unclaimed migrated row claims its repository by owner/name too", async () => {
@@ -583,7 +594,7 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
-      repositories: [{ repo_id: 601, owner: "acme", name: "api", claimed: false }],
+      repositories: [{ repo_id: 601, owner: "acme", name: "api", claimed: false, claim_state: "claimed" }],
       degraded: true,
     });
   });
@@ -753,7 +764,9 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "platform_app_unavailable", created: [], duplicates: [], refused: [{ repo_id: 801, owner: "acme", name: "api" }] });
+    // The downgrade lands during the walk: the request-wide gate re-read after
+    // the walk refuses the whole request before any repository is written.
+    expect(await res.json()).toEqual({ error: "platform_app_unavailable", created: [], duplicates: [], refused: [] });
     expect(defaultTargets(db)).toBe(0);
   });
 
@@ -785,11 +798,11 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "platform_app_not_installed", created: [], duplicates: [], refused: [{ repo_id: 801, owner: "acme", name: "api" }] });
+    expect(await res.json()).toEqual({ error: "platform_app_not_installed", created: [], duplicates: [], refused: [] });
     expect(defaultTargets(db)).toBe(0);
   });
 
-  test("a partial refusal keeps the duplicates found before it and names the refused remainder", async () => {
+  test("a downgrade during the walk refuses the whole request before any write", async () => {
     const { db, botId } = await seededWorld({ installations: [INSTALLATION] });
     seedSubscription(db, "pro");
     grant([
@@ -814,12 +827,8 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({
-      error: "platform_app_unavailable",
-      created: [],
-      duplicates: [{ repo_id: 555001, owner: "acme", name: "api" }],
-      refused: [{ repo_id: 801, owner: "acme", name: "new" }],
-    });
+    expect(await res.json()).toEqual({ error: "platform_app_unavailable", created: [], duplicates: [], refused: [] });
+    expect(defaultTargets(db)).toBe(1); // the pre-existing row, unchanged
   });
 
   test("one target per selected repository, each inheriting the workspace defaults", async () => {
@@ -1106,8 +1115,9 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
     ).toBe(2); // the retained row plus the new target
   });
 
-  test("an unclaimed repository on a claimed installation is a 404 that writes nothing", async () => {
+  test("an unclaimed repository sends the whole batch through one authorization and writes nothing", async () => {
     const { db, botId } = await consumerWorld([801]);
+    db.raw.prepare("UPDATE github_apps SET client_id = 'consumer-client-id' WHERE id = ?").run(botId);
     grant([
       { id: 801, owner: "acme", name: "api" },
       { id: 802, owner: "acme", name: "web" },
@@ -1121,13 +1131,30 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
       ],
     });
 
-    expect(res.status).toBe(404);
-    expect(await res.json()).toEqual({ error: "target_repo_unclaimed", repo_ids: [802] });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      authorization_required: boolean;
+      authorize_url: string;
+      repo_ids: number[];
+    };
+    expect(body.authorization_required).toBe(true);
+    expect(body.repo_ids).toEqual([801, 802]);
+    // The signed state names both pairs, and no repository name is in it.
+    const authorize = new URL(body.authorize_url);
+    expect(authorize.origin).toBe("https://github.com");
+    expect(authorize.searchParams.get("client_id")).toBe("consumer-client-id");
+    expect(authorize.searchParams.get("state")).not.toBeNull();
+    // Zero writes: only the retained row exists, and no claim was added.
     expect(
       (db.raw
         .query("SELECT COUNT(*) AS n FROM review_targets WHERE workspace_id = ? AND app_id = ?")
         .get(OTHER_WS, botId) as { n: number }).n,
-    ).toBe(1); // only the retained row
+    ).toBe(1);
+    expect(
+      (db.raw
+        .query("SELECT COUNT(*) AS n FROM installation_repo_claims WHERE workspace_id = ? AND app_id = ?")
+        .get(OTHER_WS, botId) as { n: number }).n,
+    ).toBe(1);
   });
 
   test("a legacy full claim admits every repository of the installation", async () => {
@@ -1218,7 +1245,8 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
       error: "target_repo_unclaimed",
       created: [{ target_id: expect.any(String), repo_id: 801, repo_owner: "acme", repo_name: "api" }],
       duplicates: [],
-      refused: [{ repo_id: 802, owner: "acme", name: "web" }],
+      refused: [{ repo_id: 802, owner: "acme", name: "web", reason: "repo_unclaimed" }],
+      repo_ids: [802],
     });
   });
 
@@ -1239,17 +1267,13 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
     // The claim batch rides APP_CLAIMABLE_SQL: a shared App with a live
     // workspace association is claimable by any live workspace's manager.
     db.raw.prepare("UPDATE github_apps SET scope = 'shared' WHERE id = ?").run(botId);
-    const apps = createReviewBotsStore(db);
-    const claim = await apps.claimInstallationRepos({
-      appId: botId,
-      installationId: 12,
-      workspaceId: OTHER_WS,
-      actorUserId: holder,
-      repos: [{ repoId: 803, owner: "acme", name: "docs" }],
-      stamp: await apps.currentTimestamp(),
-    });
-    expect(claim.refused).toBeNull();
-    expect(claim.claimed.map((row) => row.repoId)).toEqual([803]);
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 12, 803, ?, 'acme', 'docs', ?, datetime('now'))`,
+      )
+      .run(botId, OTHER_WS, holder);
     db.raw
       .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = 12")
       .run();
@@ -1323,8 +1347,8 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
     expect(dialog.status).toBe(200);
     expect(await dialog.json()).toEqual({
       repositories: [
-        { repo_id: 801, owner: "acme", name: "api", claimed: false },
-        { repo_id: 802, owner: "acme", name: "web", claimed: false },
+        { repo_id: 801, owner: "acme", name: "api", claimed: false, claim_state: "claimed" },
+        { repo_id: 802, owner: "acme", name: "web", claimed: false, claim_state: "claimed" },
       ],
       degraded: false,
     });
@@ -1390,7 +1414,8 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
       error: "target_repo_unclaimed",
       created: [],
       duplicates: [],
-      refused: [{ repo_id: 801, owner: "acme", name: "api" }],
+      refused: [{ repo_id: 801, owner: "acme", name: "api", reason: "repo_unclaimed" }],
+      repo_ids: [801],
     });
 
     const live = await post(db, "/dashboard/default/api/targets", "mallory", {
@@ -1402,7 +1427,7 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
 });
 
 describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories — claim visibility", () => {
-  test("the dialog hides an unclaimed repository and still lists the claimed one", async () => {
+  test("the dialog lists the claimed repository beside the accessible unclaimed one, and marks each", async () => {
     const { db } = await consumerWorld([801]);
     stubRepositories({
       11: [
@@ -1415,7 +1440,10 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
-      repositories: [{ repo_id: 801, owner: "acme", name: "api", claimed: false }],
+      repositories: [
+        { repo_id: 801, owner: "acme", name: "api", claimed: false, claim_state: "claimed" },
+        { repo_id: 802, owner: "acme", name: "web", claimed: false, claim_state: "unclaimed" },
+      ],
       degraded: false,
     });
   });
@@ -1640,15 +1668,13 @@ describe("POST /webhook/:workspaceId/:appId — claim enforcement", () => {
     // delivery now admits, binds the placeholder's identity, and enqueues.
     const holder = seedWorkspaceMember(db, OTHER_WS, "carl", "admin");
     db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = datetime('now') WHERE id = ?").run(botId);
-    const claim = await createReviewBotsStore(db).claimInstallationRepos({
-      appId: botId,
-      installationId: 12,
-      workspaceId: OTHER_WS,
-      actorUserId: holder,
-      repos: [{ repoId: 801, owner: "acme", name: "api" }],
-      stamp: await createReviewBotsStore(db).currentTimestamp(),
-    });
-    expect(claim.refused).toBeNull();
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 12, 801, ?, 'acme', 'api', ?, datetime('now'))`,
+      )
+      .run(botId, OTHER_WS, holder);
 
     const admitted = await signedDelivery(db, botId, prPayload(801, 12), queue);
 

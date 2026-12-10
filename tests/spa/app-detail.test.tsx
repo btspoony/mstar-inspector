@@ -113,7 +113,6 @@ const managePayload = {
   official_workspace: true as const,
   can_configure_bot: true as const,
   installation: null,
-  pending_installations: [],
   blocked: false as const,
   blocked_reason: null,
   workspace_id: "ws_0123456789abcdefghijkl",
@@ -150,7 +149,6 @@ const untargetedPayload: SettingsUntargetedPayload = {
   official_workspace: true,
   can_configure_bot: true,
   installation: null,
-  pending_installations: [],
   blocked: false,
   blocked_reason: null,
   workspace_id: managePayload.workspace_id,
@@ -466,7 +464,7 @@ describe("installation roster on the installed tab (static SSR)", () => {
     );
   };
 
-  test("one row per installation carries its account, id, last sync and state", async () => {
+  test("one row per installation carries its account, id and last sync", async () => {
     const markup = renderDetail(
       {
         ...managePayload,
@@ -486,7 +484,6 @@ describe("installation roster on the installed tab (static SSR)", () => {
       t("en", "common.time.justNow"),
       t("en", "common.time.justNow"),
     ]);
-    for (const cells of rows) expect(cells[3]).toBe(t("en", "settings.installationsLive"));
   });
 
   test("the last-sync cell follows the stamp it is given, not a constant", async () => {
@@ -983,7 +980,6 @@ describe("Blocked and pending installations (static SSR)", () => {
     const installed = renderDetail(blockedPayload(), "installations");
     expect(installed).not.toContain(t("en", "settings.installLink"));
     expect(installed).not.toContain('href="https://github.com/apps/demo/installations/new"');
-    expect(installed).not.toContain(t("en", "settings.claimAction"));
 
     expect(installed).not.toContain(t("en", "settings.appInfoDeliveryUrl"));
     expect(installed).not.toContain(t("en", "settings.appInfoRefresh"));
@@ -996,58 +992,7 @@ describe("Blocked and pending installations (static SSR)", () => {
     );
   });
 
-  test("an unbound shared target renders one bind action per pending installation", () => {
-    const pending: SettingsManagePayload = {
-      ...sharedPayload(),
-      pending_installations: [
-        { installation_id: 500, account_login: "acme", seen_at: "2026-01-01 00:00:00", can_bind: true },
-        { installation_id: 501, account_login: null, seen_at: "2026-01-01 00:00:00", can_bind: true },
-      ],
-    };
-    const markup = renderDetail(pending, "installations");
-    expect(markup.match(new RegExp(t("en", "settings.claimAction"), "g"))).toHaveLength(2);
-    expect(markup).toContain("acme");
-    expect(markup).toContain(t("en", "settings.installPendingUnknownAccount", { id: "501" }));
 
-    // F-003: a claim must not swallow a DIFFERENT pending installation. The
-    // row above is already claimed here, and a second installation is still
-    // free — the manual action belongs to that second one, in its own block,
-    // beside the claim's account row.
-    const claimed: SettingsManagePayload = {
-      ...pending,
-      installation: { id: 4242, account_login: "acme", removed: false },
-      pending_installations: [
-        { installation_id: 500, account_login: "acme", seen_at: "2026-01-01 00:00:00", can_bind: true },
-        { installation_id: 501, account_login: null, seen_at: "2026-01-01 00:00:00", can_bind: true },
-      ],
-    };
-    const bound = renderDetail(claimed, "installations");
-    expect(bound.match(new RegExp(t("en", "settings.claimAction"), "g"))).toHaveLength(2);
-    expect(bound).toContain(t("en", "settings.installBoundAccount", { account: "acme" }));
-    expect(bound).toContain(t("en", "settings.claimPendingHeading"));
-
-    // A claim GitHub has since removed is still a claim: the same pending row
-    // stays claimable, and the removal notice states the pause.
-    const removed = renderDetail(
-      { ...claimed, installation: { id: 4242, account_login: "acme", removed: true } },
-      "installations",
-    );
-    expect(removed.match(new RegExp(t("en", "settings.claimAction"), "g"))).toHaveLength(2);
-    expect(removed).toContain(t("en", "settings.installRemoved"));
-  });
-
-  test("an owned target offers no bind action — the route refuses a non-shared bot", () => {
-    const ownedPending: SettingsManagePayload = {
-      ...sharedPayload(),
-      app: { ...sharedPayload().app, scope: "owned" },
-      pending_installations: [
-        { installation_id: 500, account_login: "acme", seen_at: "2026-01-01 00:00:00", can_bind: true },
-      ],
-    };
-    const markup = renderDetail(ownedPending, "installations");
-    expect(markup).not.toContain(t("en", "settings.claimAction"));
-    expect(markup).toContain('href="https://github.com/apps/demo/installations/new"');
-  });
 
   test("the new fields parse fail-closed on both manager faces", () => {
     expect(parseSettings(managePayload)?.can_manage).toBe(true);
@@ -1110,14 +1055,6 @@ describe("Blocked and pending installations (static SSR)", () => {
         app: identityWithoutStamp,
       }),
     ).not.toBeNull();
-    expect(
-      parseSettings({
-        ...managePayload,
-        pending_installations: [{ installation_id: "500", account_login: null, seen_at: "x" }],
-      }),
-    ).toBeNull();
-    const { pending_installations: _pending, ...withoutPending } = managePayload;
-    expect(parseSettings(withoutPending)).toBeNull();
   });
 });
 
@@ -1334,7 +1271,6 @@ describe("the mount chooser never offers an archived bot (mounted behaviour)", (
           can_manage: true,
           can_edit_chain: true,
           installation: { id: 88123456, account_login: "btspoony", removed: false },
-          pending_installations: [],
           chain: [],
         });
       }
@@ -1392,7 +1328,6 @@ describe("the chain editor's reload", () => {
           viewer_relation: "installed",
           can_edit_chain: true,
           installation: { id: 88123456, account_login: "btspoony", removed: false },
-          pending_installations: [],
           chain: [
             chainRow({ position: 1, bot_id: "bot-a", name: "Alpha" }),
             chainRow({ position: 2, bot_id: "bot-b", name: "Beta" }),

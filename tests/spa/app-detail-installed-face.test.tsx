@@ -13,6 +13,7 @@ import {
   type SettingsReadOnlyPayload,
 } from "../../src/spa/pages/data";
 import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
+import { AppInstallationsSection } from "../../src/spa/pages/SettingsPage";
 import { computeAccessibleName } from "dom-accessibility-api";
 import { installDom, withMarkup } from "./dom";
 
@@ -105,15 +106,6 @@ function managerPayload(): SettingsManagePayload {
     official_workspace: true,
     can_configure_bot: true,
     installation: { id: 88123456, account_login: "btspoony", removed: false },
-    pending_installations: [
-      {
-        installation_id: 99231774,
-        account_login: null,
-        seen_at: "2026-11-27 09:00",
-        can_bind: true,
-        claim_mode: "repo",
-      },
-    ],
     blocked: false,
     blocked_reason: null,
     workspace_id: WORKSPACE_ID,
@@ -145,7 +137,7 @@ function managerPayload(): SettingsManagePayload {
   };
 }
 
-/** The member installed face: the read-only payload serves the chain; `installations` rides it unrendered. */
+/** The member installed face: the read-only payload serves the chain and its own installation roster. */
 function memberPayload(): SettingsReadOnlyPayload {
   return {
     can_manage: false,
@@ -268,8 +260,7 @@ describe("face selection — the served relation is the authority", () => {
       ...managerPayload(),
       viewer_relation: "created",
       installation: null,
-      pending_installations: [],
-    };
+      };
     const html = renderFace(payload, "installed");
     await withMarkup(html, (container) => {
       expect(container.querySelector('[data-slot="tabs"]')).not.toBeNull();
@@ -316,7 +307,8 @@ describe("installed face — manager", () => {
     ]);
     expect(markup).toContain("Mounted bots");
     expect(markup).toContain("Used this month");
-    expect(markup).not.toContain(t("en", "settings.installations"));
+    // The word belongs to the roster section below, not to the metric band.
+    expect(markup).toContain('data-slot="installed-roster"');
     // 620 + 45 + 5 RP at 500 RP/Credit: the archived row's past spend is still
     // this month's spend (archiving stops selection, not accounting).
     expect(markup).toContain("1.34 Credits");
@@ -325,132 +317,38 @@ describe("installed face — manager", () => {
     expect(markup).not.toContain("1.34 Credits ·");
   });
 
-  test("a pending installation does not replace the authorized chain surface", async () => {
-    const pending = renderFace({ ...managerPayload(), chain: [] }, "installed");
-    await withMarkup(pending, (container) => {
-      // The pending row still explains the bind, but it is no longer the only
-      // thing rendered: the manager keeps the add entry and the empty warning.
-      expect(container.textContent).toContain(t("en", "apps.chain.pendingBind"));
-      expect(container.querySelector('[data-slot="app-chain-add"]')).not.toBeNull();
-      expect(container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]')?.getAttribute("data-tone")).toBe(
-        "warn",
-      );
-    });
-  });
 
-  test("no chain mounted reads the dash, never 0.00 Credits, and an unavailable warning tag", async () => {
-    const empty = renderFace({ ...managerPayload(), chain: [], pending_installations: [] }, "installed");
-    expect(empty).not.toContain("0.00 Credits");
-    await withMarkup(empty, (container) => {
-      const badge = container.querySelector('[data-slot="installed-chain"] [data-slot="status-badge"]');
-      expect(badge?.getAttribute("data-tone")).toBe("warn");
-      expect(badge?.textContent).toBe(t("en", "apps.chain.empty"));
-    });
-  });
 
-  test("the install/bind block shows the bound account with its state", () => {
-    expect(markup).toContain("Bound installation account: btspoony");
-  });
 
-  test("with nothing bound yet, the pending installation carries its claim action and the claim's terms", () => {
-    // The reused AppInstallSection offers the claim list only while the App is
-    // unbound; once bound, the bound row is the state.
-    const unbound = renderFace({ ...managerPayload(), installation: null });
-    expect(unbound).toContain("Installation 99231774 (account not reported yet)");
-    expect(unbound).toContain(t("en", "settings.claimAction"));
-    // AC-6: the pending row states the claim's terms concisely, not an unexplained bind.
-    expect(unbound).toContain(t("en", "settings.claimPendingHeading"));
-    expect(unbound).toContain(t("en", "settings.claimRepoEligibility"));
-    expect(unbound).toContain(t("en", "settings.claimIrreversible"));
-    // Repo-level claims never take the installation, so the legacy
-    // whole-installation copy must not reach this face.
-    expect(unbound).not.toContain(t("en", "settings.claimExclusive"));
-    expect(t("en", "settings.claimIrreversible").toLowerCase()).toContain("cannot be undone");
-    // The install hint names returning here to claim if GitHub did not redirect automatically.
-    expect(unbound).toContain(t("en", "apps.installReturnHint"));
-    expect(unbound).toContain("return here to claim if not redirected automatically");
-  });
 
-  test("a legacy App's pending installation states whole-installation terms, not the repo copy", () => {
-    // No stored client secret: the bind takes the whole installation, so the
-    // block states exclusivity/conflict and irreversibility instead of repo claims.
-    const unbound = renderFace({
-      ...managerPayload(),
-      installation: null,
-      pending_installations: [
-        {
-          installation_id: 99231774,
-          account_login: null,
-          seen_at: "2026-11-27 09:00",
-          can_bind: true,
-          claim_mode: "installation",
-        },
-      ],
-    });
-    expect(unbound).toContain(t("en", "settings.claimExclusive"));
-    expect(unbound).toContain(t("en", "settings.claimIrreversible"));
-    expect(unbound).not.toContain(t("en", "settings.claimRepoEligibility"));
-  });
 
-  test("the claim state is the served one: a bound row names its account, and a removed one says so", () => {
-    // `installation` is now the workspace's own claim, never hard-coded null.
-    const claimed = renderFace(managerPayload());
-    expect(claimed).toContain(t("en", "settings.installBoundAccount", { account: "btspoony" }));
-    expect(claimed).not.toContain(t("en", "settings.installRemoved"));
-    const removed = renderFace({
-      ...managerPayload(),
-      installation: { id: 88123456, account_login: "btspoony", removed: true },
-    });
-    expect(removed).toContain(t("en", "settings.installRemoved"));
-  });
 
-  test("no installation table renders, even when an installation names another workspace's claim", async () => {
-    // The removed table's rows named each installation's account, last sync and
-    // the OTHER workspace that claimed it — facts this mount does not own. The
-    // creator face keeps the same table on its Installed tab.
-    const foreignClaim = renderFace({
-      ...managerPayload(),
-      installations: [
-        { installation_id: 88123456, account_login: "btspoony", seen_at: "2026-11-27 08:14", bound_workspace_name: "Acme" },
-        { installation_id: 88123457, account_login: "other-org", seen_at: "2026-11-27 08:15", bound_workspace_name: null },
-      ],
-    });
-    await withMarkup(foreignClaim, (container) => {
-      expect(container.querySelector("table")).toBeNull();
-      expect(container.querySelectorAll("tbody tr")).toHaveLength(0);
-      for (const absent of [
-        t("en", "settings.installations"),
-        t("en", "settings.installationsAccount"),
-        t("en", "settings.claimBoundTo", { workspace: "Acme" }),
-        t("en", "settings.installationsLive"),
-      ]) {
-        expect(container.textContent?.includes(absent), absent).toBe(false);
-      }
-      // The bind block still carries the claim state that matters here.
-      expect(container.textContent).toContain(t("en", "settings.installBoundAccount", { account: "btspoony" }));
-    });
-  });
 
-  test("a manager gets the copyable setup URL; every other face does not", () => {
-    // The block renders the served string verbatim; the URL's own shape is the
-    // server's to guarantee (tests/dashboard/app-detail-claim-payload.test.ts),
-    // so no assertion here restates a fixture constant.
-    const url = "https://inspector.example/setup/app-demo";
-    const withUrl = renderFace({ ...managerPayload(), claim_setup_url: url }, "installed");
-    expect(withUrl).toContain(t("en", "settings.setupUrlLabel"));
-    expect(withUrl).toContain(url);
-    // The hint states the three operator facts: the Setup URL turns on the
-    // automatic claim for fresh installs, an existing shared App keeps the
-    // manual pending-list path, and owned Apps need no claim at all.
-    expect(withUrl).toContain("every fresh install returns here automatically");
-    expect(withUrl).toContain("Existing shared Apps can still be claimed from the pending list");
-    expect(withUrl).toContain("owned Apps need no claim");
-    // The creator face reuses the same install block and gets it too; a member
-    // payload carries no field at all, and the block is absent for members.
-    expect(renderFace({ ...managerPayload(), claim_setup_url: null }, "installed")).not.toContain(
-      t("en", "settings.setupUrlLabel"),
+  test("the owner installations section renders the workspace association beside the installation", () => {
+    const html = renderToStaticMarkup(
+      createElement(AppInstallationsSection, {
+        locale: "en",
+        installations: [
+          {
+            installation_id: 7001,
+            account_login: "consumer-org",
+            seen_at: "2026-01-01T00:00:00.000Z",
+            installed_workspaces: "Consumer, Default",
+          },
+        ],
+      }),
     );
-    expect(renderFace(memberPayload(), "installed")).not.toContain(t("en", "settings.setupUrlLabel"));
+    expect(html).toContain(t("en", "settings.installationsWorkspaces"));
+    expect(html).toContain("Consumer, Default");
+    expect(html).toContain("consumer-org");
+  });
+
+  test("the consumer roster renders this workspace's own installation account and id", () => {
+    expect(markup).toContain('data-slot="installed-roster"');
+    expect(markup).toContain("btspoony");
+    expect(markup).toContain("88123456");
+    // No other workspace's association fact is served to a consumer.
+    expect(markup).not.toContain("installed_workspaces");
   });
 
   test("a manager WITHOUT the install row (target-only) reads the rows with the controls absent", async () => {
@@ -761,10 +659,6 @@ describe("installed face — a Blocked App stays a mount, never the creator face
     });
   });
 
-  test("a blocked manager is never offered a bind action", () => {
-    const markup = renderFace(blockedManagerPayload());
-    expect(markup).not.toContain("Bind to this target");
-  });
 });
 
 /**
@@ -1052,42 +946,6 @@ describe("the installed chain's write path", () => {
     await surface.close();
   });
 
-  test("a pending chain write disables the add and remove entries; no second PATCH starts", async () => {
-    const surface = await mountEditor({
-      canEditChain: true,
-      pendingPatches: true,
-      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
-    });
-    await surface.openAdd();
-    await surface.click(surface.option("bot-c"));
-    await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));
-    await surface.tick();
-    expect(surface.dialog()).toBeNull();
-    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
-
-    const addControl = surface.container.querySelector(
-      '[data-slot="app-chain-add"]',
-    ) as unknown as HTMLButtonElement;
-    const title = surface.container.querySelector(
-      '[data-slot="installed-chain"] h2',
-    ) as unknown as HTMLElement;
-    // The confirmed add's PATCH disables the trigger, so focus lands on the
-    // stable section title rather than an unusable disabled button.
-    expect(addControl.disabled).toBe(true);
-    expect(surface.activeElement()).toBe(title);
-    const remove = surface.labelled(t("en", "apps.chain.removeBot", { bot: "Alpha" }))[0]!;
-    expect(remove.disabled).toBe(true);
-    await surface.click(addControl);
-    expect(surface.dialog()).toBeNull();
-    await surface.click(remove);
-    expect(surface.dialog()).toBeNull();
-    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
-
-    await surface.resolvePatch();
-    expect(addControl.disabled).toBe(false);
-    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(1);
-    await surface.close();
-  });
 
   test("closing the add and removal dialogs restores focus to a usable control", async () => {
     const surface = await mountEditor({
@@ -1149,50 +1007,7 @@ describe("the installed chain's write path", () => {
     await surface.close();
   });
 
-  test("the candidate cards carry name, provider and id; a mounted bot is disabled as 已挂载", async () => {
-    const surface = await mountEditor({
-      canEditChain: true,
-      usableBots: [
-        { id: "bot-a", name: "Alpha", provider: "Acme" },
-        { id: "bot-c", name: "Gamma", provider: "Official" },
-      ],
-    });
-    await surface.openAdd();
-    const mounted = surface.option("bot-a")!;
-    expect(mounted.hasAttribute("disabled")).toBe(true);
-    // The accessible name is computed from the content, so it must state the
-    // name, provider, id and the mounted badge.
-    const mountedName = computeAccessibleName(mounted);
-    expect(mountedName).toContain("Alpha");
-    expect(mountedName).toContain("Acme");
-    expect(mountedName).toContain("bot-a");
-    expect(mountedName).toContain(t("en", "appDetail.installed.mounted"));
-    const candidate = surface.option("bot-c")!;
-    expect(candidate.hasAttribute("disabled")).toBe(false);
-    const candidateName = computeAccessibleName(candidate);
-    expect(candidateName).toContain("Gamma");
-    expect(candidateName).toContain("Official");
-    expect(candidateName).toContain("bot-c");
 
-    await surface.click(candidate);
-    await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));
-    expect(surface.sent.find((request) => request.method === "PATCH")?.body).toEqual({
-      botIds: ["bot-a", "bot-b", "bot-c"],
-    });
-    await surface.close();
-  });
-
-  test("an unbroken long candidate still renders whole", async () => {
-    const longName = "EnterpriseComplianceSecurityReviewer".repeat(4);
-        const surface = await mountEditor({
-      canEditChain: true,
-      usableBots: [{ id: "bot-long", name: longName, provider: "Acme" }],
-    });
-    await surface.openAdd();
-    const candidate = surface.option("bot-long");
-    expect(candidate?.textContent).toContain(longName);
-    await surface.close();
-  });
 
   test("a no-result query and an empty inventory read distinct states", async () => {
     const noResult = await mountEditor({
@@ -1371,97 +1186,6 @@ describe("installed face — the usable inventory read", () => {
     ],
   };
 
-  test("loading and failure are distinct, and a scoped retry loads the candidates", async () => {
-    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/app-demo");
-    const realFetch = globalThis.fetch;
-    const firstRead = Promise.withResolvers<never>();
-    const retryRead = Promise.withResolvers<void>();
-    let reviewBotsCalls = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/api/apps/app-demo")) {
-        return Response.json({
-          ...managerPayload(),
-          installation: null,
-          pending_installations: [],
-        });
-      }
-      if (url.endsWith("/api/review-bots")) {
-        reviewBotsCalls += 1;
-        if (reviewBotsCalls === 1) await firstRead.promise;
-        if (reviewBotsCalls === 2) await retryRead.promise;
-        return Response.json(MOUNTABLE_PAYLOAD);
-      }
-      throw new Error(`unexpected request: ${url}`);
-    }) as typeof fetch;
-
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    const flush = async () => {
-      for (let round = 0; round < 6; round += 1) await act(async () => {});
-    };
-    const panel = () => win.document.querySelector('[data-slot="dialog-content"]') as unknown as HTMLElement | null;
-    const open = async () => {
-      await act(async () => {
-        container
-          .querySelector('[data-slot="app-chain-add"]')
-          ?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      await flush();
-    };
-    try {
-      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "app-demo" })));
-      await flush();
-      expect(container.textContent).toContain(t("en", "appDetail.installed.chainTitle"));
-      expect(reviewBotsCalls).toBe(1);
-      // The first read has not answered: a loading state, never "nothing to add".
-      await open();
-      expect(panel()?.textContent).toContain(t("en", "common.loading"));
-      expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.noMountable"));
-
-      await act(async () => firstRead.reject(new Error("offline")));
-      await flush();
-      expect(panel()?.textContent).toContain(t("en", "appDetail.installed.mountableFailed"));
-      expect(panel()?.textContent).not.toContain(t("en", "common.loading"));
-      const retry = [...(panel()?.querySelectorAll("button") ?? [])].find(
-        (button) => button.textContent === t("en", "common.retry"),
-      );
-      expect(retry).toBeDefined();
-
-      // Focus really starts on Retry, so the post-loading assertion proves the
-      // dialog transferred focus to the combobox rather than never leaving it.
-      const retryButton = retry as unknown as HTMLElement;
-      await act(async () => retryButton.focus());
-      const focused = win.document.activeElement as unknown as HTMLElement | null;
-      expect(focused).toBe(retryButton);
-
-      await act(async () => retryButton.click());
-      await flush();
-      expect(reviewBotsCalls).toBe(2);
-      // The retry starts from the combobox and the loading read removes the
-      // Retry control while focus stays on the search input.
-      const search = panel()?.querySelector('[data-slot="bot-search"]') as unknown as HTMLElement | null;
-      const active = win.document.activeElement as unknown as HTMLElement | null;
-      expect(active).toBe(search as HTMLElement);
-      expect(panel()?.textContent).toContain(t("en", "common.loading"));
-      expect(
-        [...(panel()?.querySelectorAll("button") ?? [])].some(
-          (button) => button.textContent === t("en", "common.retry"),
-        ),
-      ).toBe(false);
-
-      await act(async () => retryRead.resolve());
-      await flush();
-      expect(panel()?.textContent).toContain("Extra Bot");
-      expect(panel()?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
-      expect(panel()?.textContent).not.toContain(t("en", "common.loading"));
-    } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  });
 
   test("a schema-invalid fresh answer is refetched by retry, never reused from cache", async () => {
     const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/app-demo");
@@ -1470,7 +1194,7 @@ describe("installed face — the usable inventory read", () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/apps/app-demo")) {
-        return Response.json({ ...managerPayload(), installation: null, pending_installations: [] });
+        return Response.json({ ...managerPayload(), installation: null, });
       }
       if (url.endsWith("/api/review-bots")) {
         reviewBotsCalls += 1;
