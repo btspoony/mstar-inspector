@@ -45,6 +45,7 @@ import {
   freezeAttemptIdentity,
   readReviewLaunch,
 } from "../../src/pipeline/review-attempt";
+import { collectInputOf } from "../../src/pipeline/route-reconcile";
 import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, claimPublication, claimPublicationLease, readLineBatchState, recordLineDispatchIntent, recordPublicationProof, readPublication } from "../../src/store/finding-lifecycle";
 import {
   claimAdoption,
@@ -99,7 +100,6 @@ const {
   admitAttemptInput,
   inspectWorkflowInput,
   failureCodeOf,
-  recoveryPrepared,
   WorkflowInputOverflowError,
   settleSkippedRow,
   transientFactsOf,
@@ -2701,10 +2701,13 @@ describe("the SEC-01 publish gate", () => {
     });
     if (decoded === null) throw new Error("the snapshot did not round-trip");
 
-    // The artifact carries the shipped round's full input, bodies included.
+    // The artifact carries the shipped round's full input, bodies included — this
+    // is what a Workflow's paid replay receives.
     expect(decoded.prepared.recheckInput).toEqual(prepared.recheckInput);
-    // The boundary the recovered collect actually consumes is the compact one.
-    const compact = recoveryPrepared(decoded.prepared);
+    expect(decoded.prepared.recheckInput?.evidence.length).toBeGreaterThan(0);
+    // The scheduled adopt/finalize boundary — the PRODUCTION caller's helper —
+    // consumes the compact projection.
+    const compact = collectInputOf(decoded);
     expect(compact.recheckInput).toMatchObject({
       schema: prepared.recheckInput!.schema,
       headSha: prepared.recheckInput!.headSha,
