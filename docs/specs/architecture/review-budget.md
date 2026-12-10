@@ -687,7 +687,11 @@ DETERMINISTIC refusal — the phase returns a terminal `review.input.oversized` 
 so the reservation the preflight made is surrendered and no paid call starts. Its carrier and its one
 classified diagnostic (measured bytes, limit and the heaviest retained field NAMES — attribution hints,
 never a partition and never a value) commit in ONE D1 batch, and a replay CONSUMES the first recorded
-refusal instead of re-reading the mutable bound. An admitted snapshot keeps the existing charge path
+refusal instead of re-reading the mutable bound. An admission is bound to the ARTIFACT it approved: the
+serialized snapshot is stored as the attempt's workflow input BEFORE the charge and the decision records
+its digest, head, bytes and effective limit. Any replay decodes the STORED artifact and runs the paid
+step on exactly those bytes, so a rebuilt snapshot that differs — larger or smaller — never inherits the
+admission or replaces the admitted input. An admitted snapshot keeps the existing charge path
 unchanged. A snapshot that cannot be serialized,
 does not round-trip, cannot be stored or would redefine an existing input also REFUSES the paid step;
 only the size refusal is terminal-by-classification — the others remain ordinary retryable failures.

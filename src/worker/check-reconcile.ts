@@ -1487,10 +1487,12 @@ async function reconcileCheckAttempt(
     conclusion = terminalConclusion(owned, proof, gate, review, executor, null);
   }
   // The local classification only decides whether the pass WAITS for a
-  // publication proof before it may send: a refusal derived from its own durable
-  // fact has no publication to wait for. Whether the conclusion is PROVEN is a
+  // publication proof before it may send: a refusal has no publication to wait
+  // for — whether this pass DERIVED it from the durable fact or the row already
+  // carries it as its frozen category. Whether the conclusion is PROVEN is a
   // property of the actual remote evidence and is decided per exit below.
-  const waitForProof = proof === null && !inputRefusalDerived;
+  const refusalClassified = inputRefusalDerived || owned.terminalFailureStatus === "input-refused";
+  const waitForProof = proof === null && !refusalClassified;
   let authorizedReplacement = false;
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
     if (current.correctionDispatchedMs !== null) {
