@@ -11,7 +11,9 @@ import {
   parseApps,
   parseBotSettings,
   parseInstallationRepositories,
+  parseReviewInputMaxBytesSettings,
   parseSettings,
+  parseStoredReviewInputMaxBytes,
   parseTargetCreate,
   parseUsableBots,
 } from "../../src/spa/pages/data";
@@ -735,5 +737,37 @@ describe("repository authorization handoff", () => {
     ] as const) {
       expect(authorizationRedirectHref(workspaceBase, url), `${workspaceBase} ${url}`).toBeNull();
     }
+  });
+});
+
+describe("workspace adoption-input bound parsers", () => {
+  const valid = { max_bytes: 262_144, min: 1, max: 917_504, degraded: false };
+
+  test("parses every wire field and refuses a payload missing or mistyping one", () => {
+    expect(parseReviewInputMaxBytesSettings(valid)).toEqual({
+      maxBytes: 262_144,
+      min: 1,
+      max: 917_504,
+      degraded: false,
+    });
+    expect(parseReviewInputMaxBytesSettings({ ...valid, degraded: true })?.degraded).toBe(true);
+    for (const bad of [
+      null,
+      {},
+      { ...valid, max_bytes: undefined },
+      { ...valid, max_bytes: "262144" },
+      { ...valid, min: undefined },
+      { ...valid, max: "917504" },
+      { ...valid, degraded: "false" },
+    ]) {
+      expect(parseReviewInputMaxBytesSettings(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  test("parses the stored write answer and tolerates a non-JSON 2xx body", () => {
+    expect(parseStoredReviewInputMaxBytes(JSON.stringify({ max_bytes: 1_048_576 }))).toBe(1_048_576);
+    expect(parseStoredReviewInputMaxBytes("{}")).toBeNull();
+    expect(parseStoredReviewInputMaxBytes('{"max_bytes":"10"}')).toBeNull();
+    expect(parseStoredReviewInputMaxBytes("<html>saved</html>")).toBeNull();
   });
 });

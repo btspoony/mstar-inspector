@@ -318,6 +318,12 @@ function stubWorkspaceSettingsFetch(put: (body: string) => Response) {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url.endsWith("/api/settings/review-input-max-bytes")) {
+      return new Response(JSON.stringify({ max_bytes: 917504, min: 1, max: 917504, degraded: false }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url.endsWith("/api/settings/review-usage")) {
       return new Response(
         JSON.stringify({ month: "2026-11", sharedReviews: 4, ownReviews: 1, sharedBot: "available" }),
@@ -632,6 +638,12 @@ describe("in-flight save announcement", () => {
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (url.endsWith("/api/settings/review-input-max-bytes")) {
+        return new Response(JSON.stringify({ max_bytes: 917504, min: 1, max: 917504, degraded: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       return new Response(JSON.stringify({ grants: [] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -690,6 +702,12 @@ describe("in-flight save announcement", () => {
       }
       if (url.endsWith("/api/settings/check-min-score")) {
         return new Response(JSON.stringify({ min_score: 60, min: 3, max: 100, degraded: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/settings/review-input-max-bytes")) {
+        return new Response(JSON.stringify({ max_bytes: 917504, min: 1, max: 917504, degraded: false }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });

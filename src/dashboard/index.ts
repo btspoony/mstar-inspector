@@ -310,6 +310,12 @@ import {
   type MaintenanceMode,
 } from "./runtime-config-store";
 import { readTokenUsage } from "./token-usage-store";
+import {
+  WORKFLOW_INPUT_MAX_BYTES,
+  WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
+  getWorkspaceAdoptionInputMaxBytes,
+  setWorkspaceAdoptionInputMaxBytes,
+} from "../review-budget";
 import { isReviewLevel, type ReviewLevel } from "../../packages/shared/src/runtime";
 import {
   CHECK_MIN_SCORE_MAX,
@@ -2304,7 +2310,7 @@ const workspaceNameRoute = async (c: DashboardContext) => {
   return c.json({ name: row.name });
 };
 
-const workspaceConcurrencyGate = async (c: DashboardContext) => {
+const workspaceSettingsManagerGate = async (c: DashboardContext) => {
   const member = await requireMember(c);
   if (!member.ok) return { ok: false as const, response: member.response };
   if (!canManageRole(member.scope.role)) {
@@ -2314,7 +2320,7 @@ const workspaceConcurrencyGate = async (c: DashboardContext) => {
 };
 
 const workspaceConcurrencyReadRoute = async (c: DashboardContext) => {
-  const gate = await workspaceConcurrencyGate(c);
+  const gate = await workspaceSettingsManagerGate(c);
   if (!gate.ok) return gate.response;
   const caps = await getWorkspaceConcurrency(gate.member.db, gate.member.scope.workspaceId);
   return c.json({
@@ -2326,7 +2332,7 @@ const workspaceConcurrencyReadRoute = async (c: DashboardContext) => {
 };
 
 const workspaceConcurrencyWriteRoute = async (c: DashboardContext) => {
-  const gate = await workspaceConcurrencyGate(c);
+  const gate = await workspaceSettingsManagerGate(c);
   if (!gate.ok) return gate.response;
   const { db, user, scope } = gate.member;
   let value: unknown;
@@ -2354,7 +2360,7 @@ const workspaceConcurrencyWriteRoute = async (c: DashboardContext) => {
 };
 
 const workspaceCheckMinScoreReadRoute = async (c: DashboardContext) => {
-  const gate = await workspaceConcurrencyGate(c);
+  const gate = await workspaceSettingsManagerGate(c);
   if (!gate.ok) return gate.response;
   const read = await getWorkspaceCheckMinScore(gate.member.db, gate.member.scope.workspaceId);
   return c.json({
@@ -2366,7 +2372,7 @@ const workspaceCheckMinScoreReadRoute = async (c: DashboardContext) => {
 };
 
 const workspaceCheckMinScoreWriteRoute = async (c: DashboardContext) => {
-  const gate = await workspaceConcurrencyGate(c);
+  const gate = await workspaceSettingsManagerGate(c);
   if (!gate.ok) return gate.response;
   const { db, user, scope } = gate.member;
   let value: unknown;
@@ -2391,6 +2397,51 @@ const workspaceCheckMinScoreWriteRoute = async (c: DashboardContext) => {
       min: CHECK_MIN_SCORE_MIN,
       max: CHECK_MIN_SCORE_MAX,
     });
+  }
+};
+
+const workspaceReviewInputMaxBytesInvalid = (c: DashboardContext) =>
+  keyed400(c, SETTINGS_400_KEYS.reviewInputMaxBytesInvalid, {
+    min: WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
+    max: WORKFLOW_INPUT_MAX_BYTES,
+  });
+
+const workspaceReviewInputMaxBytesReadRoute = async (c: DashboardContext) => {
+  const gate = await workspaceSettingsManagerGate(c);
+  if (!gate.ok) return gate.response;
+  const read = await getWorkspaceAdoptionInputMaxBytes(gate.member.db, gate.member.scope.workspaceId);
+  return c.json({
+    max_bytes: read.maxBytes,
+    min: read.min,
+    max: read.max,
+    degraded: read.degraded,
+  });
+};
+
+const workspaceReviewInputMaxBytesWriteRoute = async (c: DashboardContext) => {
+  const gate = await workspaceSettingsManagerGate(c);
+  if (!gate.ok) return gate.response;
+  const { db, user, scope } = gate.member;
+  let value: unknown;
+  try {
+    const body = (await c.req.json()) as { max_bytes?: unknown };
+    value = body.max_bytes;
+  } catch {
+  }
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < WORKSPACE_ADOPTION_INPUT_MIN_BYTES ||
+    value > WORKFLOW_INPUT_MAX_BYTES
+  ) {
+    return workspaceReviewInputMaxBytesInvalid(c);
+  }
+  try {
+    return c.json({ max_bytes: await setWorkspaceAdoptionInputMaxBytes(db, scope.workspaceId, value, user.github_login) });
+  } catch (err) {
+    if (!(err instanceof RuntimeConfigError)) throw err;
+    if (err.reason === "unknown_workspace") return await tenantNotFound(c);
+    return workspaceReviewInputMaxBytesInvalid(c);
   }
 };
 
@@ -3705,6 +3756,7 @@ const SETTINGS_400_KEYS = {
   unknownOperation: "settings.error.unknownOperation",
   githubMetadataRefreshFailed: "settings.error.githubMetadataRefreshFailed",
   concurrencyInvalid: "settings.error.concurrencyInvalid",
+  reviewInputMaxBytesInvalid: "settings.error.reviewInputMaxBytesInvalid",
   usageProbeOffVendorHost: "settings.error.usageProbeOffVendorHost",
   usageProbeUnreadableEndpoint: "settings.error.usageProbeUnreadableEndpoint",
 } as const satisfies Record<string, DictionaryKey>;
@@ -9169,6 +9221,14 @@ dashboardApp.get(
 dashboardApp.put(
   "/:workspaceRef/api/settings/check-min-score",
   workspaceOnly(workspaceCheckMinScoreWriteRoute),
+);
+dashboardApp.get(
+  "/:workspaceRef/api/settings/review-input-max-bytes",
+  workspaceOnly(workspaceReviewInputMaxBytesReadRoute),
+);
+dashboardApp.put(
+  "/:workspaceRef/api/settings/review-input-max-bytes",
+  workspaceOnly(workspaceReviewInputMaxBytesWriteRoute),
 );
 
 const DELETED_BOT_CONFIG_PATH =

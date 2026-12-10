@@ -51,6 +51,9 @@ function stubPageFetch(): typeof fetch {
     if (url.endsWith("/api/settings/check-min-score")) {
       return json({ min_score: 60, min: 3, max: 100, degraded: false });
     }
+    if (url.endsWith("/api/settings/review-input-max-bytes")) {
+      return json({ max_bytes: 917504, min: 1, max: 917504, degraded: false });
+    }
     return json({ grants: [] });
   }) as unknown as typeof fetch;
   return realFetch;
@@ -170,6 +173,7 @@ describe("workspace settings tabs", () => {
       const tabs = () => [...container.querySelectorAll('[role="tab"]')];
       await click(win, tabs()[1]);
       expect(calls).toContain("/dashboard/ws_acme/api/settings/concurrency");
+      expect(calls).toContain("/dashboard/ws_acme/api/settings/review-input-max-bytes");
       expect(calls).toContain("/dashboard/ws_acme/api/settings/check-min-score");
       const configurationReads = calls.length;
 
@@ -288,6 +292,165 @@ describe("workspace settings tabs", () => {
         globalThis.fetch = realFetch;
         cleanup();
       }
+    }
+  });
+
+  test("saving a valid byte bound updates the card without reload; an above-cap refusal keeps the stored value", async () => {
+    const page = await mountPage("en");
+    await click(page.win, pageTabs(page.container)[1]);
+    const input = page.container.querySelector("#workspace-review-input-max-bytes") as unknown as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.value).toBe("917504");
+    expect(page.container.textContent).toContain(t("en", "workspace.reviewInputMaxBytesRange", { min: 1, max: 917504 }));
+
+    const calls: Array<{ method: string; body: string }> = [];
+    let stored = 917504;
+    const jsonWithStatus = (status: number, body: unknown): Response =>
+      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (inputArg: unknown, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      if (method === "PUT") {
+        const body = String(init?.body ?? "");
+        calls.push({ method, body });
+        const parsed: unknown = JSON.parse(body);
+        if (typeof parsed !== "object" || parsed === null || !("max_bytes" in parsed) || typeof parsed.max_bytes !== "number") {
+          throw new Error(`unexpected PUT body: ${body}`);
+        }
+        const next = parsed.max_bytes;
+        if (next > 917504) {
+          return jsonWithStatus(400, {
+            key: "settings.error.reviewInputMaxBytesInvalid",
+            params: { min: 1, max: 917504 },
+            message: "server message never rendered",
+          });
+        }
+        stored = next;
+        return jsonWithStatus(200, { max_bytes: stored });
+      }
+      if (String(inputArg).endsWith("/api/settings/review-input-max-bytes")) {
+        return jsonWithStatus(200, { max_bytes: stored, min: 1, max: 917504, degraded: false });
+      }
+      if (String(inputArg).endsWith("/api/settings/concurrency")) {
+        return jsonWithStatus(200, { concurrency: 8, min: 1, max: 32, degraded: false });
+      }
+      if (String(inputArg).endsWith("/api/settings/check-min-score")) {
+        return jsonWithStatus(200, { min_score: 60, min: 3, max: 100, degraded: false });
+      }
+      return jsonWithStatus(200, { grants: [] });
+    }) as unknown as typeof fetch;
+
+    const setValue = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")?.set;
+    const submit = async (value: string) => {
+      await act(async () => {
+        setValue?.call(input, value);
+        input.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await act(async () => {
+        input.closest("form")?.dispatchEvent(new page.win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+      });
+    };
+
+    try {
+      await submit("262144");
+      expect(calls).toEqual([{ method: "PUT", body: JSON.stringify({ max_bytes: 262144 }) }]);
+      expect(stored).toBe(262144);
+      expect(input.value).toBe("262144");
+      expect(page.container.textContent).toContain(t("en", "workspace.reviewInputMaxBytesSaved"));
+
+      await submit("917505");
+      expect(stored).toBe(262144);
+      expect(page.container.textContent).toContain(
+        t("en", "settings.error.reviewInputMaxBytesInvalid", { min: 1, max: 917504 }),
+      );
+      expect(page.container.textContent).not.toContain("server message never rendered");
+
+      await submit("131072");
+      expect(stored).toBe(131072);
+      expect(input.value).toBe("131072");
+    } finally {
+      globalThis.fetch = realFetch;
+      await page.close();
+    }
+  });
+
+  test("a degraded byte-bound read warns and refuses to save the fallback until retried", async () => {
+    const { win, cleanup } = installDom(`http://localhost${PATH}`);
+    const realFetch = globalThis.fetch;
+    let degraded = true;
+    const puts: string[] = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if ((init?.method ?? "GET") === "PUT") {
+        puts.push(String(init?.body));
+        return json({ max_bytes: 65536 });
+      }
+      if (String(input).endsWith("/api/settings/review-input-max-bytes")) {
+        return json({ max_bytes: 917504, min: 1, max: 917504, degraded });
+      }
+      if (String(input).endsWith("/api/settings/concurrency")) {
+        return json({ concurrency: 8, min: 1, max: 32, degraded: false });
+      }
+      if (String(input).endsWith("/api/settings/check-min-score")) {
+        return json({ min_score: 60, min: 3, max: 100, degraded: false });
+      }
+      return json({ grants: [] });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await act(async () => {});
+      await click(win, pageTabs(container)[1]);
+      const input = container.querySelector("#workspace-review-input-max-bytes") as unknown as HTMLInputElement;
+      expect(input.value).toBe("");
+      expect(container.textContent).toContain(
+        t("en", "workspace.reviewInputMaxBytesUnreadable", { min: 1, max: 917504 }),
+      );
+      await act(async () => {
+        input.closest("form")?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      expect(puts).toEqual([]);
+
+      degraded = false;
+      const form = input.closest("form");
+      const retry = [...(form?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === t("en", "common.retry"),
+      ) as unknown as DomElement | undefined;
+      await click(win, retry);
+      expect(input.value).toBe("917504");
+      expect(container.textContent).not.toContain(
+        t("en", "workspace.reviewInputMaxBytesUnreadable", { min: 1, max: 917504 }),
+      );
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("a plain member sees no review-input-bound control", async () => {
+    const { win, cleanup } = installDom(`http://localhost${PATH}`);
+    const realFetch = stubPageFetch();
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(WorkspaceSettingsPage, {
+            boot: { ...boot, memberships: [{ ...boot.memberships![0]!, role: "member" }] },
+          }),
+        ),
+      );
+      await click(win, pageTabs(container)[1]);
+      expect(container.textContent).toContain(t("en", "workspace.settingsOwnerOnly"));
+      expect(container.querySelector("#workspace-review-input-max-bytes")).toBeNull();
+      expect(container.textContent).not.toContain(t("en", "workspace.reviewInputMaxBytesHeading"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
     }
   });
 });

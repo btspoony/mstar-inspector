@@ -3137,6 +3137,29 @@ export function parseStoredCheckMinScore(body: string): number | null {
     return null;
   }
 }
+/** The workspace's adoption-input byte bound and its allowed range. */
+export type ReviewInputMaxBytesSettings = {
+  maxBytes: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
+export function parseReviewInputMaxBytesSettings(data: unknown): ReviewInputMaxBytesSettings | null {
+  if (!isRecord(data)) return null;
+  const { max_bytes, min, max, degraded } = data;
+  if (typeof max_bytes !== "number" || typeof min !== "number" || typeof max !== "number") return null;
+  if (typeof degraded !== "boolean") return null;
+  return { maxBytes: max_bytes, min, max, degraded };
+}
+/** A write's answer: the stored byte bound, or null on a body that is not JSON. */
+export function parseStoredReviewInputMaxBytes(body: string): number | null {
+  try {
+    const data: unknown = JSON.parse(body);
+    return isRecord(data) && typeof data.max_bytes === "number" ? data.max_bytes : null;
+  } catch {
+    return null;
+  }
+}
 /**
  * The card's credit block, all integer RP: the month's spend, the ceiling the
  * judging profile sets for this workspace's plan, the source split and the
