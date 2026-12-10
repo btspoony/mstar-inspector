@@ -9,12 +9,18 @@ import {
   ROUND_BUDGET_MS,
   postRunnerReserveMs,
   reviewGuardTtlSeconds,
+  WORKFLOW_INPUT_MAX_BYTES,
+  WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
+  getWorkspaceAdoptionInputMaxBytes,
+  setWorkspaceAdoptionInputMaxBytes,
 } from "../../src/review-budget";
 import {
   CHECK_TERMINALIZE_MAX,
   CHECK_TERMINALIZE_MIN,
   REVIEW_ATTEMPT_CAP_DEFAULT_MS,
 } from "../../src/dashboard/runtime-config-store";
+import type { DashboardD1, DashboardD1Statement } from "../../src/dashboard/users";
+import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../../packages/shared/src/runtime";
 
 const LEVELS: readonly ReviewLevel[] = ["quick", "default", "deep"];
@@ -462,5 +468,183 @@ describe("numstat size parse: complete vs truncated vs unknown", () => {
     if (request.kind !== "requested") return;
     expect(request.requestedBudgetMs).toBe(RUNNER_MAX_BUDGET_MS.default);
     expect(request.workUnits).toBeNull();
+  });
+});
+
+describe("workspace adoption-input bound", () => {
+  const WS = "ws_1";
+  const ACTOR = "operator";
+  const ACTION = "workspace.adoption_input_max_bytes.set";
+  const CEILING = {
+    maxBytes: WORKFLOW_INPUT_MAX_BYTES,
+    min: WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
+    max: WORKFLOW_INPUT_MAX_BYTES,
+  };
+
+  function fixture(): TestD1 {
+    const db = createMigratedTestD1();
+    db.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_at) VALUES (?1, ?1, 'ws one', '2026-11-03T00:00:00.000Z')`,
+      )
+      .run(WS);
+    return db;
+  }
+
+  function stored(db: TestD1): number | null {
+    const row = db.raw
+      .prepare("SELECT adoption_input_max_bytes AS value FROM workspaces WHERE id = ?")
+      .get(WS) as { value: number | null } | null;
+    return row?.value ?? null;
+  }
+
+  function audits(db: TestD1): Array<{ action: string; target_id: string }> {
+    return db.raw
+      .prepare("SELECT action, target_id FROM platform_audit_events ORDER BY rowid")
+      .all() as Array<{ action: string; target_id: string }>;
+  }
+
+  function auditDetails(db: TestD1): Array<{ before: unknown; after: unknown }> {
+    return db.raw
+      .prepare(
+        `SELECT json_extract(detail_json, '$.before') AS before,
+                json_extract(detail_json, '$.after') AS after
+           FROM platform_audit_events WHERE action = ? ORDER BY rowid`,
+      )
+      .all(ACTION) as Array<{ before: unknown; after: unknown }>;
+  }
+
+  const failingDb: DashboardD1 = {
+    prepare() {
+      throw new Error("D1 unavailable");
+    },
+    batch() {
+      throw new Error("D1 unavailable");
+    },
+  };
+
+  /** A read that answered a row without the selected column. */
+  const rowWithoutColumn = (): DashboardD1 => ({
+    prepare() {
+      const statement: DashboardD1Statement = {
+        bind: () => statement,
+        first: async () => ({}) as never,
+        all: async () => ({ results: [] }),
+        run: async () => ({ results: [], meta: { changes: 0, last_row_id: 0 } }),
+      };
+      return statement;
+    },
+    batch: async () => [],
+  });
+
+  test("the absent choice resolves the platform ceiling without a degraded flag", async () => {
+    const read = await getWorkspaceAdoptionInputMaxBytes(fixture(), WS);
+    expect(read).toEqual({ ...CEILING, degraded: false });
+    expect(Object.hasOwn(read, "reason")).toBe(false);
+  });
+
+  test("a missing or retired workspace answers the ceiling, flagged malformed", async () => {
+    const db = fixture();
+    expect(await getWorkspaceAdoptionInputMaxBytes(db, "ws_missing")).toEqual({
+      ...CEILING,
+      degraded: true,
+      reason: "malformed",
+    });
+    db.raw.prepare("UPDATE workspaces SET deleted_at = ? WHERE id = ?").run("2026-02-01T00:00:00.000Z", WS);
+    expect(await getWorkspaceAdoptionInputMaxBytes(db, WS)).toEqual({
+      ...CEILING,
+      degraded: true,
+      reason: "malformed",
+    });
+  });
+
+  test("an accepted write is the effective bound, at both boundaries", async () => {
+    const db = fixture();
+    for (const accepted of [WORKSPACE_ADOPTION_INPUT_MIN_BYTES, WORKFLOW_INPUT_MAX_BYTES]) {
+      expect(await setWorkspaceAdoptionInputMaxBytes(db, WS, accepted, ACTOR)).toBe(accepted);
+      expect(await getWorkspaceAdoptionInputMaxBytes(db, WS)).toEqual({ ...CEILING, maxBytes: accepted, degraded: false });
+      expect(stored(db)).toBe(accepted);
+    }
+  });
+
+  test("a corrupt stored value degrades to the ceiling instead of inventing a bound", async () => {
+    const db = fixture();
+    db.raw.run("PRAGMA ignore_check_constraints = ON");
+    try {
+      for (const bad of ["maybe", 0, WORKFLOW_INPUT_MAX_BYTES + 1, 1.5]) {
+        db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = ? WHERE id = ?").run(bad, WS);
+        expect(await getWorkspaceAdoptionInputMaxBytes(db, WS)).toEqual({
+          ...CEILING,
+          degraded: true,
+          reason: "untrusted",
+        });
+      }
+    } finally {
+      db.raw.run("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+
+  test("a read failure and a row without the column both answer the ceiling, flagged", async () => {
+    expect(await getWorkspaceAdoptionInputMaxBytes(failingDb, WS)).toEqual({
+      ...CEILING,
+      degraded: true,
+      reason: "read-failed",
+    });
+    expect(await getWorkspaceAdoptionInputMaxBytes(rowWithoutColumn(), WS)).toEqual({
+      ...CEILING,
+      degraded: true,
+      reason: "malformed",
+    });
+  });
+
+  test("below minimum, above ceiling, fractional, non-number and NaN refuse with zero writes", async () => {
+    const db = fixture();
+    for (const bad of [
+      0,
+      -1,
+      WORKFLOW_INPUT_MAX_BYTES + 1,
+      60.5,
+      "8" as unknown as number,
+      Number.NaN,
+    ]) {
+      await expect(setWorkspaceAdoptionInputMaxBytes(db, WS, bad, ACTOR)).rejects.toMatchObject({
+        reason: "invalid_value",
+      });
+    }
+    expect(stored(db)).toBeNull();
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("an unknown workspace refuses and appends no audit row", async () => {
+    const db = fixture();
+    await expect(setWorkspaceAdoptionInputMaxBytes(db, "ws_missing", 1024, ACTOR)).rejects.toMatchObject({
+      reason: "unknown_workspace",
+    });
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("the value update and its audit row land in one batch", async () => {
+    const db = fixture();
+    const batches: number[] = [];
+    const recording: DashboardD1 = {
+      prepare: (sql) => db.prepare(sql),
+      batch: async (statements) => {
+        batches.push(statements.length);
+        return db.batch(statements);
+      },
+    };
+    expect(await setWorkspaceAdoptionInputMaxBytes(recording, WS, 4096, ACTOR)).toBe(4096);
+    expect(await setWorkspaceAdoptionInputMaxBytes(db, WS, 1024, ACTOR)).toBe(1024);
+
+    expect(batches).toEqual([2]);
+    expect(stored(db)).toBe(1024);
+    expect(audits(db)).toEqual([
+      { action: ACTION, target_id: WS },
+      { action: ACTION, target_id: WS },
+    ]);
+    expect(auditDetails(db)).toEqual([
+      { before: null, after: 4096 },
+      { before: 4096, after: 1024 },
+    ]);
   });
 });
