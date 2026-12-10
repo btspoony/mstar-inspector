@@ -196,7 +196,7 @@ The delivery index above is the full one: `0141` replaces the partial index `014
 | `MAX_EXEC_ENV_VALUE_BYTES` | 8 192 | one exec environment value; also the clamp on the secret overlap an observation probe reads beside its 4 KiB tail |
 | `RECOVERY_POLL_MS` | 500 | delay between probes in the lost-reply observation lane; the frozen attempt deadline still ends it |
 | `PROBE_KILL_GRACE_MS` | 1 000 | how long a probe-only exec may outlive the deadline while its wrapper reaps it; drain and cleanup only, never new budget |
-| `ATTEMPT_MAX_EVENTS` | 512 | total rows per attempt, markers and chunks included. Four slots are reserved for the cut markers, so ordinary events stop at 508 |
+| `ATTEMPT_MAX_EVENTS` | 512 | total rows per attempt, markers and chunks included. Four slots are reserved for the cut markers, so ordinary events stop at 508. The ONE required classified fact (`adoption_input_overflow`) is exempt from the ordinary budget and is always returned by the bounded readers: when the cap is full it displaces the OLDEST ordinary rows, never the required fact |
 | `ATTEMPT_MAX_CHUNKS` | 8 | `sandbox_output` events per attempt |
 | `NOTICE_MAX_ENTRIES` | 32 | stream notices kept in one exec's evidence |
 | `FACT_MAX_ENTRIES` | 64 | runner facts kept in one exec's evidence |
