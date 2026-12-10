@@ -539,15 +539,6 @@ export function inputRefusalStatement(
     .bind(JSON.stringify(input.refusal), input.nowMs, input.attemptId);
 }
 
-/** Record the refusal ONCE, on the attempt's own handoff row. */
-export async function recordInputRefusal(
-  db: D1Like,
-  input: { attemptId: string; refusal: KnownInputRefusal; nowMs: number },
-): Promise<boolean> {
-  const written = await inputRefusalStatement(db, input).run();
-  return written.meta.changes === 1;
-}
-
 /** The refusal a stored leaf names, or null when the leaf is not one. */
 function toKnownInputRefusal(raw: unknown): KnownInputRefusal | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
