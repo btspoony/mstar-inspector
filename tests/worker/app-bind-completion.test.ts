@@ -650,3 +650,24 @@ describe("F2-8 — an installation-only manager reads the blocked zero-target fa
     expect(parseSettings({ ...body, targets_many: undefined })).toBeNull();
   });
 });
+
+describe("C2 — an owned secret-less App keeps the recovery", () => {
+  test("the owner completes the installation-wide bind through the POST route", async () => {
+    const db = await orphanWorld();
+    stubGithub();
+    // The App belongs to the caller's workspace and has no OAuth credentials:
+    // its GitHub setup URL may be unavailable for an existing installation, so
+    // the installation-wide bind is its recovery.
+    db.raw.prepare("UPDATE app_workspaces SET workspace_id = ? WHERE app_id = ?").run(CALLER_WS, APP_ROW);
+    db.raw
+      .prepare("UPDATE review_bots SET workspace_id = ?, scope = 'owned' WHERE id = ?")
+      .run(CALLER_WS, APP_ROW);
+    db.raw.prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = ?").run(APP_ROW);
+
+    const { started, callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+
+    expect(started.status).toBe(200);
+    expect(callback.status).toBe(302);
+    expect(boundTo(db)).toBe(CALLER_WS);
+  });
+});

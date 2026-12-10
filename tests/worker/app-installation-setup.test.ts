@@ -143,20 +143,28 @@ describe("GET App installation setup", () => {
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   });
 
-  test("the legacy bind recovery is offered only for a shared consumer App, never an owned one", async () => {
+  test("the legacy bind recovery is offered for every secret-less App the route admits", async () => {
     const { db, env } = await world();
-    // Both secret-less; only the SHARED App can use the retained bind endpoint
-    // (`APP_BINDABLE_SQL` excludes owned Apps).
+    // The owner keeps the installation-wide bind for its own secret-less App
+    // (its setup URL may be unavailable); a consumer keeps it for a shared one.
     app(db, "owned-legacy", 9201, "default");
     app(db, "shared-legacy", 9202, "foreign", true);
 
     const owned = await setupPayload(env, 9201);
-    expect(owned.legacy_bind_available).toBe(false);
+    expect(owned.legacy_bind_available).toBe(true);
     expect(owned.connect_available).toBe(false);
-    // The owned App still attaches through its setup URL; no always-failing action.
     const shared = await setupPayload(env, 9202);
     expect(shared.legacy_bind_available).toBe(true);
     expect(shared.connect_available).toBe(false);
+
+    // A credentialed App never offers the installation-wide bind: it attaches
+    // through the App-user handoff.
+    db.raw
+      .prepare("UPDATE github_apps SET client_id = 'cid', client_secret_enc = 'enc' WHERE github_app_id = 9202")
+      .run();
+    const credentialed = await setupPayload(env, 9202);
+    expect(credentialed.legacy_bind_available).toBe(false);
+    expect(credentialed.connect_available).toBe(true);
   });
 
   test("a zero-padded id parses to the same App id and cannot escape its scope", async () => {

@@ -1603,18 +1603,67 @@ describe("F4 — App detail offers no pending bind", () => {
     expect(owner.installations.some((row) => row.installation_id === 7002)).toBe(true);
   });
 
-  test("the bind route refuses an owned App outright", async () => {
+  test("an owned secret-less App starts the bind; only the owner's managers and its own workspace may", async () => {
     const db = await seededWorld();
-    const cookie = `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;
-    const res = await postForm(
+    const appRow = db.raw
+      .query("SELECT id FROM github_apps WHERE github_app_id = ?")
+      .get(MALLORY_APP_ID) as { id: string };
+    // A live installation owned by nobody yet: the recoverable state.
+    db.raw
+      .prepare(
+        "INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at) VALUES ('inst-bind', ?, 4201, 'acme', '2026-01-01T00:00:00.000Z')",
+      )
+      .run(appRow.id);
+
+    const owner = await postForm(
       `/dashboard/default/api/apps/${MALLORY_APP_ID}/bind-installation`,
-      cookie,
+      `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
       makeEnv(db),
       { installationId: "4201" },
     );
-    // One opaque answer for every non-bindable App: an owned App must not be
-    // distinguishable from a missing one (`bot is not shared` said which it was).
-    expect(res.status).toBe(404);
-    expect(await res.json()).toEqual({ error: "unknown app" });
+    expect(owner.status).toBe(200);
+    const body = (await owner.json()) as { authorize_url: string };
+    expect(new URL(body.authorize_url).origin).toBe("https://github.com");
+
+    // A workspace member is not a manager.
+    const member = await postForm(
+      `/dashboard/default/api/apps/${MALLORY_APP_ID}/bind-installation`,
+      `${SESSION_COOKIE}=${await sessionCookie("hubot")}`,
+      makeEnv(db),
+      { installationId: "4201" },
+    );
+    expect(member.status).toBe(403);
+
+    // A foreign workspace's manager cannot reach a private owned App.
+    db.raw.run(
+      `INSERT INTO workspaces (id, slug, name, created_at) VALUES ('ws-foreign', 'ws-foreign', 'Foreign', '2026-01-01T00:00:00.000Z')`,
+    );
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+         SELECT 'ws-foreign', id, 'owner', '2026-01-01T00:00:00.000Z' FROM users WHERE github_login = 'hubot'`,
+      )
+      .run();
+    const foreign = await postForm(
+      `/dashboard/ws-foreign/api/apps/${MALLORY_APP_ID}/bind-installation`,
+      `${SESSION_COOKIE}=${await sessionCookie("hubot")}`,
+      makeEnv(db),
+      { installationId: "4201" },
+    );
+    expect(foreign.status).toBe(404);
+    expect(await foreign.json()).toEqual({ error: "unknown app" });
+
+    // A credentialed App still routes through setup, never the bind.
+    db.raw
+      .prepare("UPDATE github_apps SET client_id = 'cid', client_secret_enc = 'enc' WHERE id = ?")
+      .run(appRow.id);
+    const credentialed = await postForm(
+      `/dashboard/default/api/apps/${MALLORY_APP_ID}/bind-installation`,
+      `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
+      makeEnv(db),
+      { installationId: "4201" },
+    );
+    expect(credentialed.status).toBe(409);
+    expect(((await credentialed.json()) as { error: string }).error).toBe("setup_attaches_only");
   });
 });

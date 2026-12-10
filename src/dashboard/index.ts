@@ -2637,12 +2637,13 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
     const credentialApp = scoped ?? (await store.getBindableAppByGithubId(githubId));
     const connectAvailable =
       credentialApp !== null && credentialApp.client_secret_enc !== null && credentialApp.client_id !== null;
-    // The secret-less recovery is the SHARED consumer's path: an owned
-    // secret-less App attaches through its own setup URL, and the retained
-    // bind endpoint only resolves shared Apps (`APP_BINDABLE_SQL`), so offering
-    // it for an owned App would be an action that always fails.
+    // A secret-less App keeps the installation-wide bind: the owner through
+    // its owned row, a consumer through the SHARED binding. A private App this
+    // workspace merely relates to gets neither entry (the route would 404).
     const legacyBindAvailable =
-      credentialApp !== null && credentialApp.client_secret_enc === null && identity.owned === false;
+      credentialApp !== null &&
+      credentialApp.client_secret_enc === null &&
+      (identity.owned === true || credentialApp.scope === "shared");
     const choices = await store.listUsableBots(member.scope.workspaceId);
     const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
       [...new Set([...appFacts.botIds, ...choices.map((bot) => bot.id)])]);
@@ -7014,7 +7015,17 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   }
   const githubAppId = parseGithubAppId(c.req.param("appId") ?? "");
   if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
-  const app = githubAppId === null ? null : await apps.getBindableAppByGithubId(githubAppId);
+  // The App's OWNER keeps this installation-wide bind for its secret-less
+  // Apps: its GitHub setup URL may be unavailable for an installation that
+  // already exists. A CONSUMER reaches the same surface only for a SHARED App
+  // (`APP_BINDABLE_SQL`); a merely related private App stays invisible here.
+  const scoped = githubAppId === null ? null : await apps.getScopedAppByGithubId(githubAppId, member.scope.workspaceId);
+  const app =
+    scoped !== null && scoped.workspace_id === member.scope.workspaceId
+      ? scoped
+      : githubAppId === null
+        ? null
+        : await apps.getBindableAppByGithubId(githubAppId);
   if (app === null) return c.json({ error: "unknown app" }, 404);
   // An App with complete App-user credentials attaches through the setup URL
   // (or the connect start), never through the installation-wide bind: that
