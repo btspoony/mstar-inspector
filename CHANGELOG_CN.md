@@ -6,6 +6,26 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-10
+
+### Added
+
+- **业务侧账单与 Credits。** SaaS 工作区现在拥有唯一的商业事实来源：不可变目录快照、规范订阅事件收件箱、包含的 Credit 授予、只追加且按先到期先消耗的 Credit 账本、审查启动前授权，以及退款、宽限与到期处理。Credits 是租户唯一可见的计价单位，RP 仅作内部使用；支付集成仍部署在私有侧，自托管运行不依赖网关或 Credit。
+- **租户与运营方账单界面。** SaaS 的工作区设置配额页展示 Credits、授信批次、账本条目和订阅操作，自托管下不渲染。运营方可发布带版本的 BYOK 基点费率、设置逾期宽限时长并发放有审计记录的 Credits 授予；费率校验限定 `0..0.15`，宽限时长限定 `1..720` 小时。
+- **Cloudflare 原生审查日志访问。** Worker 诊断改为输出结构化对象，每个通过校验的尝试事件都会以精简且已脱敏的元数据镜像到 Workers Logs，结构化 runner stderr 通过现有脱敏转发路径携带 `attempt_id`。运维 runbook 覆盖 Workflows、D1 Console、Queues、Containers、Issues 和 Monitors。D1 仍是规范性的 30 天可清理事件账本；Workers 与 Containers 日志仍是补充性的 7 天投影。
+
+### Fixed
+
+- **新周期在同一批次内保留未恢复的欠费状态。** 当现有订阅处于 `active`、`subscriptionRef` 相同、且为带已固定宽限期的 `past_due` 时，`subscription.started`/`subscription.renewed` 会把相同的状态与精确期限带入新周期行——到货即时处理与延迟激活一致——因此已付款周期不会在付款问题未解决时重新开放准入。包含额度仍然发放；保留的期限一过，预留继续被拒绝；只有同引用的 `subscription.recovered` 会清除欠费。不同引用、非活动行、`current` 行或缺少宽限期的 `past_due` 仍从 `current` 开始。原先从 inbox 反推该状态的查询已移除，现有行即为唯一依据。
+- **尚未开始的周期被全额退款时会记录，而不再丢失。** 当 `subscription.refunded` 全额退款与同一 workspace、同一订阅引用、同一周期开始的未决延迟记录匹配时，Inspector 在新的 append-only `billing_period_refunds` 表中记录该事实，并在同一 inbox 批次内把所有匹配的未决延迟记录标记为 `superseded`，返回 `applied`。当前周期、其累计退款金额与现有额度批次均不受影响，因为它们属于另一笔销售。该批次同时证明延迟记录仍处于未决状态：若激活先赢得竞态，批次整体回滚，重试走既有的活动周期退款路径。延迟激活与同周期的 `started`/`renewed` 重新通告都不再为已全额退款的周期创建额度。完全相同的事件重放返回 `duplicate`；更低累计金额的重放返回 `ignored_stale` 且不产生第二条记录。没有匹配未决延迟记录的全额退款保持现有活动周期行为；未来周期的部分退款不在本次范围内（由 gateway 隔离）。
+
+### Changed
+
+- **规范账单事件升级为 version 2，每个来源各自维护有序序列。** 网关、运营方与系统不再争用同一个序号：`sequence` 在 `(workspaceId, source)` 内唯一且按分配顺序单调递增，Inspector 在应用批次内从按来源计数的计数器分配 operator 与 system 流，网关目录 feed 声明 `version: 2` 与 `sequenceVersion: 2`，适配方可在接受快照前拒绝不兼容的部署。已存储的 version-1 行永不重新编号：完全相同的重放以其原有 `sequence` 返回 `duplicate`，而新出现的 version-1 投递以 `version` 码被拒绝且不写入任何行。重复回执现在携带已存储的 `sequence`。
+- **Harness 升至 5.5.0**：根目录 engine、runner 精确 pin、sandbox CLI、`HARNESS_VERSION` 与镜像 clone 均从 5.4.1 升到 5.5.0，`harnessRef` 使用已解引用的 `v5.5.0` 提交 `c8653c125fed7f3fe01f29d0eb82b416ef095fb5`。5.5.0 将 `@mstar-harness/engine` 改为仅子路径导出并移除根 barrel，因此 inspector 的导入改到对应子路径：评审词汇到 `@mstar-harness/engine/review-qc`，artifact-store 辅助到 `@mstar-harness/engine/workflow`，`resolveHarnessDir` 到 `@mstar-harness/engine/kernel`。omp SDK pin 保持 19.4.8 不变。相关 lock 重新解析；因 runner / CLI 清单与 lock 是镜像输入，同步刷新了 `# image-inputs:` 指纹。
+- **omp SDK 升至 19.4.10**：根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 从 19.4.9 升到 19.4.10，相关 lock 重新解析，整组 `@oh-my-pi/*` 保持单一的 19.4.10 副本。Harness 仍为 5.5.0。19.4.10 的 coding-agent 破坏性变更涉及 Bash `async`、`bash.reapBackground` 以及按会话作用域的 extension widget，本仓库未使用这些设置。从已安装的 `@oh-my-pi/pi-catalog` 19.4.10 按既有 models.dev 2026-12-09 输入重新提取了 vendored provider-catalog 快照；源版本、提取日期和部分模型词汇有更新，包括新增的 `google-ai-ultra` 与 Nano Banana 3。因 runner 清单与 lock 是镜像输入，`# image-inputs:` 指纹刷新为 `0241ab9638400ff65d906d1323197601`。
+- **omp SDK 升至 19.4.7**：根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 从 19.4.6 升到 19.4.7，相关 lock 重新解析，整组 `@oh-my-pi/*` 保持单一的 19.4.7 副本。Harness 仍为 5.4.1。19.4.7 相对 19.4.6 没有新的破坏性变更（可选 extension/API 增量、Exa 搜索默认值调整，以及若干 TUI / session / worktree / 内存修复），因此没有运行时契约改动。从已安装的 `@oh-my-pi/pi-catalog` 19.4.7 按既有 models.dev 2026-12-06 输入重新提取了 vendored provider-catalog 快照；仅记录的源版本与提取日期更新，包内词汇没有变化。因 runner 清单、lock 与 catalog 快照头都是镜像输入，同步刷新了 `# image-inputs:` 指纹。
+
 ## [1.4.0] - 2026-12-06
 
 ### Added
