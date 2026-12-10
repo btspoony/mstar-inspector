@@ -2677,9 +2677,6 @@ export async function closeCommentClaim(db: D1Like, payload: ReviewJobPayload): 
     .run();
 }
 
-/** The adoption input a handoff row keeps, if any. */
-export type StoredWorkflowInput = { json: string; attemptId: string; deliveryKey: string };
-
 /**
  * Persist the immutable adoption input for one attempt, ONCE. A replay that
  * presents the same bytes is idempotent; a DIFFERENT value for an attempt that
