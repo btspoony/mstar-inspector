@@ -811,10 +811,11 @@ const REQUIRED_EVENT_SQL = `(event = 'workflow_review_classified'
     AND json_extract(data_json, '$.class') = 'adoption_input_overflow')`;
 
 /**
- * At most `ATTEMPT_MAX_EVENTS` rows for one owner: EVERY required event, then
- * the NEWEST ordinary rows filling the remaining slots, returned in time order.
- * When the cap is short it is the oldest ordinary rows that give way — a late
- * required fact is never the one dropped, and the total bound is unchanged.
+ * At most `ATTEMPT_MAX_EVENTS` rows for one owner. With no required event the
+ * read is the ORIGINAL oldest-first cap, unchanged. When a required event
+ * exists, EVERY required event is reserved a slot and the remaining slots take
+ * the NEWEST ordinary rows — so a late required fact is never the one dropped —
+ * and the answer is still returned in time order under the same total bound.
  */
 async function readBoundedEvents(
   db: D1Like,
@@ -829,6 +830,20 @@ async function readBoundedEvents(
     )
     .bind(...binds)
     .all<EventRow>();
+  if (required.results.length === 0) {
+    // No required fact to protect: the reader keeps its original shape exactly —
+    // the OLDEST rows up to the cap, in time order.
+    const rows = await db
+      .prepare(
+        `SELECT ${EVENT_COLUMNS} FROM review_attempt_events
+          WHERE ${where}
+          ORDER BY ts_ms, id
+          LIMIT ?`,
+      )
+      .bind(...binds, ATTEMPT_MAX_EVENTS)
+      .all<EventRow>();
+    return rows.results.map(toEnvelope);
+  }
   const remaining = ATTEMPT_MAX_EVENTS - required.results.length;
   const ordinary =
     remaining <= 0
