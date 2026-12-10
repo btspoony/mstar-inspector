@@ -49,6 +49,9 @@ type HandoffRow = {
   payload_head_sha: string | null;
   state: string;
   created_ms: number;
+  owner: string;
+  repo: string;
+  pr_number: number;
 };
 
 export type Facts = {
@@ -184,11 +187,19 @@ function compareRuns(a: CheckRun, b: CheckRun): number {
   return b.id - a.id;
 }
 
-function handoffPath(facts: Facts, head: string, counts: Partial<Decision>, window: Window): Decision {
+function handoffPath(
+  facts: Facts,
+  scope: PrScope,
+  head: string,
+  counts: Partial<Decision>,
+  window: Window,
+): Decision {
   const all = facts.handoffs ?? [];
+  const inScope = (row: HandoffRow): boolean =>
+    row.owner === scope.owner && row.repo === scope.repo && row.pr_number === scope.number;
   const inWindow = (row: HandoffRow): boolean => row.created_ms >= window.start && row.created_ms < window.end;
-  const matched = all.filter((h) => h.payload_head_sha === head && inWindow(h));
-  const unattributable = all.filter((h) => h.payload_head_sha === null && inWindow(h)).length;
+  const matched = all.filter((h) => inScope(h) && h.payload_head_sha === head && inWindow(h));
+  const unattributable = all.filter((h) => inScope(h) && h.payload_head_sha === null && inWindow(h)).length;
   if (matched.length === 0) {
     return stop("G7", "no-admission-for-head", { ...counts, unattributable });
   }
@@ -264,7 +275,7 @@ export function decide(facts: Facts): Decision {
     // Only Check runs proven to belong to this PR and head may anchor the window.
     const resolved = incidentWindow([], facts.pr_updated_at, facts.now);
     if (resolved === null) return stop("G7", "no-incident-anchor", counts);
-    return handoffPath(facts, head, { ...counts, anchor: resolved.anchor }, resolved.window);
+    return handoffPath(facts, scope, head, { ...counts, anchor: resolved.anchor }, resolved.window);
   }
 
   const selected = candidates.map((candidate) => candidate.run).sort(compareRuns)[0];
@@ -290,7 +301,7 @@ export function decide(facts: Facts): Decision {
   if (launch === undefined) {
     const resolved = incidentWindow([selected], facts.pr_updated_at, facts.now);
     if (resolved === null) return stop("G7", "no-incident-anchor", counts);
-    return handoffPath(facts, head, { ...counts, anchor: resolved.anchor }, resolved.window);
+    return handoffPath(facts, scope, head, { ...counts, anchor: resolved.anchor }, resolved.window);
   }
 
   const attempt = launch.attempt_id;

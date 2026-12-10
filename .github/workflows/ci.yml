@@ -92,6 +92,13 @@ jobs:
       - name: ADR anchors
         run: bun scripts/check-adr-anchors.ts
 
+      # The investigate-live-review skill ships its own offline validator:
+      # documented command/SQL shapes plus a decision model over pressure
+      # fixtures. It runs here so the skill body and its fixtures cannot drift
+      # apart between reviews.
+      - name: Investigate-live-review skill
+        run: bun scripts/check-investigate-live-review-skill.ts
+
       # One entry point for the whole design-system chain: the stylesheet, the
       # fixture, DESIGN.md's frontmatter and the preview page are each compared
       # against the token source. `mstar design-md validate .` is local only —
