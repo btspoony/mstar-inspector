@@ -7329,7 +7329,13 @@ function recoveryDiscussion(discussion: Discussion): Discussion {
  * - the target rows keep the identity fingerprint fields, never the body;
  * - the discussions keep coverage/digest/thread snapshots only.
  */
-function recoveryPrepared(prepared: PreparedAttempt): PreparedAttempt {
+/**
+ * The COMPACT projection the collect/publish boundary works from: message bodies
+ * and report context are dropped there, and only there. The stored artifact keeps
+ * the full paid input, so a replay hands the paid step exactly what the first
+ * attempt prepared.
+ */
+export function recoveryPrepared(prepared: PreparedAttempt): PreparedAttempt {
   return {
     ...prepared,
     reconFacts: [],
@@ -7422,7 +7428,7 @@ export function inspectWorkflowInput(
   const snapshot: WorkflowInputSnapshot = {
     version: WORKFLOW_INPUT_VERSION,
     ref,
-    prepared: recoveryPrepared(prepared),
+    prepared,
   };
   let json: string;
   try {

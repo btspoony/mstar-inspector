@@ -10,6 +10,7 @@ import {
   cleanupAttempt,
   createDiagnosticQueue,
   decodeWorkflowInput,
+  recoveryPrepared,
   enqueueDiagnostic,
   payloadIdentityFields,
   settleAttemptFailureResult,
@@ -881,7 +882,10 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       if (journalPhase === "failed") {
         // A selected rejected journal is settlement-only BEFORE and AFTER the
         // deadline. Never recollect, stage a degraded body or claim a new Check.
-        const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
+        // The stored artifact is the FULL paid input; the collect/publish boundary
+        // works from its compact projection, exactly as before the artifact kept
+        // the full snapshot.
+        const conclusion = await adoptStoredResult(deps, ref, recoveryPrepared(snapshot.prepared), {
           adoptionToken: { owner: "adoption", untilMs: claimToken },
           finalizeOnly: true,
         });
