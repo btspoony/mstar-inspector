@@ -4,9 +4,9 @@ import { join } from "node:path";
 import {
   applyMigration,
   createTestD1,
+  execMigrationScript,
   migrationNumber,
   migrationsAfter,
-  splitSqlStatements,
   type TestD1,
 } from "./helpers";
 
@@ -29,11 +29,6 @@ function preMigrationDb(): TestD1 {
 function applyFile(db: TestD1): void {
   applyMigration(db.raw, [MIGRATION]);
 }
-
-/** The backfill statements alone, so a replay test re-runs what a repair re-runs. */
-const BACKFILLS = splitSqlStatements(SCRIPT).filter((statement) =>
-  statement.startsWith("INSERT INTO workspace_installations"),
-);
 
 const TS = "2026-01-01T00:00:00.000Z";
 
@@ -127,20 +122,26 @@ describe(`migrations/${MIGRATION}`, () => {
     ).toEqual(["workspace_id", "app_id"]);
   });
 
-  test("backfills every distinct claim triple whose installation is not known-removed", () => {
+  test("backfills every distinct claim triple of a live claimant whose installation is not known-removed", () => {
     const db = preMigrationDb();
     seedWorkspace(db, "ws-a");
     seedWorkspace(db, "ws-b");
+    seedWorkspace(db, "ws-retired", { retired: true });
     seedApp(db, "app-1", 501);
     // Two claims of one installation: one fact. A claim whose installation row
     // never landed (the OAuth race) still counts. A known-removed installation
-    // contributes nothing — its repository list is gone.
+    // contributes nothing — its repository list is gone — and a retired
+    // claimant contributes nothing either, with or without an installation row:
+    // the fact must not preserve a retired workspace's installer authority.
     seedInstallation(db, { id: "i-live", appId: "app-1", installationId: 11 });
     seedInstallation(db, { id: "i-gone", appId: "app-1", installationId: 12, removed: true });
+    seedInstallation(db, { id: "i-retired", appId: "app-1", installationId: 14 });
     seedClaim(db, { appId: "app-1", installationId: 11, repoId: 71, workspaceId: "ws-a" });
     seedClaim(db, { appId: "app-1", installationId: 11, repoId: 72, workspaceId: "ws-a" });
     seedClaim(db, { appId: "app-1", installationId: 12, repoId: 73, workspaceId: "ws-a" });
     seedClaim(db, { appId: "app-1", installationId: 13, repoId: 74, workspaceId: "ws-b" });
+    seedClaim(db, { appId: "app-1", installationId: 14, repoId: 75, workspaceId: "ws-retired" });
+    seedClaim(db, { appId: "app-1", installationId: 15, repoId: 76, workspaceId: "ws-retired" });
 
     applyFile(db);
 
@@ -165,7 +166,7 @@ describe(`migrations/${MIGRATION}`, () => {
     expect(facts(db)).toEqual([{ app_id: "app-1", installation_id: 21, workspace_id: "ws-live" }]);
   });
 
-  test("a replayed backfill adds no row and keeps the original stamp", () => {
+  test("a replayed migration file adds no row and keeps the original stamp", () => {
     const db = preMigrationDb();
     seedWorkspace(db, "ws-a");
     seedApp(db, "app-1", 503);
@@ -179,9 +180,9 @@ describe(`migrations/${MIGRATION}`, () => {
       .all() as Array<Record<string, unknown>>;
     expect(before.map((row) => row.installation_id)).toEqual([31, 32]);
 
-    for (let run = 0; run < 2; run++) {
-      for (const statement of BACKFILLS) db.raw.run(statement);
-    }
+    // The WHOLE file replays: its DDL is `IF NOT EXISTS` and both backfills
+    // deduplicate against the key.
+    for (let run = 0; run < 2; run++) execMigrationScript(db.raw, SCRIPT);
     expect(
       db.raw
         .query("SELECT app_id, installation_id, workspace_id, installed_at FROM workspace_installations ORDER BY 2")

@@ -878,15 +878,21 @@ export function liveInstallerSql(app: string, workspace: string): string {
            OR ${installationConnectedSql(app, workspace)})`;
 }
 
+/** Why one requested installation was not attached. */
+export type AttachRefusalReason = "not_manager" | "app_unavailable" | "removed" | "legacy_bound";
+
 /**
- * One attach batch's outcome: the installations this workspace now holds, and
- * the single refusal that answers when NOTHING could be written. The shape is
- * `RepoClaimOutcome`'s: a refusal is a VALUE, and a per-candidate guard failure
- * never undoes a sibling — `connect` attaches what it may and reports the rest.
+ * One attach batch's outcome: the installations this workspace holds NOW and
+ * every requested candidate left out, with the guard that refused it. A
+ * refusal is a VALUE (as in `RepoClaimOutcome`) and a per-candidate guard never
+ * undoes a sibling. Eligibility is evaluated at READ-BACK, never remembered: an
+ * existing fact authorizes nothing on its own, so a demoted actor, an App that
+ * stopped being reachable, a removal tombstone or a competing live binding
+ * refuses the replay too — and writes no state.
  */
 export type AttachInstallationsOutcome = {
   attached: number[];
-  refused: "not_manager" | "app_unavailable" | "legacy_bound" | "removed" | null;
+  refused: Array<{ installationId: number; reason: AttachRefusalReason }>;
 };
 
 /**
@@ -928,53 +934,117 @@ function attachInsert(
 }
 
 /**
- * The guard the attach batch reads its refusal from, in its own placeholder
- * numbering (`?1` App, `?2` workspace, `?3` actor, `?4` candidates): the two
- * request-wide guards first, then a count per candidate of the two per-row
- * refusals, so the caller names the one that refused instead of blaming the
- * caller's permissions.
+ * The request-wide attach guards, in their own placeholder numbering (`?1`
+ * App, `?2` workspace, `?3` actor): the App is still claimable by this live
+ * workspace, and the actor is still its owner/admin. They refuse every
+ * candidate alike, so the success read-back and the state/chain creation read
+ * them before anything per candidate.
  */
-function attachProbe(
+function attachRequestGuardSql(app: string, workspace: string, actor: string): string {
+  return `(EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ${app} AND ${appClaimableSql(workspace)})
+          AND EXISTS (SELECT 1 FROM workspace_members wm
+                       WHERE wm.workspace_id = ${workspace} AND wm.user_id = ${actor}
+                         AND wm.role IN ('owner','admin')))`;
+}
+
+/**
+ * The per-candidate guards a HELD fact must still pass, for one
+ * `workspace_installations` row (`wi`, correlated): the installation is not a
+ * removal tombstone, and no OTHER live workspace holds it through a legacy
+ * `bound_workspace_id` (compass D9). An absent installation row passes, like
+ * the write.
+ */
+function attachedFactUsableSql(wi: string, workspace: string): string {
+  return `NOT EXISTS (SELECT 1 FROM github_app_installations i
+                       WHERE i.app_id = ${wi}.app_id AND i.installation_id = ${wi}.installation_id
+                         AND i.removed_at IS NOT NULL)
+     AND NOT EXISTS (SELECT 1 FROM github_app_installations i
+                       JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                      WHERE i.app_id = ${wi}.app_id AND i.installation_id = ${wi}.installation_id
+                        AND i.bound_workspace_id <> ${workspace})`;
+}
+
+/**
+ * The attach batch's install state, guarded by an ELIGIBLE requested fact
+ * rather than by this batch's row count: a replay — or an attach after a
+ * reconcile swept the state — repairs it, while a request every guard refuses
+ * writes nothing even though an older fact for another candidate remains.
+ */
+function attachStateInsert(
+  db: AppsStoreD1,
+  input: { appId: string; workspaceId: string; actorUserId: string; stamp: string; installationIdsJson: string },
+): AppsStoreStatement {
+  return db
+    .prepare(
+      `INSERT INTO app_installations (github_app_id, workspace_id, created_at)
+       SELECT g.id, ?2, ?5
+         FROM github_apps g
+        WHERE g.id = ?1 AND g.deleted_at IS NULL
+          AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?2 AND ws.deleted_at IS NULL)
+          AND ${attachRequestGuardSql("?1", "?2", "?3")}
+          AND EXISTS (SELECT 1 FROM workspace_installations wi
+                        JOIN json_each(?4) AS j ON j.value = wi.installation_id
+                       WHERE wi.app_id = ?1 AND wi.workspace_id = ?2
+                         AND ${attachedFactUsableSql("wi", "?2")})
+          AND NOT EXISTS (SELECT 1 FROM app_installations a
+                           WHERE a.github_app_id = g.id AND a.workspace_id = ?2)`,
+    )
+    .bind(input.appId, input.workspaceId, input.actorUserId, input.installationIdsJson, input.stamp);
+}
+
+/**
+ * The batch's success read: the requested candidates this workspace holds AND
+ * whose facts still pass every current guard. A stale fact — demoted actor,
+ * unreachable App, tombstoned installation, competing binding — is NOT success,
+ * and a candidate a sibling guard refused is absent.
+ */
+function attachReadBack(
   db: AppsStoreD1,
   input: { appId: string; workspaceId: string; actorUserId: string; installationIdsJson: string },
 ): AppsStoreStatement {
   return db
     .prepare(
-      `SELECT EXISTS (SELECT 1 FROM workspace_members wm
-                       WHERE wm.workspace_id = ?2 AND wm.user_id = ?3 AND wm.role IN ('owner','admin')) AS manager,
-              EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${appClaimableSql("?2")}) AS claimable,
-              (SELECT COUNT(*) FROM json_each(?4) AS j
-                WHERE EXISTS (SELECT 1 FROM github_app_installations i
-                               WHERE i.app_id = ?1 AND i.installation_id = json_extract(j.value, '$')
-                                 AND i.removed_at IS NOT NULL)) AS removed,
-              (SELECT COUNT(*) FROM json_each(?4) AS j
-                WHERE EXISTS (SELECT 1 FROM github_app_installations i
-                               JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
-                              WHERE i.app_id = ?1 AND i.installation_id = json_extract(j.value, '$')
-                                AND i.bound_workspace_id <> ?2)) AS legacy_bound`,
+      `SELECT wi.installation_id FROM workspace_installations wi
+        WHERE wi.app_id = ?1 AND wi.workspace_id = ?2
+          AND wi.installation_id IN (SELECT value FROM json_each(?4))
+          AND ${attachRequestGuardSql("?1", "?2", "?3")}
+          AND ${attachedFactUsableSql("wi", "?2")}
+        ORDER BY wi.installation_id`,
     )
     .bind(input.appId, input.workspaceId, input.actorUserId, input.installationIdsJson);
 }
 
 /**
- * The batch's last read: which candidates this workspace holds — written now or
- * earlier. A candidate a sibling guard refused is absent, and a replay finds
- * the row the first call wrote, which is what makes attach idempotent.
+ * The per-candidate verdict, taken from the same guards the write applied: the
+ * request-wide pair refuses every candidate alike, then the tombstone, then the
+ * competing binding. `eligible` here and absent from the read-back is a bug —
+ * the caller throws rather than reporting either half.
  */
-function attachReadBack(
+function attachVerdicts(
   db: AppsStoreD1,
-  appId: string,
-  workspaceId: string,
-  installationIdsJson: string,
+  input: { appId: string; workspaceId: string; actorUserId: string; installationIdsJson: string },
 ): AppsStoreStatement {
   return db
     .prepare(
-      `SELECT wi.installation_id FROM workspace_installations wi
-        WHERE wi.app_id = ?1 AND wi.workspace_id = ?2
-          AND wi.installation_id IN (SELECT value FROM json_each(?3))
-        ORDER BY wi.installation_id`,
+      `SELECT CAST(j.value AS INTEGER) AS installation_id,
+              CASE
+                WHEN NOT EXISTS (SELECT 1 FROM workspace_members wm
+                                  WHERE wm.workspace_id = ?2 AND wm.user_id = ?3
+                                    AND wm.role IN ('owner','admin')) THEN 'not_manager'
+                WHEN NOT EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${appClaimableSql("?2")}) THEN 'app_unavailable'
+                WHEN EXISTS (SELECT 1 FROM github_app_installations i
+                              WHERE i.app_id = ?1 AND i.installation_id = CAST(j.value AS INTEGER)
+                                AND i.removed_at IS NOT NULL) THEN 'removed'
+                WHEN EXISTS (SELECT 1 FROM github_app_installations i
+                              JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                             WHERE i.app_id = ?1 AND i.installation_id = CAST(j.value AS INTEGER)
+                               AND i.bound_workspace_id <> ?2) THEN 'legacy_bound'
+                ELSE 'eligible'
+              END AS verdict
+         FROM json_each(?4) AS j
+        ORDER BY installation_id`,
     )
-    .bind(appId, workspaceId, installationIdsJson);
+    .bind(input.appId, input.workspaceId, input.actorUserId, input.installationIdsJson);
 }
 
 /** One workspace installation with the account it is installed on. */
@@ -1230,10 +1300,11 @@ function installChainForCreatedStates(
  * repository exists — must never be swept, or attaching an installation would
  * lose the App's chain until a repository is added; and a repo-only consumer —
  * which the claim batch creates and a reconcile must never sweep — survives on
- * its live `installation_repo_claims` rows alone. A claim or attachment whose
- * installation is gone is as dead as a removed binding: keeping it would
- * preserve installer authority forever after the ordinary save repaired the
- * legacy row.
+ * its live `installation_repo_claims` rows alone. An attachment of a RETIRED
+ * workspace is not a reason either (the claim branch already requires a live
+ * claimant), and a claim or attachment whose installation is gone is as dead as
+ * a removed binding: keeping it would preserve installer authority forever
+ * after the ordinary save repaired the legacy row.
  * Exported so the sweep below and the split-integrity report delete and count by
  * ONE predicate.
  */
@@ -1241,6 +1312,7 @@ export function orphanInstallStateSql(s: string): string {
   return `NOT EXISTS (SELECT 1 FROM app_workspaces w
                      WHERE w.app_id = ${s}.github_app_id AND w.workspace_id = ${s}.workspace_id)
      AND NOT EXISTS (SELECT 1 FROM workspace_installations wi
+                       JOIN workspaces wiw ON wiw.id = wi.workspace_id AND wiw.deleted_at IS NULL
                        LEFT JOIN github_app_installations i
                          ON i.app_id = wi.app_id AND i.installation_id = wi.installation_id
                       WHERE wi.app_id = ${s}.github_app_id
@@ -2417,14 +2489,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * Attach installations to a workspace in ONE batch: the guarded fact write
      * (`workspace_installations`), the install state and the owner's chain copy
      * — and nothing else. No repository claim and no target: installation is a
-     * fact, admission is a separate authorization. The state is created when the
-     * attachment EXISTS rather than when this call wrote it, so a replay (or an
-     * attach after a reconcile swept the state) still repairs the state and the
-     * chain.
+     * fact, admission is a separate authorization.
      *
-     * `refused` answers only when the read-back finds nothing this workspace
-     * holds; a candidate a per-row guard skipped alongside an attached sibling
-     * is not a batch refusal.
+     * Both the outcome and the state are decided by the guards as they are NOW,
+     * never by "this workspace has a fact": a replay whose actor was demoted,
+     * whose App became unreachable, whose installation was tombstoned or bound
+     * to another live workspace attaches nothing, repairs no state, and reports
+     * the candidate as refused. The state/chain are written when at least one
+     * requested installation is ELIGIBLE and held — written now or already.
      */
     async attachInstallations(input: {
       appId: string;
@@ -2433,39 +2505,32 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       actorUserId: string;
       stamp: string;
     }): Promise<AttachInstallationsOutcome> {
-      if (input.installationIds.length === 0) return { attached: [], refused: null };
-      const installationIdsJson = JSON.stringify(input.installationIds);
+      if (input.installationIds.length === 0) return { attached: [], refused: [] };
+      const batchInput = { ...input, installationIdsJson: JSON.stringify(input.installationIds) };
       const results = await db.batch([
-        attachInsert(db, { ...input, installationIdsJson }),
-        installStateInsert(
-          db,
-          input.appId,
-          input.workspaceId,
-          ` AND EXISTS (SELECT 1 FROM workspace_installations wi
-                         WHERE wi.app_id = ?1 AND wi.workspace_id = ?2)`,
-        ),
+        attachInsert(db, batchInput),
+        attachStateInsert(db, batchInput),
         installChainCopy(db, input.appId, input.workspaceId),
-        attachReadBack(db, input.appId, input.workspaceId, installationIdsJson),
-        attachProbe(db, { ...input, installationIdsJson }),
+        attachReadBack(db, batchInput),
+        attachVerdicts(db, batchInput),
       ]);
-      const attached = (results[3]!.results as Array<{ installation_id: number }>).map(
-        (row) => row.installation_id,
+      const attached = new Set(
+        (results[3]!.results as Array<{ installation_id: number }>).map((row) => row.installation_id),
       );
-      if (attached.length > 0) return { attached, refused: null };
-      const [verdict] = results[4]!.results as Array<{
-        manager: number;
-        claimable: number;
-        removed: number;
-        legacy_bound: number;
-      }>;
-      if (verdict === undefined) {
-        throw new Error("apps-store: attach changed no row and left no guard verdict");
+      const refused: AttachInstallationsOutcome["refused"] = [];
+      for (const row of results[4]!.results as Array<{
+        installation_id: number;
+        verdict: AttachRefusalReason | "eligible";
+      }>) {
+        if (row.verdict === "eligible") {
+          if (!attached.has(row.installation_id)) {
+            throw new Error("apps-store: attach judged a candidate eligible and left no fact");
+          }
+          continue;
+        }
+        refused.push({ installationId: row.installation_id, reason: row.verdict });
       }
-      if (verdict.manager !== 1) return { attached, refused: "not_manager" };
-      if (verdict.claimable !== 1) return { attached, refused: "app_unavailable" };
-      if (verdict.legacy_bound > 0) return { attached, refused: "legacy_bound" };
-      if (verdict.removed > 0) return { attached, refused: "removed" };
-      throw new Error("apps-store: attach changed no row although every guard held");
+      return { attached: [...attached], refused };
     },
 
     async getClaimableAppById(

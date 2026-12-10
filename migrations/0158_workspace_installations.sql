@@ -21,18 +21,22 @@
 -- primary key ends with `workspace_id` because the installation row it names
 -- is global, not per workspace.
 --
--- Additive, and replay-safe: both backfills deduplicate against the key with
--- `ON CONFLICT DO NOTHING`, so a repair re-runs the file without adding rows.
+-- Additive, and replay-safe as a whole file: the DDL is `IF NOT EXISTS` and
+-- both backfills deduplicate against the key with `ON CONFLICT DO NOTHING`, so
+-- a repair re-runs the file without adding rows.
 --
 -- Backfill 1 mirrors the claim branch of `installationConnectedSql`: every
--- distinct claim triple whose installation is not known-removed (an ABSENT
--- installation row still counts — the claim outran a webhook).
+-- distinct claim triple of a LIVE claiming workspace whose installation is not
+-- known-removed (an ABSENT installation row still counts — the claim outran a
+-- webhook). A retired claimant contributes nothing, exactly like the claim
+-- branch of the orphan-state predicate, so the fact can never preserve a
+-- retired workspace's installer authority.
 -- Backfill 2 is the live legacy installation-wide binding, which requires a
 -- live bound workspace.
 --
 -- Must apply AFTER 0157.
 
-CREATE TABLE workspace_installations (
+CREATE TABLE IF NOT EXISTS workspace_installations (
   app_id          TEXT    NOT NULL,
   installation_id INTEGER NOT NULL,
   workspace_id    TEXT    NOT NULL,
@@ -40,12 +44,13 @@ CREATE TABLE workspace_installations (
   PRIMARY KEY (app_id, installation_id, workspace_id)
 );
 
-CREATE INDEX idx_workspace_installations_workspace_app
+CREATE INDEX IF NOT EXISTS idx_workspace_installations_workspace_app
   ON workspace_installations (workspace_id, app_id);
 
 INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
 SELECT DISTINCT c.app_id, c.installation_id, c.workspace_id, strftime('%Y-%m-%d %H:%M:%f','now')
   FROM installation_repo_claims c
+  JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
  WHERE NOT EXISTS (SELECT 1 FROM github_app_installations i
                     WHERE i.app_id = c.app_id
                       AND i.installation_id = c.installation_id

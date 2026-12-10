@@ -294,6 +294,13 @@ const TARGET_PLAN_OR_PLATFORM_GATE = targetPlanOrPlatformGate("?2", "?3", "?8");
  * this gate is the TOCTOU backstop: a claim removed during the walk finds the
  * gate already false at the write itself — and a binding of a DIFFERENT
  * installation never rescues it.
+ *
+ * The last clause is the global one-workspace-per-repository invariant: a claim
+ * owned by ANOTHER workspace refuses the write even before that workspace has a
+ * live target (or ever creates one). App ownership and a legacy binding never
+ * outvote a claim someone else holds, and the claim-plus-create batch stays
+ * safe: a claim insert that loses its `(app_id, repo_id)` conflict leaves the
+ * other workspace's row in place, which this clause then reads.
  */
 function targetClaimGate(workspace: string, app: string, repo: string, installation: string): string {
   // One parenthesized unit: callers splice it after AND / NOT, and the
@@ -310,7 +317,10 @@ function targetClaimGate(workspace: string, app: string, repo: string, installat
             WHERE c.app_id = ${app} AND c.repo_id = ${repo} AND c.workspace_id = ${workspace}))
  AND NOT (${installation} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations ri
              WHERE ri.app_id = ${app} AND ri.installation_id = ${installation}
-               AND ri.removed_at IS NOT NULL)))`;
+               AND ri.removed_at IS NOT NULL))
+ AND NOT EXISTS (SELECT 1 FROM installation_repo_claims other
+                  WHERE other.app_id = ${app} AND other.repo_id = ${repo}
+                    AND other.workspace_id <> ${workspace}))`;
 }
 
 const TARGET_CLAIM_GATE = targetClaimGate("?2", "?3", "?4", "?9");

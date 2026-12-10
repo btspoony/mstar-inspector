@@ -3886,7 +3886,7 @@ describe("installation facts (attach, read, sweep)", () => {
         actorUserId: actor,
         stamp: STAMP,
       }),
-    ).toEqual({ attached: [7301], refused: null });
+    ).toEqual({ attached: [7301], refused: [] });
     expect(facts(db)).toEqual([
       { app_id: "app-facts", installation_id: 7301, workspace_id: CONSUMER, installed_at: STAMP },
     ]);
@@ -3903,16 +3903,13 @@ describe("installation facts (attach, read, sweep)", () => {
         actorUserId: actor,
         stamp: STAMP,
       }),
-    ).toEqual({ attached: [7301], refused: null });
+    ).toEqual({ attached: [7301], refused: [] });
     expect(facts(db)).toHaveLength(1);
     expect(states(db, CONSUMER)).toHaveLength(1);
     expect(chain(db, CONSUMER)).toHaveLength(1);
   });
 
-  const attachRefused = (
-    db: TestD1,
-    actor: string,
-  ): Promise<{ attached: number[]; refused: string | null }> =>
+  const attachRefused = (db: TestD1, actor: string) =>
     createReviewBotsStore(db).attachInstallations({
       appId: "app-facts",
       installationIds: [7301],
@@ -3932,7 +3929,7 @@ describe("installation facts (attach, read, sweep)", () => {
     const db = factWorld();
     expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-member", "member"))).toEqual({
       attached: [],
-      refused: "not_manager",
+      refused: [{ installationId: 7301, reason: "not_manager" }],
     });
     expectNothingWritten(db);
   });
@@ -3941,7 +3938,7 @@ describe("installation facts (attach, read, sweep)", () => {
     const db = factWorld("owned");
     expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner"))).toEqual({
       attached: [],
-      refused: "app_unavailable",
+      refused: [{ installationId: 7301, reason: "app_unavailable" }],
     });
     expectNothingWritten(db);
   });
@@ -3951,7 +3948,7 @@ describe("installation facts (attach, read, sweep)", () => {
     db.raw.run("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = 'app-facts'", [OWNER]);
     expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner"))).toEqual({
       attached: [],
-      refused: "legacy_bound",
+      refused: [{ installationId: 7301, reason: "legacy_bound" }],
     });
     expectNothingWritten(db);
   });
@@ -3961,7 +3958,7 @@ describe("installation facts (attach, read, sweep)", () => {
     db.raw.run("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = 'app-facts'", [CONSUMER]);
     expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner"))).toEqual({
       attached: [7301],
-      refused: null,
+      refused: [],
     });
     expect(facts(db)).toHaveLength(1);
   });
@@ -3971,7 +3968,7 @@ describe("installation facts (attach, read, sweep)", () => {
     await createReviewBotsStore(db).markInstallationRemoved("app-facts", 7301);
     expect(await attachRefused(db, seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner"))).toEqual({
       attached: [],
-      refused: "removed",
+      refused: [{ installationId: 7301, reason: "removed" }],
     });
     expect(facts(db)).toEqual([]);
   });
@@ -4049,5 +4046,137 @@ describe("installation facts (attach, read, sweep)", () => {
     expect([...(await createReviewBotsStore(db).listTakenRepoIds("app-facts", CONSUMER))].sort()).toEqual([
       9101, 9102,
     ]);
+  });
+
+  /**
+   * Attach once, then delete the state and chain: a replay has nothing to
+   * repair by accident, so any state it writes came from its own guards.
+   */
+  const attachThenForgetState = async (db: TestD1, actor: string): Promise<void> => {
+    await createReviewBotsStore(db).attachInstallations({
+      appId: "app-facts",
+      installationIds: [7301],
+      workspaceId: CONSUMER,
+      actorUserId: actor,
+      stamp: STAMP,
+    });
+    db.raw.run("DELETE FROM app_install_bots WHERE github_app_id = 'app-facts' AND workspace_id = ?", [CONSUMER]);
+    db.raw.run("DELETE FROM app_installations WHERE github_app_id = 'app-facts' AND workspace_id = ?", [CONSUMER]);
+    expect(states(db, CONSUMER)).toEqual([]);
+  };
+
+  test("a replay after the actor was demoted attaches nothing and recreates no state", async () => {
+    const db = factWorld();
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    await attachThenForgetState(db, actor);
+    db.raw.run("UPDATE workspace_members SET role = 'member' WHERE workspace_id = ? AND user_id = ?", [
+      CONSUMER,
+      actor,
+    ]);
+
+    expect(await attachRefused(db, actor)).toEqual({
+      attached: [],
+      refused: [{ installationId: 7301, reason: "not_manager" }],
+    });
+    // The old fact stands — a refusal is not a removal — but it authorizes
+    // nothing: no install state, no chain.
+    expect(facts(db)).toHaveLength(1);
+    expect(states(db, CONSUMER)).toEqual([]);
+    expect(chain(db, CONSUMER)).toEqual([]);
+  });
+
+  test("a replay after the installation was removed attaches nothing and recreates no state", async () => {
+    const db = factWorld();
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    await attachThenForgetState(db, actor);
+    await createReviewBotsStore(db).markInstallationRemoved("app-facts", 7301);
+
+    expect(await attachRefused(db, actor)).toEqual({
+      attached: [],
+      refused: [{ installationId: 7301, reason: "removed" }],
+    });
+    expect(facts(db)).toHaveLength(1);
+    expect(states(db, CONSUMER)).toEqual([]);
+    expect(chain(db, CONSUMER)).toEqual([]);
+  });
+
+  test("a replay after the installation was bound to another workspace attaches nothing", async () => {
+    const db = factWorld();
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    await attachThenForgetState(db, actor);
+    db.raw.run("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = 'app-facts'", [OWNER]);
+
+    expect(await attachRefused(db, actor)).toEqual({
+      attached: [],
+      refused: [{ installationId: 7301, reason: "legacy_bound" }],
+    });
+    expect(facts(db)).toHaveLength(1);
+    expect(states(db, CONSUMER)).toEqual([]);
+    expect(chain(db, CONSUMER)).toEqual([]);
+  });
+
+  test("a replay after the App stopped being reachable attaches nothing and recreates no state", async () => {
+    const db = factWorld();
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    await attachThenForgetState(db, actor);
+    db.raw.run("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = 'app-facts'");
+    db.raw.run("UPDATE review_bots SET scope = 'owned', shared_at = NULL WHERE id = 'app-facts'");
+
+    expect(await attachRefused(db, actor)).toEqual({
+      attached: [],
+      refused: [{ installationId: 7301, reason: "app_unavailable" }],
+    });
+    expect(facts(db)).toHaveLength(1);
+    expect(states(db, CONSUMER)).toEqual([]);
+    expect(chain(db, CONSUMER)).toEqual([]);
+  });
+
+  test("mixed candidates attach the eligible subset and leave every stale fact out of the answer", async () => {
+    const db = factWorld();
+    seedInstallation(db, "app-facts", 7302);
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    // A fact written while 7302 was live; GitHub then removed the installation.
+    db.raw
+      .prepare(
+        "INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at) VALUES ('app-facts', 7302, ?, ?)",
+      )
+      .run(CONSUMER, STAMP);
+    db.raw.run(
+      "UPDATE github_app_installations SET removed_at = datetime('now') WHERE app_id = 'app-facts' AND installation_id = 7302",
+    );
+
+    expect(
+      await createReviewBotsStore(db).attachInstallations({
+        appId: "app-facts",
+        installationIds: [7301, 7302],
+        workspaceId: CONSUMER,
+        actorUserId: actor,
+        stamp: STAMP,
+      }),
+    ).toEqual({ attached: [7301], refused: [{ installationId: 7302, reason: "removed" }] });
+    expect((facts(db) as Array<{ installation_id: number }>).map((row) => row.installation_id)).toEqual([7301, 7302]);
+    expect(states(db, CONSUMER)).toEqual([{ present: 1 }]);
+    expect(chain(db, CONSUMER)).toEqual([{ position: 1, bot_id: "app-facts" }]);
+  });
+
+  test("a retired workspace's install-only state is an orphan", async () => {
+    const db = factWorld();
+    const actor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    const store = createReviewBotsStore(db);
+    await store.attachInstallations({
+      appId: "app-facts",
+      installationIds: [7301],
+      workspaceId: CONSUMER,
+      actorUserId: actor,
+      stamp: STAMP,
+    });
+    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [CONSUMER]);
+
+    await store.reconcileInstallations("app-facts", [7301], STAMP);
+
+    expect(states(db, CONSUMER)).toEqual([]);
+    expect(chain(db, CONSUMER)).toEqual([]);
+    // The fact is not what the sweep deletes; it just stops vouching.
+    expect(facts(db)).toHaveLength(1);
   });
 });

@@ -4,6 +4,7 @@ import type { TestD1 } from "../store/helpers";
 import {
   checkGateOf,
   createTargetsStore,
+  createTargetStatements,
   effectiveTargetSettings,
   getWorkspaceReviewDefaults,
   parseTargetReviewLevel,
@@ -1411,5 +1412,172 @@ describe("create revives a removed target", () => {
       .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES (?, ?, 'member', datetime('now'))")
       .run(login, login);
     return login;
+  }
+
+  /** One repository claim owned by `workspaceId`, with no target beside it. */
+  function seedClaimRow(
+    db: TestD1,
+    row: { appId: string; repoId: number; workspaceId: string; claimedBy: string },
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 88, ?, ?, 'acme', 'widgets', ?, datetime('now'))`,
+      )
+      .run(row.appId, row.repoId, row.workspaceId, row.claimedBy);
+  }
+
+  test("a revived target keeps its review history readable", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-history");
+    const targetId = seedTarget(db, {
+      id: "t-history",
+      botId: "bot-history",
+      repoId: 9850,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO reviews
+           (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, target_id)
+         VALUES ('review-history', 55, 'acme', 'widgets', 7,
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-04-01 00:00:00', 'comment', 'ok', ?)`,
+      )
+      .run(targetId);
+    const store = createTargetsStore(db);
+    // Removed: the target is gone from every list, so its history reads as none.
+    expect(await store.listLiveWithApp(WS)).toEqual([]);
+
+    const result = await store.create(input("bot-history", 9850));
+    if (result.outcome !== "created") throw new Error("unreachable");
+    expect(result.target.id).toBe(targetId);
+    // The same target id is what keeps the review row attached, so the list's
+    // history columns read it again after the revival.
+    expect((await store.listLiveWithApp(WS)).map((row) => [row.id, row.reviews_total, row.last_reviewed_at])).toEqual([
+      [targetId, 1, "2026-04-01 00:00:00"],
+    ]);
+  });
+
+  test("another workspace's claim without a live target refuses revival and insertion", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-claim-block");
+    seedClaimRow(db, { appId: "bot-claim-block", repoId: 9860, workspaceId: OTHER_WS, claimedBy: seedUserRow(db, "claim-holder") });
+    const removedId = seedTarget(db, {
+      id: "t-claim-blocked",
+      botId: "bot-claim-block",
+      repoId: 9860,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+    const store = createTargetsStore(db);
+
+    // WS owns the App and the removed row; OTHER owns the claim and has NOT
+    // created a target. Ownership does not outvote another workspace's claim.
+    expect(await store.create(input("bot-claim-block", 9860))).toEqual({ outcome: "repo_unclaimed" });
+    expect(targetRow(db, removedId).deleted_at).not.toBeNull();
+    // A repository nobody else claims is unaffected.
+    expect((await store.create(input("bot-claim-block", 9861))).outcome).toBe("created");
+    expect(db.raw.query("SELECT workspace_id, repo_id FROM installation_repo_claims ORDER BY repo_id").all()).toEqual([
+      { workspace_id: OTHER_WS, repo_id: 9860 },
+    ]);
+  });
+
+  test("a claim insert that loses its conflict still blocks the target batch", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-claim-batch");
+    seedClaimRow(db, { appId: "bot-claim-batch", repoId: 9870, workspaceId: OTHER_WS, claimedBy: seedUserRow(db, "batch-holder") });
+    const removedId = seedTarget(db, {
+      id: "t-batch",
+      botId: "bot-claim-batch",
+      repoId: 9870,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+    // The authorization callback's batch: its claim insert, the shared target
+    // statements, the classifier. The conflict keeps OTHER's row, and the claim
+    // gate must then refuse BOTH the revival and the insert.
+    const claimInsert = db
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('bot-claim-batch', 88, 9870, ?, 'acme', 'widgets', ?, datetime('now'))
+         ON CONFLICT (app_id, repo_id) DO UPDATE SET installation_id = excluded.installation_id
+         WHERE installation_repo_claims.workspace_id = excluded.workspace_id`,
+      )
+      .bind(WS, seedUserRow(db, "batch-actor"));
+    const { write, classify } = createTargetStatements(db, input("bot-claim-batch", 9870));
+    const [claim, revive, insert, facts] = await db.batch([claimInsert, ...write, classify]);
+
+    expect(claim!.meta.changes).toBe(0);
+    expect(revive!.meta.changes).toBe(0);
+    expect(insert!.meta.changes).toBe(0);
+    expect(facts!.results[0]).toMatchObject({ duplicate: 0, unclaimed: 1 });
+    expect(db.raw.query("SELECT workspace_id FROM installation_repo_claims WHERE repo_id = 9870").all()).toEqual([
+      { workspace_id: OTHER_WS },
+    ]);
+    expect(targetRow(db, removedId).deleted_at).not.toBeNull();
+  });
+
+  test("revival keeps the plan gate: a free saas request leaves the row removed", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-plan");
+    const removedId = seedTarget(db, {
+      id: "t-plan-removed",
+      botId: "bot-plan",
+      repoId: 9880,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+
+    expect(await createTargetsStore(db).create({ ...input("bot-plan", 9880), mode: "saas" })).toEqual({
+      outcome: "platform_app_unavailable",
+    });
+    expect(targetRow(db, removedId).deleted_at).not.toBeNull();
+  });
+
+  test("revival refuses a known-removed installation, like the insert path", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-gone-installation", OTHER_WS);
+    seedInstallationIsRemoved(db, "bot-gone-installation", 89);
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('bot-gone-installation', 89, 9890, ?, 'acme', 'widgets', ?, datetime('now'))`,
+      )
+      .run(WS, seedUserRow(db, "gone-holder"));
+    const removedId = seedTarget(db, {
+      id: "t-gone-installation",
+      botId: "bot-gone-installation",
+      repoId: 9890,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+
+    expect(
+      await createTargetsStore(db).create({ ...input("bot-gone-installation", 9890), installationId: 89 }),
+    ).toEqual({ outcome: "repo_unclaimed" });
+    expect(targetRow(db, removedId).deleted_at).not.toBeNull();
+  });
+
+  /** One installation row already tombstoned by GitHub. */
+  function seedInstallationIsRemoved(db: TestD1, appId: string, installationId: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations
+           (id, app_id, installation_id, account_login, seen_at, removed_at)
+         VALUES (?, ?, ?, 'acme', datetime('now'), datetime('now'))`,
+      )
+      .run(`inst-${installationId}`, appId, installationId);
   }
 });
