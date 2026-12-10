@@ -69,7 +69,8 @@ gh api --hostname github.com "repos/$OWNER/$REPO/commits/$HEAD/check-runs" --jq 
 ```sql
 SELECT id, generation, external_id, check_run_id, head_sha, owner, repo, pr_number,
        attempt_key, create_state, desired, observed, recovery_state,
-       publication_id, terminal_ms, terminal_failure_status, last_error,
+       publication_id, terminal_ms, terminal_failure_status,
+       last_error IS NOT NULL AS has_last_error, length(last_error) AS last_error_len,
        created_ms, updated_ms
 FROM review_checks
 WHERE external_id IN (<candidate-external-ids>)
@@ -81,8 +82,8 @@ LIMIT 20;
   - **foreign** — a row exists here but belongs to another PR or head: a sibling PR sharing this commit, or a superseded head. Reported by id, never selected.
   - **unresolved** — no row in this environment's D1: the run belongs to another deployment or another system, or its Check was never registered here. Reported, never selected, and never resolved by reading the other environment.
 
-  Select the candidate with the greatest `started_at`, then the greater numeric run `id`, **among eligible candidates only**. A newer foreign or unresolved run is listed with its class and does not hide the requested PR's own Check. No eligible candidate → **admission-only route**; continue at Phase 3b and record the foreign and unresolved classes in the admission report.
-- **G5 — the selected row's identities all agree.** Its `id` equals the parsed UUID, `generation` equals the parsed generation, `external_id` equals the run's value, `owner`/`repo`/`pr_number` equal the requested PR, `head_sha = HEAD`, and `check_run_id` is `NULL` (the remote id was never proven — unproven, not absent) or equal to the run's `id`. Any disagreement stops with its own reason — `check-id-mismatch`, `generation-mismatch`, `scope-mismatch`, `head-mismatch`, `check-run-id-mismatch` — because the lookup's uniqueness proves none of them alone.
+  Select the candidate with the greatest `started_at`, then the greater numeric run `id`, **among eligible candidates only**. A newer foreign or unresolved run is listed with its class and does not hide the requested PR's own Check. No eligible candidate and the page was complete → **admission-only route**; continue at Phase 3b and record the foreign and unresolved classes in the admission report. No eligible candidate on a **partial** page → stop with `Unconfirmed page-partial`: the target may simply be off-page, so this is not absence and must not be reported as a no-check PR.
+- **G5 — the selected row's identities all agree.** Its `id` equals the parsed UUID, `generation` equals the parsed generation, `external_id` equals the run's value, `owner`/`repo`/`pr_number` equal the requested PR, and `check_run_id` is `NULL` (the remote id was never proven — unproven, not absent) or equal to the run's `id`. Any disagreement stops with its own reason — `check-id-mismatch`, `generation-mismatch`, `scope-mismatch`, `check-run-id-mismatch` — because the lookup's uniqueness proves none of them alone. The head was already compared when the candidate was classified.
 
 ### Phase 2 — Bind the selected Check to exactly one execution
 
@@ -119,12 +120,12 @@ LIMIT 2;
 
 ```bash
 set -o pipefail
-wrangler workflows instances describe "$WORKFLOW" "$ATTEMPT" --json $ENV_FLAG | jq -e '{id, status, success, start, end, error_class: ((.error.name // "") | tostring | .[0:120]), step_count: ((.steps // []) | length), steps: [((.steps // [])[0:40])[] | {name, type, success, start, end, attempt_count: ((.attempts // []) | length), attempts: [((.attempts // [])[0:10])[] | {start, end, success, error_class: ((.error.name // "") | tostring | .[0:120])}]}]}'
+wrangler workflows instances describe "$WORKFLOW" "$ATTEMPT" --json $ENV_FLAG | jq -e --arg attempt "$ATTEMPT" '{id, status, success, start, end, step_count: ((.steps // []) | length), steps: [((.steps // [])[0:40])[] | {name, type, success, start, end, attempt_count: ((.attempts // []) | length), attempts: [((.attempts // [])[0:10])[] | {start, end, success}]}]} | select(.id == $attempt)'
 ```
 
-The projection is mandatory and is the whole disclosure boundary: identifiers, status, success, step and retry boundaries, and the error **class** only. No error object and no step output is printed — the platform's own message is deliberately withheld, and `error.name` is the class token, not the message. `step_count` and `attempt_count` expose truncation at 40 steps and 10 attempts per step, so a capped list is visible rather than silent. `set -o pipefail` plus `jq -e` make an empty or rejected response a pipeline failure: a denied permission, a missing instance or an unparsable body is **unavailable**, never an empty history, and it is recorded as missing evidence with confidence capped at `Medium`. `--truncate-output-limit` is not used: it applies only to the human renderer, while `--json` returns the raw instance.
+The projection is mandatory and is the whole disclosure boundary: identifiers, status, success, and step and retry boundaries. It carries **no error text at all** — not the platform message, not the error name — because both are provider text of unknown shape; the failure class comes from the redacted D1 boundary facts below. `step_count` and `attempt_count` expose truncation at 40 steps and 10 attempts per step, so a capped list is visible rather than silent. `jq -e --arg attempt "$ATTEMPT"` with `select(.id == $attempt)` makes the result two things at once: it must be a non-empty object, and its `id` must be this attempt. A denied permission, a missing instance, an unparsable body or another instance's id is therefore **unavailable**, never an empty history, and it is recorded as missing evidence with confidence capped at `Medium`. `set -o pipefail` propagates the producer's own failure. `--truncate-output-limit` is not used: it applies only to the human renderer, while `--json` returns the raw instance.
 
-For the failure detail behind that class, read the attempt's own D1 boundary facts — `workflow_step_failed`, `workflow_platform_boundary_failed`, `workflow_pre_return_checkpoint` — whose `data.detail` and `data.error_class` are already redacted at the write boundary.
+For the failure detail, read the attempt's own D1 boundary facts — `workflow_step_failed`, `workflow_platform_boundary_failed`, `workflow_pre_return_checkpoint` — whose `data.error_class` and `data.detail` are already redacted at the write boundary. Cite the class from there, never from the Workflow response.
 
 `WorkflowInternalError` is a platform error class, not a Cloudflare-internal root cause. Pair it with the last persisted boundary fact of that step before naming a cause, and say whether a durable result existed at that point.
 
@@ -164,13 +165,21 @@ With one proven handoff, read the delivery's admission chronology and nothing el
 ```sql
 SELECT COUNT(*) AS events, MIN(ts_ms) AS first_ts_ms, MAX(ts_ms) AS last_ts_ms
 FROM review_attempt_events
-WHERE delivery_key = '<delivery-key>';
+WHERE delivery_key = '<delivery-key>'
+  AND event IN ('webhook_enqueued', 'webhook_delivery_refused',
+                'consumer_admission_decided', 'consumer_guard_retry',
+                'consumer_delivery_finished', 'consumer_drop_decided',
+                'check_update_finished');
 ```
 
 ```sql
 SELECT id, ts_ms, source, event, phase, stage, outcome, error_code
 FROM review_attempt_events
 WHERE delivery_key = '<delivery-key>'
+  AND event IN ('webhook_enqueued', 'webhook_delivery_refused',
+                'consumer_admission_decided', 'consumer_guard_retry',
+                'consumer_delivery_finished', 'consumer_drop_decided',
+                'check_update_finished')
 ORDER BY ts_ms, id
 LIMIT 100;
 ```
@@ -179,12 +188,16 @@ LIMIT 100;
 SELECT id, ts_ms, source, event, phase, stage, outcome, error_code
 FROM review_attempt_events
 WHERE delivery_key = '<delivery-key>'
+  AND event IN ('webhook_enqueued', 'webhook_delivery_refused',
+                'consumer_admission_decided', 'consumer_guard_retry',
+                'consumer_delivery_finished', 'consumer_drop_decided',
+                'check_update_finished')
   AND ts_ms >= <last_ts_ms> - 900000
 ORDER BY ts_ms DESC, id DESC
 LIMIT 50;
 ```
 
-The expected facts are `webhook_enqueued`, `webhook_delivery_refused`, `consumer_admission_decided`, `consumer_guard_retry`, `consumer_delivery_finished`, `consumer_drop_decided` and `check_update_finished`. A delivery's pre-admission rows are unbudgeted, so the forward page and the reverse terminal window are a **partial** read: report the count beside the rows read, and say `partial` whenever they differ.
+The same seven admission event names filter the count and both pages, so no attempt-scoped or execution fact enters this chronology. A delivery's pre-admission rows are unbudgeted, so the forward page and the reverse terminal window are a **partial** read: report the count beside the rows read, and say `partial` whenever they differ.
 
 Then write the **admission report** and stop. Phases 3, 4 and 7 do not run on this route: there is no attempt, no Workflow instance and no publication to close, and no execution boundary may be claimed. A later read of the route's handoff `attempt_id` is a different admission, not this Check's execution.
 
@@ -195,13 +208,15 @@ The per-attempt ledger is budgeted at 512 events, so the forward page is one rea
 ```sql
 SELECT COUNT(*) AS events, MIN(ts_ms) AS first_ts_ms, MAX(ts_ms) AS last_ts_ms
 FROM review_attempt_events
-WHERE attempt_id = '<attempt>';
+WHERE attempt_id = '<attempt>'
+   OR (attempt_id IS NULL AND delivery_key = '<delivery-key>');
 ```
 
 ```sql
 SELECT id, ts_ms, source, event, phase, stage, outcome, error_code, duration_ms
 FROM review_attempt_events
 WHERE attempt_id = '<attempt>'
+   OR (attempt_id IS NULL AND delivery_key = '<delivery-key>')
 ORDER BY ts_ms, id
 LIMIT 512;
 ```
@@ -209,11 +224,14 @@ LIMIT 512;
 ```sql
 SELECT id, ts_ms, source, event, phase, stage, outcome, error_code, duration_ms
 FROM review_attempt_events
-WHERE attempt_id = '<attempt>'
+WHERE (attempt_id = '<attempt>'
+    OR (attempt_id IS NULL AND delivery_key = '<delivery-key>'))
   AND ts_ms >= <last_ts_ms> - 900000
 ORDER BY ts_ms DESC, id DESC
 LIMIT 100;
 ```
+
+All three reads carry the delivery's unbound rows too: a fact written before the attempt existed keeps `attempt_id NULL` and its `delivery_key`. The two predicates are disjoint on `attempt_id` — a row is either bound to the attempt or null-bound to the delivery — so no row matches both and no deduplication is needed.
 
 These three reads are an explicitly **partial** sweep, and the report says so whenever rows read differ from `events`. The writer can flush retained diagnostics after cleanup with their earlier submission timestamps, so a row may land after the forward page with a `ts_ms` below its cursor; the reverse terminal window over a fixed 15-minute horizon is what catches those, and neither read proves the view is complete. `id` breaks `ts_ms` ties, and `ts_ms` is the submission time, not the D1 write latency. No forward cursor is claimed to prove coverage.
 
@@ -255,7 +273,7 @@ Both are bounded previews, named so nothing reads them as whole: the `substr(...
 
 ### Phase 5 — Workers Logs projection (supplemental, at most seven days)
 
-In the Cloudflare Dashboard, open **Workers & Pages → the resolved Worker → Observability**, or the account **Queries** page, and filter `$metadata.service` to the resolved Worker name and `attempt_id` to the attempt. Bound the search by **emission time**, not by the D1 event-time extrema: start at `last_ts_ms - 30 minutes` and end at `now` (or `last_ts_ms + 30 minutes`, whichever is later), so the window always has non-zero width and admits rows ingested after their mirrored `ts`. Sort the Events tab by the mirrored `ts` field. Add `log_type = "review_attempt_event"` when only the compact mirror is wanted; the runbook's saved queries cover the recurring slices, including `review-runner-stderr` for sanitized forwarded runner stderr.
+In the Cloudflare Dashboard, open **Workers & Pages → the resolved Worker → Observability**, or the account **Queries** page, and filter `$metadata.service` to the resolved Worker name and `attempt_id` to the attempt. Bound the search by **emission time**: start at `MIN(ts_ms) - 30 minutes` and end at `MAX(ts_ms) + 30 minutes` or now, whichever is later, so the window always has non-zero width and admits rows ingested after their mirrored `ts`. When the D1 count returned no anchor — no event row at all — use the Check run's `started_at` from Phase 1 and pad it the same way. Cap the result at 200 rows and sort the Events tab by the mirrored `ts` field. Add `log_type = "review_attempt_event"` when only the compact mirror is wanted; the runbook's saved queries cover the recurring slices, including `review-runner-stderr` for sanitized forwarded runner stderr.
 
 Ingestion order is not event order: never derive chronology from this surface. The mirror omits `data` and `content`, so it can confirm an event happened and cannot establish settlement or cut kind. A gap at the edge of the window is an emission-window limit, not a missing event.
 
@@ -265,14 +283,16 @@ The optional Observability query API is outside this skill's contract: its prere
 
 Open **Workers & Pages → Queues → the resolved queue** for backlog, oldest-message age, consumer concurrency, lag, retries and current dead-letter messages. This is current state: there is no durable message history and no native replay, and a DLQ message without an active consumer is deleted after four days.
 
-Open **Workers & Pages → Observability → Logs**, select the `containers` dataset, and search for the attempt UUID or the resolved container application. This covers the container application's own output; the paid runner's piped stderr is forwarded through the Durable Object to Workers Logs and is read there, not here. Container fields are account-dependent — use dataset discovery or text search instead of assuming an `attempt_id` column.
+Open **Workers & Pages → Observability → Logs**, select the `containers` dataset, and search for the attempt UUID or the resolved container application. Cap the result at 200 rows. This covers the container application's own output; the paid runner's piped stderr is forwarded through the Durable Object to Workers Logs and is read there, not here. Container fields are account-dependent — use dataset discovery or text search instead of assuming an `attempt_id` column.
 
 `wrangler tail` shows future events only. It is not historical evidence and does not belong in this investigation.
 
 ### Phase 7 — Close the state chain (bound route only)
 
 ```sql
-SELECT id, kind, phase, recovery_state, attempts, next_attempt_ms, last_error,
+SELECT id, kind, phase, recovery_state, attempts, next_attempt_ms,
+       last_error IS NOT NULL AS has_last_error,
+       length(last_error) AS last_error_len,
        created_ms, updated_ms, confirmed_ms, applied_ms
 FROM review_publications
 WHERE json_extract(payload_json, '$.admittedAttemptId') = '<attempt>'
@@ -281,14 +301,34 @@ ORDER BY created_ms
 LIMIT 10;
 ```
 
-`review_publications` has no attempt column: `$.admittedAttemptId` (older rows: `$.attemptId`) is the only binding, and the phase is the evidence. Never select `payload_json` or `proof_json` content — the payload is private and the row's phase already answers whether the publication was prepared, sent, confirmed, applied, failed, unknown or superseded. The scope-plus-head uniqueness leaves at most two rows per head.
+`review_publications` has no attempt column: `$.admittedAttemptId` (older rows: `$.attemptId`) is the only binding, and the phase is the evidence. Never select `payload_json` or `proof_json` content — the payload is private and the row's phase already answers whether the publication was prepared, sent, confirmed, applied, failed, unknown or superseded. `last_error` is read as existence plus length; its redacted detail is already in the attempt's events. The scope-plus-head uniqueness leaves at most two rows per head.
 
-Close the remaining tables from the Phase 1 row and this query:
+The two coarse tables are read with a time window and a row cap. The window starts 24 hours before the Check run's `started_at`:
 
-- Check: `desired` versus `observed`, `terminal_ms`, `terminal_failure_status`, `recovery_state`, `publication_id`, `last_error`.
+```sql
+SELECT id, stage, error_code, created_at, substr(error, 1, 200) AS error_preview
+FROM review_failures
+WHERE owner = '<owner>' AND repo = '<repo>' AND pr_number = <number>
+  AND head_sha = '<head>'
+  AND created_at >= '<window-start>'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+```sql
+SELECT outcome, COUNT(*) AS deliveries, MAX(created_at) AS last_at
+FROM webhook_deliveries
+WHERE created_at >= '<window-start>' AND created_at < '<window-end>'
+GROUP BY outcome
+LIMIT 10;
+```
+
+`review_failures` timestamps are SQLite UTC text, not epoch milliseconds, and `error_code` is the stable key; `error` is read as a bounded preview. `webhook_deliveries` has no PR or head — it is coarse repo-and-time evidence only.
+
+Close the remaining values from the Phase 1 row and these queries:
+
+- Check: `desired` versus `observed`, `terminal_ms`, `terminal_failure_status`, `recovery_state`, `publication_id`, and `last_error` as existence plus length.
 - Handoff: `settled_ms`, `settled_effects`, `settling_ms`, `settlement_dead_letter`, `cleanup_due_ms`, `foreign_publication_id`.
-- Failures: rows in `review_failures` for this owner, repo, PR and head; `track_id` may be the attempt id, and its timestamps are SQLite UTC text, not epoch milliseconds.
-- Deliveries: `webhook_deliveries` has no PR or head — treat it as coarse repo-and-time evidence only.
 
 ### Failure branches
 
@@ -298,12 +338,12 @@ Choose the branch the ledger supports, not the branch the symptom suggests.
 |---|---|---|
 | No eligible Check for this PR and head | Phase 3b: the one head-matched handoff and its chronology | The delivery was refused, skipped or never arrived for this head, or no Check was registered here. Foreign and unresolved runs are reported and excluded. It says nothing past admission. |
 | Queued or in flight | `enqueued_ms`, `claimed_at_ms`, `launched_at_ms`, `deadline_ms`, `consumer_admission_decided`, `consumer_guard_retry` | The attempt is waiting or held. A deadline still in the future is not a failure, and a run still `in_progress` is not a failed run. |
-| Launch terminal (`launch_state = failed`) | `failed_at_ms`, `result_outcome`, then the attempt's `sandbox_command_finished` and `runner_result` / `runner_fact` | Only that the launch reached a terminal failed state. It is **not** proof that paid execution ran or returned nonzero: classify further — `pre-exec refusal` when no paid command was sent (`paid` absent or false, no `sandbox_command_finished` for the exec), `container loss` when `sandbox_process_observed` reports `lost`/`unavailable` with no exit, `paid exit` only when an attempt-correlated fact carries a non-zero `exit_code` or a runner failure token, else `unknown exit`. |
-| Paid exit proven | the exit fact's `exit_code`, `result_kind`, `runner_fact` | The paid call returned non-zero. The runner's own token is the cause; the wrapper is not. |
+| Launch terminal (`launch_state = failed`) | `failed_at_ms`, `result_outcome`, then the attempt's `sandbox_command_finished` and `sandbox_process_observed` | Only that the launch reached a terminal failed state. It is **not** proof that paid execution ran or returned nonzero: `paid exit` needs an attempt-correlated non-zero `exit_code`; `container loss` needs a positive `lost` or `unavailable` process observation; otherwise the class is `unknown`, and absent execution-start evidence is never read as a refusal. |
+| Paid exit proven | the attempt-correlated `exit_code` in `sandbox_command_finished` | The paid call returned non-zero. The runner's own error class, read from D1, names the cause; the wrapper's status does not. |
 | Lost exec stream | `launched` with no `persisted_at_ms` and no outcome, plus `sandbox_process_observed` and `reconcile_lost_reply_settled` / `_deferred` / `_failed` | The result is unknown, never success. The lost-reply lane probes only and never re-runs the paid step. |
 | `WorkflowInternalError` | Workflow projection, then `workflow_platform_boundary_failed`, `workflow_pre_return_checkpoint` from D1 | The step that failed and whether a durable result already existed. It does not name a Cloudflare-internal fault. |
 | Missing or stale result | `launch_state = launched` with a null `result_outcome`, `has_result` false, or a `persisted` row whose head is not `HEAD` | No result is proven for this head. A result recorded for another head is not this head's result. |
-| Publication or Check failure | `review_publications.phase` (`failed`, `unknown`, `superseded`), `review_checks.last_error`, `terminal_failure_status`, `observed` | The comment or the Check conclusion was not proven applied or not proven visible. |
+| Publication or Check failure | `review_publications.phase` (`failed`, `unknown`, `superseded`), `has_last_error` / `last_error_len`, `terminal_failure_status`, `observed` | The comment or the Check conclusion was not proven applied or not proven visible. |
 | Cleanup hold | `settled_ms` set with `cleanup_due_ms` still set, `sandbox_teardown` / `sandbox_teardown_unproven` | Teardown or release is unproven and the container may still be retained. It says nothing about the review outcome. |
 | Truncated or gapped ledger | `log_budget_exhausted`, `attempt_log_persist_failed`, `side_store_fault`, rows read versus `events` | The ledger is incomplete from that point. Do not fill the gap from another attempt, head or environment. |
 
@@ -317,10 +357,11 @@ A bound read that hits its cap is a partial result, not a silent one: report the
 
 ## Decision Rules
 
-- **Read-only, closed command set.** Allowed: `gh pr view` and `gh api` GET on `repos/<owner>/<repo>/commits/<sha>/check-runs`, both pinned with `--hostname github.com`; `wrangler workflows instances describe`; `wrangler d1 execute <db> --remote --json --command "SELECT ..."`; and the Dashboard pages named above. Every D1 statement is a `SELECT`; every wrangler command carries the environment flag. No workflow trigger, delete, restart, pause, resume, send-event or terminate; no queue send, purge or replay; no deploy, no `wrangler tail` as evidence, and no review retry, rerun or paid execution.
+- **Read-only, closed command set.** Allowed: `gh pr view` with `--repo "github.com/<owner>/<repo>"`, `gh api` GET on `repos/<owner>/<repo>/commits/<sha>/check-runs` with `--hostname github.com`, `wrangler workflows instances describe`, `wrangler d1 execute <db> --remote --json --command "SELECT ..."`, and the Dashboard pages named above. Every D1 statement is a `SELECT`; every wrangler command carries the environment flag. No workflow trigger, delete, restart, pause, resume, send-event or terminate; no queue send, purge or replay; no deploy, no `wrangler tail` as evidence, and no review retry, rerun or paid execution.
 - `scripts/live-smoke-evidence.ts` is paid execution. It is never investigation, and `scripts/mstar-export-review.ts` exports an artifact rather than answering an incident query.
 - **One environment, one head, one selected run, one route** per report. Staging reads carry no `--env`; production reads carry `--env production`. Never compare a fact from one against the fact from the other, and never resolve an unresolved candidate by reading the other environment.
-- **A terminal launch is not an execution proof.** `state = failed` says the launch ended; only an attempt-correlated runner or sandbox fact with a non-zero exit proves a paid non-zero return, and refusal, container loss and unknown exit stay distinct.
+- **A terminal launch is not an execution proof.** `state = failed` says the launch ended. Only an attempt-correlated non-zero `exit_code` proves a paid non-zero return; `container loss` needs a positive `lost` or `unavailable` observation; and when execution-start evidence is absent the class is `unknown`, never refusal.
+- **One incident has a read ceiling.** At most one GitHub page, one Workflow read, twelve D1 statements, four supplemental Dashboard views at 200 rows each, and 20 ids per detail read. Reaching a ceiling makes the result `partial` and stops further reads; it never licenses a broader query.
 - **Bounded reads and previews.** GitHub is one page and at most 20 matching runs; the launch probe is `LIMIT 2`; handoffs are capped at 20; detail is at most 20 ids; Workflow projects at most 40 steps and 10 attempts each with counts shown; `data_json`/`content` are `substr(..., 1, 2000)` previews. No full-table read, no unbounded export, no payload, chunk, error object or step output pasted into the report or the transcript.
 - **Command shapes come from the CLI's own help, and its flags are read honestly.** Every documented flag exists in `wrangler workflows instances describe --help` or `wrangler d1 execute --help` for the installed version. `--truncate-output-limit` truncates step output in the human renderer only — the `--json` branch returns the raw instance — so the transcript is bounded by the `jq` projection, never by a flag.
 - **Evidence hierarchy.** D1 `review_attempt_events` in `ORDER BY ts_ms, id` is the canonical chronology; Workflow instance history is canonical for platform step and retry errors; Workers Logs and Containers are supplemental projections; Queues is current state. A native log gap does not erase a D1 row, and a D1 row does not hold the platform's retry history.

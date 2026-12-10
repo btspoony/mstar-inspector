@@ -378,7 +378,7 @@
       }
     },
     {
-      "id": "check-row-for-another-head",
+      "id": "superseded-head-is-foreign",
       "facts": {
         "environment": "staging",
         "pr_url": "https://github.com/acme/widget/pull/12",
@@ -410,8 +410,9 @@
       },
       "expect": {
         "outcome": "stop",
-        "gate": "G3",
-        "reason": "head-mismatch"
+        "gate": "G7",
+        "reason": "no-admission-for-head",
+        "foreign": 1
       }
     },
     {

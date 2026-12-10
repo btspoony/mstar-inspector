@@ -197,6 +197,11 @@ export function decide(facts: Facts): Decision {
       counts.foreign = (counts.foreign ?? 0) + 1;
       continue;
     }
+    if (row.head_sha !== head) {
+      // A same-PR row for another head is a superseded attempt: foreign, never ranked.
+      counts.foreign = (counts.foreign ?? 0) + 1;
+      continue;
+    }
     counts.eligible = (counts.eligible ?? 0) + 1;
     candidates.push({ run, parsedId, parsedGeneration });
   }
@@ -219,7 +224,6 @@ export function decide(facts: Facts): Decision {
   if (row.generation !== chosen.parsedGeneration) {
     return stop("G5", "generation-mismatch", counts);
   }
-  if (row.head_sha !== head) return stop("G3", "head-mismatch", counts);
   if (row.check_run_id !== null && row.check_run_id !== selected.id) {
     return stop("G5", "check-run-id-mismatch", counts);
   }
@@ -503,6 +507,16 @@ const DOC_CHECKS: DocCheck[] = [
       if (github === undefined) failures.push("the check-runs command is missing");
       else if (!github.includes("[0:20]")) failures.push("the check-runs command has no run cap");
 
+      const failureRead = blocks.find((block) => block.includes("FROM review_failures"));
+      if (failureRead === undefined) failures.push("the failure read is missing");
+      else if (!/LIMIT 20;/.test(failureRead)) failures.push("the failure read is not capped");
+      else if (!failureRead.includes("created_at >=")) failures.push("the failure read has no time window");
+
+      const deliveryCount = blocks.find((block) => block.includes("FROM webhook_deliveries"));
+      if (deliveryCount === undefined) failures.push("the delivery count is missing");
+      else if (!/LIMIT 10;/.test(deliveryCount)) failures.push("the delivery count is not capped");
+      else if (!deliveryCount.includes("created_at <")) failures.push("the delivery count has no window end");
+
       if (!doc.text.includes("partial")) failures.push("partial reads are not disclosed");
       return failures;
     },
@@ -526,11 +540,18 @@ const DOC_CHECKS: DocCheck[] = [
       }
       if (!workflow.includes("| jq ")) return [...failures, "the workflow response is printed unprojected"];
       const program = workflow.slice(workflow.indexOf("| jq "));
-      if (!program.includes(".error.name")) failures.push("the error class is not projected");
-      if (program.includes(".error.message")) failures.push("raw provider messages reach the transcript");
+      if (program.includes(".error")) failures.push("Workflow error text reaches the transcript");
       if (program.includes("output:")) failures.push("raw step output reaches the transcript");
-      if (!program.includes("[0:40]")) failures.push("the step list has no cap");
-      if (!program.includes("[0:10]")) failures.push("the attempt list has no cap");
+      if (!program.includes("--arg attempt")) failures.push("the attempt id is not passed to jq");
+      if (!program.includes("select(.id == $attempt)")) {
+        failures.push("the response is not checked against the attempt id");
+      }
+      if (!/steps: \[\(\(\.steps \/\/ \[\]\)\[0:40\]\)\[\]/.test(program)) {
+        failures.push("the step cap is not bound to .steps");
+      }
+      if (!/attempts: \[\(\(\.attempts \/\/ \[\]\)\[0:10\]\)\[\]/.test(program)) {
+        failures.push("the attempt cap is not bound to .attempts");
+      }
       if (!program.includes("step_count")) failures.push("step truncation is not visible");
       if (!program.includes("attempt_count")) failures.push("attempt truncation is not visible");
       return failures;
@@ -593,8 +614,70 @@ const DOC_CHECKS: DocCheck[] = [
       if (!text.includes("A terminal launch is not an execution proof")) {
         failures.push("a failed launch is still presented as execution proof");
       }
-      for (const label of ["pre-exec refusal", "container loss", "paid exit"]) {
+      for (const label of ["`paid exit`", "`container loss`", "`unknown`"]) {
         if (!text.includes(label)) failures.push(`the ${label} class is not stated`);
+      }
+      if (!text.includes("never refusal")) failures.push("absent execution evidence is not denied as refusal");
+      return failures;
+    },
+  },
+  {
+    id: "doc.admission-events",
+    run: (doc) => {
+      const failures: string[] = [];
+      const blocks = doc.block("sql");
+      const policy = [
+        "webhook_enqueued",
+        "webhook_delivery_refused",
+        "consumer_admission_decided",
+        "consumer_guard_retry",
+        "consumer_delivery_finished",
+        "consumer_drop_decided",
+        "check_update_finished",
+      ];
+      const admissionReads = blocks.filter(
+        (block) => block.includes("delivery_key = '<delivery-key>'") && !block.includes("attempt_id = '<attempt>'"),
+      );
+      if (admissionReads.length < 3) failures.push("the admission chronology is not count plus two pages");
+      for (const block of admissionReads) {
+        if (!block.includes("event IN (")) {
+          failures.push("an admission read is not filtered to the admission event names");
+          continue;
+        }
+        for (const name of policy) {
+          if (!block.includes(`'${name}'`)) failures.push(`an admission read omits ${name}`);
+        }
+      }
+      const boundReads = blocks.filter(
+        (block) => block.includes("attempt_id = '<attempt>'") && block.includes("delivery_key = '<delivery-key>'"),
+      );
+      if (boundReads.length < 3) failures.push("the bound chronology is not count plus two pages");
+      for (const block of boundReads) {
+        if (!block.includes("attempt_id IS NULL AND delivery_key = '<delivery-key>'")) {
+          failures.push("a bound chronology read omits the delivery's unbound rows");
+        }
+      }
+      return failures;
+    },
+  },
+  {
+    id: "doc.redaction-fields",
+    run: (doc) => {
+      const failures: string[] = [];
+      const text = doc.text;
+      if (!text.includes("last_error IS NOT NULL AS has_last_error")) {
+        failures.push("last_error is not reduced to its existence");
+      }
+      if (!text.includes("length(last_error) AS last_error_len")) {
+        failures.push("last_error is not reduced to its length");
+      }
+      for (const selection of doc.block("sql")) {
+        for (const statement of selection.split(";")) {
+          const list = selectListOf(statement);
+          if (/\blast_error\b/.test(list) && !list.includes("last_error IS NOT NULL AS has_last_error")) {
+            failures.push(`raw last_error selected: ${list.replace(/\s+/g, " ").trim().slice(0, 80)}`);
+          }
+        }
       }
       return failures;
     },
@@ -603,11 +686,17 @@ const DOC_CHECKS: DocCheck[] = [
     id: "doc.workers-window",
     run: ({ text }) => {
       const failures: string[] = [];
-      if (!text.includes("Bound the search by **emission time**")) {
+      const windowLine = text.split(/\r?\n/).find((line) => line.includes("emission time"));
+      if (windowLine === undefined) {
         failures.push("the Workers Logs window is not an emission window");
+      } else {
+        if (!windowLine.includes("MIN(ts_ms)")) failures.push("the window start ignores the first event");
+        if (!windowLine.includes("MAX(ts_ms)")) failures.push("the window end ignores the last event");
+        if (!windowLine.includes("non-zero width")) failures.push("the window may be zero-width");
+        if (!windowLine.includes("started_at")) failures.push("no fallback anchor when D1 has no event");
+        if (!windowLine.includes("200 rows")) failures.push("the Dashboard result is not capped");
       }
-      if (!text.includes("non-zero width")) failures.push("the window may be zero-width");
-      if (!text.includes("Sort the Events tab by the mirrored `ts` field")) {
+      if (!/sort the Events tab by the mirrored `ts` field/i.test(text)) {
         failures.push("the projection is not sorted by the mirrored timestamp");
       }
       return failures;
@@ -767,12 +856,27 @@ const SELF_TESTS: SelfTest[] = [
   {
     id: "empty-instance-guard-removed",
     check: "doc.workflow-projection",
-    mutate: (text) => text.replace("jq -e '", "jq '"),
+    mutate: (text) => text.replace("jq -e --arg attempt", "jq --arg attempt"),
   },
   {
-    id: "error-message-exposed",
+    id: "workflow-error-text-reintroduced",
     check: "doc.workflow-projection",
-    mutate: (text) => text.split(".error.name").join(".error.message"),
+    mutate: (text) => text.replace("step_count:", "error_class: .error, step_count:"),
+  },
+  {
+    id: "step-cap-changed",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace("[0:40]", "[0:400]"),
+  },
+  {
+    id: "attempt-cap-changed",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace("[0:10]", "[0:100]"),
+  },
+  {
+    id: "instance-id-guard-removed",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace(" | select(.id == $attempt)", ""),
   },
   {
     id: "step-output-reintroduced",
@@ -805,9 +909,32 @@ const SELF_TESTS: SelfTest[] = [
       text.replace("A terminal launch is not an execution proof", "A terminal launch proves a paid exit"),
   },
   {
-    id: "workers-window-event-time",
+    id: "workers-window-min-anchor-removed",
     check: "doc.workers-window",
-    mutate: (text) => text.replace("Bound the search by **emission time**", "Bound the search by the D1 event-time extrema"),
+    mutate: (text) => text.replace("`MIN(ts_ms) - 30 minutes`", "`the first event`"),
+  },
+  {
+    id: "admission-filter-removed",
+    check: "doc.admission-events",
+    mutate: (text) =>
+      text.replace(
+        "  AND event IN ('webhook_enqueued', 'webhook_delivery_refused',\n                'consumer_admission_decided', 'consumer_guard_retry',\n                'consumer_delivery_finished', 'consumer_drop_decided',\n                'check_update_finished');",
+        ";",
+      ),
+  },
+  {
+    id: "last-error-raw",
+    check: "doc.redaction-fields",
+    mutate: (text) =>
+      text.replace(
+        "last_error IS NOT NULL AS has_last_error, length(last_error) AS last_error_len,",
+        "last_error,",
+      ),
+  },
+  {
+    id: "delivery-window-removed",
+    check: "doc.query-caps",
+    mutate: (text) => text.replace("WHERE created_at >= '<window-start>' AND created_at < '<window-end>'\n", "WHERE 1 = 1\n"),
   },
   {
     id: "permission-name-reintroduced",
