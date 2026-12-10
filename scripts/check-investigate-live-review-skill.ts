@@ -78,6 +78,7 @@ export type Decision = {
   foreign?: number;
   unresolved?: number;
   unparsable?: number;
+  pagePartial?: boolean;
   selectedCheckBound: boolean;
 };
 
@@ -93,6 +94,7 @@ export type Expectation = {
   foreign?: number;
   unresolved?: number;
   unparsable?: number;
+  page_partial?: boolean;
   selected_check_bound?: boolean;
 };
 
@@ -177,9 +179,17 @@ export function decide(facts: Facts): Decision {
 
   const head = facts.head_ref_oid ?? "";
   const runs = facts.check_runs ?? [];
-  const counts: Partial<Decision> = { eligible: 0, foreign: 0, unresolved: 0, unparsable: 0 };
+  const returned = runs.length;
+  const pagePartial = facts.total !== undefined && (facts.total > 20 || facts.total > returned);
+  const counts: Partial<Decision> = {
+    eligible: 0,
+    foreign: 0,
+    unresolved: 0,
+    unparsable: 0,
+    pagePartial,
+  };
   const candidates: { run: CheckRun; parsedId: string; parsedGeneration: number }[] = [];
-  for (const run of runs) {
+  for (const run of runs.slice(0, 20)) {
     if (run.name !== CHECK_NAME) continue;
     const parsed = EXTERNAL_ID_PARTS_RE.exec(run.external_id);
     const parsedId = parsed?.[1];
@@ -207,10 +217,6 @@ export function decide(facts: Facts): Decision {
   }
 
   if (counts.eligible === 0) {
-    const returned = runs.length;
-    const matching = facts.matching ?? runs.filter((run) => run.name === CHECK_NAME).length;
-    const pagePartial =
-      matching > 20 || (facts.total !== undefined && facts.total > returned);
     if (pagePartial) return stop("G4", "page-partial", counts);
     return handoffPath(facts, head, counts);
   }
@@ -499,7 +505,11 @@ const DOC_CHECKS: DocCheck[] = [
       if (github === undefined) failures.push("the check-runs command is missing");
       else {
         if (!github.includes("per_page=100&page=1")) failures.push("the check-runs page is not explicitly sized");
-        if (!github.includes("matching:")) failures.push("the page does not report its matching count");
+        if (!github.includes("check_name=mstar-inspector%20review")) {
+          failures.push("the check-runs page is not filtered by name server-side");
+        }
+        if (!github.includes("completed_at")) failures.push("the run completion time is not projected");
+        if (!github.includes("returned:")) failures.push("the page does not report its returned count");
         if (!github.includes("[0:20]")) failures.push("the check-runs command has no run cap");
       }
 
@@ -543,7 +553,8 @@ const DOC_CHECKS: DocCheck[] = [
       if (!workflow.includes("| jq ")) return [...failures, "the workflow response is printed unprojected"];
       const program = workflow.slice(workflow.indexOf("| jq "));
       if (program.includes(".error")) failures.push("Workflow error text reaches the transcript");
-      if (program.includes("output:")) failures.push("raw step output reaches the transcript");
+      if (program.includes(".output")) failures.push("raw step output reaches the transcript");
+      if (/\bdetails\s*:/.test(program)) failures.push("an alias re-exposes step output under another key");
       if (!program.includes("--arg attempt")) failures.push("the attempt id is not passed to jq");
       if (!program.includes("select(.id == $attempt and")) {
         failures.push("the response is not checked against the attempt id");
@@ -608,9 +619,12 @@ const DOC_CHECKS: DocCheck[] = [
       }
       if (!text.includes("**unresolved**")) failures.push("the unresolved class is not stated");
       if (!text.includes("**foreign**")) failures.push("the foreign class is not stated");
-      if (!text.includes("`matching` exceeds 20")) failures.push("the projection cap is not part of the partial rule");
+      if (!text.includes("`total` exceeds 20")) failures.push("the projection cap is not part of the partial rule");
       if (!text.includes("`total` exceeds `returned`")) {
         failures.push("a truncated page is not part of the partial rule");
+      }
+      if (!text.includes("newest **observed** eligible run")) {
+        failures.push("partial-page selection is not stated as observed-only");
       }
       return failures;
     },
@@ -619,26 +633,64 @@ const DOC_CHECKS: DocCheck[] = [
     id: "doc.launch-classes",
     run: ({ text }) => {
       const failures: string[] = [];
-      if (!text.includes("A terminal launch is not an execution proof")) {
-        failures.push("a failed launch is still presented as execution proof");
+      const lines = text.split(/\r?\n/);
+      const tableRow = lines.find((line) => line.startsWith("| Launch terminal"));
+      const rule = lines.find((line) => line.includes("**A terminal launch is not an execution proof.**"));
+      if (rule === undefined) failures.push("the launch decision rule is missing");
+      else {
+        if (!rule.includes("data.paid = true")) failures.push("the decision rule omits the paid discriminator");
+        if (!rule.includes("never refusal")) failures.push("absent execution evidence is not denied as refusal");
+      }
+      if (tableRow === undefined) {
+        failures.push("the launch failure-table row is missing");
+        return failures;
       }
       for (const label of ["`paid exit`", "`container loss`", "`unknown`"]) {
-        if (!text.includes(label)) failures.push(`the ${label} class is not stated`);
+        if (!tableRow.includes(label)) failures.push(`the failure row omits ${label}`);
       }
-      if (!text.includes("data.paid = true")) failures.push("the paid discriminator is not required");
-      if (!text.includes("data.method = 'run_marked'")) failures.push("the paid command identity is not required");
-      if (!text.includes("`unavailable` is not loss")) failures.push("an unavailable probe is still read as loss");
-      if (!text.includes("never refusal")) failures.push("absent execution evidence is not denied as refusal");
+      if (!tableRow.includes("data.paid = true")) failures.push("the paid discriminator is not required");
+      if (!tableRow.includes("data.method = 'run_marked'")) failures.push("the paid command identity is not required");
+      if (!tableRow.includes("`unavailable` is not loss")) failures.push("an unavailable probe is still read as loss");
       return failures;
     },
   },
   {
     id: "doc.read-budget",
-    run: ({ text }) => {
+    run: (doc) => {
       const failures: string[] = [];
-      if (!text.includes("13 D1 statements")) failures.push("the bound-route statement budget is not stated");
-      if (!text.includes("admission route 6")) failures.push("the admission-route statement budget is not stated");
-      if (!text.includes("no optional D1 reads")) failures.push("the budget leaves room for optional reads");
+      const blocks = doc.block("sql");
+      const admissionBlocks = blocks.filter(
+        (block) =>
+          block.includes("'$.head_sha') = '<head>'") ||
+          block.includes("'$.head_sha') IS NULL") ||
+          block.includes("source = 'consumer'"),
+      );
+      const admission = admissionBlocks.reduce(
+        (total, block) => total + block.split(";").filter((s) => s.trim().length > 0).length,
+        0,
+      );
+      const documented = blocks.reduce(
+        (total, block) => total + block.split(";").filter((s) => s.trim().length > 0).length,
+        0,
+      );
+      const bound = documented - admission;
+      const noCheck = 1 + admission;
+      const selectedNoLaunch = 2 + admission;
+      if (bound !== 13) failures.push(`the documented bound route is ${bound} statements, not 13`);
+      if (noCheck !== 6) failures.push(`the documented no-check admission is ${noCheck} statements, not 6`);
+      if (selectedNoLaunch !== 7) {
+        failures.push(`the documented no-launch admission is ${selectedNoLaunch} statements, not 7`);
+      }
+      const text = doc.text;
+      if (!text.includes("13 required D1 statements")) failures.push("the bound-route budget is not stated");
+      if (!text.includes("reserves one more")) failures.push("the reserved follow-up is not stated");
+      if (!text.includes("selected-Check/no-launch admission documents 7")) {
+        failures.push("the no-launch admission budget is not stated");
+      }
+      if (!text.includes("no-check admission documents 6")) failures.push("the no-check budget is not stated");
+      if (!text.includes("No optional D1 reads beyond that reserve")) {
+        failures.push("the budget leaves room for optional reads");
+      }
       return failures;
     },
   },
@@ -674,6 +726,9 @@ const DOC_CHECKS: DocCheck[] = [
         }
         if (block.includes("'check_update_finished'") || block.includes("'webhook_enqueued'")) {
           failures.push("an admission read includes an execution- or webhook-scoped event");
+        }
+        if (!/^SELECT id, ts_ms, attempt_id,/m.test(block) && !block.includes("COUNT(DISTINCT attempt_id)")) {
+          failures.push("an admission read does not project the delivery's attempt id");
         }
       }
       const boundReads = blocks.filter(
@@ -722,17 +777,20 @@ const DOC_CHECKS: DocCheck[] = [
       if (windowLine === undefined) {
         failures.push("the Workers Logs window is not an emission window");
       } else {
-        if (!windowLine.includes("MIN(ts_ms)")) failures.push("the window start ignores the first event");
+        if (!windowLine.includes("max(MIN(ts_ms) - 30 minutes, now - 7 days)")) {
+          failures.push("the window start is not clipped to retention");
+        }
         if (!windowLine.includes("min(MAX(ts_ms) + 30 minutes, now)")) {
           failures.push("the window end is not clamped to now");
         }
-        if (!windowLine.includes("non-zero width")) failures.push("the window may be zero-width");
-        if (!windowLine.includes("seven-day")) failures.push("the window is not clamped to retention");
-        if (!windowLine.includes("unusable anchor")) failures.push("an unusable anchor has no stop");
+        if (!windowLine.includes("never wider than the retention window")) {
+          failures.push("the window may exceed retention");
+        }
+        if (!windowLine.includes("unavailable")) failures.push("a lost overlap has no unavailable stop");
         if (!windowLine.includes("200 rows")) failures.push("the Dashboard result is not capped");
       }
       const containerLine = text.split(/\r?\n/).find((line) => line.includes("containers` dataset"));
-      if (containerLine === undefined || !containerLine.includes("same padded incident interval")) {
+      if (containerLine === undefined || !containerLine.includes("same clipped interval")) {
         failures.push("the container search is not bounded by the incident interval");
       }
       if (!/sort the Events tab by the mirrored `ts` field/i.test(text)) {
@@ -822,6 +880,9 @@ function caseFailures(testCase: Fixture["cases"][number]): string[] {
   }
   if (expected.unattributable !== undefined && decision.unattributable !== expected.unattributable) {
     failures.push(`unattributable ${decision.unattributable}, expected ${expected.unattributable}`);
+  }
+  if (expected.page_partial !== undefined && (decision.pagePartial ?? false) !== expected.page_partial) {
+    failures.push(`page partial ${decision.pagePartial}, expected ${expected.page_partial}`);
   }
   return failures;
 }
@@ -930,7 +991,12 @@ const SELF_TESTS: SelfTest[] = [
   {
     id: "step-output-reintroduced",
     check: "doc.workflow-projection",
-    mutate: (text) => text.replace("step_count:", "output: ((.output // \"\") | tostring | .[0:200]), step_count:"),
+    mutate: (text) => text.replace("step_count:", 'output: ((.output // "") | tostring | .[0:200]), step_count:'),
+  },
+  {
+    id: "details-alias-output",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace("step_count:", "details: .output, step_count:"),
   },
   {
     id: "handoff-head-filter-removed",
@@ -964,7 +1030,11 @@ const SELF_TESTS: SelfTest[] = [
   {
     id: "workers-window-min-anchor-removed",
     check: "doc.workers-window",
-    mutate: (text) => text.replace("`MIN(ts_ms) - 30 minutes`", "`the first event`"),
+    mutate: (text) =>
+      text.replace(
+        "max(MIN(ts_ms) - 30 minutes, now - 7 days)",
+        "MIN(ts_ms) - 30 minutes",
+      ),
   },
   {
     id: "admission-filter-removed",
@@ -1009,6 +1079,11 @@ const SELF_TESTS: SelfTest[] = [
     mutate: (text) => text.replace("?per_page=100&page=1", ""),
   },
   {
+    id: "check-name-filter-removed",
+    check: "doc.query-caps",
+    mutate: (text) => text.replace("&check_name=mstar-inspector%20review", ""),
+  },
+  {
     id: "failure-preview-reintroduced",
     check: "doc.redaction-fields",
     mutate: (text) =>
@@ -1025,7 +1100,7 @@ const SELF_TESTS: SelfTest[] = [
   {
     id: "read-budget-optional-room",
     check: "doc.read-budget",
-    mutate: (text) => text.replace("no optional D1 reads", "optional reads allowed"),
+    mutate: (text) => text.replace("No optional D1 reads beyond that reserve", "Optional D1 reads are allowed"),
   },
   {
     id: "permission-name-reintroduced",
@@ -1087,6 +1162,14 @@ function mutatedCaseFailures(fixture: Fixture): { id: string; failures: string[]
   } else {
     hidden.expect.attempt_id = "9d2a6c48-3f11-4f7e-8a2b-5c6d7e8f9a01";
     results.push({ id: "model.foreign-run-selected", failures: caseFailures(hidden) });
+  }
+
+  const partial = clonedCase(fixture, "eligible-on-partial-page");
+  if (partial === undefined) {
+    results.push({ id: "model.partial-selection-hidden", failures: ["case is missing"] });
+  } else {
+    partial.expect.page_partial = false;
+    results.push({ id: "model.partial-selection-hidden", failures: caseFailures(partial) });
   }
   return results;
 }

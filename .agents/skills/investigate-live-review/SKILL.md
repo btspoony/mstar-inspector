@@ -58,10 +58,10 @@ wrangler d1 execute "$D1" --remote --json $ENV_FLAG --command "$SQL"
 
 ```bash
 gh pr view "$PR_CANONICAL" --repo "github.com/$OWNER/$REPO" --json number,state,headRefOid,headRefName,updatedAt
-gh api --hostname github.com "repos/$OWNER/$REPO/commits/$HEAD/check-runs?per_page=100&page=1" --jq '{total: .total_count, returned: (.check_runs | length), matching: ([.check_runs[] | select(.name == "mstar-inspector review")] | length), runs: [.check_runs[] | select(.name == "mstar-inspector review") | {id, external_id, status, conclusion, started_at}] | .[0:20]}'
+gh api --hostname github.com "repos/$OWNER/$REPO/commits/$HEAD/check-runs?per_page=100&page=1&check_name=mstar-inspector%20review" --jq '{total: .total_count, returned: (.check_runs | length), runs: [.check_runs[] | {id, external_id, status, conclusion, completed_at, started_at}] | .[0:20]}'
 ```
 
-`HEAD` is `headRefOid` from the first command. Both commands are pinned to `github.com`, so a configured Enterprise default cannot answer for this PR. The check-runs request is one explicitly sized page (`per_page=100&page=1`), filtered to `mstar-inspector review` **before** the 20-run slice, and it reports three counts: `total` (every run on the commit), `returned` (runs in the page) and `matching` (review runs in the page). The page is **partial** when `matching` exceeds 20 or `total` exceeds `returned`; a run that is not on the page cannot be selected.
+`HEAD` is `headRefOid` from the first command. Both commands are pinned to `github.com`, so a configured Enterprise default cannot answer for this PR. The check-runs request is one explicitly sized page, filtered server-side by `check_name` and cut to 20 runs; it reports `total` (matching runs on the commit) and `returned` (matching runs in the page). The page is **partial** when `total` exceeds 20 or `total` exceeds `returned`, and the selection is then the newest **observed** eligible run: an off-page newer run may exist, the report says so, and the confidence caps at `Medium`. A run that is not on the page cannot be selected.
 
 - **G3 — one head.** `HEAD` is the only head this investigation may use. A D1 row, Workflow instance or log line whose `head_sha` is not `HEAD` belongs to a different attempt: it may explain *why this head superseded another*, but it is never evidence about this head's review.
 - **G4 — classify before selecting.** Every candidate carries `external_id` shaped `mstar-check:v1:<check-attempt-uuid>:<generation>`; a run whose `external_id` is empty, unparsable or foreign is recorded as `unparsable` and dropped. The remaining candidates are classified against **this environment's D1** and **this PR** with one bounded lookup:
@@ -82,7 +82,7 @@ LIMIT 20;
   - **foreign** — a row exists here but belongs to another PR or head: a sibling PR sharing this commit, or a superseded head. Reported by id, never selected.
   - **unresolved** — no row in this environment's D1: the run belongs to another deployment or another system, or its Check was never registered here. Reported, never selected, and never resolved by reading the other environment.
 
-  Select the candidate with the greatest `started_at`, then the greater numeric run `id`, **among eligible candidates only**. A newer foreign or unresolved run is listed with its class and does not hide the requested PR's own Check. No eligible candidate and the page was complete → **admission-only route**; continue at Phase 3b and record the foreign and unresolved classes in the admission report. No eligible candidate on a **partial** page → stop with `Unconfirmed page-partial`: the target may simply be off-page, so this is not absence and must not be reported as a no-check PR.
+  Select the candidate with the greatest `started_at`, then the greater numeric run `id`, **among eligible candidates only**. On a partial page that is the newest **observed** eligible run, and the report states `page-partial`. A newer foreign or unresolved run is listed with its class and does not hide the requested PR's own Check. No eligible candidate and the page was complete → **admission-only route**; continue at Phase 3b and record the foreign and unresolved classes in the admission report. No eligible candidate on a **partial** page → stop with `Unconfirmed page-partial`: the target may simply be off-page, so this is not absence and must not be reported as a no-check PR.
 - **G5 — the selected row's identities all agree.** Its `id` equals the parsed UUID, `generation` equals the parsed generation, `external_id` equals the run's value, `owner`/`repo`/`pr_number` equal the requested PR, and `check_run_id` is `NULL` (the remote id was never proven — unproven, not absent) or equal to the run's `id`. Any disagreement stops with its own reason — `check-id-mismatch`, `generation-mismatch`, `scope-mismatch`, `check-run-id-mismatch` — because the lookup's uniqueness proves none of them alone. The head was already compared when the candidate was classified.
 
 ### Phase 2 — Bind the selected Check to exactly one execution
@@ -163,7 +163,8 @@ WHERE json_extract(payload_json, '$.owner') = '<owner>'
 With one proven handoff, read the delivery's admission chronology and nothing else:
 
 ```sql
-SELECT COUNT(*) AS events, MIN(ts_ms) AS first_ts_ms, MAX(ts_ms) AS last_ts_ms
+SELECT COUNT(*) AS events, COUNT(DISTINCT attempt_id) AS attempt_ids,
+       MIN(ts_ms) AS first_ts_ms, MAX(ts_ms) AS last_ts_ms
 FROM review_attempt_events
 WHERE delivery_key = '<delivery-key>'
   AND source = 'consumer'
@@ -174,7 +175,7 @@ WHERE delivery_key = '<delivery-key>'
 ```
 
 ```sql
-SELECT id, ts_ms, source, event, phase, stage, outcome, error_code
+SELECT id, ts_ms, attempt_id, source, event, phase, stage, outcome, error_code
 FROM review_attempt_events
 WHERE delivery_key = '<delivery-key>'
   AND source = 'consumer'
@@ -187,7 +188,7 @@ LIMIT 100;
 ```
 
 ```sql
-SELECT id, ts_ms, source, event, phase, stage, outcome, error_code
+SELECT id, ts_ms, attempt_id, source, event, phase, stage, outcome, error_code
 FROM review_attempt_events
 WHERE delivery_key = '<delivery-key>'
   AND source = 'consumer'
@@ -200,7 +201,7 @@ ORDER BY ts_ms DESC, id DESC
 LIMIT 50;
 ```
 
-Count and both pages carry the same filter: `source = 'consumer'` plus the consumer event names. That is deliberately narrower than the event catalog — `check_update_finished` from source `check` is execution-scoped and is excluded, as are the `workflow`, `runner` and `sandbox` sources, so no attempt-scoped or execution fact can enter this chronology. The delivery's enqueue instant is on the handoff row (`enqueued_ms`, `created_ms`), not in this list. A delivery's pre-admission rows are unbudgeted, so the forward page and the reverse terminal window are a **partial** read: report the count beside the rows read, and say `partial` whenever they differ.
+Count and both pages carry the same filter: `source = 'consumer'` plus the consumer event names. These are consumer-owned **delivery** facts, not an attempt-free history: rows are included whether or not they carry this delivery's `attempt_id`, and that UUID is reported as the handoff's own admission id — never as the selected Check's execution. `check_update_finished` from source `check`, and the `workflow`, `runner` and `sandbox` sources, stay out of this chronology. A delivery's pre-admission rows are unbudgeted, so the forward page and the reverse terminal window are a **partial** read: report the count beside the rows read, and say `partial` whenever they differ.
 
 Then write the **admission report** and stop. No Workflow instance is bound by this route — a handoff may already carry an attempt UUID, but this route never attributes it to the selected Check — and there is no publication to close, so Phases 3, 4 and 7 do not run and no execution boundary may be claimed.
 
@@ -276,7 +277,7 @@ Both are bounded previews, named so nothing reads them as whole: the `substr(...
 
 ### Phase 5 — Workers Logs projection (supplemental, at most seven days)
 
-In the Cloudflare Dashboard, open **Workers & Pages → the resolved Worker → Observability**, or the account **Queries** page, and filter `$metadata.service` to the resolved Worker name and `attempt_id` to the attempt. Bound the search by **emission time**: start at `MIN(ts_ms) - 30 minutes` and end at `min(MAX(ts_ms) + 30 minutes, now)` — a padded lower bound, a non-zero width, and never a future end. When the D1 count returned no anchor, use the Check run's `started_at` and pad it the same way. If the start is older than the provider's seven-day log retention, the surface cannot hold the evidence: record `unusable anchor` and stop this supplemental read rather than widening the window. Cap the result at 200 rows and sort the Events tab by the mirrored `ts` field. Add `log_type = "review_attempt_event"` when only the compact mirror is wanted; the runbook's saved queries cover the recurring slices, including `review-runner-stderr` for sanitized forwarded runner stderr.
+In the Cloudflare Dashboard, open **Workers & Pages → the resolved Worker → Observability**, or the account **Queries** page, and filter `$metadata.service` to the resolved Worker name and `attempt_id` to the attempt. Bound the search by **emission time**, clipped to what the surface still retains: start at `max(MIN(ts_ms) - 30 minutes, now - 7 days)` and end at `min(MAX(ts_ms) + 30 minutes, now)` — padded, never a future end, and never wider than the retention window. When the D1 count returned no anchor, use the Check run's `started_at` and clip it the same way. A padding that crosses the retention boundary clips the window; it does not discard the retained part. If no retained overlap remains, or the Check fallback anchor is itself unusable, mark this supplemental surface **unavailable** and continue on D1. Cap the result at 200 rows and sort the Events tab by the mirrored `ts` field. Add `log_type = "review_attempt_event"` when only the compact mirror is wanted; the runbook's saved queries cover the recurring slices, including `review-runner-stderr` for sanitized forwarded runner stderr.
 
 Ingestion order is not event order: never derive chronology from this surface. The mirror omits `data` and `content`, so it can confirm an event happened and cannot establish settlement or cut kind. A gap at the edge of the window is an emission-window limit, not a missing event.
 
@@ -286,7 +287,7 @@ The optional Observability query API is outside this skill's contract: its prere
 
 Open **Workers & Pages → Queues → the resolved queue** for backlog, oldest-message age, consumer concurrency, lag, retries and current dead-letter messages. This is current state: there is no durable message history and no native replay, and a DLQ message without an active consumer is deleted after four days.
 
-Open **Workers & Pages → Observability → Logs**, select the `containers` dataset, and search only the same padded incident interval as Phase 5 (`MIN(ts_ms) - 30 minutes` through `min(MAX(ts_ms) + 30 minutes, now)`, or the Check-time fallback), for the attempt UUID or the resolved container application. Cap the result at 200 rows. This covers the container application's own output; the paid runner's piped stderr is forwarded through the Durable Object to Workers Logs and is read there, not here. Container fields are account-dependent — use dataset discovery or text search instead of assuming an `attempt_id` column.
+Open **Workers & Pages → Observability → Logs**, select the `containers` dataset, and search only the same clipped interval as Phase 5 (`max(MIN(ts_ms) - 30 min, now - 7 days)` through `min(MAX(ts_ms) + 30 min, now)`, or the Check-time fallback), for the attempt UUID or the resolved container application. A window with no retained overlap means this surface is unavailable, not empty. Cap the result at 200 rows. This covers the container application's own output; the paid runner's piped stderr is forwarded through the Durable Object to Workers Logs and is read there, not here. Container fields are account-dependent — use dataset discovery or text search instead of assuming an `attempt_id` column.
 
 `wrangler tail` shows future events only. It is not historical evidence and does not belong in this investigation.
 
@@ -365,7 +366,7 @@ A bound read that hits its cap is a partial result, not a silent one: report the
 - `scripts/live-smoke-evidence.ts` is paid execution. It is never investigation, and `scripts/mstar-export-review.ts` exports an artifact rather than answering an incident query.
 - **One environment, one head, one selected run, one route** per report. Staging reads carry no `--env`; production reads carry `--env production`. Never compare a fact from one against the fact from the other, and never resolve an unresolved candidate by reading the other environment.
 - **A terminal launch is not an execution proof.** `state = failed` says the launch ended. `paid exit` requires `sandbox_command_finished` with `data.paid = true`, `data.method = 'run_marked'` and a non-zero `data.exit_code`; an unpaid command's exit proves nothing about the paid step. `container loss` requires a positive `lost` observation — `unavailable` is not loss — and anything else, including absent execution-start evidence, is `unknown`, never refusal.
-- **One incident has a read budget.** The bound route requires 13 D1 statements and the admission route 6, and those are the budgets: there are no optional D1 reads. On top of that, one GitHub page, one Workflow read, four supplemental Dashboard views at 200 rows each, and 20 ids per detail read. Reaching a budget makes the result `partial` and stops further reads; it never licenses a broader query.
+- **One incident has a read budget, counted from the documented statements.** The bound route documents 13 required D1 statements and reserves one more for a deciding scalar (14); selected-Check/no-launch admission documents 7; no-check admission documents 6. No optional D1 reads beyond that reserve. Adding a statement means updating the count in the same change.
 - **Bounded reads and previews.** GitHub is one page and at most 20 matching runs; the launch probe is `LIMIT 2`; handoffs are capped at 20; detail is at most 20 ids; Workflow projects at most 40 steps and 10 attempts each with counts shown; `data_json`/`content` are `substr(..., 1, 2000)` previews. No full-table read, no unbounded export, no payload, chunk, error object or step output pasted into the report or the transcript.
 - **Command shapes come from the CLI's own help, and its flags are read honestly.** Every documented flag exists in `wrangler workflows instances describe --help` or `wrangler d1 execute --help` for the installed version. `--truncate-output-limit` truncates step output in the human renderer only — the `--json` branch returns the raw instance — so the transcript is bounded by the `jq` projection, never by a flag.
 - **Evidence hierarchy.** D1 `review_attempt_events` in `ORDER BY ts_ms, id` is the canonical chronology; Workflow instance history is canonical for platform step and retry errors; Workers Logs and Containers are supplemental projections; Queues is current state. A native log gap does not erase a D1 row, and a D1 row does not hold the platform's retry history.

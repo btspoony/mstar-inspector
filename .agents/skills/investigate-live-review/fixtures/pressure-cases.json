@@ -1222,7 +1222,8 @@
         "outcome": "stop",
         "gate": "G4",
         "reason": "page-partial",
-        "foreign": 1
+        "foreign": 1,
+        "page_partial": true
       }
     },
     {
@@ -1274,7 +1275,65 @@
         "outcome": "stop",
         "gate": "G4",
         "reason": "page-partial",
-        "foreign": 1
+        "foreign": 1,
+        "page_partial": true
+      }
+    },
+    {
+      "id": "eligible-on-partial-page",
+      "facts": {
+        "environment": "staging",
+        "pr_url": "https://github.com/acme/widget/pull/12",
+        "head_ref_oid": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+        "total": 25,
+        "check_runs": [
+          {
+            "id": 9001,
+            "name": "mstar-inspector review",
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "status": "completed",
+            "started_at": "2026-12-06T10:00:00Z"
+          }
+        ],
+        "check_rows": [
+          {
+            "id": "1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f",
+            "attempt_key": "[key-a]",
+            "generation": 1,
+            "external_id": "mstar-check:v1:1c9f8e70-4a2b-4c3d-9e5f-6a7b8c9d0e1f:1",
+            "check_run_id": 9001,
+            "head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "owner": "acme",
+            "repo": "widget",
+            "pr_number": 12
+          }
+        ],
+        "launches": [
+          {
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "attempt_key": "[key-a]",
+            "attempt_generation": 1,
+            "state": "persisted"
+          }
+        ],
+        "handoffs": [
+          {
+            "delivery_key": "[dk-a]",
+            "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+            "payload_head_sha": "6f1c2b0e5a4d3c2b1a09f8e7d6c5b4a39281706f",
+            "state": "created",
+            "created_ms": 1765000000000
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "proceed",
+        "gate": null,
+        "reason": "bound",
+        "attempt_id": "19fc3181-690f-4b61-a725-e55163932673",
+        "selected_check_bound": true,
+        "page_partial": true,
+        "eligible": 1
       }
     }
   ]
