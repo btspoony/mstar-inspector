@@ -201,12 +201,14 @@ describe("review route — a deterministic input refusal is never retried", () =
     const db = await createSeededTestD1();
     db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
         startAttempt: async (deps, ref) => {
+          started.push(ref);
           await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
         },
       },
@@ -223,6 +225,24 @@ describe("review route — a deterministic input refusal is never retried", () =
     expect(h.sandbox.markedCalls).toHaveLength(0);
     expect(failureRows(db)).toHaveLength(1);
     expect(failureRows(db)[0]!.error_code).toBe("review.input.oversized");
+
+    // The refusal's no-paid-work proof, on the durable records: the container
+    // existed, was torn down, capacity was released, and the launch row never
+    // reached a paid state.
+    expect(h.sandbox.provisionCalls).toBe(1);
+    expect(h.sandbox.destroyCalls).toBe(1);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_inflight").get()).toEqual({ n: 0 });
+    const launch = db.raw
+      .prepare(
+        "SELECT state, launched_at_ms, persisted_at_ms, result_json FROM review_launches WHERE attempt_id = ?",
+      )
+      .get(started[0]!.attemptId) as {
+        state: string;
+        launched_at_ms: number | null;
+        persisted_at_ms: number | null;
+        result_json: string | null;
+      };
+    expect(launch).toEqual({ state: "abandoned", launched_at_ms: null, persisted_at_ms: null, result_json: null });
   });
 });
 

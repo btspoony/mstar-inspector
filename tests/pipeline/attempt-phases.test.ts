@@ -323,6 +323,43 @@ describe("createCheckSettlement", () => {
     expect(await settlement.abandon(HANDLE, "proof is not durable", { outcome: "publication-unknown" })).toBe(true);
     expect(abandoned).toEqual({ reason: "proof is not durable", outcome: "publication-unknown" });
   });
+
+  /** The give-up lane freezes its category from the outcome the send carried. */
+  async function giveUpOutcome(
+    terminalize: () => Promise<void>,
+    checkBudgets: { terminalizeMs: number; updateMs: number; degraded: boolean } | null,
+  ): Promise<string | undefined> {
+    const { deps } = await makeDeps();
+    let abandoned: { outcome?: string; budgetExhaustion?: unknown } | undefined;
+    deps.checks = {
+      begin: async () => HANDLE,
+      terminalize,
+      abandonTerminalize: async (input) => {
+        abandoned = { outcome: input.outcome, budgetExhaustion: input.budgetExhaustion };
+        return true;
+      },
+    };
+    const settlement = createCheckSettlement({
+      deps,
+      payload: makePayload(),
+      attemptId: ATTEMPT_ID,
+      checkBudgets,
+      deadlineMs: Date.now() + 900_000,
+    });
+    settlement.handle = HANDLE;
+    await settlement.terminalize(null, "input-refused");
+    return abandoned?.outcome;
+  }
+
+  test("a terminalize hook fault hands the refusal outcome to the give-up freeze", async () => {
+    expect(await giveUpOutcome(async () => { throw new Error("hook exploded"); }, null)).toBe("input-refused");
+  });
+
+  test("a terminalize budget timeout hands the refusal outcome to the give-up freeze", async () => {
+    expect(
+      await giveUpOutcome(() => new Promise<void>(() => {}), { terminalizeMs: 5, updateMs: 5, degraded: false }),
+    ).toBe("input-refused");
+  });
 });
 
 describe("prepareAttempt", () => {
@@ -11128,9 +11165,15 @@ describe("the adoption-input inspection and its typed refusal", () => {
         changedLines: null,
         sendAttemptPublicationId: null,
       },
-      new WorkflowInputOverflowError(2_048, 1_024, ["diffText"]),
+      new WorkflowInputOverflowError(2_048, 1_024, ["diffText"], SHA),
     );
-    expect(failure).toMatchObject({ class: "failure", code: "review.input.oversized", phase: "prepare" });
+    expect(failure).toMatchObject({
+      class: "failure",
+      code: "review.input.oversized",
+      phase: "prepare",
+      // The resolved head rides the refusal: a replay has no prepared checkpoint.
+      headSha: SHA,
+    });
     if (failure === null) throw new Error("the typed refusal produced no record");
     expect(FAILURE_SUMMARIES[failureCodeOf(failure)]).toContain("Nothing was charged");
   });
@@ -11165,7 +11208,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
         changedLines: null,
         sendAttemptPublicationId: null,
       },
-      new WorkflowInputOverflowError(2_048, 1_024, ["diffText"]),
+      new WorkflowInputOverflowError(2_048, 1_024, ["diffText"], SHA),
     );
     if (failure === null) throw new Error("the typed refusal produced no record");
 
