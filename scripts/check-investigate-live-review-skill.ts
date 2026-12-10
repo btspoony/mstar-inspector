@@ -55,6 +55,7 @@ export type Facts = {
   pr_url: string;
   head_ref_oid?: string;
   total?: number;
+  returned?: number;
   matching?: number;
   check_runs?: CheckRun[];
   check_rows?: CheckRow[];
@@ -179,7 +180,7 @@ export function decide(facts: Facts): Decision {
 
   const head = facts.head_ref_oid ?? "";
   const runs = facts.check_runs ?? [];
-  const returned = runs.length;
+  const returned = facts.returned ?? runs.length;
   const pagePartial = facts.total !== undefined && (facts.total > 20 || facts.total > returned);
   const counts: Partial<Decision> = {
     eligible: 0,
@@ -505,6 +506,7 @@ const DOC_CHECKS: DocCheck[] = [
       if (github === undefined) failures.push("the check-runs command is missing");
       else {
         if (!github.includes("per_page=100&page=1")) failures.push("the check-runs page is not explicitly sized");
+        if (!github.includes("filter=all")) failures.push("the page does not describe the full matching population");
         if (!github.includes("check_name=mstar-inspector%20review")) {
           failures.push("the check-runs page is not filtered by name server-side");
         }
@@ -553,8 +555,9 @@ const DOC_CHECKS: DocCheck[] = [
       if (!workflow.includes("| jq ")) return [...failures, "the workflow response is printed unprojected"];
       const program = workflow.slice(workflow.indexOf("| jq "));
       if (program.includes(".error")) failures.push("Workflow error text reaches the transcript");
-      if (program.includes(".output")) failures.push("raw step output reaches the transcript");
-      if (/\bdetails\s*:/.test(program)) failures.push("an alias re-exposes step output under another key");
+      if (/\.output|\.\s*"output"|\[\s*"output"\s*\]|\bdetails\b|\bstep_output\b/.test(program)) {
+        failures.push("step output is reachable through a literal or an alias");
+      }
       if (!program.includes("--arg attempt")) failures.push("the attempt id is not passed to jq");
       if (!program.includes("select(.id == $attempt and")) {
         failures.push("the response is not checked against the attempt id");
@@ -691,6 +694,13 @@ const DOC_CHECKS: DocCheck[] = [
       if (!text.includes("No optional D1 reads beyond that reserve")) {
         failures.push("the budget leaves room for optional reads");
       }
+      if (!text.includes("one GitHub page")) failures.push("the GitHub page ceiling is not stated");
+      if (!text.includes("one Workflow read")) failures.push("the Workflow read ceiling is not stated");
+      if (!text.includes("four supplemental Dashboard views")) {
+        failures.push("the Dashboard view ceiling is not stated");
+      }
+      if (!text.includes("200 rows each")) failures.push("the Dashboard row cap is not stated");
+      if (!text.includes("capped at 20 messages")) failures.push("the Queue/DLQ cap is not stated");
       return failures;
     },
   },
@@ -997,6 +1007,16 @@ const SELF_TESTS: SelfTest[] = [
     id: "details-alias-output",
     check: "doc.workflow-projection",
     mutate: (text) => text.replace("step_count:", "details: .output, step_count:"),
+  },
+  {
+    id: "details-in-step-object",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace("{name, type, success", "{name, details: .output, type, success"),
+  },
+  {
+    id: "step-output-in-step-object",
+    check: "doc.workflow-projection",
+    mutate: (text) => text.replace("{name, type, success", "{name, step_output: .output, type, success"),
   },
   {
     id: "handoff-head-filter-removed",
