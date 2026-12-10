@@ -1255,29 +1255,52 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
      * soft-deleted and only ITS repo claim row is released. The installation
      * association (`workspace_installations`), the App chain and every
      * historical review/PR/finding/failure row stay — they keep `target_id`
-     * for the revival a re-add performs. Both statements carry the same
-     * workspace guard, so a foreign or already-removed target writes nothing
-     * (the claim DELETE matches through the target row's own columns, which
-     * do not exist for a row this workspace cannot see).
+     * for the revival a re-add performs.
+     *
+     * Both guards live INSIDE the batch: the soft-delete re-checks that the
+     * actor still holds a live owner/admin membership (a demotion between the
+     * route's check and this write changes zero rows), and the claim DELETE
+     * runs only when the immediately preceding UPDATE changed that live row
+     * (`changes() > 0`) — so a refused concurrent repeat can never release a
+     * claim re-acquired after the first detach. The probe names a zero-change
+     * refusal as `forbidden` (lost authority) vs `not_found` (already gone).
      */
-    async remove(workspaceId: string, targetId: string): Promise<boolean> {
+    async remove(
+      workspaceId: string,
+      targetId: string,
+      actorUserId: string,
+    ): Promise<"removed" | "not_found" | "forbidden"> {
       const results = await db.batch([
         db
           .prepare(
             `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE ${LIVE_TARGET}`,
+             WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL
+               AND EXISTS (SELECT 1 FROM workspace_members wm
+                             JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
+                            WHERE wm.workspace_id = review_targets.workspace_id
+                              AND wm.user_id = ? AND wm.role IN ('owner','admin'))`,
           )
-          .bind(targetId, workspaceId),
+          .bind(targetId, workspaceId, actorUserId),
         db
           .prepare(
             `DELETE FROM installation_repo_claims
-              WHERE workspace_id = ?
+              WHERE changes() > 0
+                AND workspace_id = ?
                 AND app_id = (SELECT app_id FROM review_targets WHERE id = ? AND workspace_id = ?)
                 AND repo_id = (SELECT repo_id FROM review_targets WHERE id = ? AND workspace_id = ?)`,
           )
           .bind(workspaceId, targetId, workspaceId, targetId, workspaceId),
+        db
+          .prepare(
+            `SELECT EXISTS (SELECT 1 FROM workspace_members wm
+                              JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
+                             WHERE wm.workspace_id = ? AND wm.user_id = ? AND wm.role IN ('owner','admin')) AS manager`,
+          )
+          .bind(workspaceId, actorUserId),
       ]);
-      return (results[0]?.meta.changes ?? 0) > 0;
+      if ((results[0]?.meta.changes ?? 0) > 0) return "removed";
+      const verdict = results[2]?.results?.[0] as { manager: number } | undefined;
+      return verdict?.manager === 1 ? "not_found" : "forbidden";
     },
   };
 }

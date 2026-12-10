@@ -29,11 +29,24 @@ const WEBHOOK_SECRET = "test-webhook";
 
 type Sent = { send: Mock<(message: ReviewJobPayload) => Promise<void>>; payloads: ReviewJobPayload[] };
 
-function makeEnv(db: TestD1): { env: Env; sent: Sent } {
+function makeEnv(db: TestD1, options: { beforeRemoveBatch?: () => void } = {}): { env: Env; sent: Sent } {
   const payloads: ReviewJobPayload[] = [];
   const send = mock(async (message: ReviewJobPayload) => {
     payloads.push(message);
   });
+  const hook = options.beforeRemoveBatch;
+  const wrappedDb = hook === undefined
+    ? db
+    : {
+        raw: db.raw,
+        prepare: db.prepare.bind(db),
+        batch: (statements: Parameters<TestD1["batch"]>[0]) => {
+          // The remove route's only batch is the detach pair; fire the
+          // concurrent writer right before it executes.
+          hook();
+          return db.batch(statements);
+        },
+      } as unknown as TestD1;
   const env = {
     REVIEW_QUEUE: { send } as unknown as Env["REVIEW_QUEUE"],
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} } as unknown as Env["IDEMPOTENCY_KV"],
@@ -42,7 +55,7 @@ function makeEnv(db: TestD1): { env: Env; sent: Sent } {
     DEPLOYMENT_MODE: "self-hosted",
     DASHBOARD_SESSION_SECRET: SESSION_SECRET,
     DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
-    DB: db,
+    DB: wrappedDb,
   } as unknown as Env;
   return { env, sent: { send, payloads } };
 }
@@ -77,7 +90,7 @@ type World = {
   malloryUserId: string;
 };
 
-async function world(): Promise<World> {
+async function world(options: { beforeRemoveBatch?: (w: { db: TestD1; malloryUserId: string }) => void } = {}): Promise<World> {
   const db = createMigratedTestD1();
   await createUser(db, { login: "mallory", role: "member" });
   await createUser(db, { login: "trudy", role: "member" });
@@ -159,7 +172,10 @@ async function world(): Promise<World> {
       "INSERT OR REPLACE INTO review_runtime_settings (key, value, updated_at) VALUES ('review.route.workflow', 'on', datetime('now'))",
     )
     .run();
-  const { env, sent } = makeEnv(db);
+  const onRemoveBatch = options.beforeRemoveBatch;
+  const { env, sent } = makeEnv(db, {
+    beforeRemoveBatch: onRemoveBatch === undefined ? undefined : () => onRemoveBatch({ db, malloryUserId }),
+  });
   return { db, env, sent, appId, targetId, foreignTargetId, malloryUserId };
 }
 
@@ -271,6 +287,41 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
       .query("SELECT outcome FROM webhook_deliveries WHERE app_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
       .get(w.appId) as { outcome: string };
     expect(delivery.outcome).toBe("ignored");
+  });
+
+  test("a concurrent repeat after re-claiming cannot delete the newly acquired claim", async () => {
+    const w = await world();
+    expect((await post(removePath(w.targetId), "mallory", w.env)).status).toBe(200);
+    // Between the first detach and the refused repeat, the same workspace
+    // claims the repository again (the target row is still soft-deleted).
+    w.db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, ?, ?, 'default', 'acme', 'api', ?, datetime('now'))`,
+      )
+      .run(w.appId, INSTALLATION, REPO_ID, w.malloryUserId);
+
+    const repeat = await post(removePath(w.targetId), "mallory", w.env);
+
+    expect(repeat.status).toBe(404);
+    expect(claimCount(w.db, w.appId)).toBe(1);
+  });
+
+  test("a demotion landing between the route check and the batch refuses 403 with zero writes", async () => {
+    const w = await world({
+      beforeRemoveBatch: ({ db, malloryUserId }) => {
+        db.raw
+          .prepare("UPDATE workspace_members SET role = 'member' WHERE workspace_id = 'default' AND user_id = ?")
+          .run(malloryUserId);
+      },
+    });
+
+    const res = await post(removePath(w.targetId), "mallory", w.env);
+
+    expect(res.status).toBe(403);
+    expect(targetRow(w.db, w.targetId).deleted_at).toBeNull();
+    expect(claimCount(w.db, w.appId)).toBe(1);
   });
 
   test("re-adding after detach revives the same target id with its history", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { syncSplitPair, createMigratedTestD1 } from "../store/helpers";
+import { seedWorkspaceMember, syncSplitPair, createMigratedTestD1 } from "../store/helpers";
 import type { TestD1 } from "../store/helpers";
 import {
   checkGateOf,
@@ -155,9 +155,10 @@ describe("tenant reads bind workspace_id", () => {
       repoName: "remote",
     });
     const store = createTargetsStore(db);
+    const actorId = seedWorkspaceMember(db, WS, "mallory", "owner");
 
     expect(await store.setReviewEnabled(WS, targetId, false)).toBe(false);
-    expect(await store.remove(WS, targetId)).toBe(false);
+    expect(await store.remove(WS, targetId, actorId)).toBe("not_found");
     expect(await store.setReviewConfig(WS, targetId, { triggerMode: "manual" })).toBe(false);
     expect(await store.setReviewConfig(WS, targetId, { follow: 1 })).toBe(false);
     expect(await store.getInWorkspace(WS, targetId)).toBeNull();
@@ -955,11 +956,12 @@ describe("setReviewConfig", () => {
     seedBot(db, "bot-delete");
     const targetId = seedTarget(db, { id: "t-remove", botId: "bot-delete", repoId: 10600, repoOwner: "acme", repoName: "widgets" });
     const store = createTargetsStore(db);
+    const actorId = seedWorkspaceMember(db, WS, "mallory", "owner");
 
-    expect(await store.remove(WS, targetId)).toBe(true);
+    expect(await store.remove(WS, targetId, actorId)).toBe("removed");
     expect(targetRow(db, targetId).deleted_at).not.toBeNull();
     expect(await store.getInWorkspace(WS, targetId)).toBeNull();
-    expect(await store.remove(WS, targetId)).toBe(false);
+    expect(await store.remove(WS, targetId, actorId)).toBe("not_found");
   });
 });
 

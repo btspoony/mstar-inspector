@@ -9216,9 +9216,9 @@ const targetRemoveRoute = async (c: DashboardContext): Promise<Response> => {
   const store = createTargetsStore(member.db);
   const target = await store.getInWorkspace(member.scope.workspaceId, c.req.param("targetId") ?? "");
   if (!target) return c.json({ error: "unknown target" }, 404);
-  if (!(await store.remove(member.scope.workspaceId, target.id))) {
-    return c.json({ error: "unknown target" }, 404);
-  }
+  const outcome = await store.remove(member.scope.workspaceId, target.id, member.user.id);
+  if (outcome === "forbidden") return c.json({ error: "forbidden" }, 403);
+  if (outcome !== "removed") return c.json({ error: "unknown target" }, 404);
   return c.json({ removed: true });
 };
 
