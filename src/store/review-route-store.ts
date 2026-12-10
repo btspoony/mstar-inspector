@@ -1317,41 +1317,6 @@ export async function canReplaySettlement(
  * (`admittedAttemptId`, else `attemptId`) is head-independent, and rows written
  * before that identity existed keep the conservative scope/head rule.
  */
-/**
- * Whether ANY journal of this attempt exists, whatever its phase. A persisted
- * result with no journal at all has never been published and nobody foreclosed
- * it: it stays adoption-capable, so no failure replay may consume it.
- */
-function anyJournalSql(alias: string): string {
-  return `EXISTS (
-    SELECT 1 FROM review_publications p
-     WHERE (
-       p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
-       AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
-       AND p.owner = json_extract(${alias}.payload_json, '$.owner')
-       AND p.repo = json_extract(${alias}.payload_json, '$.repo')
-       AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
-       AND COALESCE(
-         json_extract(p.payload_json, '$.admittedAttemptId'),
-         json_extract(p.payload_json, '$.attemptId')
-       ) = ${alias}.attempt_id
-     )
-     OR (
-       COALESCE(
-         json_extract(p.payload_json, '$.admittedAttemptId'),
-         json_extract(p.payload_json, '$.attemptId')
-       ) IS NULL
-       AND json_extract(${alias}.payload_json, '$.head_sha') IS NOT NULL
-       AND p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
-       AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
-       AND p.owner = json_extract(${alias}.payload_json, '$.owner')
-       AND p.repo = json_extract(${alias}.payload_json, '$.repo')
-       AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
-       AND p.head_sha = json_extract(${alias}.payload_json, '$.head_sha')
-     )
-  )`;
-}
-
 function ownJournalAntiJoinSql(alias: string): string {
   return `NOT EXISTS (
     SELECT 1 FROM review_publications p

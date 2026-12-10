@@ -63,7 +63,6 @@ import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-
 import type { AttemptEventInput } from "../contracts/log-event";
 import {
   attemptPostRunnerReserveMs,
-  POST_RUNNER_READ_BUDGET_MS,
   STEP_RESULT_MAX_BYTES,
   STEP_RESULT_SAFETY_BYTES,
 } from "../review-budget";
@@ -807,8 +806,6 @@ function warnDiagnosticGap(deps: ProcessDeps, ref: AttemptRef, cause: string, me
     message,
   );
 }
-
-type SettlementOwner = "incomplete-settlement" | "lost-reply-sweep" | "operator";
 
 /**
  * The `unknown` settlement leaves the attempt unsettled on purpose — a paid

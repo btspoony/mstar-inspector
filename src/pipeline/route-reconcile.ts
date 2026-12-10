@@ -12,7 +12,6 @@ import {
   decodeWorkflowInput,
   enqueueDiagnostic,
   payloadIdentityFields,
-  phaseFailureRecord,
   settleAttemptFailureResult,
   type AttemptRef,
   type CleanupRef,
@@ -773,20 +772,6 @@ async function readPublicationPhase(env: ReviewRouteEnv, publicationId: string):
     .bind(publicationId)
     .first<{ phase: string }>();
   return row?.phase ?? null;
-}
-
-/** Whether the settlement's own record exists — the only proof of `failure-row`. */
-async function attemptHasFailureRow(env: ReviewRouteEnv, attemptId: string): Promise<boolean> {
-  try {
-    const row = await env.DB.prepare(
-      `SELECT 1 AS present FROM review_failures WHERE id = ? OR track_id = ? LIMIT 1`,
-    )
-      .bind(attemptId, attemptId)
-      .first<{ present: number }>();
-    return row !== null;
-  } catch {
-    return false;
-  }
 }
 
 /** The adoption lane's quiet period: the same window every other lane waits. */

@@ -82,7 +82,6 @@ import {
   recordForeignPublication,
   readAttemptSettledMs,
   readAttemptCheckProof,
-  releaseAdoptionFence,
   recordSuccessorIntent,
   settleAttemptIfDischarged,
   settlementStatementIfDischarged,
