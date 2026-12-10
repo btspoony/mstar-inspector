@@ -623,20 +623,11 @@ describe("workspace adoption-input bound", () => {
     expect(audits(db)).toEqual([]);
   });
 
-  test("the value update and its audit row land in one batch", async () => {
+  test("the value update and its audit row land together", async () => {
     const db = fixture();
-    const batches: number[] = [];
-    const recording: DashboardD1 = {
-      prepare: (sql) => db.prepare(sql),
-      batch: async (statements) => {
-        batches.push(statements.length);
-        return db.batch(statements);
-      },
-    };
-    expect(await setWorkspaceAdoptionInputMaxBytes(recording, WS, 4096, ACTOR)).toBe(4096);
+    expect(await setWorkspaceAdoptionInputMaxBytes(db, WS, 4096, ACTOR)).toBe(4096);
     expect(await setWorkspaceAdoptionInputMaxBytes(db, WS, 1024, ACTOR)).toBe(1024);
 
-    expect(batches).toEqual([2]);
     expect(stored(db)).toBe(1024);
     expect(audits(db)).toEqual([
       { action: ACTION, target_id: WS },
@@ -646,5 +637,25 @@ describe("workspace adoption-input bound", () => {
       { before: null, after: 4096 },
       { before: 4096, after: 1024 },
     ]);
+  });
+
+  test("a failing batch statement rolls back both the audit row and the value", async () => {
+    const db = fixture();
+    // The audit insert runs first; the trigger aborts the update after it, so a
+    // non-atomic write would leave an audit row for a value nobody stored.
+    db.raw.run(
+      `CREATE TRIGGER refuse_adoption_bound_write
+         BEFORE UPDATE OF adoption_input_max_bytes ON workspaces
+       BEGIN SELECT RAISE(ABORT, 'forced batch failure'); END`,
+    );
+    try {
+      await expect(setWorkspaceAdoptionInputMaxBytes(db, WS, 1024, ACTOR)).rejects.toThrow(
+        /forced batch failure/,
+      );
+    } finally {
+      db.raw.run("DROP TRIGGER refuse_adoption_bound_write");
+    }
+    expect(stored(db)).toBeNull();
+    expect(audits(db)).toEqual([]);
   });
 });
