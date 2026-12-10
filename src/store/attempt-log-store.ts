@@ -627,15 +627,12 @@ export async function appendAttemptEvents(
  * failed write both THROW, so the caller retries the step instead of settling
  * without the diagnostic.
  */
-export async function appendRequiredClassifiedEvent(
-  db: D1Like,
-  input: AttemptEventInput,
-): Promise<"written" | "present"> {
+export function requiredClassifiedEventStatement(db: D1Like, input: AttemptEventInput): D1StatementLike {
   const envelope = buildAttemptEvent(input, Date.now());
   if (envelope === null) {
     throw new Error("the required classified event was refused by the envelope validator");
   }
-  const result = await db
+  return db
     .prepare(
       `INSERT INTO review_attempt_events ${COLUMNS}
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -656,8 +653,15 @@ export async function appendRequiredClassifiedEvent(
       envelope.duration_ms,
       JSON.stringify(envelope.data),
       envelope.content ?? null,
-    )
-    .run<{ id: number }>();
+    );
+}
+
+/** The one-event form; the caller that batches it with a carrier uses the builder. */
+export async function appendRequiredClassifiedEvent(
+  db: D1Like,
+  input: AttemptEventInput,
+): Promise<"written" | "present"> {
+  const result = await requiredClassifiedEventStatement(db, input).run<{ id: number }>();
   return result.results.length > 0 ? "written" : "present";
 }
 

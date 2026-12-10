@@ -520,16 +520,15 @@ export type KnownInputRefusal = {
 const KNOWN_REFUSAL_KEY = "knownInputRefusal";
 
 /**
- * Record the refusal ONCE, on the attempt's own handoff row: the same
- * fixed-point carrier the known stop uses, so a resumed host and the scheduled
- * recovery lane read one durable fact instead of an in-memory measurement. `AND
- * ... IS NULL` makes the write apply-once, and a redelivery never rewrites it.
+ * The carrier's statement, exposed so the refusal decision commits it and its
+ * classified event in ONE batch: same fixed-point write, `AND ... IS NULL`
+ * making it apply-once, and a redelivery never rewrites it.
  */
-export async function recordInputRefusal(
+export function inputRefusalStatement(
   db: D1Like,
   input: { attemptId: string; refusal: KnownInputRefusal; nowMs: number },
-): Promise<boolean> {
-  const written = await db
+): D1StatementLike {
+  return db
     .prepare(
       `UPDATE review_attempt_handoffs
           SET payload_json = json_set(payload_json, '$.${KNOWN_REFUSAL_KEY}', json(?)),
@@ -537,8 +536,15 @@ export async function recordInputRefusal(
         WHERE attempt_id = ?
           AND json_extract(payload_json, '$.${KNOWN_REFUSAL_KEY}') IS NULL`,
     )
-    .bind(JSON.stringify(input.refusal), input.nowMs, input.attemptId)
-    .run();
+    .bind(JSON.stringify(input.refusal), input.nowMs, input.attemptId);
+}
+
+/** Record the refusal ONCE, on the attempt's own handoff row. */
+export async function recordInputRefusal(
+  db: D1Like,
+  input: { attemptId: string; refusal: KnownInputRefusal; nowMs: number },
+): Promise<boolean> {
+  const written = await inputRefusalStatement(db, input).run();
   return written.meta.changes === 1;
 }
 
@@ -606,7 +612,31 @@ export async function readInputRefusalForCheck(
     .bind(checkAttemptId)
     .first<{ launches: number; leaf: string | null; leaf_type: string | null }>();
   if (row === null || (row.launches ?? 0) !== 1 || row.leaf_type !== "object" || row.leaf === null) return null;
+  // The carrier and its required classified event commit together, so a carrier
+  // WITHOUT that event is not a completed refusal (a pre-fix row or a torn
+  // write): recovery must not conclude from half the pair.
+  if (!(await requiredEventPresent(db, checkAttemptId))) return null;
   return toKnownInputRefusal(parseStoredJson(row.leaf));
+}
+
+/** Whether the Check's attempt owns the required classified event of the refusal. */
+async function requiredEventPresent(db: D1Like, checkAttemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present
+         FROM review_checks c
+         JOIN review_launches l
+           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
+         JOIN review_attempt_events e
+           ON e.attempt_id = l.attempt_id
+        WHERE c.id = ?
+          AND e.event = 'workflow_review_classified'
+          AND json_extract(e.data_json, '$.class') = 'adoption_input_overflow'
+        LIMIT 1`,
+    )
+    .bind(checkAttemptId)
+    .first<{ present: number }>();
+  return row !== null;
 }
 
 /**

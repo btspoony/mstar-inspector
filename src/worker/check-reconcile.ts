@@ -1421,6 +1421,13 @@ async function reconcileCheckAttempt(
   const stopDerived = proof === null && owned.desired === "in_progress";
   let stopSnapshot: StopEvidenceSnapshot | null = null;
   let conclusion: CheckConclusion;
+  /**
+   * Whether THIS pass derived the conclusion from the attempt's typed, durable
+   * input-refusal fact. Only that derivation needs no publication proof; a frozen
+   * intent that merely NAMES the category (and every remote that is unavailable,
+   * absent or mismatched) stays unproven.
+   */
+  let inputRefusalDerived = false;
   if (stopDerived) {
     // A deterministic input refusal is decided before any paid step, so it has
     // no publication and no budget stop. Its own durable fact, read through the
@@ -1432,8 +1439,12 @@ async function reconcileCheckAttempt(
       failure_status: owned.terminalFailureStatus,
       conclusion_unproven: null,
     }, events);
-    // Stop evidence is the last read this pass may START: past the debt window
-    // the intent stays unfrozen (nothing was derived yet) and the lease expires.
+    // Stop evidence and, after it, the typed input refusal are the last reads
+    // this pass may START: past the debt window the intent stays unfrozen
+    // (nothing was derived yet) and the lease expires. The refusal read is
+    // guarded twice — a stop fact wins it, and a fault on the read itself leaves
+    // the intent unfrozen for a later pass rather than freezing a generic
+    // conclusion.
     if (outOfOrdinaryTime(budget, now())) return;
     if (evidence.kind === "unreadable") {
       // Unvalidated evidence is not absence: leave the intent unfrozen and let
@@ -1468,11 +1479,18 @@ async function reconcileCheckAttempt(
         return;
       }
       if (outOfOrdinaryTime(budget, now())) return;
+      inputRefusalDerived = refusal !== null;
       conclusion = terminalConclusion(owned, proof, gate, review, executor, null, refusal);
     }
   } else {
     conclusion = terminalConclusion(owned, proof, gate, review, executor, null);
   }
+  // A typed input refusal derived THIS pass is decided before any publication
+  // exists, so an agreed remote run proves it without a proof row. Every other
+  // conclusion — including one that only carries the category — keeps the
+  // publication-proof rule, so an unavailable, absent or mismatched remote still
+  // reports unproven.
+  const conclusionUnproven = proof === null && !inputRefusalDerived;
   let authorizedReplacement = false;
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
     if (current.correctionDispatchedMs !== null) {
@@ -1527,7 +1545,7 @@ async function reconcileCheckAttempt(
       owed_desired: owedDesired,
     });
   }
-  if (proof === null && !beforeDeadline) {
+  if (conclusionUnproven && !beforeDeadline) {
     const cause = deadlineCause(pending, proofSourceId, proofRead);
     log.info(
       {
@@ -1630,7 +1648,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           `a matching run exists but the attempt's durable create state is '${intent.createState}' — attachment refused`,
-          log, summary, frozenCheckFact(frozen, adopted.remote.conclusion, proof === null), events,
+          log, summary, frozenCheckFact(frozen, adopted.remote.conclusion, conclusionUnproven), events,
         );
         return;
       }
@@ -1640,7 +1658,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           "a create may already have been sent and no run is observable — read-only adoption only",
-          log, summary, frozenCheckFact(frozen, null, proof === null), events,
+          log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events,
         );
         return;
       }
@@ -1704,7 +1722,7 @@ async function reconcileCheckAttempt(
           });
           return;
         }
-        await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, ready.reason, log, summary, frozenCheckFact(frozen, null, proof === null), events);
+        await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, ready.reason, log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events);
         return;
       }
       const attached = await attachCheckRunId(db, attemptId, lease, ready.remote.id, now());
@@ -1712,7 +1730,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           "the created run could not be attached to this attempt's durable state",
-          log, summary, frozenCheckFact(frozen, null, proof === null), events,
+          log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events,
         );
         return;
       }
@@ -1721,7 +1739,7 @@ async function reconcileCheckAttempt(
       await settleFailedAttempt(
         db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
         `adoption is ${adopted.kind} — absence unproven, no create`,
-        log, summary, frozenCheckFact(frozen, null, proof === null), events,
+        log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events,
       );
       return;
     }
@@ -1734,14 +1752,14 @@ async function reconcileCheckAttempt(
   }
   if (fetched.kind === "unavailable") {
     if (fetched.requests === 0) {
-      await releaseUndispatchedClaim(db, attemptId, lease, now, log, "fetch", fetched.reason, frozenCheckFact(frozen, null, proof === null), events);
+      await releaseUndispatchedClaim(db, attemptId, lease, now, log, "fetch", fetched.reason, frozenCheckFact(frozen, null, conclusionUnproven), events);
       return;
     }
-    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, fetched.reason, log, summary, frozenCheckFact(frozen, null, proof === null), events);
+    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, fetched.reason, log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events);
     return;
   }
   if (fetched.kind === "absent") {
-    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, "the recorded check run is absent remotely", log, summary, frozenCheckFact(frozen, null, proof === null), events);
+    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, "the recorded check run is absent remotely", log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events);
     return;
   }
   if (fetched.remote.status === "completed") {
@@ -1750,7 +1768,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           `remote run concluded ${fetched.remote.conclusion ?? "null"}, persisted intent is ${frozen.desired}`,
-          log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, proof === null), events,
+          log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, conclusionUnproven), events,
         );
         return;
       }
@@ -1762,15 +1780,15 @@ async function reconcileCheckAttempt(
         desired: frozen.desired,
         observed: fetched.remote.conclusion,
         failure_status: frozen.failureStatus ?? null,
-        conclusion_unproven: proof === null,
+        conclusion_unproven: conclusionUnproven,
       });
     } else if (fetched.remote.summary === frozen.summary) {
-      const recorded = await recordTerminal(db, attemptId, lease, fetched.remote, frozen, now, summary, proof === null, events);
+      const recorded = await recordTerminal(db, attemptId, lease, fetched.remote, frozen, now, summary, conclusionUnproven, events);
       if (recorded === "mismatch") {
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           "the reread run is not the persisted terminal intent",
-          log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, proof === null), events,
+          log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, conclusionUnproven), events,
         );
       }
       return;
@@ -1786,14 +1804,14 @@ async function reconcileCheckAttempt(
           desired: frozen.desired,
           observed: fetched.remote.conclusion,
           failure_status: frozen.failureStatus ?? null,
-          conclusion_unproven: proof === null,
+          conclusion_unproven: conclusionUnproven,
         });
         return;
       }
       await settleFailedAttempt(
         db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
         `remote run is already concluded ${fetched.remote.conclusion ?? "null"} with different text — an already-concluded Check is never rewritten`,
-        log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, proof === null), events,
+        log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, conclusionUnproven), events,
       );
       return;
     }
@@ -1810,14 +1828,14 @@ async function reconcileCheckAttempt(
         desired: frozen.desired,
         observed: fetched.remote.conclusion,
         failure_status: frozen.failureStatus ?? null,
-        conclusion_unproven: proof === null,
+        conclusion_unproven: conclusionUnproven,
       });
       return;
     }
     await settleFailedAttempt(
       db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
       "a terminal update was dispatched and could not be confirmed by readback — never re-sent",
-      log, summary, frozenCheckFact(frozen, null, proof === null), events,
+      log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events,
     );
     return;
   }
@@ -1826,7 +1844,7 @@ async function reconcileCheckAttempt(
     await settleFailedAttempt(
       db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
       `the persisted ${intent.desired} intent could not be replaced by ${conclusion.desired} — not sent`,
-      log, summary, frozenCheckFact(frozen, null, proof === null), events,
+      log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events,
     );
     return;
   }
@@ -1846,18 +1864,18 @@ async function reconcileCheckAttempt(
   }
   if (completed.kind === "unavailable") {
     if (completed.requests === 0) {
-      await releaseUndispatchedClaim(db, attemptId, lease, now, log, "complete", completed.reason, frozenCheckFact(frozen, null, proof === null), events);
+      await releaseUndispatchedClaim(db, attemptId, lease, now, log, "complete", completed.reason, frozenCheckFact(frozen, null, conclusionUnproven), events);
       return;
     }
-    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, completed.reason, log, summary, frozenCheckFact(frozen, null, proof === null), events);
+    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, completed.reason, log, summary, frozenCheckFact(frozen, null, conclusionUnproven), events);
     return;
   }
-  const recorded = await recordTerminal(db, attemptId, lease, completed.remote, frozen, now, summary, proof === null, events);
+  const recorded = await recordTerminal(db, attemptId, lease, completed.remote, frozen, now, summary, conclusionUnproven, events);
   if (recorded === "mismatch") {
     await settleFailedAttempt(
       db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
       "the validated response did not match the persisted terminal intent",
-      log, summary, frozenCheckFact(frozen, completed.remote.conclusion, proof === null), events,
+      log, summary, frozenCheckFact(frozen, completed.remote.conclusion, conclusionUnproven), events,
     );
   }
 }

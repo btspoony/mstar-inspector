@@ -34,6 +34,7 @@ import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import type { TestD1 } from "../store/helpers";
+import { deliveryKeyOf, reserveAttemptHandoff } from "../../src/store/review-route-store";
 
 const ATTEMPT_ID = "attempt-credit-0001";
 const WORKSPACE = "default";
@@ -639,4 +640,71 @@ describe("prepareAttempt — own-bot levels pin their Credits before the sandbox
       db.raw.close();
     });
   }
+});
+
+describe("prepareAttempt — the input admission happens before any charge", () => {
+  /** A funded paid period: the same pro catalog, with Credits to reserve. */
+  function seedFundedPaidWorkspace(db: TestD1): void {
+    seedUnfundedPaidWorkspace(db);
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots
+           (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence,
+            catalog_version_id, source_ref, created_at)
+         VALUES ('lot-funded', ?, 'comp', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(WORKSPACE, at);
+  }
+
+  test("an oversized input settles with no debit, a released hold and no paid command", async () => {
+    const db = await newDatabase();
+    seedFundedPaidWorkspace(db);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    // Production always owns the attempt's handoff before prepare: the refusal
+    // carrier is written onto it.
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+
+    const step = await prepareAttempt(deps, ref);
+
+    expect(step.kind).toBe("failed");
+    if (step.kind !== "failed") throw new Error(`prepare did not refuse: ${step.kind}`);
+    expect(failureCodeOf(step.failure)).toBe("review.input.oversized");
+    // The preflight DID reserve Credits; the finally surrendered that hold
+    // because the refusal was decided before the charge.
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "released" });
+    expect(usageRows(db)).toHaveLength(0);
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    expect(h.sandbox.calls.filter((call) => RUNNER_CMDS.has(call.cmd))).toHaveLength(0);
+    db.raw.close();
+  });
+
+  test("an admitted input keeps the existing charge behavior", async () => {
+    const db = await newDatabase();
+    seedFundedPaidWorkspace(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(1);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).not.toMatchObject({ status: "released" });
+    db.raw.close();
+  });
 });

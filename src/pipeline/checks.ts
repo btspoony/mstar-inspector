@@ -1120,7 +1120,7 @@ export const TERMINAL_FAILURE_TEXT = {
   "cap-stop":
     "This review was stopped because it ran longer than the platform's maximum review duration. Nothing is wrong with your change. Re-trigger the review by mentioning the review bot in a PR comment.",
   "input-refused":
-    "This review did not run because the change is larger than the workspace's review input limit. Nothing is wrong with your change. Reduce the size of the change, or ask a workspace owner to raise the limit, then trigger a new review.",
+    "This review did not run because the change is larger than the review input limit. Nothing is wrong with your change. Reduce the size of the change, then trigger a new review; a workspace owner can change the limit only within the platform's maximum.",
 } as const satisfies Record<Exclude<CheckFailureStatus, "budget-stop">, string>;
 
 /** The approved text for a category: its fixed wording, or the trusted formatter. */

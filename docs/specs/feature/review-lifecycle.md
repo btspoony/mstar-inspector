@@ -1015,10 +1015,14 @@ limit and the heaviest retained field names, and the prepare step returns its te
 nothing paid or published starts. The Check carries the distinct `input-refused` category and the
 approved sentence; no byte count or field name reaches it.
 
-The refusal's measurement is durable BEFORE the terminal record, on two carriers. Its AUTHORITATIVE
-copy is a typed fact on the attempt's own handoff row (`knownInputRefusal`: code, resolved head, bytes,
-limit, section names), written once and re-read by any host; a refused write is transient, so the
-prepare step retries instead of settling with its only size evidence lost. The classified
+The refusal is decided by the prepare's input ADMISSION, which runs BEFORE billing and before any paid
+step: no charge is taken for a refused snapshot, and the reservation the Credit preflight made is
+surrendered. The refusal's measurement is durable BEFORE the terminal record, on two carriers committed
+in ONE batch. Its AUTHORITATIVE copy is a typed fact on the attempt's own handoff row
+(`knownInputRefusal`: code, resolved head, bytes, limit, section names), written once and re-read by any
+host; the classified event commits with it, and a failed batch leaves neither, so the prepare step
+retries instead of settling with its only size evidence lost. A replay consumes the FIRST recorded
+refusal — its frozen measurements — rather than re-reading the mutable workspace bound. The classified
 `workflow_review_classified` event is the operator diagnostic and is atomically once per attempt and
 class (a partial UNIQUE index plus `ON CONFLICT DO NOTHING`), so a lost reply or an overlapping retry
 cannot double it; it bypasses the ordinary event budget because the budget may already be spent when a

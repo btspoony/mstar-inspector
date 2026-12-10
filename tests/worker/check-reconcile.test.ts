@@ -55,6 +55,7 @@ import worker from "../../src/worker/index";
 import { sha256Hex } from "../../src/pipeline/review-threads";
 import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
 import { recordInputRefusal, recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
+import { appendRequiredClassifiedEvent } from "../../src/store/attempt-log-store";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
@@ -7872,6 +7873,27 @@ describe("the frozen input-refused category survives recovery", () => {
 });
 
 describe("a dead instance's input refusal is concluded from its own durable fact", () => {
+  /** The refusal pair, as the prepare's atomic batch commits it. */
+  async function recordRefusalPair(db: TestD1, attemptId: string, headSha = SHA): Promise<void> {
+    expect(
+      await recordInputRefusal(db, {
+        attemptId,
+        refusal: { code: "review.input.oversized", headSha, bytes: 2_048, limit: 1_024, sections: ["diffText"] },
+        nowMs: T0,
+      }),
+    ).toBe(true);
+    await appendRequiredClassifiedEvent(db, {
+      source: "workflow",
+      event: "workflow_review_classified",
+      attempt_id: attemptId,
+      workflow_instance: attemptId,
+      phase: "prepare",
+      outcome: "refused",
+      error_code: "review.input.oversized",
+      data: { class: "adoption_input_overflow", max_bytes: 1_024, required_bytes: 2_048, overflow_sections: ["diffText"] },
+    });
+  }
+
   const REFUSAL = {
     code: "review.input.oversized" as const,
     headSha: SHA,
@@ -7900,7 +7922,7 @@ describe("a dead instance's input refusal is concluded from its own durable fact
          VALUES ('delivery-refusal', ?, '{}', 'created', ?, ?)`,
       )
       .run(attemptId, T0, T0);
-    expect(await recordInputRefusal(db, { attemptId, refusal: REFUSAL, nowMs: T0 })).toBe(true);
+    await recordRefusalPair(db, attemptId);
 
     // Pass 1, while the consumer's lease is still live: nothing is sent and the
     // row keeps its holder and its open intent.
@@ -7960,6 +7982,67 @@ describe("a dead instance's input refusal is concluded from its own durable fact
     const done = await rawRow(db, attemptId);
     expect(done.desired).toBe("failure");
     expect(done.terminal_failure_status).toBe("input-refused");
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_checks").get()).toEqual({ n: 1 });
+
+    // The operator diagnostic states the ACTUAL conclusion: a matched remote
+    // completion proves a refusal derived from its own durable fact.
+    const concluded = checkFactsOf(db).filter((fact) => fact.outcome === "concluded");
+    expect(concluded).toEqual([
+      expect.objectContaining({
+        attempt_id: attemptId,
+        failure_status: "input-refused",
+        conclusion_unproven: false,
+      }),
+    ]);
+  });
+
+  test("half the pair never concludes input-refused", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db, { nowMs: T0, holder: "consumer:x", executionDeadlineMs: T0 + 900_000 });
+    const attemptId = attempt.identity.attemptId;
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attemptId, T0, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-refusal-half', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attemptId, T0, T0);
+    // Only the carrier: the required event has not committed.
+    expect(
+      await recordInputRefusal(db, {
+        attemptId,
+        refusal: { code: "review.input.oversized", headSha: SHA, bytes: 2_048, limit: 1_024, sections: ["diffText"] },
+        nowMs: T0,
+      }),
+    ).toBe(true);
+
+    const fetchStub = stubFetch();
+    try {
+      await run(db, {
+        now: () => T0 + 900_001,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async () => ({ kind: "unavailable", reason: "network" }),
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    // Whatever the generic lane does with an unreadable deadline, it must never
+    // claim the refusal's category from half the pair.
+    const half = await rawRow(db, attemptId);
+    expect(half.terminal_failure_status).not.toBe("input-refused");
+    expect(
+      checkFactsOf(db).filter((fact) => fact.outcome === "concluded" && fact.failure_status === "input-refused"),
+    ).toHaveLength(0);
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_checks").get()).toEqual({ n: 1 });
   });
 });
