@@ -183,6 +183,7 @@ import {
   lastStageField,
   openGateSecrets,
   runReviewAttempt,
+  runnerProviderConfigDocumentBytes,
   readGateSecretsEnvelope,
   AttemptUnknownError,
   AttemptRetiredError,
@@ -293,6 +294,7 @@ import {
   getWorkspaceAdoptionInputMaxBytes,
   runnerTimeoutMs,
   WORKFLOW_INPUT_MAX_BYTES,
+  documentFitsTransport,
   parseNumstatSize,
   requestRunnerBudget,
 } from "../review-budget";
@@ -4998,6 +5000,9 @@ async function preparePhase(
     seats_reason: seatSelection.reason,
   };
   check.fields = fields;
+  // The runner configuration the document will carry beside the artifact: read
+  // once here, measured into the admission below.
+  const runnerConfig = requireRunnerConfig(deps, payload);
   const admittedSnapshot: PreparedAttempt = {
       headSha,
       runnerDeadlineMs: anchor.execDeadlineMs,
@@ -5011,7 +5016,7 @@ async function preparePhase(
         deadline_ms: anchor.execDeadlineMs,
         work_units: sizeRequest.kind === "requested" ? sizeRequest.workUnits : null,
       },
-      modelChain: effectiveModelChain(requireRunnerConfig(deps, payload).appCfg).chain,
+      modelChain: effectiveModelChain(runnerConfig.appCfg).chain,
       observedChangedLines,
       seatSelection,
       reconFacts,
@@ -5032,7 +5037,12 @@ async function preparePhase(
   };
   // Input admission is decided BEFORE any billing or paid step: a deterministic
   // refusal must cost nothing and record itself once.
-  const admission = await admitAttemptInput(deps, ref, admittedSnapshot);
+  const admission = await admitAttemptInput(
+    deps,
+    ref,
+    admittedSnapshot,
+    runnerProviderConfigDocumentBytes(runnerConfig.modelOverrides, runnerConfig.customProviders),
+  );
   if (admission.kind === "refused") return { kind: "failed", failure: admission.failure };
   const { reviewId, executionToken, authorization } = credit;
   const usageNow = new Date();
@@ -7606,6 +7616,7 @@ export async function admitAttemptInput(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
+  providerConfigBytes = 0,
 ): Promise<InputAdmission> {
   const db = deps.env.DB as unknown as D1Like;
   const recorded = await readInputRefusal(db, ref.attemptId);
@@ -7621,9 +7632,23 @@ export async function admitAttemptInput(
   if (inspection.kind === "unserializable") {
     throw new Error("the adoption input did not serialize — refusing the paid step");
   }
-  if (inspection.kind === "overflow") {
-    await recordInputRefusalAtomic(deps, ref, prepared.headSha, inspection);
-    return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, inspection) };
+  // The artifact is not the whole document: provider configuration rides beside
+  // it. Measure both against the transport BEFORE anything is charged, so an
+  // admitted input can never fail the document guard after its charge.
+  const documentOverflow =
+    inspection.kind === "ok" && !documentFitsTransport(inspection.bytes, providerConfigBytes);
+  if (inspection.kind === "overflow" || documentOverflow) {
+    const overflow =
+      inspection.kind === "overflow"
+        ? inspection
+        : {
+            kind: "overflow" as const,
+            bytes: inspection.bytes + providerConfigBytes,
+            limit: inspection.limit,
+            sections: heaviestSections(prepared),
+          };
+    await recordInputRefusalAtomic(deps, ref, prepared.headSha, overflow);
+    return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, overflow) };
   }
   // Artifact FIRST, then the decision: a crash between them leaves an artifact
   // the next pass adopts (and records), never a decision with no bytes to run.

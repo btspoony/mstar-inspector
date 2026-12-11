@@ -1043,6 +1043,13 @@ describe("the artifact-reference handoff", () => {
     );
     db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
     db.raw.prepare("DELETE FROM review_failures WHERE head_sha = ?").run(SHA);
+    // The in-process catch also abandons the launch; a dead instance would not
+    // have run it, so the row returns to what prepare left: provisioned, unpaid.
+    db.raw
+      .prepare(
+        "UPDATE review_launches SET state = 'provisioned', abandoned_at_ms = NULL, launched_at_ms = NULL, result_outcome = NULL WHERE attempt_id = ?",
+      )
+      .run(ATTEMPT_ID);
     expect(
       (db.raw
         .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
@@ -1060,7 +1067,7 @@ describe("the artifact-reference handoff", () => {
     db: TestD1,
     ref: ReturnType<typeof makeAttemptRef>,
     prepareResult: unknown,
-  ): Promise<string[]> {
+  ): Promise<{ ran: string[]; error: string | null }> {
     const base = inlineWorkflowStep();
     const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
     const cache = new Map<string, unknown>([["prepare", prepareResult]]);
@@ -1075,28 +1082,37 @@ describe("the artifact-reference handoff", () => {
     } as unknown as WorkflowStep;
     const { deps } = await makeWorkflowDeps(h, { db });
     deps.background = { waitUntil: () => {} };
-    await runReviewAttemptWorkflow(deps, ref, replaying, async () => {}).catch(() => undefined);
-    return ran;
+    let error: string | null = null;
+    await runReviewAttemptWorkflow(deps, ref, replaying, async () => {}).catch((err: unknown) => {
+      error = err instanceof Error ? err.message : String(err);
+    });
+    return { ran, error };
   }
 
-  test("the cached prepare result is a reference, and every artifact mismatch refuses before paid work", async () => {
-    const { h, db, payload, cached, ref } = await interruptedAtReview();
-    expect(cached.outcome.kind).toBe("prepared");
-    expect(cached.outcome.artifact?.attemptId).toBe(ATTEMPT_ID);
-    expect("prepared" in cached.outcome).toBe(false);
-    const artifact = cached.outcome.artifact!;
+  type Artifact = { attemptId: string; headSha: string; bytes: number; digest: string };
 
-    const mismatches: Array<{ name: string; result: unknown }> = [
-      { name: "wrong attempt", result: { kind: "prepared", artifact: { ...artifact, attemptId: "another-attempt" } } },
-      { name: "wrong head", result: { kind: "prepared", artifact: { ...artifact, headSha: "f".repeat(40) } } },
-      { name: "wrong size", result: { kind: "prepared", artifact: { ...artifact, bytes: artifact.bytes + 1 } } },
-      { name: "wrong digest", result: { kind: "prepared", artifact: { ...artifact, digest: "0".repeat(64) } } },
+  test("the cached prepare result is a reference, and every artifact mismatch refuses before paid work", async () => {
+    // Each mismatch gets its OWN fixture: one case's refusal must not depend on
+    // (or disturb) another case's handoff row.
+    const cases: Array<{ name: string; artifact: (artifact: Artifact) => Artifact }> = [
+      { name: "wrong attempt", artifact: (artifact) => ({ ...artifact, attemptId: "another-attempt" }) },
+      { name: "wrong head", artifact: (artifact) => ({ ...artifact, headSha: "f".repeat(40) }) },
+      { name: "wrong size", artifact: (artifact) => ({ ...artifact, bytes: artifact.bytes + 1 }) },
+      { name: "wrong digest", artifact: (artifact) => ({ ...artifact, digest: "0".repeat(64) }) },
     ];
-    for (const mismatch of mismatches) {
+    for (const mismatch of cases) {
+      const { h, db, cached, ref } = await interruptedAtReview();
+      expect(cached.outcome.kind).toBe("prepared");
+      expect("prepared" in cached.outcome).toBe(false);
       const markedBefore = h.sandbox.markedCalls.length;
-      const ran = await replayWith(h, db, ref, mismatch.result);
+      const { ran, error } = await replayWith(h, db, ref, {
+        kind: "prepared",
+        artifact: mismatch.artifact(cached.outcome.artifact as Artifact),
+      });
       expect(ran, mismatch.name).not.toContain("review");
       expect(h.sandbox.markedCalls.length, mismatch.name).toBe(markedBefore);
+      // The refusal is a real, surfaced outcome — not a swallowed throw.
+      expect(error, mismatch.name).not.toBeNull();
       // The artifact itself is untouched by the refusal.
       expect(
         (db.raw
@@ -1106,23 +1122,44 @@ describe("the artifact-reference handoff", () => {
     }
 
     // The artifact itself missing: same refusal, still nothing paid.
+    const { h, db, payload, cached, ref } = await interruptedAtReview();
+    void payload;
     db.raw.prepare("UPDATE review_attempt_handoffs SET workflow_input_json = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
     const markedBefore = h.sandbox.markedCalls.length;
-    const ran = await replayWith(h, db, ref, cached);
+    const { ran, error } = await replayWith(h, db, ref, cached);
     expect(ran).not.toContain("review");
     expect(h.sandbox.markedCalls.length).toBe(markedBefore);
+    expect(error).not.toBeNull();
   });
 
   test("a cached reference with its artifact replays into the review on the full input", async () => {
-    const { h, db, payload, cached, ref } = await interruptedAtReview();
+    const { h, db, cached, ref } = await interruptedAtReview();
     const markedBefore = h.sandbox.markedCalls.length;
 
-    const ran = await replayWith(h, db, ref, cached);
+    const { ran, error } = await replayWith(h, db, ref, cached);
 
-    // The replay loads the referenced artifact and enters the review: prepare
-    // then review, no settlement in between. (The single-run test above proves
-    // the full input reaches the sandbox document.)
-    expect(ran.slice(0, 2)).toEqual(["prepare", "review"]);
+    // The replay loads the referenced artifact and RUNS the paid consumer.
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(h.sandbox.markedCalls.length).toBeGreaterThan(markedBefore);
+    // The input the replay ran is the FULL artifact: both open targets with
+    // their complete bodies, as the prepare step recorded them.
+    const artifactJson = (db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string }).json;
+    const prepared = (JSON.parse(artifactJson) as {
+      prepared: {
+        targets: Array<{ findingId: string; original: { body: string } }>;
+        recheckInput: unknown;
+      };
+    }).prepared;
+    const bodies = new Map(prepared.targets.map((target) => [target.findingId, target.original.body]));
+    expect(bodies.get("finding-oversized-neighbour")).toBe("a".repeat(520 * 1024));
+    expect(bodies.get("finding-affordable")).toBe("b".repeat(515_000));
+    // The paid consumer receives exactly the recheck the prepare step decided —
+    // a replay can neither drop a target nor degrade the bounded runner input.
+    const written = JSON.parse(h.sandbox.writtenInputJson ?? "{}") as { recheck?: unknown };
+    expect(JSON.stringify(written.recheck)).toBe(JSON.stringify(prepared.recheckInput));
   });
 
   test("the 1,050,634-byte recheck runs from D1 with full bodies and a small step result", async () => {

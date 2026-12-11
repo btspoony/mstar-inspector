@@ -1,8 +1,12 @@
 import {
+  MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
   MAX_CUSTOM_PROVIDER_COUNT,
+  MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
   MAX_KEYS_PER_PROVIDER,
   MAX_PROVIDER_KEY_LENGTH,
 } from "../../src/dashboard/app-config-store";
+import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
+import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
 import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
 import { describe, expect, test } from "bun:test";
 
@@ -15,8 +19,11 @@ import {
   ROUND_BUDGET_MS,
   postRunnerReserveMs,
   reviewGuardTtlSeconds,
+  CUSTOM_PROVIDER_MAX_BYTES,
+  PROVIDER_CONFIG_RESERVE_BYTES,
   RUNNER_DOCUMENT_MAX_BYTES,
   WORKFLOW_INPUT_MAX_BYTES,
+  documentFitsTransport,
   WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
   getWorkspaceAdoptionInputMaxBytes,
   setWorkspaceAdoptionInputMaxBytes,
@@ -669,20 +676,56 @@ describe("workspace adoption-input bound", () => {
 
 
 describe("the artifact ceiling derivation", () => {
-  test("the ceiling follows the exec stdin transport with named credential and provider reserves", () => {
+  test("the ceiling follows the exec stdin transport with named credential, provider and framing reserves", () => {
     const reserve = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROVIDER_KEY_LENGTH;
-    const providerConfig = MAX_CUSTOM_PROVIDER_COUNT * MAX_PROVIDER_KEY_LENGTH;
     expect(RUNNER_DOCUMENT_MAX_BYTES).toBe(Math.floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3);
     // base64 of the whole DOCUMENT exactly fits the transport less the reserve.
     expect(Math.ceil(RUNNER_DOCUMENT_MAX_BYTES / 3) * 4).toBe(MAX_EXEC_STDIN_BYTES - reserve);
-    // The admission ceiling leaves the provider configuration its room, so
-    // artifact + provider config at their maxima is exactly the document ceiling.
-    expect(WORKFLOW_INPUT_MAX_BYTES).toBe(RUNNER_DOCUMENT_MAX_BYTES - providerConfig);
-    expect(WORKFLOW_INPUT_MAX_BYTES + providerConfig).toBe(RUNNER_DOCUMENT_MAX_BYTES);
+    // The provider reserve is the SUPPORTED declaration bound plus framing, not a
+    // key-length guess: 8 providers x (2048-byte URL + 128 ids x (128 + JSON
+    // overhead) + entry overhead) + 4 KiB of fixed document members.
+    expect(CUSTOM_PROVIDER_MAX_BYTES).toBe(
+      MAX_CUSTOM_PROVIDER_COUNT *
+        (MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH +
+          MAX_CUSTOM_PROVIDER_MODEL_IDS * (MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH + 64) +
+          512),
+    );
+    expect(PROVIDER_CONFIG_RESERVE_BYTES).toBe(CUSTOM_PROVIDER_MAX_BYTES + 4 * 1024);
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBe(RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES);
+    expect(documentFitsTransport(WORKFLOW_INPUT_MAX_BYTES, CUSTOM_PROVIDER_MAX_BYTES)).toBe(true);
     expect(Math.ceil(WORKFLOW_INPUT_MAX_BYTES / 3) * 4).toBeLessThan(MAX_EXEC_STDIN_BYTES - reserve);
-    // The CI recheck fixture (1,050,634 bytes) is admitted; the cap stays below
-    // the 1.5 MiB the base64 expansion would consume with no reserve.
+    // The CI recheck fixture (1,050,634 bytes) is admitted.
     expect(WORKFLOW_INPUT_MAX_BYTES).toBeGreaterThan(1_050_634);
-    expect(WORKFLOW_INPUT_MAX_BYTES).toBeLessThan(1.5 * 1024 * 1024);
+  });
+
+  test("an ACTUAL maximal provider configuration fits the reserve it is charged", () => {
+    // Every supported declaration at its stored bound: 8 providers, a 2048-byte
+    // base URL and 128 model ids of 128 characters each.
+    const providers = Array.from({ length: MAX_CUSTOM_PROVIDER_COUNT }, (_, index) => ({
+      provider_id: `provider-${index}`,
+      base_url: `https://${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - 2)}.io/v1`,
+      model_ids: Array.from({ length: MAX_CUSTOM_PROVIDER_MODEL_IDS }, (_unused, model) =>
+        `${model}`.padStart(MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH, "m"),
+      ),
+      label: "x".repeat(64),
+      api: "openai-completions" as const,
+    }));
+    const measured = runnerProviderConfigDocumentBytes(
+      { primary: "anthropic/claude-sonnet-4-5", secondary: "anthropic/claude-haiku-4-5" },
+      providers as never,
+    );
+    // The measured bytes of the maximal SUPPORTED configuration never exceed the
+    // reserve the admission arithmetic subtracts.
+    expect(measured).toBeLessThanOrEqual(CUSTOM_PROVIDER_MAX_BYTES);
+    expect(measured).toBeGreaterThan(128 * 1024);
+    expect(documentFitsTransport(WORKFLOW_INPUT_MAX_BYTES, measured)).toBe(true);
+    // A configuration the static reserve cannot cover is refused BEFORE any
+    // charge: model overrides have no fixed bound, so the exact measurement is
+    // what keeps a near-ceiling input from failing the document guard later.
+    const wild = runnerProviderConfigDocumentBytes(
+      { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) },
+      undefined,
+    );
+    expect(documentFitsTransport(WORKFLOW_INPUT_MAX_BYTES, wild)).toBe(false);
   });
 });

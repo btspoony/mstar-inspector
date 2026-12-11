@@ -687,11 +687,15 @@ ARTIFACT transport, not from the Workflow step result. The runner input is one d
 onto the sandbox exec stdin: its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = floor((MAX_EXEC_STDIN_BYTES -
 ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3` (1,523,712 bytes), reserved for two provider credential blobs at
 the existing per-provider bounds. The admission ceiling is
-`WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (1,490,944
-bytes), where the provider reserve is `MAX_CUSTOM_PROVIDER_COUNT x MAX_PROVIDER_KEY_LENGTH` — the
-configuration the document carries OUTSIDE the artifact — so a maximal artifact plus maximal provider
-configuration is exactly the document ceiling. The document itself is bounded before the exec
-(`RUNNER_DOCUMENT_MAX_BYTES`): the admission arithmetic never claims stdin safety alone. A snapshot above that bound is a DETERMINISTIC refusal — the
+`WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (1,302,528
+bytes), where the provider reserve covers EVERY supported declaration the document carries OUTSIDE
+the artifact — `MAX_CUSTOM_PROVIDER_COUNT` providers, each a 2,048-byte base URL and up to
+`MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters, plus JSON
+shape and 4 KiB of fixed document members. Model overrides have no fixed bound, so the SAME
+admission also measures the assembled provider configuration exactly
+(`documentFitsTransport(artifactBytes, providerConfigBytes)`) BEFORE charging: an admitted artifact
+plus its real configuration always fits the document ceiling. The document itself is still bounded
+before the exec (`RUNNER_DOCUMENT_MAX_BYTES`) as a defence — for an admitted input it cannot fire. A snapshot above that bound is a DETERMINISTIC refusal — the
 phase returns a terminal `review.input.oversized` record without charging, so the reservation the
 preflight made is surrendered and no paid call starts. Its carrier and its one classified diagnostic
 (measured bytes, limit and the heaviest retained field NAMES — attribution hints, never a partition and
@@ -724,6 +728,12 @@ only the size refusal is terminal-by-classification — the others remain ordina
   collect/publish failure goes through the existing failure settlement. At/after the attempt's frozen
   deadline the existing failure classification and `cleanupAttempt` own it — the clock is never
   extended.
+- The artifact is verified against its admission (head, UTF-8 size, digest) BEFORE both adoption
+  branches: a same-attempt, same-head replacement with different bytes is never collected or
+  published. A mismatch inside the window re-arms; at/after the deadline it settles the SAME terminal
+  failure on the ADMISSION's head with no prepared bytes, then cleans up; a `failed` journal is
+  settlement-only, so it parks operator-owned instead of finalizing from unapproved bytes. The
+  mismatch therefore cannot hold an already-paid result open forever without a terminal disposition.
 
 Generic isolation: a snapshot-backed persisted attempt with no refusal, no failure record and no
 landed effect is excluded from `listIncompleteSettlements`, `replayEligibleSql`,

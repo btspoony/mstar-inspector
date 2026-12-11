@@ -9,10 +9,13 @@ import {
 } from "./dashboard/runtime-config-store";
 import type { DashboardD1 } from "./dashboard/users";
 import {
+  MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
   MAX_CUSTOM_PROVIDER_COUNT,
+  MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
   MAX_KEYS_PER_PROVIDER,
   MAX_PROVIDER_KEY_LENGTH,
 } from "./dashboard/app-config-store";
+import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "./contracts/provider-models";
 import { MAX_EXEC_STDIN_BYTES } from "./contracts/exec-bounds";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../packages/shared/src/runtime";
 import type { LimitedBy } from "../packages/shared/src/budget-exhausted-wire";
@@ -41,23 +44,55 @@ export const ARTIFACT_STDIN_RESERVE_BYTES = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROV
 export const RUNNER_DOCUMENT_MAX_BYTES =
   Math.floor((MAX_EXEC_STDIN_BYTES - ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3;
 
+/** JSON room one model id needs beyond the id itself (quotes, separators, a label). */
+const MODEL_ID_JSON_OVERHEAD_BYTES = 64;
+
+/** JSON room one provider entry needs beyond its base URL and model ids. */
+const PROVIDER_ENTRY_OVERHEAD_BYTES = 512;
+
+/** The document's own fixed members: worktree path, deadline, nonce, seats, recheck budget. */
+export const RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES = 4 * 1024;
+
 /**
- * Provider configuration the runner document carries OUTSIDE the artifact —
- * custom declarations at the existing per-provider bounds (`MAX_CUSTOM_PROVIDER_COUNT`
- * ids of `MAX_PROVIDER_KEY_LENGTH`). Reserved so artifact + provider config
- * together stay within the document ceiling.
+ * Custom provider declarations at EVERY supported bound (`MAX_CUSTOM_PROVIDER_COUNT`
+ * providers, each a base URL and up to `MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of
+ * `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters) plus their JSON shape.
  */
-export const PROVIDER_CONFIG_RESERVE_BYTES = MAX_CUSTOM_PROVIDER_COUNT * MAX_PROVIDER_KEY_LENGTH;
+export const CUSTOM_PROVIDER_MAX_BYTES =
+  MAX_CUSTOM_PROVIDER_COUNT *
+  (MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH +
+    MAX_CUSTOM_PROVIDER_MODEL_IDS * (MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH + MODEL_ID_JSON_OVERHEAD_BYTES) +
+    PROVIDER_ENTRY_OVERHEAD_BYTES);
+
+/**
+ * Provider configuration the runner document carries OUTSIDE the artifact:
+ * custom declarations at every supported bound plus the document framing. Model
+ * overrides have no fixed bound, so the ADMISSION also measures the assembled
+ * configuration exactly (`documentFitsTransport`) before anything is charged.
+ */
+export const PROVIDER_CONFIG_RESERVE_BYTES = CUSTOM_PROVIDER_MAX_BYTES + RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES;
 
 /**
  * The largest review ARTIFACT, i.e. the admission ceiling: the document ceiling
- * less the provider-configuration reserve — 1,490,944 bytes. Derived from the
+ * less the provider-configuration reserve — 1,302,528 bytes. Derived from the
  * exec stdin transport, NOT from the Workflow step result: a step hands over an
  * artifact REFERENCE, so `STEP_RESULT_MAX_BYTES` stays a separate step invariant
  * far above any reference. It is also the absent-row fallback of the workspace
  * adoption-input setting — one ceiling, never a parallel runtime copy.
  */
 export const WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES;
+
+/**
+ * Whether an admitted artifact plus the provider configuration the document will
+ * carry fit the transport ceiling. Measured BEFORE charging, so a document that
+ * cannot be written is refused as oversize input instead of failing after the
+ * charge.
+ */
+export function documentFitsTransport(artifactBytes: number, providerConfigBytes: number): boolean {
+  return (
+    artifactBytes + providerConfigBytes + RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES <= RUNNER_DOCUMENT_MAX_BYTES
+  );
+}
 
 /** The smallest adoption-input bound a workspace may store: one byte. */
 export const WORKSPACE_ADOPTION_INPUT_MIN_BYTES = 1;
