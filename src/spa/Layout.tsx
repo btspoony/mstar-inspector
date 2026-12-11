@@ -60,6 +60,12 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const flashNotice = flash === null ? null : FLASH_NOTICE[flash];
   const [theme, setTheme] = useState<Theme>(effectiveTheme);
   const [navOpen, setNavOpen] = useState(false);
+  const openedPathname = useRef(pathname);
+
+  function onNavOpenChange(open: boolean): void {
+    if (open) openedPathname.current = window.location.pathname;
+    setNavOpen(open);
+  }
 
   useEffect(() => {
     setNavOpen(false);
@@ -89,7 +95,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   }
 
   return (
-    <Sheet open={navOpen} onOpenChange={setNavOpen}>
+    <Sheet open={navOpen} onOpenChange={onNavOpenChange}>
       <SidebarProvider defaultOpen className="h-svh overflow-hidden print:h-auto print:overflow-visible">
         <a
           href="#content"
@@ -98,7 +104,17 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
           {t(boot.locale, "nav.skipToContent")}
         </a>
         <AppSidebar model={sidebar} />
-        <AppSidebarSheet model={sidebar} onNavigate={() => setNavOpen(false)} />
+        <AppSidebarSheet
+          model={sidebar}
+          onNavigate={() => setNavOpen(false)}
+          onCloseAutoFocus={(event) => {
+            if (openedPathname.current === window.location.pathname) return;
+            // Radix defers its trigger focus into setTimeout(0); suppress it
+            // on a route change and land on #main once the trap has unwound.
+            event.preventDefault();
+            window.setTimeout(() => document.getElementById("main")?.focus(), 0);
+          }}
+        />
         <SidebarInset
           id="main"
           tabIndex={-1}

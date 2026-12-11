@@ -156,14 +156,17 @@ export function AppSidebar({ model }: { model: SidebarModel }) {
 export function AppSidebarSheet({
   model,
   onNavigate,
+  onCloseAutoFocus,
 }: {
   model: SidebarModel;
   onNavigate: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   return (
     <SheetContent
       side="left"
       className="w-72 max-w-[85vw] gap-0 bg-sidebar p-0 text-sidebar-foreground md:hidden"
+      onCloseAutoFocus={onCloseAutoFocus}
     >
       <SheetHeader className="sr-only">
         <SheetTitle>{model.brand}</SheetTitle>

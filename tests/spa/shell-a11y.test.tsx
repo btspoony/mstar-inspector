@@ -166,6 +166,16 @@ describe("dashboard shell accessibility", () => {
     const overlay = () => win.document.querySelector('[data-slot="sheet-overlay"]');
     const settle = async () => {
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      for (let attempt = 0; attempt < 10 && dialog() !== null; attempt += 1) {
+        const tick = Promise.withResolvers<void>();
+        setTimeout(tick.resolve, 0);
+        await act(async () => tick.promise);
+      }
+      for (let drain = 0; drain < 4; drain += 1) {
+        const tick = Promise.withResolvers<void>();
+        setTimeout(tick.resolve, 0);
+        await act(async () => tick.promise);
+      }
     };
     try {
       await act(async () => root.render(shell("/dashboard/acme/apps")));
@@ -188,6 +198,7 @@ describe("dashboard shell accessibility", () => {
       expect(dialog()).toBeNull();
       expect(overlay()).toBeNull();
       expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
+      expect(win.document.activeElement === (mainOf(win) as unknown)).toBe(true);
 
       await press(win, trigger());
       expect(dialog()).not.toBeNull();
@@ -197,6 +208,7 @@ describe("dashboard shell accessibility", () => {
       await settle();
       expect(dialog()).toBeNull();
       expect(overlay()).toBeNull();
+      expect(win.document.activeElement === (trigger() as unknown)).toBe(true);
 
       await press(win, trigger());
       const closeButton = win.document.querySelector('[data-slot="sheet-content"] > button') as unknown as Element | undefined;
@@ -204,6 +216,7 @@ describe("dashboard shell accessibility", () => {
       await settle();
       expect(dialog()).toBeNull();
       expect(overlay()).toBeNull();
+      expect(win.document.activeElement === (trigger() as unknown)).toBe(true);
 
       // Crossing into the desktop breakpoint closes the Sheet rather than leaving a hidden modal.
       await press(win, trigger());
