@@ -25,6 +25,7 @@ import { createConsumerHarness, failureRows, makePayload } from "../helpers/cons
 import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import { terminalFailureSummary } from "../../src/pipeline/checks";
 import {
   assertCustomProviderModelIds,
   assertCustomProviderModelsMeta,
@@ -11757,6 +11758,33 @@ describe("the adoption-input inspection and its typed refusal", () => {
     });
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
     expect(h.sandbox.markedCalls).toHaveLength(0);
+
+    // Settle the ACTUAL refusal through the production settlement and capture
+    // what the Check is concluded with: category, detail, and the public text.
+    const concluded: Array<{ outcome: string; detail: string | undefined }> = [];
+    deps.checkSettlements.set(ATTEMPT_ID, {
+      terminalize: async (
+        _publicationId: string | null,
+        outcome: string,
+        _head?: string,
+        _budget?: unknown,
+        detail?: string,
+      ) => {
+        concluded.push({ outcome, detail });
+      },
+    } as never);
+    await settleAttemptFailureResult(deps, ref, admitted.failure, null);
+
+    expect(concluded).toHaveLength(1);
+    expect(concluded[0]!.outcome).toBe("input-refused");
+    expect(concluded[0]!.detail).toBeUndefined();
+    const publicSummary = terminalFailureSummary(concluded[0]!.outcome as never);
+    expect(publicSummary).toBe(TERMINAL_FAILURE_TEXT["input-refused"]);
+    expect(publicSummary).toContain("exceeded its input bound");
+    expect(publicSummary).toContain("together with its provider configuration");
+    expect(publicSummary).toContain("review input transport limit");
+    expect(publicSummary).not.toMatch(/\d/);
+    expect(publicSummary).not.toMatch(/max_bytes|required_bytes|provider_config|diff|models_meta/i);
   });
 
   test("the SAME near-ceiling input is admitted when its provider configuration fits", async () => {
