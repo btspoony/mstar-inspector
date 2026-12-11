@@ -1236,6 +1236,10 @@ describe("the artifact-reference handoff", () => {
       .prepare("SELECT error_code FROM review_failures WHERE id = ?")
       .get(ATTEMPT_ID) as { error_code: string } | null;
     expect(failure?.error_code).toBe("review.input.config_changed");
+    const persisted = db.raw
+      .prepare("SELECT error FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error: string } | null;
+    expect(persisted?.error).toContain("could not be verified as the one this input was admitted with");
     const publicText = FAILURE_SUMMARIES["review.input.config_changed"];
     expect(publicText).toContain("already charged");
     expect(publicText).not.toContain("Nothing was charged");
@@ -1891,6 +1895,14 @@ describe("the artifact-reference handoff", () => {
       .prepare("SELECT error_code FROM review_failures WHERE id = ?")
       .get(ATTEMPT_ID) as { error_code: string } | null;
     expect(failure?.error_code).toBe("review.input.config_changed");
+    // The persisted operator detail is proof-neutral too: it must not assert a
+    // change when the only fact is that the binding cannot be verified.
+    const persisted = db.raw
+      .prepare("SELECT error, message FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error: string; message: string } | null;
+    expect(persisted?.error).toContain("could not be verified as the one this input was admitted with");
+    expect(persisted?.error).not.toContain("changed since this input was admitted");
+    expect(persisted?.message).toBe(FAILURE_SUMMARIES["review.input.config_changed"]);
     const publicText = FAILURE_SUMMARIES["review.input.config_changed"];
     expect(publicText).toContain("could not be verified as the ones it was charged with");
     expect(publicText).toContain("Nothing further was charged");

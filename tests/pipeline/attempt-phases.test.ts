@@ -26,7 +26,13 @@ import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import {
+  assertCustomProviderModelIds,
+  assertCustomProviderModelsMeta,
+} from "../../src/dashboard/app-config-store";
+import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
+import {
   CUSTOM_PROVIDER_MAX_BYTES,
+  PROVIDER_CONFIG_RESERVE_BYTES,
   RUNNER_DOCUMENT_MAX_BYTES,
   STEP_RESULT_MAX_BYTES,
   WORKFLOW_INPUT_MAX_BYTES,
@@ -11673,6 +11679,80 @@ describe("the adoption-input inspection and its typed refusal", () => {
       .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { json: string | null };
     expect(stored.json).toBeNull();
+  });
+
+  test("an ACCEPTED metadata-heavy configuration may exceed the nominal reserve and is refused per provider_config", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const probe = inspectWorkflowInput(ref, { ...prepared, diffText: "" }, WORKFLOW_INPUT_MAX_BYTES);
+    if (probe.kind !== "ok") throw new Error(`the probe artifact did not measure: ${probe.kind}`);
+    const nearCeiling = {
+      ...prepared,
+      diffText: "x".repeat(WORKFLOW_INPUT_MAX_BYTES - probe.bytes - 1_024),
+    };
+
+    // A VALID declaration whose per-model metadata makes the assembled
+    // configuration larger than the nominal reserve the ceiling subtracts.
+    const providers = Array.from({ length: 8 }, (_unused, index) => {
+      const modelIds = Array.from({ length: 128 }, (_id, model) =>
+        `model-${index}-${model}`.padEnd(128, "m"),
+      );
+      const modelsMeta = Object.fromEntries(
+        modelIds.map((id) => [id, { name: "n".repeat(96), contextWindow: 200_000 }]),
+      );
+      return {
+        provider_id: `provider-${index}`,
+        base_url: `https://${"h".repeat(2_048 - "https://".length - ".io/v1".length)}.io/v1`,
+        api: "openai-completions" as const,
+        model_ids: modelIds,
+        models_meta: modelsMeta,
+        api_keys: [],
+      };
+    });
+    for (const provider of providers) {
+      expect(() => assertCustomProviderModelIds(provider.model_ids)).not.toThrow();
+      expect(() => assertCustomProviderModelsMeta(provider.models_meta, provider.model_ids)).not.toThrow();
+    }
+    const providerConfigBytes = runnerProviderConfigDocumentBytes(undefined, providers as never);
+    expect(providerConfigBytes).toBeGreaterThan(PROVIDER_CONFIG_RESERVE_BYTES);
+
+    const admitted = await admitAttemptInput(deps, ref, nearCeiling, {
+      bytes: providerConfigBytes,
+      digest: "2".repeat(64),
+    });
+
+    // Refused pre-charge, attributed to the provider configuration — not to the
+    // artifact's heaviest fields, which fit on their own.
+    expect(admitted.kind).toBe("refused");
+    if (admitted.kind !== "refused") throw new Error("the oversized document was admitted");
+    expect(failureCodeOf(admitted.failure)).toBe("review.input.oversized");
+    const carrier = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputRefusal') AS refusal FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { refusal: string | null };
+    expect(JSON.parse(carrier.refusal!)).toMatchObject({ sections: ["provider_config"] });
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+      )
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+    expect(h.sandbox.markedCalls).toHaveLength(0);
   });
 
   test("the SAME near-ceiling input is admitted when its provider configuration fits", async () => {

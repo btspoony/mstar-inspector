@@ -688,13 +688,17 @@ onto the sandbox exec stdin: its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = floor((
 ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3` (1,523,712 bytes), reserved for two provider credential blobs at
 the existing per-provider bounds. The admission ceiling is
 `WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (1,302,528
-bytes), where the provider reserve covers EVERY supported declaration the document carries OUTSIDE
-the artifact — `MAX_CUSTOM_PROVIDER_COUNT` providers, each a 2,048-byte base URL and up to
+bytes). `PROVIDER_CONFIG_RESERVE_BYTES` (221,184) is a NOMINAL reserve for the COMMON declaration
+shape — `MAX_CUSTOM_PROVIDER_COUNT` providers, each a 2,048-byte base URL, up to
 `MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters, plus JSON
-shape and 4 KiB of fixed document members. Model overrides have no fixed bound, so the SAME
-admission also measures the assembled provider configuration exactly
-(`documentFitsTransport(artifactBytes, providerConfigBytes)`) BEFORE charging: an admitted artifact
-plus its real configuration always fits the document ceiling. That measurement is BOUND into the
+shape and 4 KiB of fixed document members. It is not a bound on every accepted declaration: a
+provider's `models_meta` repeats per-model entries (names and other metadata) and model overrides have
+no fixed bound, so an ACCEPTED configuration can legitimately exceed the nominal reserve. The reserve
+therefore never proves transport safety by itself: the admission ALWAYS measures the assembled
+configuration exactly (`documentFitsTransport(artifactBytes, providerConfigBytes)`) BEFORE charging,
+and an artifact plus its real configuration that does not fit is refused as a combined review-input
+transport overflow attributed to `provider_config` (never to the artifact's heaviest fields, which may
+have fit on their own). That measurement is BOUND into the
 decision (provider-config bytes and digest), so a replay that resolves a different configuration is
 refused before any new paid step — the stored-artifact path and the crash window (artifact stored, no
 decision) re-prove the configuration rather than trusting a mutable settings read. PAYMENT is never
