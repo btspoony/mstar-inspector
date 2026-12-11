@@ -6,6 +6,7 @@ import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
 import { PREFETCH_INTENT_MS } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
+import { press } from "./pull-request-fixtures";
 
 const boot: SpaBoot = {
   locale: "en",
@@ -131,6 +132,53 @@ describe("dashboard shell accessibility", () => {
       expect(requested.filter((url) => url.includes("/api/members"))).toEqual([]);
     } finally {
       globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+
+  test("the mobile navigation sheet opens from the header trigger, closes on nav selection, and closes on Escape", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const scope = globalThis as unknown as Record<string, unknown>;
+    const prevPopState = scope.PopStateEvent;
+    scope.PopStateEvent = win.PopStateEvent;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const trigger = () =>
+      container.querySelector(`button[aria-label="${t("en", "nav.menuTrigger")}"]`) as unknown as Element | null;
+    const dialog = () => win.document.querySelector('[role="dialog"]') as unknown as Element | null;
+    try {
+      await act(async () => root.render(shell("/dashboard/acme/apps")));
+      expect(dialog()).toBeNull();
+      expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
+      expect(container.querySelector('[data-slot="sidebar"]')?.className).toContain("max-md:hidden");
+
+      await press(win, trigger());
+      expect(dialog()).not.toBeNull();
+      expect(dialog()?.getAttribute("data-state")).toBe("open");
+      expect(trigger()?.getAttribute("aria-expanded")).toBe("true");
+      expect(dialog()?.querySelector(`nav[aria-label="${t("en", "nav.primary")}"]`)).not.toBeNull();
+
+      const reposLink = [...(dialog()?.querySelectorAll("nav a") ?? [])].find(
+        (node) => node.getAttribute("href") === "/dashboard/acme/repos",
+      ) as unknown as Element | undefined;
+      await press(win, reposLink);
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(win.location.pathname).toBe("/dashboard/acme/repos");
+      expect(dialog()).toBeNull();
+      expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
+
+      await press(win, trigger());
+      expect(dialog()).not.toBeNull();
+      await act(async () => {
+        win.document.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(dialog()).toBeNull();
+    } finally {
+      if (prevPopState === undefined) delete scope.PopStateEvent;
+      else scope.PopStateEvent = prevPopState;
       await act(async () => root.unmount());
       cleanup();
     }

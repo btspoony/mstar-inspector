@@ -12,6 +12,7 @@ export const zhCN: WorkspaceDictionary = {
     platformOperations: "平台运营",
     language: "EN",
     skipToContent: "跳到主要内容",
+    menuTrigger: "打开导航菜单",
     themeToggleAria: "当前显示模式：{mode}，点击切换为{target}",
     themeDark: "深色",
     themeLight: "浅色",

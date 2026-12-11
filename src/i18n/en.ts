@@ -32,6 +32,7 @@ export const en = {
     platformOperations: "Platform operations",
     language: "中文",
     skipToContent: "Skip to content",
+    menuTrigger: "Open navigation menu",
     themeToggleAria: "Display theme: {mode}. Activate to switch to {target}.",
     themeDark: "dark",
     themeLight: "light",

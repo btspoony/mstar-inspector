@@ -1,9 +1,9 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Moon, Sun } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Menu, Moon, Sun } from "lucide-react";
 import { Button, SidebarInset, SidebarProvider } from "@design-system";
 import { t } from "../i18n";
 import type { SpaBoot } from "./boot";
-import { AppSidebar } from "./components/AppSidebar";
+import { AppSidebar, AppSidebarSheet } from "./components/AppSidebar";
 import { WorkspaceSwitcher } from "./components/WorkspaceSwitcher";
 import { SupportNotice } from "./components/SupportNotice";
 import type { FlashKind } from "./flash";
@@ -59,6 +59,11 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const navbar = buildNavbarModel(boot);
   const flashNotice = flash === null ? null : FLASH_NOTICE[flash];
   const [theme, setTheme] = useState<Theme>(effectiveTheme);
+  const [navOpen, setNavOpen] = useState(false);
+
+  useEffect(() => {
+    setNavOpen(false);
+  }, [pathname]);
 
   function toggleTheme() {
     const next: Theme = theme === "dark" ? "light" : "dark";
@@ -79,6 +84,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
         {t(boot.locale, "nav.skipToContent")}
       </a>
       <AppSidebar model={sidebar} />
+      <AppSidebarSheet model={sidebar} open={navOpen} onOpenChange={setNavOpen} />
       <SidebarInset
         id="main"
         tabIndex={-1}
@@ -86,6 +92,18 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
       >
         <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-(--surface-raised) px-4">
           <div className="flex min-w-0 items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="md:hidden"
+              aria-label={t(boot.locale, "nav.menuTrigger")}
+              aria-expanded={navOpen}
+              aria-controls="mobile-navigation"
+              onClick={() => setNavOpen(true)}
+            >
+              <Menu aria-hidden="true" />
+            </Button>
             <WorkspaceSwitcher model={switcher} boot={boot} />
           </div>
           <div className="flex items-center gap-2">
