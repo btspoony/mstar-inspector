@@ -539,7 +539,9 @@ export function inputRefusalStatement(
   },
 ): D1StatementLike {
   const guard = input.onlyIfUncharged
-    ? ` AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)`
+    ? ` AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)
+          AND NOT EXISTS (SELECT 1 FROM review_launches l
+                           WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed'))`
     : "";
   return db
     .prepare(
@@ -553,7 +555,9 @@ export function inputRefusalStatement(
       JSON.stringify(input.refusal),
       input.nowMs,
       input.attemptId,
-      ...(input.onlyIfUncharged ? [`usage-attempt:${input.attemptId}`] : []),
+      ...(input.onlyIfUncharged
+        ? [`usage-attempt:${input.attemptId}`, input.attemptId]
+        : []),
     );
 }
 

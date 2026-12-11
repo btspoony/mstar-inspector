@@ -4835,6 +4835,30 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(1, ATTEMPT_ID);
       expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
       expect((await readInputAdmission(db as never, ATTEMPT_ID))?.providerConfigDigest).toBe("e".repeat(64));
+
+      // The CLAIMED launch is equally final; an abandoned (never paid) row is not.
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      const setLaunch = (sql: string): void => {
+        db.raw.prepare(sql).run(ATTEMPT_ID);
+      };
+      setLaunch(
+        "UPDATE review_launches SET state='launched', launched_at_ms=1, persisted_at_ms=NULL, failed_at_ms=NULL, abandoned_at_ms=NULL, result_json=NULL, result_outcome=NULL WHERE attempt_id=?",
+      );
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      setLaunch(
+        `UPDATE review_launches SET state='persisted', launched_at_ms=1, persisted_at_ms=1,
+                result_json='{"run":{"stdout":"","exitCode":0},"recheck":null,"report":null,"appliedProvider":null}',
+                result_outcome='persisted', failed_at_ms=NULL, abandoned_at_ms=NULL WHERE attempt_id=?`,
+      );
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      setLaunch(
+        "UPDATE review_launches SET state='failed', launched_at_ms=1, failed_at_ms=1, result_outcome='failed', persisted_at_ms=NULL, result_json=NULL, abandoned_at_ms=NULL WHERE attempt_id=?",
+      );
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      setLaunch(
+        "UPDATE review_launches SET state='abandoned', abandoned_at_ms=1, launched_at_ms=NULL, persisted_at_ms=NULL, failed_at_ms=NULL, result_json=NULL, result_outcome=NULL WHERE attempt_id=?",
+      );
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(true);
     });
 
     /** The durable facts of a terminal mismatch settlement on a failed journal. */

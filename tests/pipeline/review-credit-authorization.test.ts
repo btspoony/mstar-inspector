@@ -23,6 +23,7 @@ import {
 import { PROVIDER_CONFIG_RESERVE_BYTES } from "../../src/review-budget";
 import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
 import { terminalFailureSummary } from "../../src/pipeline/checks";
+import { chargeUsage } from "../../src/store/usage-store";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
@@ -832,6 +833,109 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
       db.raw.close();
     });
   }
+
+  /** Put the attempt's launch row into a claimed/terminal state. */
+  function claimLaunchState(db: TestD1, state: "launched" | "persisted" | "failed" | "abandoned"): void {
+    const at = Date.now();
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, failed_at_ms, abandoned_at_ms, result_json, result_outcome)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ATTEMPT_ID,
+        state,
+        at,
+        state === "launched" || state === "persisted" || state === "failed" ? at : null,
+        state === "persisted" ? at : null,
+        state === "failed" ? at : null,
+        state === "abandoned" ? at : null,
+        state === "persisted" ? JSON.stringify({ run: { stdout: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null }) : null,
+        state === "persisted" ? "persisted" : state === "failed" ? "failed" : null,
+      );
+  }
+
+  test("a funded Credit charge after the claim refuses with the decision abort and side effects untouched", async () => {
+    const db = await newDatabase();
+    seedFunded(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const profile = db.raw.prepare("SELECT id FROM quota_profiles LIMIT 1").get() as { id: string };
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_holds (execution_token, workspace_id, amount_micros, status, catalog_version_id, review_id, quota_profile_id, level, source, multiplier, created_at, expires_at)
+         VALUES (?, ?, 50000, 'active', 'cat-pro', 'review-post-claim', ?, 'default', 'byok', 1, ?, ?)`,
+      )
+      .run(`usage-attempt:${ATTEMPT_ID}`, WORKSPACE, profile.id, at, at);
+    claimLaunchState(db, "launched");
+    const lotBefore = db.raw
+      .prepare("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
+      .get() as { remaining_micros: number };
+
+    let abort: string | null = null;
+    try {
+      await chargeUsage(deps.env.DB as never, {
+        reviewId: "review-post-claim",
+        executionToken: `usage-attempt:${ATTEMPT_ID}`,
+        workspaceId: WORKSPACE,
+        occurredAt: at,
+        month: at.slice(0, 7),
+        level: "default",
+        multiplier: 1,
+        source: "byok",
+        botId: TEST_APP_ID,
+        decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "a".repeat(64) },
+      });
+    } catch (err) {
+      abort = err instanceof Error ? err.message : String(err);
+    }
+
+    // The ACTUAL decision-abort refusal, not an arbitrary exception.
+    expect(abort).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "active" });
+    const entries = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ?")
+      .get(`usage-attempt:${ATTEMPT_ID}`) as { n: number };
+    expect(entries.n).toBe(0);
+    const lotAfter = db.raw
+      .prepare("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
+      .get() as { remaining_micros: number };
+    expect(lotAfter.remaining_micros).toBe(lotBefore.remaining_micros);
+    expect(usageRows(db).filter((row) => row.execution_token === `usage-attempt:${ATTEMPT_ID}`)).toHaveLength(0);
+    db.raw.close();
+  });
+
+  test("an RP-only charge after the claim aborts and pins no month binding", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "self-hosted" });
+    claimLaunchState(db, "launched");
+
+    let abort: string | null = null;
+    try {
+      await chargeUsage(deps.env.DB as never, {
+        reviewId: "review-post-claim-rp",
+        executionToken: `usage-attempt:${ATTEMPT_ID}`,
+        workspaceId: WORKSPACE,
+        occurredAt: new Date().toISOString(),
+        month: new Date().toISOString().slice(0, 7),
+        level: "default",
+        multiplier: 1,
+        source: "byok",
+        botId: TEST_APP_ID,
+        decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "a".repeat(64) },
+      });
+    } catch (err) {
+      abort = err instanceof Error ? err.message : String(err);
+    }
+
+    expect(abort).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
+    expect(usageRows(db)).toHaveLength(0);
+    const binding = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM workspace_quota_binding WHERE workspace_id = ?")
+      .get(WORKSPACE) as { n: number };
+    expect(binding.n).toBe(0);
+    db.raw.close();
+  });
 
   test("a lost RP-only decision leaves the month's quota binding unpinned", async () => {
     const db = await newDatabase();

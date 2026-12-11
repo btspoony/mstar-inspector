@@ -7761,6 +7761,19 @@ async function chargeEvidenceForReview(deps: ProcessDeps, attemptId: string): Pr
  * second time (the original consumer semantics: post-paid lifecycle/usage
  * failures still reach their own handlers).
  */
+/** Whether a paid launch already owns this attempt (launched or beyond). */
+async function launchClaimed(deps: ProcessDeps, attemptId: string): Promise<boolean> {
+  const row = await (deps.env.DB as unknown as D1Like)
+    .prepare(
+      `SELECT 1 AS present FROM review_launches
+        WHERE attempt_id = ? AND state IN ('launched', 'persisted', 'failed')
+        LIMIT 1`,
+    )
+    .bind(attemptId)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
 async function meteringFaultElected(deps: ProcessDeps, attemptId: string): Promise<boolean> {
   const row = await (deps.env.DB as unknown as D1Like)
     .prepare(
@@ -7902,7 +7915,14 @@ async function resolveUnchargedDecision(
       // "nothing was charged".
       throw new WorkflowInputConfigChangedError(headSha);
     }
-    if (!recorded) throw new Error("the input refusal raced a concurrent writer — retrying the review step");
+    if (!recorded) {
+      // A CLAIMED launch owns the attempt now: the no-charge refusal must never
+      // be written beside a runner that already started.
+      if (await launchClaimed(deps, ref.attemptId)) {
+        throw new WorkflowInputConfigChangedError(headSha);
+      }
+      throw new Error("the input refusal raced a concurrent writer — retrying the review step");
+    }
     throw new WorkflowInputOverflowError(overflow.bytes, overflow.limit, overflow.sections, headSha);
   }
   if (await meteringFaultElected(deps, ref.attemptId)) {
