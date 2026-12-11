@@ -1257,7 +1257,9 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
  * 1. RELEASE: every FINAL row (settled, or dead-lettered) that still names input
  *    is released here until it succeeds. This is the durable duty, not a lane's
  *    side effect: a failed R2 delete, a corrupt body the cleanup lane refused to
- *    decode, and a dead letter are all retried on the next pass.
+ *    decode, and a dead letter are all retried on the next pass. Keyset paging
+ *    from a persisted cursor keeps a stuck batch of 25 from starving the rows
+ *    behind it.
  * 2. BACKFILL: a row written before the object store existed still holds its
  *    exact bytes inline. Promoting it (object put, then a pointer CAS that
  *    clears the inline value) is the cutover that lets a later release drop the
@@ -1273,9 +1275,13 @@ async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): P
   const bucket = env.pipeline?.REVIEW_INPUT_BUCKET;
   if (bucket === undefined) return;
   try {
-    await releaseFinalInputs(bucket, env.DB, { limit: ROUTE_RECOVERY_LIMIT });
+    const pass = await releaseFinalInputs(bucket, env.DB, {
+      limit: ROUTE_RECOVERY_LIMIT,
+      after: await readInputSweepCursor(env.DB, "release"),
+    });
+    await writeInputSweepCursor(env.DB, "release", pass.next);
   } catch {
-    // The rows stay due; the next pass retries them.
+    // The rows stay due; the next pass retries them, cursor unchanged.
   }
   try {
     await backfillReviewInputs(bucket, env.DB, { limit: REVIEW_INPUT_REAP_LIMIT });
@@ -1287,9 +1293,9 @@ async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): P
     const pass = await reapReviewInputOrphans(bucket, env.DB, {
       uploadedBeforeMs: nowMs - values.artifactsOrphanRetentionMs,
       limit: REVIEW_INPUT_REAP_LIMIT,
-      after: await readInputSweepCursor(env.DB),
+      after: await readInputSweepCursor(env.DB, "orphan"),
     });
-    await writeInputSweepCursor(env.DB, pass.next);
+    await writeInputSweepCursor(env.DB, "orphan", pass.next);
   } catch {
     // A fault leaves the object and the cursor for the next pass.
   }

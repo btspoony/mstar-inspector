@@ -75,6 +75,16 @@ describe("deploy prerequisites — the private review-input bucket", () => {
     }
   });
 
+  test("the create step carries its own credentials: wrangler authenticates per command", () => {
+    for (const path of [STAGING, PRODUCTION]) {
+      const [step] = bucketSteps(deployJobSteps(path));
+      expect(step, `${path}: no r2 bucket create step`).toBeDefined();
+      // The account check's token is step-scoped; a clean runner cannot create
+      // (or even check) a bucket without this step's own token.
+      expect(step!.text).toContain("CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}");
+    }
+  });
+
   test("the create step is re-runnable: an existing same-account bucket is accepted", () => {
     for (const path of [STAGING, PRODUCTION]) {
       const [step] = bucketSteps(deployJobSteps(path));

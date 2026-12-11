@@ -678,10 +678,11 @@ tier table, the per-tier floors, the saturation point or the refusal vocabulary 
 
 A paid result can be durable while its Workflow instance is gone. `collect` needs the prepared attempt,
 which existed only in the step's recorded result, so the live path writes it down ONCE: the prepare
-step stores the `{version, ref, prepared}` document in the private review-input R2 bucket, addressed by
-content (`review-input/<attempt_id>/<sha256>`), records that key in
+step stores the `{version, ref, prepared}` document in the private review-input R2 bucket under a FRESH
+key (`review-input/<attempt_id>/<uuid>`), records that key in
 `review_attempt_handoffs.workflow_input_key`, and arms `adoption_next_attempt_ms` — all BEFORE the paid
-step. D1 stays the authority: the key makes an object readable, and only the row's admission decision
+step. Keys are never content addresses and are never reused, so an object the orphan sweep deletes can
+never be one a later publication depends on. D1 stays the authority: the key makes an object readable, and only the row's admission decision
 (head, size, digest, configuration) makes it runnable. A row written while the input still lived inline
 in `workflow_input_json` keeps its exact bytes until the reconciler's backfill promotes it (object put,
 then a pointer compare-and-swap that clears the inline value); settlement deletes the object and clears

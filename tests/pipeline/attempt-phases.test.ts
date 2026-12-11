@@ -5783,7 +5783,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           const wrap = (inner: D1StatementLike): D1StatementLike => ({
             bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
             first: () => {
-              if (sql.includes("workflow_input_key AS pointer, workflow_input_json AS legacy")) {
+              if (sql.includes("workflow_input_key AS pointer")) {
                 return Promise.reject(new Error("store unavailable"));
               }
               return inner.first();
@@ -5807,7 +5807,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           const wrap = (inner: D1StatementLike): D1StatementLike => ({
             bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
             first: () => {
-              if (sql.includes("workflow_input_key AS pointer, workflow_input_json AS legacy")) {
+              if (sql.includes("workflow_input_key AS pointer")) {
                 return new Promise<never>(() => {});
               }
               return inner.first();

@@ -39,8 +39,8 @@ Merging to `main` triggers the **Deploy** workflow
 ### R2 review-input bucket (prerequisite)
 
 The Worker binds a private R2 bucket (`REVIEW_INPUT_BUCKET`) that holds the full
-prepared review input; D1 keeps only the content-addressed object key beside the
-admission decision. Both deploy workflows provision it **before the first
+prepared review input; D1 keeps only that object's key beside the admission
+decision (the bytes are verified against the decision's digest on read). Both deploy workflows provision it **before the first
 version-publishing step** (`wrangler secret bulk` publishes a version just as
 `wrangler deploy` does), because a Worker published against a missing binding
 fails at runtime rather than at deploy time.

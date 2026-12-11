@@ -1007,8 +1007,8 @@ An unreadable launch fence (store fault or a decode refusal, after one bounded r
 ### Scheduled adoption of a persisted result
 
 Before the paid step, the prepare step stores the immutable FULL adoption input in the private
-review-input R2 bucket and records its content-addressed key (`workflow_input_key`) beside
-`adoption_next_attempt_ms`; the step result itself carries only a reference (attempt, head, bytes,
+review-input R2 bucket under a FRESH key (never a content address, never reused) and records that key
+(`workflow_input_key`) beside `adoption_next_attempt_ms`; the step result itself carries only a reference (attempt, head, bytes,
 digest), so the Workflow step-result limit never bounds the review input. An inline legacy
 `workflow_input_json` value is still readable and is promoted to an object by the reconciler's backfill. The snapshot is measured ONCE against the workspace's effective adoption-input bound (absent or
 unreadable answers the artifact-transport ceiling; see

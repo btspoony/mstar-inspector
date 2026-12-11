@@ -17,6 +17,13 @@ export type FakeReviewInputBucket = {
   failDelete: boolean;
   /** Fail every put, as an R2 fault that makes promotion unavailable. */
   failPut: boolean;
+  /** Fail deletes for exactly these keys: a per-object fault that must not stall the lane. */
+  failDeleteKeys: Set<string>;
+  /**
+   * Run inside a delete, before the keys are removed and awaited to completion:
+   * the seam in which a publication lands AFTER the reaper's final re-check.
+   */
+  onDelete?: (keys: string[]) => void | Promise<void>;
   /** Run inside a put, before the object lands: the seam an interleaving test needs. */
   onPut?: (key: string, bytes: Uint8Array) => void;
 };
@@ -62,6 +69,8 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
     keys: () => [...objects.keys()].sort(),
     failDelete: false,
     failPut: false,
+    failDeleteKeys: new Set(),
+    onDelete: undefined,
   };
 
   const bucket = {
@@ -84,7 +93,12 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
     },
     async delete(keys: string | string[]) {
       if (state.failDelete) throw new Error("R2 delete failed");
-      for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key);
+      const batch = Array.isArray(keys) ? keys : [keys];
+      await state.onDelete?.(batch);
+      for (const key of batch) {
+        if (state.failDeleteKeys.has(key)) throw new Error(`R2 delete failed for ${key}`);
+        objects.delete(key);
+      }
     },
     async list(options?: { prefix?: string; limit?: number; startAfter?: string }) {
       const prefix = options?.prefix ?? "";

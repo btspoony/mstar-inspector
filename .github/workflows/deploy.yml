@@ -208,6 +208,10 @@ jobs:
       # aborts. The bucket stays PRIVATE: create takes no public access, and
       # this repository never adds a custom domain or r2.dev URL.
       - name: Ensure private review-input R2 bucket
+        env:
+          # Wrangler authenticates per command: the account check's token is not
+          # inherited by a later step, so this step carries its own.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
