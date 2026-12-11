@@ -64,7 +64,37 @@ export type ChargeUsageInput = {
    * where the existing three-statement RP-only path is unchanged.
    */
   creditAuthorization?: AuthorizedCredit;
+  /**
+   * The attempt decision this charge must still be the CURRENT one for. The
+   * usage row is written only while the handoff is unsettled, carries no
+   * no-charge refusal, and (when stated) still binds exactly this provider
+   * configuration — so the binding, the settlement, the refusal and the charge
+   * are ONE authority. A lost guard means the decision changed under the caller:
+   * it reads no usage row and must re-read the durable facts.
+   */
+  decision?: { attemptId: string; providerConfigDigest?: string };
 };
+
+/** The decision predicates every usage INSERT carries when a decision is given. */
+function decisionGuardSql(input: ChargeUsageInput): string {
+  if (input.decision === undefined) return "";
+  return ` AND EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                       WHERE h.attempt_id = ?
+                         AND h.settled_ms IS NULL
+                         AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${
+                           input.decision.providerConfigDigest === undefined
+                             ? ""
+                             : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`
+                         })`;
+}
+
+function decisionGuardBinds(input: ChargeUsageInput): unknown[] {
+  if (input.decision === undefined) return [];
+  return [
+    input.decision.attemptId,
+    ...(input.decision.providerConfigDigest === undefined ? [] : [input.decision.providerConfigDigest]),
+  ];
+}
 
 /**
  * This workspace's started executions at or after `sinceIso` — the
@@ -350,7 +380,7 @@ function rpOnlyStatements(
             AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)
             AND ${priceOf(`p.${baseColumn}`, "?7")} <= ${RP_CEILING_MAX}
             AND p.${baseColumn} > 0
-            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)`,
+            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)${decisionGuardSql(input)}`,
       )
       .bind(
         input.workspaceId,
@@ -362,6 +392,7 @@ function rpOnlyStatements(
         input.multiplier,
         input.source,
         input.botId,
+        ...decisionGuardBinds(input),
       ),
     db
       .prepare(
@@ -410,7 +441,7 @@ function creditedStatements(
             AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?3)
             AND ${priceOf(`p.${baseColumn}`, "?5")} <= ${RP_CEILING_MAX}
             AND p.${baseColumn} > 0
-            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)`,
+            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)${decisionGuardSql(input)}`,
       )
       .bind(
         input.workspaceId,
@@ -422,6 +453,7 @@ function creditedStatements(
         input.botId,
         seq,
         profileId,
+        ...decisionGuardBinds(input),
       ),
     db
       .prepare(
