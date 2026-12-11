@@ -2871,6 +2871,8 @@ export type ReviewExecutionSummary = {
   reconFacts: string[];
   recheckPresent: boolean;
   prContextPresent: boolean;
+  recheckHeadSha?: string;
+  recheckRowIds?: string[];
   seats?: number;
   recheckAssignmentMaxBytes?: number;
   /** The manifest object's own identity when the stored input is chunked. */
@@ -2890,6 +2892,12 @@ export function reviewExecutionSummaryOf(prepared: PreparedAttempt): ReviewExecu
     reconFacts: prepared.reconFacts,
     recheckPresent: prepared.recheckInput !== undefined,
     prContextPresent: prepared.prContext !== undefined,
+    ...(prepared.recheckInput === undefined
+      ? {}
+      : {
+          recheckHeadSha: prepared.recheckInput.headSha,
+          recheckRowIds: prepared.recheckInput.targets.map((target) => target.rowId),
+        }),
     ...(prepared.seatSelection === undefined ? {} : { seats: prepared.seatSelection.seats }),
     ...(prepared.recheckAssignmentMaxBytes === undefined
       ? {}
@@ -2912,6 +2920,9 @@ export function runnerSummaryOf(admission: { runnerSummary?: KnownRunnerSummary 
     reconFacts: summary.reconFacts,
     recheckPresent: summary.recheckPresent,
     prContextPresent: summary.prContextPresent,
+    ...(summary.recheckHeadSha === undefined
+      ? {}
+      : { recheckHeadSha: summary.recheckHeadSha, recheckRowIds: summary.recheckRowIds as string[] }),
     ...(summary.seats === undefined ? {} : { seats: summary.seats }),
     ...(summary.recheckAssignmentMaxBytes === undefined
       ? {}
@@ -8237,7 +8248,7 @@ export async function admitAttemptInput(
     if (adopted.kind !== "artifact") throw new Error("the stored adoption input could not be adopted");
     return { kind: "admitted", prepared: adopted.prepared };
   }
-  await recordInputAdmissionOnce(deps, ref, prepared, inspection, inspection.json, providerConfig);
+  await recordInputAdmissionOnce(deps, ref, prepared, inspection, inspection.json, providerConfig, true);
   return { kind: "admitted", prepared };
 }
 
@@ -8414,6 +8425,7 @@ async function readStoredAdmission(
   if (providerConfig !== null && !documentFitsTransport(bytes, providerConfig.bytes)) {
     return { kind: "overflow", bytes: bytes + providerConfig.bytes, limit: WORKFLOW_INPUT_MAX_BYTES, sections: ["provider_config"] };
   }
+  const shape = await describeStoredReviewInput(db, ref.attemptId);
   await recordInputAdmissionOnce(
     deps,
     ref,
@@ -8421,6 +8433,7 @@ async function readStoredAdmission(
     { bytes, limit: WORKFLOW_INPUT_MAX_BYTES },
     json,
     providerConfig,
+    shape?.kind === "manifest",
   );
   return { kind: "artifact", prepared: decoded.prepared };
 }
@@ -8470,13 +8483,21 @@ async function recordInputAdmissionOnce(
   measurements: { bytes: number; limit: number },
   json: string,
   providerConfig: ProviderConfigMeasure | null,
+  /**
+   * Whether the stored shape is a MANIFEST. A legacy inline/whole-object row
+   * gets NO summary: the review callback must full-load it exactly as before,
+   * never demand a pointer or a descriptor it does not have.
+   */
+  manifestStored: boolean,
 ): Promise<void> {
   const db = deps.env.DB as unknown as D1Like;
-  const manifest = await planReviewInputManifest({
-    attemptId: ref.attemptId,
-    headSha: prepared.headSha,
-    bytes: new TextEncoder().encode(json),
-  });
+  const manifest = manifestStored
+    ? await planReviewInputManifest({
+        attemptId: ref.attemptId,
+        headSha: prepared.headSha,
+        bytes: new TextEncoder().encode(json),
+      })
+    : null;
   const recorded = await recordInputAdmission(db, {
     attemptId: ref.attemptId,
     admission: {
@@ -8485,11 +8506,15 @@ async function recordInputAdmissionOnce(
       bytes: measurements.bytes,
       limit: measurements.limit,
       digest: await sha256Hex(json),
-      runnerSummary: {
-        ...reviewExecutionSummaryOf(prepared),
-        manifestBytes: new TextEncoder().encode(manifest.json).byteLength,
-        manifestDigest: await sha256Hex(manifest.json),
-      },
+      ...(manifest === null
+        ? {}
+        : {
+            runnerSummary: {
+              ...reviewExecutionSummaryOf(prepared),
+              manifestBytes: new TextEncoder().encode(manifest.json).byteLength,
+              manifestDigest: await sha256Hex(manifest.json),
+            },
+          }),
       ...(providerConfig === null
         ? {}
         : { providerConfigBytes: providerConfig.bytes, providerConfigDigest: providerConfig.digest }),

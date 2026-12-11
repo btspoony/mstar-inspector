@@ -1071,6 +1071,7 @@ function pinningStep(
 ): { step: WorkflowStep; input: () => string | null; restoreInput: () => void } {
   const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
   let pinned: { pointer: string; text: string } | null = null;
+  let pinnedObjects: Map<string, { bytes: Uint8Array; uploaded: Date }> | null = null;
   const pin = () => {
     if (pinned !== null) return;
     const row = db.raw
@@ -1079,6 +1080,9 @@ function pinningStep(
     const held = row?.pointer == null ? undefined : h.reviewInputBucket.objects.get(row.pointer);
     if (row?.pointer != null && held !== undefined) {
       pinned = { pointer: row.pointer, text: new TextDecoder().decode(held.bytes) };
+      // A manifest's chunks are part of the stored artifact too: settlement
+      // deletes them, and the restart must restore the WHOLE stored shape.
+      pinnedObjects = new Map(h.reviewInputBucket.objects);
     }
   };
   const step = {
@@ -1095,6 +1099,9 @@ function pinningStep(
     input: () => pinned?.text ?? null,
     restoreInput: () => {
       if (pinned === null) return;
+      for (const [key, value] of pinnedObjects ?? []) {
+        if (!h.reviewInputBucket.objects.has(key)) h.reviewInputBucket.objects.set(key, value);
+      }
       h.reviewInputBucket.objects.set(pinned.pointer, {
         bytes: new TextEncoder().encode(pinned.text),
         uploaded: new Date(),
@@ -2808,6 +2815,10 @@ function deathStep(
     const descriptor = JSON.parse(document) as { recheck?: unknown; artifact?: { kind?: string } };
     expect(descriptor.recheck).toBeUndefined();
     expect(descriptor.artifact?.kind).toBe("manifest");
+    // The summary's presence flags — not a body — decide the runner's side
+    // documents, so the new manifest path still produces recheck and report.
+    const runnerCommand = h.sandbox.calls.find((call) => call.cmd.includes(RUNNER_PATH))?.cmd ?? "";
+    expect(runnerCommand).toContain("--recheck-out");
   });
 
 });

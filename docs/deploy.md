@@ -39,11 +39,31 @@ Merging to `main` triggers the **Deploy** workflow
 ### R2 review-input bucket (prerequisite)
 
 The Worker binds a private R2 bucket (`REVIEW_INPUT_BUCKET`) that holds the full
-prepared review input; D1 keeps only that object's key beside the admission
-decision (the bytes are verified against the decision's digest on read). Both deploy workflows provision it **before the first
-version-publishing step** (`wrangler secret bulk` publishes a version just as
-`wrangler deploy` does), because a Worker published against a missing binding
-fails at runtime rather than at deploy time.
+prepared review input as content-addressed 1 MiB chunks
+(`review-input-chunks/<sha256>`) plus a small manifest object
+(`review-input-manifests/<app>/<owner>/<repo>/<pr>/<head>/<attempt>/<uuid>`).
+D1 keeps the manifest key beside the admission decision and the runner summary;
+the bytes are verified against the decision's digest on read. Legacy whole-object
+keys (`review-input/<attempt>/<uuid>`) remain readable. Both deploy workflows
+provision the bucket **before the first version-publishing step** (`wrangler
+secret bulk` publishes a version just as `wrangler deploy` does), because a
+Worker published against a missing binding fails at runtime rather than at
+deploy time.
+
+The sandbox downloads the manifest and its chunks through **short-lived presigned
+GET URLs**, so the Worker never streams the full artifact a second time. Two
+Worker secrets are therefore required in BOTH environments and the workflows
+fail closed before deploying without them:
+
+- `R2_PRESIGN_ACCESS_KEY_ID` and `R2_PRESIGN_SECRET_ACCESS_KEY`: an R2 API token
+  with **Object Read Only** on this one bucket. Do NOT use the account API token.
+- `REVIEW_INPUT_ACCOUNT_ID` (wrangler var, supplied by the deploy as
+  `--var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}"`) and
+  `REVIEW_INPUT_BUCKET_NAME` (wrangler var per environment) build the S3
+  endpoint. Missing configuration fails closed at signing time.
+
+This prerequisite is a deployment blocker until the owner provisions the
+credentials; it is documented here and never bypassed by code.
 
 - Staging (top-level `wrangler.jsonc`): `mstar-inspector-review-input`.
 - Production (`env.production`): `mstar-inspector-production-review-input`.
@@ -52,8 +72,8 @@ fails at runtime rather than at deploy time.
   deploy. `r2 bucket create` is not documented as idempotent on the pinned CLI,
   which is why the tolerance is explicit rather than assumed.
 - The bucket stays **private**: no custom domain, no `r2.dev` endpoint, no
-  public access. Objects are reachable only through the Worker's own binding,
-  and an object alone proves neither admission nor payment.
+  public access. The Worker's binding and the short-lived presigned URLs are the
+  only readers, and an object alone proves neither admission nor payment.
 - **Retention and rollback.** The bucket keeps an attempt's bytes until the Worker releases them:
   settlement and cleanup attempt that deletion before any teardown work, and a final row whose delete
   faults keeps its object and pointer durable for the cursor-paged release duty to retry after its

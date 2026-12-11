@@ -705,6 +705,8 @@ describe("deploy.yml action and secret scope guards", () => {
       "OAUTH_CLIENT_SECRET",
       "DASHBOARD_SESSION_SECRET",
       "DASHBOARD_ENCRYPTION_KEY",
+      "R2_PRESIGN_ACCESS_KEY_ID",
+      "R2_PRESIGN_SECRET_ACCESS_KEY",
     ]);
     expectSecrets("Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)", ["CLOUDFLARE_API_TOKEN", "ALERT_WEBHOOK_URL"]);
     expectSecrets("Deploy Worker", ["CLOUDFLARE_API_TOKEN"]);

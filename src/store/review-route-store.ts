@@ -618,6 +618,9 @@ export type KnownRunnerSummary = {
   reconFacts: string[];
   recheckPresent: boolean;
   prContextPresent: boolean;
+  /** The recheck round's identity only; bodies stay in the R2 snapshot. */
+  recheckHeadSha?: string;
+  recheckRowIds?: string[];
   seats?: number;
   recheckAssignmentMaxBytes?: number;
   /** The manifest object's own identity, so the descriptor never reads it. */
@@ -748,6 +751,19 @@ function toKnownRunnerSummary(raw: unknown): KnownRunnerSummary | undefined {
     return undefined;
   }
   if (typeof value.recheckPresent !== "boolean" || typeof value.prContextPresent !== "boolean") return undefined;
+  if (
+    value.recheckRowIds !== undefined &&
+    (!Array.isArray(value.recheckRowIds) || value.recheckRowIds.some((row) => typeof row !== "string"))
+  ) {
+    return undefined;
+  }
+  if (
+    (value.recheckHeadSha === undefined && value.recheckRowIds !== undefined) ||
+    (value.recheckHeadSha !== undefined && value.recheckRowIds === undefined) ||
+    (value.recheckHeadSha !== undefined && (typeof value.recheckHeadSha !== "string" || value.recheckHeadSha === ""))
+  ) {
+    return undefined;
+  }
   if (value.seats !== undefined && !isInteger(value.seats)) return undefined;
   if (value.recheckAssignmentMaxBytes !== undefined && !isInteger(value.recheckAssignmentMaxBytes)) return undefined;
   const manifestBound = isInteger(value.manifestBytes) && typeof value.manifestDigest === "string";
@@ -769,6 +785,9 @@ function toKnownRunnerSummary(raw: unknown): KnownRunnerSummary | undefined {
     reconFacts: value.reconFacts as string[],
     recheckPresent: value.recheckPresent,
     prContextPresent: value.prContextPresent,
+    ...(value.recheckHeadSha === undefined
+      ? {}
+      : { recheckHeadSha: value.recheckHeadSha, recheckRowIds: value.recheckRowIds as string[] }),
     ...(value.seats === undefined ? {} : { seats: value.seats }),
     ...(value.recheckAssignmentMaxBytes === undefined
       ? {}

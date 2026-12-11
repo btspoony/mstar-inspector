@@ -354,14 +354,33 @@ export class ReviewInputChunkConflictError extends Error {
   }
 }
 
+/**
+ * Claim one chunk for publication, atomically refusing while a GC deletion lock
+ * exists. This is the publisher half of the race: a GC that locked first makes
+ * the claim insert zero rows; a publisher that claimed first is visible to the
+ * GC's own claim check, which then aborts.
+ */
 async function claimChunk(db: D1Like, chunkKey: string, ownerKey: string): Promise<void> {
-  await db
+  const claimed = await db
     .prepare(
       `INSERT INTO review_input_chunk_claims (chunk_key, owner_key, created_ms)
-       VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
+       SELECT ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM review_input_chunk_deletions WHERE chunk_key = ?
+        )
+       ON CONFLICT DO NOTHING`,
     )
-    .bind(chunkKey, ownerKey, Date.now())
+    .bind(chunkKey, ownerKey, Date.now(), chunkKey)
     .run();
+  if (claimed.meta.changes !== 1) {
+    // Re-ensuring a chunk inside the SAME publication already owns its claim;
+    // only a claim this owner does not hold means the GC locked first.
+    const own = await db
+      .prepare(`SELECT 1 AS present FROM review_input_chunk_claims WHERE chunk_key = ? AND owner_key = ?`)
+      .bind(chunkKey, ownerKey)
+      .first<{ present: number }>();
+    if (own === null) throw new ReviewInputChunkGcError(chunkKey);
+  }
 }
 
 async function releaseChunkClaim(db: D1Like, chunkKey: string, ownerKey: string): Promise<void> {
@@ -393,14 +412,6 @@ async function ensureChunk(
       throw new ReviewInputChunkConflictError(chunk.key);
     }
     return;
-  }
-  const locked = await db
-    .prepare(`SELECT 1 AS present FROM review_input_chunk_deletions WHERE chunk_key = ?`)
-    .bind(chunk.key)
-    .first<{ present: number }>();
-  if (locked !== null) {
-    await releaseChunkClaim(db, chunk.key, ownerKey);
-    throw new ReviewInputChunkGcError(chunk.key);
   }
   await bucket.put(chunk.key, body);
   const head = await bucket.head(chunk.key);
@@ -481,6 +492,10 @@ export async function storeWorkflowInput(
       claimed.push(chunk.key);
     }
     for (let attempt = 0; attempt < FRESH_ATTEMPTS; attempt += 1) {
+      // Re-ensure every chunk on each attempt: a retired claim may have let the
+      // GC remove a chunk while this publisher was paused, and the pointer CAS
+      // below re-proves each claim before it can reference them.
+      for (const { chunk, body } of uniqueChunks.values()) await ensureChunk(bucket, db, ownerKey, chunk, body);
       const key = reviewInputManifestKey(input.identity);
       await db
         .prepare(`INSERT INTO review_input_claims (object_key, attempt_id, created_ms) VALUES (?, ?, ?)`)
@@ -493,6 +508,18 @@ export async function storeWorkflowInput(
       }
       const guardedPointer = `EXISTS (SELECT 1 FROM review_attempt_handoffs h
                                         WHERE h.attempt_id = ? AND h.delivery_key = ? AND h.workflow_input_key = ?)`;
+      const uniqueChunkKeys = Array.from(uniqueChunks.keys());
+      // Correctness first: the pointer may name these chunks only while THIS
+      // publication still owns a claim on every one of them. A 1 MiB chunking
+      // keeps a maximal admitted manifest at eight keys, far under the
+      // statement's bind limit.
+      const chunkClaimGuard = uniqueChunkKeys
+        .map(
+          () =>
+            `AND EXISTS (SELECT 1 FROM review_input_chunk_claims cc
+                          WHERE cc.chunk_key = ? AND cc.owner_key = ?)`,
+        )
+        .join("\n                ");
       const statements = [
         db
           .prepare(
@@ -500,9 +527,18 @@ export async function storeWorkflowInput(
                 SET workflow_input_key = ?, adoption_next_attempt_ms = ?, updated_ms = ?
               WHERE attempt_id = ? AND delivery_key = ?
                 AND workflow_input_key IS NULL AND workflow_input_json IS NULL
-                AND EXISTS (SELECT 1 FROM review_input_claims c WHERE c.object_key = ?)`,
+                AND EXISTS (SELECT 1 FROM review_input_claims c WHERE c.object_key = ?)
+                ${chunkClaimGuard}`,
           )
-          .bind(key, input.dueMs, input.nowMs, input.attemptId, input.deliveryKey, key),
+          .bind(
+            key,
+            input.dueMs,
+            input.nowMs,
+            input.attemptId,
+            input.deliveryKey,
+            key,
+            ...uniqueChunkKeys.flatMap((chunkKey) => [chunkKey, ownerKey]),
+          ),
         ...plans.manifest.chunks.map((chunk, ordinal) =>
           db
             .prepare(
@@ -769,6 +805,9 @@ async function releaseStoredInput(
   }
   const parsed = parseReviewInputPointer(pointer);
   if (parsed === null) return false;
+  // Read the ordered refs BEFORE the batch deletes them: immediate chunk GC
+  // after a successful clear only knows the keys captured here.
+  const chunkKeys = parsed.kind === "manifest" ? await manifestChunkKeys(db, pointer) : [];
   const statements = [
     db
       .prepare(
@@ -787,10 +826,8 @@ async function releaseStoredInput(
   } catch {
     // The manifest/object orphan sweep retries after the retention window.
   }
-  if (parsed.kind === "manifest") {
-    for (const chunkKey of await manifestChunkKeys(db, pointer)) {
-      await deleteUnreferencedChunk(bucket, db, chunkKey);
-    }
+  for (const chunkKey of chunkKeys) {
+    await deleteUnreferencedChunk(bucket, db, chunkKey);
   }
   return true;
 }

@@ -632,7 +632,7 @@ type StoredSnapshot = {
  * merge the snapshot's side documents with the runtime-only configuration.
  * Every failure message is URL-redacted before it can reach stderr.
  */
-async function hydrateArtifact(input: RunnerInputJson): Promise<void> {
+export async function hydrateArtifact(input: RunnerInputJson): Promise<void> {
   const artifact = input.artifact;
   if (artifact === undefined) return;
   try {

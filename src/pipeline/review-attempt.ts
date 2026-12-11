@@ -1425,10 +1425,61 @@ export type RecheckRead = {
   status: RecheckStatus | null;
 };
 
+/** What the round asked the recheck seat, without the bodies the runner owns. */
+export type RecheckExpectation = {
+  headSha: string;
+  rowIds: ReadonlySet<string>;
+  /** Present for a legacy full-load admission; absent for a summary admission. */
+  full: RecheckInput | null;
+};
+
+/**
+ * Structural validation for a summary admission: the Worker no longer holds the
+ * target/evidence bodies, so it proves the document's identity, schema and row
+ * membership and rejects anything foreign or duplicate. The full body-aware
+ * gate still runs whenever the legacy fallback loaded the snapshot.
+ */
+function validateRecheckRows(
+  value: unknown,
+  expectation: RecheckExpectation,
+): { ok: true; doc: RecheckDoc; rejected: Array<{ rowId: string | null; index: number; error: string }> } | { ok: false; error: string } {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, error: "document must be an object" };
+  }
+  const doc = value as Record<string, unknown>;
+  if (doc.schema !== "mstar.recheck/v1") return { ok: false, error: "schema must be \"mstar.recheck/v1\"" };
+  if (typeof doc.headSha !== "string" || doc.headSha === "" || doc.headSha !== expectation.headSha) {
+    return { ok: false, error: "headSha does not equal the input HEAD" };
+  }
+  if (!Array.isArray(doc.results)) return { ok: false, error: "results must be an array" };
+  const seen = new Set<string>();
+  const results: RecheckDoc["results"] = [];
+  const rejected: Array<{ rowId: string | null; index: number; error: string }> = [];
+  for (let index = 0; index < doc.results.length; index += 1) {
+    const entry = doc.results[index];
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      rejected.push({ rowId: null, index, error: "result must be an object" });
+      continue;
+    }
+    const rowId = (entry as { rowId?: unknown }).rowId;
+    if (typeof rowId !== "string" || rowId === "") {
+      rejected.push({ rowId: null, index, error: "result.rowId must be a nonempty string" });
+      continue;
+    }
+    if (seen.has(rowId)) return { ok: false, error: `result.rowId ${JSON.stringify(rowId)} is duplicated` };
+    seen.add(rowId);
+    if (!expectation.rowIds.has(rowId)) {
+      return { ok: false, error: `result.rowId ${JSON.stringify(rowId)} is not in the input targets` };
+    }
+    results.push(entry as RecheckDoc["results"][number]);
+  }
+  return { ok: true, doc: { schema: "mstar.recheck/v1", headSha: doc.headSha, results }, rejected };
+}
+
 async function readRecheckDoc(
   sandbox: ReviewSandbox,
   marker: string,
-  recheckInput: RecheckInput,
+  expectation: RecheckExpectation,
 ): Promise<RecheckRead> {
   const [docRead, statusRead] = await Promise.all([
     boundedRead(sandbox, marker, readRecheckCommand(RECHECK_OUTPUT_PATH), POST_RUNNER_READ_TIMEOUT_MS),
@@ -1442,7 +1493,11 @@ async function readRecheckDoc(
   let anonymousRejectedRows = 0;
   if (docText !== null) {
     try {
-      const gate = validateRecheckDoc(JSON.parse(docText), recheckInput);
+      const parsedDoc = JSON.parse(docText);
+      const gate =
+        expectation.full !== null
+          ? validateRecheckDoc(parsedDoc, expectation.full)
+          : validateRecheckRows(parsedDoc, expectation);
       if (gate.ok) {
         doc = gate.doc;
         docFailure = null;
@@ -1457,8 +1512,8 @@ async function readRecheckDoc(
       docFailure = "invalid-document: not JSON";
     }
   }
-  const status = parseRecheckStatus(statusRead.text, recheckInput.headSha);
-  const sent = new Set(recheckInput.targets.map((target) => target.rowId));
+  const status = parseRecheckStatus(statusRead.text, expectation.headSha);
+  const sent = expectation.rowIds;
   const rejected = new Set(droppedRowIds);
   const answeredRowIds = new Set((doc?.results ?? []).map((row) => row.rowId));
   for (const rowId of status?.rejected_row_ids ?? []) {
@@ -3098,12 +3153,11 @@ export async function runReviewAttempt(input: {
               url: await signer.sign(source.key, expires),
             },
           };
+    // The descriptor is provider configuration + ordered chunk URLs, and the
+    // admission already proved that combination fits the document ceiling.
+    // A second, smaller cap here would reject an admitted configuration AFTER
+    // the charge, so none is applied.
     runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));
-    // The descriptor is chunk-count proportional and never the artifact itself.
-    // A generous sanity cap keeps a bug from writing an unbounded file.
-    if (runnerInputBytes.byteLength > 256 * 1024) {
-      throw new Error("the runner descriptor is above its 256 KiB sanity bound");
-    }
   } else {
     const runnerInput = {
       ...runtimeInput,
@@ -3195,12 +3249,22 @@ export async function runReviewAttempt(input: {
     attemptId,
     progress.secretValues,
   );
+  const recheckExpectation: RecheckExpectation | null =
+    recheckInput !== undefined
+      ? {
+          headSha: recheckInput.headSha,
+          rowIds: new Set(recheckInput.targets.map((target) => target.rowId)),
+          full: recheckInput,
+        }
+      : summary.recheckPresent && summary.recheckHeadSha !== undefined && summary.recheckRowIds !== undefined
+        ? { headSha: summary.recheckHeadSha, rowIds: new Set(summary.recheckRowIds), full: null }
+        : null;
   const runnerCmd = runnerCommand(
     RUNNER_PATH,
     level,
     runnerInputPath,
-    recheckInput !== undefined ? RECHECK_OUTPUT_PATH : undefined,
-    prContext !== undefined ? REPORT_OUTPUT_PATH : undefined,
+    recheckExpectation !== null ? RECHECK_OUTPUT_PATH : undefined,
+    summary.prContextPresent ? REPORT_OUTPUT_PATH : undefined,
   );
   const beforeClaimMs = deadlineMs - Date.now();
   if (beforeClaimMs <= 0) {
@@ -3384,10 +3448,10 @@ export async function runReviewAttempt(input: {
   progress.failureStage = "pipeline";
 
   const marker = attemptMarker(attemptId);
-  const recheck = recheckInput !== undefined ? await readRecheckDoc(sandbox, marker, recheckInput) : null;
+  const recheck = recheckExpectation !== null ? await readRecheckDoc(sandbox, marker, recheckExpectation) : null;
 
   const report: ReportDoc | null =
-    prContext !== undefined
+    summary.prContextPresent
       ? await readReportDoc(sandbox, marker, progress.secretValues, headSha, deps.log, fields, attemptId)
       : null;
 
