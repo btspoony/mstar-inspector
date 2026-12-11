@@ -7594,9 +7594,9 @@ export async function loadAdmittedArtifact(
     throw new Error("the artifact reference names another attempt — refusing the paid step");
   }
   const db = deps.env.DB as unknown as D1Like;
-  // The store re-reads a TRANSIENT get/body fault a bounded number of times and
-  // returns every definite classification (absent, a fault, a digest
-  // contradiction) at once: a charged attempt never settles on a rejected read.
+  // The store re-reads a TRANSIENT get/body fault a bounded number of times.
+  // A persistent rejection still throws; definite absence, pointer faults and
+  // digest contradictions return immediately and are never retried as transport.
   const stored = await readWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, ref.attemptId);
   if (stored.kind !== "ok") {
     throw new Error(
