@@ -69,6 +69,7 @@ export type ReviewTargetRow = {
   repo_owner: string | null;
   repo_name: string | null;
   follow_workspace_defaults: number;
+  review_config_override_mask: number;
   review_enabled: number;
   review_drafts: number;
   review_trigger_mode: ReviewTriggerMode;
@@ -214,7 +215,77 @@ export type TargetReviewConfig = {
   reviewDrafts?: boolean;
   reviewEnabled?: boolean;
   follow?: 0 | 1;
+  restore?: readonly ReviewConfigOverrideKey[];
 };
+
+/**
+ * One bit per independently inherited setting, in the wire vocabulary the
+ * settings payload reports. A set bit answers from the target row, a clear bit
+ * from the workspace defaults. `check_min_score` and `check_pass_verdicts` are
+ * one gate: every write and every restore moves both bits.
+ */
+export const REVIEW_CONFIG_OVERRIDE_BITS = {
+  trigger_mode: 1,
+  review_level: 2,
+  check_min_score: 4,
+  check_pass_verdicts: 8,
+  review_drafts: 16,
+  review_enabled: 32,
+} as const;
+
+export type ReviewConfigOverrideKey = keyof typeof REVIEW_CONFIG_OVERRIDE_BITS;
+
+export type ReviewConfigOverrides = Record<ReviewConfigOverrideKey, boolean>;
+
+export const REVIEW_CONFIG_OVERRIDE_ALL = 63;
+
+const GATE_OVERRIDE_BITS =
+  REVIEW_CONFIG_OVERRIDE_BITS.check_min_score | REVIEW_CONFIG_OVERRIDE_BITS.check_pass_verdicts;
+
+/**
+ * The stored mask. A row shaped before 0159 states its inheritance through
+ * `follow_workspace_defaults` (0067's global switch), so it reads as the same
+ * configuration: fully inheriting is no overrides, explicit is all six.
+ */
+export function reviewConfigOverrideMask(target: {
+  follow_workspace_defaults: number;
+  review_config_override_mask?: number;
+}): number {
+  const mask = target.review_config_override_mask;
+  if (typeof mask !== "number") {
+    return target.follow_workspace_defaults === 1 ? 0 : REVIEW_CONFIG_OVERRIDE_ALL;
+  }
+  return mask & REVIEW_CONFIG_OVERRIDE_ALL;
+}
+
+/** The per-setting provenance the settings payload reports. */
+export function reviewConfigOverrides(target: {
+  follow_workspace_defaults: number;
+  review_config_override_mask?: number;
+}): ReviewConfigOverrides {
+  const mask = reviewConfigOverrideMask(target);
+  return {
+    trigger_mode: (mask & REVIEW_CONFIG_OVERRIDE_BITS.trigger_mode) !== 0,
+    review_level: (mask & REVIEW_CONFIG_OVERRIDE_BITS.review_level) !== 0,
+    check_min_score: (mask & REVIEW_CONFIG_OVERRIDE_BITS.check_min_score) !== 0,
+    check_pass_verdicts: (mask & REVIEW_CONFIG_OVERRIDE_BITS.check_pass_verdicts) !== 0,
+    review_drafts: (mask & REVIEW_CONFIG_OVERRIDE_BITS.review_drafts) !== 0,
+    review_enabled: (mask & REVIEW_CONFIG_OVERRIDE_BITS.review_enabled) !== 0,
+  };
+}
+
+/**
+ * Whether this patch/restore moves the gate — writes a gate value, restores
+ * either gate half, or flips the legacy global switch. Such a request must
+ * fail closed while the gate it would rewrite is unreadable.
+ */
+export function reviewConfigTouchesGate(config: TargetReviewConfig): boolean {
+  if (config.follow !== undefined) return true;
+  if (config.checkMinScore !== undefined || config.checkPassVerdicts !== undefined) return true;
+  return (config.restore ?? []).some(
+    (key) => key === "check_min_score" || key === "check_pass_verdicts",
+  );
+}
 
 const LIVE_TARGET = "id = ? AND workspace_id = ? AND deleted_at IS NULL";
 
@@ -819,40 +890,52 @@ function ownTargetSettings(target: ReviewTargetRow): EffectiveReviewTargetSettin
 }
 
 /**
- * What the target runs with (D16). `follow_workspace_defaults = 1` answers the
- * workspace defaults — computed here, every read, never copied into the row
- * while inheriting. `= 0` answers the row's own columns, including the two
- * admission facts (draft review and the business pause).
+ * What the target runs with (D16), resolved PER SETTING: a setting whose bit is
+ * set answers from the row, every other one from the workspace defaults. The
+ * defaults are computed here, every read, never copied into the row while
+ * inheriting; a row shaped before 0159 keeps its 0067 global answer through
+ * `reviewConfigOverrideMask`.
  */
 export function effectiveTargetSettings(
   target: ReviewTargetRow,
   defaults: WorkspaceReviewDefaults,
 ): EffectiveReviewTargetSettings {
-  if (target.follow_workspace_defaults !== 1) return ownTargetSettings(target);
+  const mask = reviewConfigOverrideMask(target);
+  const own = ownTargetSettings(target);
   return {
-    triggerMode: defaults.triggerMode,
-    level: defaults.level,
-    checkMinScore: defaults.checkMinScore,
-    checkPassVerdicts: [...defaults.checkPassVerdicts],
-    checkPassVerdictsReadable: defaults.checkPassVerdictsReadable,
-    reviewDrafts: defaults.reviewDrafts,
-    reviewEnabled: defaults.reviewEnabled,
+    triggerMode: mask & REVIEW_CONFIG_OVERRIDE_BITS.trigger_mode ? own.triggerMode : defaults.triggerMode,
+    level: mask & REVIEW_CONFIG_OVERRIDE_BITS.review_level ? own.level : defaults.level,
+    checkMinScore:
+      mask & REVIEW_CONFIG_OVERRIDE_BITS.check_min_score ? own.checkMinScore : defaults.checkMinScore,
+    checkPassVerdicts: [
+      ...(mask & REVIEW_CONFIG_OVERRIDE_BITS.check_pass_verdicts
+        ? own.checkPassVerdicts
+        : defaults.checkPassVerdicts),
+    ],
+    checkPassVerdictsReadable:
+      mask & REVIEW_CONFIG_OVERRIDE_BITS.check_pass_verdicts
+        ? own.checkPassVerdictsReadable
+        : defaults.checkPassVerdictsReadable,
+    reviewDrafts:
+      mask & REVIEW_CONFIG_OVERRIDE_BITS.review_drafts ? own.reviewDrafts : defaults.reviewDrafts,
+    reviewEnabled:
+      mask & REVIEW_CONFIG_OVERRIDE_BITS.review_enabled ? own.reviewEnabled : defaults.reviewEnabled,
   };
 }
 
 /**
  * THE effective-settings read every lane uses (webhook trigger, review
  * execution, Check gate, settings face): the workspace defaults are read only
- * for a target that actually inherits, so an own-columns target pays no second
- * D1 round trip for a value its row already answers.
+ * while some setting actually inherits, so a target overriding all six pays no
+ * second D1 round trip for values its row already answers.
  */
 export async function readEffectiveTargetSettings(
   db: TargetsStoreD1,
   target: ReviewTargetRow,
 ): Promise<EffectiveReviewTargetSettings> {
-  return target.follow_workspace_defaults === 1
-    ? effectiveTargetSettings(target, await getWorkspaceReviewDefaults(db, target.workspace_id))
-    : ownTargetSettings(target);
+  return reviewConfigOverrideMask(target) === REVIEW_CONFIG_OVERRIDE_ALL
+    ? ownTargetSettings(target)
+    : effectiveTargetSettings(target, await getWorkspaceReviewDefaults(db, target.workspace_id));
 }
 
 /** Create the `review_targets` store over one D1 handle. */
@@ -976,6 +1059,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         repo_owner: row.repo_owner,
         repo_name: row.repo_name,
         follow_workspace_defaults: row.follow_workspace_defaults,
+        review_config_override_mask: row.review_config_override_mask,
         review_enabled: row.review_enabled,
         review_drafts: row.review_drafts,
         review_trigger_mode: row.review_trigger_mode,
@@ -1253,8 +1337,11 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
     ): Promise<boolean> {
       const res = await db
         .prepare(
-          `UPDATE review_targets SET review_enabled = ?, updated_at = datetime('now')
-           WHERE ${LIVE_TARGET}`,
+          `UPDATE review_targets
+              SET review_enabled = ?,
+                  review_config_override_mask = review_config_override_mask | ${REVIEW_CONFIG_OVERRIDE_BITS.review_enabled},
+                  updated_at = datetime('now')
+            WHERE ${LIVE_TARGET}`,
         )
         .bind(enabled ? 1 : 0, targetId, workspaceId)
         .run();
@@ -1268,6 +1355,8 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
     ): Promise<boolean> {
       const assignments: string[] = [];
       const values: unknown[] = [];
+      let setBits = 0;
+      let clearBits = 0;
       if (config.triggerMode !== undefined) {
         if (!REVIEW_TRIGGER_MODES.includes(config.triggerMode)) {
           throw new Error(
@@ -1276,6 +1365,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         }
         assignments.push("review_trigger_mode = ?");
         values.push(config.triggerMode);
+        setBits |= REVIEW_CONFIG_OVERRIDE_BITS.trigger_mode;
       }
       if (config.level !== undefined) {
         if (config.level !== null && !isReviewLevel(config.level)) {
@@ -1285,6 +1375,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         }
         assignments.push("review_level = ?");
         values.push(config.level);
+        setBits |= REVIEW_CONFIG_OVERRIDE_BITS.review_level;
       }
       if (config.checkMinScore !== undefined) {
         if (!isCheckMinScoreValue(config.checkMinScore)) {
@@ -1294,6 +1385,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         }
         assignments.push("check_min_score = ?");
         values.push(config.checkMinScore);
+        setBits |= GATE_OVERRIDE_BITS;
       }
       if (config.checkPassVerdicts !== undefined) {
         for (const verdict of config.checkPassVerdicts) {
@@ -1305,18 +1397,36 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         }
         assignments.push("check_pass_verdicts = ?");
         values.push(JSON.stringify(config.checkPassVerdicts));
+        setBits |= GATE_OVERRIDE_BITS;
       }
       if (config.reviewDrafts !== undefined) {
         assignments.push("review_drafts = ?");
         values.push(config.reviewDrafts ? 1 : 0);
+        setBits |= REVIEW_CONFIG_OVERRIDE_BITS.review_drafts;
       }
       if (config.reviewEnabled !== undefined) {
         assignments.push("review_enabled = ?");
         values.push(config.reviewEnabled ? 1 : 0);
+        setBits |= REVIEW_CONFIG_OVERRIDE_BITS.review_enabled;
+      }
+      for (const key of config.restore ?? []) {
+        if (!Object.hasOwn(REVIEW_CONFIG_OVERRIDE_BITS, key)) {
+          throw new Error(
+            `targets-store: restore key ${JSON.stringify(key)} is not a review config override (${Object.keys(REVIEW_CONFIG_OVERRIDE_BITS).join(" | ")}) — zero rows written`,
+          );
+        }
+        clearBits |=
+          key === "check_min_score" || key === "check_pass_verdicts"
+            ? GATE_OVERRIDE_BITS
+            : REVIEW_CONFIG_OVERRIDE_BITS[key];
       }
       if (config.follow !== undefined) {
-        assignments.unshift("follow_workspace_defaults = ?");
-        values.unshift(config.follow);
+        // The legacy global switch states the mask outright and wins over bits.
+        assignments.unshift("review_config_override_mask = ?");
+        values.unshift(config.follow === 1 ? 0 : REVIEW_CONFIG_OVERRIDE_ALL);
+      } else if (setBits !== 0 || clearBits !== 0) {
+        assignments.push("review_config_override_mask = (review_config_override_mask | ?) & ?");
+        values.push(setBits, REVIEW_CONFIG_OVERRIDE_ALL & ~clearBits);
       }
       if (assignments.length === 0) return false;
       const res = await db

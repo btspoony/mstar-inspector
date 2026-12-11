@@ -308,26 +308,6 @@ export function withSessionSpy(
 }
 
 /**
- * The runtime-settings answer of a replica that has not yet seen the operator
- * close the window: no maintenance rows, so the window reads as off.
- */
-export function staleMaintenanceStatement(): D1StatementLike {
-  const statement: D1StatementLike = {
-    bind: () => statement,
-    async first<T>() {
-      return null as T | null;
-    },
-    async all<T>() {
-      return { results: [] as T[] };
-    },
-    async run<T>() {
-      return { results: [] as T[], meta: { changes: 0, last_row_id: 0 } };
-    },
-  };
-  return statement;
-}
-
-/**
  * Create a fresh in-memory D1-like database with the earliest
  * review-store schema (0001 + 0002) applied. Each call returns an
  * independent database (tests must not share state). The underlying

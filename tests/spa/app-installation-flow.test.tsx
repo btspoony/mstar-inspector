@@ -159,16 +159,6 @@ const INSTALLED_SETUP = servedSetup({
   bots: [readyChoice("ready-bot")],
   });
 
-
-const MEMBER_CONNECTED = servedSetup({
-  app: card({
-    installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
-  }),
-  can_manage: false,
-  selected_bot_ids: ["ready-bot"],
-  bots: [readyChoice("ready-bot", { owned: false, can_manage: false })],
-  });
-
 /** The Apps list itself: one served card, no created rows. */
 const listPayload = (installation: AppInstallation = NOT_INSTALLED.app.installation): AppsPayload => ({
   viewer: { login: "octocat", role: "admin" },

@@ -182,6 +182,14 @@ describe("GET /dashboard/:workspaceRef/api/targets/:targetId", () => {
         review_drafts: true,
         review_enabled: true,
       },
+      overrides: {
+        trigger_mode: false,
+        review_level: false,
+        check_min_score: false,
+        check_pass_verdicts: false,
+        review_drafts: false,
+        review_enabled: false,
+      },
     });
   });
 
@@ -239,7 +247,7 @@ describe("GET /dashboard/:workspaceRef/api/targets/all", () => {
 
 
 describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
-  test("only a trigger mode on an inheriting target keeps the other three effective values and flips follow to 0", async () => {
+  test("only a trigger mode on an inheriting target overrides that one setting and leaves the rest inherited", async () => {
     const { db, targetId } = await seededWorld();
 
     const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
@@ -247,7 +255,10 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
     });
 
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { effective: Record<string, unknown> };
+    const body = (await res.json()) as {
+      effective: Record<string, unknown>;
+      overrides: Record<string, boolean>;
+    };
     expect(body.effective).toEqual({
       trigger_mode: "every_push",
       review_level: "deep",
@@ -257,16 +268,20 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
       review_drafts: true,
       review_enabled: true,
     });
+    expect(body.overrides).toMatchObject({ trigger_mode: true, review_level: false, review_drafts: false });
+    // Per-setting: only the trigger column moves, and follow stays truthful
+    // (0 because one setting is now overridden).
     expect(targetRow(db, targetId)).toMatchObject({
       follow_workspace_defaults: 0,
+      review_config_override_mask: 1,
       review_trigger_mode: "every_push",
-      review_level: "deep",
-      check_min_score: 45,
-      check_pass_verdicts: '["ship it","blocked"]',
+      review_level: null,
+      check_min_score: 90,
+      check_pass_verdicts: "[]",
     });
   });
 
-  test("dropping inheritance snapshots the effective admission values, not the row's stale overrides", async () => {
+  test("a field write snapshots nothing: the untouched settings keep answering from the workspace", async () => {
     const { db, targetId } = await seededWorld();
     db.raw
       .prepare(
@@ -274,7 +289,7 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
       )
       .run();
     // The row's own copies say "on" while the workspace default says "off";
-    // detaching must keep the target on the values it was running with.
+    // overriding the trigger must not pin the admission values.
     db.raw
       .prepare(
         "UPDATE review_targets SET follow_workspace_defaults = 1, review_drafts = 1, review_enabled = 1 WHERE id = ?",
@@ -290,8 +305,9 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
     expect(body.effective).toMatchObject({ review_drafts: false, review_enabled: false });
     expect(targetRow(db, targetId)).toMatchObject({
       follow_workspace_defaults: 0,
-      review_drafts: 0,
-      review_enabled: 0,
+      review_config_override_mask: 1,
+      review_drafts: 1,
+      review_enabled: 1,
     });
   });
 
@@ -308,6 +324,187 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
       review_trigger_mode: "manual",
       check_min_score: 90,
     });
+  });
+
+  test("restore gives back only the named setting and keeps every other override", async () => {
+    const { db, targetId } = await seededWorld();
+    for (const body of [{ trigger_mode: "manual" }, { review_drafts: false }, { check_min_score: 70 }]) {
+      expect((await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", body)).status).toBe(200);
+    }
+    expect(targetRow(db, targetId)).toMatchObject({ review_config_override_mask: 29 });
+
+    const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      restore: ["review_drafts"],
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      effective: Record<string, unknown>;
+      overrides: Record<string, boolean>;
+    };
+    expect(body.overrides).toMatchObject({
+      trigger_mode: true,
+      review_level: false,
+      check_min_score: true,
+      check_pass_verdicts: true,
+      review_drafts: false,
+      review_enabled: false,
+    });
+    // The stored override is inert again, not rewritten: the workspace default answers.
+    expect(body.effective).toMatchObject({
+      trigger_mode: "manual",
+      review_level: "deep",
+      check_min_score: 70,
+      check_pass_verdicts: ["ship it", "blocked"],
+      review_drafts: true,
+      review_enabled: true,
+    });
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_config_override_mask: 13,
+      review_drafts: 0,
+      follow_workspace_defaults: 0,
+    });
+  });
+
+  test("restoring either gate half clears both bits, and the gate answers from the workspace again", async () => {
+    const { db, targetId } = await seededWorld();
+    expect((await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", { check_min_score: 70 })).status).toBe(
+      200,
+    );
+
+    const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      restore: ["check_pass_verdicts"],
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      effective: Record<string, unknown>;
+      overrides: Record<string, boolean>;
+    };
+    expect(body.overrides).toMatchObject({ check_min_score: false, check_pass_verdicts: false });
+    expect(body.effective).toMatchObject({
+      check_min_score: 45,
+      check_pass_verdicts: ["ship it", "blocked"],
+    });
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_config_override_mask: 0,
+      follow_workspace_defaults: 1,
+      check_min_score: 70,
+      check_pass_verdicts: '["ship it","blocked"]',
+    });
+  });
+
+  test("a score-only patch pins the verdicts the target answers with, not the row's dormant copy", async () => {
+    // The row stores 90 / [] while it inherits the gate that answers 45 / [ship it, blocked].
+    const { db, targetId } = await seededWorld();
+
+    const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      check_min_score: 70,
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      effective: Record<string, unknown>;
+      overrides: Record<string, boolean>;
+    };
+    expect(body.overrides).toMatchObject({ check_min_score: true, check_pass_verdicts: true });
+    expect(body.effective).toMatchObject({
+      check_min_score: 70,
+      check_pass_verdicts: ["ship it", "blocked"],
+    });
+    // Both halves and both bits move together.
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_config_override_mask: 12,
+      check_min_score: 70,
+      check_pass_verdicts: '["ship it","blocked"]',
+    });
+  });
+
+  test("a verdict-only patch keeps the score the target answers with", async () => {
+    const { db, targetId } = await seededWorld();
+
+    const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      check_pass_verdicts: ["blocked"],
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { effective: Record<string, unknown> };
+    expect(body.effective).toMatchObject({ check_min_score: 45, check_pass_verdicts: ["blocked"] });
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_config_override_mask: 12,
+      check_min_score: 45,
+      check_pass_verdicts: '["blocked"]',
+    });
+  });
+
+  test("a half-gate patch on a restored gate pins the workspace answer it just went back to", async () => {
+    const { db, targetId } = await seededWorld();
+    const path = `/dashboard/default/api/targets/${targetId}`;
+
+    expect((await post(db, path, "mallory", { check_min_score: 70 })).status).toBe(200);
+    expect((await post(db, path, "mallory", { restore: ["check_min_score"] })).status).toBe(200);
+    expect(targetRow(db, targetId)).toMatchObject({ review_config_override_mask: 0 });
+
+    const res = await post(db, path, "mallory", { check_min_score: 80 });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { effective: Record<string, unknown> };
+    expect(body.effective).toMatchObject({
+      check_min_score: 80,
+      check_pass_verdicts: ["ship it", "blocked"],
+    });
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_config_override_mask: 12,
+      check_pass_verdicts: '["ship it","blocked"]',
+    });
+  });
+
+  test("a body that writes and restores the same setting is a 400 that writes nothing", async () => {
+    const { db, targetId } = await seededWorld();
+    db.raw.prepare("UPDATE review_targets SET follow_workspace_defaults = 0 WHERE id = ?").run(targetId);
+    const before = targetRow(db, targetId);
+
+    for (const body of [
+      { check_min_score: 70, restore: ["check_min_score"] },
+      { check_min_score: 70, restore: ["check_pass_verdicts"] },
+      { check_pass_verdicts: ["ship it"], restore: ["check_min_score"] },
+      { trigger_mode: "manual", restore: ["trigger_mode"] },
+      { review_level: null, restore: ["review_level"] },
+      { review_drafts: false, restore: ["review_drafts"] },
+      { review_enabled: false, restore: ["review_enabled"] },
+    ]) {
+      const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid conflicting settings" });
+    }
+    expect(targetRow(db, targetId)).toEqual(before);
+
+    // A write beside a DIFFERENT setting's restore stays valid.
+    const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      trigger_mode: "manual",
+      restore: ["review_drafts"],
+    });
+    expect(res.status).toBe(200);
+  });
+
+  test("an off-vocabulary restore body is a 400 that writes nothing", async () => {
+    const { db, targetId } = await seededWorld();
+    const before = targetRow(db, targetId);
+
+    // Inherited `Object.prototype` names are not wire keys either.
+    for (const body of [
+      { restore: "trigger_mode" },
+      { restore: ["gate"] },
+      { restore: [1] },
+      { restore: null },
+      { restore: ["toString"] },
+      { restore: ["__proto__"] },
+    ]) {
+      const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid restore" });
+    }
+    expect(targetRow(db, targetId)).toEqual(before);
   });
 
   test("review_enabled pauses an explicit target without touching its policy", async () => {
@@ -358,23 +555,27 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
     expect(targetRow(db, targetId).review_enabled).toBe(1);
   });
 
-  test("an inheriting target ignores both admission switches instead of storing dead overrides", async () => {
+  test("the admission switches override per setting on an inheriting target", async () => {
     const { db, targetId } = await seededWorld();
-    const before = targetRow(db, targetId);
 
     const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
       review_drafts: false,
-      review_enabled: false,
     });
 
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       target: { follow_workspace_defaults: number };
       effective: { review_drafts: boolean; review_enabled: boolean };
+      overrides: Record<string, boolean>;
     };
-    expect(body.target.follow_workspace_defaults).toBe(1);
-    expect(body.effective).toMatchObject({ review_drafts: true, review_enabled: true });
-    expect(targetRow(db, targetId)).toEqual(before);
+    expect(body.target.follow_workspace_defaults).toBe(0);
+    expect(body.effective).toMatchObject({ review_drafts: false, review_enabled: true });
+    expect(body.overrides).toMatchObject({ review_drafts: true, review_enabled: false, trigger_mode: false });
+    expect(targetRow(db, targetId)).toMatchObject({
+      follow_workspace_defaults: 0,
+      review_config_override_mask: 16,
+      review_drafts: 0,
+    });
   });
 
   test("a policy save is refused while the effective gate is unreadable", async () => {
@@ -384,12 +585,30 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
     db.raw.prepare("UPDATE workspaces SET default_check_pass_verdicts = 'not json' WHERE id = 'default'").run();
     db.raw.run("PRAGMA ignore_check_constraints = OFF");
 
-    for (const body of [{ trigger_mode: "manual" }, { check_min_score: 70 }, { follow: 1 }]) {
+    // Anything that would move which gate answers fails closed; a setting the
+    // gate does not depend on stays editable.
+    for (const body of [
+      { check_min_score: 70 },
+      { check_pass_verdicts: ["ship it"] },
+      { restore: ["check_min_score"] },
+      { restore: ["check_pass_verdicts"] },
+      { follow: 1 },
+      { follow: 0 },
+    ]) {
       const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", body);
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ error: "review_gate_unreadable" });
     }
     expect(targetRow(db, targetId)).toEqual(before);
+
+    const trigger = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      trigger_mode: "manual",
+    });
+    expect(trigger.status).toBe(200);
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_trigger_mode: "manual",
+      review_config_override_mask: 1,
+    });
 
     db.raw.prepare("UPDATE review_targets SET follow_workspace_defaults = 0 WHERE id = ?").run(targetId);
     const paused = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {

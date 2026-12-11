@@ -65,7 +65,6 @@ import {
   AppCountExceededError,
   AppPlanRefusedError,
   createReviewBotsStore,
-  type AppInstallationRow,
   type AppInstallationSetupFacts,
   type DeliveryFilters,
   type DeliverySummary,
@@ -110,12 +109,17 @@ import {
   effectiveTargetSettings,
   getWorkspaceReviewDefaults,
   parseWorkspaceDefaults,
+  reviewConfigOverrides,
+  reviewConfigTouchesGate,
+  REVIEW_CONFIG_OVERRIDE_BITS,
   REVIEW_TRIGGER_MODES,
   setWorkspaceReviewDefaults,
   workspaceDefaultsOfListRow,
   workspaceReviewDefaultsAndDefaultAppStatement,
   workspaceReviewDefaultsStatement,
   type EffectiveTargetSettings,
+  type ReviewConfigOverrideKey,
+  type ReviewConfigOverrides,
   type ReviewTargetRow,
   type ReviewTriggerMode,
   type TargetReviewConfig,
@@ -8785,7 +8789,12 @@ async function targetSettingsPayload(
   db: DashboardDb,
   target: ReviewTargetRow,
   defaults: WorkspaceReviewDefaults,
-): Promise<{ target: TargetSettingsPayload; effective: TargetEffectivePayload; defaults: ReviewSettingsPayload }> {
+): Promise<{
+  target: TargetSettingsPayload;
+  effective: TargetEffectivePayload;
+  defaults: ReviewSettingsPayload;
+  overrides: ReviewConfigOverrides;
+}> {
   const app = await createReviewBotsStore(db).getAppById(target.app_id);
   const effective = effectiveTargetSettings(target, defaults);
   return {
@@ -8804,6 +8813,7 @@ async function targetSettingsPayload(
     },
     effective: reviewSettingsPayload(effective),
     defaults: workspaceDefaultsPayload(defaults),
+    overrides: reviewConfigOverrides(target),
   };
 }
 
@@ -8834,6 +8844,7 @@ const targetSettingsReadRoute = async (c: DashboardContext): Promise<Response> =
     },
     effective: reviewSettingsPayload(effective),
     defaults: workspaceDefaultsPayload(defaults),
+    overrides: reviewConfigOverrides(target),
   });
 };
 
@@ -8861,6 +8872,7 @@ type ReviewSettingsPatch = {
   checkMinScore?: number;
   checkPassVerdicts?: PrVerdict[];
   follow?: 0 | 1;
+  restore?: ReviewConfigOverrideKey[];
   reviewEnabled?: boolean;
   reviewDrafts?: boolean;
 };
@@ -8935,6 +8947,17 @@ function parseReviewSettingsBody(raw: unknown): ReviewSettingsParse {
     if (body.follow !== 0 && body.follow !== 1) return { ok: false, error: "invalid follow" };
     patch.follow = body.follow;
   }
+  if ("restore" in body) {
+    if (!Array.isArray(body.restore)) return { ok: false, error: "invalid restore" };
+    const keys: ReviewConfigOverrideKey[] = [];
+    for (const entry of body.restore) {
+      if (typeof entry !== "string" || !Object.hasOwn(REVIEW_CONFIG_OVERRIDE_BITS, entry)) {
+        return { ok: false, error: "invalid restore" };
+      }
+      keys.push(entry as ReviewConfigOverrideKey);
+    }
+    patch.restore = [...new Set(keys)];
+  }
   if ("review_enabled" in body) {
     const raw = body.review_enabled;
     const enabled =
@@ -8947,6 +8970,24 @@ function parseReviewSettingsBody(raw: unknown): ReviewSettingsParse {
             : undefined;
     if (enabled === undefined) return { ok: false, error: "invalid review_enabled" };
     patch.reviewEnabled = enabled;
+  }
+  // A setting cannot be both written and given back in one body: the store's
+  // mask would net to zero while the value column is still written, which is
+  // exactly the shape a value-column trigger reads as an override.
+  if (patch.restore !== undefined) {
+    const written = new Set<ReviewConfigOverrideKey>();
+    if (patch.triggerMode !== undefined) written.add("trigger_mode");
+    if (patch.level !== undefined) written.add("review_level");
+    if (patch.checkMinScore !== undefined || patch.checkPassVerdicts !== undefined) {
+      // The gate is one setting: either half written and either half restored
+      // is the same contradiction.
+      written.add("check_min_score").add("check_pass_verdicts");
+    }
+    if (patch.reviewDrafts !== undefined) written.add("review_drafts");
+    if (patch.reviewEnabled !== undefined) written.add("review_enabled");
+    if (patch.restore.some((key) => written.has(key))) {
+      return { ok: false, error: "invalid conflicting settings" };
+    }
   }
   return { ok: true, patch };
 }
@@ -8971,36 +9012,35 @@ const targetSettingsWriteRoute = async (c: DashboardContext): Promise<Response> 
   }
   const { patch } = parsed;
   const defaults = await getWorkspaceReviewDefaults(member.db, member.scope.workspaceId);
-  const touchesPolicy =
-    patch.triggerMode !== undefined ||
-    patch.level !== undefined ||
-    patch.checkMinScore !== undefined ||
-    patch.checkPassVerdicts !== undefined;
-  const follow: 0 | 1 | undefined =
-    patch.follow ?? (touchesPolicy ? 0 : undefined);
-  const current =
-    touchesPolicy || patch.follow !== undefined ? effectiveTargetSettings(target, defaults) : null;
-  if (current !== null && !current.checkPassVerdictsReadable) {
-    return c.json({ error: "review_gate_unreadable" }, 400);
-  }
-  const inheriting = (follow ?? target.follow_workspace_defaults) === 1;
-  const detaching = target.follow_workspace_defaults === 1 && follow === 0;
-  const config: TargetReviewConfig = {
-    triggerMode: follow === 1 ? undefined : patch.triggerMode,
-    level: follow === 1 ? undefined : patch.level,
-    checkMinScore: follow === 1 ? undefined : patch.checkMinScore,
-    checkPassVerdicts: follow === 1 ? undefined : patch.checkPassVerdicts,
-    reviewDrafts: inheriting ? undefined : patch.reviewDrafts,
-    reviewEnabled: inheriting ? undefined : patch.reviewEnabled,
-    follow,
-  };
-  if (detaching && current !== null) {
-    config.triggerMode ??= current.triggerMode;
-    if (config.level === undefined) config.level = current.level;
-    config.checkMinScore ??= current.checkMinScore;
-    config.checkPassVerdicts ??= current.checkPassVerdicts;
-    config.reviewDrafts ??= current.reviewDrafts;
-    config.reviewEnabled ??= current.reviewEnabled;
+  // `follow` is the legacy global switch: 1 inherits everything and writes no
+  // column; 0 pins the values the target runs with right now. Every other body
+  // changes exactly the fields it names.
+  const effective = effectiveTargetSettings(target, defaults);
+  const snapshot = patch.follow === 0 ? effective : null;
+  // The gate is one setting: a body naming one half pins the other at the value
+  // it answers with right now, so a half patch can never reach the row's
+  // dormant copy of the other column.
+  const gatePin =
+    patch.checkMinScore !== undefined || patch.checkPassVerdicts !== undefined ? effective : snapshot;
+  const config: TargetReviewConfig =
+    patch.follow === 1
+      ? { follow: 1 }
+      : {
+          follow: patch.follow,
+          restore: patch.restore,
+          triggerMode: patch.triggerMode ?? snapshot?.triggerMode,
+          level: patch.level === undefined ? snapshot?.level : patch.level,
+          checkMinScore: patch.checkMinScore ?? gatePin?.checkMinScore,
+          checkPassVerdicts: patch.checkPassVerdicts ?? gatePin?.checkPassVerdicts,
+          reviewDrafts: patch.reviewDrafts ?? snapshot?.reviewDrafts,
+          reviewEnabled: patch.reviewEnabled ?? snapshot?.reviewEnabled,
+        };
+  // Fail closed: a request that would rewrite which gate answers must not run
+  // while the gate it is replacing is unreadable.
+  if (reviewConfigTouchesGate(config)) {
+    if (!effective.checkPassVerdictsReadable) {
+      return c.json({ error: "review_gate_unreadable" }, 400);
+    }
   }
   try {
     await store.setReviewConfig(member.scope.workspaceId, target.id, config);

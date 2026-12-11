@@ -2573,6 +2573,7 @@ describe("migrations/0057_review_targets.sql", () => {
     "repo_name",
     "follow_workspace_defaults",
     "review_drafts",
+    "review_config_override_mask",
   ];
 
   const INHERITED =

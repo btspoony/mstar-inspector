@@ -1,0 +1,342 @@
+{
+  "version": 1,
+  "prototype": "src/design-system/prototypes/repository-review-config.html",
+  "tabs": {
+    "order": ["pull-requests", "insights", "settings", "connection"],
+    "default": "pull-requests",
+    "labels": {
+      "en": ["Pull requests", "Insights", "Review configuration", "Repository configuration"],
+      "zh_CN": ["拉取请求", "洞察", "评审配置", "仓库配置"]
+    },
+    "deepLinks": {
+      "settings": "?tab=settings",
+      "insights": "?tab=insights",
+      "pull-requests": "?tab=pull-requests",
+      "connection": "?tab=connection"
+    },
+    "sharedDefaultsTab": "?tab=settings"
+  },
+  "slots": {
+    "row": "repo-config-row",
+    "editor": "repo-config-editor"
+  },
+  "settingMapping": {
+    "trigger": {
+      "wireKeys": ["trigger_mode"],
+      "restoreFields": ["trigger_mode"]
+    },
+    "depth": {
+      "wireKeys": ["review_level"],
+      "restoreFields": ["review_level"],
+      "valueMap": { "standard": "default" }
+    },
+    "gate": {
+      "wireKeys": ["check_min_score", "check_pass_verdicts"],
+      "restoreFields": ["check_min_score", "check_pass_verdicts"],
+      "scoreRange": { "min": 0, "max": 100, "integer": true },
+      "verdicts": ["ship it", "needs fixes", "blocked", "incomplete"]
+    },
+    "drafts": {
+      "wireKeys": ["review_drafts"],
+      "restoreFields": ["review_drafts"]
+    },
+    "paused": {
+      "wireKeys": ["review_enabled"],
+      "restoreFields": ["review_enabled"],
+      "invert": true
+    }
+  },
+  "sharedDefaults": {
+    "trigger": "open",
+    "depth": "standard",
+    "gate": { "score": 80, "verdicts": ["ship it", "needs fixes"] },
+    "drafts": true,
+    "paused": false
+  },
+  "scenarios": {
+    "all-inherited": {
+      "role": "owner",
+      "readOnly": false,
+      "gateUnreadable": false,
+      "overrides": {},
+      "expected": {
+        "summaryKey": "targets.settings.summary",
+        "stateKey": "targets.settings.stateAllInherited",
+        "overriddenCount": 0,
+        "inheritedCount": 5,
+        "states": {
+          "trigger": "inherited",
+          "depth": "inherited",
+          "gate": "inherited",
+          "drafts": "inherited",
+          "paused": "inherited"
+        },
+        "values": {
+          "trigger": "open",
+          "depth": "standard",
+          "gate": { "score": 80, "verdicts": ["ship it", "needs fixes"] },
+          "drafts": true,
+          "paused": false
+        },
+        "editable": ["trigger", "depth", "gate", "drafts", "paused"],
+        "restorable": []
+      }
+    },
+    "partial": {
+      "role": "owner",
+      "readOnly": false,
+      "gateUnreadable": false,
+      "overrides": {
+        "trigger": { "value": "every_push" },
+        "drafts": { "value": false }
+      },
+      "expected": {
+        "summaryKey": "targets.settings.summary",
+        "stateKey": "targets.settings.statePartial",
+        "overriddenCount": 2,
+        "inheritedCount": 3,
+        "states": {
+          "trigger": "overridden",
+          "depth": "inherited",
+          "gate": "inherited",
+          "drafts": "overridden",
+          "paused": "inherited"
+        },
+        "values": {
+          "trigger": "every_push",
+          "depth": "standard",
+          "gate": { "score": 80, "verdicts": ["ship it", "needs fixes"] },
+          "drafts": false,
+          "paused": false
+        },
+        "editable": ["trigger", "depth", "gate", "drafts", "paused"],
+        "restorable": ["trigger", "drafts"]
+      }
+    },
+    "all-overridden": {
+      "role": "owner",
+      "readOnly": false,
+      "gateUnreadable": false,
+      "overrides": {
+        "trigger": { "value": "manual" },
+        "depth": { "value": "deep" },
+        "gate": { "value": { "score": 90, "verdicts": ["ship it"] } },
+        "drafts": { "value": false },
+        "paused": { "value": true }
+      },
+      "expected": {
+        "summaryKey": "targets.settings.summary",
+        "stateKey": "targets.settings.stateAllOverridden",
+        "overriddenCount": 5,
+        "inheritedCount": 0,
+        "states": {
+          "trigger": "overridden",
+          "depth": "overridden",
+          "gate": "overridden",
+          "drafts": "overridden",
+          "paused": "overridden"
+        },
+        "values": {
+          "trigger": "manual",
+          "depth": "deep",
+          "gate": { "score": 90, "verdicts": ["ship it"] },
+          "drafts": false,
+          "paused": true
+        },
+        "editable": ["trigger", "depth", "gate", "drafts", "paused"],
+        "restorable": ["trigger", "depth", "gate", "drafts", "paused"]
+      }
+    },
+    "readonly": {
+      "role": "member",
+      "readOnly": true,
+      "gateUnreadable": false,
+      "overrides": {
+        "trigger": { "value": "every_push" },
+        "gate": { "value": { "score": 85, "verdicts": ["ship it", "needs fixes"] } }
+      },
+      "expected": {
+        "summaryKey": "targets.settings.summary",
+        "stateKey": "targets.settings.statePartial",
+        "overriddenCount": 2,
+        "inheritedCount": 3,
+        "states": {
+          "trigger": "overridden",
+          "depth": "inherited",
+          "gate": "overridden",
+          "drafts": "inherited",
+          "paused": "inherited"
+        },
+        "values": {
+          "trigger": "every_push",
+          "depth": "standard",
+          "gate": { "score": 85, "verdicts": ["ship it", "needs fixes"] },
+          "drafts": true,
+          "paused": false
+        },
+        "editable": [],
+        "restorable": []
+      }
+    },
+    "unreadable": {
+      "role": "owner",
+      "readOnly": false,
+      "gateUnreadable": true,
+      "overrides": {
+        "trigger": { "value": "every_push" },
+        "gate": { "value": { "raw": "ship-it,approved", "error": "verdict_parse_failed" } }
+      },
+      "expected": {
+        "summaryKey": "targets.settings.summary",
+        "stateKey": "targets.settings.statePartial",
+        "overriddenCount": 2,
+        "inheritedCount": 3,
+        "states": {
+          "trigger": "overridden",
+          "depth": "inherited",
+          "gate": "unreadable",
+          "drafts": "inherited",
+          "paused": "inherited"
+        },
+        "values": {
+          "trigger": "every_push",
+          "depth": "standard",
+          "gate": null,
+          "drafts": true,
+          "paused": false
+        },
+        "editable": ["trigger", "depth", "drafts", "paused"],
+        "restorable": ["trigger"]
+      }
+    }
+  },
+  "interactions": [
+    {
+      "id": "override-inherited-trigger",
+      "scenario": "all-inherited",
+      "action": "edit-save",
+      "setting": "trigger",
+      "pick": "every_push",
+      "expectedBody": { "trigger_mode": "every_push" },
+      "expectedStates": {
+        "trigger": "overridden",
+        "depth": "inherited",
+        "gate": "inherited",
+        "drafts": "inherited",
+        "paused": "inherited"
+      },
+      "expectedValue": "every_push"
+    },
+    {
+      "id": "update-overridden-trigger",
+      "scenario": "partial",
+      "action": "edit-save",
+      "setting": "trigger",
+      "pick": "manual",
+      "expectedBody": { "trigger_mode": "manual" },
+      "expectedStates": {
+        "trigger": "overridden",
+        "depth": "inherited",
+        "gate": "inherited",
+        "drafts": "overridden",
+        "paused": "inherited"
+      },
+      "expectedValue": "manual"
+    },
+    {
+      "id": "restore-trigger-only",
+      "scenario": "partial",
+      "action": "restore",
+      "setting": "trigger",
+      "expectedBody": { "restore": ["trigger_mode"] },
+      "expectedStates": {
+        "trigger": "inherited",
+        "depth": "inherited",
+        "gate": "inherited",
+        "drafts": "overridden",
+        "paused": "inherited"
+      },
+      "expectedValue": "open"
+    },
+    {
+      "id": "restore-gate-clears-both-wire-fields",
+      "scenario": "all-overridden",
+      "action": "restore",
+      "setting": "gate",
+      "expectedBody": { "restore": ["check_min_score", "check_pass_verdicts"] },
+      "expectedValue": { "score": 80, "verdicts": ["ship it", "needs fixes"] },
+      "expectedStates": {
+        "trigger": "overridden",
+        "depth": "overridden",
+        "gate": "inherited",
+        "drafts": "overridden",
+        "paused": "overridden"
+      }
+    },
+    {
+      "id": "gate-score-valid-boundaries",
+      "scenario": "partial",
+      "action": "edit-gate",
+      "setting": "gate",
+      "cases": [
+        { "raw": "0", "valid": true, "expectedBody": { "check_min_score": 0, "check_pass_verdicts": ["ship it", "needs fixes"] } },
+        { "raw": "100", "valid": true, "expectedBody": { "check_min_score": 100, "check_pass_verdicts": ["ship it", "needs fixes"] } },
+        { "raw": "", "valid": false },
+        { "raw": "101", "valid": false },
+        { "raw": "-1", "valid": false },
+        { "raw": "12.5", "valid": false },
+        { "raw": "abc", "valid": false }
+      ]
+    },
+    {
+      "id": "empty-verdicts-warn-and-save-fail-closed",
+      "scenario": "partial",
+      "action": "edit-gate-uncheck-all",
+      "setting": "gate",
+      "expectedWarningKey": "settings.reviewGateFailClosed",
+      "expectedBody": { "check_min_score": 80, "check_pass_verdicts": [] }
+    },
+    {
+      "id": "cancel-and-escape-write-nothing",
+      "scenario": "partial",
+      "action": "cancel-editor",
+      "setting": "trigger",
+      "pick": "manual",
+      "expectedPosts": 0,
+      "expectedStates": {
+        "trigger": "overridden",
+        "depth": "inherited",
+        "gate": "inherited",
+        "drafts": "overridden",
+        "paused": "inherited"
+      }
+    },
+    {
+      "id": "keyboard-focus-contract",
+      "scenario": "partial",
+      "action": "keyboard-focus",
+      "cases": [
+        { "setting": "trigger", "firstControl": "button[data-state]" },
+        { "setting": "gate", "firstControl": "input[type=\"number\"]" },
+        { "setting": "drafts", "firstControl": "input[type=\"checkbox\"]" }
+      ],
+      "cancelKeys": ["Escape"]
+    },
+    {
+      "id": "member-readonly-never-posts",
+      "scenario": "readonly",
+      "action": "attempt-all-edits",
+      "expectedPosts": 0
+    },
+    {
+      "id": "unreadable-gate-fails-closed",
+      "scenario": "unreadable",
+      "action": "forged-gate-write",
+      "forgedBody": { "check_min_score": 10, "check_pass_verdicts": ["ship it"] },
+      "expectedStatus": 400,
+      "expectedError": "review_gate_unreadable",
+      "expectedValueRemainsUnreadable": true,
+      "otherEditableSettings": ["trigger", "depth", "drafts", "paused"]
+    }
+  ]
+}

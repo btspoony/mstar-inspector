@@ -2029,26 +2029,26 @@ export function appDetailSearchQuery(search: AppDetailSearch): string {
  * The repository detail's tabs, one vocabulary for BOTH detail variants
  * (`…/repos/<uuid>` and `…/repos/all`). Kept apart from
  * {@link AppDetailTab}: the App detail's two faces are a different page.
- * `settings` is the bare path, so it has no `tab` param of its own. The
- * `connection` tab (仓库管理) renders only on the individual target — the
+ * The `connection` tab (仓库配置) renders only on the individual target — the
  * 所有仓库 row has no App binding or target to detach — but stays in this
  * shared vocabulary so `?tab=connection` parses on both instead of
- * redirecting.
+ * redirecting. `pull-requests` is the bare-path default, so it has no `tab`
+ * param of its own.
  */
-export type TargetDetailTab = "settings" | "insights" | "pull-requests" | "connection";
+export type TargetDetailTab = "pull-requests" | "insights" | "settings" | "connection";
 /**
  * The search string as the repository detail states it: a `tab` value outside
- * the vocabulary (or its absence) is the 评审配置 default. The inverse is
+ * the vocabulary (or its absence) is the 拉取请求 default. The inverse is
  * {@link targetDetailTabQuery}.
  */
 export function parseTargetDetailTab(search: string): TargetDetailTab {
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const tab = params.get("tab");
-  return tab === "insights" || tab === "pull-requests" || tab === "connection" ? tab : "settings";
+  return tab === "insights" || tab === "settings" || tab === "connection" ? tab : "pull-requests";
 }
-/** The query string for a detail tab — the bare path IS 评审配置. */
+/** The query string for a detail tab — the bare path IS 拉取请求. */
 export function targetDetailTabQuery(tab: TargetDetailTab): string {
-  return tab === "settings" ? "" : `?tab=${tab}`;
+  return tab === "pull-requests" ? "" : `?tab=${tab}`;
 }
 function isWorkspaceRole(value: unknown): value is WorkspaceRole {
   return value === "owner" || value === "admin" || value === "member";

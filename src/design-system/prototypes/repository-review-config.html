@@ -1,0 +1,805 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="stylesheet" href="../../spa/styles/tokens.css" />
+<!--
+  Repository review configuration — single-value in-place prototype (proposal).
+
+  Origin: owner review replaced the side-by-side shared/effective columns with
+  one visible value per setting; saving an in-place edit updates that value and
+  marks the setting as overridden (2026-12-11). Tabs are synchronized to the
+  shipped order: 拉取请求 (product default) / 洞察 / 评审配置 / 仓库配置, with
+  评审配置 selected here because this page previews that panel.
+  Status: proposal. A static reference page — not built, not a shipped component.
+  Scope: review-only HTML + local scenario state; no live APIs or persistence.
+
+  Every colour, radius, spacing, elevation and typography rule below reads a
+  declared semantic or component token from `src/spa/styles/tokens.css` via
+  `var(...)`. Dark is the console default (`:root`); light activates via
+  `data-theme="light"` on `<html>`. Optional `?scenario=<id>&theme=light|dark`
+  query params seed the initial review state for deterministic screenshots.
+-->
+<title>仓库评审配置原型 — mstar-inspector</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--surface-page); color: var(--text-primary);
+    font-family: var(--typo-copy-14-family); font-size: var(--typo-copy-14-size);
+    line-height: var(--typo-copy-14-line);
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input { font-family: inherit; }
+  button:focus-visible, input:focus-visible, a:focus-visible, [tabindex="-1"]:focus-visible {
+    outline: 2px solid var(--focus-ring); outline-offset: 2px;
+  }
+  [hidden] { display: none !important; }
+
+  /* ---------- Prototype-only review toolbar ---------- */
+  .proto-bar {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: var(--spacing-2); padding: var(--spacing-2) var(--spacing-4);
+    background: var(--surface-shell); border-bottom: 1px solid var(--border-default);
+  }
+  .proto-side { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2); }
+  .proto-title { font-size: var(--typo-label-12-size); color: var(--text-secondary); }
+  .proto-note { font-size: var(--typo-label-12-size); color: var(--text-faint); }
+  .scenario-tabs {
+    display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px;
+    border-radius: var(--radius-control); background: var(--surface-inset);
+    border: 1px solid var(--border-subtle);
+  }
+  .scenario-btn {
+    appearance: none; border: 0; background: transparent; color: var(--text-muted);
+    padding: var(--spacing-1) var(--spacing-2); border-radius: var(--radius-control);
+    font-size: var(--typo-label-12-size); font-weight: var(--typo-label-12-weight);
+    cursor: pointer; transition: background var(--duration-fast) var(--ease-out);
+  }
+  .scenario-btn:hover { color: var(--text-primary); }
+  .scenario-btn[aria-pressed="true"] {
+    background: var(--surface-card); color: var(--text-primary);
+    box-shadow: var(--shadow-card);
+  }
+
+  /* ---------- Shared controls ---------- */
+  .pill {
+    display: inline-flex; align-items: center; gap: var(--spacing-1);
+    height: 20px; padding: 0 var(--spacing-2); border-radius: var(--radius-pill);
+    border: 1px solid var(--tone-neutral-border); background: var(--tone-neutral-bg);
+    color: var(--tone-neutral-fg); font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight); line-height: 1; white-space: nowrap;
+  }
+  .pill-accent { background: var(--tone-accent-bg); border-color: var(--tone-accent-border); color: var(--tone-accent-fg); }
+  .pill-success { background: var(--tone-success-bg); border-color: var(--tone-success-border); color: var(--tone-success-fg); }
+  .pill-warn { background: var(--tone-warn-bg); border-color: var(--tone-warn-border); color: var(--tone-warn-fg); }
+  .pill-danger { background: var(--tone-danger-bg); border-color: var(--tone-danger-border); color: var(--tone-danger-fg); }
+
+  .btn {
+    appearance: none; border: 1px solid transparent; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: var(--spacing-2);
+    height: var(--control-h-sm); padding: 0 var(--spacing-3); border-radius: var(--radius-control);
+    font-size: var(--typo-button-12-size); font-weight: var(--typo-button-12-weight);
+    line-height: var(--typo-button-12-line); white-space: nowrap;
+    transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
+  }
+  .btn-sm { height: var(--control-h-xs); padding: var(--button-padding-xs); }
+  .btn-primary { background: var(--button-primary-bg); color: var(--button-primary-fg); border-color: var(--button-primary-border); }
+  .btn-primary:hover:not(:disabled) { background: var(--button-primary-hover-bg); border-color: var(--button-primary-hover-bg); }
+  .btn-secondary { background: var(--button-secondary-bg); color: var(--button-secondary-fg); border-color: var(--button-secondary-border); }
+  .btn-secondary:hover:not(:disabled) { background: var(--surface-inset); }
+  .btn-ghost { background: transparent; color: var(--button-ghost-fg); }
+  .btn-ghost:hover:not(:disabled) { color: var(--text-primary); background: var(--surface-inset); }
+  .btn:disabled, .btn[disabled] {
+    cursor: not-allowed; background: var(--button-disabled-bg);
+    color: var(--button-disabled-fg); border-color: var(--button-disabled-border);
+  }
+  .btn-link {
+    appearance: none; background: none; border: 0; padding: 0; cursor: pointer;
+    color: var(--tone-accent-fg); font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight); text-decoration: none; white-space: nowrap;
+  }
+  .btn-link:hover:not(:disabled) { text-decoration: underline; }
+  .btn-link:disabled { color: var(--text-faint); cursor: not-allowed; text-decoration: none; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+
+  /* ---------- Page shell ---------- */
+  .page { max-width: 960px; margin: 0 auto; padding: var(--spacing-6) var(--spacing-6) var(--spacing-16); }
+  .back-link {
+    display: inline-flex; align-items: center; gap: var(--spacing-1);
+    color: var(--text-muted); font-size: var(--typo-label-12-size);
+    text-decoration: none; margin-bottom: var(--spacing-3);
+  }
+  .back-link:hover { color: var(--text-primary); }
+
+  .page-head {
+    display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+    gap: var(--spacing-4); padding-bottom: var(--spacing-4);
+  }
+  .page-head h1 {
+    margin: 0; font-family: var(--typo-heading-24-family);
+    font-size: var(--typo-heading-24-size); line-height: var(--typo-heading-24-line);
+    font-weight: var(--typo-heading-24-weight); letter-spacing: var(--typo-heading-24-tracking);
+    overflow-wrap: anywhere;
+  }
+  .page-sub { margin: var(--spacing-2) 0 0; max-width: 640px; color: var(--text-muted); font-size: var(--typo-copy-14-size); }
+  .head-status { display: flex; align-items: center; gap: var(--spacing-2); }
+
+  .tabs {
+    display: flex; gap: var(--spacing-6); overflow-x: auto;
+    border-bottom: 1px solid var(--border-subtle); margin-bottom: var(--spacing-4);
+  }
+  .tab {
+    appearance: none; background: none; border: 0; border-bottom: 2px solid transparent;
+    padding: var(--spacing-2) 0 var(--spacing-3); margin-bottom: -1px;
+    color: var(--text-muted); font-size: var(--typo-label-14-size);
+    font-weight: var(--typo-label-14-weight); cursor: pointer; white-space: nowrap;
+  }
+  .tab[aria-selected="true"] { color: var(--text-primary); border-bottom-color: var(--tone-accent-solid); font-weight: 600; }
+  .tab:hover:not([aria-selected="true"]) { color: var(--text-secondary); }
+
+  /* ---------- Context strip & notices ---------- */
+  .context-strip {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: var(--spacing-3); padding: var(--spacing-3) var(--spacing-4);
+    background: var(--surface-raised); border: 1px solid var(--border-default);
+    border-left: 3px solid var(--tone-accent-solid); border-radius: var(--radius-control);
+    margin-bottom: var(--spacing-4);
+  }
+  .context-copy { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2); min-width: 0; }
+  .context-text { font-size: var(--typo-copy-14-size); color: var(--text-primary); overflow-wrap: anywhere; }
+
+  .notice {
+    display: flex; align-items: flex-start; gap: var(--spacing-3);
+    padding: var(--spacing-3) var(--spacing-4); border-radius: var(--radius-control);
+    border: 1px solid var(--tone-warn-border); background: var(--tone-warn-bg);
+    color: var(--tone-warn-fg); margin-bottom: var(--spacing-4);
+    font-size: var(--typo-copy-14-size);
+  }
+  .notice-danger { border-color: var(--tone-danger-border); background: var(--tone-danger-bg); color: var(--tone-danger-fg); }
+  .notice strong { font-weight: 600; }
+  .notice p { margin: 2px 0 0; color: inherit; opacity: 0.95; }
+
+  /* ---------- Region 2: One value per repository setting ---------- */
+  .panel {
+    border: 1px solid var(--border-default); border-radius: var(--radius-container);
+    background: var(--surface-card); overflow: hidden; margin-bottom: var(--spacing-6);
+  }
+  .panel-head {
+    display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+    gap: var(--spacing-3); padding: var(--spacing-4) var(--spacing-6);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .panel-head h2 {
+    margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2);
+    font-size: var(--typo-heading-16-size); line-height: var(--typo-heading-16-line);
+    font-weight: var(--typo-heading-16-weight); letter-spacing: var(--typo-heading-16-tracking);
+  }
+  .panel-head p { margin: var(--spacing-1) 0 0; font-size: var(--typo-label-12-size); color: var(--text-muted); }
+
+  .policy-row {
+    position: relative; display: grid;
+    grid-template-columns: minmax(180px, 1.1fr) minmax(200px, 1.3fr) minmax(170px, auto);
+    gap: var(--spacing-4); align-items: center;
+    padding: var(--spacing-4) var(--spacing-6);
+    border-bottom: 1px solid var(--border-subtle); background: var(--surface-card);
+  }
+  .policy-row:last-child { border-bottom: 0; }
+  .policy-row.is-overridden {
+    background: color-mix(in srgb, var(--tone-warn-bg) 36%, var(--surface-card));
+  }
+  .policy-row.is-overridden::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+    background: var(--tone-warn-solid);
+  }
+  .policy-row.is-unreadable {
+    background: color-mix(in srgb, var(--tone-danger-bg) 48%, var(--surface-card));
+  }
+  .policy-row.is-unreadable::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+    background: var(--tone-danger-solid);
+  }
+  .setting-name { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2); font-weight: 600; color: var(--text-primary); font-size: var(--typo-label-14-size); }
+  .setting-desc { margin: 2px 0 0; font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line); color: var(--text-muted); }
+
+  .current-value { min-width: 0; padding-left: var(--spacing-4); border-left: 1px solid var(--border-subtle); }
+  .value-text {
+    font-size: var(--typo-label-14-size); font-weight: 500; color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+  .value-hint { display: block; margin-top: 2px; font-size: var(--typo-label-12-size); color: var(--text-muted); }
+  .value-unreadable { font-size: var(--typo-label-14-size); font-weight: 600; color: var(--tone-danger-fg); }
+  .verdict-list { display: flex; flex-wrap: wrap; gap: var(--spacing-1); margin-top: var(--spacing-1); }
+
+  .row-side { display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: var(--spacing-2); }
+  .row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--spacing-2); }
+  .row-note { font-size: var(--typo-label-12-size); color: var(--tone-danger-fg); }
+
+  .subsection-head {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--spacing-2);
+    padding: var(--spacing-3) var(--spacing-6); background: var(--surface-shell);
+    border-top: 1px solid var(--border-default); border-bottom: 1px solid var(--border-subtle);
+  }
+  .subsection-head h3 { margin: 0; font-size: var(--typo-heading-16-size); font-weight: var(--typo-heading-16-weight); }
+  .subsection-head p { margin: 2px 0 0; font-size: var(--typo-label-12-size); color: var(--text-muted); }
+
+  /* ---------- In-place editor ---------- */
+  .row-editor {
+    grid-column: 1 / -1; margin-top: var(--spacing-1); padding: var(--spacing-4);
+    border: 1px solid var(--tone-accent-border); border-radius: var(--radius-control);
+    background: var(--surface-raised); display: flex; flex-direction: column; gap: var(--spacing-3);
+  }
+  .editor-hint { font-size: var(--typo-label-12-size); color: var(--text-secondary); }
+  .editor-fields { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-4); }
+  .editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2); }
+  .seg-group {
+    display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px;
+    background: var(--surface-inset); border: 1px solid var(--border-default); border-radius: var(--radius-control);
+  }
+  .seg-btn {
+    appearance: none; border: 1px solid transparent; background: transparent; color: var(--text-muted);
+    padding: var(--spacing-1) var(--spacing-3); border-radius: var(--radius-control);
+    font-size: var(--typo-label-12-size); font-weight: var(--typo-label-12-weight); cursor: pointer;
+  }
+  .seg-btn:hover { color: var(--text-primary); }
+  .seg-btn[aria-pressed="true"] {
+    background: var(--surface-card); color: var(--tone-accent-fg);
+    border-color: var(--tone-accent-border);
+  }
+  .field-label { display: flex; flex-direction: column; gap: var(--spacing-1); font-size: var(--typo-label-12-size); font-weight: 500; color: var(--text-secondary); }
+  .input {
+    height: var(--field-height); width: 112px; padding: var(--field-padding);
+    background: var(--field-bg); color: var(--field-fg); border: 1px solid var(--field-border);
+    border-radius: var(--field-radius); font-size: var(--typo-copy-14-size);
+  }
+  .input[aria-invalid="true"] { border-color: var(--tone-danger-border); }
+  .field-error { margin: 0; font-size: var(--typo-label-12-size); color: var(--tone-danger-fg); }
+  .check-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-3); }
+  .check-row .group-label { font-size: var(--typo-label-12-size); font-weight: 500; color: var(--text-secondary); width: 100%; }
+  .check-label { display: inline-flex; align-items: center; gap: var(--spacing-2); font-size: var(--typo-copy-14-size); cursor: pointer; }
+  .check-label input { width: 16px; height: 16px; margin: 0; accent-color: var(--tone-accent-solid); }
+
+  .switch {
+    appearance: none; position: relative; width: 36px; height: 20px; margin: 0; padding: 0;
+    border-radius: var(--radius-pill); border: 1px solid var(--border-strong);
+    background: var(--surface-inset); cursor: pointer; flex-shrink: 0;
+    transition: background var(--duration-fast) var(--ease-out);
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+    border-radius: var(--radius-pill); background: var(--text-muted);
+    transition: transform var(--duration-fast) var(--ease-out), background var(--duration-fast) var(--ease-out);
+  }
+  .switch[aria-checked="true"] { background: var(--tone-accent-solid); border-color: var(--tone-accent-solid); }
+  .switch[aria-checked="true"]::after { transform: translateX(16px); background: var(--on-brand); }
+
+  .inline-warn { margin: 0; font-size: var(--typo-label-12-size); color: var(--tone-warn-fg); }
+  .toast {
+    position: fixed; right: var(--spacing-6); bottom: var(--spacing-6); z-index: 40;
+    padding: var(--spacing-3) var(--spacing-4); border-radius: var(--radius-control);
+    background: var(--surface-overlay); color: var(--text-primary);
+    border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop);
+    font-size: var(--typo-copy-14-size);
+  }
+
+  .footnote {
+    margin-top: var(--spacing-6); padding-top: var(--spacing-3); border-top: 1px solid var(--border-subtle);
+    font-size: var(--typo-label-12-size); color: var(--text-faint); display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--spacing-2);
+  }
+
+  /* ---------- Responsive: tablet & 390px ---------- */
+  @media (max-width: 760px) {
+    .policy-row { grid-template-columns: minmax(0, 1fr) auto; gap: var(--spacing-3); }
+    .policy-row .setting-cell { grid-column: 1 / -1; }
+    .current-value { border-left: 0; padding-left: 0; }
+    .panel-head, .policy-row { padding-left: var(--spacing-4); padding-right: var(--spacing-4); }
+    .subsection-head { padding-left: var(--spacing-4); padding-right: var(--spacing-4); }
+  }
+  @media (max-width: 640px) {
+    .page { padding: var(--spacing-4) var(--spacing-4) var(--spacing-10); }
+    .policy-row { grid-template-columns: minmax(0, 1fr); gap: var(--spacing-3); }
+    .row-side { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: flex-start; width: 100%; }
+    .tabs { gap: var(--spacing-4); }
+    .proto-bar { position: static; padding: var(--spacing-2) var(--spacing-3); }
+    .proto-note { display: none; }
+    .scenario-tabs { width: 100%; }
+    .toast { right: var(--spacing-4); left: var(--spacing-4); bottom: var(--spacing-4); }
+  }
+</style>
+</head>
+<body>
+  <!-- Prototype-only review tooling: visually separated from the product surface -->
+  <div class="proto-bar" role="region" aria-label="原型评审工具">
+    <div class="proto-side">
+      <span class="pill pill-accent">交互原型稿</span>
+      <span class="proto-title">仓库评审配置 · 单值原位修改</span>
+      <span class="proto-note">仅用于方案评审，非产品界面</span>
+    </div>
+    <div class="proto-side">
+      <div id="scenario-tabs" class="scenario-tabs" role="group" aria-label="评审场景切换">
+        <button class="scenario-btn" type="button" data-scenario="all-inherited" aria-pressed="false">全部继承</button>
+        <button class="scenario-btn" type="button" data-scenario="partial" aria-pressed="true">部分覆盖</button>
+        <button class="scenario-btn" type="button" data-scenario="all-overridden" aria-pressed="false">全部覆盖</button>
+        <button class="scenario-btn" type="button" data-scenario="readonly" aria-pressed="false">成员只读</button>
+        <button class="scenario-btn" type="button" data-scenario="unreadable" aria-pressed="false">门禁不可读</button>
+      </div>
+      <button id="theme-toggle" class="btn btn-secondary" type="button">浅色模式</button>
+    </div>
+  </div>
+
+  <div class="page">
+    <a class="back-link" href="#" onclick="return false;">← 返回仓库列表</a>
+
+    <header class="page-head">
+      <div>
+        <h1>btspoony/mstar-policy-service</h1>
+        <p class="page-sub">这里显示的是此仓库当前实际生效的评审配置。直接修改某项即可覆盖工作区默认值，其余项继续跟随共享配置。</p>
+      </div>
+      <div class="head-status">
+        <span class="pill" id="role-pill">管理员视图</span>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="仓库详情标签页">
+      <button class="tab" role="tab" aria-selected="false" type="button" data-inactive-tab>拉取请求</button>
+      <button class="tab" role="tab" aria-selected="false" type="button" data-inactive-tab>洞察</button>
+      <button class="tab" role="tab" aria-selected="true" type="button">评审配置</button>
+      <button class="tab" role="tab" aria-selected="false" type="button" data-inactive-tab>仓库配置</button>
+    </nav>
+
+    <div class="context-strip">
+      <div class="context-copy">
+        <span class="pill pill-accent" id="context-badge">部分覆盖</span>
+        <span class="context-text" id="context-text">此仓库继承 Wood's Inspector 工作区的共享配置</span>
+      </div>
+      <button class="btn-link" type="button" id="manage-shared-btn">管理共享配置 →</button>
+    </div>
+
+    <div class="notice" id="readonly-notice" hidden>
+      <div>
+        <strong>成员只读视图</strong>
+        <p>你可以查看此仓库的生效配置，但修改覆盖与恢复继承仅对工作区 Owner / Admin 开放。</p>
+      </div>
+    </div>
+
+    <div class="notice notice-danger" id="gate-unreadable-banner" hidden>
+      <div>
+        <strong>审查门禁无法读取 · 已按失败关闭（Fail-Closed）处理</strong>
+        <p>此仓库存储的审查门禁结论无法解析，系统未回退为可读默认值。在存储配置修复前，此仓库的所有 PR Check 都会失败，且门禁修改与恢复继承已锁定。</p>
+      </div>
+    </div>
+
+    <!-- Region 2: Repository configuration (one current value per setting) -->
+    <section class="panel" aria-labelledby="repo-title">
+      <div class="panel-head">
+        <div>
+          <h2 id="repo-title">此仓库配置 <span id="override-count" class="pill">3 项继承 · 2 项已覆盖</span></h2>
+          <p>每行仅展示当前实际生效值；点击「修改」原位调整，覆盖后可通过「恢复继承」重新跟随共享配置。</p>
+        </div>
+      </div>
+
+      <div id="policy-rows"></div>
+    </section>
+
+    <footer class="footnote">
+      <span>静态原型：修改与恢复仅更新当前页面状态，不写入服务器。</span>
+      <span>继承语义对应 docs/specs/feature/repository-surface.md S1–S6</span>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+  const VERDICTS = ["ship it", "needs fixes", "blocked", "incomplete"];
+  const TRIGGER_OPTIONS = [
+    { value: "open", label: "首次打开", hint: "PR 首次打开时触发" },
+    { value: "every_push", label: "每次推送", hint: "每次新提交推送时触发" },
+    { value: "manual", label: "仅手动", hint: "仅通过手动操作触发评审" },
+  ];
+  const DEPTH_OPTIONS = [
+    { value: "quick", label: "快速", hint: "单轮快速评审" },
+    { value: "standard", label: "标准", hint: "均衡深度（推荐）" },
+    { value: "deep", label: "深入", hint: "最彻底，耗时更长" },
+  ];
+  const SHARED_DEFAULTS = {
+    trigger: "open",
+    depth: "standard",
+    gate: { score: 80, verdicts: ["ship it", "needs fixes"] },
+    drafts: true,
+    paused: false,
+  };
+
+  const SCENARIO_SEEDS = {
+    "all-inherited": { overrides: {} },
+    partial: {
+      overrides: {
+        trigger: { value: "every_push" },
+        drafts: { value: false },
+      },
+    },
+    "all-overridden": {
+      overrides: {
+        trigger: { value: "manual" },
+        depth: { value: "deep" },
+        gate: { value: { score: 90, verdicts: ["ship it"] } },
+        drafts: { value: false },
+        paused: { value: true },
+      },
+    },
+    readonly: {
+      readOnly: true,
+      overrides: {
+        trigger: { value: "every_push" },
+        gate: { value: { score: 85, verdicts: ["ship it", "needs fixes"] } },
+      },
+    },
+    unreadable: {
+      gateUnreadable: true,
+      overrides: {
+        trigger: { value: "every_push" },
+        gate: { value: { raw: "ship-it,approved", error: "verdict_parse_failed" } },
+      },
+    },
+  };
+
+  const SETTING_META = {
+    trigger: { name: "评审触发", desc: "决定何时自动启动代码评审（打开 PR 或新提交推送）。" },
+    depth: { name: "评审深度", desc: "控制评审的分析轮次与彻底程度，深度越高耗时越长。" },
+    gate: { name: "审查门禁", desc: "设定 PR Check 通过的最低分数与结论；不选结论则默认失败。" },
+    drafts: { name: "审查草稿 PR", desc: "开启后，草稿状态的 PR 也会触发自动评审。" },
+    paused: { name: "暂停审查", desc: "暂停此仓库的新评审准入，历史评审与洞察仍然保留。" },
+  };
+
+  const state = {
+    scenario: "partial",
+    theme: "dark",
+    overrides: {},
+    editing: null,
+    draft: null,
+    error: "",
+  };
+
+  const rowsEl = document.getElementById("policy-rows");
+  const toastEl = document.getElementById("toast");
+  let toastTimer = null;
+
+  function clone(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+  function triggerLabel(value) {
+    return TRIGGER_OPTIONS.find((option) => option.value === value)?.label ?? value;
+  }
+  function triggerHint(value) {
+    return TRIGGER_OPTIONS.find((option) => option.value === value)?.hint ?? "";
+  }
+  function depthLabel(value) {
+    return DEPTH_OPTIONS.find((option) => option.value === value)?.label ?? value;
+  }
+  function depthHint(value) {
+    return DEPTH_OPTIONS.find((option) => option.value === value)?.hint ?? "";
+  }
+  function effectiveValue(key) {
+    return state.overrides[key] ? clone(state.overrides[key].value) : clone(SHARED_DEFAULTS[key]);
+  }
+  function isReadOnly() {
+    return Boolean(SCENARIO_SEEDS[state.scenario].readOnly);
+  }
+  function isGateUnreadable() {
+    return Boolean(SCENARIO_SEEDS[state.scenario].gateUnreadable);
+  }
+  function overriddenKeys() {
+    return Object.keys(state.overrides);
+  }
+
+  function showToast(message) {
+    toastEl.textContent = message;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2400);
+  }
+
+  function focusRowControl(key, selector = ".row-primary-action") {
+    document.querySelector(`[data-row="${key}"] ${selector}`)?.focus();
+  }
+
+  function renderVerdictPills(verdicts) {
+    return verdicts.map((verdict) => `<span class="pill">${verdict}</span>`).join("");
+  }
+
+  function renderSwitch(checked, label) {
+    return `<button type="button" class="switch" role="switch" aria-checked="${checked}" aria-label="${label}" data-action="toggle-editor-switch"></button>`;
+  }
+
+  function renderEditor(key) {
+    const draft = state.draft;
+    const wasOverridden = Boolean(state.overrides[key]);
+    let fields = "";
+    if (key === "trigger" || key === "depth") {
+      const options = key === "trigger" ? TRIGGER_OPTIONS : DEPTH_OPTIONS;
+      fields = `<div class="seg-group" role="group" aria-label="${SETTING_META[key].name}选项">` +
+        options.map((option) => `<button type="button" class="seg-btn" data-action="pick-option" data-value="${option.value}" aria-pressed="${draft === option.value}">${option.label}</button>`).join("") +
+        `</div>`;
+    } else if (key === "gate") {
+      fields = `
+        <div>
+          <label class="field-label">最低分数（0–100）
+            <input class="input" type="number" min="0" max="100" step="1" value="${draft.score}" data-action="gate-score" ${state.error ? 'aria-invalid="true" aria-describedby="gate-score-error"' : ""} />
+          </label>
+          ${state.error ? `<p class="field-error" id="gate-score-error" role="alert">${state.error}</p>` : ""}
+        </div>
+        <div class="check-row">
+          <span class="group-label">可通过的结论</span>
+          ${VERDICTS.map((verdict) => `
+            <label class="check-label">
+              <input type="checkbox" value="${verdict}" data-action="gate-verdict" ${draft.verdicts.includes(verdict) ? "checked" : ""} />
+              ${verdict}
+            </label>`).join("")}
+        </div>
+        ${draft.verdicts.length === 0 ? `<p class="inline-warn" role="status">未选中任何结论：在你选中之前，每个 Check 都会失败。</p>` : ""}
+      `;
+    } else {
+      fields = `<div class="editor-fields">
+        ${renderSwitch(Boolean(draft), `设置${SETTING_META[key].name}`)}
+        <span class="value-text">${key === "drafts" ? (draft ? "开启草稿 PR 评审" : "不评审草稿 PR") : (draft ? "暂停此仓库新评审" : "正常接收新评审")}</span>
+      </div>`;
+    }
+    return `
+      <div class="row-editor" data-editor="${key}" tabindex="-1">
+        <span class="editor-hint">${wasOverridden ? "正在调整此仓库的覆盖值；保存后仍保持「已覆盖」，可单独恢复继承。" : "当前值继承自工作区共享配置；保存后将在此位置替换为该仓库的覆盖值。"}</span>
+        <div class="editor-fields">${fields}</div>
+        <div class="editor-actions">
+          <button type="button" class="btn btn-primary" data-action="apply-override" data-key="${key}">保存</button>
+          <button type="button" class="btn btn-ghost" data-action="cancel-editor" data-key="${key}">取消</button>
+        </div>
+      </div>`;
+  }
+
+  function renderRow(key, options = {}) {
+    const meta = SETTING_META[key];
+    const overridden = Boolean(state.overrides[key]);
+    const readOnly = isReadOnly();
+    const unreadableGate = key === "gate" && isGateUnreadable();
+    const effective = effectiveValue(key);
+    const rowClasses = ["policy-row", overridden ? "is-overridden" : "", unreadableGate ? "is-unreadable" : ""].filter(Boolean).join(" ");
+
+    let valueHtml = "";
+    if (key === "trigger") {
+      valueHtml = `<div class="value-text">${triggerLabel(effective)}</div><span class="value-hint">${triggerHint(effective)}</span>`;
+    } else if (key === "depth") {
+      valueHtml = `<div class="value-text">${depthLabel(effective)}</div><span class="value-hint">${depthHint(effective)}</span>`;
+    } else if (key === "gate") {
+      valueHtml = unreadableGate
+        ? `<div class="value-unreadable">无法读取 · Check 持续失败</div><span class="value-hint">原始结论无法解析，未回退默认值</span>`
+        : `<div class="value-text">最低分 ${effective.score}</div><div class="verdict-list">${renderVerdictPills(effective.verdicts)}</div>`;
+    } else {
+      valueHtml = `<div class="value-text">${effective ? "开启" : "关闭"}</div>`;
+    }
+
+    const badges = [];
+    if (unreadableGate) badges.push(`<span class="pill pill-danger">门禁不可读</span>`);
+    badges.push(overridden ? `<span class="pill pill-warn">已覆盖</span>` : `<span class="pill">继承中</span>`);
+
+    const editorOpen = state.editing === key;
+    const editLabel = overridden ? `修改${meta.name}覆盖值` : `修改${meta.name}（当前继承工作区）`;
+    const actions = [];
+    if (unreadableGate) {
+      actions.push(`<button type="button" class="btn btn-secondary" disabled title="存储的门禁配置修复前无法修改">修改</button>`);
+      actions.push(`<button type="button" class="btn btn-ghost" disabled title="存储的门禁配置修复前无法恢复">恢复继承</button>`);
+    } else {
+      actions.push(`<button type="button" class="btn btn-secondary row-primary-action" data-action="${editorOpen ? "cancel-editor" : "open-editor"}" data-key="${key}" aria-label="${editLabel}" ${readOnly ? "disabled" : ""}>${editorOpen ? "收起" : "修改"}</button>`);
+      if (overridden) {
+        actions.push(`<button type="button" class="btn btn-ghost" data-action="reset" data-key="${key}" aria-label="恢复${meta.name}为继承工作区共享配置" ${readOnly ? "disabled" : ""}>恢复继承</button>`);
+      }
+    }
+
+    return `
+      <div class="${rowClasses}" data-row="${key}">
+        <div class="setting-cell">
+          <div class="setting-name">${meta.name} ${badges.join("")}</div>
+          <p class="setting-desc">${options.statusHint ?? meta.desc}</p>
+        </div>
+        <div class="current-value">
+          <span class="sr-only">此仓库当前生效值：</span>
+          ${valueHtml}
+        </div>
+        <div class="row-side">
+          <div class="row-actions">${actions.join("")}</div>
+          ${unreadableGate ? `<div class="row-note">保存被拒绝：review_gate_unreadable</div>` : ""}
+        </div>
+        ${editorOpen ? renderEditor(key) : ""}
+      </div>`;
+  }
+
+  function render() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    document.getElementById("theme-toggle").textContent = state.theme === "dark" ? "浅色模式" : "深色模式";
+    document.querySelectorAll("[data-scenario]").forEach((button) => {
+      button.setAttribute("aria-pressed", String(button.dataset.scenario === state.scenario));
+    });
+
+    const readOnly = isReadOnly();
+    const unreadable = isGateUnreadable();
+    document.getElementById("readonly-notice").hidden = !readOnly;
+    document.getElementById("gate-unreadable-banner").hidden = !unreadable;
+    document.getElementById("role-pill").textContent = readOnly ? "成员 · 只读" : "管理员视图";
+
+    const count = overriddenKeys().length;
+    const inheritedCount = 5 - count;
+    const countEl = document.getElementById("override-count");
+    countEl.textContent = `${inheritedCount} 项继承 · ${count} 项已覆盖`;
+    countEl.className = `pill ${count === 0 ? "pill-success" : count === 5 ? "pill-warn" : "pill-accent"}`;
+
+    const contextText = document.getElementById("context-text");
+    const contextBadge = document.getElementById("context-badge");
+    if (count === 0) {
+      contextBadge.textContent = "全部继承";
+      contextBadge.className = "pill pill-success";
+      contextText.textContent = "此仓库继承 Wood's Inspector 工作区的共享配置（当前 5 项全部跟随工作区默认值）";
+    } else if (count === 5) {
+      contextBadge.textContent = "全部覆盖";
+      contextBadge.className = "pill pill-warn";
+      contextText.textContent = "此仓库已覆盖全部 5 项配置，不再随 Wood's Inspector 工作区共享配置自动更新";
+    } else {
+      contextBadge.textContent = "部分覆盖";
+      contextBadge.className = "pill pill-accent";
+      contextText.textContent = `此仓库继承 Wood's Inspector 工作区的共享配置（${inheritedCount} 项继承中，${count} 项由此仓库覆盖）`;
+    }
+
+    rowsEl.innerHTML = [
+      renderRow("trigger"),
+      renderRow("depth"),
+      renderRow("gate"),
+      `
+        <div class="subsection-head">
+          <div>
+            <h3>审查状态</h3>
+            <p>控制草稿 PR 准入与业务暂停；与上方的审查门禁分数相互独立。</p>
+          </div>
+          <span class="pill">与门禁分数独立</span>
+        </div>
+      `,
+      renderRow("drafts"),
+      renderRow("paused", { statusHint: effectiveValue("paused") ? "新评审已暂停准入，历史评审与洞察保留。" : SETTING_META.paused.desc }),
+    ].join("");
+
+    const url = new URL(window.location.href);
+    url.searchParams.set("scenario", state.scenario);
+    url.searchParams.set("theme", state.theme);
+    window.history.replaceState(null, "", url);
+  }
+
+  function applyScenario(scenario) {
+    const seed = SCENARIO_SEEDS[scenario];
+    state.scenario = scenario;
+    state.overrides = clone(seed.overrides);
+    state.editing = null;
+    state.draft = null;
+    state.error = "";
+    render();
+  }
+
+  document.getElementById("scenario-tabs").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-scenario]");
+    if (button) applyScenario(button.dataset.scenario);
+  });
+
+  document.getElementById("theme-toggle").addEventListener("click", () => {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    render();
+  });
+
+  document.getElementById("manage-shared-btn").addEventListener("click", () => {
+    showToast("原型提示：正式页面将跳转至「所有仓库 → 评审配置」编辑共享默认值。");
+  });
+
+  document.querySelectorAll("[data-inactive-tab]").forEach((tab) => {
+    tab.addEventListener("click", () => showToast(`原型仅覆盖「评审配置」标签页（${tab.textContent}不在本页范围）。`));
+  });
+
+  rowsEl.addEventListener("click", (event) => {
+    const target = event.target.closest("[data-action]");
+    if (!target || isReadOnly()) return;
+    const { action, key } = target.dataset;
+
+    if (action === "open-editor") {
+      state.editing = key;
+      state.draft = effectiveValue(key);
+      state.error = "";
+      render();
+      document.querySelector(`[data-editor="${key}"] .seg-btn, [data-editor="${key}"] input, [data-editor="${key}"] .switch`)?.focus();
+    } else if (action === "cancel-editor") {
+      state.editing = null;
+      state.draft = null;
+      state.error = "";
+      render();
+      focusRowControl(key);
+    } else if (action === "pick-option") {
+      const value = target.dataset.value;
+      state.draft = value;
+      render();
+      document.querySelector(`[data-editor="${state.editing}"] .seg-btn[data-value="${value}"]`)?.focus();
+    } else if (action === "toggle-editor-switch") {
+      state.draft = !state.draft;
+      render();
+      document.querySelector(`[data-editor="${state.editing}"] .switch`)?.focus();
+    } else if (action === "apply-override") {
+      if (key === "gate" && isGateUnreadable()) return;
+      if (key === "gate") {
+        const raw = String(state.draft.score).trim();
+        const parsed = Number(raw);
+        if (raw === "" || !Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+          state.error = "请输入 0 到 100 之间的整数分数。";
+          render();
+          document.querySelector('[data-action="gate-score"]')?.focus();
+          return;
+        }
+        state.draft = { score: parsed, verdicts: [...state.draft.verdicts] };
+      }
+      const wasOverridden = Boolean(state.overrides[key]);
+      state.overrides[key] = { value: clone(state.draft) };
+      state.editing = null;
+      state.draft = null;
+      state.error = "";
+      render();
+      focusRowControl(key);
+      showToast(wasOverridden ? `已更新「${SETTING_META[key].name}」的仓库覆盖值。` : `已覆盖「${SETTING_META[key].name}」，仅对当前仓库生效。`);
+    } else if (action === "reset") {
+      if (key === "gate" && isGateUnreadable()) return;
+      delete state.overrides[key];
+      if (state.editing === key) { state.editing = null; state.draft = null; state.error = ""; }
+      render();
+      focusRowControl(key);
+      showToast(`「${SETTING_META[key].name}」已恢复继承工作区共享值。`);
+    }
+  });
+
+  rowsEl.addEventListener("input", (event) => {
+    if (event.target.dataset.action === "gate-score" && state.editing === "gate") {
+      state.draft.score = event.target.value;
+      if (state.error) {
+        state.error = "";
+        event.target.removeAttribute("aria-invalid");
+        document.getElementById("gate-score-error")?.remove();
+      }
+    }
+  });
+
+  rowsEl.addEventListener("change", (event) => {
+    if (event.target.dataset.action === "gate-verdict" && state.editing === "gate") {
+      const verdict = event.target.value;
+      state.draft.verdicts = event.target.checked
+        ? [...state.draft.verdicts, verdict]
+        : state.draft.verdicts.filter((entry) => entry !== verdict);
+      const editor = event.target.closest(".row-editor");
+      const existingWarn = editor.querySelector(".inline-warn");
+      if (state.draft.verdicts.length === 0 && !existingWarn) {
+        editor.querySelector(".editor-fields").insertAdjacentHTML("afterend", `<p class="inline-warn" role="status">未选中任何结论：在你选中之前，每个 Check 都会失败。</p>`);
+      } else if (state.draft.verdicts.length > 0 && existingWarn) {
+        existingWarn.remove();
+      }
+    }
+  });
+
+  rowsEl.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state.editing) {
+      const key = state.editing;
+      state.editing = null;
+      state.draft = null;
+      state.error = "";
+      render();
+      focusRowControl(key);
+    }
+  });
+
+  const params = new URLSearchParams(window.location.search);
+  const initialScenario = SCENARIO_SEEDS[params.get("scenario")] ? params.get("scenario") : "partial";
+  const initialTheme = params.get("theme") === "light" ? "light" : "dark";
+  state.theme = initialTheme;
+  applyScenario(initialScenario);
+</script>
+</body>
+</html>

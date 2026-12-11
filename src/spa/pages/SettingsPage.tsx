@@ -712,10 +712,14 @@ const REVIEW_LEVEL_COPY: Record<ReviewLevel, { name: DictionaryKey; hint: Dictio
   default: { name: "settings.reviewDepthStandard", hint: "settings.reviewDepthStandardHint" },
   deep: { name: "settings.reviewDepthDeep", hint: "settings.reviewDepthDeepHint" },
 };
-/** The depth select's faces, in order: the three levels, then the inherit face. */
+/**
+ * The depth select's faces, in order: the three levels, then the inherit face.
+ * `defaultLevel` is the operator default; when the caller's payload does not
+ * carry it (`null`), the inherit face says so instead of guessing a level.
+ */
 export function reviewDepthOptions(
   locale: SpaBoot["locale"],
-  defaultLevel: ReviewLevel,
+  defaultLevel: ReviewLevel | null,
 ): Array<{ value: ReviewDepthChoice; label: string }> {
   return [
     ...REVIEW_LEVELS.map((level) => ({
@@ -724,9 +728,12 @@ export function reviewDepthOptions(
     })),
     {
       value: REVIEW_DEPTH_INHERIT,
-      label: t(locale, "settings.reviewDepthInherit", {
-        level: t(locale, REVIEW_LEVEL_COPY[defaultLevel].name),
-      }),
+      label:
+        defaultLevel === null
+          ? t(locale, "settings.reviewDepthInheritUnknown")
+          : t(locale, "settings.reviewDepthInherit", {
+              level: t(locale, REVIEW_LEVEL_COPY[defaultLevel].name),
+            }),
     },
   ];
 }
