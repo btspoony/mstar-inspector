@@ -2778,6 +2778,53 @@ export async function prepareReviewAttempt(input: {
 }
 
 /**
+ * The provider configuration the runner document carries: converted model chains
+ * and custom declarations, exactly as they are serialized into the document.
+ */
+export function runnerProviderConfig(
+  modelOverrides: Record<string, string> | undefined,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+): {
+  modelOverrides: Record<string, string> | undefined;
+  customProviders: CustomProviderDeclaration[] | undefined;
+} {
+  const customProviderIds: ReadonlySet<string> = new Set(
+    (customProviders ?? []).map((provider) => provider.provider_id),
+  );
+  return {
+    modelOverrides:
+      modelOverrides === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(modelOverrides).map(([role, chain]) => [
+              role,
+              runtimeModelChain(chain, customProviderIds),
+            ]),
+          ),
+    customProviders:
+      customProviders === undefined ? undefined : customProviders.map(toRunnerCustomProvider),
+  };
+}
+
+/**
+ * The UTF-8 size of the provider-configuration members the runner document adds
+ * outside the artifact. Measured before admission, because model overrides have
+ * no fixed bound: an assembled configuration that cannot fit the transport must
+ * be refused as oversize input rather than fail after the charge.
+ */
+export function runnerProviderConfigDocumentBytes(
+  modelOverrides: Record<string, string> | undefined,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+): number {
+  const config = runnerProviderConfig(modelOverrides, customProviders);
+  const document = {
+    ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
+    ...(config.customProviders !== undefined ? { customProviders: config.customProviders } : {}),
+  };
+  return new TextEncoder().encode(JSON.stringify(document)).byteLength;
+}
+
+/**
  * `runReviewAttempt` takes the prepared checkout, writes the runner input,
  * makes the blocking paid call at the attempt's absolute deadline and collects
  * the result documents. The caller's failure path reads the same
@@ -2890,24 +2937,16 @@ export async function runReviewAttempt(input: {
   const customProviderIds: ReadonlySet<string> = new Set(
     (customProviders ?? []).map((provider) => provider.provider_id),
   );
-  const runnerModelOverrides =
-    modelOverrides === undefined
-      ? undefined
-      : Object.fromEntries(
-          Object.entries(modelOverrides).map(([role, chain]) => [
-            role,
-            runtimeModelChain(chain, customProviderIds),
-          ]),
-        );
+  const runnerProvider = runnerProviderConfig(modelOverrides, customProviders);
+  const runnerModelOverrides = runnerProvider.modelOverrides;
+  const runnerCustomProviders = runnerProvider.customProviders;
   const runnerInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
     capabilityHosts: [],
     outerDeadlineEpochMs: deadlineMs,
     ...(runnerModelOverrides !== undefined ? { modelOverrides: runnerModelOverrides } : {}),
-    ...(customProviders !== undefined
-      ? { customProviders: customProviders.map(toRunnerCustomProvider) }
-      : {}),
+    ...(runnerCustomProviders !== undefined ? { customProviders: runnerCustomProviders } : {}),
     ...(recheckInput !== undefined ? { recheck: recheckInput } : {}),
     ...(recheckAssignmentMaxBytes !== undefined ? { recheckAssignmentMaxBytes } : {}),
     ...(prContext !== undefined ? { prContext } : {}),

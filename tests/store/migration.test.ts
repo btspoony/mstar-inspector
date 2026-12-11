@@ -3905,8 +3905,8 @@ describe("migrations/0162_review_input_bound_stdin_ceiling.sql", () => {
     expect(after.children).toEqual(before.children);
     // The new ceiling: accepts the derived value, refuses one byte more, a
     // fraction and zero.
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1490944 WHERE id = 'default'").run();
-    for (const bad of [1490945, 60.5, 0]) {
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1302528 WHERE id = 'default'").run();
+    for (const bad of [1302529, 60.5, 0]) {
       expect(() =>
         db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = ? WHERE id = 'default'").run(bad),
       ).toThrow(/CHECK constraint failed/);

@@ -25,7 +25,12 @@ import { createConsumerHarness, failureRows, makePayload } from "../helpers/cons
 import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
-import { STEP_RESULT_MAX_BYTES, WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
+import {
+  CUSTOM_PROVIDER_MAX_BYTES,
+  RUNNER_DOCUMENT_MAX_BYTES,
+  STEP_RESULT_MAX_BYTES,
+  WORKFLOW_INPUT_MAX_BYTES,
+} from "../../src/review-budget";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import {
@@ -4708,6 +4713,93 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(events.some((event) => (JSON.parse(event.data_json) as { reason?: string }).reason === "artifact-mismatch")).toBe(
         true,
       );
+    });
+
+    /** Replace the stored artifact with VALID JSON the admission never approved. */
+    function replaceStoredArtifact(db: TestD1): void {
+      const stored = db.raw
+        .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { json: string };
+      const parsed = JSON.parse(stored.json) as { prepared: { diffText: string } };
+      parsed.prepared.diffText = `${parsed.prepared.diffText}\n+replaced`;
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
+        .run(JSON.stringify(parsed), ATTEMPT_ID);
+    }
+
+    test("an expired mismatched artifact settles its failure without trusting the bytes", async () => {
+      const recorder = checkRecorder();
+      const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      replaceStoredArtifact(db);
+      const runs = paidRuns();
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The frozen clock ran out: the failure is written on the admission's
+      // identity, and none of the replaced bytes are collected or published.
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      expect(rows[0]!.error).toContain("admitted artifact");
+      const handoff = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null };
+      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      const events = db.raw
+        .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(
+        events.some((row) => (JSON.parse(row.data_json) as { reason?: string }).reason === "artifact-mismatch-expired"),
+      ).toBe(true);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+    });
+
+    test("a failed journal with a mismatched artifact parks instead of finalizing", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'review', 'failed', ?, NULL, 1, 'pending', 1, 1)`,
+        )
+        .run(
+          "pub-failed-mismatch",
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          SHA,
+          JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+        );
+      replaceStoredArtifact(db);
+      const runs = paidRuns();
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The rejected journal owns the outcome and cannot be finalized from
+      // unapproved bytes: nothing is collected, paid, or written as a failure.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+      expect(failureRows(db)).toHaveLength(0);
+      const events = db.raw
+        .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(
+        events.some((row) =>
+          /artifact-mismatch|operator-review-required/.test((JSON.parse(row.data_json) as { reason?: string }).reason ?? ""),
+        ),
+      ).toBe(true);
     });
 
     test("the route adopts the stored result exactly once and never pays again", async () => {
@@ -11420,6 +11512,79 @@ describe("the adoption-input inspection and its typed refusal", () => {
       .get(ATTEMPT_ID) as { json: string | null };
     expect(stored.json).toContain("The PR body the report needs");
     expect(stored.json).toContain("the original finding body");
+  });
+
+  test("a near-ceiling input is REFUSED before the charge when its provider config cannot fit", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    // Just under the artifact ceiling, so the ARTIFACT alone is admissible.
+    const probe = inspectWorkflowInput(ref, { ...prepared, diffText: "" }, WORKFLOW_INPUT_MAX_BYTES);
+    if (probe.kind !== "ok") throw new Error(`the probe artifact did not measure: ${probe.kind}`);
+    const nearCeiling = {
+      ...prepared,
+      diffText: "x".repeat(WORKFLOW_INPUT_MAX_BYTES - probe.bytes - 1_024),
+    };
+    const artifactOnly = inspectWorkflowInput(ref, nearCeiling, WORKFLOW_INPUT_MAX_BYTES);
+    if (artifactOnly.kind !== "ok") throw new Error(`the near-ceiling artifact did not measure: ${artifactOnly.kind}`);
+    expect(artifactOnly.bytes).toBeGreaterThan(1_000_000);
+    expect(artifactOnly.bytes).toBeLessThanOrEqual(WORKFLOW_INPUT_MAX_BYTES);
+
+    // The assembled document would not fit its transport: refused, as data.
+    const admitted = await admitAttemptInput(deps, ref, nearCeiling, RUNNER_DOCUMENT_MAX_BYTES);
+    expect(admitted.kind).toBe("refused");
+    if (admitted.kind !== "refused") throw new Error("the oversized document was admitted");
+    expect(failureCodeOf(admitted.failure)).toBe("review.input.oversized");
+    // Nothing was stored for a paid run and the refusal is the recorded fact.
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(stored.json).toBeNull();
+  });
+
+  test("the SAME near-ceiling input is admitted when its provider configuration fits", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const probe = inspectWorkflowInput(ref, { ...prepared, diffText: "" }, WORKFLOW_INPUT_MAX_BYTES);
+    if (probe.kind !== "ok") throw new Error(`the probe artifact did not measure: ${probe.kind}`);
+    const nearCeiling = {
+      ...prepared,
+      diffText: "x".repeat(WORKFLOW_INPUT_MAX_BYTES - probe.bytes - 1_024),
+    };
+
+    // A maximal SUPPORTED provider configuration stays inside the reserve.
+    const admitted = await admitAttemptInput(deps, ref, nearCeiling, CUSTOM_PROVIDER_MAX_BYTES);
+    expect(admitted.kind).toBe("admitted");
+    if (admitted.kind !== "admitted") throw new Error("the near-ceiling document was refused");
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(stored.json).not.toBeNull();
   });
 
   test("a large recheck input is admitted WHOLE under the artifact ceiling", async () => {
