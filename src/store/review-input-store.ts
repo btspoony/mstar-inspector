@@ -564,7 +564,8 @@ async function claimedKeys(db: D1Like, keys: readonly string[]): Promise<Set<str
  * Work is a bounded AGE PAGE, not a filtered scan: the page reads at most `limit`
  * claims in `(created_ms, object_key)` order through the claims index — no
  * reference test in the selector, so a long run of published keys cannot make a
- * pass examine them all. Only that page is checked against the pointers, and the
+ * pass examine them all. The resume bound is a row-value comparison (one ordered
+ * index SEARCH); the null cursor is the sentinel tuple below every real row. Only that page is checked against the pointers, and the
  * pass resumes after the LAST EXAMINED candidate whether or not any of them could
  * be retired. A full page therefore always advances; a short one means the range
  * is exhausted and the next pass starts over.
@@ -579,17 +580,19 @@ export async function releaseStaleInputClaims(
   const after = parseClaimCursor(input.after ?? null);
   const rows = await db
     .prepare(
+      // ONE row-value lower bound, not a disjunction: SQLite then plans a single
+      // ordered range SEARCH on the composite index, where `a > ? OR (a = ? AND b > ?)`
+      // can degrade to a multi-index OR plus a temp sort.
       `SELECT object_key, created_ms FROM review_input_claims
-        WHERE created_ms <= ?
-          AND (created_ms > ? OR (created_ms = ? AND object_key > ?))
+        WHERE (created_ms, object_key) > (?, ?)
+          AND created_ms <= ?
         ORDER BY created_ms, object_key
         LIMIT ?`,
     )
     .bind(
-      input.createdBeforeMs,
-      after?.createdMs ?? -1,
       after?.createdMs ?? -1,
       after?.objectKey ?? "",
+      input.createdBeforeMs,
       input.limit,
     )
     .all<{ object_key: string; created_ms: number }>();

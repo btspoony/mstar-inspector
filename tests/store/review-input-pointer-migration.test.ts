@@ -75,21 +75,29 @@ describe("0163 review input object pointer", () => {
       )
       .all() as Array<{ detail: string }>;
     expect(claimPlan.map((step) => step.detail).join(" | ")).toContain("sqlite_autoindex_review_input_claims_1");
-    // Retirement reads a bounded AGE PAGE in (created_ms, object_key) order: an
-    // indexed range with NO temp B-tree sort, and no reference test in the scan.
+    // Retirement reads a bounded AGE PAGE in (created_ms, object_key) order. The
+    // resume predicate must be ONE row-value comparison: a disjunction
+    // (`created_ms > ? OR (created_ms = ? AND object_key > ?)`) plans as a
+    // multi-index OR plus a temp sort on the same query.
     const retirementPlan = db.raw
       .query(
         `EXPLAIN QUERY PLAN
          SELECT object_key, created_ms FROM review_input_claims
-          WHERE created_ms <= 100
-            AND (created_ms > 5 OR (created_ms = 5 AND object_key > ''))
+          WHERE (created_ms, object_key) > (?, ?)
+            AND created_ms <= ?
           ORDER BY created_ms, object_key
-          LIMIT 25`,
+          LIMIT ?`,
       )
-      .all() as Array<{ detail: string }>;
+      .all(5, "", 100, 25) as Array<{ detail: string }>;
     const retirement = retirementPlan.map((step) => step.detail).join(" | ");
+    const compact = retirement.replace(/\s+/g, "");
+    expect(retirement).toContain("SEARCH");
     expect(retirement).toContain("idx_review_input_claims_created");
-    expect(retirement).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+    // Composite lower bound + upper bound on the age, i.e. one ordered range.
+    expect(compact).toContain("(created_ms,object_key)>(?,?)");
+    expect(compact).toContain("created_ms<?");
+    expect(retirement).not.toContain("MULTI-INDEX OR");
+    expect(retirement).not.toContain("TEMP B-TREE");
     // A completed sweep resets the cursor to the empty string; one row only.
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_input_sweep").get()).toEqual({ n: 0 });
   });
