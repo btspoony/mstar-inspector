@@ -20,7 +20,7 @@ import {
   type ProcessDeps,
 } from "./review-attempt-execution";
 import { readAttemptEventClock } from "./sandbox-observer";
-import type { ConsumerLogFields, DiagnosticQueue, WorkflowInputSnapshot } from "./review-attempt-execution";
+import type { ConsumerLogFields, DiagnosticQueue } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
 import {
   backfillReviewInputs,

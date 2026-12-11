@@ -124,9 +124,6 @@ const SECRETS_READ_BUDGET_MS = 500;
 /** Bounded adoption passes: the settle-failure step's own retry limit is one less. */
 const SETTLEMENT_ADOPTION_PASSES = 2;
 
-/** The scheduled adoption lane's first quiet period, mirroring the route's. */
-import { SETTLEMENT_ADOPTION_QUIET_MS } from "../pipeline/review-attempt-execution";
-
 /** Recorded diagnostics + an explicit statement of what was dropped to fit. */
 type DiagnosticHandoff = {
   diagnostics: AttemptEventInput[][];

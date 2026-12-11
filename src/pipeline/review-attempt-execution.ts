@@ -76,7 +76,6 @@ import {
   readRecheckAttribution,
   markRefusalPending,
   recordAttemptObservation,
-  inputAdmissionStatement,
   inputRefusalStatement,
   readAttemptHandoffByAttempt,
   readInputAdmission,
@@ -189,7 +188,6 @@ import {
   openGateSecrets,
   runReviewAttempt,
   ConfigDecisionMovedError,
-  runnerProviderConfigDocumentBytes,
   runnerProviderConfigJson,
   readGateSecretsEnvelope,
   AttemptUnknownError,
@@ -7418,15 +7416,6 @@ export type WorkflowInputSnapshot = {
 export const SETTLEMENT_ADOPTION_QUIET_MS = 60_000;
 
 export const WORKFLOW_INPUT_VERSION = 1;
-
-/**
- * The discussion fields recovery reads back: coverage, digest and the thread
- * snapshots the resolution pass joins on. Message bodies and item text were the
- * paid step's input, never collect's.
- */
-function recoveryDiscussion(discussion: Discussion): Discussion {
-  return { ...discussion, items: [] };
-}
 
 /**
  * The recovery projection of a prepared attempt. The snapshot exists so a host
