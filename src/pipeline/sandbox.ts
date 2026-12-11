@@ -1,5 +1,6 @@
 
 import { DurableObject } from "cloudflare:workers";
+import { Files } from "@cloudflare/sandbox";
 import type { SandboxObservation, SandboxProcessState } from "./sandbox-observation";
 import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
 import { REDACTED, redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
@@ -26,9 +27,9 @@ export const DEFAULT_EXEC_TIMEOUT_MS = 600_000;
  * Upper bound on a `runCommand` `stdin` payload, re-exported from the neutral
  * contracts module so limit arithmetic never imports this binding module.
  */
-import { MAX_EXEC_STDIN_BYTES } from "../contracts/exec-bounds";
+import { MAX_EXEC_STDIN_BYTES, MAX_RUNNER_INPUT_FILE_BYTES } from "../contracts/exec-bounds";
 
-export { MAX_EXEC_STDIN_BYTES };
+export { MAX_EXEC_STDIN_BYTES, MAX_RUNNER_INPUT_FILE_BYTES };
 
 /**
  * Upper bound on the ONE `exec` argument that carries the shell command.
@@ -471,6 +472,30 @@ function emitExecLost(observe: ExecObserve, cause: string): void {
   });
 }
 
+/**
+ * The closed outcome of ONE marker-guarded runner-input file write. `failed`
+ * carries a sanitized cause for the caller's failure row; the written bytes are
+ * never part of it.
+ */
+export type WriteFileOutcome =
+  | { kind: "written" }
+  | { kind: "not-running" }
+  | { kind: "marker-mismatch" }
+  | { kind: "marker-unreadable" }
+  | { kind: "deadline-spent"; remainingMs: number }
+  | { kind: "retired" }
+  | { kind: "failed"; cause: string };
+
+/**
+ * The cause of a write fault, proven input-free: our OWN sentence only. Neither
+ * the SDK/transport message NOR its `code` is retained — `SandboxFileError.is`
+ * is a structural guard, so a native error carrying that shape and an arbitrary
+ * `E…` code could smuggle document text into the cause.
+ */
+function writeFailureCause(openedAtMs: number): string {
+  return constantCause("the sandbox file write failed", openedAtMs);
+}
+
 /** Locked contract (compass contracts B). */
 export type ReviewSandbox = {
   provision(marker: string, opts: { deadlineEpochMs: number }): Promise<ProvisionOutcome>;
@@ -479,6 +504,17 @@ export type ReviewSandbox = {
     opts?: CommandOpts,
   ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   runMarked(marker: string, command: ShellCommand, opts?: CommandOpts, observe?: ExecObserve): Promise<MarkedRun>;
+  /**
+   * Stream the runner-input document to a sandbox file through the SDK's
+   * `Files.writeFile` — no base64, no exec argument, no stdin pipe. The marker
+   * proof runs first, so only the attempt's own container is written to.
+   */
+  writeFile(
+    marker: string,
+    path: string,
+    content: Uint8Array,
+    opts: { deadlineEpochMs: number },
+  ): Promise<WriteFileOutcome>;
   /**
    * Read-only probe of this attempt's paid process. Every implementation and
    * proxy MUST answer it: a consumer holding the normal wrapped sandbox has to
@@ -1070,6 +1106,53 @@ export class SandboxV1 extends DurableObject {
           cause: execCause(err, openedAtMs, execSensitiveValues(command, opts)),
           ...(observe === undefined ? {} : { evidence: null }),
         };
+      }
+    });
+  }
+
+  /**
+   * Write the runner-input document through the SDK's streaming `writeFile`.
+   * Same fence as `runMarked`: the slot must be running and carry this
+   * attempt's marker BEFORE a byte is written, so a replacement container can
+   * never receive the document. A pre-start fault proves nothing ran; a fault
+   * after the opening frame leaves a partial file, which the caller treats as a
+   * failed preparation (nothing is charged and the runner never starts).
+   */
+  async writeFile(
+    marker: string,
+    path: string,
+    content: Uint8Array,
+    opts: { deadlineEpochMs: number },
+  ): Promise<WriteFileOutcome> {
+    if (content.byteLength > MAX_RUNNER_INPUT_FILE_BYTES) {
+      throw new Error(
+        `the runner input file is ${content.byteLength} bytes, above the ${MAX_RUNNER_INPUT_FILE_BYTES}-byte bound`,
+      );
+    }
+    return this.exclusive(async () => {
+      if (this.revoked) return { kind: "retired" };
+      const container = this.container;
+      if (!container.running) return { kind: "not-running" };
+      const deadlineEpochMs = opts.deadlineEpochMs;
+      if (deadlineEpochMs - Date.now() <= 0) {
+        return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
+      }
+      const proof = await this.readMarker(container, deadlineEpochMs);
+      if (proof.kind === "unreadable") return { kind: "marker-unreadable" };
+      if (proof.kind !== "bytes" || proof.text !== marker) return { kind: "marker-mismatch" };
+      const remainingMs = deadlineEpochMs - Date.now();
+      if (remainingMs <= 0) return { kind: "deadline-spent", remainingMs };
+      const openedAtMs = Date.now();
+      try {
+        const written = await boundedAwait(
+          new Files(container).writeFile(path, content, { signal: AbortSignal.timeout(remainingMs) }),
+          deadlineEpochMs,
+        );
+        if (written === AWAIT_EXPIRED) return { kind: "deadline-spent", remainingMs: 0 };
+        return { kind: "written" };
+      } catch {
+        if (deadlineEpochMs - Date.now() <= 0) return { kind: "deadline-spent", remainingMs: 0 };
+        return { kind: "failed", cause: writeFailureCause(openedAtMs) };
       }
     });
   }

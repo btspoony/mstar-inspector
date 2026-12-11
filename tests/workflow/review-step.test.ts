@@ -3,7 +3,8 @@ import type { WorkflowStep } from "cloudflare:workers";
 
 import "../helpers/cloudflare-workers-mock";
 
-import { createConsumerHarness, makePayload } from "../helpers/consumer-harness";
+import { createConsumerHarness, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
+import { deleteStoredInput, storedInputText } from "../helpers/review-input-bucket";
 import {
   createSeededTestD1,
   registerGitOpsCommands,
@@ -41,7 +42,6 @@ import {
   requiredClassifiedEventStatement,
 } from "../../src/store/attempt-log-store";
 import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
-import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
 import {
   MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
   MAX_CUSTOM_PROVIDER_COUNT,
@@ -52,6 +52,7 @@ import {
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
 import {
   STEP_RESULT_MAX_BYTES,
+  RUNNER_DOCUMENT_MAX_BYTES,
   WORKFLOW_INPUT_MAX_BYTES,
   documentFitsTransport,
 } from "../../src/review-budget";
@@ -1056,6 +1057,65 @@ describe("the artifact-reference handoff", () => {
     return { h, db };
   }
 
+
+/**
+ * A step double that PINS the input the run stored. A settled attempt deletes
+ * its input, so a fixture that must assert on the exact bytes a step was handed
+ * reads them through this pin; a fixture that models a process death also calls
+ * `restoreInput`, because a dead instance never ran the cleanup that released it.
+ */
+function pinningStep(
+  h: ConsumerHarness,
+  db: TestD1,
+  base: WorkflowStep,
+): { step: WorkflowStep; input: () => string | null; restoreInput: () => void } {
+  const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+  let pinned: { pointer: string; text: string } | null = null;
+  const pin = () => {
+    if (pinned !== null) return;
+    const row = db.raw
+      .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { pointer: string | null } | null;
+    const held = row?.pointer == null ? undefined : h.reviewInputBucket.objects.get(row.pointer);
+    if (row?.pointer != null && held !== undefined) {
+      pinned = { pointer: row.pointer, text: new TextDecoder().decode(held.bytes) };
+    }
+  };
+  const step = {
+    ...base,
+    do: async (name: string, a: unknown, b?: unknown) => {
+      pin();
+      const output = await inner(name, a, b);
+      pin();
+      return output;
+    },
+  } as unknown as WorkflowStep;
+  return {
+    step,
+    input: () => pinned?.text ?? null,
+    restoreInput: () => {
+      if (pinned === null) return;
+      h.reviewInputBucket.objects.set(pinned.pointer, {
+        bytes: new TextEncoder().encode(pinned.text),
+        uploaded: new Date(),
+      });
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_key = ? WHERE attempt_id = ?")
+        .run(pinned.pointer, ATTEMPT_ID);
+    },
+  };
+}
+
+/** The step double for a fixture whose instance DIES mid-run. */
+function deathStep(
+  h: ConsumerHarness,
+  db: TestD1,
+  store: Map<string, unknown>,
+  failOn: string,
+): ReturnType<typeof pinningStep> {
+  return pinningStep(h, db, checkpointedStep(store, failOn));
+}
+
   /** Run until the prepare REFERENCE is recorded, then model the instance dying. */
   async function interruptedAtReview() {
     const { h, db } = await largeRecheckH();
@@ -1069,9 +1129,9 @@ describe("the artifact-reference handoff", () => {
     // and its catch settles, so the death is modeled by losing the settlement
     // mark and the in-process failure record — the state a real restart leaves.
     const ref = makeAttemptRef(payload, ATTEMPT_ID);
-    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
-      () => undefined,
-    );
+    const dying = deathStep(h, db, store, "review");
+    await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
+    dying.restoreInput();
     db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
     db.raw.prepare("DELETE FROM review_failures WHERE head_sha = ?").run(SHA);
     // The in-process catch also abandons the launch; a dead instance would not
@@ -1099,7 +1159,7 @@ describe("the artifact-reference handoff", () => {
     ref: ReturnType<typeof makeAttemptRef>,
     prepareResult: unknown,
     mutateDeps?: (deps: Awaited<ReturnType<typeof makeWorkflowDeps>>["deps"]) => void,
-  ): Promise<{ ran: string[]; error: string | null }> {
+  ): Promise<{ ran: string[]; error: string | null; input: string | null }> {
     const base = inlineWorkflowStep();
     const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
     const cache = new Map<string, unknown>([["prepare", prepareResult]]);
@@ -1115,11 +1175,12 @@ describe("the artifact-reference handoff", () => {
     const { deps } = await makeWorkflowDeps(h, { db });
     deps.background = { waitUntil: () => {} };
     mutateDeps?.(deps);
+    const pinning = pinningStep(h, db, replaying);
     let error: string | null = null;
-    await runReviewAttemptWorkflow(deps, ref, replaying, async () => {}).catch((err: unknown) => {
+    await runReviewAttemptWorkflow(deps, ref, pinning.step, async () => {}).catch((err: unknown) => {
       error = err instanceof Error ? err.message : String(err);
     });
-    return { ran, error };
+    return { ran, error, input: pinning.input() };
   }
 
   type Artifact = { attemptId: string; headSha: string; bytes: number; digest: string };
@@ -1138,7 +1199,7 @@ describe("the artifact-reference handoff", () => {
       expect(cached.outcome.kind).toBe("prepared");
       expect("prepared" in cached.outcome).toBe(false);
       const markedBefore = h.sandbox.markedCalls.length;
-      const { ran, error } = await replayWith(h, db, ref, {
+      const { ran, error, input } = await replayWith(h, db, ref, {
         kind: "prepared",
         artifact: mismatch.artifact(cached.outcome.artifact as Artifact),
       });
@@ -1146,18 +1207,15 @@ describe("the artifact-reference handoff", () => {
       expect(h.sandbox.markedCalls.length, mismatch.name).toBe(markedBefore);
       // The refusal is a real, surfaced outcome — not a swallowed throw.
       expect(error, mismatch.name).not.toBeNull();
-      // The artifact itself is untouched by the refusal.
-      expect(
-        (db.raw
-          .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-          .get(ATTEMPT_ID) as { json: string | null }).json,
-      ).not.toBeNull();
+      // The refusal decided against a present artifact: it never read a missing one.
+      expect(input, mismatch.name).not.toBeNull();
     }
 
-    // The artifact itself missing: same refusal, still nothing paid.
+    // The artifact itself missing (the object is gone, the row still points at
+    // it): same refusal, still nothing paid.
     const { h, db, payload, cached, ref } = await interruptedAtReview();
     void payload;
-    db.raw.prepare("UPDATE review_attempt_handoffs SET workflow_input_json = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+    await deleteStoredInput(h.reviewInputBucket, db as never, ATTEMPT_ID);
     const markedBefore = h.sandbox.markedCalls.length;
     const { ran, error } = await replayWith(h, db, ref, cached);
     expect(ran).not.toContain("review");
@@ -1169,7 +1227,7 @@ describe("the artifact-reference handoff", () => {
     const { h, db, cached, ref } = await interruptedAtReview();
     const paidBefore = h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH)).length;
 
-    const { ran, error } = await replayWith(h, db, ref, cached);
+    const { ran, error, input } = await replayWith(h, db, ref, cached);
 
     // The replay loads the referenced artifact and runs the PAID runner command
     // (the marked calls also carry the pre-paid input write, so the command
@@ -1192,9 +1250,7 @@ describe("the artifact-reference handoff", () => {
     ).toEqual({ n: 0 });
     // The ADMITTED ARTIFACT (the input the replay runs) holds both open targets
     // with their complete bodies, as the prepare step recorded them.
-    const artifactJson = (db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string }).json;
+    const artifactJson = input!;
     const prepared = (JSON.parse(artifactJson) as {
       prepared: {
         targets: Array<{ findingId: string; original: { body: string } }>;
@@ -1209,6 +1265,42 @@ describe("the artifact-reference handoff", () => {
     // the artifact while the replay carries the same bounded recheck.
     const written = JSON.parse(h.sandbox.writtenInputJson ?? "{}") as { recheck?: unknown };
     expect(JSON.stringify(written.recheck)).toBe(JSON.stringify(prepared.recheckInput));
+  });
+
+  test("a transient read of the admitted artifact is retried: one charge, one paid launch", async () => {
+    const { h, db, cached, ref } = await interruptedAtReview();
+    const paidBefore = paidCommandCount(h);
+    const usageBefore = usageCount(db);
+    expect(usageBefore).toBeGreaterThan(0);
+    const pointerRow = db.raw
+      .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { pointer: string | null };
+    const pointer = pointerRow.pointer!;
+    const bucket = h.reviewInputBucket.bucket;
+    let failed = false;
+    const flaky = {
+      ...bucket,
+      get: async (key: string) => {
+        if (key === pointer && !failed) {
+          failed = true;
+          throw new Error("transient R2 body read failure");
+        }
+        return bucket.get(key);
+      },
+    };
+
+    const { ran, error } = await replayWith(h, db, ref, cached, (deps) => {
+      deps.env = { ...deps.env, REVIEW_INPUT_BUCKET: flaky as never };
+    });
+
+    // The same admitted bytes, re-read, buy the launch the charge already paid for.
+    expect(failed).toBe(true);
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(ran).not.toContain("settle-failure");
+    expect(paidCommandCount(h)).toBe(paidBefore + 1);
+    // No second charge: prepare replayed from its checkpoint.
+    expect(usageCount(db)).toBe(usageBefore);
   });
 
   /** One supported custom provider declaration at its maximal stored bounds. */
@@ -1293,13 +1385,15 @@ describe("the artifact-reference handoff", () => {
         batch: (statements: unknown[]) => db.batch(statements as never),
       } as never,
     };
-    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {}).catch(() => undefined);
+    const dying = pinningStep(h, db, inlineWorkflowStep());
+    await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
+    dying.restoreInput();
     const crashed = db.raw
       .prepare(
-        "SELECT workflow_input_json AS json, json_extract(payload_json, '$.knownInputAdmission') AS admission FROM review_attempt_handoffs WHERE attempt_id = ?",
+        "SELECT workflow_input_key AS pointer, json_extract(payload_json, '$.knownInputAdmission') AS admission FROM review_attempt_handoffs WHERE attempt_id = ?",
       )
-      .get(ATTEMPT_ID) as { json: string | null; admission: string | null };
-    expect(crashed.json).not.toBeNull();
+      .get(ATTEMPT_ID) as { pointer: string | null; admission: string | null };
+    expect(crashed.pointer).not.toBeNull();
     expect(crashed.admission).toBeNull();
     // The in-process crash wrote a failure row; a real death before the catch
     // would not have, so the retry starts with none.
@@ -1319,7 +1413,7 @@ describe("the artifact-reference handoff", () => {
     const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
     replayDeps.background = { waitUntil: () => {} };
     const [key, config] = [...replayDeps.runnerConfigs][0]!;
-    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     const paidBefore = paidCommandCount(h);
     const steps: Array<{ name: string; result: unknown }> = [];
     const base = inlineWorkflowStep();
@@ -1467,9 +1561,9 @@ describe("the artifact-reference handoff", () => {
     deps.background = { waitUntil: () => {} };
     deps.env = { ...deps.env, DB: chargeFailingDb(db) };
     const store = new Map<string, unknown>();
-    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
-      () => undefined,
-    );
+    const dying = deathStep(h, db, store, "review");
+    await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
+    dying.restoreInput();
     // The window is real: the admission exists, no usage row does, and the paid
     // step never started.
     expect(
@@ -1496,9 +1590,9 @@ describe("the artifact-reference handoff", () => {
     deps.background = { waitUntil: () => {} };
     deps.env = { ...deps.env, DB: chargeFailingDb(db) };
     const store = new Map<string, unknown>();
-    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
-      () => undefined,
-    );
+    const dying = deathStep(h, db, store, "review");
+    await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
+    dying.restoreInput();
     // The prepare result IS a durable checkpoint that a replay reuses.
     const cached = store.get("prepare") as { outcome: { kind: string; artifact?: unknown } };
     expect(cached.outcome.kind).toBe("prepared");
@@ -1568,9 +1662,9 @@ describe("the artifact-reference handoff", () => {
     deps.background = { waitUntil: () => {} };
     deps.env = { ...deps.env, DB: chargeFailingDb(db) };
     const store = new Map<string, unknown>();
-    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
-      () => undefined,
-    );
+    const dying = deathStep(h, db, store, "review");
+    await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
+    dying.restoreInput();
     const cached = store.get("prepare") as { outcome: { kind: string; artifact?: unknown } };
     expect(cached.outcome.kind).toBe("prepared");
     expect(usageCount(db)).toBe(0);
@@ -1780,7 +1874,7 @@ describe("the artifact-reference handoff", () => {
         // The competitor's REAL overflow classification path.
         const current = (await readInputAdmission(db as never, ATTEMPT_ID)) ?? admission!;
         const providerConfig = await measureProviderConfig(
-          { primary: "p".repeat(600_000) },
+          { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) },
           undefined,
         );
         expect(documentFitsTransport(current.bytes, providerConfig.bytes)).toBe(false);
@@ -2107,7 +2201,7 @@ describe("the artifact-reference handoff", () => {
 
     await replayWith(h, db, ref, cached, (deps) => {
       const [key, config] = [...deps.runnerConfigs][0]!;
-      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     });
 
     // The refusal is durable and READABLE (a non-empty resolved head), so a
@@ -2152,7 +2246,7 @@ describe("the artifact-reference handoff", () => {
 
     const { ran } = await replayWith(h, db, ref, cached, (deps) => {
       const [key, config] = [...deps.runnerConfigs][0]!;
-      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     });
 
     expect(ran).toContain("review");
@@ -2222,7 +2316,7 @@ describe("the artifact-reference handoff", () => {
 
     await replayWith(h, db, ref, cached, (deps) => {
       const [key, config] = [...deps.runnerConfigs][0]!;
-      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
       let lied = false;
       const real = deps.env.DB;
       deps.env = {
@@ -2294,7 +2388,7 @@ describe("the artifact-reference handoff", () => {
     const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
     replayDeps.background = { waitUntil: () => {} };
     const [key, config] = [...replayDeps.runnerConfigs][0]!;
-    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     await runReviewAttemptWorkflow(replayDeps, ref, inlineWorkflowStep(), async () => {});
 
     // Never charged, so the classification and text are the pre-charge ones.
@@ -2501,7 +2595,7 @@ describe("the artifact-reference handoff", () => {
     const { deps } = await makeWorkflowDeps(h, { db });
     deps.background = { waitUntil: () => {} };
     const [key, config] = [...deps.runnerConfigs][0]!;
-    deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
 
     // The huge configuration is refused PRE-charge with the existing atomic
@@ -2710,9 +2804,10 @@ describe("the artifact-reference handoff", () => {
     for (const provider of document.customProviders ?? []) {
       expect(provider.model_ids).toHaveLength(MAX_CUSTOM_PROVIDER_MODEL_IDS);
     }
-    expect(
-      Math.ceil(new TextEncoder().encode(h.sandbox.writtenInputJson ?? "").byteLength / 3) * 4,
-    ).toBeLessThan(MAX_EXEC_STDIN_BYTES);
+    // The document is a sandbox FILE, not base64 on the stdin pipe.
+    expect(new TextEncoder().encode(h.sandbox.writtenInputJson ?? "").byteLength).toBeLessThanOrEqual(
+      RUNNER_DOCUMENT_MAX_BYTES,
+    );
     const launch = db.raw
       .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
@@ -2738,7 +2833,8 @@ describe("the artifact-reference handoff", () => {
     const { deps } = await makeWorkflowDeps(h, { db });
     deps.background = { waitUntil: () => {} };
 
-    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), recording, async () => {});
+    const pinned = pinningStep(h, db, recording);
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), pinned.step, async () => {});
 
     const prepare = steps.find((step) => step.name === "prepare")!.result as {
       outcome: { kind: string; artifact?: { attemptId: string; bytes: number; digest: string } };
@@ -2753,16 +2849,14 @@ describe("the artifact-reference handoff", () => {
     expect(artifact.bytes).toBeLessThanOrEqual(WORKFLOW_INPUT_MAX_BYTES);
     expect((await readAttemptEvents(db as never, ATTEMPT_ID)).length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
 
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string | null };
-    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(artifact.bytes);
-    // FULL bodies stay in D1; the runner input the sandbox received is base64 and
-    // still below the exec stdin cap.
-    expect(stored.json).toContain("a".repeat(1024));
+    const stored = pinned.input()!;
+    expect(new TextEncoder().encode(stored).byteLength).toBe(artifact.bytes);
+    // FULL bodies stay in the private R2 object; the runner input the sandbox
+    // received is the raw document, below the file transport cap.
+    expect(stored).toContain("a".repeat(1024));
     expect(h.sandbox.writtenInputJson).toBeDefined();
     const document = h.sandbox.writtenInputJson!;
-    expect(Math.ceil(new TextEncoder().encode(document).byteLength / 3) * 4).toBeLessThan(MAX_EXEC_STDIN_BYTES);
+    expect(new TextEncoder().encode(document).byteLength).toBeLessThanOrEqual(RUNNER_DOCUMENT_MAX_BYTES);
     const recheck = (JSON.parse(document) as { recheck?: { targets?: unknown[] } }).recheck;
     expect(recheck?.targets?.length).toBeGreaterThan(0);
   });

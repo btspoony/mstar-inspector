@@ -20,7 +20,7 @@ import {
   assertCustomProviderModelIds,
   assertCustomProviderModelsMeta,
 } from "../../src/dashboard/app-config-store";
-import { PROVIDER_CONFIG_RESERVE_BYTES } from "../../src/review-budget";
+import { PROVIDER_CONFIG_RESERVE_BYTES, RUNNER_DOCUMENT_MAX_BYTES } from "../../src/review-budget";
 import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
 import { terminalFailureSummary } from "../../src/pipeline/checks";
 import { chargeUsage, type AuthorizedCredit } from "../../src/store/usage-store";
@@ -1108,7 +1108,7 @@ describe("prepareAttempt — the input admission happens before any charge", () 
     db.raw.close();
   });
 
-  test("a VALID metadata-heavy configuration beside a near-ceiling artifact refuses before any charge", async () => {
+  test("a VALID metadata-heavy configuration measured beyond the reserve refuses before any charge when the document cannot fit", async () => {
     const db = await newDatabase();
     seedFundedPaidWorkspace(db);
     const deps = await buildDeps(db, { deploymentMode: "saas" });
@@ -1138,10 +1138,17 @@ describe("prepareAttempt — the input admission happens before any charge", () 
     expect(providerBytes).toBeGreaterThan(PROVIDER_CONFIG_RESERVE_BYTES);
     expect(providerBytes).toBeGreaterThan(400_000);
     const [runnerKey, runnerConfig] = [...deps.runnerConfigs][0]!;
-    deps.runnerConfigs.set(runnerKey, { ...runnerConfig, customProviders: providers as never });
+    // The metadata alone is measured beyond the NOMINAL reserve. The capture's
+    // diff is bounded well below the new 8 MiB document cap, so the transport
+    // overflow is forced by an unbounded model override beside the valid
+    // declarations — the same pre-charge classification path.
+    deps.runnerConfigs.set(runnerKey, {
+      ...runnerConfig,
+      customProviders: providers as never,
+      modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) },
+    });
 
-    // A real capture whose artifact alone fits the ceiling, but not beside this
-    // configuration.
+    // A real capture whose artifact alone fits the admission ceiling.
     const lines = ["diff --git a/src/huge.ts b/src/huge.ts", "--- a/src/huge.ts", "+++ b/src/huge.ts", "@@ -1,1 +1,1 @@"];
     for (let index = 0; index < 11_400; index += 1) {
       lines.push(`+export const v${index} = "${"x".repeat(80)}";`);

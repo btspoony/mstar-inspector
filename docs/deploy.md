@@ -22,8 +22,10 @@ Merging to `main` triggers the **Deploy** workflow
   (emergency channel, not subject to the path filter). Deploys are serialized
   (`concurrency` group, no cancel-in-progress).
 - **Sequence** — `test` job (typecheck + `build:spa` + unit tests, mirrors `ci.yml`) →
-  `deploy` job: account verification → secrets injection (`wrangler secret
-  bulk`, required + optional alert) → D1 migrations (`--remote`) →
+  `deploy` job: account verification → D1 migrations (`--remote`) → orphan-App
+  and encryption-key gates → **review-input bucket provisioning** (§ R2
+  review-input bucket) → secrets injection (`wrangler secret
+  bulk`, required + optional alert) →
   `bun run build:spa` → `wrangler deploy` → post-deploy smoke (healthz / cron / digest) → digest
   recorded in the run summary + `deploy-evidence` artifacts (§ Image pins and
   digest record).
@@ -33,6 +35,52 @@ Merging to `main` triggers the **Deploy** workflow
   (see § Rollback); a deploy that succeeded but failed to record its digest
   baseline is also red — the digest is recoverable from the run's
   `deploy-evidence` artifact (see § Image pins and digest record).
+
+### R2 review-input bucket (prerequisite)
+
+The Worker binds a private R2 bucket (`REVIEW_INPUT_BUCKET`) that holds the full
+prepared review input; D1 keeps only that object's key beside the admission
+decision (the bytes are verified against the decision's digest on read). Both deploy workflows provision it **before the first
+version-publishing step** (`wrangler secret bulk` publishes a version just as
+`wrangler deploy` does), because a Worker published against a missing binding
+fails at runtime rather than at deploy time.
+
+- Staging (top-level `wrangler.jsonc`): `mstar-inspector-review-input`.
+- Production (`env.production`): `mstar-inspector-production-review-input`.
+- The step runs `bunx wrangler r2 bucket create <name>` and accepts exactly the
+  already-exists answer, so a re-run is a no-op; every other failure aborts the
+  deploy. `r2 bucket create` is not documented as idempotent on the pinned CLI,
+  which is why the tolerance is explicit rather than assumed.
+- The bucket stays **private**: no custom domain, no `r2.dev` endpoint, no
+  public access. Objects are reachable only through the Worker's own binding,
+  and an object alone proves neither admission nor payment.
+- **Retention and rollback.** The bucket keeps an attempt's bytes until the Worker releases them:
+  settlement and cleanup attempt that deletion before any teardown work, and a final row whose delete
+  faults keeps its object and pointer durable for the cursor-paged release duty to retry after its
+  keyset cursor wraps. The scheduled reconciler also sweeps only objects no row points at and no claim
+  fences, once they pass
+  `platform.reconcile.artifacts.orphan_retention_ms` (`docs/runtime-configuration.md`). A failed head or
+  a rejected delete belongs to that one candidate: the sweep skips it (falling back to per-key deletes
+  after a rejected batch) and advances its cursor, so the key returns after the cursor wraps; only a
+  page-listing fault ends that lane's pass with its cursor unchanged, so later pages wait for a pass
+  that succeeds. An unreadable or degraded reconcile policy read runs no retention-dependent lane —
+  backfill, claim retirement and the orphan sweep all wait for a trustworthy window instead of applying
+  the default, which can be shorter than the configured one — while the release of a settled row's own
+  input still runs.
+- **A rollback is NOT lossless once R2-only attempts exist.** A version that predates this storage
+  reads only the legacy inline column, so a promoted attempt (inline value cleared, pointer set) is
+  snapshot-less to it. While that attempt's deadline is open it only stalls: its object stays private
+  and unswept until a version that owns the sweep runs. Once the deadline passes, the old recovery
+  pass records a terminal "publication never started" failure and the attempt leaves adoption — a
+  conclusion a later forward deploy does NOT resume, because the intact pointer and object cannot
+  undo the terminal row the old Worker wrote. Roll back only to an R2-aware version, or forward-fix
+  the R2-aware build. If a pre-R2 rollback is unavoidable, drain and verify first: no pointer-backed
+  attempt may still owe publication or settlement. The inline column is retained for the legacy
+  window; a later release drops it only through a guarded migration that refuses while any legacy
+  value remains.
+- Manual equivalent for a hand-run deploy:
+  `bunx wrangler r2 bucket create mstar-inspector-review-input` (staging) and
+  `bunx wrangler r2 bucket create mstar-inspector-production-review-input`.
 
 ## Production environment
 
@@ -510,6 +558,10 @@ restores by hand.
   not). Before dispatching, review the `production` environment's secrets
   and `env.production.vars` **at that tag**; rotate anything the older values
   would silently restore.
+- **Pre-R2 versions are not a lossless rollback target** once an R2-only attempt exists
+  ([§ R2 review-input bucket](#r2-review-input-bucket-prerequisite)): the old recovery pass can
+  terminalize paid work it cannot see. Use an R2-aware version or a forward fix; a pre-R2 version
+  needs a verified drain first.
 - **D1 migrations are forward-only** — roll back code, never the schema; a
   rollback after migrations applied would be a schema mismatch (§ Rollback).
   The re-dispatch door above is not a data restore: it re-applies migrations
@@ -2481,6 +2533,9 @@ Operationally that means:
   ```
 - Secrets/vars are untouched by rollback — rotate explicitly when the
   rollback is security-motivated.
+- A version predating R2 review-input storage is **not** a lossless rollback target once a pointer-backed
+  attempt exists (§ R2 review-input bucket): use an R2-aware version or a forward fix, or drain and
+  verify first.
 
 ## Network egress (architect verdict AL-4 — FINAL)
 

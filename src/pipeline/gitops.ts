@@ -352,22 +352,6 @@ export function incrementDiffCommand(
 }
 
 /**
- * Write a JSON document to an in-image path (the runner `--input` file). The
- * payload arrives on the exec STDIN pipe base64-encoded (the caller passes it
- * as `runCommand(..., { stdin })`); `base64 -d` decodes it in-container, so
- * arbitrary JSON (quotes, unicode, tabs, newlines) never touches shell
- * interpolation — and the document never becomes an exec ARGUMENT, which Linux
- * caps at 128 KiB (E2BIG above it).
- */
-export function writeJsonCommand(path: string): ShellCommand {
-  assertShellSafe(path, IN_IMAGE_PATH_RE, "write path");
-  if (path.includes("..")) {
-    throw new Error(`unsafe write path for shell interpolation: ${JSON.stringify(path)}`);
-  }
-  return shellCommand(`base64 -d > '${path}'`);
-}
-
-/**
  * Run the in-image review runner on the runtime envelope path:
  * `--level` is the review tier, `--input` the reconFacts JSON file. stdout
  * carries ONLY the validated mstar.review/v1 envelope; exit 0 = success

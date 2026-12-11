@@ -200,6 +200,33 @@ jobs:
           DASHBOARD_ENCRYPTION_KEY: ${{ secrets.DASHBOARD_ENCRYPTION_KEY }}
         run: bun scripts/assert-encryption-key.ts
 
+      # The private review-input bucket the Worker binds must exist before the
+      # first version-publishing step (`wrangler secret bulk` publishes a
+      # version, so this cannot wait for `wrangler deploy`). `r2 bucket create`
+      # is not documented as idempotent on the pinned CLI, so an
+      # already-exists answer is accepted explicitly and every other failure
+      # aborts. The bucket stays PRIVATE: create takes no public access, and
+      # this repository never adds a custom domain or r2.dev URL.
+      - name: Ensure private review-input R2 bucket
+        env:
+          # Wrangler authenticates per command: the account check's token is not
+          # inherited by a later step, so this step carries its own.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bucket=mstar-inspector-review-input
+          if output="$(bunx wrangler r2 bucket create "$bucket" 2>&1)"; then
+            printf '%s\n' "$output"
+            exit 0
+          fi
+          if printf '%s' "$output" | grep -qiE 'already exists|code: 10004'; then
+            echo "::notice::R2 bucket $bucket already exists"
+            exit 0
+          fi
+          printf '%s\n' "$output" >&2
+          exit 1
+
       - name: Write required secrets
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

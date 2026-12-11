@@ -12,11 +12,9 @@ import {
   MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
   MAX_CUSTOM_PROVIDER_COUNT,
   MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
-  MAX_KEYS_PER_PROVIDER,
-  MAX_PROVIDER_KEY_LENGTH,
 } from "./dashboard/app-config-store";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "./contracts/provider-models";
-import { MAX_EXEC_STDIN_BYTES } from "./contracts/exec-bounds";
+import { MAX_RUNNER_INPUT_FILE_BYTES } from "./contracts/exec-bounds";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../packages/shared/src/runtime";
 import type { LimitedBy } from "../packages/shared/src/budget-exhausted-wire";
 
@@ -30,19 +28,12 @@ export const STEP_RESULT_MAX_BYTES = 1_048_576;
 export const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
 
 /**
- * Stdin bytes reserved for credential material sharing the exec transport with
- * the runner-input document: two provider blobs at the EXISTING per-provider
- * bounds (`MAX_KEYS_PER_PROVIDER` keys of `MAX_PROVIDER_KEY_LENGTH` each).
+ * The runner-input document's ceiling: the platform file cap. The document is
+ * JSON streamed to a sandbox file by `Files.writeFile`, so it no longer pays a
+ * base64 expansion nor shares the credential stdin pipe, and its ceiling is the
+ * documented platform cap rather than transport arithmetic.
  */
-export const ARTIFACT_STDIN_RESERVE_BYTES = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROVIDER_KEY_LENGTH;
-
-/**
- * The document WRITTEN to the sandbox stdin: the runner input, base64-encoded.
- * Its raw JSON ceiling is `floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3` —
- * 1,523,712 bytes, with base64 at exactly `MAX_EXEC_STDIN_BYTES - reserve`.
- */
-export const RUNNER_DOCUMENT_MAX_BYTES =
-  Math.floor((MAX_EXEC_STDIN_BYTES - ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3;
+export const RUNNER_DOCUMENT_MAX_BYTES = MAX_RUNNER_INPUT_FILE_BYTES;
 
 /** JSON room one model id needs beyond the id itself (quotes, separators, a label). */
 const MODEL_ID_JSON_OVERHEAD_BYTES = 64;
@@ -74,19 +65,19 @@ export const PROVIDER_CONFIG_RESERVE_BYTES = CUSTOM_PROVIDER_MAX_BYTES + RUNNER_
 
 /**
  * The largest review ARTIFACT, i.e. the admission ceiling: the document ceiling
- * less the provider-configuration reserve — 1,302,528 bytes. Derived from the
- * exec stdin transport, NOT from the Workflow step result: a step hands over an
- * artifact REFERENCE, so `STEP_RESULT_MAX_BYTES` stays a separate step invariant
- * far above any reference. It is also the absent-row fallback of the workspace
+ * less the provider-configuration reserve. Derived from the sandbox FILE
+ * transport, NOT from the Workflow step result: a step hands over an artifact
+ * REFERENCE, so `STEP_RESULT_MAX_BYTES` stays a separate step invariant far
+ * above any reference. It is also the absent-row fallback of the workspace
  * adoption-input setting — one ceiling, never a parallel runtime copy.
  */
 export const WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES;
 
 /**
  * Whether an admitted artifact plus the provider configuration the document will
- * carry fit the transport ceiling. Measured BEFORE charging, so a document that
- * cannot be written is refused as oversize input instead of failing after the
- * charge.
+ * carry fit the file's platform ceiling. Measured BEFORE charging, so a document
+ * that cannot be written is refused as oversize input instead of failing after
+ * the charge.
  */
 export function documentFitsTransport(artifactBytes: number, providerConfigBytes: number): boolean {
   return (

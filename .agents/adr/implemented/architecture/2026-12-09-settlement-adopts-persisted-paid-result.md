@@ -51,7 +51,9 @@ The same gap appeared at settlement's end: an `unknown` settlement returned `{ s
 
 The live step chain was the only adoption path, so a persisted result whose instance died had none.
 The Workflow now writes its prepared attempt to `review_attempt_handoffs.workflow_input_json` (and arms
-`adoption_next_attempt_ms`) BEFORE the paid step, refusing to pay when it cannot. `reconcileReviewRoute`
+`adoption_next_attempt_ms`) BEFORE the paid step, refusing to pay when it cannot. (Superseded by
+Addendum 7: the document lives in the private review-input bucket and the row holds its key; the inline
+column remains readable only for rows written before that store existed.) `reconcileReviewRoute`
 owns those rows through a compare-and-swap on `adoption_next_attempt_ms`, reusing the same journal
 resolution, `collectAttempt` and `publishAttempt`; it never prepares, reviews or resolves a runner
 config. `settle_attempt_ms` stays untouched, generic replay is fenced out of this shape, and at the
@@ -93,3 +95,30 @@ until the handoff's required obligations are proven by the existing Check/KV/fin
 follows the final settled proof. An interruption between the insert and that proof is recoverable by the
 generic lane ONLY for the exact attempt-keyed `review.publish.deadline_spent` row with a set
 `settling_ms`, no journal and an incomplete effect set; adoption itself is not reopened.
+
+## Addendum 7 — the prepared attempt moves to private object storage
+
+The prepared attempt is no longer written inline. The prepare step stores the `{version, ref, prepared}`
+document in the private review-input R2 bucket under a FRESH key (`review-input/<attempt_id>/<uuid>`),
+fences that key with a durable claim inserted BEFORE the object exists, and records the key in
+`review_attempt_handoffs.workflow_input_key` beside `adoption_next_attempt_ms` — all before the paid
+step. The step result still carries only a reference; the paid step and the scheduled host resolve the
+object, verify it against the recorded admission, and refuse a missing, unreadable or unverified body.
+D1 stays the authority: the key makes an object readable, and only the admission decision makes it
+runnable. Settlement and cleanup ATTEMPT that deletion independently of teardown — a fault leaves the
+object and its pointer durable for the release duty to retry — and a retention-guarded sweep deletes
+only objects no row points at and no claim fences. Keys are never content addresses and
+never rewritten: an object whose bytes are gone is repaired by moving the pointer to a fresh claimed key.
+A scheduled adoption that finds a pointer or object no read can produce at/after the attempt's frozen
+deadline is never repaired: it lands the guarded adoption-expiry failure, keyed by the handoff and the
+admission, while a transient read rejection re-arms.
+
+`workflow_input_json` is retained for rows written before the store existed: those bytes stay readable,
+the reconciler's backfill promotes them (object put, then a pointer compare-and-swap that clears the
+inline value), and a later release may drop the column only behind a guard that refuses while any
+non-null value remains. Rolling back to a pre-R2 version is NOT lossless once an R2-only attempt exists:
+such a row is snapshot-less to the old adoption selectors, so it stalls while its deadline is open and
+the pre-R2 unpublished lane records a terminal failure once that deadline passes. The pointer and the
+object survive, but a forward deploy cannot resume work the old Worker already concluded. An R2-aware
+rollback or forward fix is required; a pre-R2 rollback needs a verified drain in which no pointer-backed
+attempt still owes publication or settlement.

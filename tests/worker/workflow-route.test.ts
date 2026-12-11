@@ -18,6 +18,7 @@ import {
   type AttemptHandoff,
 } from "../../src/store/review-route-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
+import { storedInputText } from "../helpers/review-input-bucket";
 import type { AttemptRef } from "../../src/pipeline/review-attempt-execution";
 import { PhaseTransientError } from "../../src/pipeline/review-attempt-execution";
 import { CHUNK_MAX_BYTES, EVENT_DATA_MAX_BYTES } from "../../src/contracts/log-event";
@@ -541,12 +542,11 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(prepare.outcome.kind).toBe("prepared");
     expect("prepared" in prepare.outcome).toBe(false);
     expect(prepare.outcome.artifact?.attemptId).toBe(attemptId);
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(attemptId) as { json: string | null };
-    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(prepare.outcome.artifact!.bytes);
-    // The paid step would have refused without the artifact; it ran on it.
+    // The reference names the whole input, the paid step ran on it, and the
+    // settled attempt released it: the private input does not outlive the review.
+    expect(prepare.outcome.artifact!.bytes).toBeGreaterThan(64 * 1024);
     expect(h.sandbox.writtenInputJson).toBeDefined();
+    expect(await storedInputText(h.reviewInputBucket, db as never, attemptId)).toBeNull();
     const marker = db.raw
       .prepare(
         `SELECT data_json FROM review_attempt_events
@@ -1016,6 +1016,10 @@ describe("review route — workflow step results stay bound and survive throws",
     const hunk = `+${"z".repeat(100)}界\n`.repeat(8840);
     h.sandbox.diffStdout = `diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +1,9000 @@\n${hunk}`;
     const db = await createSeededTestD1();
+    let attemptId = "";
+    // The reference must name the whole stored input at the instant the platform
+    // refuses the step; settlement releases the object afterwards.
+    let storedAtRejection: string | null = null;
     const steps: Array<{ name: string; result?: unknown }> = [];
     const base = inlineWorkflowStep();
     const doStep = base.do.bind(base) as (
@@ -1026,13 +1030,15 @@ describe("review route — workflow step results stay bound and survive throws",
     const rejectedReview = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
-        if (name === "review") throw new Error("review platform rejected");
+        if (name === "review") {
+          storedAtRejection = await storedInputText(h.reviewInputBucket, db as never, attemptId);
+          throw new Error("review platform rejected");
+        }
         const result = await doStep(name, configOrCallback, maybeCallback);
         steps.push({ name, result });
         return result;
       },
     } as WorkflowStep;
-    let attemptId = "";
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: db as never }),
       h.testLog,
@@ -1060,15 +1066,14 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(prepare.diagnostics).toMatchObject({ dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 });
     expect(prepare.outcome.kind).toBe("prepared");
     expect(prepare.outcome.artifact?.attemptId).toBe(attemptId);
-    // The platform rejection is surfaced, and the durable artifact is untouched.
+    // The platform rejection is surfaced, and the reference still names the
+    // whole admitted input the step was handed.
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).message).toContain("review platform rejected");
-    // SQLite LENGTH() counts CHARACTERS; the admission counts UTF-8 BYTES. The
-    // fixture's diff is multibyte, so the two only agree when measured in bytes.
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(attemptId) as { json: string | null };
-    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(prepare.outcome.artifact?.bytes ?? -1);
+    // R2 owns the bytes; the reference named the whole stored object at the
+    // instant the platform refused the step (settlement releases it afterwards).
+    expect(storedAtRejection).not.toBeNull();
+    expect(new TextEncoder().encode(storedAtRejection!).byteLength).toBe(prepare.outcome.artifact?.bytes ?? -1);
     const marker = db.raw
       .prepare(
         `SELECT data_json FROM review_attempt_events

@@ -125,6 +125,7 @@ export const enAdmin = {
         checkRowMaxRequests: "Check requests per row",
         checkSelectLimit: "Check rows per selection",
         checkMaxAttempts: "Check maximum attempts",
+        artifactsOrphanRetentionMs: "Stored review input orphan retention (ms)",
       },
       reconcileSave: "Save reconciler settings",
       reconcileSaved: "Reconciler settings saved.",

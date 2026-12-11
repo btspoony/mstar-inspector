@@ -17,4 +17,13 @@ mock.module("cloudflare:workers", () => ({
       this.env = env;
     }
   },
+  // The Sandbox SDK declares WorkerEntrypoint subclasses at module load.
+  WorkerEntrypoint: class {
+    ctx: unknown;
+    env: unknown;
+    constructor(ctx: unknown, env: unknown) {
+      this.ctx = ctx;
+      this.env = env;
+    }
+  },
 }));

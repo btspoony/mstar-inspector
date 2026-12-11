@@ -699,6 +699,7 @@ describe("deploy.yml action and secret scope guards", () => {
     expectSecrets("Re-run App attribution repair (workspace-backfill.sql, idempotent)", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Assert zero orphan Apps (pre-deploy gate)", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Assert usable encryption key (pre-deploy gate)", ["DASHBOARD_ENCRYPTION_KEY"]);
+    expectSecrets("Ensure private review-input R2 bucket", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Write required secrets", [
       "CLOUDFLARE_API_TOKEN",
       "OAUTH_CLIENT_SECRET",
@@ -718,6 +719,7 @@ describe("deploy.yml action and secret scope guards", () => {
         "Re-run App attribution repair (workspace-backfill.sql, idempotent)",
         "Assert zero orphan Apps (pre-deploy gate)",
         "Assert usable encryption key (pre-deploy gate)",
+        "Ensure private review-input R2 bucket",
         "Write required secrets",
         "Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)",
         "Deploy Worker",

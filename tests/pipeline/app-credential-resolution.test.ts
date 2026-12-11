@@ -14,6 +14,7 @@ import { sk, fakePem } from "../helpers/fake-secrets";
 import { OBSERVE_UNAVAILABLE } from "../helpers/consumer-fixtures";
 import type { CommenterEnv, InstallationTokenGrant, ReviewCommenter, TokenInput } from "../../src/pipeline/comment";
 import type { ConsumerLog, ConsumerLogFields, PipelineEnv } from "../../src/pipeline/consumer";
+import { createFakeReviewInputBucket } from "../helpers/review-input-bucket";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
 const PEM_X = fakePem("FAKE-APP-X-PEM");
@@ -97,6 +98,7 @@ const fakeSandbox = {
     return "destroyed" as const;
   }),
   destroy: mock(async () => {}),
+  writeFile: mock(async () => ({ kind: "written" as const })),
   observeProcess: OBSERVE_UNAVAILABLE,
 };
 
@@ -191,6 +193,7 @@ function makeEnv(overrides: Partial<PipelineEnv> = {}): PipelineEnv {
     DB: createTestD1() as never,
     IDEMPOTENCY_KV: kv as never,
     SANDBOX: {} as never,
+    REVIEW_INPUT_BUCKET: createFakeReviewInputBucket().bucket,
     DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
     ...overrides,
   };

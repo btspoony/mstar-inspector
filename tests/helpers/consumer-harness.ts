@@ -7,6 +7,7 @@ import type { MarkedRun, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { ReviewCommenter } from "../../src/pipeline/comment";
 import type { TestD1 } from "../store/helpers";
 import type { CommenterCall, FakeCommenterState } from "./review-commenter";
+import { createFakeReviewInputBucket, type FakeReviewInputBucket } from "./review-input-bucket";
 import { createFakeCommenter, initialFakeCommenterState } from "./review-commenter";
 import type { FakeSandboxState, TestLogLine } from "./consumer-fixtures";
 import {
@@ -63,6 +64,7 @@ export type ConsumerHarness = {
     runCommand: (cmd: string, opts?: unknown) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
     provision: (marker: string, opts?: unknown) => Promise<{ kind: "provisioned" | "unavailable" | "retired" }>;
     runMarked: (marker: string, cmd: string, opts?: unknown) => Promise<MarkedRun>;
+    writeFile: ReviewSandbox["writeFile"];
     destroyMarked: (marker: string) => Promise<"destroyed" | "stopped" | "unknown">;
     destroy: () => Promise<void>;
     observeProcess: ReviewSandbox["observeProcess"];
@@ -86,6 +88,8 @@ export type ConsumerHarness = {
     putError: Error | undefined;
   };
   kvPuts: Array<{ key: string; value: string; options?: unknown }>;
+  /** The private review-input bucket this consumer's env binds. */
+  reviewInputBucket: FakeReviewInputBucket;
   queueState: { attempts: number };
   messageRetryCalls: Array<{ attempts: number; delaySeconds?: number }>;
   messageAckCalls: Array<{ attempts: number }>;
@@ -139,6 +143,8 @@ export function createConsumerHarness(): ConsumerHarness {
     delete: mock(async (_key: string) => {}),
   };
 
+  const reviewInputBucket = createFakeReviewInputBucket();
+
   const queueState = { attempts: 1 };
   const messageRetryCalls: ConsumerHarness["messageRetryCalls"] = [];
   const messageAckCalls: ConsumerHarness["messageAckCalls"] = [];
@@ -148,6 +154,7 @@ export function createConsumerHarness(): ConsumerHarness {
       DB: envOverrides.DB ?? ((await createSeededTestD1()) as never),
       IDEMPOTENCY_KV: kv as never,
       SANDBOX: {} as never,
+      REVIEW_INPUT_BUCKET: reviewInputBucket.bucket,
       DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
       ...envOverrides,
     };
@@ -204,6 +211,7 @@ export function createConsumerHarness(): ConsumerHarness {
     testLog,
     kvState,
     kvPuts,
+    reviewInputBucket,
     queueState,
     messageRetryCalls,
     messageAckCalls,

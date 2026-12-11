@@ -28,7 +28,6 @@ import {
   readRecheckStatusCommand,
   readReportCommand,
   runnerCommand,
-  writeJsonCommand,
 } from "../../src/pipeline/gitops";
 import { shellCommand } from "../../src/pipeline/shell-command";
 import { RECHECK_FILE_MAX_BYTES } from "../../packages/shared/src/recheck-wire";
@@ -57,28 +56,12 @@ describe("gitops command builders", () => {
       ),
     );
     expect(numstatCommand("/workspace/pr.diff")).toBe(shellCommand("git apply --numstat '/workspace/pr.diff'"));
-    expect(writeJsonCommand("/workspace/review-input.json")).toBe(
-      shellCommand("base64 -d > '/workspace/review-input.json'"),
-    );
     expect(runnerCommand("/opt/runner/packages/runner/src/runner.ts", "default", "/workspace/review-input.json")).toBe(
       shellCommand("bun run '/opt/runner/packages/runner/src/runner.ts' --level 'default' --input '/workspace/review-input.json'"),
     );
     expect(runnerCommand("/opt/runner/packages/runner/src/runner.ts", "quick", "/workspace/review-input.json")).toBe(
       shellCommand("bun run '/opt/runner/packages/runner/src/runner.ts' --level 'quick' --input '/workspace/review-input.json'"),
     );
-  });
-
-  test("writeJsonCommand rejects an unallowlisted path before any shell string is built", () => {
-    for (const evil of [
-      "relative/review-input.json",
-      "/workspace/../etc/review-input.json",
-      "/workspace/x; rm -rf / #",
-      "/workspace/a b",
-      "/workspace/recheck'",
-      "",
-    ]) {
-      expect(() => writeJsonCommand(evil)).toThrow(/unsafe write path/);
-    }
   });
 
   test("readRecheckCommand bounds the read at RECHECK_FILE_MAX_BYTES and probes for overflow", () => {

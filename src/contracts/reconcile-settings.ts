@@ -16,6 +16,7 @@ export const RECONCILE_FIELDS = [
   "checkRowMaxRequests",
   "checkSelectLimit",
   "checkMaxAttempts",
+  "artifactsOrphanRetentionMs",
 ] as const;
 
 export type ReconcileField = (typeof RECONCILE_FIELDS)[number];
@@ -67,6 +68,9 @@ export const RECONCILE_RULES = {
   checkRowMaxRequests: { key: "platform.reconcile.check.row_max_requests", fallback: 6, min: CHECK_ROW_MIN_REQUESTS, max: RECONCILE_REQUEST_HARD_MAX },
   checkSelectLimit: { key: "platform.reconcile.check.select_limit", fallback: 25, min: 1, max: RECONCILE_SELECT_HARD_MAX },
   checkMaxAttempts: { key: "platform.reconcile.check.max_attempts", fallback: 5, min: 1, max: RECONCILE_ATTEMPTS_HARD_MAX },
+  // How long a stored review input may live with no row pointing at it. Long
+  // enough that a writer's put and its pointer write always sit inside it.
+  artifactsOrphanRetentionMs: { key: "platform.reconcile.artifacts.orphan_retention_ms", fallback: 86_400_000, min: 3_600_000, max: 2_592_000_000 },
 } satisfies Record<ReconcileField, { key: string; fallback: number; min: number; max: number }>;
 
 export const RECONCILE_LIMITS = Object.fromEntries(RECONCILE_FIELDS.map((field) => {

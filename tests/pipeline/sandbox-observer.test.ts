@@ -219,6 +219,7 @@ function handleOf(overrides: Partial<ReviewSandbox> = {}): ReviewSandbox {
     provision: async () => ({ kind: "provisioned" }),
     runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
     runMarked: async () => ({ kind: "ran", stdout: "", stderr: "", exitCode: 0 }),
+    writeFile: async () => ({ kind: "written" }),
     destroyMarked: async () => "destroyed",
     observeProcess: async () => ({
       state: "unavailable",

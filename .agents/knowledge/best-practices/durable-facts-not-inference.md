@@ -114,10 +114,23 @@ A deterministic pre-execution refusal is a decision, not an error string. The re
 1. **Decide before the side effect.** Measure and record admission before charging or starting the paid step. A terminal refusal must release its reservation and leave no usage row.
 2. **The decision names the artifact, not merely its size.** Store the admitted bytes and bind them with a digest and head. A retry that rebuilds a larger or simply different snapshot must run the stored artifact or stop; it cannot inherit admission from an earlier measurement.
 3. **Commit the decision and its required diagnostic together.** Carrier plus classified event belong in one batch. Recovery consumes the complete pair, never a half-written decision. A unique index makes repeated delivery idempotent without relying on callback ordering.
-4. **Keep paid input and recovery projection distinct.** The stored artifact preserves the full paid input. Collect/publish applies its compact projection at the boundary, so neither paid replay nor scheduled recovery silently receives the other's representation.
+4. **Keep paid input and recovery projection distinct.** The full prepared input is stored as a private R2 object; Workflow handoffs carry only a small reference. Collect/publish applies its compact projection at the boundary, so neither paid replay nor scheduled recovery silently receives the other's representation.
 5. **Classification and transport confirmation are separate facts.** A durable input refusal removes the need to wait for publication proof, but `conclusion_unproven` becomes false only after the remote Check identity, conclusion and text match. Missing or mismatched remote evidence stays unproven on every pass.
 
-The general test is interruption at each boundary: after the artifact write, after the decision, after the charge, and during Check recovery. Each test asserts the same decision and the same artifact, not merely that a retry eventually returns.
+The general test is interruption at each boundary: after the object write, after the durable publication claim, after the pointer CAS, after the charge, and during Check recovery. Each test asserts the same decision and the same admitted bytes, not merely that a retry eventually returns.
+
+## Cross-store publication needs a durable fence
+
+R2 and D1 do not share a transaction. Moving full review-input bytes from D1 to R2 makes that boundary explicit:
+
+1. **Insert a durable claim before writing the object.** `review_input_claims` names the fresh object key and attempt. The orphan reaper excludes both pointers and claims, so it cannot select an object whose writer is still in flight.
+2. **Guard the pointer CAS with the claim.** The pointer becomes visible only while its claim still exists. Claim retirement and pointer publication therefore cannot cross: either the CAS sees the claim and the pointer protects the object, or retirement won and the writer starts with a fresh claim/key.
+3. **Transfer protection explicitly.** A successful pointer CAS removes the claim; the pointer is then the reaper fence. A crash between CAS and claim removal leaves both, which is safe because retirement skips referenced claims.
+4. **Never repair by rewriting a reaper-selectable key.** A missing published object is repaired through a fresh claimed key and pointer CAS. Unique keys alone are insufficient: a delayed reaper can delete a repaired object at the same key after its final head check.
+5. **Bound every maintenance scan.** Release and retirement lanes persist a cursor, including past referenced or failing candidates. Orphan listing pages isolate candidate head/delete failures so a bad object cannot pin later pages; a page-level listing or fence-read failure still waits for a successful pass.
+6. **Degraded policy is not a shorter policy.** A failed retention-setting read skips retention-dependent backfill, claim retirement and orphan deletion. It never authorizes deletion with a fallback window.
+
+Time-based freshness checks are useful diagnostics but not a publication fence: any check-then-CAS sequence can pause past the retention window. The durable claim is what makes the interleaving safe. Keep transient object reads retryable before settlement, but never retry a definite missing/mismatched artifact as though it were transport failure.
 
 ## Guarded claim and authorization writes
 

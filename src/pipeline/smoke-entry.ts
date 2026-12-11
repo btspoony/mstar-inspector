@@ -30,7 +30,7 @@
  *                          shape).
  */
 
-import { runnerCommand, writeJsonCommand } from "./gitops";
+import { runnerCommand } from "./gitops";
 import { attemptMarker } from "./review-attempt";
 import { DEFAULT_EXEC_TIMEOUT_MS, getSandbox, Sandbox, SandboxV1, shellCommand, type ReviewSandbox, type SandboxBinding } from "./sandbox";
 import { DEFAULT_SANDBOX_IMAGE_ID, getSandboxImage } from "../contracts/sandbox-images";
@@ -183,7 +183,8 @@ async function smokeSandbox(env: SmokeEnv, id: string): Promise<ReviewSandbox> {
 }
 
 async function runReviewSmoke(env: SmokeEnv, repo: string): Promise<Response> {
-  const sandbox = await smokeSandbox(env, `smoke-review-${crypto.randomUUID()}`);
+  const smokeId = `smoke-review-${crypto.randomUUID()}`;
+  const sandbox = await smokeSandbox(env, smokeId);
   const startedAt = Date.now();
   let result: Record<string, unknown>;
   try {
@@ -210,7 +211,7 @@ async function runReviewSmoke(env: SmokeEnv, repo: string): Promise<Response> {
         latencyMs: Date.now() - startedAt,
       };
     } else {
-      result = await execInImageReview(sandbox, env.ARK_API_KEY, startedAt, repo);
+      result = await execInImageReview(sandbox, env.ARK_API_KEY, startedAt, repo, attemptMarker(smokeId));
     }
   } catch (error) {
     result = {
@@ -238,6 +239,7 @@ async function execInImageReview(
   arkKey: string,
   startedAt: number,
   repo: string,
+  marker: string,
 ): Promise<Record<string, unknown>> {
   const sandboxImage = getSandboxImage(DEFAULT_SANDBOX_IMAGE_ID);
   if (!sandboxImage) {
@@ -259,20 +261,19 @@ async function execInImageReview(
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "");
-  const inputB64 = Buffer.from(
-    JSON.stringify({
-      worktreePath: CLONE_DIR,
-      reconFacts: [`${repo}#${GH_PR}`, `head ${headSha}`, ...numstat],
-      capabilityHosts: [],
-    }),
-    "utf8",
-  ).toString("base64");
-  const writeInput = await sandbox.runCommand(writeJsonCommand(INPUT_PATH), { stdin: inputB64 });
-  if (writeInput.exitCode !== 0) {
+  const inputJson = JSON.stringify({
+    worktreePath: CLONE_DIR,
+    reconFacts: [`${repo}#${GH_PR}`, `head ${headSha}`, ...numstat],
+    capabilityHosts: [],
+  });
+  const writeInput = await sandbox.writeFile(marker, INPUT_PATH, new TextEncoder().encode(inputJson), {
+    deadlineEpochMs: Date.now() + DEFAULT_EXEC_TIMEOUT_MS,
+  });
+  if (writeInput.kind !== "written") {
     return {
       ok: false,
       step: "input-write",
-      exitCode: writeInput.exitCode,
+      outcome: writeInput.kind,
       latencyMs: Date.now() - startedAt,
     };
   }

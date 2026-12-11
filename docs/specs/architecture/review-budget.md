@@ -608,8 +608,16 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
   the lease to that settled value, and records a terminal guard drop as an owed retry.
 - `src/store/review-route-store.ts` — the handoff, settle-once (completion) mark, successor outbox and
   the comment-claim payload lifecycle the recovery pass replays.
+- `src/store/review-input-store.ts` — the private object store: fresh-key publication behind a durable
+  claim, pointer reads/release/repoint, the legacy-inline backfill, the settlement release duty, and the
+  retention-guarded orphan sweep and claim retirement.
+- `migrations/0163_review_input_object_pointer.sql` — the pointer, its index and the publication-claim
+  table. Additive: the legacy inline column is retained for reads and the backfill's cutover.
+- `src/store/review-input-store.test.ts` and `tests/store/review-input-pointer-migration.test.ts` — the
+  store contracts and the migration shape (including the ordered claim-retirement page plan).
 - `src/pipeline/route-reconcile.ts` — the pass that delivers what an interrupted host left owed:
-  successors, unconfirmed handoffs and orphaned comment claims.
+  successors, unconfirmed handoffs and orphaned comment claims, and the one that maintains the stored
+  review inputs.
 - `src/workflow/review.ts` — the five durable phases, the settlement step and the successor step.
 - `src/store/inflight-store.ts` — the guard row; an expired row whose paid state is unknown holds the
   PR and its capacity until a fact says the paid process stopped. A FAILED attempt is one exception:
@@ -635,6 +643,11 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
 A change to the cap's read or absent-row default, the cap's clock origin, the reserve ledger, the
 tier table, the per-tier floors, the saturation point or the refusal vocabulary updates this page,
 `docs/runtime-configuration.md` and `tests/pipeline/review-budget.test.ts` in the same change.
+
+A change to the review-input store's ownership, key format, publication order, release path or
+retention window updates this page, `docs/deploy.md` § R2 review-input bucket,
+`docs/runtime-configuration.md` (the orphan-retention setting) and
+`src/store/review-input-store.test.ts` in the same change.
 
 ## Known limits
 
@@ -678,16 +691,32 @@ tier table, the per-tier floors, the saturation point or the refusal vocabulary 
 
 A paid result can be durable while its Workflow instance is gone. `collect` needs the prepared attempt,
 which existed only in the step's recorded result, so the live path writes it down ONCE: the prepare
-step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_input_json` and arms
-`adoption_next_attempt_ms`, both BEFORE the paid step. Input ADMISSION is decided inside the prepare phase BEFORE any billing: the
+step stores the `{version, ref, prepared}` document in the private review-input R2 bucket under a FRESH
+key (`review-input/<attempt_id>/<uuid>`), records that key in
+`review_attempt_handoffs.workflow_input_key`, and arms `adoption_next_attempt_ms` — all BEFORE the paid
+step. Keys are never content addresses and are never reused, so an object the orphan sweep deletes can
+never be one a later publication depends on. A key is published only through a durable CLAIM
+(`review_input_claims`), inserted BEFORE the object exists: the orphan sweep excludes every claimed key as
+well as every key a row points at, so no delete can already be in flight when the pointer lands — however
+long that delay is. The pointer CAS is followed by a separate claim-release statement (the pointer is the
+stronger fence), a claim whose publication never finished ages out with the same retention window, and a
+claim whose pointer did land is skipped by the retirement lane while the row still names that key (it is
+dropped on a later pass, after the pointer is cleared). A pointer whose bytes are gone is repaired by
+MOVING it to a fresh claimed key — the old key is never rewritten. Timestamps alone are not a
+fence; the claim is. D1 stays the authority: the key makes an object readable, and only the row's admission decision
+(head, size, digest, configuration) makes it runnable. A row written while the input still lived inline
+in `workflow_input_json` keeps its exact bytes until the reconciler's backfill promotes it (object put,
+then a pointer compare-and-swap that clears the inline value); settlement deletes the object and clears
+both columns, independently of sandbox teardown. Input ADMISSION is decided inside the prepare phase BEFORE any billing: the
 exact snapshot is inspected against the workspace's `adoption_input_max_bytes`, read ONCE there and
 clamped to the platform ceiling (`WORKFLOW_INPUT_MAX_BYTES`); an absent, retired or unreadable choice
 answers the SAME ceiling rather than inventing a stricter bound. The ceiling is derived from the
-ARTIFACT transport, not from the Workflow step result. The runner input is one document, base64-encoded
-onto the sandbox exec stdin: its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = floor((MAX_EXEC_STDIN_BYTES -
-ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3` (1,523,712 bytes), reserved for two provider credential blobs at
-the existing per-provider bounds. The admission ceiling is
-`WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (1,302,528
+runner-input FILE transport, not from the Workflow step result and no longer from the credential stdin
+pipe. The runner input is one document streamed to a sandbox file by the Sandbox SDK
+`Files.writeFile`; its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = MAX_RUNNER_INPUT_FILE_BYTES` (8 MiB,
+the documented platform file cap), with no base64 expansion and no sharing with the credential stdin
+payload. The admission ceiling is
+`WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (8,167,424
 bytes). `PROVIDER_CONFIG_RESERVE_BYTES` (221,184) is a NOMINAL reserve for the COMMON declaration
 shape — `MAX_CUSTOM_PROVIDER_COUNT` providers, each a 2,048-byte base URL, up to
 `MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters, plus JSON
@@ -764,10 +793,13 @@ only the size refusal is terminal-by-classification — the others remain ordina
 - The lane builds its own deps (`createProcessDeps` + `hydrateAttemptHost`) and calls the SAME journal
   resolution, `collectAttempt` and `publishAttempt` the live settlement uses. It never prepares,
   reviews or resolves a runner config, so it cannot pay again.
-- A fault before any journal re-arms the due time and keeps the result adoptable; a TYPED
-  collect/publish failure goes through the existing failure settlement. At/after the attempt's frozen
-  deadline the existing failure classification and `cleanupAttempt` own it — the clock is never
-  extended.
+- A transient store read REJECTION before any journal re-arms the due time and keeps the result
+  adoptable; a TYPED collect/publish failure goes through the existing failure settlement. A DEFINITE
+  unusable artifact never becomes usable by waiting: a pointer the store answers `pointer-unreadable`
+  or `object-missing`, or a body no admission verifies, re-arms inside the window and at/after the
+  attempt's frozen deadline lands the guarded adoption-expiry failure (identity from the handoff and
+  the admission, never from bytes nobody can verify), after which the settled-cleanup lane tears it
+  down. The clock is never extended.
 - The artifact is verified against its admission (head, UTF-8 size, digest) BEFORE both adoption
   branches: a same-attempt, same-head replacement with different bytes is never collected or
   published. A mismatch inside the window re-arms; at/after the deadline it settles the SAME terminal
@@ -785,6 +817,67 @@ it.
 Compatibility: historical rows have both columns NULL and keep the old behavior. They cannot
 reconstruct the prepared attempt — the Workflow checkpoint is not durable state — so the scheduled
 host never guesses one; only the live instance can still adopt them.
+
+### Object ownership, retention, privacy and rollback
+
+**Ownership.** The bucket is private and the Worker binding is its only reachable surface — no custom
+domain, no `r2.dev` endpoint, no public access. `src/store/review-input-store.ts` is the only code that
+reads, writes or deletes an object, and a handoff row's `workflow_input_key` is the only name an object
+has. A key is FRESH at every publication (`review-input/<attempt_id>/<uuid>`) — never a content
+address, never rewritten, so a sweep can never have selected one a later pointer depends on. An object
+alone proves neither admission nor payment: D1's admission decision and usage rows stay the authority.
+Settlement and cleanup ATTEMPT the release before any teardown work: the pointed object is deleted,
+then both columns are cleared. A delete fault is never recorded as discharged — the object and its
+pointer stay durable, teardown proceeds independently, and the cursor-paged release duty retries that
+final row after its keyset cursor wraps, so private bytes are retained until R2 accepts the delete and
+no teardown path can lose or leak them.
+
+**Retention.** `platform.reconcile.artifacts.orphan_retention_ms` (24 h default, 1 h–30 d) is ONE
+window for three duties: a publication claim must age that far before the claim-retirement lane may drop
+it; an object no row points at and no claim fences is deleted only once it is that old; and a key at
+least that old is never published into (the store abandons it and mints another). A reconciled pass runs
+four bounded lanes. Release, claim retirement and the orphan sweep each keep a persisted cursor. Release
+and the orphan sweep survive a PER-CANDIDATE fault: a row's own delete fault (release), or a failed head
+or rejected delete (the sweep skips that key and falls back to per-key deletes after a rejected batch),
+is counted while the cursor still advances, so one bad key cannot starve the rows behind it and the
+failures return after the cursor wraps. Only a page-level fault — a lane's own listing or page query,
+before any candidate is processed — ends that pass with the cursor unchanged, so later pages wait until a
+pass succeeds; claim retirement also does not catch a per-claim D1 delete error, so that fault stalls the
+same way. The backfill has NO cursor: it selects the OLDEST batch (`created_ms, delivery_key`) on every
+pass and a fault aborts that pass, so a persistent fault on an early legacy row can keep later rows
+un-promoted — they stay readable inline until it clears. An unreadable or DEGRADED policy read runs no
+retention-dependent work at all — backfill, claim retirement and the orphan sweep each wait for a
+trustworthy window instead of applying the default, which can be shorter than the configured one — while
+the row-finality-driven release still runs.
+
+**Privacy.** The bytes never enter a Workflow step result, a log line, an error, a diagnostic or an exec
+argument: the step result carries only the reference (attempt, head, bytes, digest), and transport is
+one streaming `Files.writeFile` into the attempt's own private container, whose fresh per-execution path
+the container teardown removes. Credentials keep their separate stdin channel and are never part of the
+input document.
+
+**Crash windows.** Publication is claim → object → pointer CAS → claim release → admission record, all
+before the paid step; the CAS itself refuses a key whose claim was retired while the writer was paused.
+A death after the claim leaves a key no sweep may take until the window passes; a death after the object
+leaves unpointed bytes under a live claim, reachable as an orphan only after that claim retires; a death
+after the pointer but BEFORE the claim release leaves both durable — the pointer is the stronger fence,
+the orphan sweep still excludes the claimed key, and the retirement lane skips (never deletes) a claim
+any row points at, so it is harmless and goes on a later pass once the pointer is cleared; a death after
+the pointer but before the admission record is the documented stored-artifact window the next prepare
+pass adopts and records; a pointer whose object is gone is repaired by MOVING it to a fresh claimed key,
+never by rewriting the old one, while the attempt is still inside its window — at/after its frozen
+deadline the definite fault expires through the adoption-expiry batch (see the adoption bullets above).
+The launch fence and the attempt's own usage row stay the paid step's authority, so no window pays twice.
+
+**Rollback.** The migration is additive: `workflow_input_json` is retained, still readable, and the
+reconciler's backfill is the cutover; no release may drop it until a guarded migration refuses while any
+non-null legacy value remains. A pre-R2 version is NOT a lossless rollback target once R2-only attempts
+exist: it reads only the inline column, so a promoted attempt (inline value cleared, pointer set) is
+snapshot-less to its adoption selectors. While the attempt's deadline is open the result merely stalls,
+the object staying private and unswept; once the deadline passes the pre-R2 unpublished lane records a
+terminal failure for work it cannot see, and the pointer and object cannot undo that row. Roll back only
+to an R2-aware version or forward-fix; a pre-R2 rollback requires a verified drain in which no
+pointer-backed attempt still owes publication or settlement.
 
 ### Exclusive adoption ownership and terminal rules
 

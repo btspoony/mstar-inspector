@@ -2,7 +2,7 @@ import type { D1Database, D1PreparedStatement, D1Result, KVNamespace, Queue } fr
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { createProcessDeps } from "./consumer";
-import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
+import { getLostReplySettleMs, getReconcileSettings } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
 import {
@@ -22,6 +22,15 @@ import {
 import { readAttemptEventClock } from "./sandbox-observer";
 import type { ConsumerLogFields, DiagnosticQueue, WorkflowInputSnapshot } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
+import {
+  backfillReviewInputs,
+  readInputSweepCursor,
+  releaseStaleInputClaims,
+  readWorkflowInput,
+  reapReviewInputOrphans,
+  releaseFinalInputs,
+  writeInputSweepCursor,
+} from "../store/review-input-store";
 
 import {
   beginAttemptSettlementStatement,
@@ -62,6 +71,7 @@ import {
   settleForeignPublicationLoser,
   claimAdoption,
   advanceAdoption,
+  landAdoptionExpiryFailure,
   readInputAdmission,
   listUnpublishedLaunchSettlements,
   markSuccessorDelivered,
@@ -84,6 +94,8 @@ import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
 export const HANDOFF_RECOVERY_AFTER_MS = 5 * 60_000;
 /** Rows per pass per family — the reconciler's own bound. */
 export const ROUTE_RECOVERY_LIMIT = 25;
+/** Objects per pass in the input-orphan sweep: one full R2 list page. */
+const REVIEW_INPUT_REAP_LIMIT = 1_000;
 
 /**
  * The observation the attempt holds RIGHT NOW — never the selector's copy: the
@@ -780,6 +792,42 @@ async function readPublicationPhase(env: ReviewRouteEnv, publicationId: string):
 const ADOPTION_RETRY_MS = HANDOFF_RECOVERY_AFTER_MS;
 
 /**
+ * The adoption lane's expiry for an artifact that no read can produce: a pointer
+ * or object the store cannot answer, or a body that contradicts the recorded
+ * digest. Only the attempt's FROZEN clock makes it terminal — a transient read
+ * rejection never reaches here. The write is the ONE guarded adoption-expiry
+ * batch, which re-proves the adoption shape and this host's claim token at write
+ * time, and its failure identity comes from D1 (the handoff and the admission),
+ * never from bytes nobody can verify. Teardown then belongs to the
+ * settled-cleanup lane, which reads its identity from the same rows.
+ */
+async function settleUnusableAdoption(
+  env: ReviewRouteEnv,
+  handoff: AttemptHandoff,
+  claimToken: number,
+  nowMs: number,
+  fault: string,
+): Promise<void> {
+  const landed = await landAdoptionExpiryFailure(env.DB, {
+    attemptId: handoff.attemptId,
+    failure: await settlementFailureInput(
+      env,
+      handoff,
+      `the adoption input is unusable after the attempt's deadline (${fault})`,
+      { code: "review.publish.deadline_spent" },
+    ),
+    expectedNextAttemptMs: claimToken,
+    nowMs,
+  });
+  emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+    lane: "adoption",
+    landed: landed.inserted ? ["failure-row"] : [],
+    reason: landed.inserted ? "artifact-unusable-expired" : "artifact-unusable-lost",
+    fault,
+  });
+}
+
+/**
  * The persisted-adoption family: a durable paid result whose Workflow instance
  * is gone is COLLECTED and PUBLISHED here, from the immutable snapshot its live
  * path wrote before the paid step. It never prepares, reviews or resolves a
@@ -802,8 +850,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
   }
   for (const handoff of candidates) {
     const dueMs = handoff.adoptionNextAttemptMs;
-    const snapshotJson = handoff.adoption?.json ?? null;
-    if (dueMs === null || snapshotJson === null) continue;
+    if (dueMs === null || handoff.adoption === null) continue;
     // The claim's own due instant IS this host's identity for the whole pass:
     // staging, re-arming and the terminal write all carry it.
     const claimToken = nowMs + ADOPTION_RETRY_MS;
@@ -817,6 +864,44 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       });
       // A CAS loser does no adoption work: the winner owns this due instant.
       if (!claimed) continue;
+      // The row names the object; only the object holds the bytes. A pointer
+      // whose bytes cannot be produced is a fault, never an absence.
+      const stored = await readWorkflowInput(env.pipeline.REVIEW_INPUT_BUCKET, env.DB, handoff.attemptId);
+      if (stored.kind !== "ok") {
+        // A fault is DEFINITE: no later pass can produce different bytes. At or
+        // after the frozen deadline the attempt expires through the guarded
+        // batch; inside the window it stays adoptable. A rejected read never
+        // lands here — it throws into the outer catch, which re-arms this row.
+        if (stored.kind === "fault" && handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
+          await settleUnusableAdoption(env, handoff, claimToken, nowMs, stored.fault);
+          continue;
+        }
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "snapshot-invalid",
+          fault: stored.kind === "fault" ? stored.fault : "absent",
+        });
+        continue;
+      }
+      const admission = await readInputAdmission(env.DB, handoff.attemptId);
+      // A pointer's bytes are only input when they answer the recorded
+      // decision. A row whose admission is unusable has just the store's own
+      // digest, and a body that contradicts it is never decoded or published.
+      if (admission === null && !stored.verified) {
+        if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
+          await settleUnusableAdoption(env, handoff, claimToken, nowMs, "digest-mismatch");
+          continue;
+        }
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "snapshot-invalid",
+          fault: "digest-mismatch",
+        });
+        continue;
+      }
+      const snapshotJson = stored.json;
       const snapshot = decodeWorkflowInput(snapshotJson, {
         attemptId: handoff.attemptId,
         payload: handoff.payload,
@@ -887,7 +972,6 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       // rejected journal parks operator-owned, an expired attempt settles its
       // failure on the admission's head, and only an attempt inside its window
       // re-arms.
-      const admission = await readInputAdmission(env.DB, handoff.attemptId);
       // A handoff written before the admission contract records no decision, so
       // there is nothing to verify: it keeps the pre-change adoption path. A
       // RECORDED admission must match the stored bytes exactly.
@@ -1173,19 +1257,25 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
       if (finalizeRecheck !== null) await finalizeRecheck();
       // A snapshot-less row still has an authoritative teardown identity; a row
       // whose stored snapshot does not decode is never guessed.
-      let ref: CleanupRef | null;
+      let ref: CleanupRef | null = null;
       if (handoff.adoption === null) {
         ref = cleanupIdentityOf(handoff);
       } else {
-        const decoded = decodeWorkflowInput(handoff.adoption.json, {
-          attemptId: handoff.attemptId,
-          payload: handoff.payload,
-          deadlineMs: handoff.deadlineMs,
-          reviewedHeadSha: handoff.reviewedHeadSha,
-        });
+        const stored = await readWorkflowInput(env.pipeline.REVIEW_INPUT_BUCKET, env.DB, handoff.attemptId);
+        const decoded = stored.kind === "ok" && stored.verified
+          ? decodeWorkflowInput(stored.json, {
+              attemptId: handoff.attemptId,
+              payload: handoff.payload,
+              deadlineMs: handoff.deadlineMs,
+              reviewedHeadSha: handoff.reviewedHeadSha,
+            })
+          : null;
+        // Released between the selection and this read: the payload's own
+        // identity still tears the attempt down. Bytes that exist but do not
+        // decode are never guessed.
         ref =
           decoded === null
-            ? null
+            ? (stored.kind === "absent" ? cleanupIdentityOf(handoff) : null)
             : {
                 ...decoded.ref,
                 attemptId: handoff.attemptId,
@@ -1226,6 +1316,84 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
   }
 }
 
+/**
+ * Keep the input byte store honest, in three bounded steps.
+ *
+ * 1. RELEASE: every FINAL row (settled, or dead-lettered) that still names input
+ *    is released here until it succeeds. This is the durable duty, not a lane's
+ *    side effect: a failed R2 delete, a corrupt body the cleanup lane refused to
+ *    decode, and a dead letter are all retried on the next pass. Keyset paging
+ *    from a persisted cursor keeps a stuck batch of 25 from starving the rows
+ *    behind it.
+ * 2. BACKFILL: a row written before the object store existed still holds its
+ *    exact bytes inline. Promoting it (object put, then a pointer CAS that
+ *    clears the inline value) is the cutover that lets a later release drop the
+ *    column; until then, reads fall back to those bytes. A row whose settlement
+ *    is already final has its inline bytes reclaimed instead.
+ * 3. REAP: an object no row points at AND no publication claims is an orphan — a
+ *    writer that died before recording its pointer, a conflict's losing bytes, or
+ *    a promotion that lost its CAS to a settlement — and is deleted once it is
+ *    past the platform's retention window. A claim outlives a failed publication
+ *    for exactly that window, so an object a writer may still point at is never
+ *    selected. One list page per pass, resuming where the last pass stopped, so a
+ *    page full of retained objects cannot hide the pages behind it.
+ */
+async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): Promise<void> {
+  const bucket = env.pipeline?.REVIEW_INPUT_BUCKET;
+  if (bucket === undefined) return;
+  try {
+    const pass = await releaseFinalInputs(bucket, env.DB, {
+      limit: ROUTE_RECOVERY_LIMIT,
+      after: await readInputSweepCursor(env.DB, "release"),
+    });
+    await writeInputSweepCursor(env.DB, "release", pass.next);
+  } catch {
+    // The rows stay due; the next pass retries them, cursor unchanged.
+  }
+  let retentionMs: number;
+  let degraded: boolean;
+  try {
+    const read = await getReconcileSettings(env.DB as never);
+    retentionMs = read.values.artifactsOrphanRetentionMs;
+    degraded = read.issue !== null;
+  } catch {
+    // No policy read, no sweep or promotion this pass: neither may invent one.
+    return;
+  }
+  // A degraded read (a failed query, or a row off the shared vocabulary) answers
+  // the DEFAULT window, which is shorter than a configured one: it must never
+  // authorize an early deletion. Every policy-dependent lane waits for the next
+  // trustworthy read; the release above is row-finality-driven and stays.
+  if (degraded) return;
+  try {
+    await backfillReviewInputs(bucket, env.DB, { limit: REVIEW_INPUT_REAP_LIMIT, retentionMs });
+  } catch {
+    // A fault leaves every legacy row readable from its own bytes.
+  }
+  try {
+    // A claim whose publication never finalized ages out with the same window;
+    // only then can its object be swept.
+    const pass = await releaseStaleInputClaims(env.DB, {
+      createdBeforeMs: nowMs - retentionMs,
+      limit: ROUTE_RECOVERY_LIMIT,
+      after: await readInputSweepCursor(env.DB, "claim-retirement"),
+    });
+    await writeInputSweepCursor(env.DB, "claim-retirement", pass.next);
+  } catch {
+    // A fault leaves the claims (and their objects) fenced for the next pass.
+  }
+  try {
+    const pass = await reapReviewInputOrphans(bucket, env.DB, {
+      uploadedBeforeMs: nowMs - retentionMs,
+      limit: REVIEW_INPUT_REAP_LIMIT,
+      after: await readInputSweepCursor(env.DB, "orphan"),
+    });
+    await writeInputSweepCursor(env.DB, "orphan", pass.next);
+  } catch {
+    // A fault leaves the object and the cursor for the next pass.
+  }
+}
+
 export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now()): Promise<void> {
   env.eventQueue = createDiagnosticQueue();
   const queue = env.REVIEW_QUEUE;
@@ -1249,6 +1417,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
   }
   await settleAppliedForeignLosers(env, nowMs);
   await cleanupSettledAttempts(env, nowMs);
+  await maintainStoredReviewInputs(env, nowMs);
   await adoptPersistedSettlements(env, nowMs);
   for (const handoff of await listIncompleteSettlements(env.DB, {
     settlingBeforeMs: nowMs - HANDOFF_RECOVERY_AFTER_MS,
@@ -1304,13 +1473,15 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
           );
           if (env.checks !== undefined) deps.checks = env.checks;
           const headSha = await settledHeadSha(env, completedHandoff);
-          const snapshot = completedHandoff.adoption.json;
-          const decoded = decodeWorkflowInput(snapshot, {
-            attemptId: completedHandoff.attemptId,
-            payload: completedHandoff.payload,
-            deadlineMs: completedHandoff.deadlineMs,
-            reviewedHeadSha: completedHandoff.reviewedHeadSha,
-          });
+          const stored = await readWorkflowInput(env.pipeline.REVIEW_INPUT_BUCKET, env.DB, completedHandoff.attemptId);
+          const decoded = stored.kind === "ok" && stored.verified
+            ? decodeWorkflowInput(stored.json, {
+                attemptId: completedHandoff.attemptId,
+                payload: completedHandoff.payload,
+                deadlineMs: completedHandoff.deadlineMs,
+                reviewedHeadSha: completedHandoff.reviewedHeadSha,
+              })
+            : null;
           if (decoded !== null) {
             await cleanupAttempt(deps, {
               ...decoded.ref,

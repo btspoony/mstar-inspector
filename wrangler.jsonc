@@ -84,6 +84,17 @@
       "database_id": "7a737173-e202-430f-8b47-e087d5e885c4"
     }
   ],
+  // The FULL prepared review input (a multi-megabyte JSON document). D1 keeps
+  // the admission decision and a deterministic pointer; the bucket keeps the
+  // bytes. PRIVATE by configuration: no public bucket and no custom domain —
+  // the only readers are this Worker's own bindings, so an object proves
+  // nothing without its D1 pointer.
+  "r2_buckets": [
+    {
+      "binding": "REVIEW_INPUT_BUCKET",
+      "bucket_name": "mstar-inspector-review-input"
+    }
+  ],
   // 2026-11: the review execution route. One Cloudflare Workflow instance per
   // admitted review attempt; the queue handler creates it with the attempt UUID
   // as the instance id, so a redelivery of the same admitted attempt addresses
@@ -275,6 +286,14 @@
           "binding": "DB",
           "database_name": "mstar-inspector-prod-db",
           "database_id": "7c06fce1-6126-49e9-aeac-e92d527ff1c4"
+        }
+      ],
+      // Same binding under prod-only resources (see the binding-duplication
+      // note above): named environments inherit no `r2_buckets` key.
+      "r2_buckets": [
+        {
+          "binding": "REVIEW_INPUT_BUCKET",
+          "bucket_name": "mstar-inspector-production-review-input"
         }
       ],
       // Named environments do NOT inherit `workflows` (wrangler schema), so the
