@@ -720,8 +720,11 @@ debit. The caller then re-reads the durable facts and proceeds only when the dur
 own and the durable binding is still the configuration it billed; nothing executes on a decision that
 moved. The fresh prepare charges with ITS measured configuration digest (never a fresh competitor
 read); a bare pipeline call that owns no handoff row keeps the exempt path. An admission written
-before the binding existed is UNBOUND, not "matching": it is rebound to the measured configuration
-before it may bill, and an unbound decision never counts as the post-charge match. Because the RP-only
+before the binding existed is UNBOUND, not "matching": while it is UNCHARGED the transport fit is
+checked FIRST (an oversized configuration is the ordinary pre-charge refusal), then it is rebound to
+the measured configuration before it may bill. Once CHARGED, an unbound admission is frozen: there is
+no digest to prove what was billed, so it deterministically refuses — it is never rebound after
+payment, and a real matching digest is required for the already-charged review path. Because the RP-only
 metering catch absorbs a lost-decision charge fault and still returns `prepared`, the review-step
 guard — not the prepare — is what prevents an uncharged execution. The refusal's recorded head is the
 RESOLVED admitted head, never a nullable event head. The artifact-only window likewise refuses an

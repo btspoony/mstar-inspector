@@ -5292,7 +5292,16 @@ export async function reviewAttempt(
     // prepare replay with the ORIGINAL configuration is just as uncharged as one
     // with a changed configuration.
     if (await attemptChargeRecorded(deps, attemptId)) {
-      if (binding !== "ok") throw new WorkflowInputConfigChangedError(admittedDecision.headSha);
+      // After payment the decision is frozen: an admission without a REAL digest
+      // never proves which configuration was billed, and nothing may rebind it.
+      const boundDigest = admittedDecision.providerConfigDigest;
+      const proofsMatch =
+        boundDigest !== undefined &&
+        boundDigest === providerConfig.digest &&
+        admittedDecision.providerConfigBytes === providerConfig.bytes;
+      if (binding !== "ok" || !proofsMatch) {
+        throw new WorkflowInputConfigChangedError(admittedDecision.headSha);
+      }
     } else {
       await resolveUnchargedDecision(
         deps,
@@ -8040,8 +8049,23 @@ async function readStoredAdmission(
     // not take a paid step.
     if (providerConfig !== null && admission.providerConfigDigest === undefined) {
       // A legacy/unbound admission is not proof of the configuration it will be
-      // charged under: bind the ACTUAL measured configuration first, so the
-      // charge (and every later replay) carries a real digest.
+      // charged under. The TRANSPORT fit is checked first: a configuration that
+      // cannot fit is the same pre-charge refusal as a bound one, never a charge
+      // followed by a review-step refusal.
+      if (!documentFitsTransport(bytes, providerConfig.bytes)) {
+        if (await attemptChargeRecorded(deps, ref.attemptId)) {
+          // A charge raced this read: the post-charge classification is honest.
+          return { kind: "config-changed", headSha: decoded.prepared.headSha };
+        }
+        return {
+          kind: "overflow",
+          bytes: bytes + providerConfig.bytes,
+          limit: WORKFLOW_INPUT_MAX_BYTES,
+          sections: ["provider_config"],
+        };
+      }
+      // Bind the ACTUAL measured configuration first, so the charge (and every
+      // later replay) carries a real digest.
       const rebound = await rebindInputAdmission(db, {
         attemptId: ref.attemptId,
         priorProviderConfigDigest: null,
