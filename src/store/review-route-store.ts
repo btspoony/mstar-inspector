@@ -618,7 +618,9 @@ export function inputAdmissionStatement(
  * Rebind an UNCHARGED admission to the configuration the next charge will use.
  * Guarded inside the write: a usage row for this attempt's execution token (or a
  * settled attempt) means the decision already priced other settings, so the
- * rebind loses and the caller must re-read.
+ * rebind loses and the caller must re-read. A CLAIMED paid step is equally
+ * final: once the launch is `launched` (or beyond), no later callback may move
+ * the decision under the runner that already started.
  */
 export async function rebindInputAdmission(
   db: D1Like,
@@ -638,7 +640,9 @@ export async function rebindInputAdmission(
         WHERE attempt_id = ?
           AND json_extract(payload_json, '$.${KNOWN_ADMISSION_KEY}.providerConfigDigest') IS ?
           AND settled_ms IS NULL
-          AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)`,
+          AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)
+          AND NOT EXISTS (SELECT 1 FROM review_launches l
+                           WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed'))`,
     )
     .bind(
       JSON.stringify(input.admission),
@@ -646,6 +650,7 @@ export async function rebindInputAdmission(
       input.attemptId,
       input.priorProviderConfigDigest,
       `usage-attempt:${input.attemptId}`,
+      input.attemptId,
     )
     .run();
   return written.meta.changes === 1;

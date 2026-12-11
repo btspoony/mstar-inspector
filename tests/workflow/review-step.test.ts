@@ -22,7 +22,12 @@ import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
 import { RUNNER_PATH } from "../../src/pipeline/gitops";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
-import { readInputRefusal } from "../../src/store/review-route-store";
+import {
+  readInputAdmission,
+  readInputRefusal,
+  rebindInputAdmission,
+} from "../../src/store/review-route-store";
+import { chargeUsage } from "../../src/store/usage-store";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import {
   deliveryKeyOf,
@@ -1575,6 +1580,148 @@ describe("the artifact-reference handoff", () => {
     expect(
       db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(ATTEMPT_ID),
     ).toEqual({ n: 0 });
+  });
+
+  /** Run a competing write AFTER the real launch claim succeeded. */
+  function afterLaunchClaim(
+    deps: { env: { DB: unknown } },
+    apply: () => Promise<void> | void,
+  ): void {
+    let fired = false;
+    const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+    deps.env = {
+      ...deps.env,
+      DB: {
+        prepare: (sql: string) => {
+          const statement = real.prepare(sql) as {
+            bind: (...values: unknown[]) => {
+              run: () => Promise<unknown>;
+              first: () => Promise<unknown>;
+              all: () => Promise<unknown>;
+            };
+          };
+          if (sql.includes("SET state = 'launched'")) {
+            return {
+              bind: (...values: unknown[]) => {
+                const bound = statement.bind(...values);
+                return {
+                  run: async () => {
+                    const result = await bound.run();
+                    if (!fired) {
+                      fired = true;
+                      await apply();
+                    }
+                    return result;
+                  },
+                  first: () => bound.first(),
+                  all: () => bound.all(),
+                };
+              },
+            };
+          }
+          return statement;
+        },
+        batch: (statements: unknown[]) => real.batch(statements),
+      },
+    };
+  }
+
+  test("a competing rebind AFTER the claim cannot move the launched decision", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+    const admission = await readInputAdmission(db as never, ATTEMPT_ID);
+    const outcome: { rebound?: boolean; chargedAfterClaim?: boolean } = {};
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      afterLaunchClaim(deps as never, async () => {
+        outcome.rebound = await rebindInputAdmission(db as never, {
+          attemptId: ATTEMPT_ID,
+          priorProviderConfigDigest: admission?.providerConfigDigest ?? null,
+          admission: { ...admission!, providerConfigBytes: 1, providerConfigDigest: "b".repeat(64) },
+          nowMs: Date.now(),
+        });
+        // A charge attempt under the ALREADY LAUNCHED decision must refuse too.
+        try {
+          await chargeUsage(db as never, {
+            reviewId: "review-post-claim",
+            executionToken: `usage-attempt:${ATTEMPT_ID}`,
+            workspaceId: "default",
+            occurredAt: new Date().toISOString(),
+            month: new Date().toISOString().slice(0, 7),
+            level: "default",
+            multiplier: 1,
+            source: "byok",
+            botId: TEST_APP_ID,
+            decision: {
+              attemptId: ATTEMPT_ID,
+              providerConfigDigest: admission?.providerConfigDigest ?? "",
+            },
+          });
+          outcome.chargedAfterClaim = true;
+        } catch {
+          // The decision guard aborts the whole charge batch.
+          outcome.chargedAfterClaim = false;
+        }
+      });
+    });
+
+    // Both stale writes were refused; the elected A ran once, uncharged, on A.
+    expect(outcome).toEqual({ rebound: false, chargedAfterClaim: false });
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest ?? null).toBe(admission?.providerConfigDigest ?? null);
+    expect(
+      db.raw.prepare("SELECT id FROM review_failures WHERE id = ?").all(ATTEMPT_ID),
+    ).toHaveLength(0);
+  });
+
+  test("a competing rebind+charge AFTER the claim cannot move the launched decision", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+    const admission = await readInputAdmission(db as never, ATTEMPT_ID);
+    const outcome: { rebound?: boolean; charged?: boolean } = {};
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      afterLaunchClaim(deps as never, async () => {
+        const competitor = { ...admission!, providerConfigBytes: 1, providerConfigDigest: "b".repeat(64) };
+        outcome.rebound = await rebindInputAdmission(db as never, {
+          attemptId: ATTEMPT_ID,
+          priorProviderConfigDigest: admission?.providerConfigDigest ?? null,
+          admission: competitor,
+          nowMs: Date.now(),
+        });
+        try {
+          await chargeUsage(db as never, {
+            reviewId: "review-post-claim-competitor",
+            executionToken: `usage-attempt:${ATTEMPT_ID}`,
+            workspaceId: "default",
+            occurredAt: new Date().toISOString(),
+            month: new Date().toISOString().slice(0, 7),
+            level: "default",
+            multiplier: 1,
+            source: "byok",
+            botId: TEST_APP_ID,
+            decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "b".repeat(64) },
+          });
+          outcome.charged = true;
+        } catch {
+          outcome.charged = false;
+        }
+      });
+    });
+
+    expect(outcome).toEqual({ rebound: false, charged: false });
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest ?? null).toBe(admission?.providerConfigDigest ?? null);
   });
 
   test("an elected continuation loses the launch when a competing rebind lands first", async () => {
