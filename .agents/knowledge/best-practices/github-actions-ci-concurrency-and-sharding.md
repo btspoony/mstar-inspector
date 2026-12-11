@@ -112,6 +112,8 @@ test:
   name: test
   needs: [checks, test-shards]
   if: always()
+  runs-on: ubuntu-latest
+  timeout-minutes: 5
   steps:
     - env:
         CHECKS_RESULT: ${{ needs.checks.result }}
