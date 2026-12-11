@@ -472,8 +472,26 @@ for (const { file, migrations, refIdentity, refNeedles, redNeedles, serving, dis
   });
 }
 
+type Job = {
+  name?: string;
+  if?: string;
+  needs?: string | string[];
+  "timeout-minutes"?: number;
+  strategy?: { "fail-fast"?: boolean; matrix?: { shard?: number[] } };
+  steps: Step[];
+};
+
+const CI = parseWorkflow("ci.yml");
+const CI_JOBS = CI.jobs as Record<string, Job>;
+// The gate moved out of the job that reports `test`, so locate it by content
+// rather than by job id.
+const CI_GATE_JOB = Object.keys(CI_JOBS).find((name) =>
+  CI_JOBS[name]!.steps.some((s) => s.name === "Image rebuild gate"),
+)!;
+const CI_SHARD_JOB = Object.keys(CI_JOBS).find((name) => CI_JOBS[name]!.strategy?.matrix?.shard !== undefined)!;
+
 describe("ci.yml image rebuild gate", () => {
-  const steps = parseWorkflow("ci.yml").jobs.test.steps as Step[];
+  const steps = CI_JOBS[CI_GATE_JOB]!.steps;
   const index = steps.findIndex((s) => s.name === "Image rebuild gate");
 
   test("the gate exists, runs after Setup Bun and before install", () => {
@@ -509,6 +527,136 @@ describe("ci.yml image rebuild gate", () => {
     });
     expect(firstPush.code, `ci.yml: the all-zeros base must not fail\n${firstPush.out}`).toBe(0);
     expect(firstPush.out, "ci.yml: the first-push skip must say why").toContain("no previous commit");
+  });
+});
+
+describe("ci.yml test sharding", () => {
+  const shardJob = CI_JOBS[CI_SHARD_JOB]!;
+  const suiteSteps = shardJob.steps.filter((s) => /\bbun test\b/.test(s.run ?? ""));
+
+  test("eight shards split discovery, and each one runs the suite in isolation", () => {
+    expect(shardJob.strategy?.matrix?.shard, "ci.yml: the test job has no shard matrix").toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8,
+    ]);
+    expect(suiteSteps.length, "ci.yml: each shard must run the suite exactly once").toBe(1);
+    const run = suiteSteps[0]!.run!;
+    expect(run).toContain("bun test --shard=${{ matrix.shard }}/8");
+    expect(run, "ci.yml: shards must stay isolated").toContain("--isolate");
+    expect(run, "ci.yml: shards must not pool files into one global").not.toContain("--no-isolate");
+    expect(run, "ci.yml: shards must charge recorded durations").toContain("--timings=.bun-test-timings.json");
+  });
+
+  test("a failed shard is never masked and never cancels the others", () => {
+    expect(shardJob.strategy?.["fail-fast"], "ci.yml: a failed shard must not cancel the rest").toBe(false);
+    expect(shardJob["timeout-minutes"], "ci.yml: the shard job needs a bounded timeout").toBeGreaterThan(0);
+    expect(shardJob["timeout-minutes"]).toBeLessThan(60);
+    for (const [name, job] of Object.entries(CI_JOBS)) {
+      for (const step of job.steps) {
+        expect(step["continue-on-error"] ?? false, `ci.yml: ${name}/${step.name} masks its failure`).toBe(false);
+      }
+    }
+  });
+
+  test("the shards wait for the job that holds the image gate", () => {
+    expect([shardJob.needs].flat(), "ci.yml: shards must not start before the gate job").toContain(CI_GATE_JOB);
+  });
+
+  test("the timing table holds a positive duration per recorded file", () => {
+    const timings = JSON.parse(readFileSync(join(REPO_ROOT, ".bun-test-timings.json"), "utf8")) as {
+      version?: number;
+      files?: Record<string, number>;
+    };
+    expect(timings.version, "ci.yml: unknown timings format").toBe(1);
+    const entries = Object.entries(timings.files ?? {});
+    expect(entries.length, "ci.yml: the timing table is empty").toBeGreaterThan(0);
+    for (const [file, ms] of entries) {
+      expect(Number.isInteger(ms) && ms > 0, `.bun-test-timings.json: ${file} has no positive duration`).toBe(true);
+    }
+  });
+});
+
+// GitHub keeps one running and one pending run per concurrency group, and a
+// newer pending run replaces the older one, so only evaluating the group
+// expression shows whether two runs share a slot.
+function renderExpression(template: string, context: Record<string, string>): string {
+  return template.replace(/\$\{\{(.+?)\}\}/g, (_, expression: string) =>
+    String(new Function("github", `return (${expression});`)(context)),
+  );
+}
+
+describe("ci.yml check context", () => {
+  const aggregate = CI_JOBS.test!;
+
+  test("the stable `test` context aggregates the gate and every shard", () => {
+    expect(aggregate?.name, "ci.yml: the reporting job must be named test").toBe("test");
+    expect([aggregate!.needs].flat(), "ci.yml: `test` must depend on the gate and the shards").toEqual(
+      expect.arrayContaining([CI_GATE_JOB, CI_SHARD_JOB]),
+    );
+    expect(aggregate!.if, "ci.yml: a skipped `test` job would read as success").toBe("always()");
+  });
+
+  test("the aggregate fails whenever an upstream job did not succeed", () => {
+    const step = aggregate!.steps.find((s) => s.name === "Assert the gate and every shard succeeded")!;
+    expect(step, "ci.yml: the aggregate has no result assertion").toBeDefined();
+    // Drive the step from its own bindings: injecting the values directly would
+    // pass even if SHARDS_RESULT were wired to the gate's result.
+    const bindings = Object.entries(step.env ?? {}).map(([key, expression]) => {
+      const match = /^\$\{\{\s*needs\.([\w-]+)\.result\s*\}\}$/.exec(expression);
+      expect(match, `ci.yml: ${key} does not read a needs.<job>.result: ${expression}`).not.toBeNull();
+      return [key, match![1]!] as const;
+    });
+    expect(bindings.map(([, job]) => job).sort(), "ci.yml: the aggregate must read every upstream result").toEqual(
+      [CI_GATE_JOB, CI_SHARD_JOB].sort(),
+    );
+
+    const green = { [CI_GATE_JOB]: "success", [CI_SHARD_JOB]: "success" };
+    const cases = [
+      { [CI_GATE_JOB]: "failure", [CI_SHARD_JOB]: "success" },
+      ...["failure", "cancelled", "skipped"].map((result) => ({ [CI_GATE_JOB]: "success", [CI_SHARD_JOB]: result })),
+    ];
+    for (const results of [green, ...cases]) {
+      const downstream = runStep(
+        step,
+        Object.fromEntries(bindings.map(([key, job]) => [key, results[job]!])),
+      );
+      const failed = Object.values(results).find((result) => result !== "success");
+      expect(
+        downstream.code === 0,
+        `ci.yml: ${JSON.stringify(results)} must ${failed ? "fail" : "pass"} the test check\n${downstream.out}`,
+      ).toBe(failed === undefined);
+      if (failed) expect(downstream.out).toContain(failed);
+    }
+  });
+
+  test("concurrency cancels only superseded pull request runs", () => {
+    const concurrency = CI.concurrency as { group: string; "cancel-in-progress": string };
+    const main = "refs/heads/main";
+    const groupOf = (event: string, ref: string, runId: string) =>
+      renderExpression(concurrency.group, { workflow: "CI", event_name: event, ref, run_id: runId });
+
+    expect(groupOf("pull_request", "refs/pull/7/merge", "1"), "ci.yml: one PR's runs must share a group").toBe(
+      groupOf("pull_request", "refs/pull/7/merge", "2"),
+    );
+    expect(
+      groupOf("pull_request", "refs/pull/7/merge", "1"),
+      "ci.yml: two pull requests must not cancel each other",
+    ).not.toBe(groupOf("pull_request", "refs/pull/8/merge", "3"));
+    expect(
+      groupOf("push", main, "4"),
+      "ci.yml: a later push must not replace a pending push run",
+    ).not.toBe(groupOf("push", main, "5"));
+    for (const [event, expected] of [
+      ["pull_request", "true"],
+      ["push", "false"],
+    ] as const) {
+      const cancels = renderExpression(concurrency["cancel-in-progress"], {
+        workflow: "CI",
+        event_name: event,
+        ref: main,
+        run_id: "1",
+      });
+      expect(cancels, `ci.yml: a ${event} run must report cancellation ${expected}`).toBe(expected);
+    }
   });
 });
 
