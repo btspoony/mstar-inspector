@@ -829,6 +829,40 @@ describe("publication claims fence keys before their objects exist", () => {
   });
 });
 
+describe("claim retirement is not starved by published keys", () => {
+  test("an abandoned claim behind 1000 referenced old claims still retires", async () => {
+    const db = createMigratedTestD1();
+    const abandoned = `review-input/${ATTEMPT}/99999999-9999-4999-8999-999999999999`;
+    const claim = db.raw.prepare(
+      "INSERT INTO review_input_claims (object_key, attempt_id, created_ms) VALUES (?, ?, ?)",
+    );
+    const published = db.raw.prepare(
+      `INSERT INTO review_attempt_handoffs
+         (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, workflow_input_key)
+       VALUES (?, ?, '{}', 'owed', 1, 1, ?)`,
+    );
+    db.raw.transaction(() => {
+      for (let index = 0; index < 1_000; index += 1) {
+        const id = `attempt-${String(index).padStart(4, "0")}`;
+        const key = `review-input/${id}/00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+        // Older than the abandoned claim, so a naive page of the oldest 25 would
+        // never reach it.
+        claim.run(key, id, 1);
+        published.run(`delivery:${id}`, id, key);
+      }
+      claim.run(abandoned, "attempt-abandoned", 2);
+    })();
+
+    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 25 })).toBe(1);
+
+    // The abandoned claim is gone; every published key keeps its claim.
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims WHERE object_key = ?").get(abandoned),
+    ).toEqual({ n: 0 });
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims").get()).toEqual({ n: 1_000 });
+  });
+});
+
 describe("a retired claim cannot be published into", () => {
   test("a claim retired while the writer is paused before its CAS forces a fresh key", async () => {
     const db = createMigratedTestD1();

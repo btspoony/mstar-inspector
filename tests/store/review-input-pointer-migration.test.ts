@@ -75,6 +75,25 @@ describe("0163 review input object pointer", () => {
       )
       .all() as Array<{ detail: string }>;
     expect(claimPlan.map((step) => step.detail).join(" | ")).toContain("sqlite_autoindex_review_input_claims_1");
+    // Retirement walks created_ms in order and skips referenced keys inside the
+    // scan: an indexed range with NO temp B-tree sort.
+    const retirementPlan = db.raw
+      .query(
+        `EXPLAIN QUERY PLAN
+         SELECT c.object_key FROM review_input_claims c
+          WHERE c.created_ms <= 100
+            AND NOT EXISTS (
+              SELECT 1 FROM review_attempt_handoffs h WHERE h.workflow_input_key = c.object_key
+            )
+          ORDER BY c.created_ms
+          LIMIT 25`,
+      )
+      .all() as Array<{ detail: string }>;
+    const retirement = retirementPlan.map((step) => step.detail).join(" | ");
+    expect(retirement).toContain("idx_review_input_claims_created");
+    expect(retirement).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+    // And the exclusion itself is an index seek on the pointer column.
+    expect(retirement).toContain("idx_review_attempt_handoffs_input_key");
     // A completed sweep resets the cursor to the empty string; one row only.
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_input_sweep").get()).toEqual({ n: 0 });
   });

@@ -559,8 +559,13 @@ async function claimedKeys(db: D1Like, keys: readonly string[]): Promise<Set<str
 
 /**
  * Retire claims whose publication never finalized, once they are past the same
- * retention window the sweep uses. A claim whose key a row still points at is
- * never removed: the pointer is the stronger fence.
+ * retention window the sweep uses.
+ *
+ * A claim a row still points at is NEVER retired, and that exclusion lives in the
+ * SELECTOR: the scan walks `created_ms` in order through the claims index and
+ * skips referenced claims there, so a long run of published keys cannot fill the
+ * page and starve the abandoned claims behind them. The delete re-proves the same
+ * exclusion, so a pointer that appears mid-pass keeps its claim.
  */
 export async function releaseStaleInputClaims(
   db: D1Like,
@@ -568,26 +573,34 @@ export async function releaseStaleInputClaims(
 ): Promise<number> {
   const rows = await db
     .prepare(
-      `SELECT object_key FROM review_input_claims WHERE created_ms <= ? ORDER BY created_ms LIMIT ?`,
+      `SELECT c.object_key FROM review_input_claims c
+        WHERE c.created_ms <= ?
+          AND NOT EXISTS (
+            SELECT 1 FROM review_attempt_handoffs h WHERE h.workflow_input_key = c.object_key
+          )
+        ORDER BY c.created_ms
+        LIMIT ?`,
     )
     .bind(input.createdBeforeMs, input.limit)
     .all<{ object_key: string }>();
   if (rows.results.length === 0) return 0;
   const keys = rows.results.map((row) => row.object_key);
-  const referenced = await livePointers(db, keys);
-  const retired = keys.filter((key) => !referenced.has(key));
-  if (retired.length === 0) return 0;
-  for (let index = 0; index < retired.length; index += MAX_BINDS) {
-    const chunk = retired.slice(index, index + MAX_BINDS);
-    await db
+  let retired = 0;
+  for (let index = 0; index < keys.length; index += MAX_BINDS) {
+    const chunk = keys.slice(index, index + MAX_BINDS);
+    const deleted = await db
       .prepare(
-        `DELETE FROM review_input_claims
-          WHERE object_key IN (${chunk.map(() => "?").join(", ")})`,
+        `DELETE FROM review_input_claims AS c
+          WHERE c.object_key IN (${chunk.map(() => "?").join(", ")})
+            AND NOT EXISTS (
+              SELECT 1 FROM review_attempt_handoffs h WHERE h.workflow_input_key = c.object_key
+            )`,
       )
       .bind(...chunk)
       .run();
+    retired += deleted.meta.changes;
   }
-  return retired.length;
+  return retired;
 }
 
 /** Whether any row points at these keys, asked in bounded chunks. */

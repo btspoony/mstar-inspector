@@ -27,6 +27,10 @@ CREATE TABLE review_input_claims (
   created_ms INTEGER NOT NULL
 );
 
+-- Retirement walks claims oldest-first and skips the ones a pointer still
+-- references; this index makes that scan a range in order, with no sort.
+CREATE INDEX idx_review_input_claims_created ON review_input_claims (created_ms);
+
 -- The pointer lookups (`workflow_input_key IN (...)`, used by the orphan sweep's
 -- candidate and pre-delete re-checks) must be index seeks, so this partial index
 -- LEADS with the key. The release duty orders by attempt_id over final rows and
