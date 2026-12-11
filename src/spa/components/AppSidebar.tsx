@@ -1,5 +1,10 @@
+import type { MouseEvent } from "react";
 import { Bot, FolderGit2, LayoutGrid, Settings, ShieldCheck, Users } from "lucide-react";
 import {
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
   Sidebar,
   SidebarContent,
   SidebarFooter,
@@ -56,14 +61,23 @@ export function Logo() {
   );
 }
 
-export function AppSidebar({ model }: { model: SidebarModel }) {
+function closeOnNavigate(event: MouseEvent, onNavigate?: () => void): void {
+  if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+    onNavigate?.();
+  }
+}
+
+function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate?: () => void }) {
   return (
-    <Sidebar collapsible="none" className="h-full" role="navigation" aria-label={model.navLabel}>
+    <>
       <SidebarHeader className="border-b border-sidebar-border p-3">
         <a
           className="flex items-center gap-2 rounded-sm px-2 py-1 text-sidebar-foreground no-underline outline-none transition-[color,background-color] duration-(--duration-base) ease-(--ease-in-out) hover:bg-sidebar-accent/40 hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring"
           href={model.brandHref}
-          onClick={(event) => spaClick(model.brandHref, event)}
+          onClick={(event) => {
+            closeOnNavigate(event, onNavigate);
+            spaClick(model.brandHref, event);
+          }}
           onMouseEnter={() => prefetchDestination(model.brandHref)}
           onFocus={() => prefetchDestination(model.brandHref)}
         >
@@ -83,7 +97,10 @@ export function AppSidebar({ model }: { model: SidebarModel }) {
                       <a
                         href={item.href}
                         aria-current={item.current ? "page" : undefined}
-                        onClick={(event) => spaClick(item.href, event)}
+                        onClick={(event) => {
+                          closeOnNavigate(event, onNavigate);
+                          spaClick(item.href, event);
+                        }}
                         onMouseEnter={() => prefetchDestination(item.href)}
                         onFocus={() => prefetchDestination(item.href)}
                       >
@@ -103,7 +120,10 @@ export function AppSidebar({ model }: { model: SidebarModel }) {
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton asChild tooltip={model.operatorLink.label}>
-                <a href={model.operatorLink.href}>
+                <a
+                  href={model.operatorLink.href}
+                  onClick={(event) => closeOnNavigate(event, onNavigate)}
+                >
                   <ShieldCheck />
                   <span>{model.operatorLink.label}</span>
                 </a>
@@ -112,6 +132,49 @@ export function AppSidebar({ model }: { model: SidebarModel }) {
           </SidebarMenu>
         </SidebarFooter>
       ) : null}
+    </>
+  );
+}
+
+export function AppSidebar({ model }: { model: SidebarModel }) {
+  return (
+    <Sidebar
+      collapsible="none"
+      className="h-full max-md:hidden"
+      role="navigation"
+      aria-label={model.navLabel}
+    >
+      <SidebarNavBody model={model} />
     </Sidebar>
+  );
+}
+
+/**
+ * Narrow-screen (< md) navigation drawer content. Rendered inside the shell's
+ * Sheet root so the header's SheetTrigger owns open/close focus return.
+ */
+export function AppSidebarSheet({
+  model,
+  onNavigate,
+  onCloseAutoFocus,
+}: {
+  model: SidebarModel;
+  onNavigate: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
+}) {
+  return (
+    <SheetContent
+      side="left"
+      className="w-72 max-w-[85vw] gap-0 bg-sidebar p-0 text-sidebar-foreground md:hidden"
+      onCloseAutoFocus={onCloseAutoFocus}
+    >
+      <SheetHeader className="sr-only">
+        <SheetTitle>{model.brand}</SheetTitle>
+        <SheetDescription>{model.navLabel}</SheetDescription>
+      </SheetHeader>
+      <nav className="flex h-full min-h-0 flex-col" aria-label={model.navLabel}>
+        <SidebarNavBody model={model} onNavigate={onNavigate} />
+      </nav>
+    </SheetContent>
   );
 }

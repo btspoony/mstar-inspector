@@ -246,8 +246,9 @@ describe("App detail IA copy", () => {
       "targets.filterUninstalled",
       "targets.columnReviews",
       "targets.columnReviews7d",
-      "targets.settings.boundApp",
-      "targets.settings.boundAppPlanned",
+      "targets.settings.inheritedBadge",
+      "targets.settings.overriddenBadge",
+      "targets.settings.restore",
     ] as const satisfies readonly DictionaryKey[];
     for (const key of steppedFlowKeys) {
       expect(isDictionaryKey(key), key).toBe(true);
@@ -282,10 +283,21 @@ describe("App detail IA copy", () => {
     expect(isDictionaryKey("targets.filterEmpty")).toBe(false);
     expect(t("en", "targets.tabInsights")).toBe("Insights");
     expect(t("zh_CN", "targets.tabPullRequests")).toBe("拉取请求");
-    expect(t("en", "targets.settings.heading")).toBe("Review settings");
+    expect(t("en", "targets.settings.heading")).toBe("Review configuration");
     expect(t("zh_CN", "targets.settings.heading")).toBe("评审配置");
-    expect(t("en", "targets.settings.follow")).toBe("Follow workspace defaults");
-    expect(t("zh_CN", "targets.settings.following").length).toBeGreaterThan(0);
+    expect(t("en", "targets.connection.heading")).toBe("Repository configuration");
+    expect(t("zh_CN", "targets.connection.heading")).toBe("仓库配置");
+    expect(t("en", "targets.settings.restore")).toBe("Restore inheritance");
+    expect(t("zh_CN", "targets.settings.restore").length).toBeGreaterThan(0);
+    expect(t("zh_CN", "common.edit")).toBe("修改");
+    for (const retired of [
+      "targets.settings.follow",
+      "targets.settings.following",
+      "targets.settings.boundApp",
+      "targets.settings.boundAppPlanned",
+    ]) {
+      expect(isDictionaryKey(retired), retired).toBe(false);
+    }
     expect(isDictionaryKey("appDetail.tabInsights")).toBe(false);
     expect(isDictionaryKey("appDetail.tabPullRequests")).toBe(false);
     for (const retired of [

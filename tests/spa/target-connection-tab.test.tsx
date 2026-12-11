@@ -55,6 +55,14 @@ function payload(): TargetPolicyPayload {
       review_drafts: true,
       review_enabled: true,
     },
+    overrides: {
+      trigger_mode: true,
+      review_level: true,
+      check_min_score: true,
+      check_pass_verdicts: true,
+      review_drafts: true,
+      review_enabled: true,
+    },
   };
 }
 

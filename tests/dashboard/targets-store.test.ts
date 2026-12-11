@@ -9,6 +9,10 @@ import {
   getWorkspaceReviewDefaults,
   parseTargetReviewLevel,
   readEffectiveTargetSettings,
+  reviewConfigOverrideMask,
+  reviewConfigOverrides,
+  REVIEW_CONFIG_OVERRIDE_ALL,
+  REVIEW_CONFIG_OVERRIDE_BITS,
   setWorkspaceReviewDefaults,
 } from "../../src/dashboard/targets-store";
 import { UnknownWorkspaceError } from "../../src/dashboard/runtime-config-store";
@@ -91,6 +95,7 @@ type TargetRowSnapshot = {
   repo_owner: string | null;
   repo_name: string | null;
   follow_workspace_defaults: number;
+  review_config_override_mask: number;
   review_enabled: number;
   review_drafts: number;
   review_trigger_mode: string;
@@ -103,8 +108,8 @@ type TargetRowSnapshot = {
 function targetRow(db: TestD1, targetId: string): TargetRowSnapshot {
   const row = db.raw
     .query(
-      `SELECT repo_id, repo_owner, repo_name, follow_workspace_defaults, review_enabled,
-              review_drafts, review_trigger_mode, review_level, check_min_score,
+      `SELECT repo_id, repo_owner, repo_name, follow_workspace_defaults, review_config_override_mask,
+              review_enabled, review_drafts, review_trigger_mode, review_level, check_min_score,
               check_pass_verdicts, deleted_at
          FROM review_targets WHERE id = ?`,
     )
@@ -965,11 +970,14 @@ describe("setReviewConfig", () => {
   test("the pause writes the target flag", async () => {
     const db = createMigratedTestD1();
     seedBot(db, "bot-pause");
-    const targetId = seedTarget(db, { id: "t-pause", botId: "bot-pause", repoId: 10500, repoOwner: "acme", repoName: "widgets" });
+    const targetId = seedTarget(db, { id: "t-pause", botId: "bot-pause", repoId: 10500, repoOwner: "acme", repoName: "widgets", follow: 1 });
     const store = createTargetsStore(db);
 
     expect(await store.setReviewEnabled(WS, targetId, false)).toBe(true);
-    expect(targetRow(db, targetId).review_enabled).toBe(0);
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_enabled: 0,
+      review_config_override_mask: REVIEW_CONFIG_OVERRIDE_BITS.review_enabled,
+    });
     expect(await store.setReviewEnabled(WS, targetId, true)).toBe(true);
     expect(targetRow(db, targetId).review_enabled).toBe(1);
   });
@@ -1605,4 +1613,163 @@ describe("create revives a removed target", () => {
       )
       .run(`inst-${installationId}`, appId, installationId);
   }
+});
+
+describe("per-setting review configuration overrides", () => {
+  async function seededWorld() {
+    const db = createMigratedTestD1();
+    db.raw
+      .prepare(
+        `UPDATE workspaces
+            SET default_review_trigger_mode = 'open', default_review_level = 'deep',
+                check_min_score = 45, default_check_pass_verdicts = '["blocked"]',
+                default_review_drafts = 0, default_review_enabled = 0
+          WHERE id = ?`,
+      )
+      .run(WS);
+    seedBot(db, "bot-mask");
+    const targetId = seedTarget(db, {
+      id: "t-mask",
+      botId: "bot-mask",
+      repoId: 10800,
+      repoOwner: "acme",
+      repoName: "widgets",
+      follow: 1,
+      triggerMode: "every_push",
+      level: "quick",
+      minScore: 90,
+      verdicts: '["ship it"]',
+    });
+    const store = createTargetsStore(db);
+    const defaults = await getWorkspaceReviewDefaults(db, WS);
+    const settings = async () =>
+      effectiveTargetSettings((await store.getInWorkspace(WS, targetId))!, defaults);
+    return { db, store, targetId, defaults, settings };
+  }
+
+  test("each setting resolves independently from its own bit", async () => {
+    const { db, targetId, settings } = await seededWorld();
+
+    expect(await settings()).toEqual({
+      triggerMode: "open",
+      level: "deep",
+      checkMinScore: 45,
+      checkPassVerdicts: ["blocked"],
+      checkPassVerdictsReadable: true,
+      reviewDrafts: false,
+      reviewEnabled: false,
+    });
+
+    // trigger (1) and drafts (16) owned; everything else still inherits.
+    db.raw.prepare("UPDATE review_targets SET review_config_override_mask = 17 WHERE id = ?").run(targetId);
+    expect(await settings()).toEqual({
+      triggerMode: "every_push",
+      level: "deep",
+      checkMinScore: 45,
+      checkPassVerdicts: ["blocked"],
+      checkPassVerdictsReadable: true,
+      reviewDrafts: true,
+      reviewEnabled: false,
+    });
+
+    // The gate is one setting: the score and the verdicts switch together.
+    db.raw.prepare("UPDATE review_targets SET review_config_override_mask = 29 WHERE id = ?").run(targetId);
+    expect(await settings()).toEqual({
+      triggerMode: "every_push",
+      level: "deep",
+      checkMinScore: 90,
+      checkPassVerdicts: ["ship it"],
+      checkPassVerdictsReadable: true,
+      reviewDrafts: true,
+      reviewEnabled: false,
+    });
+  });
+
+  test("a write sets only its own bit, and the gate writes set both gate bits", async () => {
+    const { db, store, targetId } = await seededWorld();
+
+    expect(await store.setReviewConfig(WS, targetId, { triggerMode: "manual" })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(1);
+    expect(await store.setReviewConfig(WS, targetId, { level: null })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(3);
+    expect(await store.setReviewConfig(WS, targetId, { checkMinScore: 70 })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(15);
+    expect(await store.setReviewConfig(WS, targetId, { checkPassVerdicts: [] })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(15);
+    expect(await store.setReviewConfig(WS, targetId, { reviewDrafts: true })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(31);
+    expect(await store.setReviewConfig(WS, targetId, { reviewEnabled: true })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(63);
+  });
+
+  test("restore clears only the named bits and never rewrites a column", async () => {
+    const { db, store, targetId } = await seededWorld();
+
+    expect(await store.setReviewConfig(WS, targetId, { follow: 0 })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(63);
+
+    expect(await store.setReviewConfig(WS, targetId, { restore: ["trigger_mode"] })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(62);
+    expect(targetRow(db, targetId)).toMatchObject({ review_trigger_mode: "every_push" });
+
+    // Either gate half clears both bits, so the gate can never half-inherit.
+    expect(await store.setReviewConfig(WS, targetId, { restore: ["check_min_score"] })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(50);
+    expect(targetRow(db, targetId)).toMatchObject({ check_min_score: 90, check_pass_verdicts: '["ship it"]' });
+
+    await expect(
+      store.setReviewConfig(WS, targetId, { restore: ["gate" as never] }),
+    ).rejects.toThrow(/restore key/);
+    // An inherited `Object.prototype` name is not an override key.
+    await expect(
+      store.setReviewConfig(WS, targetId, { restore: ["toString" as never] }),
+    ).rejects.toThrow(/restore key/);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(50);
+  });
+
+  test("legacy follow 1 clears every bit and follow 0 sets every bit, writing no column", async () => {
+    const { db, store, targetId, settings, defaults } = await seededWorld();
+
+    expect(await store.setReviewConfig(WS, targetId, { follow: 1 })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(0);
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_trigger_mode: "every_push",
+      review_level: "quick",
+      check_min_score: 90,
+    });
+    expect(await settings()).toEqual(defaults);
+
+    expect(await store.setReviewConfig(WS, targetId, { follow: 0 })).toBe(true);
+    expect(targetRow(db, targetId).review_config_override_mask).toBe(REVIEW_CONFIG_OVERRIDE_ALL);
+    expect(await settings()).toMatchObject({
+      triggerMode: "every_push",
+      level: "quick",
+      checkMinScore: 90,
+      reviewDrafts: true,
+    });
+  });
+
+  test("the overrides map reports one flag per wire key", async () => {
+    const { db, store, targetId } = await seededWorld();
+    expect(reviewConfigOverrides((await store.getInWorkspace(WS, targetId))!)).toEqual({
+      trigger_mode: false,
+      review_level: false,
+      check_min_score: false,
+      check_pass_verdicts: false,
+      review_drafts: false,
+      review_enabled: false,
+    });
+
+    db.raw.prepare("UPDATE review_targets SET review_config_override_mask = 13 WHERE id = ?").run(targetId);
+    const target = (await store.getInWorkspace(WS, targetId))!;
+    expect(reviewConfigOverrideMask(target)).toBe(13);
+    expect(reviewConfigOverrides(target)).toEqual({
+      trigger_mode: true,
+      review_level: false,
+      check_min_score: true,
+      check_pass_verdicts: true,
+      review_drafts: false,
+      review_enabled: false,
+    });
+  });
 });
