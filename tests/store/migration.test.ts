@@ -2346,7 +2346,7 @@ describe("migrations/ ordinals", () => {
     }
   });
 
-  test("a second file for an unrecorded ordinal — a hypothetical new duplicate — fails the guard", () => {
+  test("a second file for an unrecorded ordinal — a hypothetical eighth duplicate — fails the guard", () => {
     expect(() => assertOnlyRecordedDuplicates([...names, "0050_reviews_round_second.sql"])).toThrow(
       /ordinal 0050 repeats as \[0050_reviews_round\.sql, 0050_reviews_round_second\.sql\]/,
     );
