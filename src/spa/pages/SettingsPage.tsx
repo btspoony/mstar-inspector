@@ -911,6 +911,8 @@ export function WorkspaceNameCard({ locale, storedName }: { locale: SpaBoot["loc
 type NumberSettingCopy = {
   heading: DictionaryKey;
   description: DictionaryKey;
+  /** True when the description interpolates the loaded range and must wait for GET. */
+  descriptionUsesRange?: boolean;
   label: DictionaryKey;
   save: DictionaryKey;
   saved: DictionaryKey;
@@ -999,7 +1001,13 @@ function NumberSettingCard({
   return (
     <FlowSection
       title={t(locale, copy.heading)}
-      subtitle={loaded ? t(locale, copy.description, { min: loaded.min, max: loaded.max }) : undefined}
+      subtitle={
+        copy.descriptionUsesRange
+          ? loaded
+            ? t(locale, copy.description, { min: loaded.min, max: loaded.max })
+            : undefined
+          : t(locale, copy.description)
+      }
     >
       {failed ? (
         <LoadFailedNotice locale={locale} />
@@ -1103,6 +1111,7 @@ export function WorkspaceReviewInputMaxBytesCard({ locale }: { locale: SpaBoot["
       copy={{
         heading: "workspace.reviewInputMaxBytesHeading",
         description: "workspace.reviewInputMaxBytesDescription",
+        descriptionUsesRange: true,
         label: "workspace.reviewInputMaxBytesLabel",
         save: "workspace.reviewInputMaxBytesSave",
         saved: "workspace.reviewInputMaxBytesSaved",
