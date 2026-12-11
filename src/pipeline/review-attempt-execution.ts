@@ -5291,7 +5291,7 @@ export async function reviewAttempt(
     // The decision is resolved on the CHARGE, not on the binding: a cached
     // prepare replay with the ORIGINAL configuration is just as uncharged as one
     // with a changed configuration.
-    if (await attemptChargeRecorded(deps, attemptId)) {
+    if (await chargeEvidenceForReview(deps, attemptId)) {
       // After payment the decision is frozen: an admission without a REAL digest
       // never proves which configuration was billed, and nothing may rebind it.
       const boundDigest = admittedDecision.providerConfigDigest;
@@ -7722,6 +7722,42 @@ async function attemptChargeRecorded(deps: ProcessDeps, attemptId: string): Prom
 }
 
 /**
+ * The review step's charge lookup. An UNREADABLE ledger is NOT a failure: the
+ * pre-existing RP-only contract records the fault as `applied: "unknown"` and
+ * continues the review, so the charge evidence here is likewise "unproven,
+ * never charged-claimed". The metering election (or a later guarded charge)
+ * decides what happens next.
+ */
+async function chargeEvidenceForReview(deps: ProcessDeps, attemptId: string): Promise<boolean> {
+  try {
+    return await attemptChargeRecorded(deps, attemptId);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the prepare already ELECTED the RP-only metering-fault contract for
+ * this attempt: its charge could not be recorded and the durable
+ * `review.metering.unrecorded` row says the review continues anyway. That
+ * election is NOT payment, but it is the production decision that this attempt
+ * runs once, uncharged — a cached replay must respect it instead of billing a
+ * second time (the original consumer semantics: post-paid lifecycle/usage
+ * failures still reach their own handlers).
+ */
+async function meteringFaultElected(deps: ProcessDeps, attemptId: string): Promise<boolean> {
+  const row = await (deps.env.DB as unknown as D1Like)
+    .prepare(
+      `SELECT 1 AS present FROM review_failures
+        WHERE track_id = ? AND error_code = 'review.metering.unrecorded'
+        LIMIT 1`,
+    )
+    .bind(attemptId)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
+/**
  * Charge an attempt whose admission is durable but whose charge never landed
  * (a prepare that died between the decision and the bill, e.g. the RP-only
  * usage-write failure). Reuses the production charge path and token; the caller
@@ -7833,7 +7869,7 @@ async function resolveUnchargedDecision(
   usageWorkspaceId: string,
 ): Promise<void> {
   const db = deps.env.DB as unknown as D1Like;
-  if (await attemptChargeRecorded(deps, ref.attemptId)) {
+  if (await chargeEvidenceForReview(deps, ref.attemptId)) {
     throw new WorkflowInputConfigChangedError(headSha);
   }
   if (binding === "overflow") {
@@ -7852,6 +7888,37 @@ async function resolveUnchargedDecision(
     }
     if (!recorded) throw new Error("the input refusal raced a concurrent writer — retrying the review step");
     throw new WorkflowInputOverflowError(overflow.bytes, overflow.limit, overflow.sections, headSha);
+  }
+  if (await meteringFaultElected(deps, ref.attemptId)) {
+    // The prepare already decided this attempt continues once, uncharged, on a
+    // recorded metering fault. Rebinding an unapproved/unbound decision is
+    // still allowed (no payment), but a NEW charge is not: the election is the
+    // durable outcome a cached replay must respect.
+    if (binding === "changed" || admission.providerConfigDigest === undefined) {
+      const rebound = await rebindInputAdmission(db, {
+        attemptId: ref.attemptId,
+        priorProviderConfigDigest: admission.providerConfigDigest ?? null,
+        admission: {
+          ...admission,
+          providerConfigBytes: providerConfig.bytes,
+          providerConfigDigest: providerConfig.digest,
+        },
+        nowMs: Date.now(),
+      });
+      if (!rebound) {
+        const facts = await rereadDecisionFacts(deps, ref, providerConfig);
+        if (facts.kind === "charged") throw new WorkflowInputConfigChangedError(headSha);
+        if (facts.kind === "already-ours") return;
+        if (facts.kind === "settled") {
+          throw new Error("the attempt was settled before its charge — a new attempt is required");
+        }
+        if (facts.kind === "admission-missing") {
+          throw new Error("the input decision disappeared — refusing the paid step");
+        }
+        throw new Error("the input decision changed concurrently — retrying the review step");
+      }
+    }
+    return;
   }
   let decisionDigest = admission.providerConfigDigest;
   if (binding === "changed" || decisionDigest === undefined) {
