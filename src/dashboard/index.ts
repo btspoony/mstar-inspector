@@ -8900,7 +8900,7 @@ function parseReviewSettingsBody(raw: unknown): ReviewSettingsParse {
     if (!Array.isArray(body.restore)) return { ok: false, error: "invalid restore" };
     const keys: ReviewConfigOverrideKey[] = [];
     for (const entry of body.restore) {
-      if (typeof entry !== "string" || !(entry in REVIEW_CONFIG_OVERRIDE_BITS)) {
+      if (typeof entry !== "string" || !Object.hasOwn(REVIEW_CONFIG_OVERRIDE_BITS, entry)) {
         return { ok: false, error: "invalid restore" };
       }
       keys.push(entry as ReviewConfigOverrideKey);
@@ -8946,7 +8946,13 @@ const targetSettingsWriteRoute = async (c: DashboardContext): Promise<Response> 
   // `follow` is the legacy global switch: 1 inherits everything and writes no
   // column; 0 pins the values the target runs with right now. Every other body
   // changes exactly the fields it names.
-  const snapshot = patch.follow === 0 ? effectiveTargetSettings(target, defaults) : null;
+  const effective = effectiveTargetSettings(target, defaults);
+  const snapshot = patch.follow === 0 ? effective : null;
+  // The gate is one setting: a body naming one half pins the other at the value
+  // it answers with right now, so a half patch can never reach the row's
+  // dormant copy of the other column.
+  const gatePin =
+    patch.checkMinScore !== undefined || patch.checkPassVerdicts !== undefined ? effective : snapshot;
   const config: TargetReviewConfig =
     patch.follow === 1
       ? { follow: 1 }
@@ -8955,16 +8961,15 @@ const targetSettingsWriteRoute = async (c: DashboardContext): Promise<Response> 
           restore: patch.restore,
           triggerMode: patch.triggerMode ?? snapshot?.triggerMode,
           level: patch.level === undefined ? snapshot?.level : patch.level,
-          checkMinScore: patch.checkMinScore ?? snapshot?.checkMinScore,
-          checkPassVerdicts: patch.checkPassVerdicts ?? snapshot?.checkPassVerdicts,
+          checkMinScore: patch.checkMinScore ?? gatePin?.checkMinScore,
+          checkPassVerdicts: patch.checkPassVerdicts ?? gatePin?.checkPassVerdicts,
           reviewDrafts: patch.reviewDrafts ?? snapshot?.reviewDrafts,
           reviewEnabled: patch.reviewEnabled ?? snapshot?.reviewEnabled,
         };
   // Fail closed: a request that would rewrite which gate answers must not run
   // while the gate it is replacing is unreadable.
   if (reviewConfigTouchesGate(config)) {
-    const current = snapshot ?? effectiveTargetSettings(target, defaults);
-    if (!current.checkPassVerdictsReadable) {
+    if (!effective.checkPassVerdictsReadable) {
       return c.json({ error: "review_gate_unreadable" }, 400);
     }
   }
