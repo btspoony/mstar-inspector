@@ -459,6 +459,34 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
     });
   });
 
+  test("a body that writes and restores the same setting is a 400 that writes nothing", async () => {
+    const { db, targetId } = await seededWorld();
+    db.raw.prepare("UPDATE review_targets SET follow_workspace_defaults = 0 WHERE id = ?").run(targetId);
+    const before = targetRow(db, targetId);
+
+    for (const body of [
+      { check_min_score: 70, restore: ["check_min_score"] },
+      { check_min_score: 70, restore: ["check_pass_verdicts"] },
+      { check_pass_verdicts: ["ship it"], restore: ["check_min_score"] },
+      { trigger_mode: "manual", restore: ["trigger_mode"] },
+      { review_level: null, restore: ["review_level"] },
+      { review_drafts: false, restore: ["review_drafts"] },
+      { review_enabled: false, restore: ["review_enabled"] },
+    ]) {
+      const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid conflicting settings" });
+    }
+    expect(targetRow(db, targetId)).toEqual(before);
+
+    // A write beside a DIFFERENT setting's restore stays valid.
+    const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      trigger_mode: "manual",
+      restore: ["review_drafts"],
+    });
+    expect(res.status).toBe(200);
+  });
+
   test("an off-vocabulary restore body is a 400 that writes nothing", async () => {
     const { db, targetId } = await seededWorld();
     const before = targetRow(db, targetId);
