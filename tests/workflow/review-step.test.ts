@@ -1306,6 +1306,25 @@ function deathStep(
     expect(runner).toContain("--recheck-out");
   });
 
+  test("a signing error carrying a URL is sanitized in the failure output", async () => {
+    const { h, db, cached, ref } = await interruptedAtReview();
+    const { error } = await replayWith(h, db, ref, cached, (deps) => {
+      deps.reviewInputUrls = {
+        sign: async () => {
+          throw new Error("signing failed at https://r2.example/private/key?X-Amz-Signature=abc");
+        },
+      };
+    });
+
+    expect(error).not.toBeNull();
+    expect(error).not.toContain("r2.example");
+    const failures = db.raw
+      .prepare("SELECT error FROM review_failures WHERE head_sha = ?")
+      .all(SHA) as Array<{ error: string | null }>;
+    expect(failures.map((row) => row.error ?? "").join(" ")).not.toContain("r2.example");
+    expect(JSON.stringify(h.logLines)).not.toContain("r2.example");
+  });
+
   test("a transient read of the admitted artifact is retried: one charge, one paid launch", async () => {
     const { h, db, cached, ref } = await interruptedAtReview();
     const paidBefore = paidCommandCount(h);

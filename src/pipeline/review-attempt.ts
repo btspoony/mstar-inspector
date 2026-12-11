@@ -99,7 +99,7 @@ import { constantCause, execCause, execSensitiveValues } from "./sandbox-errors"
 import type { ShellCommand } from "./shell-command";
 import { describeStoredReviewInput } from "../store/review-input-store";
 import { readInputAdmission } from "../store/review-route-store";
-import { reviewInputUrlExpirySeconds, reviewInputUrlSigner } from "../store/review-input-url";
+import { redactReviewInputUrls, reviewInputUrlExpirySeconds, reviewInputUrlSigner } from "../store/review-input-url";
 import type { ReviewInputUrlSigner } from "../store/review-input-url";
 import type { ArtifactRef, ReviewExecutionSummary } from "./review-attempt-execution";
 
@@ -3070,11 +3070,19 @@ export async function runReviewAttempt(input: {
   const manifestBound = summary.manifestBytes !== undefined && summary.manifestDigest !== undefined;
   let runnerInputBytes: Uint8Array;
   if (manifestBound) {
+    try {
     const db = deps.env.DB;
     const source = await describeStoredReviewInput(db, attemptId);
     if (source === null) throw new Error("the admitted artifact has no stored pointer — refusing the paid step");
     const expires = reviewInputUrlExpirySeconds(deadlineMs);
     const signer = deps.reviewInputUrls ?? reviewInputUrlSigner(deps.env);
+    // Every bearer URL is a secret from the instant it exists: register it
+    // before any later fallible step so no log/failure formatter can print it.
+    const sign = async (key: string): Promise<string> => {
+      const url = await signer.sign(key, expires);
+      progress.secretValues.push(url);
+      return url;
+    };
     const admitted =
       input.artifact ??
       (await readInputAdmission(deps.env.DB, attemptId)) ?? {
@@ -3102,12 +3110,12 @@ export async function runReviewAttempt(input: {
             artifact: {
               ...identity,
               kind: "manifest" as const,
-              url: await signer.sign(source.key, expires),
+              url: await sign(source.key),
               manifestBytes: summary.manifestBytes,
               manifestDigest: summary.manifestDigest,
               chunks: await Promise.all(
                 Array.from(new Map(source.chunks.map((chunk) => [chunk.key, chunk])).values()).map(
-                  async (chunk) => ({ ...chunk, url: await signer.sign(chunk.key, expires) }),
+                  async (chunk) => ({ ...chunk, url: await sign(chunk.key) }),
                 ),
               ),
             },
@@ -3117,7 +3125,7 @@ export async function runReviewAttempt(input: {
             artifact: {
               ...identity,
               kind: "object" as const,
-              url: await signer.sign(source.key, expires),
+              url: await sign(source.key),
             },
           };
     // The descriptor is provider configuration + ordered chunk URLs, and the
@@ -3125,6 +3133,11 @@ export async function runReviewAttempt(input: {
     // A second, smaller cap here would reject an admitted configuration AFTER
     // the charge, so none is applied.
     runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));
+    } catch (error) {
+      // Signing/descriptor errors may quote a URL; strip every URL before the
+      // message becomes a phase failure, log line or diagnostic.
+      throw new Error(redactReviewInputUrls(error instanceof Error ? error.message : String(error)));
+    }
   } else {
     const runnerInput = {
       ...runtimeInput,

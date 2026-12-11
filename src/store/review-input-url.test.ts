@@ -16,22 +16,16 @@ const CONFIG = {
 };
 
 describe("review input presigning", () => {
-  test("a signed GET carries the bounded X-Amz-Expires and no secret", async () => {
-    let seen: Request | null = null;
-    const signer = reviewInputUrlSigner(CONFIG, {
-      client: {
-        sign: async (input: Request | { toString(): string }) => {
-          const request = new Request(input.toString(), { method: "GET" });
-          seen = request;
-          return request;
-        },
-      },
-    });
+  test("a real SigV4 signing carries the bounded expiry and never the secret", async () => {
+    const signer = reviewInputUrlSigner(CONFIG);
     const url = await signer.sign("review-input-chunks/abc", 120);
-    expect(seen).not.toBeNull();
-    expect(new URL(url).searchParams.get("X-Amz-Expires")).toBe("120");
+    const parsed = new URL(url);
+    expect(parsed.searchParams.get("X-Amz-Expires")).toBe("120");
+    const credential = parsed.searchParams.get("X-Amz-Credential");
+    expect(credential).not.toBeNull();
+    expect(credential!.startsWith(`${CONFIG.R2_PRESIGN_ACCESS_KEY_ID}/`)).toBe(true);
+    expect(parsed.searchParams.get("X-Amz-Signature")).not.toBeNull();
     expect(url).not.toContain(CONFIG.R2_PRESIGN_SECRET_ACCESS_KEY);
-    expect(url).not.toContain(CONFIG.R2_PRESIGN_ACCESS_KEY_ID);
   });
 
   test("missing configuration and a spent deadline fail closed", async () => {
