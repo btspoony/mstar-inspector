@@ -42,7 +42,6 @@ import {
   requiredClassifiedEventStatement,
 } from "../../src/store/attempt-log-store";
 import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
-import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
 import {
   MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
   MAX_CUSTOM_PROVIDER_COUNT,
@@ -53,6 +52,7 @@ import {
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
 import {
   STEP_RESULT_MAX_BYTES,
+  RUNNER_DOCUMENT_MAX_BYTES,
   WORKFLOW_INPUT_MAX_BYTES,
   documentFitsTransport,
 } from "../../src/review-budget";
@@ -1377,7 +1377,7 @@ function deathStep(
     const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
     replayDeps.background = { waitUntil: () => {} };
     const [key, config] = [...replayDeps.runnerConfigs][0]!;
-    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     const paidBefore = paidCommandCount(h);
     const steps: Array<{ name: string; result: unknown }> = [];
     const base = inlineWorkflowStep();
@@ -1838,7 +1838,7 @@ function deathStep(
         // The competitor's REAL overflow classification path.
         const current = (await readInputAdmission(db as never, ATTEMPT_ID)) ?? admission!;
         const providerConfig = await measureProviderConfig(
-          { primary: "p".repeat(600_000) },
+          { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) },
           undefined,
         );
         expect(documentFitsTransport(current.bytes, providerConfig.bytes)).toBe(false);
@@ -2165,7 +2165,7 @@ function deathStep(
 
     await replayWith(h, db, ref, cached, (deps) => {
       const [key, config] = [...deps.runnerConfigs][0]!;
-      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     });
 
     // The refusal is durable and READABLE (a non-empty resolved head), so a
@@ -2210,7 +2210,7 @@ function deathStep(
 
     const { ran } = await replayWith(h, db, ref, cached, (deps) => {
       const [key, config] = [...deps.runnerConfigs][0]!;
-      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     });
 
     expect(ran).toContain("review");
@@ -2280,7 +2280,7 @@ function deathStep(
 
     await replayWith(h, db, ref, cached, (deps) => {
       const [key, config] = [...deps.runnerConfigs][0]!;
-      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
       let lied = false;
       const real = deps.env.DB;
       deps.env = {
@@ -2352,7 +2352,7 @@ function deathStep(
     const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
     replayDeps.background = { waitUntil: () => {} };
     const [key, config] = [...replayDeps.runnerConfigs][0]!;
-    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     await runReviewAttemptWorkflow(replayDeps, ref, inlineWorkflowStep(), async () => {});
 
     // Never charged, so the classification and text are the pre-charge ones.
@@ -2559,7 +2559,7 @@ function deathStep(
     const { deps } = await makeWorkflowDeps(h, { db });
     deps.background = { waitUntil: () => {} };
     const [key, config] = [...deps.runnerConfigs][0]!;
-    deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
 
     // The huge configuration is refused PRE-charge with the existing atomic
@@ -2768,9 +2768,10 @@ function deathStep(
     for (const provider of document.customProviders ?? []) {
       expect(provider.model_ids).toHaveLength(MAX_CUSTOM_PROVIDER_MODEL_IDS);
     }
-    expect(
-      Math.ceil(new TextEncoder().encode(h.sandbox.writtenInputJson ?? "").byteLength / 3) * 4,
-    ).toBeLessThan(MAX_EXEC_STDIN_BYTES);
+    // The document is a sandbox FILE, not base64 on the stdin pipe.
+    expect(new TextEncoder().encode(h.sandbox.writtenInputJson ?? "").byteLength).toBeLessThanOrEqual(
+      RUNNER_DOCUMENT_MAX_BYTES,
+    );
     const launch = db.raw
       .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
@@ -2814,12 +2815,12 @@ function deathStep(
 
     const stored = pinned.input()!;
     expect(new TextEncoder().encode(stored).byteLength).toBe(artifact.bytes);
-    // FULL bodies stay in the private object store; the runner input the sandbox
-    // received is base64 and still below the exec stdin cap.
+    // FULL bodies stay in the private R2 object; the runner input the sandbox
+    // received is the raw document, below the file transport cap.
     expect(stored).toContain("a".repeat(1024));
     expect(h.sandbox.writtenInputJson).toBeDefined();
     const document = h.sandbox.writtenInputJson!;
-    expect(Math.ceil(new TextEncoder().encode(document).byteLength / 3) * 4).toBeLessThan(MAX_EXEC_STDIN_BYTES);
+    expect(new TextEncoder().encode(document).byteLength).toBeLessThanOrEqual(RUNNER_DOCUMENT_MAX_BYTES);
     const recheck = (JSON.parse(document) as { recheck?: { targets?: unknown[] } }).recheck;
     expect(recheck?.targets?.length).toBeGreaterThan(0);
   });

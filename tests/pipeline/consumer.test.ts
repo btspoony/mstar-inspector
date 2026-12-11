@@ -114,6 +114,7 @@ import {
   seedAssociation,
   ADDRESSED_QUOTE,
   recheckDocWith,
+  WRITE_INPUT_FILE,
 } from "../helpers/consumer-fixtures";
 
 const GATE = { minScore: 60, passVerdicts: ["ship it"] } as const;
@@ -189,9 +190,9 @@ function runnerExecDeadline(): number | undefined {
   return (call.opts as { deadlineEpochMs?: number }).deadlineEpochMs;
 }
 
-function inputWriteOpts(): { stdin?: string } | undefined {
-  const write = h.sandbox.calls.find((c) => c.cmd === "base64 -d > '/workspace/review-input.json'");
-  return write?.opts as { stdin?: string } | undefined;
+function inputWriteOpts(): { deadlineEpochMs?: number; bytes?: number } | undefined {
+  const write = h.sandbox.calls.find((c) => c.cmd.startsWith(WRITE_INPUT_FILE));
+  return write?.opts as { deadlineEpochMs?: number; bytes?: number } | undefined;
 }
 
 function holdFirstRunner(): { reached: Promise<void>; release: () => void } {
@@ -222,6 +223,7 @@ function clockSpendingSandbox(needle: string, spentMs: number, clock: { now: num
       provision: h.fakeSandbox.provision,
       runMarked: h.fakeSandbox.runMarked,
       destroyMarked: h.fakeSandbox.destroyMarked,
+      writeFile: h.fakeSandbox.writeFile,
       observeProcess: h.fakeSandbox.observeProcess,
     }),
   };
@@ -490,9 +492,9 @@ describe("createReviewConsumer", () => {
       expect.stringContaining("gh pr diff '42' --repo 'acme/widgets'"),
       expect.stringContaining("git apply --numstat '/workspace/pr.diff'"),
       expect.stringContaining("gh pr view '42' --repo 'acme/widgets' --json body"),
-      expect.stringContaining("base64 -d > '/workspace/review-input.json'"),
+      expect.stringContaining(WRITE_INPUT_FILE),
       expect.stringContaining(
-        "bun run '/opt/runner/packages/runner/src/runner.ts' --level 'default' --input '/workspace/review-input.json'",
+        "bun run '/opt/runner/packages/runner/src/runner.ts' --level 'default' --input '/workspace/review-input.json.",
       ),
       expect.stringContaining("review-applied-model.json"),
       expect.stringContaining("review-token-usage.json"),
@@ -524,7 +526,11 @@ describe("createReviewConsumer", () => {
       env: { GH_TOKEN: gh("s", "installation_token") },
       timeout: PR_CONTEXT_EXEC_TIMEOUT_MS,
     });
-    expect(h.sandbox.calls[5]!.opts).toMatchObject({ timeout: 120_000, stdin: expect.any(String) });
+    expect(h.sandbox.calls[5]!.opts).toEqual({
+      path: expect.stringMatching(/^\/workspace\/review-input\.json\.[0-9a-f-]{36}$/),
+      bytes: expect.any(Number),
+      deadlineEpochMs: expect.any(Number),
+    });
     expect(h.sandbox.calls[6]!.opts).toEqual({
       cwd: "/workspace/repo",
       env: {
@@ -629,7 +635,7 @@ describe("createReviewConsumer", () => {
     expect(durationMs).toBe(5_000);
   });
 
-  test("a runner input past Linux's 128 KiB argv cap rides stdin, never an argument", async () => {
+  test("a runner input past Linux's 128 KiB argv cap is written as a file, never an argument", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     h.sandbox.numstatStdout = "12\t34\tsrc/generated/bulk-module-with-a-long-name.ts\n".repeat(2_800);
     const db = await createSeededTestD1();
@@ -637,17 +643,38 @@ describe("createReviewConsumer", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const writeIndex = h.sandbox.calls.findIndex((c) => c.cmd === "base64 -d > '/workspace/review-input.json'");
+    const writeIndex = h.sandbox.calls.findIndex((c) => c.cmd.startsWith(WRITE_INPUT_FILE));
     expect(writeIndex).toBeGreaterThanOrEqual(0);
-    const stdin = inputWriteOpts()?.stdin;
-    expect(stdin).toBeDefined();
-    expect(Buffer.byteLength(stdin!)).toBeGreaterThan(128 * 1024);
-    expect(h.sandbox.calls.every((c) => !c.cmd.includes(stdin!.slice(0, 256)))).toBe(true);
+    const inputJson = h.sandbox.writtenInputJson!;
+    expect(Buffer.byteLength(inputJson)).toBeGreaterThan(128 * 1024);
+    expect(h.sandbox.calls.every((c) => !c.cmd.includes(inputJson.slice(0, 256)))).toBe(true);
     const runnerCmd = h.sandbox.calls[writeIndex + 1]!.cmd;
-    expect(runnerCmd).toContain("--input '/workspace/review-input.json'");
-    expect(runnerCmd).not.toContain(stdin!.slice(0, 256));
-    const written = JSON.parse(h.sandbox.writtenInputJson!) as { reconFacts: string[] };
+    expect(runnerCmd).toContain("--input '/workspace/review-input.json.");
+    expect(runnerCmd).not.toContain(inputJson.slice(0, 256));
+    const written = JSON.parse(inputJson) as { reconFacts: string[] };
     expect(written.reconFacts).toHaveLength(2 + 2_800);
+  });
+
+  test("a multi-megabyte runner input is admitted and written whole — no base64, no truncation", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    h.sandbox.numstatStdout = "12\t34\tsrc/generated/bulk-module-with-a-long-name.ts\n".repeat(40_000);
+    const db = await createSeededTestD1();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
+
+    await consumer(h.makeBatch(makePayload()));
+
+    const inputJson = h.sandbox.writtenInputJson!;
+    expect(Buffer.byteLength(inputJson)).toBeGreaterThan(2 * 1024 * 1024);
+    const written = JSON.parse(inputJson) as { reconFacts: string[] };
+    expect(written.reconFacts).toHaveLength(2 + 40_000);
+    const write = h.sandbox.calls.find((call) => call.cmd.startsWith(WRITE_INPUT_FILE))!;
+    expect((write.opts as { bytes: number }).bytes).toBe(Buffer.byteLength(inputJson));
+    // The paid runner reads the SAME per-execution path the write targeted.
+    const inputPath = (write.opts as { path: string }).path;
+    expect(inputPath).toMatch(/^\/workspace\/review-input\.json\.[0-9a-f-]{36}$/);
+    expect(h.sandbox.calls.find((call) => call.cmd.startsWith("bun run"))!.cmd).toContain(`--input '${inputPath}'`);
+    expect(reviewCount(db)).toBe(1);
+    expect(failureRows(db)).toHaveLength(0);
   });
 
   test("null payload sha → actual sha read from the checkout, never from a gh read", async () => {
@@ -849,7 +876,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     // an unreadable marker is the explicit unknown; a mismatch at the pre-paid
     // entry would instead be a confirmed nothing-was-charged loss.
-    h.sandbox.marked = "marker-unreadable";
+    h.sandbox.writeInputOutcome = "marker-unreadable";
     const db = await createSeededTestD1();
     let terminalized = 0;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
@@ -1023,10 +1050,10 @@ describe("createReviewConsumer", () => {
   test("a rejected paid command after the proof is unknown: an unavailable observation holds the slot", async () => {
     const db = await createSeededTestD1();
     const check = attachedCheck("attempt-replay-command-lost");
-    // The first guarded call is the review entry's marker proof; the second is
-    // the PAID exec, whose lost reply leaves a child that may still run.
+    // The first guarded exec is the PAID one (the runner-input file write is not
+    // an exec), whose lost reply leaves a child that may still run.
     h.sandbox.markedError = new Error("guarded clone reply lost");
-    h.sandbox.markedErrorFromCall = 2;
+    h.sandbox.markedErrorFromCall = 1;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: preclaimedDb(db) as never }), h.testLog, {
       ...h.overrides,
       checks: check.hooks,
@@ -1046,7 +1073,7 @@ describe("createReviewConsumer", () => {
     // The cause is not lost: it rides the attempt's handoff row as the phase's
     // observation, which the recovery pass turns into the failure row.
     expect(await observationOf(db)).toContain("guarded clone reply lost");
-    expect(h.sandbox.markedCalls).toHaveLength(2);
+    expect(h.sandbox.markedCalls).toHaveLength(1);
     expect(h.sandbox.calls.filter((call) => call.cmd.includes("bun run"))).toHaveLength(0);
     expect(h.logLines.filter((line) => line.fields.event === "sandbox_teardown_unproven")).toHaveLength(1);
   });
@@ -1972,6 +1999,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          writeFile: h.fakeSandbox.writeFile,
           observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
@@ -1982,8 +2010,7 @@ describe("createReviewConsumer", () => {
     expect(execTimeout(h.sandbox.calls[6]!)).toBe(20_000);
     const numstatCall = h.sandbox.calls.find((c) => c.cmd === numstatCommand(DIFF_PATH))!;
     expect(execTimeout(numstatCall)).toBe(66_000);
-    const inputWrite = h.sandbox.calls.find((c) => c.cmd === "base64 -d > '/workspace/review-input.json'")!;
-    expect(execTimeout(inputWrite)).toBe(66_000);
+    expect(inputWriteOpts()!.deadlineEpochMs).toBe(roundStart + 666_000);
     expect(runnerExecDeadline()).toBe(roundStart + 666_000);
     const writtenInput = JSON.parse(h.sandbox.writtenInputJson!) as { outerDeadlineEpochMs?: number };
     expect(writtenInput.outerDeadlineEpochMs).toBe(roundStart + 666_000);
@@ -2005,7 +2032,6 @@ describe("createReviewConsumer", () => {
         getSandbox: async () => {
           const observe = (cmd: string): void => {
             if (cmd.includes("git init")) clock.now += 500_000;
-            if (cmd.startsWith("base64 -d >")) clock.now += 100_000;
           };
           return {
             runCommand: async (cmd: string, opts?: unknown) => {
@@ -2015,6 +2041,15 @@ describe("createReviewConsumer", () => {
             runMarked: async (marker: string, cmd: string, opts?: unknown) => {
               observe(cmd);
               return h.fakeSandbox.runMarked(marker, cmd, opts);
+            },
+            writeFile: async (
+              marker: string,
+              path: string,
+              content: Uint8Array,
+              opts: { deadlineEpochMs: number },
+            ) => {
+              clock.now += 100_000;
+              return h.fakeSandbox.writeFile(marker, path, content, opts);
             },
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
@@ -2061,6 +2096,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            writeFile: h.fakeSandbox.writeFile,
             observeProcess: h.fakeSandbox.observeProcess,
           };
         },
@@ -2089,10 +2125,6 @@ describe("createReviewConsumer", () => {
         getSandbox: async () => {
           const observe = (cmd: string): void => {
             if (cmd.includes("git init")) clock.now += 50_000;
-            if (cmd.startsWith("base64 -d >")) {
-              writeStart = clock.now;
-              clock.now += 80_000;
-            }
           };
           return {
             runCommand: async (cmd: string, opts?: unknown) => {
@@ -2102,6 +2134,16 @@ describe("createReviewConsumer", () => {
             runMarked: async (marker: string, cmd: string, opts?: unknown) => {
               observe(cmd);
               return h.fakeSandbox.runMarked(marker, cmd, opts);
+            },
+            writeFile: async (
+              marker: string,
+              path: string,
+              content: Uint8Array,
+              opts: { deadlineEpochMs: number },
+            ) => {
+              writeStart = clock.now;
+              clock.now += 80_000;
+              return h.fakeSandbox.writeFile(marker, path, content, opts);
             },
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
@@ -2132,11 +2174,10 @@ describe("createReviewConsumer", () => {
 
     const writtenInput = JSON.parse(h.sandbox.writtenInputJson!) as { outerDeadlineEpochMs?: number };
     const deadline = writtenInput.outerDeadlineEpochMs!;
-    const inputWrite = h.sandbox.calls.find((c) => c.cmd === "base64 -d > '/workspace/review-input.json'")!;
     expect(deadline).toBe(roundStart + 650_000);
     expect(writeStart).toBe(roundStart + 550_000);
-    expect(execTimeout(inputWrite)).toBe(100_000);
-    expect(execTimeout(inputWrite)).not.toBe(116_000);
+    expect(inputWriteOpts()!.deadlineEpochMs! - writeStart).toBe(100_000);
+    expect(inputWriteOpts()!.deadlineEpochMs! - writeStart).not.toBe(116_000);
     const runnerLine = h.logLines.find((l) => l.level === "info" && l.msg.includes("runner finished"))!;
     expect(runnerLine.fields.runner_deadline_ms).toBe(roundStart + 650_000);
     expect(runnerLine.fields.runner_effective_ms).toBe(600_000);
@@ -2155,7 +2196,6 @@ describe("createReviewConsumer", () => {
         getSandbox: async () => {
           const observe = (cmd: string): void => {
             if (cmd.includes("git init")) clock.now += 546_000;
-            if (cmd.startsWith("base64 -d >")) clock.now += 120_000;
           };
           return {
             runCommand: async (cmd: string, opts?: unknown) => {
@@ -2165,6 +2205,15 @@ describe("createReviewConsumer", () => {
             runMarked: async (marker: string, cmd: string, opts?: unknown) => {
               observe(cmd);
               return h.fakeSandbox.runMarked(marker, cmd, opts);
+            },
+            writeFile: async (
+              marker: string,
+              path: string,
+              content: Uint8Array,
+              opts: { deadlineEpochMs: number },
+            ) => {
+              clock.now += 120_000;
+              return h.fakeSandbox.writeFile(marker, path, content, opts);
             },
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
@@ -2186,6 +2235,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.writeInputExitCode = 124;
     h.sandbox.numstatStdout = "100\t50\tsrc/big.ts\n";
     const db = await createSeededTestD1();
+    let writeStart = 0;
     await withFrozenClock(async (clock) => {
       const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
         ...h.overrides,
@@ -2199,6 +2249,15 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          writeFile: async (
+            marker: string,
+            path: string,
+            content: Uint8Array,
+            opts: { deadlineEpochMs: number },
+          ) => {
+            writeStart = clock.now;
+            return h.fakeSandbox.writeFile(marker, path, content, opts);
+          },
           observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
@@ -2225,8 +2284,7 @@ describe("createReviewConsumer", () => {
       expect(serialized).toBe(true);
     });
 
-    const inputWrite = h.sandbox.calls.find((c) => c.cmd === "base64 -d > '/workspace/review-input.json'")!;
-    expect(execTimeout(inputWrite)).toBe(120_000);
+    expect(inputWriteOpts()!.deadlineEpochMs! - writeStart).toBe(120_000);
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--input"))).toBe(false);
     expect(h.messageAckCalls).toEqual([{ attempts: 1 }]);
     expect(h.messageRetryCalls).toHaveLength(0);
@@ -2265,6 +2323,7 @@ describe("createReviewConsumer", () => {
             destroy: h.fakeSandbox.destroy,
             provision: h.fakeSandbox.provision,
             destroyMarked: h.fakeSandbox.destroyMarked,
+            writeFile: h.fakeSandbox.writeFile,
             observeProcess: h.fakeSandbox.observeProcess,
           };
         },
@@ -2347,13 +2406,14 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          writeFile: h.fakeSandbox.writeFile,
           observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
       await expect(consumer(h.makeBatch(makePayload()))).resolves.toBeUndefined();
     });
 
-    expect(h.sandbox.calls.some((c) => c.cmd.startsWith("base64 -d >"))).toBe(false);
+    expect(h.sandbox.calls.some((c) => c.cmd.startsWith(WRITE_INPUT_FILE))).toBe(false);
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--input"))).toBe(false);
     expect(failureRows(db)).toHaveLength(1);
     expect(String(failureRows(db)[0]!.error)).toContain("budget-exhausted:");
@@ -2391,6 +2451,7 @@ describe("createReviewConsumer", () => {
           provision: h.fakeSandbox.provision,
           runMarked: h.fakeSandbox.runMarked,
           destroyMarked: h.fakeSandbox.destroyMarked,
+          writeFile: h.fakeSandbox.writeFile,
           observeProcess: h.fakeSandbox.observeProcess,
         }),
       });
@@ -2413,7 +2474,7 @@ describe("createReviewConsumer", () => {
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
-      /runner input write failed: exit 124/,
+      /runner input write failed: the write deadline was spent/,
     );
 
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--input"))).toBe(false);
@@ -4439,7 +4500,12 @@ describe("createReviewConsumer", () => {
     // Concurrent groups add commands without windows: the recheck pair bills
     // `recheck-reads` once (+1) and the token-usage read rides
     // `applied-model-read` (+1), so issued = billed + 2.
-    expect(timed.length + captured.length + postRunner.length).toBe(GUARD_TIMED_SANDBOX_STEPS.length + 2);
+    const inputWrite = h.sandbox.calls.filter((call) => call.cmd.startsWith(WRITE_INPUT_FILE));
+    expect(inputWrite).toHaveLength(1);
+    expect((inputWrite[0]!.opts as { deadlineEpochMs?: number }).deadlineEpochMs).toBeGreaterThan(Date.now());
+    expect(timed.length + inputWrite.length + captured.length + postRunner.length).toBe(
+      GUARD_TIMED_SANDBOX_STEPS.length + 2,
+    );
   });
 
   test("guardRetryDelaysSeconds per level — the schedule covers the guard TTL (AC-4)", () => {
@@ -6805,6 +6871,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
         provision: h.fakeSandbox.provision,
         runMarked: h.fakeSandbox.runMarked,
         destroyMarked: h.fakeSandbox.destroyMarked,
+        writeFile: h.fakeSandbox.writeFile,
         observeProcess: h.fakeSandbox.observeProcess,
       }),
       createAppCommenter: () => commenterWithChecks(adapter),

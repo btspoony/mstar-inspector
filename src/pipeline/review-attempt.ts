@@ -73,7 +73,6 @@ import {
   RUNNER_INPUT_PATH,
   RUNNER_PATH,
   runnerCommand,
-  writeJsonCommand,
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
 import {
@@ -95,7 +94,7 @@ import {
   observeSandbox,
   type SandboxObserve,
 } from "./sandbox-observer";
-import { execCause, execSensitiveValues } from "./sandbox-errors";
+import { constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import type { ShellCommand } from "./shell-command";
 
 /**
@@ -2153,16 +2152,6 @@ function runnerFailureDetail(
   return `${detail}${lastStageNote(lastStage)}`;
 }
 
-function toBase64Utf8(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  const CHUNK = 0x8000;
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(binary);
-}
-
 function lostReplyCause(read: { kind: string; cause?: string }): string {
   return read.cause === undefined ? "" : ` — ${read.cause}`;
 }
@@ -3039,50 +3028,79 @@ export async function runReviewAttempt(input: {
     ...(seats !== undefined ? { seats } : {}),
     tokenUsageNonce,
   };
-  // The document WRITTEN to stdin is artifact + provider configuration + framing:
-  // bound the document itself, not only the artifact, before any exec.
+  // The document WRITTEN to the sandbox file is artifact + provider
+  // configuration + framing: bound the document itself, not only the artifact,
+  // before any write or exec.
+  // A fresh path per execution: a write the SDK aborts can never touch the file
+  // a later retry uses, even if the old shim's process is not yet quiescent.
+  const runnerInputPath = `${RUNNER_INPUT_PATH}.${crypto.randomUUID()}`;
   const runnerInputJson = JSON.stringify(runnerInput);
-  const runnerInputBytes = new TextEncoder().encode(runnerInputJson).byteLength;
-  if (runnerInputBytes > RUNNER_DOCUMENT_MAX_BYTES) {
+  const runnerInputBytes = new TextEncoder().encode(runnerInputJson);
+  if (runnerInputBytes.byteLength > RUNNER_DOCUMENT_MAX_BYTES) {
     throw new Error(
-      `the runner input document is ${runnerInputBytes} bytes, above its ${RUNNER_DOCUMENT_MAX_BYTES}-byte transport bound`,
+      `the runner input document is ${runnerInputBytes.byteLength} bytes, above its ${RUNNER_DOCUMENT_MAX_BYTES}-byte file transport bound`,
     );
   }
-  const runnerInputStdin = toBase64Utf8(runnerInputJson);
   const inputWriteWindowMs = deadlineMs - Date.now();
-  const writeInput = await runReviewEntryCommand(
-    sandbox,
-    attemptMarker(attemptId),
-    writeJsonCommand(RUNNER_INPUT_PATH),
-    {
-      stdin: runnerInputStdin,
-      timeout: boundedStepTimeout(
-        deadlineMs,
-        EXEC_TIMEOUT_GIT_MS,
-        "runner input write",
-        "runner",
-        deadlineMs - inputWriteWindowMs,
-      ),
-    },
+  const inputWriteTimeoutMs = boundedStepTimeout(
+    deadlineMs,
+    EXEC_TIMEOUT_GIT_MS,
+    "runner input write",
+    "runner",
+    deadlineMs - inputWriteWindowMs,
   );
-  if (writeInput.exitCode !== 0) {
-    if (writeInput.exitCode === 124 && inputWriteWindowMs <= EXEC_TIMEOUT_GIT_MS) {
-      throw new BudgetExhaustedError(
-        {
-          kind: "budget-exhausted",
-          cause: "sandbox-kill",
-          tier: level,
-          budgetWindow: "runner",
-          limitedBy: runnerAnchor.limitedBy,
-          budgetMs: runnerAnchor.effectiveBudgetMs,
-          seatsDispatched: 0,
-          seatsStopped: 0,
-          changedLines: observedChangedLines,
-        },
-        "runner input write killed at the anchored runner deadline",
+  const writeStartedAt = Date.now();
+  let writeInput: Awaited<ReturnType<ReviewSandbox["writeFile"]>>;
+  try {
+    writeInput = await sandbox.writeFile(attemptMarker(attemptId), runnerInputPath, runnerInputBytes, {
+      deadlineEpochMs: Math.min(deadlineMs, Date.now() + inputWriteTimeoutMs),
+    });
+  } catch {
+    const cause = constantCause("the runner input file RPC failed", writeStartedAt);
+    throw new AttemptUnknownError(
+      `the attempt container could not be read at the review step (reply-lost) — ${cause} — nothing may be concluded`,
+      "review.paid.reply_lost",
+      cause,
+    );
+  }
+  switch (writeInput.kind) {
+    case "written":
+      break;
+    case "deadline-spent":
+      if (inputWriteWindowMs <= EXEC_TIMEOUT_GIT_MS) {
+        throw new BudgetExhaustedError(
+          {
+            kind: "budget-exhausted",
+            cause: "sandbox-kill",
+            tier: level,
+            budgetWindow: "runner",
+            limitedBy: runnerAnchor.limitedBy,
+            budgetMs: runnerAnchor.effectiveBudgetMs,
+            seatsDispatched: 0,
+            seatsStopped: 0,
+            changedLines: observedChangedLines,
+          },
+          "runner input write killed at the anchored runner deadline",
+        );
+      }
+      throw new Error("runner input write failed: the write deadline was spent");
+    case "not-running":
+    case "marker-mismatch":
+      throw new ContainerLostBeforePaidError(
+        `the attempt container did not carry this attempt's preparation (${writeInput.kind}) — nothing was charged, a new attempt runs`,
       );
-    }
-    throw new Error(`runner input write failed: exit ${writeInput.exitCode}`);
+    case "marker-unreadable":
+      throw new AttemptUnknownError(
+        "the attempt container could not be read at the review step (marker-unreadable) — nothing may be concluded",
+        "review.paid.reply_lost",
+      );
+    case "retired":
+      throw new AttemptUnknownError(
+        "the attempt's slot is retired — nothing may run on it and nothing is charged",
+        "review.container.retired",
+      );
+    case "failed":
+      throw new Error(`runner input write failed: ${writeInput.cause}`);
   }
 
   progress.failureStage = "runner";
@@ -3097,7 +3115,7 @@ export async function runReviewAttempt(input: {
   const runnerCmd = runnerCommand(
     RUNNER_PATH,
     level,
-    RUNNER_INPUT_PATH,
+    runnerInputPath,
     recheckInput !== undefined ? RECHECK_OUTPUT_PATH : undefined,
     prContext !== undefined ? REPORT_OUTPUT_PATH : undefined,
   );

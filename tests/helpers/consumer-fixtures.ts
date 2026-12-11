@@ -25,10 +25,14 @@ import {
   RUNNER_INPUT_PATH,
   RUNNER_PATH,
   runnerCommand,
-  writeJsonCommand,
 } from "../../src/pipeline/gitops";
 import type { GitOpsCommands } from "../../src/pipeline/gitops";
-import type { ExecObserve, ReviewSandbox, SandboxObservation } from "../../src/pipeline/sandbox";
+import type {
+  ExecObserve,
+  ReviewSandbox,
+  SandboxObservation,
+  WriteFileOutcome,
+} from "../../src/pipeline/sandbox";
 import { APPLIED_MODEL_PATH, REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import { RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
 import { REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
@@ -345,15 +349,17 @@ const DEFAULT_GITOPS = gitOpsCommandsFor({
  * note: The runner exec for EVERY legal tier, with and without the optional
  * `--recheck-out`: the consumer forwards the resolved review depth verbatim.
  */
-/** note: The paid runner's command shapes — the boundary a case can assert was never reached. */
-export const RUNNER_CMDS: ReadonlySet<string> = new Set(
-  REVIEW_LEVELS.flatMap((level) => [
-    runnerCommand(RUNNER_PATH, level, RUNNER_INPUT_PATH),
-    runnerCommand(RUNNER_PATH, level, RUNNER_INPUT_PATH, RECHECK_OUTPUT_PATH),
-    runnerCommand(RUNNER_PATH, level, RUNNER_INPUT_PATH, undefined, REPORT_OUTPUT_PATH),
-    runnerCommand(RUNNER_PATH, level, RUNNER_INPUT_PATH, RECHECK_OUTPUT_PATH, REPORT_OUTPUT_PATH),
-  ]),
+/**
+ * The paid runner's command SHAPES — the boundary a case can assert was never
+ * reached. The input path carries a per-execution UUID suffix, so the shapes
+ * are prefix-matched rather than enumerated.
+ */
+const RUNNER_CMD_PREFIXES = REVIEW_LEVELS.map(
+  (level) => `bun run '${RUNNER_PATH}' --level '${level}' --input '${RUNNER_INPUT_PATH}.`,
 );
+export const RUNNER_CMDS = {
+  has: (command: string): boolean => RUNNER_CMD_PREFIXES.some((prefix) => command.startsWith(prefix)),
+};
 const DIFF_READ = boundedFileReadCommand(DIFF_PATH, DIFF_PREFETCH_MAX_BYTES);
 const RECHECK_DOC_READ = readRecheckCommand(RECHECK_OUTPUT_PATH);
 const RECHECK_STATUS_READ = readRecheckStatusCommand(RECHECK_STATUS_PATH);
@@ -374,7 +380,12 @@ const INCREMENT_DIFF = aroundSha(
 );
 const FETCH_DEPTH_ONE = aroundSha(fetchDepthOneCommand(CLONE_DIR, SHA_PROBE));
 const LOCAL_DIFF = aroundSha(localDiffCommand(CLONE_DIR, SHA_PROBE, SHA_PROBE, DIFF_PATH));
-const WRITE_INPUT_PROBE = writeJsonCommand(RUNNER_INPUT_PATH);
+/**
+ * The fake's call label for the runner-input file write. The write is an RPC to
+ * `Files.writeFile`, not a shell command, so `calls` records this synthetic
+ * marker at the position the write occupied in the flow.
+ */
+export const WRITE_INPUT_FILE = `writeFile:${RUNNER_INPUT_PATH}`;
 
 export type FakeSandboxState = {
   calls: Array<{ cmd: string; opts?: unknown }>;
@@ -403,6 +414,8 @@ export type FakeSandboxState = {
   incrementDiffExitCode: number;
   incrementDiffStderr: string;
   writeInputExitCode: number;
+  /** Overrides the write outcome (a pre-paid fault); unset derives it from `writeInputExitCode`. */
+  writeInputOutcome: Exclude<WriteFileOutcome["kind"], "written"> | undefined;
   writtenInputJson: string | undefined;
   prBodyContent: string;
   prBodyExitCode: number;
@@ -490,6 +503,7 @@ export function initialFakeSandboxState(): FakeSandboxState {
     incrementDiffExitCode: 0,
     incrementDiffStderr: "",
     writeInputExitCode: 0,
+    writeInputOutcome: undefined,
     writtenInputJson: undefined,
     prBodyContent: "",
     prBodyExitCode: 1,
@@ -571,14 +585,6 @@ function answerCommand(cmd: string, opts: unknown, state: FakeSandboxState): Exe
       return { stdout: state.numstatStdout, stderr: state.numstatStderr, exitCode: state.numstatExitCode };
     default:
       break;
-  }
-  if (cmd === WRITE_INPUT_PROBE) {
-    const stdin = (opts as { stdin?: string } | undefined)?.stdin;
-    if (stdin === undefined) {
-      throw new Error("fake sandbox: runner-input write arrived without a stdin payload");
-    }
-    state.writtenInputJson = Buffer.from(stdin, "base64").toString("utf8");
-    return { stdout: "", stderr: "", exitCode: state.writeInputExitCode };
   }
   if (cmd === RECHECK_DOC_READ) {
     if (state.recheckFileExitCode !== 0) {
@@ -740,6 +746,27 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
       }
       return answerCommand(cmd, opts, state);
     }),
+    writeFile: mock(
+      async (_marker: string, path: string, content: Uint8Array, opts?: { deadlineEpochMs: number }) => {
+        state.calls.push({
+          cmd: `${WRITE_INPUT_FILE}:${path}`,
+          opts: { path, bytes: content.byteLength, deadlineEpochMs: opts?.deadlineEpochMs },
+        });
+        const outcome: WriteFileOutcome["kind"] =
+          state.writeInputOutcome ??
+          (state.writeInputExitCode === 0
+            ? "written"
+            : state.writeInputExitCode === 124
+              ? "deadline-spent"
+              : "failed");
+        if (outcome === "written") {
+          state.writtenInputJson = new TextDecoder().decode(content);
+          return { kind: "written" as const };
+        }
+        if (outcome === "failed") return { kind: "failed" as const, cause: "Error: write failed" };
+        return (outcome === "deadline-spent" ? { kind: outcome, remainingMs: 0 } : { kind: outcome }) as WriteFileOutcome;
+      },
+    ),
     provision: mock(async (_marker: string, _opts?: unknown) => {
       state.provisionCalls += 1;
       return { kind: state.provisionOutcome } as const;

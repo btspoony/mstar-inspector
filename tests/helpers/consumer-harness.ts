@@ -64,6 +64,7 @@ export type ConsumerHarness = {
     runCommand: (cmd: string, opts?: unknown) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
     provision: (marker: string, opts?: unknown) => Promise<{ kind: "provisioned" | "unavailable" | "retired" }>;
     runMarked: (marker: string, cmd: string, opts?: unknown) => Promise<MarkedRun>;
+    writeFile: ReviewSandbox["writeFile"];
     destroyMarked: (marker: string) => Promise<"destroyed" | "stopped" | "unknown">;
     destroy: () => Promise<void>;
     observeProcess: ReviewSandbox["observeProcess"];

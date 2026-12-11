@@ -696,11 +696,12 @@ both columns, independently of sandbox teardown. Input ADMISSION is decided insi
 exact snapshot is inspected against the workspace's `adoption_input_max_bytes`, read ONCE there and
 clamped to the platform ceiling (`WORKFLOW_INPUT_MAX_BYTES`); an absent, retired or unreadable choice
 answers the SAME ceiling rather than inventing a stricter bound. The ceiling is derived from the
-ARTIFACT transport, not from the Workflow step result. The runner input is one document, base64-encoded
-onto the sandbox exec stdin: its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = floor((MAX_EXEC_STDIN_BYTES -
-ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3` (1,523,712 bytes), reserved for two provider credential blobs at
-the existing per-provider bounds. The admission ceiling is
-`WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (1,302,528
+runner-input FILE transport, not from the Workflow step result and no longer from the credential stdin
+pipe. The runner input is one document streamed to a sandbox file by the Sandbox SDK
+`Files.writeFile`; its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = MAX_RUNNER_INPUT_FILE_BYTES` (8 MiB,
+the documented platform file cap), with no base64 expansion and no sharing with the credential stdin
+payload. The admission ceiling is
+`WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (8,167,424
 bytes). `PROVIDER_CONFIG_RESERVE_BYTES` (221,184) is a NOMINAL reserve for the COMMON declaration
 shape — `MAX_CUSTOM_PROVIDER_COUNT` providers, each a 2,048-byte base URL, up to
 `MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters, plus JSON
