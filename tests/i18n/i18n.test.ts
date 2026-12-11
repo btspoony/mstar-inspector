@@ -4,6 +4,7 @@ import { zhCN } from "../../src/i18n/zh-CN";
 import { LOCALE_COOKIE, LOCALES, resolveLocale, serializeLocaleCookie, type Locale } from "../../src/i18n/resolve";
 import { dictionaries, isDictionaryKey, t, type DictionaryKey } from "../../src/i18n/t";
 import { NAV_ITEMS } from "../../src/i18n/nav";
+import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 
 function collectKeys(node: Record<string, unknown>, prefix = ""): string[] {
   const out: string[] = [];
@@ -82,6 +83,20 @@ describe("t() interpolation", () => {
 
   test("a missing param leaves the {placeholder} literal in place", () => {
     expect(t("en", "notice.success.invited")).toBe("Invited {login} — they can accept from this workspace now.");
+  });
+
+  test("review input limit copy interpolates the shared platform ceiling", () => {
+    for (const locale of LOCALES) {
+      for (const key of [
+        "workspace.reviewInputMaxBytesDescription",
+        "workspace.reviewInputMaxBytesRange",
+        "workspace.reviewInputMaxBytesUnreadable",
+      ] as const) {
+        const rendered = t(locale, key, { min: 1, max: WORKFLOW_INPUT_MAX_BYTES });
+        expect(rendered, `${locale} ${key}`).toContain(String(WORKFLOW_INPUT_MAX_BYTES));
+        expect(rendered, `${locale} ${key}`).not.toMatch(/\{(?:min|max)\}/);
+      }
+    }
   });
 
   test("language toggle label pair: en shows 中文, zh_CN shows EN", () => {

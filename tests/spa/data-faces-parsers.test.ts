@@ -18,6 +18,7 @@ import {
   parseUsableBots,
 } from "../../src/spa/pages/data";
 import { CHAIN_MULTIPLIER_MAX, RP_PER_CREDIT_MAX } from "../../src/contracts/rp-limits";
+import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 
 const chainRow = {
   position: 0,
@@ -741,13 +742,13 @@ describe("repository authorization handoff", () => {
 });
 
 describe("workspace adoption-input bound parsers", () => {
-  const valid = { max_bytes: 262_144, min: 1, max: 917_504, degraded: false };
+  const valid = { max_bytes: 262_144, min: 1, max: WORKFLOW_INPUT_MAX_BYTES, degraded: false };
 
   test("parses every wire field and refuses a payload missing or mistyping one", () => {
     expect(parseReviewInputMaxBytesSettings(valid)).toEqual({
       maxBytes: 262_144,
       min: 1,
-      max: 917_504,
+      max: WORKFLOW_INPUT_MAX_BYTES,
       degraded: false,
     });
     expect(parseReviewInputMaxBytesSettings({ ...valid, degraded: true })?.degraded).toBe(true);
@@ -757,7 +758,7 @@ describe("workspace adoption-input bound parsers", () => {
       { ...valid, max_bytes: undefined },
       { ...valid, max_bytes: "262144" },
       { ...valid, min: undefined },
-      { ...valid, max: "917504" },
+      { ...valid, max: String(WORKFLOW_INPUT_MAX_BYTES) },
       { ...valid, degraded: "false" },
     ]) {
       expect(parseReviewInputMaxBytesSettings(bad), JSON.stringify(bad)).toBeNull();

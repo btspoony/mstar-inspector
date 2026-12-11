@@ -932,14 +932,14 @@ export const en = {
       "The stored review concurrency could not be read, so reviews may be running one at a time. The numbers shown are a fallback. Saving a value from {min} to {max} sets this workspace's value, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
     reviewInputMaxBytesHeading: "Adoption input limit",
     reviewInputMaxBytesDescription:
-      "Largest pull request input (in bytes) handed to a review step. When unset, the effective default is the platform hard cap of 917,504 bytes; larger inputs are refused before paid review work starts.",
+      "Largest pull request input (in bytes) handed to a review step. When unset, the effective default is the platform hard cap of {max} bytes; larger inputs are refused before paid review work starts.",
     reviewInputMaxBytesLabel: "Maximum input size (bytes)",
     reviewInputMaxBytesSave: "Save input limit",
     reviewInputMaxBytesSaved: "Adoption input limit updated.",
     reviewInputMaxBytesFailed: "Could not change the adoption input limit — try again.",
-    reviewInputMaxBytesRange: "Accepts {min}–{max} bytes. Platform hard cap: 917,504 bytes.",
+    reviewInputMaxBytesRange: "Accepts {min}–{max} bytes. Platform hard cap: {max} bytes.",
     reviewInputMaxBytesUnreadable:
-      "The stored adoption input limit could not be read, so reviews fall back to the platform hard cap of 917,504 bytes. Saving a value from {min} to {max} sets this workspace's limit, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
+      "The stored adoption input limit could not be read, so reviews fall back to the platform hard cap of {max} bytes. Saving a value from {min} to {max} sets this workspace's limit, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
     deleteHeading: "Delete workspace",
     deleteDescription: "Permanently removes this workspace and all its data (owner only).",
     deleteButton: "Delete workspace",
