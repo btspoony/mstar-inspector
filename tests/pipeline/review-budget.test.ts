@@ -1,4 +1,8 @@
-import { MAX_KEYS_PER_PROVIDER, MAX_PROVIDER_KEY_LENGTH } from "../../src/dashboard/app-config-store";
+import {
+  MAX_CUSTOM_PROVIDER_COUNT,
+  MAX_KEYS_PER_PROVIDER,
+  MAX_PROVIDER_KEY_LENGTH,
+} from "../../src/dashboard/app-config-store";
 import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
 import { describe, expect, test } from "bun:test";
 
@@ -11,6 +15,7 @@ import {
   ROUND_BUDGET_MS,
   postRunnerReserveMs,
   reviewGuardTtlSeconds,
+  RUNNER_DOCUMENT_MAX_BYTES,
   WORKFLOW_INPUT_MAX_BYTES,
   WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
   getWorkspaceAdoptionInputMaxBytes,
@@ -664,11 +669,17 @@ describe("workspace adoption-input bound", () => {
 
 
 describe("the artifact ceiling derivation", () => {
-  test("the ceiling follows the exec stdin transport with a named credential reserve", () => {
+  test("the ceiling follows the exec stdin transport with named credential and provider reserves", () => {
     const reserve = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROVIDER_KEY_LENGTH;
-    expect(WORKFLOW_INPUT_MAX_BYTES).toBe(Math.floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3);
-    // The accepted maximum, base64-encoded, fits under the transport cap exactly.
-    expect(Math.ceil(WORKFLOW_INPUT_MAX_BYTES / 3) * 4).toBe(MAX_EXEC_STDIN_BYTES - reserve);
+    const providerConfig = MAX_CUSTOM_PROVIDER_COUNT * MAX_PROVIDER_KEY_LENGTH;
+    expect(RUNNER_DOCUMENT_MAX_BYTES).toBe(Math.floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3);
+    // base64 of the whole DOCUMENT exactly fits the transport less the reserve.
+    expect(Math.ceil(RUNNER_DOCUMENT_MAX_BYTES / 3) * 4).toBe(MAX_EXEC_STDIN_BYTES - reserve);
+    // The admission ceiling leaves the provider configuration its room, so
+    // artifact + provider config at their maxima is exactly the document ceiling.
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBe(RUNNER_DOCUMENT_MAX_BYTES - providerConfig);
+    expect(WORKFLOW_INPUT_MAX_BYTES + providerConfig).toBe(RUNNER_DOCUMENT_MAX_BYTES);
+    expect(Math.ceil(WORKFLOW_INPUT_MAX_BYTES / 3) * 4).toBeLessThan(MAX_EXEC_STDIN_BYTES - reserve);
     // The CI recheck fixture (1,050,634 bytes) is admitted; the cap stays below
     // the 1.5 MiB the base64 expansion would consume with no reserve.
     expect(WORKFLOW_INPUT_MAX_BYTES).toBeGreaterThan(1_050_634);

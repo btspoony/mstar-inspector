@@ -8,7 +8,7 @@
 -- constraint is what the runner-input document must cross — the sandbox exec
 -- stdin, base64-encoded, under `MAX_EXEC_STDIN_BYTES` (2 MiB).
 -- `src/review-budget.ts` derives the new ceiling
--- (`WORKFLOW_INPUT_MAX_BYTES`, 1,523,712) with an explicit credential/transport
+-- (`WORKFLOW_INPUT_MAX_BYTES`, 1,490,944) with an explicit credential/transport
 -- reserve; the literal below is that constant, asserted by the migration tests.
 --
 -- SQLite cannot ALTER a CHECK, so `workspaces` is rebuilt with the 0032 recipe
@@ -44,7 +44,7 @@ CREATE TABLE workspaces_staging (
     CHECK (default_review_enabled IN (0, 1)),
   default_app_id TEXT REFERENCES github_apps(id),
   adoption_input_max_bytes INTEGER
-    CHECK (adoption_input_max_bytes BETWEEN 1 AND 1523712
+    CHECK (adoption_input_max_bytes BETWEEN 1 AND 1490944
            AND adoption_input_max_bytes = CAST(adoption_input_max_bytes AS INTEGER))
 );
 
@@ -85,7 +85,7 @@ CREATE TABLE workspaces (
     CHECK (default_review_enabled IN (0, 1)),
   default_app_id TEXT REFERENCES github_apps(id),
   adoption_input_max_bytes INTEGER
-    CHECK (adoption_input_max_bytes BETWEEN 1 AND 1523712
+    CHECK (adoption_input_max_bytes BETWEEN 1 AND 1490944
            AND adoption_input_max_bytes = CAST(adoption_input_max_bytes AS INTEGER))
 );
 
