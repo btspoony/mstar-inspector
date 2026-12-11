@@ -22,6 +22,7 @@ export const FAILURE_CODES = [
   "review.budget.preparation_spent",
   "review.budget.runner_spent",
   "review.input.oversized",
+  "review.input.config_changed",
   "review.paid.reply_lost",
   "review.output.invalid",
   "review.output.degraded_published",
@@ -79,6 +80,8 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
     "This review used up its time budget while analysing the changes. Nothing was published.",
   "review.input.oversized":
     "This review was refused because the material prepared for it is larger than the review input limit allows. Nothing was charged. Reduce the size of this change, then trigger a new review; the limit can only be changed within the platform's maximum.",
+  "review.input.config_changed":
+    "This review was already charged, but the provider settings it depends on changed before it could run, so it was not started again. Nothing further was charged; start a new review.",
   "review.paid.reply_lost":
     "The review process was started but its result never came back. Whether it finished is unknown, and nothing was published.",
   "review.output.invalid":

@@ -703,13 +703,16 @@ describe("the artifact ceiling derivation", () => {
     // base URL and 128 model ids of 128 characters each.
     const providers = Array.from({ length: MAX_CUSTOM_PROVIDER_COUNT }, (_, index) => ({
       provider_id: `provider-${index}`,
-      base_url: `https://${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - 2)}.io/v1`,
+      base_url: `${"https://"}${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - ".io/v1".length)}.io/v1`,
       model_ids: Array.from({ length: MAX_CUSTOM_PROVIDER_MODEL_IDS }, (_unused, model) =>
         `${model}`.padStart(MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH, "m"),
       ),
       label: "x".repeat(64),
       api: "openai-completions" as const,
     }));
+    for (const provider of providers) {
+      expect(provider.base_url.length).toBe(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH);
+    }
     const measured = runnerProviderConfigDocumentBytes(
       { primary: "anthropic/claude-sonnet-4-5", secondary: "anthropic/claude-haiku-4-5" },
       providers as never,

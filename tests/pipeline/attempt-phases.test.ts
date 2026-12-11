@@ -4779,7 +4779,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     /** The durable facts of a terminal mismatch settlement on a failed journal. */
     function expectTerminalMismatch(db: TestD1, runs: number): void {
       const rows = failureRows(db);
-      console.log("DEBUG terminal", JSON.stringify(rows), JSON.stringify(db.raw.prepare("SELECT settled_ms, settled_effects, settling_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(ATTEMPT_ID)));
       expect(rows).toHaveLength(1);
       expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
       expect(rows[0]!.error).toContain("admitted artifact");
@@ -4807,26 +4806,71 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       seedFailedJournal(db, payload);
       replaceStoredArtifact(db);
       const runs = paidRuns();
+      await acquireInflight(
+        db as never,
+        {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        },
+      );
 
       await reconcileReviewRoute(env as never, Date.now());
 
       // A failed journal published no body: this attempt owns its terminal
       // failure, written on the admission's identity with no prepared bytes.
-      // (Its frozen Check still owns the final settlement, so `settled_ms`
-      // stays open here — the durable row and effects are the ownership.)
+      // Its frozen Check still owns the final settlement, so `settled_ms` —
+      // and therefore cleanup — stays open: the durable row and effects ARE
+      // the ownership here.
       expectTerminalMismatch(db, runs);
+      expect(db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID)).toHaveLength(1);
     });
 
-    test("a failed journal already present at expiry settles terminally", async () => {
+    test("a failed journal already present at expiry settles terminally and cleans up", async () => {
       const recorder = checkRecorder();
       const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
       seedFailedJournal(db, payload);
       replaceStoredArtifact(db);
       const runs = paidRuns();
+      await acquireInflight(
+        db as never,
+        {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        },
+      );
 
       await reconcileReviewRoute(env as never, Date.now());
 
       expectTerminalMismatch(db, runs);
+      // No frozen Check in this fixture: terminal ownership permits the
+      // settlement AND its cleanup (the admission slot is released).
+      const handoff = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null };
+      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      expect(db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID)).toEqual([]);
     });
 
     test("the route adopts the stored result exactly once and never pays again", async () => {

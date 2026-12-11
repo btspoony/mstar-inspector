@@ -3837,6 +3837,17 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
   if (err instanceof MovedHeadError && ctx.phase === "prepare") {
     return { ...base, class: "moved-head", phase: "prepare" };
   }
+  if (err instanceof WorkflowInputConfigChangedError) {
+    // The attempt was charged before this decision: the record must say the
+    // configuration changed, never that nothing was charged.
+    return {
+      ...base,
+      headSha: ctx.headSha ?? err.headSha,
+      class: "failure",
+      code: "review.input.config_changed",
+      sendAttemptPublicationId: null,
+    };
+  }
   if (err instanceof WorkflowInputOverflowError) {
     // A deterministic refusal, so it is a TERMINAL record rather than a throw:
     // the platform's retry policy never sees it, and nothing paid was started.
@@ -5254,13 +5265,8 @@ export async function reviewAttempt(
   const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
   if (admittedDecision !== null) {
     const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
-    if (!providerConfigMatchesAdmission(admittedDecision, providerConfig)) {
-      throw new WorkflowInputOverflowError(
-        admittedDecision.bytes + providerConfig.bytes,
-        WORKFLOW_INPUT_MAX_BYTES,
-        ["provider_config"],
-        ref.payload.head_sha ?? "",
-      );
+    if (configBindingState(admittedDecision, providerConfig) !== "ok") {
+      throw new WorkflowInputConfigChangedError(ref.payload.head_sha ?? "");
     }
   }
   const progress = beginProgress();
@@ -7402,6 +7408,18 @@ export class WorkflowInputOverflowError extends Error {
   }
 }
 
+/**
+ * The provider configuration resolved for a NEW paid step is not the one the
+ * attempt was charged with. Distinct from the size refusal: the charge stands,
+ * so the public text must not claim otherwise.
+ */
+export class WorkflowInputConfigChangedError extends Error {
+  constructor(readonly headSha: string | null) {
+    super("the provider configuration changed since this input was admitted");
+    this.name = "WorkflowInputConfigChangedError";
+  }
+}
+
 /** The heaviest retained prepared fields, by serialized UTF-8 size. */
 function heaviestSections(prepared: PreparedAttempt): string[] {
   const encoder = new TextEncoder();
@@ -7662,6 +7680,18 @@ export async function admitAttemptInput(
   const stored = await readStoredAdmission(deps, ref, providerConfig);
   if (stored.kind === "artifact") return { kind: "admitted", prepared: stored.prepared };
   if (stored.kind === "fault") throw new Error(stored.detail);
+  if (stored.kind === "config-changed") {
+    return { kind: "refused", failure: configChangedPhaseFailure(ref, stored.headSha) };
+  }
+  if (stored.kind === "overflow") {
+    const overflow = {
+      bytes: stored.bytes,
+      limit: WORKFLOW_INPUT_MAX_BYTES,
+      sections: ["provider_config"],
+    };
+    await recordInputRefusalAtomic(deps, ref, prepared.headSha, overflow);
+    return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, overflow) };
+  }
 
   const bound = await getWorkspaceAdoptionInputMaxBytes(db, ref.usageWorkspaceId);
   const inspection = inspectWorkflowInput(ref, prepared, bound.maxBytes);
@@ -7726,6 +7756,8 @@ async function readStoredAdmission(
 ): Promise<
   | { kind: "artifact"; prepared: PreparedAttempt }
   | { kind: "none" }
+  | { kind: "config-changed"; headSha: string }
+  | { kind: "overflow"; bytes: number }
   | { kind: "fault"; detail: string }
 > {
   const db = deps.env.DB as unknown as D1Like;
@@ -7765,14 +7797,10 @@ async function readStoredAdmission(
     // The configuration the decision was charged with is part of the decision:
     // a replay that resolves a DIFFERENT one (or one that no longer fits) must
     // not take a paid step.
-    if (
-      providerConfig !== null &&
-      !providerConfigMatchesAdmission(admission, providerConfig)
-    ) {
-      return {
-        kind: "fault",
-        detail: "the provider configuration changed since this input was admitted — refusing the paid step",
-      };
+    if (providerConfig !== null && configBindingState(admission, providerConfig) !== "ok") {
+      // The attempt was already charged: refuse the NEW paid step with the
+      // accurate post-charge classification, not the "nothing was charged" one.
+      return { kind: "config-changed", headSha: decoded.prepared.headSha };
     }
     return { kind: "artifact", prepared: decoded.prepared };
   }
@@ -7783,6 +7811,11 @@ async function readStoredAdmission(
       kind: "fault",
       detail: "the stored adoption input exceeds the current bound — refusing the paid step",
     };
+  }
+  // This window can still precede a charge, so the ACTUAL configuration must fit
+  // BEFORE the decision (and the charge that follows it) is taken.
+  if (providerConfig !== null && !documentFitsTransport(bytes, providerConfig.bytes)) {
+    return { kind: "overflow", bytes: bytes + providerConfig.bytes };
   }
   await recordInputAdmissionOnce(
     deps,
@@ -7798,18 +7831,38 @@ async function readStoredAdmission(
 /**
  * Whether THIS configuration is the one the decision was charged with and still
  * fits beside the admitted artifact. An unbound decision (written before the
- * binding) is accepted only when the document still fits.
+ * binding) is accepted only when the document still fits. Both failure kinds are
+ * POST-charge conditions, so neither may claim that nothing was charged.
  */
-function providerConfigMatchesAdmission(
+function configBindingState(
   admission: KnownInputAdmission,
   providerConfig: ProviderConfigMeasure,
-): boolean {
-  if (!documentFitsTransport(admission.bytes, providerConfig.bytes)) return false;
-  if (admission.providerConfigDigest === undefined) return true;
-  return (
-    admission.providerConfigDigest === providerConfig.digest &&
+): "ok" | "changed" | "overflow" {
+  if (!documentFitsTransport(admission.bytes, providerConfig.bytes)) return "overflow";
+  if (admission.providerConfigDigest === undefined) return "ok";
+  return admission.providerConfigDigest === providerConfig.digest &&
     admission.providerConfigBytes === providerConfig.bytes
+    ? "ok"
+    : "changed";
+}
+
+/** The terminal record for a post-charge configuration change. */
+function configChangedPhaseFailure(ref: AttemptRef, headSha: string): PhaseFailure {
+  const failure = phaseFailureRecord(
+    {
+      phase: "prepare",
+      stage: "pipeline",
+      headSha,
+      runnerReturned: false,
+      tier: ref.level,
+      budgetMs: 0,
+      changedLines: null,
+      sendAttemptPublicationId: null,
+    },
+    new WorkflowInputConfigChangedError(headSha),
   );
+  if (failure === null) throw new Error("the config-changed refusal produced no phase record");
+  return failure;
 }
 
 /** Record the admission once; a write that cannot prove the decision is a fault. */
