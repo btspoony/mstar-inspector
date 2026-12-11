@@ -3,6 +3,7 @@ import { createMigratedTestD1, createTestD1, migrationNumber, migrationsAfter, s
 import { applyMigrations } from "../helpers/migration-shapes";
 import {
   createTargetsStore,
+  getWorkspaceReviewDefaults,
   readEffectiveTargetSettings,
 } from "../../src/dashboard/targets-store";
 
@@ -104,7 +105,7 @@ describe("the store exposes the target-owned draft switch", () => {
     return db;
   }
 
-  test("a draft-only save writes review_drafts and leaves follow and every other column alone", async () => {
+  test("a draft-only save overrides that one setting and leaves the other columns alone", async () => {
     const d = db();
     seedStoreTarget(d, "t-follow", 11001, 1);
     seedStoreTarget(d, "t-own", 11002, 0);
@@ -121,18 +122,21 @@ describe("the store exposes the target-owned draft switch", () => {
         .get(),
     ).toEqual({
       review_drafts: 0,
-      follow_workspace_defaults: 1,
+      // The draft bit alone is overridden now, so the global switch reads 0
+      // while every other column keeps answering from the workspace.
+      follow_workspace_defaults: 0,
       review_trigger_mode: "manual",
       review_level: "deep",
       check_min_score: 70,
       check_pass_verdicts: '["ship it"]',
     });
 
-    // 0108: the workspace default answers while inheriting, so the row's copy
-    // is inert exactly like the policy columns.
     expect((await readEffectiveTargetSettings(d, (await store.getInWorkspace(WS, "t-follow"))!)).reviewDrafts).toBe(
-      true,
+      false,
     );
+    expect(
+      (await readEffectiveTargetSettings(d, (await store.getInWorkspace(WS, "t-follow"))!)).triggerMode,
+    ).toBe((await getWorkspaceReviewDefaults(d, WS)).triggerMode);
     expect((await readEffectiveTargetSettings(d, (await store.getInWorkspace(WS, "t-own"))!)).reviewDrafts).toBe(true);
 
     expect(await store.setReviewConfig(WS, "t-own", { reviewDrafts: false })).toBe(true);
