@@ -719,7 +719,9 @@ dependent on the OWN usage row landing, so a lost decision leaves no pin, no con
 debit. The caller then re-reads the durable facts and proceeds only when the durable usage row is its
 own and the durable binding is still the configuration it billed; nothing executes on a decision that
 moved. The fresh prepare charges with ITS measured configuration digest (never a fresh competitor
-read), and a bare pipeline call that owns no handoff row keeps the exempt path. Because the RP-only
+read); a bare pipeline call that owns no handoff row keeps the exempt path. An admission written
+before the binding existed is UNBOUND, not "matching": it is rebound to the measured configuration
+before it may bill, and an unbound decision never counts as the post-charge match. Because the RP-only
 metering catch absorbs a lost-decision charge fault and still returns `prepared`, the review-step
 guard — not the prepare — is what prevents an uncharged execution. The refusal's recorded head is the
 RESOLVED admitted head, never a nullable event head. The artifact-only window likewise refuses an
