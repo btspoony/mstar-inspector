@@ -7329,37 +7329,6 @@ function recoveryDiscussion(discussion: Discussion): Discussion {
  * - the target rows keep the identity fingerprint fields, never the body;
  * - the discussions keep coverage/digest/thread snapshots only.
  */
-/**
- * The COMPACT projection the collect/publish boundary works from: message bodies
- * and report context are dropped there, and only there. The stored artifact keeps
- * the full paid input, so a replay hands the paid step exactly what the first
- * attempt prepared.
- */
-export function recoveryPrepared(prepared: PreparedAttempt): PreparedAttempt {
-  return {
-    ...prepared,
-    reconFacts: [],
-    recheckInput:
-      prepared.recheckInput === undefined
-        ? undefined
-        : {
-            schema: prepared.recheckInput.schema,
-            headSha: prepared.recheckInput.headSha,
-            targets: [],
-            evidence: [],
-            discussion: recoveryDiscussion(prepared.recheckInput.discussion),
-          },
-    prContext: undefined,
-    seatSelection: undefined,
-    targets: prepared.targets.map((target) => ({
-      ...target,
-      original: { ...target.original, body: "" },
-    })),
-    discussion: recoveryDiscussion(prepared.discussion),
-    askedDiscussion: recoveryDiscussion(prepared.askedDiscussion),
-  };
-}
-
 /** How many heaviest retained fields an overflow attributes. */
 const OVERFLOW_SECTIONS_MAX = 3;
 
@@ -7452,14 +7421,60 @@ export function inspectWorkflowInput(
     return { kind: "unserializable" };
   }
   if (full.bytes <= limit) return { kind: "ok", json: full.json, bytes: full.bytes, limit };
-  let compact: { json: string; bytes: number };
-  try {
-    compact = measureSnapshot(ref, recoveryPrepared(prepared));
-  } catch {
-    return { kind: "unserializable" };
-  }
-  if (compact.bytes <= limit) return { kind: "ok", json: compact.json, bytes: compact.bytes, limit };
+  // The full input is never truncated or projected to fit: the ceiling derives
+  // from the artifact transport, so an input above it is a policy refusal.
   return { kind: "overflow", bytes: full.bytes, limit, sections: heaviestSections(prepared) };
+}
+
+/**
+ * The durable review input a Workflow step hands over: identity, never bodies.
+ * The full artifact stays in D1 (`review_attempt_handoffs.workflow_input_json`);
+ * the step-loading side resolves this reference and refuses before any paid work
+ * when it is missing, corrupt or names another attempt.
+ */
+export type ArtifactRef = {
+  attemptId: string;
+  headSha: string;
+  bytes: number;
+  digest: string;
+};
+
+/**
+ * Resolve an artifact reference to the FULL prepared input. Throws (never
+ * returns a projection) when the artifact is absent, its digest or size does not
+ * match the reference, or it does not round-trip to this attempt — the caller
+ * must refuse the paid step, not review something else.
+ */
+export async function loadAdmittedArtifact(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  artifact: ArtifactRef,
+): Promise<PreparedAttempt> {
+  if (artifact.attemptId !== ref.attemptId) {
+    throw new Error("the artifact reference names another attempt — refusing the paid step");
+  }
+  const db = deps.env.DB as unknown as D1Like;
+  const json = await readWorkflowInput(db, ref.attemptId);
+  if (json === null) {
+    throw new Error("the admitted adoption input is missing from the attempt — refusing the paid step");
+  }
+  if ((await sha256Hex(json)) !== artifact.digest) {
+    throw new Error("the admitted artifact does not match its digest — refusing the paid step");
+  }
+  if (new TextEncoder().encode(json).byteLength !== artifact.bytes) {
+    throw new Error("the admitted artifact does not match its recorded size — refusing the paid step");
+  }
+  const handoff = await readAttemptHandoff(db, deliveryKeyOf(ref.payload));
+  const decoded = decodeWorkflowInput(json, {
+    attemptId: ref.attemptId,
+    payload: ref.payload,
+    deadlineMs: ref.deadlineMs,
+    reviewedHeadSha: handoff?.reviewedHeadSha ?? null,
+  });
+  if (decoded === null || decoded.prepared.headSha !== artifact.headSha) {
+    throw new Error("the admitted artifact does not round-trip to this attempt — refusing the paid step");
+  }
+  return decoded.prepared;
 }
 
 /** What the prepare's ONE input admission concluded. */

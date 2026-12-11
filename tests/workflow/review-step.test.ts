@@ -5,7 +5,10 @@ import "../helpers/cloudflare-workers-mock";
 
 import { createConsumerHarness, makePayload } from "../helpers/consumer-harness";
 import {
+  createSeededTestD1,
   registerGitOpsCommands,
+  seedOpenTarget,
+  seedPriorPublication,
   SHA,
   TEST_APP_ID,
   TEST_OWNER,
@@ -29,6 +32,8 @@ import {
   requiredClassifiedEventStatement,
 } from "../../src/store/attempt-log-store";
 import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
+import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
+import { STEP_RESULT_MAX_BYTES, WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // module (and its pipeline graph) is evaluated.
@@ -952,5 +957,183 @@ describe("the refusal's measurement is durable before anything settles", () => {
     expect(results.filter((result) => result.results.length === 1)).toHaveLength(1);
     expect(results.filter((result) => result.results.length === 0)).toHaveLength(1);
     expect(classifiedRows(db)).toBe(1);
+  });
+});
+
+describe("the artifact-reference handoff", () => {
+  /** A step double with a durable store; `failOn` models an instance death. */
+  function checkpointedStep(store: Map<string, unknown>, failOn?: string): WorkflowStep {
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    return {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (store.has(name)) return store.get(name);
+        if (name === failOn) throw new Error(`the instance died before the ${name} step`);
+        const output = await inner(name, configOrCallback, maybeCallback);
+        store.set(name, output);
+        return output;
+      },
+    } as unknown as WorkflowStep;
+  }
+
+  function bigDiff(): string {
+    return [
+      "diff --git a/src/other.ts b/src/other.ts",
+      "index 3333333..4444444 100644",
+      "--- a/src/other.ts",
+      "+++ b/src/other.ts",
+      "@@ -1,2 +1,3 @@",
+      " export const a = 1;",
+      "+export const b = 2;",
+      " export const c = 3;",
+      "",
+    ].join("\n");
+  }
+
+  async function largeRecheckH() {
+    const h = createConsumerHarness();
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    h.sandbox.recheckFileContent = "";
+    h.sandbox.diffStdout = bigDiff();
+    const db = await createSeededTestD1();
+    await seedPriorPublication(db);
+    await seedOpenTarget(db, {
+      rowId: "eeeeeeee-0000-4000-8000-00000000000a",
+      findingId: "finding-oversized-neighbour",
+      original: {
+        title: "Oversized neighbour",
+        filePath: "src/b01.ts",
+        lineStart: 1,
+        lineEnd: 1,
+        body: "a".repeat(520 * 1024),
+      },
+      nowMs: 2_000,
+    });
+    await seedOpenTarget(db, {
+      rowId: "eeeeeeee-0000-4000-8000-00000000000b",
+      findingId: "finding-affordable",
+      original: {
+        title: "Affordable row",
+        filePath: "src/other.ts",
+        lineStart: 1,
+        lineEnd: 1,
+        body: "b".repeat(515_000),
+      },
+      nowMs: 2_100,
+    });
+    return { h, db };
+  }
+
+  test("the 1,050,634-byte recheck runs from D1 with full bodies and a small step result", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const steps: Array<{ name: string; result: unknown }> = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    const recording = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const output = await inner(name, configOrCallback, maybeCallback);
+        steps.push({ name, result: output });
+        return output;
+      },
+    } as unknown as WorkflowStep;
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), recording, async () => {});
+
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      outcome: { kind: string; artifact?: { attemptId: string; bytes: number; digest: string } };
+    };
+    expect(prepare.outcome.kind).toBe("prepared");
+    const artifact = prepare.outcome.artifact!;
+    // The step result is the REFERENCE, far below the step-result bound, while
+    // the artifact it names is a full input larger than that bound.
+    expect(new TextEncoder().encode(JSON.stringify(prepare)).byteLength).toBeLessThan(64 * 1024);
+    expect(new TextEncoder().encode(JSON.stringify(prepare)).byteLength).toBeLessThan(STEP_RESULT_MAX_BYTES);
+    expect(artifact.bytes).toBeGreaterThan(STEP_RESULT_MAX_BYTES);
+    expect(artifact.bytes).toBeLessThanOrEqual(WORKFLOW_INPUT_MAX_BYTES);
+    expect((await readAttemptEvents(db as never, ATTEMPT_ID)).length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(artifact.bytes);
+    // FULL bodies stay in D1; the runner input the sandbox received is base64 and
+    // still below the exec stdin cap.
+    expect(stored.json).toContain("a".repeat(1024));
+    expect(h.sandbox.writtenInputJson).toBeDefined();
+    const document = h.sandbox.writtenInputJson!;
+    expect(Math.ceil(new TextEncoder().encode(document).byteLength / 3) * 4).toBeLessThan(MAX_EXEC_STDIN_BYTES);
+    const recheck = (JSON.parse(document) as { recheck?: { targets?: unknown[] } }).recheck;
+    expect(recheck?.targets?.length).toBeGreaterThan(0);
+  });
+
+  test("a missing artifact refuses before any paid work", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const steps: Array<{ name: string; result: unknown }> = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    const recording = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const output = await inner(name, configOrCallback, maybeCallback);
+        steps.push({ name, result: output });
+        return output;
+      },
+    } as unknown as WorkflowStep;
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), recording, async () => {});
+
+    // Run 1 is interrupted right after its prepare RECORD, so nothing settles:
+    // the recorded reference is what run 2 replays.
+    const store = new Map<string, unknown>();
+    await expect(
+      runReviewAttemptWorkflow(
+        deps,
+        makeAttemptRef(payload, ATTEMPT_ID),
+        checkpointedStep(store, "settle-failure"),
+        async () => {},
+      ),
+    ).rejects.toThrow(/died before the settle-failure step/);
+
+    // Lose the artifact while the prepare RECORD survives: a replay must refuse
+    // the reference instead of reviewing something else, and launch nothing paid.
+    db.raw.prepare("UPDATE review_attempt_handoffs SET workflow_input_json = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+    const markedBefore = h.sandbox.markedCalls.length;
+    const replayed = store.get("prepare");
+    const cache = new Map<string, unknown>([["prepare", replayed]]);
+    const ranNames: string[] = [];
+    const replaying = {
+      ...base,
+      do: async (name: string, a: unknown, b?: unknown) => {
+        ranNames.push(name);
+        if (cache.has(name)) return cache.get(name);
+        return inner(name, a, b);
+      },
+    } as unknown as WorkflowStep;
+    const { deps: resumed } = await makeWorkflowDeps(h, { db });
+    resumed.background = { waitUntil: () => {} };
+    await runReviewAttemptWorkflow(resumed, makeAttemptRef(payload, ATTEMPT_ID), replaying, async () => {}).catch(
+      () => undefined,
+    );
+    // The reference is refused BEFORE the review step: no paid launch, and the
+    // fault is recorded rather than a review of something else.
+    expect(ranNames).not.toContain("review");
+    expect(h.sandbox.markedCalls.length).toBe(markedBefore);
+    // The stored artifact is still gone: the refusal did not re-create it.
+    expect(
+      (db.raw
+        .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { json: string | null }).json,
+    ).toBeNull();
   });
 });

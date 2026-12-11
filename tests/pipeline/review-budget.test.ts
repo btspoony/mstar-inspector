@@ -1,3 +1,5 @@
+import { MAX_KEYS_PER_PROVIDER, MAX_PROVIDER_KEY_LENGTH } from "../../src/dashboard/app-config-store";
+import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -657,5 +659,19 @@ describe("workspace adoption-input bound", () => {
     }
     expect(stored(db)).toBeNull();
     expect(audits(db)).toEqual([]);
+  });
+});
+
+
+describe("the artifact ceiling derivation", () => {
+  test("the ceiling follows the exec stdin transport with a named credential reserve", () => {
+    const reserve = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROVIDER_KEY_LENGTH;
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBe(Math.floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3);
+    // The accepted maximum, base64-encoded, fits under the transport cap exactly.
+    expect(Math.ceil(WORKFLOW_INPUT_MAX_BYTES / 3) * 4).toBe(MAX_EXEC_STDIN_BYTES - reserve);
+    // The CI recheck fixture (1,050,634 bytes) is admitted; the cap stays below
+    // the 1.5 MiB the base64 expansion would consume with no reserve.
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBeGreaterThan(1_050_634);
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBeLessThan(1.5 * 1024 * 1024);
   });
 });
