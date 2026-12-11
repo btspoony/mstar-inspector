@@ -36,7 +36,7 @@ export type SandboxImagePins = {
  * commit — a tag cannot yield the deref sha. The Dockerfile's `ref`/`tag`
  * comment pair, the engine manifest and the lock rows are hand-synced to it.
  */
-export const HARNESS_VERSION = "5.5.0";
+export const HARNESS_VERSION = "5.6.0";
 
 /** The `omp` image's build pins — the single declaration of its versioned inputs. */
 export const OMP_SANDBOX_IMAGE_PINS: SandboxImagePins = Object.freeze({
@@ -46,7 +46,7 @@ export const OMP_SANDBOX_IMAGE_PINS: SandboxImagePins = Object.freeze({
   bunVersion: "1.4.5",
   bunImageDigest: "sha256:3dddea58e1f8f2240eca906b023fedb944f9a8352515a35309fd0c879fe00aaa",
   harnessVersion: HARNESS_VERSION,
-  harnessRef: "c8653c125fed7f3fe01f29d0eb82b416ef095fb5",
+  harnessRef: "f5fb3242879c7dede69f3011ae27b603c7a05234",
   harnessCliVersion: HARNESS_VERSION,
 });
 
