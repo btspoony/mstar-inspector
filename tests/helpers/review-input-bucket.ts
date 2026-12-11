@@ -29,7 +29,7 @@ export type FakeReviewInputBucket = {
    * the seam for "the store handed this key back already old" and for a
    * concurrent settlement that lands before the pointer CAS.
    */
-  onPut?: (key: string, bytes: Uint8Array) => void;
+  onPut?: (key: string, bytes: Uint8Array) => void | Promise<void>;
   /** Run inside a head, before it reads: the seam a lands-after-the-CAS delete needs. */
   onHead?: (key: string) => void;
 };
@@ -86,7 +86,7 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
       const bytes = bytesOf(value);
       const uploaded = new Date();
       objects.set(key, { bytes, uploaded });
-      state.onPut?.(key, bytes);
+      await state.onPut?.(key, bytes);
       return objectOf(key, bytes, uploaded);
     },
     async get(key: string) {

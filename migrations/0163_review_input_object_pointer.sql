@@ -17,6 +17,16 @@
 -- by a migration that refuses while any non-null legacy value remains.
 ALTER TABLE review_attempt_handoffs ADD COLUMN workflow_input_key TEXT;
 
+-- A publication claim fences a key BEFORE its object exists, so the orphan sweep
+-- can never have selected it when the pointer lands — no matter how long the put
+-- → CAS delay is. The claim is deleted by the CAS that publishes the pointer; a
+-- claim whose publication never finished ages out with the same retention.
+CREATE TABLE review_input_claims (
+  object_key TEXT PRIMARY KEY,
+  attempt_id TEXT NOT NULL,
+  created_ms INTEGER NOT NULL
+);
+
 -- The pointer lookups (`workflow_input_key IN (...)`, used by the orphan sweep's
 -- candidate and pre-delete re-checks) must be index seeks, so this partial index
 -- LEADS with the key. The release duty orders by attempt_id over final rows and

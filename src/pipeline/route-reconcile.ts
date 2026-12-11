@@ -25,6 +25,7 @@ import { settlementFailureRowStatement, type ReviewFailureInput } from "../store
 import {
   backfillReviewInputs,
   readInputSweepCursor,
+  releaseStaleInputClaims,
   readWorkflowInput,
   reapReviewInputOrphans,
   releaseFinalInputs,
@@ -1265,11 +1266,13 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
  *    clears the inline value) is the cutover that lets a later release drop the
  *    column; until then, reads fall back to those bytes. A row whose settlement
  *    is already final has its inline bytes reclaimed instead.
- * 3. REAP: an object no row points at is an orphan — a writer that died before
- *    recording its pointer, a conflict's losing bytes, or a promotion that lost
- *    its CAS to a settlement — and is deleted once it is past the platform's
- *    retention window. One list page per pass, resuming where the last pass
- *    stopped, so a page full of retained objects cannot hide the pages behind it.
+ * 3. REAP: an object no row points at AND no publication claims is an orphan — a
+ *    writer that died before recording its pointer, a conflict's losing bytes, or
+ *    a promotion that lost its CAS to a settlement — and is deleted once it is
+ *    past the platform's retention window. A claim outlives a failed publication
+ *    for exactly that window, so an object a writer may still point at is never
+ *    selected. One list page per pass, resuming where the last pass stopped, so a
+ *    page full of retained objects cannot hide the pages behind it.
  */
 async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): Promise<void> {
   const bucket = env.pipeline?.REVIEW_INPUT_BUCKET;
@@ -1294,6 +1297,16 @@ async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): P
     await backfillReviewInputs(bucket, env.DB, { limit: REVIEW_INPUT_REAP_LIMIT, retentionMs });
   } catch {
     // A fault leaves every legacy row readable from its own bytes.
+  }
+  try {
+    // A claim whose publication never finalized ages out with the same window;
+    // only then can its object be swept.
+    await releaseStaleInputClaims(env.DB, {
+      createdBeforeMs: nowMs - retentionMs,
+      limit: REVIEW_INPUT_REAP_LIMIT,
+    });
+  } catch {
+    // A fault leaves the claims (and their objects) fenced for the next pass.
   }
   try {
     const pass = await reapReviewInputOrphans(bucket, env.DB, {

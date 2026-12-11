@@ -65,6 +65,16 @@ describe("0163 review input object pointer", () => {
       )
       .all() as Array<{ detail: string }>;
     expect(plan.map((step) => step.detail).join(" | ")).toContain("idx_review_attempt_handoffs_input_key");
+    // A publication claim is looked up the same way, and its primary key is the
+    // index the planner must use.
+    const claimPlan = db.raw
+      .query(
+        `EXPLAIN QUERY PLAN
+         SELECT object_key FROM review_input_claims
+          WHERE object_key IN ('review-input/a/1', 'review-input/b/2')`,
+      )
+      .all() as Array<{ detail: string }>;
+    expect(claimPlan.map((step) => step.detail).join(" | ")).toContain("sqlite_autoindex_review_input_claims_1");
     // A completed sweep resets the cursor to the empty string; one row only.
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_input_sweep").get()).toEqual({ n: 0 });
   });

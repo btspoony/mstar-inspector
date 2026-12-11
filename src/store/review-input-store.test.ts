@@ -10,6 +10,7 @@ import {
   reapReviewInputOrphans,
   releaseFinalInputs,
   releaseReviewInput,
+  releaseStaleInputClaims,
   storeWorkflowInput,
   writeInputSweepCursor,
 } from "./review-input-store";
@@ -663,6 +664,8 @@ describe("promotion loses to settlement", () => {
     expect(rowOf(db).legacy).toBeNull();
     const orphan = bucket.keys()[0]!;
     bucket.objects.get(orphan)!.uploaded = new Date(0);
+    // The lost promotion's claim is what keeps that object alive until it ages.
+    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).toBe(1);
     expect(
       (await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: Date.now(), limit: 100 })).deleted,
     ).toBe(1);
@@ -704,7 +707,12 @@ describe("no publication into a key the sweep could have selected", () => {
     // The reaper's delete, paused before this pass, lands between the pre-CAS
     // freshness proof and the post-CAS read of the same key.
     let heads = 0;
-    bucket.onPut = (key) => written.push(key);
+    bucket.onPut = (key) => {
+      written.push(key);
+      // The repair's own claim is retired before ITS cas: the move must retry
+      // under a further fresh key, not publish the retired one.
+      if (written.length === 2) db.raw.prepare("DELETE FROM review_input_claims").run();
+    };
     bucket.onHead = (key) => {
       heads += 1;
       if (heads === 2) bucket.objects.delete(key);
@@ -712,10 +720,12 @@ describe("no publication into a key the sweep could have selected", () => {
 
     expect(await store(db, bucket, json)).toBe("stored");
     bucket.onHead = undefined;
+    bucket.onPut = undefined;
 
     const pointer = rowOf(db).pointer!;
     expect(pointer).not.toBe(written[0]!);
-    expect(pointer).toBe(written[1]!);
+    expect(pointer).not.toBe(written[1]!);
+    expect(pointer).toBe(written[2]!);
     expect(bucket.objects.has(pointer)).toBe(true);
     expect((await readWorkflowInput(bucket.bucket, db, ATTEMPT)).kind).toBe("ok");
   });
@@ -739,8 +749,9 @@ describe("no publication into a key the sweep could have selected", () => {
     const pointer = rowOf(db).pointer!;
     expect(pointer).toBe(written[1]!);
     expect(pointer).not.toBe(written[0]!);
-    // The abandoned key is an orphan the sweep owns; the published one is inside
-    // the window and stays.
+    // The abandoned key's claim is what keeps it alive until it ages; once
+    // retired, only that key is sweepable — the published one is fresh.
+    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).toBe(1);
     const pass = await reapReviewInputOrphans(bucket.bucket, db, {
       uploadedBeforeMs: Date.now() - 1_000,
       limit: 100,
@@ -749,5 +760,100 @@ describe("no publication into a key the sweep could have selected", () => {
     expect(bucket.objects.has(pointer)).toBe(true);
     expect((await readWorkflowInput(bucket.bucket, db, ATTEMPT)).kind).toBe("ok");
     expect(DAY).toBe(RETENTION);
+  });
+});
+
+describe("publication claims fence keys before their objects exist", () => {
+  test("a paused reaper selects nothing between the claim+put and the pointer CAS", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    const json = '{"v":1}';
+    let published = "";
+    let reaped: Awaited<ReturnType<typeof reapReviewInputOrphans>> | null = null;
+    bucket.onPut = async (key) => {
+      published = key;
+      // The object exists and the CAS has NOT run. By time it is already
+      // sweepable (cutoff = now); only the claim fences it.
+      reaped = await reapReviewInputOrphans(bucket.bucket, db, {
+        uploadedBeforeMs: Date.now(),
+        limit: 100,
+      });
+    };
+
+    expect(await store(db, bucket, json)).toBe("stored");
+    bucket.onPut = undefined;
+
+    expect(reaped).toMatchObject({ scanned: 1, deleted: 0 });
+    const pointer = rowOf(db).pointer!;
+    expect(pointer).toBe(published);
+    expect(bucket.objects.has(pointer)).toBe(true);
+    expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({ kind: "ok", json, verified: true });
+    // The pointer finalizes publication: no claim is left behind.
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims").get()).toEqual({ n: 0 });
+  });
+
+  test("an abandoned claim ages out with the retention window and releases its object", async () => {
+    const db = createMigratedTestD1();
+    const bucket = createFakeReviewInputBucket();
+    // A writer claimed a key and died before its pointer landed.
+    const key = `review-input/${ATTEMPT}/55555555-5555-4555-8555-555555555555`;
+    bucket.seed(key, "{}", new Date(0));
+    db.raw
+      .prepare("INSERT INTO review_input_claims (object_key, attempt_id, created_ms) VALUES (?, ?, ?)")
+      .run(key, ATTEMPT, Date.now());
+
+    // Inside the window: fenced, never selected, never retired.
+    expect((await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: Date.now(), limit: 100 })).deleted).toBe(0);
+    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now() - RETENTION, limit: 100 })).toBe(0);
+
+    // Past the window the claim retires, and only then is the object the sweep's.
+    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).toBe(1);
+    expect((await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: Date.now(), limit: 100 })).deleted).toBe(1);
+    expect(bucket.keys()).toEqual([]);
+  });
+
+  test("a claim whose pointer exists is never retired", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    await store(db, bucket, '{"v":1}');
+    const pointer = rowOf(db).pointer!;
+    db.raw
+      .prepare("INSERT INTO review_input_claims (object_key, attempt_id, created_ms) VALUES (?, ?, ?)")
+      .run(pointer, ATTEMPT, 1);
+
+    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).toBe(0);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims").get()).toEqual({ n: 1 });
+    expect(bucket.objects.has(pointer)).toBe(true);
+  });
+});
+
+describe("a retired claim cannot be published into", () => {
+  test("a claim retired while the writer is paused before its CAS forces a fresh key", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    const json = '{"v":1}';
+    const written: string[] = [];
+    let retired = 0;
+    bucket.onPut = (key) => {
+      written.push(key);
+      // The cleanup ages the claim out between the put and the CAS — exactly the
+      // window a timestamp-only fence cannot cover.
+      if (written.length === 1) retired += db.raw.prepare("DELETE FROM review_input_claims").run().changes;
+    };
+
+    expect(await store(db, bucket, json)).toBe("stored");
+    bucket.onPut = undefined;
+
+    expect(retired).toBe(1);
+    const pointer = rowOf(db).pointer!;
+    // The swept key is never published: the retry claimed a NEW key.
+    expect(pointer).toBe(written[1]!);
+    expect(pointer).not.toBe(written[0]!);
+    expect(bucket.objects.has(pointer)).toBe(true);
+    expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({ kind: "ok", json, verified: true });
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims").get()).toEqual({ n: 0 });
   });
 });

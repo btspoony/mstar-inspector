@@ -100,13 +100,19 @@ async function isFresh(bucket: R2Bucket, key: string, retentionMs: number): Prom
 }
 
 /**
- * Write the bytes under a FRESH key and prove the store kept it fresh. A key the
- * store did not keep, or returned already old enough for the sweep to have
- * selected it, is ABANDONED — never repaired in place — and the next attempt uses
- * a new key, bounded by the attempt's own deadline.
+ * Publish the bytes under a FRESH key, FENCED by a durable claim taken before the
+ * object exists.
+ *
+ * The claim is the protocol, not the timestamp: a key named in
+ * `review_input_claims` is never selected by the sweep, so no delete can already
+ * be in flight when the pointer lands — however long the put → CAS delay is. A
+ * key the store did not keep, or handed back already sweepable, is abandoned (its
+ * claim ages out with the configured retention) and the next attempt uses a new
+ * key, bounded by the attempt's own deadline.
  */
-async function putFreshKey(
+async function publishFreshKey(
   bucket: R2Bucket,
+  db: D1Like,
   attemptId: string,
   bytes: Uint8Array,
   freshness: ReviewInputFreshness,
@@ -114,32 +120,57 @@ async function putFreshKey(
   for (let attempt = 0; attempt < FRESH_ATTEMPTS; attempt += 1) {
     if (freshness.deadlineMs !== undefined && Date.now() >= freshness.deadlineMs) break;
     const key = reviewInputKey(attemptId);
+    // CLAIM FIRST: the sweep excludes claimed keys, so nothing can have selected
+    // this one before the object exists.
+    await db
+      .prepare(`INSERT INTO review_input_claims (object_key, attempt_id, created_ms) VALUES (?, ?, ?)`)
+      .bind(key, attemptId, Date.now())
+      .run();
     await bucket.put(key, bytes);
     if (await isFresh(bucket, key, freshness.retentionMs)) return key;
+    // Abandoned: the claim stays as the fence until its retention window closes.
   }
-  throw new Error("the review input object could not be written fresh behind a pointer");
+  throw new Error("the review input object could not be published behind a fresh key");
+}
+
+/** The pointer finalizes publication: the claim has done its work. */
+async function releaseInputClaim(db: D1Like, key: string): Promise<void> {
+  await db.prepare(`DELETE FROM review_input_claims WHERE object_key = ?`).bind(key).run();
 }
 
 /**
  * Point the row at a FRESH key holding the same bytes. Used after a pointer has
  * landed on bytes that are gone or already old enough to be swept: the OLD key is
- * never rewritten (a delete may already have selected it), so the repair is a new
- * object plus one compare-and-swap of the pointer, old → new.
+ * never rewritten (a delete may already have selected it), so the repair is a
+ * claimed new object plus one compare-and-swap of the pointer, old → new.
+ *
+ * The move's CAS REQUIRES the new key's claim to still exist: if the claim
+ * cleanup retired it while this writer was paused, the move is refused and the
+ * next attempt claims a new key — a swept key is never published.
  */
 async function movePointerToFreshKey(
   bucket: R2Bucket,
   db: D1Like,
   input: { attemptId: string; from: string; bytes: Uint8Array; retentionMs: number },
 ): Promise<boolean> {
-  const key = await putFreshKey(bucket, input.attemptId, input.bytes, { retentionMs: input.retentionMs });
-  const moved = await db
-    .prepare(
-      `UPDATE review_attempt_handoffs SET workflow_input_key = ?
-        WHERE attempt_id = ? AND workflow_input_key = ?`,
-    )
-    .bind(key, input.attemptId, input.from)
-    .run();
-  return moved.meta.changes === 1;
+  for (let attempt = 0; attempt < FRESH_ATTEMPTS; attempt += 1) {
+    const key = await publishFreshKey(bucket, db, input.attemptId, input.bytes, {
+      retentionMs: input.retentionMs,
+    });
+    const moved = await db
+      .prepare(
+        `UPDATE review_attempt_handoffs SET workflow_input_key = ?
+          WHERE attempt_id = ? AND workflow_input_key = ?
+            AND EXISTS (SELECT 1 FROM review_input_claims c WHERE c.object_key = ?)`,
+      )
+      .bind(key, input.attemptId, input.from, key)
+      .run();
+    if (moved.meta.changes === 1) {
+      await releaseInputClaim(db, key);
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -227,36 +258,49 @@ export async function storeWorkflowInput(
   const before = await readRow();
   if (before === null || before.pointer !== null || before.legacy !== null) return existingOutcome(before);
 
-  // Object FIRST, then the decision: a crash in between leaves an unreferenced
-  // object (the orphan sweep's) and never a pointer to no bytes. The key is only
-  // used once the store proves it is younger than the retention window.
-  const key = await putFreshKey(bucket, input.attemptId, bytes, {
-    retentionMs: input.retentionMs,
-    deadlineMs: input.deadlineMs,
-  });
-  const cas = await db
-    .prepare(
-      `UPDATE review_attempt_handoffs
-          SET workflow_input_key = ?, adoption_next_attempt_ms = ?, updated_ms = ?
-        WHERE attempt_id = ? AND delivery_key = ?
-          AND workflow_input_key IS NULL AND workflow_input_json IS NULL`,
-    )
-    .bind(key, input.dueMs, input.nowMs, input.attemptId, input.deliveryKey)
-    .run();
-  if (cas.meta.changes === 1) {
-    // The pointer landed; prove the bytes behind it are still readable and still
-    // too young to have been selected. A delete that started before this write
-    // can have removed them, so the repair goes to a FRESH key.
-    if (!(await isFresh(bucket, key, input.retentionMs))) {
-      await movePointerToFreshKey(bucket, db, {
+  for (let attempt = 0; attempt < FRESH_ATTEMPTS; attempt += 1) {
+    // Object FIRST, then the decision: a crash in between leaves a CLAIMED object
+    // (never selectable, then aged out by the claim retention) and never a pointer
+    // to no bytes.
+    const key = await publishFreshKey(bucket, db, input.attemptId, bytes, {
+      retentionMs: input.retentionMs,
+      deadlineMs: input.deadlineMs,
+    });
+    // The CAS REQUIRES the claim that fenced this key: if the claim cleanup
+    // retired it while this writer was paused, nothing may be published into it.
+    const cas = await db
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET workflow_input_key = ?, adoption_next_attempt_ms = ?, updated_ms = ?
+          WHERE attempt_id = ? AND delivery_key = ?
+            AND workflow_input_key IS NULL AND workflow_input_json IS NULL
+            AND EXISTS (SELECT 1 FROM review_input_claims c WHERE c.object_key = ?)`,
+      )
+      .bind(key, input.dueMs, input.nowMs, input.attemptId, input.deliveryKey, key)
+      .run();
+    if (cas.meta.changes === 1) {
+      // The pointer landed: the claim is finalized. Only genuine storage loss can
+      // leave the bytes unreadable here (the claim fenced every delete), and that
+      // repair goes to a FRESH claimed key.
+      if (await isFresh(bucket, key, input.retentionMs)) {
+        await releaseInputClaim(db, key);
+      } else if (!(await movePointerToFreshKey(bucket, db, {
         attemptId: input.attemptId,
         from: key,
         bytes,
         retentionMs: input.retentionMs,
-      });
+      }))) {
+        throw new Error("the review input object could not be repaired behind its pointer");
+      }
+      return "stored";
     }
-    return "stored";
+    const row = await readRow();
+    // A row that now owns bytes is settled: this submission lost to them.
+    if (row === null || row.pointer !== null || row.legacy !== null) return existingOutcome(row);
+    // The claim was retired (or a blank row was re-taken): claim a new key and try
+    // again, never the key that is no longer fenced.
   }
+  throw new Error("the review input object could not be published behind a fresh claim");
   // Lost the pointer to a concurrent writer: the attempt owns THEIR bytes now.
   return existingOutcome(await readRow());
 }
@@ -299,18 +343,21 @@ export async function backfillReviewInputs(
     const bytes = new TextEncoder().encode(row.legacy);
     // Same rule as the live path: the promoted key must be provably fresh, and a
     // key that is not is abandoned for a new one.
-    const key = await putFreshKey(bucket, row.attempt_id, bytes, { retentionMs: input.retentionMs });
+    const key = await publishFreshKey(bucket, db, row.attempt_id, bytes, { retentionMs: input.retentionMs });
     const cas = await db
       .prepare(
         `UPDATE review_attempt_handoffs
             SET workflow_input_key = ?, workflow_input_json = NULL
           WHERE attempt_id = ? AND workflow_input_key IS NULL AND workflow_input_json = ?
-            AND NOT ${FINAL_SQL}`,
+            AND NOT ${FINAL_SQL}
+            AND EXISTS (SELECT 1 FROM review_input_claims c WHERE c.object_key = ?)`,
       )
-      .bind(key, row.attempt_id, row.legacy)
+      .bind(key, row.attempt_id, row.legacy, key)
       .run();
     if (cas.meta.changes !== 1) continue;
-    if (!(await isFresh(bucket, key, input.retentionMs))) {
+    if (await isFresh(bucket, key, input.retentionMs)) {
+      await releaseInputClaim(db, key);
+    } else {
       await movePointerToFreshKey(bucket, db, {
         attemptId: row.attempt_id,
         from: key,
@@ -439,13 +486,16 @@ export async function writeInputSweepCursor(
  * Only the page's own keys are looked up in D1 (in bounded chunks), so database
  * work and memory follow the page, never the table.
  *
+ * A key is excluded when a row points at it OR a publication claim names it, and
+ * the claim is what makes an in-flight publication safe: it is written BEFORE the
+ * object exists, so no delete can already have selected that key — however long
+ * the put → pointer-CAS delay is.
+ *
  * `beforeDelete` runs after the candidate set is chosen and before anything is
  * deleted: it is the point at which a concurrent writer must already be visible,
  * so the re-check below is what decides. Every candidate is re-read for a live
- * pointer and re-headed for its age, so an object that was referenced or
- * refreshed in the meantime is not deleted. A writer never publishes into an
- * existing key, so a publication that lands after even this re-check still owns
- * bytes this pass never selected.
+ * pointer or claim and re-headed for its age, so an object that was referenced,
+ * claimed or refreshed in the meantime is not deleted.
  */
 export async function reapReviewInputOrphans(
   bucket: R2Bucket,
@@ -469,18 +519,18 @@ export async function reapReviewInputOrphans(
   if (stale.length === 0) return { deleted: 0, scanned, next };
 
   const staleKeys = stale.map((object) => object.key);
-  const referenced = await livePointers(db, staleKeys);
-  const candidates = staleKeys.filter((key) => !referenced.has(key)).slice(0, DELETE_CAP);
+  const fenced = new Set([...(await livePointers(db, staleKeys)), ...(await claimedKeys(db, staleKeys))]);
+  const candidates = staleKeys.filter((key) => !fenced.has(key)).slice(0, DELETE_CAP);
   if (candidates.length === 0) return { deleted: 0, scanned, next };
 
   await input.beforeDelete?.();
 
-  // The re-check: a pointer that appeared, or an object that was refreshed
-  // after its put, is no longer an orphan.
-  const nowReferenced = await livePointers(db, candidates);
+  // The re-check: a pointer or a publication claim that appeared, or an object
+  // that was refreshed after its put, is no longer an orphan.
+  const nowFenced = new Set([...(await livePointers(db, candidates)), ...(await claimedKeys(db, candidates))]);
   const deletable: string[] = [];
   for (const key of candidates) {
-    if (nowReferenced.has(key)) continue;
+    if (nowFenced.has(key)) continue;
     const head = await bucket.head(key);
     if (head === null || head.uploaded.getTime() > input.uploadedBeforeMs) continue;
     deletable.push(key);
@@ -488,6 +538,56 @@ export async function reapReviewInputOrphans(
   if (deletable.length === 0) return { deleted: 0, scanned, next };
   await bucket.delete(deletable);
   return { deleted: deletable.length, scanned, next };
+}
+
+/** The keys a publication claim fences, asked in bounded chunks (primary key). */
+async function claimedKeys(db: D1Like, keys: readonly string[]): Promise<Set<string>> {
+  const claimed = new Set<string>();
+  for (let index = 0; index < keys.length; index += MAX_BINDS) {
+    const chunk = keys.slice(index, index + MAX_BINDS);
+    const rows = await db
+      .prepare(
+        `SELECT object_key FROM review_input_claims
+          WHERE object_key IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .bind(...chunk)
+      .all<{ object_key: string }>();
+    for (const row of rows.results) claimed.add(row.object_key);
+  }
+  return claimed;
+}
+
+/**
+ * Retire claims whose publication never finalized, once they are past the same
+ * retention window the sweep uses. A claim whose key a row still points at is
+ * never removed: the pointer is the stronger fence.
+ */
+export async function releaseStaleInputClaims(
+  db: D1Like,
+  input: { createdBeforeMs: number; limit: number },
+): Promise<number> {
+  const rows = await db
+    .prepare(
+      `SELECT object_key FROM review_input_claims WHERE created_ms <= ? ORDER BY created_ms LIMIT ?`,
+    )
+    .bind(input.createdBeforeMs, input.limit)
+    .all<{ object_key: string }>();
+  if (rows.results.length === 0) return 0;
+  const keys = rows.results.map((row) => row.object_key);
+  const referenced = await livePointers(db, keys);
+  const retired = keys.filter((key) => !referenced.has(key));
+  if (retired.length === 0) return 0;
+  for (let index = 0; index < retired.length; index += MAX_BINDS) {
+    const chunk = retired.slice(index, index + MAX_BINDS);
+    await db
+      .prepare(
+        `DELETE FROM review_input_claims
+          WHERE object_key IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .bind(...chunk)
+      .run();
+  }
+  return retired.length;
 }
 
 /** Whether any row points at these keys, asked in bounded chunks. */
