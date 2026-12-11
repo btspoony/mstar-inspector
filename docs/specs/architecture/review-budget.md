@@ -826,16 +826,20 @@ alone proves neither admission nor payment: D1's admission decision and usage ro
 Settlement and cleanup ATTEMPT the release before any teardown work: the pointed object is deleted,
 then both columns are cleared. A delete fault is never recorded as discharged — the object and its
 pointer stay durable, teardown proceeds independently, and the cursor-paged release duty retries that
-final row on every pass, so private bytes are retained only until R2 accepts the delete (the row keeps
-proving the duty, and no teardown path can lose or leak them).
+final row after its keyset cursor wraps, so private bytes are retained until R2 accepts the delete and
+no teardown path can lose or leak them.
 
 **Retention.** `platform.reconcile.artifacts.orphan_retention_ms` (24 h default, 1 h–30 d) is ONE
 window for three duties: a publication claim must age that far before the claim-retirement lane may drop
 it; an object no row points at and no claim fences is deleted only once it is that old; and a key at
 least that old is never published into (the store abandons it and mints another). A reconciled pass runs
-four bounded lanes. Release, claim retirement and the orphan sweep each keep a persisted cursor, so a
-row or page that keeps failing cannot starve the ones behind it. The backfill has NO cursor: it selects
-the OLDEST batch (`created_ms, delivery_key`) on every pass and a fault aborts that pass, so a
+four bounded lanes. Release, claim retirement and the orphan sweep each keep a persisted cursor, but
+only the release lane catches a fault and keeps going: a row's own delete fault is counted, the cursor
+advances, and that row is retried after the cursor wraps — so one bad row cannot starve rows behind it.
+The other two lanes do not survive a page-level R2 fault: the orphan sweep deletes a whole page in ONE
+`bucket.delete`, and claim retirement does not catch a per-claim delete error, so such a fault ends that
+pass with the cursor unchanged and later pages wait until a pass succeeds. The backfill has NO cursor:
+it selects the OLDEST batch (`created_ms, delivery_key`) on every pass and a fault aborts that pass, so a
 persistent fault on an early legacy row can keep later rows un-promoted — they stay readable inline
 until it clears. An unreadable policy read runs neither the sweep nor the backfill rather than
 inventing a window.

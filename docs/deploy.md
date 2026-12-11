@@ -56,9 +56,12 @@ fails at runtime rather than at deploy time.
   and an object alone proves neither admission nor payment.
 - **Retention and rollback.** The bucket keeps an attempt's bytes until the Worker releases them:
   settlement and cleanup attempt that deletion before any teardown work, and a final row whose delete
-  faults keeps its object and pointer durable for the cursor-paged release duty to retry on every pass.
-  The scheduled reconciler also sweeps only objects no row points at and no claim fences, once they pass
-  `platform.reconcile.artifacts.orphan_retention_ms` (`docs/runtime-configuration.md`). A rollback to a
+  faults keeps its object and pointer durable for the cursor-paged release duty to retry after its
+  keyset cursor wraps. The scheduled reconciler also sweeps only objects no row points at and no claim
+  fences, once they pass
+  `platform.reconcile.artifacts.orphan_retention_ms` (`docs/runtime-configuration.md`). A page-level R2
+  fault ends that sweep lane's pass with its cursor unchanged, so later pages wait for a pass that
+  succeeds; only the release lane catches a row's own delete fault and keeps moving. A rollback to a
   version that predates this storage reads only the legacy inline column, so an in-flight result
   already promoted to an object stalls there instead of publishing; its objects stay private and
   unswept until a version that owns the sweep runs. Rolling forward resolves it — the pointer and the
