@@ -84,7 +84,7 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
   "review.input.config_changed":
     "This review was already charged, but the provider settings it depends on could not be verified as the ones it was charged with, so it was not started again. Nothing further was charged; start a new review.",
   "review.input.decision_moved":
-    "This review was not started because its provider settings decision changed before it could run. Nothing was charged; start a new review.",
+    "This review was not started because its provider settings decision changed before it could run. No charge for it was recorded, or any recorded charge could not be verified; nothing was published. Start a new review.",
   "review.paid.reply_lost":
     "The review process was started but its result never came back. Whether it finished is unknown, and nothing was published.",
   "review.output.invalid":
