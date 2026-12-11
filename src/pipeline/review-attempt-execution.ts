@@ -7461,7 +7461,7 @@ export class WorkflowInputOverflowError extends Error {
  */
 export class WorkflowInputConfigChangedError extends Error {
   constructor(readonly headSha: string | null) {
-    super("the provider configuration changed since this input was admitted");
+    super("the provider configuration could not be verified as the one this input was admitted with");
     this.name = "WorkflowInputConfigChangedError";
   }
 }
@@ -7962,7 +7962,10 @@ export async function admitAttemptInput(
             kind: "overflow" as const,
             bytes: inspection.bytes + providerConfigBytes,
             limit: inspection.limit,
-            sections: heaviestSections(prepared),
+            // The combined document is what did not fit; attribute the refusal
+            // to the provider configuration rather than the artifact's heaviest
+            // fields, which did fit on their own.
+            sections: ["provider_config"],
           };
     await recordInputRefusalAtomic(deps, ref, prepared.headSha, overflow);
     return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, overflow) };
