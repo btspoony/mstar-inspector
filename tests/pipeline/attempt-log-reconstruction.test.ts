@@ -106,6 +106,7 @@ describe("the PR #984 reply-lost sequence reconstructs from durable events alone
           return h.fakeSandbox.runCommand(command, opts);
         },
         destroy: () => h.fakeSandbox.destroy(),
+        writeFile: h.fakeSandbox.writeFile,
         destroyMarked: (marker: string) => h.fakeSandbox.destroyMarked(marker),
         observeProcess: OBSERVE_UNAVAILABLE,
         runMarked: async (marker: string, command: string, opts?: unknown) => {

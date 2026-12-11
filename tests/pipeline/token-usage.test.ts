@@ -11,7 +11,6 @@ const {
   readReviewLaunch,
   runReviewAttempt,
 } = await import("../../src/pipeline/review-attempt");
-const { RUNNER_INPUT_PATH } = await import("../../src/pipeline/gitops");
 const { TOKEN_USAGE_PATH } = await import("../../packages/shared/src/token-usage-wire");
 
 const ATTEMPT = "2b0c4f8e-7a11-4a4e-9b1f-2a5f4f2f1c01";
@@ -40,6 +39,7 @@ type Warn = { fields: Record<string, unknown>; msg?: string };
 
 type SandboxDouble = {
   events: string[];
+  writeFile(marker: string, path: string, content: Uint8Array): Promise<{ kind: "written" }>;
   runMarked(marker: string, command: string, opts?: { stdin?: string }): Promise<{ kind: "ran"; stdout: string; stderr: string; exitCode: number }>;
   runCommand(command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
 };
@@ -58,13 +58,14 @@ function sandboxDouble(usageDoc: string | null): SandboxDouble {
   let nonce = "";
   return {
     events,
+    async writeFile(_marker: string, path: string, content: Uint8Array) {
+      events.push(`writeFile:${path}`);
+      const input = JSON.parse(new TextDecoder().decode(content)) as { tokenUsageNonce?: string };
+      nonce = input.tokenUsageNonce ?? "";
+      return { kind: "written" as const };
+    },
     async runMarked(_marker: string, command: string, opts?: { stdin?: string }) {
       events.push(`marked:${command}`);
-      if (command === `base64 -d > '${RUNNER_INPUT_PATH}'` && opts?.stdin !== undefined) {
-        const input = JSON.parse(Buffer.from(opts.stdin, "base64").toString("utf8")) as { tokenUsageNonce?: string };
-        nonce = input.tokenUsageNonce ?? "";
-        return { kind: "ran" as const, stdout: "", stderr: "", exitCode: 0 };
-      }
       if (command.includes(TOKEN_USAGE_PATH)) {
         const doc = usageDoc?.replace("__NONCE__", nonce) ?? null;
         return {

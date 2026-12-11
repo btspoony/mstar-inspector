@@ -20,6 +20,7 @@ function sandboxSink(): { binding: SandboxBinding; sink: Sink } {
       return { stdout: "diff --git a/a b/a\n", stderr: "", exitCode: 0 };
     },
     runMarked: async () => ({ kind: "ran", stdout: "", stderr: "", exitCode: 0 }),
+    writeFile: async () => ({ kind: "written" }),
     destroyMarked: async () => "destroyed",
     observeProcess: async () => ({
       state: "unavailable",

@@ -48,6 +48,8 @@ let execStdin: "reader" | "error-on-write" | "gated-write" | "delayed-write" | u
 let execStdinBytes = "";
 let execStdinEof = false;
 let stdinEvents: string[] = [];
+/** The chunks the sandbox-shim file write received. */
+let shimWriteChunks: Uint8Array[] = [];
 let stdinWriteSawDrain = false;
 let drainStarted = false;
 let openWriteGate: () => void = () => {};
@@ -79,6 +81,7 @@ function makeContainer(): FakeContainer {
     exec: mock(async (cmd: string[], opts?: unknown) => {
       execCalls.push({ cmd, opts });
       if (execError) throw execError;
+      if (isShimWrite(cmd)) return fakeShimWriteProcess((chunk) => shimWriteChunks.push(chunk)) as never;
       const line = cmd[cmd.length - 1] ?? "";
       if (line.includes("/tmp/mstar-review-attempt")) {
         if (line.includes("printf")) {
@@ -171,11 +174,13 @@ const {
   MAX_EXEC_COMMAND_BYTES,
   MAX_EXEC_ENV_VALUE_BYTES,
   MAX_EXEC_STDIN_BYTES,
+  MAX_RUNNER_INPUT_FILE_BYTES,
   shellCommand,
   ContainerNotRunningError,
   boundResultSummary,
 } = await import("../../src/pipeline/sandbox");
 const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+const { fakeShimWriteProcess, isShimWrite } = await import("../helpers/sandbox-shim");
 // The launcher's result cap is shared with the recovery read, so it lives beside
 // the audited in-image reads (./gitops) rather than in the container module.
 const {
@@ -234,6 +239,7 @@ function reset() {
   execStdinBytes = "";
   execStdinEof = false;
   stdinEvents = [];
+  shimWriteChunks = [];
   stdinWriteSawDrain = false;
   drainStarted = false;
   openWriteGate = () => {};
@@ -939,6 +945,7 @@ describe("getSandbox", () => {
       provision: async () => ({ kind: "provisioned" }),
       runCommand: async () => ({ stdout: "out", stderr: "", exitCode: 0 }),
       runMarked: async () => ({ kind: "ran", stdout: "out", stderr: "", exitCode: 0 }),
+      writeFile: async () => ({ kind: "written" }),
       destroyMarked: async () => "destroyed",
       observeProcess: NO_OBSERVATION,
       destroy: async () => {},
@@ -1093,6 +1100,81 @@ describe("SandboxV1 stdin transport (the credential channel)", () => {
     expect(stdinEvents).toEqual(["write", "write-settled", "close"]);
     expect(execStdinBytes).toBe(PAYLOAD);
     expect(execStdinEof).toBe(true);
+  });
+});
+
+describe("SandboxV1 runner-input file transport (Files.writeFile)", () => {
+  const MARKER = "mstar:attempt:file";
+  const PATH = "/workspace/review-input.json";
+  const DEADLINE = () => Date.now() + 60_000;
+
+  function writtenBytes(): Uint8Array {
+    return concatChunks(shimWriteChunks);
+  }
+
+  test("a multi-megabyte document is streamed intact with NO base64 expansion", async () => {
+    reset();
+    markerBytes = MARKER;
+    const { sandbox } = makeDo(true);
+    const content = encoder.encode(JSON.stringify({ payload: "a".repeat(3 * 1024 * 1024) }));
+    expect(content.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+
+    expect(await sandbox.writeFile(MARKER, PATH, content, { deadlineEpochMs: DEADLINE() })).toEqual({
+      kind: "written",
+    });
+
+    const written = writtenBytes();
+    expect(written.byteLength).toBe(content.byteLength);
+    expect(Buffer.from(written).equals(Buffer.from(content))).toBe(true);
+    // The document never rides an exec argument or the stdin pipe.
+    expect(execCalls.some((call) => call.cmd.some((arg) => arg.includes("base64")))).toBe(false);
+  });
+
+  test("a document past the platform file cap fails closed BEFORE the container is touched", async () => {
+    reset();
+    const { sandbox } = makeDo(true);
+    const content = new Uint8Array(MAX_RUNNER_INPUT_FILE_BYTES + 1);
+
+    let message = "";
+    try {
+      await sandbox.writeFile(MARKER, PATH, content, { deadlineEpochMs: DEADLINE() });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    expect(message).toBe(
+      `the runner input file is ${MAX_RUNNER_INPUT_FILE_BYTES + 1} bytes, above the ${MAX_RUNNER_INPUT_FILE_BYTES}-byte bound`,
+    );
+    expect(execCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
+  });
+
+  test("a stopped or foreign slot is never written to", async () => {
+    reset();
+    const stopped = makeDo(false).sandbox;
+    expect(await stopped.writeFile(MARKER, PATH, encoder.encode("{}"), { deadlineEpochMs: DEADLINE() })).toEqual({
+      kind: "not-running",
+    });
+
+    reset();
+    markerBytes = "mstar:attempt:someone-else";
+    const foreign = makeDo(true).sandbox;
+    expect(await foreign.writeFile(MARKER, PATH, encoder.encode("{}"), { deadlineEpochMs: DEADLINE() })).toEqual({
+      kind: "marker-mismatch",
+    });
+    expect(execCalls.some((call) => isShimWrite(call.cmd))).toBe(false);
+  });
+
+  test("a spent deadline refuses the write without opening a shim process", async () => {
+    reset();
+    markerBytes = MARKER;
+    const { sandbox } = makeDo(true);
+
+    const outcome = await sandbox.writeFile(MARKER, PATH, encoder.encode("{}"), {
+      deadlineEpochMs: Date.now() - 1,
+    });
+    expect(outcome.kind).toBe("deadline-spent");
+    expect(execCalls.some((call) => isShimWrite(call.cmd))).toBe(false);
   });
 });
 
@@ -2808,6 +2890,7 @@ describe("SandboxV1 paid exec observer", () => {
           provision: async () => ({ kind: "provisioned" }),
           runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
           runMarked: async () => read,
+          writeFile: async () => ({ kind: "written" }),
           destroyMarked: async () => "destroyed",
           observeProcess: NO_OBSERVATION,
           destroy: async () => {},
@@ -2876,6 +2959,7 @@ describe("SandboxV1 paid exec observer", () => {
           provision: async () => ({ kind: "provisioned" }),
           runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
           runMarked: async () => read,
+          writeFile: async () => ({ kind: "written" }),
           destroyMarked: async () => "destroyed",
           observeProcess: NO_OBSERVATION,
           destroy: async () => {},

@@ -576,6 +576,7 @@ describe("a container-side deadline refusal is a confirmed stop", () => {
           ? ({ kind: "deadline-spent", remainingMs: 0 } as const)
           : h.fakeSandbox.runMarked(marker, cmd, opts),
       provision: h.fakeSandbox.provision,
+      writeFile: h.fakeSandbox.writeFile,
       destroyMarked: h.fakeSandbox.destroyMarked,
       destroy: h.fakeSandbox.destroy,
       observeProcess: h.fakeSandbox.observeProcess,

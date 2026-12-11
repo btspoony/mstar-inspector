@@ -537,6 +537,8 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
       return run;
     },
 
+    writeFile: (marker, path, content, opts) => handle.writeFile(marker, path, content, opts),
+
     destroyMarked: (marker, retention) => handle.destroyMarked(marker, retention),
     observeProcess: async (marker, attemptId, opts) => {
       const startedAt = Date.now();

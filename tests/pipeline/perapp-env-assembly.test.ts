@@ -121,6 +121,8 @@ const sandboxCalls: Array<{ cmd: string; opts?: unknown; startedAt: number }> = 
 let numstatStdout = "";
 
 let appliedModelDoc: string | undefined;
+/** The runner-input documents the sandbox file write received, in order. */
+const writtenInputDocs: Array<Record<string, unknown>> = [];
 
 const fakeSandbox = {
   runCommand: mock(async (cmd: string, opts?: unknown) => {
@@ -151,6 +153,10 @@ const fakeSandbox = {
     return "destroyed" as const;
   }),
   destroy: mock(async () => {}),
+  writeFile: mock(async (_marker: string, _path: string, content: Uint8Array) => {
+    writtenInputDocs.push(JSON.parse(new TextDecoder().decode(content)) as Record<string, unknown>);
+    return { kind: "written" as const };
+  }),
   observeProcess: OBSERVE_UNAVAILABLE,
 };
 
@@ -273,6 +279,7 @@ function makeBatch(...bodies: ReviewJobPayload[]): MessageBatch<ReviewJobPayload
 
 function reset(): void {
   appliedModelDoc = undefined;
+  writtenInputDocs.length = 0;
   sandboxCalls.length = 0;
   appCalls.length = 0;
   kvGuardPuts.length = 0;
@@ -314,13 +321,7 @@ function runnerPools(): Array<Record<string, string[]> | undefined> {
 }
 
 function runnerInputs(): Array<Record<string, unknown>> {
-  return sandboxCalls
-    .filter((c) => c.cmd.includes("base64 -d > '/workspace/review-input.json'"))
-    .map((c) => {
-      const stdin = (c.opts as { stdin?: string } | undefined)?.stdin;
-      if (stdin === undefined) throw new Error("runner-input write arrived without a stdin payload");
-      return JSON.parse(Buffer.from(stdin, "base64").toString("utf8")) as Record<string, unknown>;
-    });
+  return writtenInputDocs;
 }
 
 function keySourceLines(): Array<{ fields: ConsumerLogFields; msg: string }> {

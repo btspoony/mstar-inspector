@@ -4,6 +4,7 @@ import type { ExecOutput } from "@cloudflare/workers-types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import type { DestroyOutcome, MarkedRun, ProvisionOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
 import { TEST_KEY } from "../helpers/consumer-fixtures";
+import { fakeShimWriteProcess, isShimWrite } from "../helpers/sandbox-shim";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 import "../helpers/cloudflare-workers-mock";
@@ -48,6 +49,8 @@ type MarkerContainer = {
   execRejects: boolean;
   slow: Promise<void> | undefined;
   onMarkerRead: (() => void) | undefined;
+  /** The runner-input bytes the shim write received. */
+  writtenInput: Uint8Array[];
   destroyed: boolean;
   start(opts: unknown): void;
   setInactivityTimeout(ms: number): Promise<void>;
@@ -72,6 +75,7 @@ function makeContainer(running = false): MarkerContainer {
     execRejects: false,
     slow: undefined,
     onMarkerRead: undefined,
+    writtenInput: [],
     destroyed: false,
     start() {
       container.startCalls += 1;
@@ -81,6 +85,10 @@ function makeContainer(running = false): MarkerContainer {
     },
     async setInactivityTimeout() {},
     async exec(cmd, opts) {
+      if (isShimWrite(cmd)) {
+        container.ran.push("shim:write");
+        return fakeShimWriteProcess((chunk) => container.writtenInput.push(chunk));
+      }
       const command = cmd[cmd.length - 1] ?? "";
       const env = (opts as { env?: Record<string, string> } | undefined)?.env ?? {};
       const answer = (stdout: string, exitCode: number) => ({
@@ -160,6 +168,7 @@ function makeSwappableDo(container: MarkerContainer) {
 type SandboxDouble = {
   events: string[];
   provision: (marker: string, opts: { deadlineEpochMs: number }) => Promise<ProvisionOutcome>;
+  writeFile: (marker: string, path: string, content: Uint8Array) => Promise<{ kind: "written" | "not-running" | "marker-mismatch" | "marker-unreadable" | "retired" }>;
   runMarked: (marker: string, command: string) => Promise<MarkedRun>;
   destroyMarked: (marker: string) => Promise<DestroyOutcome>;
   runCommand: (command: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
@@ -178,6 +187,13 @@ function attemptSandboxDouble(decision: {
     provision: async (marker: string) => {
       events.push(`provision:${marker}`);
       return { kind: decision.provision ?? "provisioned" } as ProvisionOutcome;
+    },
+    writeFile: async (_marker: string, path: string, content: Uint8Array) => {
+      events.push(`writeFile:${path}:${content.byteLength}`);
+      if (decision.markedRejected === true) throw new Error("rpc lost");
+      const kind = decision.marked ?? "ran";
+      if (kind === "ran" || kind === "reply-lost") return { kind: "written" as const };
+      return { kind } as { kind: "not-running" | "marker-mismatch" | "marker-unreadable" | "retired" };
     },
     runMarked: async (_marker: string, command: string) => {
       events.push(`marked:${command}`);
@@ -460,7 +476,8 @@ describe("collection refuses an unproven container", () => {
       ContainerLostBeforePaidError,
     );
 
-    expect(sandbox.events.filter((event) => event.startsWith("marked:"))).toHaveLength(1);
+    expect(sandbox.events.filter((event) => event.startsWith("writeFile:"))).toHaveLength(1);
+    expect(sandbox.events.filter((event) => event.startsWith("marked:"))).toEqual([]);
     expect(sandbox.events.filter((event) => event.includes("bun run"))).toEqual([]);
   });
 
@@ -479,7 +496,7 @@ describe("collection refuses an unproven container", () => {
 
     expect(execution.run.exitCode).toBe(0);
     expect(execution.appliedProvider).toBeNull();
-    expect(sandbox.events.filter((event) => event.startsWith("marked:"))).toHaveLength(3);
+    expect(sandbox.events.filter((event) => event.startsWith("marked:"))).toHaveLength(2);
   });
 
   test("a rejected paid RPC yields one bounded, sanitized cause at the caller boundary", async () => {
@@ -489,8 +506,8 @@ describe("collection refuses an unproven container", () => {
     let marked = 0;
     sandbox.runMarked = async (_marker: string) => {
       marked += 1;
-      // call 1 = the runner input write, call 2 = the paid exec.
-      if (marked === 2) throw new Error(`rpc refused: key ${"k".repeat(1000)}`);
+      // The first guarded exec is the paid runner (the input file write is not an exec).
+      if (marked === 1) throw new Error(`rpc refused: key ${"k".repeat(1000)}`);
       return { kind: "ran", stdout: `${SHA}\n`, stderr: "", exitCode: 0 };
     };
     const input = executionInput(sandbox, db);
@@ -522,13 +539,6 @@ describe("collection refuses an unproven container", () => {
     const credential = "providerkey9a1fbc";
     const baseExec = container.exec.bind(container);
     container.exec = async (cmd, opts) => {
-      if ((cmd[cmd.length - 1] ?? "").includes("base64 -d >")) {
-        // The runner-input write carries stdin; drain it so the paid step is reached.
-        return {
-          stdin: new WritableStream<Uint8Array>({ write() {}, close() {} }),
-          output: async () => ({ stdout: bytes(""), stderr: new ArrayBuffer(0), exitCode: 0 }) as unknown as ExecOutput,
-        };
-      }
       const command = cmd[cmd.length - 1] ?? "";
       if (command.includes("bun run")) {
         // A real platform error echoing the command it could not run.
@@ -650,8 +660,8 @@ describe("collection refuses an unproven container", () => {
     let marked = 0;
     sandbox.runMarked = async (_marker: string, command: string) => {
       marked += 1;
-      // call 1 = runner input write, call 2 = the paid exec; the document reads follow.
-      if (marked > 2) return { kind: "not-running" };
+      // call 1 = the paid exec (the input file write is not an exec); the document reads follow.
+      if (marked > 1) return { kind: "not-running" };
       const stdout = command.includes("rev-parse") ? `${SHA}\n` : "";
       return { kind: "ran", stdout, stderr: "", exitCode: 0 };
     };

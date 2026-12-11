@@ -2,12 +2,10 @@ import {
   MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
   MAX_CUSTOM_PROVIDER_COUNT,
   MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
-  MAX_KEYS_PER_PROVIDER,
-  MAX_PROVIDER_KEY_LENGTH,
 } from "../../src/dashboard/app-config-store";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
 import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
-import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
+import { MAX_EXEC_STDIN_BYTES, MAX_RUNNER_INPUT_FILE_BYTES } from "../../src/contracts/exec-bounds";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -676,11 +674,13 @@ describe("workspace adoption-input bound", () => {
 
 
 describe("the artifact ceiling derivation", () => {
-  test("the ceiling follows the exec stdin transport with named credential, provider and framing reserves", () => {
-    const reserve = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROVIDER_KEY_LENGTH;
-    expect(RUNNER_DOCUMENT_MAX_BYTES).toBe(Math.floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3);
-    // base64 of the whole DOCUMENT exactly fits the transport less the reserve.
-    expect(Math.ceil(RUNNER_DOCUMENT_MAX_BYTES / 3) * 4).toBe(MAX_EXEC_STDIN_BYTES - reserve);
+  test("the ceiling follows the sandbox FILE transport's platform cap, not the stdin pipe", () => {
+    expect(MAX_RUNNER_INPUT_FILE_BYTES).toBe(8 * 1024 * 1024);
+    expect(RUNNER_DOCUMENT_MAX_BYTES).toBe(MAX_RUNNER_INPUT_FILE_BYTES);
+    // The file transport streams the document as-is: no base64 expansion, so
+    // the cap admits legitimate multi-megabyte inputs (the PR diff itself is
+    // capped at 2 MiB).
+    expect(RUNNER_DOCUMENT_MAX_BYTES).toBeGreaterThan(2 * 1024 * 1024);
     // The provider reserve is the SUPPORTED declaration bound plus framing, not a
     // key-length guess: 8 providers x (2048-byte URL + 128 ids x (128 + JSON
     // overhead) + entry overhead) + 4 KiB of fixed document members.
@@ -693,9 +693,11 @@ describe("the artifact ceiling derivation", () => {
     expect(PROVIDER_CONFIG_RESERVE_BYTES).toBe(CUSTOM_PROVIDER_MAX_BYTES + 4 * 1024);
     expect(WORKFLOW_INPUT_MAX_BYTES).toBe(RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES);
     expect(documentFitsTransport(WORKFLOW_INPUT_MAX_BYTES, CUSTOM_PROVIDER_MAX_BYTES)).toBe(true);
-    expect(Math.ceil(WORKFLOW_INPUT_MAX_BYTES / 3) * 4).toBeLessThan(MAX_EXEC_STDIN_BYTES - reserve);
-    // The CI recheck fixture (1,050,634 bytes) is admitted.
+    // The credential stdin pipe no longer constrains the document at all.
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBeGreaterThan(MAX_EXEC_STDIN_BYTES);
+    // The CI recheck fixture (1,050,634 bytes) and multi-megabyte inputs are admitted.
     expect(WORKFLOW_INPUT_MAX_BYTES).toBeGreaterThan(1_050_634);
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBeGreaterThan(4 * 1024 * 1024);
   });
 
   test("an ACTUAL maximal provider configuration fits the reserve it is charged", () => {

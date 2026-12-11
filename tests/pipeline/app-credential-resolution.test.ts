@@ -97,6 +97,7 @@ const fakeSandbox = {
     return "destroyed" as const;
   }),
   destroy: mock(async () => {}),
+  writeFile: mock(async () => ({ kind: "written" as const })),
   observeProcess: OBSERVE_UNAVAILABLE,
 };
 
