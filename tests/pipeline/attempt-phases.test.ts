@@ -4724,6 +4724,33 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       );
     });
 
+    test("a legacy handoff without a recorded admission keeps the pre-change adoption path", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // A handoff written before the admission contract: no decision to verify.
+      db.raw
+        .prepare(
+          "UPDATE review_attempt_handoffs SET payload_json = json_remove(payload_json, '$.knownInputAdmission') WHERE attempt_id = ?",
+        )
+        .run(ATTEMPT_ID);
+      expect(await readInputAdmission(db as never, ATTEMPT_ID)).toBeNull();
+      const runs = paidRuns();
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env, Date.now());
+
+      // Collected and published from the stored snapshot, never re-paid.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+    });
+
     /** Replace the stored artifact with VALID JSON the admission never approved. */
     function replaceStoredArtifact(db: TestD1): void {
       const stored = db.raw
@@ -4918,6 +4945,16 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // and therefore cleanup — stays open: the durable row and effects ARE
       // the ownership here.
       expectTerminalMismatch(db, runs);
+      // The deadline has NOT run out: the reason names the rejected journal,
+      // not the expiry.
+      const events = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'",
+        )
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(
+        events.some((row) => (JSON.parse(row.data_json) as { reason?: string }).reason === "artifact-mismatch-failed-journal"),
+      ).toBe(true);
       expect(db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID)).toHaveLength(1);
     });
 

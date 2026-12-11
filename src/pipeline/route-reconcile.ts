@@ -888,7 +888,10 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       // failure on the admission's head, and only an attempt inside its window
       // re-arms.
       const admission = await readInputAdmission(env.DB, handoff.attemptId);
-      if (!(await artifactMatchesAdmission(snapshotJson, admission, snapshot.prepared.headSha))) {
+      // A handoff written before the admission contract records no decision, so
+      // there is nothing to verify: it keeps the pre-change adoption path. A
+      // RECORDED admission must match the stored bytes exactly.
+      if (admission !== null && !(await artifactMatchesAdmission(snapshotJson, admission, snapshot.prepared.headSha))) {
         const expired = handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs;
         // A rejected journal is settlement-only at ANY point in the window: it
         // published no body, so this attempt's terminal failure is its own to
@@ -928,20 +931,20 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
             code: "review.publish.deadline_spent" as const,
             sendAttemptPublicationId: null,
           };
-          const expired = await settleAttemptFailureResult(deps, ref, failure, null, {
+          const settlement = await settleAttemptFailureResult(deps, ref, failure, null, {
             adoptPersisted: false,
             expiry: { expectedNextAttemptMs: claimToken },
           });
-          const expiredHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
-          if (expired.failureRowInserted === true && expired.outcome.kind === "ok" && expiredHandoff?.settledMs != null) {
+          const settledHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+          if (settlement.failureRowInserted === true && settlement.outcome.kind === "ok" && settledHandoff?.settledMs != null) {
             await cleanupAttempt(deps, ref);
           }
           const mismatchedReason =
             journalPhase === "failed" && !expired ? "artifact-mismatch-failed-journal" : "artifact-mismatch-expired";
           emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
             lane: "adoption",
-            landed: expired.failureRowInserted === true ? ["failure-row"] : [],
-            reason: expired.failureRowInserted === true ? mismatchedReason : "artifact-mismatch-lost",
+            landed: settlement.failureRowInserted === true ? ["failure-row"] : [],
+            reason: settlement.failureRowInserted === true ? mismatchedReason : "artifact-mismatch-lost",
           });
           continue;
         }

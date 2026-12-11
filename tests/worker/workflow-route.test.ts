@@ -1012,7 +1012,8 @@ describe("review route — workflow step results stay bound and survive throws",
 
   test("a reference prepare survives a platform-rejected review step with no cuts", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const hunk = `+${"z".repeat(100)}\n`.repeat(8840);
+    // Multibyte on purpose: a character count must not stand in for the bytes.
+    const hunk = `+${"z".repeat(100)}界\n`.repeat(8840);
     h.sandbox.diffStdout = `diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +1,9000 @@\n${hunk}`;
     const db = await createSeededTestD1();
     const steps: Array<{ name: string; result?: unknown }> = [];
@@ -1053,7 +1054,7 @@ describe("review route — workflow step results stay bound and survive throws",
 
     const prepare = steps.find((step) => step.name === "prepare")!.result as {
       diagnostics: { dropped_batches: number; dropped_events: number; dropped_bytes: number };
-      outcome: { kind: string; artifact?: { attemptId: string } };
+      outcome: { kind: string; artifact?: { attemptId: string; bytes: number } };
     };
     // Nothing was cut: the prepare result is a reference, not the input.
     expect(prepare.diagnostics).toMatchObject({ dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 });
@@ -1062,10 +1063,12 @@ describe("review route — workflow step results stay bound and survive throws",
     // The platform rejection is surfaced, and the durable artifact is untouched.
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).message).toContain("review platform rejected");
+    // SQLite LENGTH() counts CHARACTERS; the admission counts UTF-8 BYTES. The
+    // fixture's diff is multibyte, so the two only agree when measured in bytes.
     const stored = db.raw
-      .prepare("SELECT LENGTH(workflow_input_json) AS n FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(attemptId) as { n: number | null };
-    expect(stored.n).toBe((prepare.outcome.artifact as { bytes?: number } | undefined)?.bytes ?? -1);
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(attemptId) as { json: string | null };
+    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(prepare.outcome.artifact?.bytes ?? -1);
     const marker = db.raw
       .prepare(
         `SELECT data_json FROM review_attempt_events
