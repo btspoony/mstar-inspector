@@ -2807,21 +2807,30 @@ export function runnerProviderConfig(
 }
 
 /**
- * The UTF-8 size of the provider-configuration members the runner document adds
- * outside the artifact. Measured before admission, because model overrides have
- * no fixed bound: an assembled configuration that cannot fit the transport must
- * be refused as oversize input rather than fail after the charge.
+ * The provider-configuration members the runner document adds outside the
+ * artifact, serialized exactly as the document carries them.
+ */
+export function runnerProviderConfigJson(
+  modelOverrides: Record<string, string> | undefined,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+): string {
+  const config = runnerProviderConfig(modelOverrides, customProviders);
+  return JSON.stringify({
+    ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
+    ...(config.customProviders !== undefined ? { customProviders: config.customProviders } : {}),
+  });
+}
+
+/**
+ * The UTF-8 size of those members. Measured before admission, because model
+ * overrides have no fixed bound: an assembled configuration that cannot fit the
+ * transport must be refused as oversize input rather than fail after the charge.
  */
 export function runnerProviderConfigDocumentBytes(
   modelOverrides: Record<string, string> | undefined,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
 ): number {
-  const config = runnerProviderConfig(modelOverrides, customProviders);
-  const document = {
-    ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
-    ...(config.customProviders !== undefined ? { customProviders: config.customProviders } : {}),
-  };
-  return new TextEncoder().encode(JSON.stringify(document)).byteLength;
+  return new TextEncoder().encode(runnerProviderConfigJson(modelOverrides, customProviders)).byteLength;
 }
 
 /**

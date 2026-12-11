@@ -568,6 +568,14 @@ export type KnownInputAdmission = {
   limit: number;
   /** SHA-256 of the admitted artifact: a rebuilt snapshot never inherits it. */
   digest: string;
+  /**
+   * The provider configuration the decision was charged with: the exact bytes
+   * the runner document adds outside the artifact, and their digest. A replay
+   * that resolves a different configuration is refused before any paid step.
+   * Absent on admissions written before this binding existed.
+   */
+  providerConfigBytes?: number;
+  providerConfigDigest?: string;
 };
 
 const KNOWN_ADMISSION_KEY = "knownInputAdmission";
@@ -603,12 +611,22 @@ function toKnownInputAdmission(raw: unknown): KnownInputAdmission | null {
   if (typeof value.headSha !== "string" || value.headSha === "") return null;
   if (!Number.isInteger(value.bytes) || !Number.isInteger(value.limit)) return null;
   if (typeof value.digest !== "string" || value.digest === "") return null;
+  const providerConfigBytes = value.providerConfigBytes;
+  const providerConfigDigest = value.providerConfigDigest;
+  const bound =
+    Number.isInteger(providerConfigBytes) &&
+    (providerConfigBytes as number) >= 0 &&
+    typeof providerConfigDigest === "string" &&
+    providerConfigDigest !== "";
   return {
     code: value.code,
     headSha: value.headSha,
     bytes: value.bytes as number,
     limit: value.limit as number,
     digest: value.digest,
+    ...(bound
+      ? { providerConfigBytes: providerConfigBytes as number, providerConfigDigest: providerConfigDigest as string }
+      : {}),
   };
 }
 
@@ -3181,6 +3199,10 @@ export async function releaseAdoptionFence(
  * inside the INSERT. Losing it means another host now owns the row (a journal
  * appeared, a settlement effect landed, the fence moved), so the failure row
  * must not be written.
+ *
+ * A FAILED own journal does not block: it published no body, so this attempt's
+ * terminal failure and cleanup are still its own to land. Any non-failed journal
+ * (prepared/sending/unknown/confirmed/applied) keeps owning the outcome.
  */
 function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: string): string {
   return `${h}.attempt_id = ${attemptBind}
@@ -3199,7 +3221,8 @@ function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: strin
     AND ${foreignJournalBlocksSql(h, frozenHeadSql(h))}
     AND NOT EXISTS (SELECT 1 FROM review_publications ep
                      WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
-                                    json_extract(ep.payload_json, '$.attemptId')) = ${h}.attempt_id)
+                                    json_extract(ep.payload_json, '$.attemptId')) = ${h}.attempt_id
+                       AND ep.phase <> 'failed')
     AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${h}.settled_effects, '[]'))
                      WHERE value IN ('skip', 'publication'))`;
 }

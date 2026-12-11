@@ -4755,16 +4755,8 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(paidRuns()).toBe(runs);
     });
 
-    test("a failed journal with a mismatched artifact parks instead of finalizing", async () => {
-      const recorder = checkRecorder();
-      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
-      const { deps } = await makeDeps({ db });
-      const env = {
-        ...routeEnv(db),
-        pipeline: deps.env,
-        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
-        checks: recorder.checks,
-      } as never;
+    /** Seed a FAILED publication journal owned by this attempt. */
+    function seedFailedJournal(db: TestD1, payload: ReviewJobPayload): void {
       db.raw
         .prepare(
           `INSERT INTO review_publications
@@ -4782,24 +4774,59 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           SHA,
           JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
         );
+    }
+
+    /** The durable facts of a terminal mismatch settlement on a failed journal. */
+    function expectTerminalMismatch(db: TestD1, runs: number): void {
+      const rows = failureRows(db);
+      console.log("DEBUG terminal", JSON.stringify(rows), JSON.stringify(db.raw.prepare("SELECT settled_ms, settled_effects, settling_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(ATTEMPT_ID)));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      expect(rows[0]!.error).toContain("admitted artifact");
+      const handoff = db.raw
+        .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+      // The durable effects ARE the ownership: the row landed and the attempt
+      // recorded it. (A frozen Check may still own its own conclusion.)
+      expect(handoff.settled_effects).toContain("failure-row");
+      expect(handoff.settled_effects).toContain("claim-stamp");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+    }
+
+    test("a failed journal with a mismatched artifact settles terminally inside the window", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      seedFailedJournal(db, payload);
       replaceStoredArtifact(db);
       const runs = paidRuns();
 
       await reconcileReviewRoute(env as never, Date.now());
 
-      // The rejected journal owns the outcome and cannot be finalized from
-      // unapproved bytes: nothing is collected, paid, or written as a failure.
-      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
-      expect(paidRuns()).toBe(runs);
-      expect(failureRows(db)).toHaveLength(0);
-      const events = db.raw
-        .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
-        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
-      expect(
-        events.some((row) =>
-          /artifact-mismatch|operator-review-required/.test((JSON.parse(row.data_json) as { reason?: string }).reason ?? ""),
-        ),
-      ).toBe(true);
+      // A failed journal published no body: this attempt owns its terminal
+      // failure, written on the admission's identity with no prepared bytes.
+      // (Its frozen Check still owns the final settlement, so `settled_ms`
+      // stays open here — the durable row and effects are the ownership.)
+      expectTerminalMismatch(db, runs);
+    });
+
+    test("a failed journal already present at expiry settles terminally", async () => {
+      const recorder = checkRecorder();
+      const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      seedFailedJournal(db, payload);
+      replaceStoredArtifact(db);
+      const runs = paidRuns();
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      expectTerminalMismatch(db, runs);
     });
 
     test("the route adopts the stored result exactly once and never pays again", async () => {
@@ -5326,8 +5353,10 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       const handoff = db.raw
         .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
         .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
-      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      // The durable effects ARE the ownership: the row landed and the attempt
+      // recorded it. (A frozen Check may still own its own conclusion.)
       expect(handoff.settled_effects).toContain("failure-row");
+      expect(handoff.settled_effects).toContain("claim-stamp");
       // The receipt that landed the effect is the guarded insert's own.
       const events = db.raw
         .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
@@ -11543,7 +11572,10 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(artifactOnly.bytes).toBeLessThanOrEqual(WORKFLOW_INPUT_MAX_BYTES);
 
     // The assembled document would not fit its transport: refused, as data.
-    const admitted = await admitAttemptInput(deps, ref, nearCeiling, RUNNER_DOCUMENT_MAX_BYTES);
+    const admitted = await admitAttemptInput(deps, ref, nearCeiling, {
+      bytes: RUNNER_DOCUMENT_MAX_BYTES,
+      digest: "0".repeat(64),
+    });
     expect(admitted.kind).toBe("refused");
     if (admitted.kind !== "refused") throw new Error("the oversized document was admitted");
     expect(failureCodeOf(admitted.failure)).toBe("review.input.oversized");
@@ -11578,7 +11610,10 @@ describe("the adoption-input inspection and its typed refusal", () => {
     };
 
     // A maximal SUPPORTED provider configuration stays inside the reserve.
-    const admitted = await admitAttemptInput(deps, ref, nearCeiling, CUSTOM_PROVIDER_MAX_BYTES);
+    const admitted = await admitAttemptInput(deps, ref, nearCeiling, {
+      bytes: CUSTOM_PROVIDER_MAX_BYTES,
+      digest: "1".repeat(64),
+    });
     expect(admitted.kind).toBe("admitted");
     if (admitted.kind !== "admitted") throw new Error("the near-ceiling document was refused");
     const stored = db.raw

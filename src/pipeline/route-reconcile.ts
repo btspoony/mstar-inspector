@@ -890,23 +890,11 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       const admission = await readInputAdmission(env.DB, handoff.attemptId);
       if (!(await artifactMatchesAdmission(snapshotJson, admission, snapshot.prepared.headSha))) {
         const expired = handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs;
-        // A rejected journal inside its window is settlement-only and MUST NOT be
-        // finalized from bytes the admission did not approve: park it for its
-        // operator owner instead of adopting anything.
-        if (journalPhase === "failed" && !expired) {
-          const parked = await deadLetterSettlement(env.DB, {
-            attemptId: handoff.attemptId,
-            landed: ["publication"],
-            owned: true,
-          }, nowMs);
-          emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
-            lane: "adoption",
-            landed: ["publication"],
-            reason: parked ?? "artifact-mismatch-failed-journal",
-          });
-          continue;
-        }
-        if (expired) {
+        // A rejected journal is settlement-only at ANY point in the window: it
+        // published no body, so this attempt's terminal failure is its own to
+        // land (the expiry write guard admits it) — never fabricated from bytes
+        // the admission did not approve, and never left ownerless.
+        if (journalPhase === "failed" || expired) {
           if (handoff.foreignPublicationId !== null) {
             const winner = await readPublicationPhase(env, handoff.foreignPublicationId);
             if (winner === null || winner === "prepared" || winner === "sending" || winner === "unknown" || winner === "confirmed") {
@@ -948,10 +936,12 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
           if (expired.failureRowInserted === true && expired.outcome.kind === "ok" && expiredHandoff?.settledMs != null) {
             await cleanupAttempt(deps, ref);
           }
+          const mismatchedReason =
+            journalPhase === "failed" && !expired ? "artifact-mismatch-failed-journal" : "artifact-mismatch-expired";
           emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
             lane: "adoption",
             landed: expired.failureRowInserted === true ? ["failure-row"] : [],
-            reason: expired.failureRowInserted === true ? "artifact-mismatch-expired" : "artifact-mismatch-lost",
+            reason: expired.failureRowInserted === true ? mismatchedReason : "artifact-mismatch-lost",
           });
           continue;
         }
