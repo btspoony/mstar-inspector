@@ -586,6 +586,56 @@ describe("orphan reaping advances across pages", () => {
     expect(await readInputSweepCursor(db, "orphan")).toBeNull();
   });
 
+  test("a first-page candidate fault still advances the cursor and reaches the later page", async () => {
+    const db = createMigratedTestD1();
+    const bucket = createFakeReviewInputBucket();
+    const stuck = `review-input/aaa/11111111-1111-4111-8111-111111111111`;
+    const healthy = `review-input/aab/22222222-2222-4222-8222-222222222222`;
+    const later = `review-input/zzz/33333333-3333-4333-8333-333333333333`;
+    bucket.seed(stuck, "{}", new Date(now - 2 * DAY));
+    bucket.seed(healthy, "{}", new Date(now - 2 * DAY));
+    bucket.seed(later, "{}", new Date(now - 2 * DAY));
+    // One candidate's HEAD keeps rejecting: the page still reports its progress.
+    bucket.failHeadKeys.add(stuck);
+
+    const pageOne = await reapReviewInputOrphans(bucket.bucket, db, {
+      uploadedBeforeMs: now - DAY,
+      limit: 2,
+    });
+    expect(pageOne.deleted).toBe(1);
+    expect(pageOne.next).toBe(healthy);
+    await writeInputSweepCursor(db, "orphan", pageOne.next);
+
+    // The later page is reached through the persisted cursor; the failed key is
+    // retried after the sweep wraps.
+    const pageTwo = await reapReviewInputOrphans(bucket.bucket, db, {
+      uploadedBeforeMs: now - DAY,
+      limit: 2,
+      after: await readInputSweepCursor(db, "orphan"),
+    });
+    expect(pageTwo.deleted).toBe(1);
+    expect(pageTwo.next).toBeNull();
+    expect(bucket.keys()).toEqual([stuck]);
+  });
+
+  test("a rejected batch delete isolates the failing key instead of pinning the page", async () => {
+    const db = createMigratedTestD1();
+    const bucket = createFakeReviewInputBucket();
+    const stuck = `review-input/aaa/11111111-1111-4111-8111-111111111111`;
+    const healthy = `review-input/aab/22222222-2222-4222-8222-222222222222`;
+    bucket.seed(stuck, "{}", new Date(now - 2 * DAY));
+    bucket.seed(healthy, "{}", new Date(now - 2 * DAY));
+    bucket.failDeleteKeys.add(stuck);
+
+    const pass = await reapReviewInputOrphans(bucket.bucket, db, {
+      uploadedBeforeMs: now - DAY,
+      limit: 100,
+    });
+    expect(pass.deleted).toBe(1);
+    expect(pass.next).toBeNull();
+    expect(bucket.keys()).toEqual([stuck]);
+  });
+
   test("pointer lookups are bounded by the page, never a whole-table read", async () => {
     const db = createMigratedTestD1();
     const bucket = createFakeReviewInputBucket();

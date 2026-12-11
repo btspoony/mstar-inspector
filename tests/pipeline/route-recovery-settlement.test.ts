@@ -5557,3 +5557,80 @@ describe("the settled cleanup lane", () => {
     expect(cleanupDue(db)).toBe(NOW + HANDOFF_RECOVERY_AFTER_MS);
   });
 });
+
+describe("stored-input maintenance under a degraded policy", () => {
+  const DAY = 86_400_000;
+  const ORPHAN = "review-input/aaa/11111111-1111-4111-8111-111111111111";
+  const CLAIM = "review-input/bbb/22222222-2222-4222-8222-222222222222";
+
+  function insertSetting(db: TestD1, key: string, value: string): void {
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)")
+      .run(key, value, new Date().toISOString());
+  }
+
+  /** A two-day-old orphan and a two-day-old claim: inside a configured week. */
+  function seedRetentionSubject(db: TestD1, now: number): void {
+    h.reviewInputBucket.seed(ORPHAN, "{}", new Date(now - 2 * DAY));
+    db.raw
+      .prepare("INSERT INTO review_input_claims (object_key, attempt_id, created_ms) VALUES (?, ?, ?)")
+      .run(CLAIM, "attempt-claim", now - 2 * DAY);
+  }
+
+  async function routeEnv(db: unknown): Promise<never> {
+    const pipeline = await h.makeEnv({ DB: db as never });
+    return { ...pipeline, REVIEW_QUEUE: { send: async () => {} } as never, pipeline } as never;
+  }
+
+  test("a successful read with no configured retention applies the documented default", async () => {
+    const db = await createSeededTestD1();
+    const now = Date.now();
+    seedRetentionSubject(db, now);
+
+    await reconcileReviewRoute(await routeEnv(db), now);
+
+    // The 24-hour default is the CONFIGURED absence: both lanes act on it.
+    expect(h.reviewInputBucket.objects.has(ORPHAN)).toBe(false);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims WHERE object_key = ?").get(CLAIM)).toEqual({
+      n: 0,
+    });
+  });
+
+  test("an invalid unrelated budget cannot shorten the configured retention", async () => {
+    const db = await createSeededTestD1();
+    const now = Date.now();
+    seedRetentionSubject(db, now);
+    insertSetting(db, "platform.reconcile.artifacts.orphan_retention_ms", String(7 * DAY));
+    // Off-vocabulary value in another field: the whole policy read is degraded.
+    insertSetting(db, "platform.reconcile.check.select_limit", "0");
+
+    await reconcileReviewRoute(await routeEnv(db), now);
+
+    expect(h.reviewInputBucket.objects.has(ORPHAN)).toBe(true);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims WHERE object_key = ?").get(CLAIM)).toEqual({
+      n: 1,
+    });
+  });
+
+  test("a failed settings read cannot authorize deletion at the default window", async () => {
+    const db = await createSeededTestD1();
+    const now = Date.now();
+    seedRetentionSubject(db, now);
+    insertSetting(db, "platform.reconcile.artifacts.orphan_retention_ms", String(7 * DAY));
+    const base = db as unknown as { prepare: (sql: string) => unknown; batch: (list: never) => unknown };
+    const faulting = {
+      prepare(sql: string) {
+        if (sql.includes("FROM review_runtime_settings WHERE key IN")) throw new Error("injected settings fault");
+        return base.prepare(sql);
+      },
+      batch: (list: never) => base.batch(list),
+    };
+
+    await reconcileReviewRoute(await routeEnv(faulting), now);
+
+    expect(h.reviewInputBucket.objects.has(ORPHAN)).toBe(true);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims WHERE object_key = ?").get(CLAIM)).toEqual({
+      n: 1,
+    });
+  });
+});

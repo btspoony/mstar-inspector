@@ -5507,7 +5507,11 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     });
 
     /** One attempt whose snapshot AND handoff share the SAME expired deadline. */
-    async function expiredAdoptableAttempt(recorder: AdoptionRecorder, expiredDeadline: number) {
+    async function expiredAdoptableAttempt(
+      recorder: AdoptionRecorder,
+      expiredDeadline: number,
+      mutateDeps?: (deps: ProcessDeps) => void,
+    ) {
       const base = await persistedAttempt(recorder);
       const payload = base.ref.payload;
       await reserveAttemptHandoff(base.db as never, {
@@ -5537,6 +5541,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       });
       await recordAdmission(base.db as never, ATTEMPT_ID, base.prepared.headSha, json);
       const { deps } = await makeDeps({ db: base.db });
+      mutateDeps?.(deps);
       const env = {
         ...routeEnv(base.db),
         pipeline: deps.env,
@@ -5592,6 +5597,94 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(inflight).toEqual([]);
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
       expect(paidRuns()).toBe(runs);
+    });
+
+    test("an expired adoption whose object is gone settles through the guarded expiry", async () => {
+      const recorder = checkRecorder();
+      const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      const pointerRow = db.raw
+        .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { pointer: string | null };
+      // The pointer survives; the bytes nobody can produce do not.
+      h.reviewInputBucket.objects.delete(pointerRow.pointer!);
+      const runs = paidRuns();
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      expect(String(rows[0]!.error)).toContain("unusable");
+      const handoff = db.raw
+        .prepare("SELECT settled_effects, settling_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_effects: string | null; settling_ms: number | null };
+      expect(handoff.settled_effects).toContain("failure-row");
+      // The start fact makes the remaining effects recoverable.
+      expect(handoff.settling_ms).toEqual(expect.any(Number));
+      // Nothing was collected, published or re-paid.
+      expect(paidRuns()).toBe(runs);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+    });
+
+    test("a transient adoption read fault stays retryable and writes no failure", async () => {
+      const recorder = checkRecorder();
+      const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000, (deps) => {
+        const bucket = deps.env.REVIEW_INPUT_BUCKET as unknown as { get: (key: string) => Promise<unknown> };
+        const original = bucket.get.bind(bucket);
+        let rejected = false;
+        bucket.get = async (key: string) => {
+          if (!rejected) {
+            rejected = true;
+            throw new Error("transient R2 get failure");
+          }
+          return original(key);
+        };
+      });
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // A rejected read is not a terminal decision: the row stays adoptable.
+      expect(failureRows(db)).toHaveLength(0);
+      const handoff = db.raw
+        .prepare("SELECT settled_ms, adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; adoption_next_attempt_ms: number | null };
+      expect(handoff.settled_ms).toBeNull();
+      expect(handoff.adoption_next_attempt_ms).toEqual(expect.any(Number));
+    });
+
+    test("an unverified stored body is never decoded on the adoption lane", async () => {
+      const recorder = checkRecorder();
+      const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      // Due now, still inside its window: the fixture's expired deadline moves on.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET deadline_ms = ? WHERE attempt_id = ?")
+        .run(Date.now() + 900_000, ATTEMPT_ID);
+      // The admission leaf no longer parses as a decision, so the store's own
+      // digest is the only check left. Same attempt, valid JSON, other bytes.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET payload_json = json_remove(payload_json, '$.knownInputAdmission.limit') WHERE attempt_id = ?")
+        .run(ATTEMPT_ID);
+      expect(await readInputAdmission(db as never, ATTEMPT_ID)).toBeNull();
+      const replaced = JSON.parse(storedInput(db)) as { prepared: { diffText: string } };
+      replaced.prepared.diffText = `${replaced.prepared.diffText}\n+replaced`;
+      replaceStoredInput(db, JSON.stringify(replaced));
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      expect(failureRows(db)).toHaveLength(0);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      const journals = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ?")
+        .get(SHA) as { n: number };
+      expect(journals.n).toBe(0);
+      const events = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'",
+        )
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(
+        events.some((event) => (JSON.parse(event.data_json) as { fault?: string }).fault === "digest-mismatch"),
+      ).toBe(true);
     });
 
     /**

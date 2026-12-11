@@ -19,6 +19,8 @@ export type FakeReviewInputBucket = {
   failPut: boolean;
   /** Fail deletes for exactly these keys: a per-object fault that must not stall the lane. */
   failDeleteKeys: Set<string>;
+  /** Fail HEAD for exactly these keys: one unreadable candidate must not stall the page. */
+  failHeadKeys: Set<string>;
   /**
    * Run inside a delete, before the keys are removed and awaited to completion:
    * the seam in which a publication lands AFTER the reaper's final re-check.
@@ -76,6 +78,7 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
     failDelete: false,
     failPut: false,
     failDeleteKeys: new Set(),
+    failHeadKeys: new Set(),
     onDelete: undefined,
   };
 
@@ -95,6 +98,7 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
     },
     async head(key: string) {
       state.onHead?.(key);
+      if (state.failHeadKeys.has(key)) throw new Error(`R2 head failed for ${key}`);
       const held = objects.get(key);
       return held === undefined ? null : objectOf(key, held.bytes, held.uploaded);
     },

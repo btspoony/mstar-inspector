@@ -7579,6 +7579,30 @@ export async function artifactMatchesAdmission(
   return admission.digest === (await sha256Hex(json));
 }
 
+/** Bounded reads of the admitted artifact after a store fault (transient only). */
+const ARTIFACT_READ_ATTEMPTS = 3;
+
+/**
+ * The post-prepare read of the admitted input. A rejected bucket get or body
+ * read is a TRANSIENT store fault, so the same bytes get a bounded number of
+ * re-reads before a charged attempt may settle without its runner. Every
+ * classification (absent, a pointer/object fault, a digest contradiction) is an
+ * ANSWER and is returned at once — retrying it could only delay the refusal.
+ */
+async function readAdmittedInput(deps: ProcessDeps, attemptId: string): Promise<ReviewInputRead> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await readWorkflowInput(
+        deps.env.REVIEW_INPUT_BUCKET,
+        deps.env.DB as unknown as D1Like,
+        attemptId,
+      );
+    } catch (err) {
+      if (attempt >= ARTIFACT_READ_ATTEMPTS) throw err;
+    }
+  }
+}
+
 /**
  * Resolve an artifact reference to the FULL prepared input. Throws (never
  * returns a projection) when the artifact is absent, its digest or size does not
@@ -7594,7 +7618,7 @@ export async function loadAdmittedArtifact(
     throw new Error("the artifact reference names another attempt — refusing the paid step");
   }
   const db = deps.env.DB as unknown as D1Like;
-  const stored = await readWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, ref.attemptId);
+  const stored = await readAdmittedInput(deps, ref.attemptId);
   if (stored.kind !== "ok") {
     throw new Error(
       stored.kind === "absent"
@@ -9297,10 +9321,11 @@ export async function cleanupAttempt(
   try {
     await releaseReviewInput(deps.env.REVIEW_INPUT_BUCKET, deps.env.DB, attemptId);
   } catch (err) {
-    // The retention-guarded orphan sweep is the backstop; teardown still runs.
+    // A FINAL row that still names input is the release duty's
+    // (`releaseFinalInputs`): a still-pointed object is never the orphan sweep's.
     deps.log.warn(
       { ...payloadIdentityFields(payload), attempt_id: attemptId },
-      `review input release failed (the orphan sweep reclaims it after the retention window): ${err instanceof Error ? err.message : String(err)}`,
+      `review input release failed (the final-input release duty retries it on the next pass): ${err instanceof Error ? err.message : String(err)}`,
     );
   }
   // A snapshot-less settled row has no recorded level; its log fields then

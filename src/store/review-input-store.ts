@@ -301,8 +301,6 @@ export async function storeWorkflowInput(
     // again, never the key that is no longer fenced.
   }
   throw new Error("the review input object could not be published behind a fresh claim");
-  // Lost the pointer to a concurrent writer: the attempt owns THEIR bytes now.
-  return existingOutcome(await readRow());
 }
 
 /**
@@ -496,6 +494,12 @@ export async function writeInputSweepCursor(
  * so the re-check below is what decides. Every candidate is re-read for a live
  * pointer or claim and re-headed for its age, so an object that was referenced,
  * claimed or refreshed in the meantime is not deleted.
+ *
+ * One candidate's fault never pins the page: a failed head is skipped and a
+ * rejected batch delete falls back to per-key deletes whose failures are
+ * skipped too. The returned `next` is this page's own progress, so the keys that
+ * did fail are retried after the sweep wraps instead of starving the pages
+ * behind them.
  */
 export async function reapReviewInputOrphans(
   bucket: R2Bucket,
@@ -531,13 +535,32 @@ export async function reapReviewInputOrphans(
   const deletable: string[] = [];
   for (const key of candidates) {
     if (nowFenced.has(key)) continue;
-    const head = await bucket.head(key);
-    if (head === null || head.uploaded.getTime() > input.uploadedBeforeMs) continue;
-    deletable.push(key);
+    try {
+      const head = await bucket.head(key);
+      if (head === null || head.uploaded.getTime() > input.uploadedBeforeMs) continue;
+      deletable.push(key);
+    } catch {
+      // Unreadable this pass: it comes back after the sweep wraps.
+    }
   }
   if (deletable.length === 0) return { deleted: 0, scanned, next };
-  await bucket.delete(deletable);
-  return { deleted: deletable.length, scanned, next };
+  try {
+    await bucket.delete(deletable);
+    return { deleted: deletable.length, scanned, next };
+  } catch {
+    // A batch carrying a failed key must not stop the page: delete the rest one
+    // by one and let the failures return after the wrap.
+    let deleted = 0;
+    for (const key of deletable) {
+      try {
+        await bucket.delete(key);
+        deleted += 1;
+      } catch {
+        // Retried after the wrap.
+      }
+    }
+    return { deleted, scanned, next };
+  }
 }
 
 /** The keys a publication claim fences, asked in bounded chunks (primary key). */

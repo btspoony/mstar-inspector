@@ -71,6 +71,7 @@ import {
   settleForeignPublicationLoser,
   claimAdoption,
   advanceAdoption,
+  landAdoptionExpiryFailure,
   readInputAdmission,
   listUnpublishedLaunchSettlements,
   markSuccessorDelivered,
@@ -791,6 +792,42 @@ async function readPublicationPhase(env: ReviewRouteEnv, publicationId: string):
 const ADOPTION_RETRY_MS = HANDOFF_RECOVERY_AFTER_MS;
 
 /**
+ * The adoption lane's expiry for an artifact that no read can produce: a pointer
+ * or object the store cannot answer, or a body that contradicts the recorded
+ * digest. Only the attempt's FROZEN clock makes it terminal — a transient read
+ * rejection never reaches here. The write is the ONE guarded adoption-expiry
+ * batch, which re-proves the adoption shape and this host's claim token at write
+ * time, and its failure identity comes from D1 (the handoff and the admission),
+ * never from bytes nobody can verify. Teardown then belongs to the
+ * settled-cleanup lane, which reads its identity from the same rows.
+ */
+async function settleUnusableAdoption(
+  env: ReviewRouteEnv,
+  handoff: AttemptHandoff,
+  claimToken: number,
+  nowMs: number,
+  fault: string,
+): Promise<void> {
+  const landed = await landAdoptionExpiryFailure(env.DB, {
+    attemptId: handoff.attemptId,
+    failure: await settlementFailureInput(
+      env,
+      handoff,
+      `the adoption input is unusable after the attempt's deadline (${fault})`,
+      { code: "review.publish.deadline_spent" },
+    ),
+    expectedNextAttemptMs: claimToken,
+    nowMs,
+  });
+  emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+    lane: "adoption",
+    landed: landed.inserted ? ["failure-row"] : [],
+    reason: landed.inserted ? "artifact-unusable-expired" : "artifact-unusable-lost",
+    fault,
+  });
+}
+
+/**
  * The persisted-adoption family: a durable paid result whose Workflow instance
  * is gone is COLLECTED and PUBLISHED here, from the immutable snapshot its live
  * path wrote before the paid step. It never prepares, reviews or resolves a
@@ -831,11 +868,36 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       // whose bytes cannot be produced is a fault, never an absence.
       const stored = await readWorkflowInput(env.pipeline.REVIEW_INPUT_BUCKET, env.DB, handoff.attemptId);
       if (stored.kind !== "ok") {
+        // A fault is DEFINITE: no later pass can produce different bytes. At or
+        // after the frozen deadline the attempt expires through the guarded
+        // batch; inside the window it stays adoptable. A rejected read never
+        // lands here — it throws into the outer catch, which re-arms this row.
+        if (stored.kind === "fault" && handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
+          await settleUnusableAdoption(env, handoff, claimToken, nowMs, stored.fault);
+          continue;
+        }
         emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
           lane: "adoption",
           landed: [],
           reason: "snapshot-invalid",
           fault: stored.kind === "fault" ? stored.fault : "absent",
+        });
+        continue;
+      }
+      const admission = await readInputAdmission(env.DB, handoff.attemptId);
+      // A pointer's bytes are only input when they answer the recorded
+      // decision. A row whose admission is unusable has just the store's own
+      // digest, and a body that contradicts it is never decoded or published.
+      if (admission === null && !stored.verified) {
+        if (handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs) {
+          await settleUnusableAdoption(env, handoff, claimToken, nowMs, "digest-mismatch");
+          continue;
+        }
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "snapshot-invalid",
+          fault: "digest-mismatch",
         });
         continue;
       }
@@ -910,7 +972,6 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       // rejected journal parks operator-owned, an expired attempt settles its
       // failure on the admission's head, and only an attempt inside its window
       // re-arms.
-      const admission = await readInputAdmission(env.DB, handoff.attemptId);
       // A handoff written before the admission contract records no decision, so
       // there is nothing to verify: it keeps the pre-change adoption path. A
       // RECORDED admission must match the stored bytes exactly.
@@ -1290,12 +1351,20 @@ async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): P
     // The rows stay due; the next pass retries them, cursor unchanged.
   }
   let retentionMs: number;
+  let degraded: boolean;
   try {
-    ({ values: { artifactsOrphanRetentionMs: retentionMs } } = await getReconcileSettings(env.DB as never));
+    const read = await getReconcileSettings(env.DB as never);
+    retentionMs = read.values.artifactsOrphanRetentionMs;
+    degraded = read.issue !== null;
   } catch {
     // No policy read, no sweep or promotion this pass: neither may invent one.
     return;
   }
+  // A degraded read (a failed query, or a row off the shared vocabulary) answers
+  // the DEFAULT window, which is shorter than a configured one: it must never
+  // authorize an early deletion. Every policy-dependent lane waits for the next
+  // trustworthy read; the release above is row-finality-driven and stays.
+  if (degraded) return;
   try {
     await backfillReviewInputs(bucket, env.DB, { limit: REVIEW_INPUT_REAP_LIMIT, retentionMs });
   } catch {

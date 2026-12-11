@@ -1267,6 +1267,42 @@ function deathStep(
     expect(JSON.stringify(written.recheck)).toBe(JSON.stringify(prepared.recheckInput));
   });
 
+  test("a transient read of the admitted artifact is retried: one charge, one paid launch", async () => {
+    const { h, db, cached, ref } = await interruptedAtReview();
+    const paidBefore = paidCommandCount(h);
+    const usageBefore = usageCount(db);
+    expect(usageBefore).toBeGreaterThan(0);
+    const pointerRow = db.raw
+      .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { pointer: string | null };
+    const pointer = pointerRow.pointer!;
+    const bucket = h.reviewInputBucket.bucket;
+    let failed = false;
+    const flaky = {
+      ...bucket,
+      get: async (key: string) => {
+        if (key === pointer && !failed) {
+          failed = true;
+          throw new Error("transient R2 body read failure");
+        }
+        return bucket.get(key);
+      },
+    };
+
+    const { ran, error } = await replayWith(h, db, ref, cached, (deps) => {
+      deps.env = { ...deps.env, REVIEW_INPUT_BUCKET: flaky as never };
+    });
+
+    // The same admitted bytes, re-read, buy the launch the charge already paid for.
+    expect(failed).toBe(true);
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(ran).not.toContain("settle-failure");
+    expect(paidCommandCount(h)).toBe(paidBefore + 1);
+    // No second charge: prepare replayed from its checkpoint.
+    expect(usageCount(db)).toBe(usageBefore);
+  });
+
   /** One supported custom provider declaration at its maximal stored bounds. */
   function maximalProviders(count: number) {
     return Array.from({ length: count }, (_unused, index) => ({
