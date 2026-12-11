@@ -63,6 +63,8 @@ import {
   listAdoptionSettlements,
   storeWorkflowInput,
   recordInputAdmission,
+  readInputAdmission,
+  rebindInputAdmission,
   readAttemptHandoff,
   readKnownStopForCheck,
   readRecheckDuty,
@@ -4775,6 +4777,49 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
         );
     }
+
+    test("an uncharged rebind is a CAS on the prior binding and loses to a charge", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // The fixture settles its handoff; the rebind's own guard is what this test
+      // proves, so start from an unsettled row.
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      // The fixture's own charge must not mask the CAS under test; a charge is
+      // added back deliberately below.
+      db.raw.prepare("DELETE FROM usage_events WHERE execution_token = ?").run(`usage-attempt:${ATTEMPT_ID}`);
+      const admission = await readInputAdmission(db as never, ATTEMPT_ID);
+      expect(admission).not.toBeNull();
+      const prior = admission!.providerConfigDigest ?? null;
+      const rebind = (digest: string, priorDigest: string | null) =>
+        rebindInputAdmission(db as never, {
+          attemptId: ATTEMPT_ID,
+          priorProviderConfigDigest: priorDigest,
+          admission: { ...admission!, providerConfigBytes: 1, providerConfigDigest: digest },
+          nowMs: Date.now(),
+        });
+
+      // The first writer wins against the binding it read...
+      expect(await rebind("c".repeat(64), prior)).toBe(true);
+      // ...a second writer that read the OLD binding loses the CAS...
+      expect(await rebind("d".repeat(64), prior)).toBe(false);
+      // ...and reading the CURRENT binding wins again.
+      expect(await rebind("e".repeat(64), "c".repeat(64))).toBe(true);
+      expect((await readInputAdmission(db as never, ATTEMPT_ID))?.providerConfigDigest).toBe("e".repeat(64));
+
+      // A durable charge blocks every rebind.
+      db.raw
+        .prepare(
+          `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+           VALUES ('review-rebind', 1, ?, 'default', ?)`,
+        )
+        .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      // A settled attempt blocks it too.
+      db.raw.prepare("DELETE FROM usage_events WHERE execution_token = ?").run(`usage-attempt:${ATTEMPT_ID}`);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(1, ATTEMPT_ID);
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      expect((await readInputAdmission(db as never, ATTEMPT_ID))?.providerConfigDigest).toBe("e".repeat(64));
+    });
 
     /** The durable facts of a terminal mismatch settlement on a failed journal. */
     function expectTerminalMismatch(db: TestD1, runs: number): void {
