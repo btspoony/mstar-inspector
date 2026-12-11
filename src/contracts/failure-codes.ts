@@ -79,7 +79,7 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
   "review.budget.runner_spent":
     "This review used up its time budget while analysing the changes. Nothing was published.",
   "review.input.oversized":
-    "This review was refused because the material prepared for it, together with the provider configuration it needs, is larger than the review input transport allows. Nothing was charged. Reduce the size of this change, then trigger a new review; the limit can only be changed within the platform's maximum.",
+    "This review was refused because the material prepared for it exceeds the review input bound, or because that material together with the provider configuration it needs is larger than the review input transport allows. Nothing was charged. Reduce the size of this change, then trigger a new review; the limit can only be changed within the platform's maximum.",
   "review.input.config_changed":
     "This review was already charged, but the provider settings it depends on could not be verified as the ones it was charged with, so it was not started again. Nothing further was charged; start a new review.",
   "review.paid.reply_lost":

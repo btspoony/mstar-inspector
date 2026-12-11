@@ -11751,6 +11751,10 @@ describe("the adoption-input inspection and its typed refusal", () => {
       )
       .all() as Array<{ data_json: string }>;
     expect(classified.length).toBeGreaterThan(0);
+    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({
+      class: "adoption_input_overflow",
+      overflow_sections: ["provider_config"],
+    });
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
     expect(h.sandbox.markedCalls).toHaveLength(0);
   });
