@@ -7845,7 +7845,7 @@ async function resolveUnchargedDecision(
     throw new WorkflowInputOverflowError(overflow.bytes, overflow.limit, overflow.sections, headSha);
   }
   let decisionDigest = admission.providerConfigDigest;
-  if (binding === "changed") {
+  if (binding === "changed" || decisionDigest === undefined) {
     // Changed but fitting: rebind FIRST (CAS on the binding THIS caller read).
     const rebound = await rebindInputAdmission(db, {
       attemptId: ref.attemptId,
@@ -7883,7 +7883,9 @@ async function resolveUnchargedDecision(
   // still the one this runner config was billed under.
   const ownCharge = await attemptChargeRecorded(deps, ref.attemptId);
   const bindingNow = (await readInputAdmission(db, ref.attemptId))?.providerConfigDigest;
-  const bindingMatches = decisionDigest === undefined || bindingNow === decisionDigest;
+  // An UNBOUND decision never counts as a match: the charge must have been
+  // written under a digest that still equals the durable binding.
+  const bindingMatches = decisionDigest !== undefined && bindingNow === decisionDigest;
   if (!ownCharge || !bindingMatches) {
     throw new WorkflowInputConfigChangedError(headSha);
   }
@@ -8036,6 +8038,34 @@ async function readStoredAdmission(
     // The configuration the decision was charged with is part of the decision:
     // a replay that resolves a DIFFERENT one (or one that no longer fits) must
     // not take a paid step.
+    if (providerConfig !== null && admission.providerConfigDigest === undefined) {
+      // A legacy/unbound admission is not proof of the configuration it will be
+      // charged under: bind the ACTUAL measured configuration first, so the
+      // charge (and every later replay) carries a real digest.
+      const rebound = await rebindInputAdmission(db, {
+        attemptId: ref.attemptId,
+        priorProviderConfigDigest: null,
+        admission: {
+          ...admission,
+          providerConfigBytes: providerConfig.bytes,
+          providerConfigDigest: providerConfig.digest,
+        },
+        nowMs: Date.now(),
+      });
+      if (rebound) return { kind: "artifact", prepared: decoded.prepared };
+      const facts = await rereadDecisionFacts(deps, ref, providerConfig);
+      if (facts.kind === "charged") {
+        return { kind: "config-changed", headSha: decoded.prepared.headSha };
+      }
+      if (facts.kind === "already-ours") return { kind: "artifact", prepared: decoded.prepared };
+      if (facts.kind === "settled") {
+        return { kind: "fault", detail: "the attempt was settled before its charge — refusing the paid step" };
+      }
+      if (facts.kind === "admission-missing") {
+        return { kind: "fault", detail: "the input decision disappeared — refusing the paid step" };
+      }
+      return { kind: "fault", detail: "the input decision changed concurrently — retrying the prepare step" };
+    }
     if (providerConfig !== null) {
       const binding = configBindingState(admission, providerConfig);
       if (binding !== "ok") {

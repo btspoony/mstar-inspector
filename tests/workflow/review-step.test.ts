@@ -1809,6 +1809,61 @@ describe("the artifact-reference handoff", () => {
       .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
   }
 
+  /** Strip the provider-config binding, as an admission written before it existed. */
+  function stripBinding(db: TestD1): void {
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET payload_json = json_remove(payload_json,
+                  '$.knownInputAdmission.providerConfigDigest',
+                  '$.knownInputAdmission.providerConfigBytes')
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+  }
+
+  test("an uncharged legacy admission is rebound to the MEASURED configuration before it bills", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+
+    const { error } = await replayWith(h, db, ref, cached);
+
+    expect(error).toBeNull();
+    expect(usageCount(db)).toBe(1);
+    expect(paidCommandCount(h)).toBe(1);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest, json_extract(payload_json, '$.knownInputAdmission.providerConfigBytes') AS bytes FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null; bytes: number | null };
+    expect(binding.digest).not.toBeNull();
+    expect(binding.bytes).toEqual(expect.any(Number));
+  });
+
+  test("a legacy admission loses to a competitor that binds and charges first", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      beforeOurCharge(db, () => competitorWins(db))(deps as never);
+    });
+
+    // The competitor's binding and charge win: our runner never executes.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe("c".repeat(64));
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
   test("a competitor that rebinds AND charges before our guarded insert prevents OUR run", async () => {
     const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
     await replayWith(h, db, ref, cached, (deps) => {

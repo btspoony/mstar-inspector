@@ -698,50 +698,131 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
     };
   }
 
-  test("a settled decision aborts the Credit debit and leaves another token's seq alone", async () => {
-    const db = await newDatabase();
-    seedFunded(db);
-    const deps = await buildDeps(db, { deploymentMode: "saas" });
-    const payload = makePayload();
-    registerGitOpsCommands(h.sandbox, payload);
-    h.sandbox.resolvedSha = SHA;
-    const ref = makeRef(payload);
-    await reserveAttemptHandoff(db as never, {
-      deliveryKey: deliveryKeyOf(payload),
-      attemptId: ATTEMPT_ID,
-      payload,
-      nowMs: Date.now(),
-      createdMs: Date.now(),
-      enqueuedMs: 0,
-      deadlineMs: ref.deadlineMs,
-    });
-    // Another execution already owns the first (review_id, seq) slot.
-    db.raw
-      .prepare(
-        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
-         VALUES (?, 1, 'usage-attempt:other', ?, ?)`,
-      )
-      .run(
-        `idem:${payload.installation_id}:${payload.owner}/${payload.repo}:${payload.pr_number}:${payload.head_sha}`,
-        WORKSPACE,
-        new Date().toISOString(),
-      );
-    beforeUsageInsert(db, () => {
-      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
-    })(deps);
+  /**
+   * Lose the decision and interpose a competitor's usage row at the sequence the
+   * settlement ALREADY selected: the hook fires while the charge batch is being
+   * composed (after `prepareCreditSettlement` read `nextSeq`) and before any of
+   * its statements runs.
+   */
+  function loseAtChargeComposition(db: TestD1, reviewId: string, lose: () => void) {
+    const state = { fired: false };
+    return {
+      state,
+      hook: (deps: ProcessDeps): void => {
+        const real = deps.env.DB as unknown as {
+          prepare: (sql: string) => unknown;
+          batch: (statements: unknown[]) => unknown;
+        };
+        deps.env = {
+          ...deps.env,
+          DB: {
+            prepare: (sql: string) => {
+              if (!state.fired && sql.includes("INSERT INTO usage_events")) {
+                state.fired = true;
+                db.raw
+                  .prepare(
+                    `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+                     VALUES (?, 1, 'usage-attempt:other', ?, ?)`,
+                  )
+                  .run(reviewId, WORKSPACE, new Date().toISOString());
+                lose();
+              }
+              return real.prepare(sql);
+            },
+            batch: (statements: unknown[]) => real.batch(statements),
+          },
+        } as never;
+      },
+    };
+  }
 
-    await prepareAttempt(deps, ref).catch(() => undefined);
-
-    // The guard aborted the batch: no own usage row, no debit, no consumed hold.
+  /** Assert the durable facts of a lost decision on the Credit path. */
+  function expectNoCreditEffects(db: TestD1, reviewId: string): void {
+    // The competitor's row survives; ours never landed.
+    const competitor = db.raw
+      .query("SELECT COUNT(*) AS n FROM usage_events WHERE execution_token = 'usage-attempt:other'")
+      .get() as { n: number };
+    expect(competitor.n).toBe(1);
     expect(usageRows(db).filter((row) => row.execution_token === `usage-attempt:${ATTEMPT_ID}`)).toHaveLength(0);
+    // No ledger entry, no consumed hold, no debit against the selected seq.
     const entries = db.raw
-      .prepare("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ?")
+      .query("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ?")
       .get(`usage-attempt:${ATTEMPT_ID}`) as { n: number };
     expect(entries.n).toBe(0);
     expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)?.status).not.toBe("consumed");
+    const other = db.raw
+      .query("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE review_id = ? AND seq = 1")
+      .get(reviewId) as { n: number };
+    expect(other.n).toBe(0);
     expect(h.sandbox.markedCalls).toHaveLength(0);
-    db.raw.close();
-  });
+  }
+
+  for (const guard of ["settled", "binding changed", "refusal present"] as const) {
+    test(`a lost decision (${guard}) aborts the Credit settlement before any dependent effect`, async () => {
+      const db = await newDatabase();
+      seedFunded(db);
+      const deps = await buildDeps(db, { deploymentMode: "saas" });
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      const ref = makeRef(payload);
+      const reviewId = `idem:${payload.installation_id}:${payload.owner}/${payload.repo}:${payload.pr_number}:${payload.head_sha}`;
+      await reserveAttemptHandoff(db as never, {
+        deliveryKey: deliveryKeyOf(payload),
+        attemptId: ATTEMPT_ID,
+        payload,
+        nowMs: Date.now(),
+        createdMs: Date.now(),
+        enqueuedMs: 0,
+        deadlineMs: ref.deadlineMs,
+      });
+      const lotBefore = db.raw
+        .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
+        .get() as { remaining_micros: number };
+      const { state, hook } = loseAtChargeComposition(db, reviewId, () => {
+        if (guard === "settled") {
+          db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+        } else if (guard === "binding changed") {
+          db.raw
+            .prepare(
+              `UPDATE review_attempt_handoffs
+                  SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?)
+                WHERE attempt_id = ?`,
+            )
+            .run("c".repeat(64), ATTEMPT_ID);
+        } else {
+          db.raw
+            .prepare(
+              `UPDATE review_attempt_handoffs
+                  SET payload_json = json_set(payload_json, '$.knownInputRefusal', json(?))
+                WHERE attempt_id = ?`,
+            )
+            .run(
+              JSON.stringify({
+                code: "review.input.oversized",
+                headSha: SHA,
+                bytes: 2_000_000,
+                limit: 1_302_528,
+                sections: ["provider_config"],
+              }),
+              ATTEMPT_ID,
+            );
+        }
+      });
+      hook(deps);
+
+      await prepareAttempt(deps, ref).catch(() => undefined);
+
+      // The interposition was NOT swallowed: the competitor owns seq 1.
+      expect(state.fired).toBe(true);
+      expectNoCreditEffects(db, reviewId);
+      const lotAfter = db.raw
+        .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
+        .get() as { remaining_micros: number };
+      expect(lotAfter.remaining_micros).toBe(lotBefore.remaining_micros);
+      db.raw.close();
+    });
+  }
 
   test("a lost RP-only decision leaves the month's quota binding unpinned", async () => {
     const db = await newDatabase();
