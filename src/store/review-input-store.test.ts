@@ -177,6 +177,48 @@ describe("review input objects", () => {
     bucket.objects.delete(rowOf(db).pointer!);
 
     expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({ kind: "fault", fault: "object-missing" });
+    // A definite absence is an answer: it is read once, never retried as a
+    // transport fault.
+    expect(bucket.getCalls).toBe(1);
+  });
+
+  test("a rejected object read is re-read a bounded number of times, then answered", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    await store(db, bucket, '{"v":1}');
+    bucket.failGetTimes = 2;
+
+    expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({
+      kind: "ok",
+      json: '{"v":1}',
+      verified: true,
+    });
+    expect(bucket.getCalls).toBe(3);
+  });
+
+  test("a replay whose object is gone is object-missing, never a different-bytes conflict", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    await store(db, bucket, '{"v":1}');
+    bucket.objects.delete(rowOf(db).pointer!);
+
+    // Bytes nobody can produce are a fault the reader classifies; a different
+    // value must not be reported as if the stored bytes disagreed.
+    expect(await store(db, bucket, '{"v":2}')).toBe("object-missing");
+    expect(bucket.getCalls).toBe(1);
+  });
+
+  test("a replay re-reads a rejected get instead of reporting a fault", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    await store(db, bucket, '{"v":1}');
+    bucket.failGetTimes = 2;
+
+    expect(await store(db, bucket, '{"v":1}')).toBe("unchanged");
+    expect(bucket.getCalls).toBe(3);
   });
 
   test("an object replaced behind its pointer contradicts the recorded digest", async () => {
@@ -237,6 +279,31 @@ describe("legacy inline rows", () => {
       verified: true,
     });
     expect(bucket.keys()).toEqual([]);
+  });
+
+  test("a legacy row's recorded digest still verifies its exact inline bytes", async () => {
+    const db = createMigratedTestD1();
+    const json = '{"version":1,"prepared":{}}';
+    seedLegacyRow(db, json);
+    admit(db, json);
+    const bucket = createFakeReviewInputBucket();
+
+    expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({ kind: "ok", json, verified: true });
+  });
+
+  test("legacy inline bytes that contradict a recorded digest are unverified, never adopted", async () => {
+    const db = createMigratedTestD1();
+    seedLegacyRow(db, '{"v":1}');
+    admit(db, '{"v":2}');
+    const bucket = createFakeReviewInputBucket();
+
+    // Readable for a caller that must conclude about the attempt; a row that
+    // never recorded a digest is the pre-admission case and stays verified.
+    expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({
+      kind: "ok",
+      json: '{"v":1}',
+      verified: false,
+    });
   });
 
   test("a legacy row is still written once: the same bytes idempotent, different bytes conflict", async () => {

@@ -5630,14 +5630,10 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       const recorder = checkRecorder();
       const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000, (deps) => {
         const bucket = deps.env.REVIEW_INPUT_BUCKET as unknown as { get: (key: string) => Promise<unknown> };
-        const original = bucket.get.bind(bucket);
-        let rejected = false;
-        bucket.get = async (key: string) => {
-          if (!rejected) {
-            rejected = true;
-            throw new Error("transient R2 get failure");
-          }
-          return original(key);
+        // A rejected read survives the store's bounded re-reads as a fault: it
+        // is still transient, never a terminal decision about the row.
+        bucket.get = async () => {
+          throw new Error("transient R2 get failure");
         };
       });
 
@@ -12213,6 +12209,74 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
     const after = { json: storedInputOrNull(db) };
     expect(after.json).toBe(artifact);
+  });
+
+  test("a row that points at bytes nobody can produce is a store fault, never a conflict to adopt", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    // A racing writer lands a pointer whose object is already gone: the bytes
+    // the row names cannot be produced, so neither side may be adopted.
+    h.reviewInputBucket.onPut = () => {
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_key = ? WHERE attempt_id = ?")
+        .run(`review-input/${ATTEMPT_ID}/${crypto.randomUUID()}`, ATTEMPT_ID);
+    };
+
+    await expect(admitAttemptInput(deps, ref, prepared)).rejects.toThrow(/object-missing/);
+    // A fault is never a paid decision.
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+  });
+
+  test("legacy inline bytes that contradict their recorded digest are refused, never decoded", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    // A pre-object-store row whose inline bytes no longer hash to the digest its
+    // decision recorded: the adoption must refuse, not decode what is there.
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET workflow_input_json = '{"version":1,"prepared":{"headSha":"tampered"}}',
+                payload_json = json_set(payload_json, '$.knownInputAdmission', json(?))
+          WHERE attempt_id = ?`,
+      )
+      .run(
+        JSON.stringify({
+          headSha: SHA,
+          bytes: 1,
+          digest: "f".repeat(64),
+          providerConfigDigest: "0".repeat(64),
+        }),
+        ATTEMPT_ID,
+      );
+
+    await expect(admitAttemptInput(deps, ref, prepared)).rejects.toThrow(/stored address/);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
   });
 
   test("a changed but SMALLER rebuild never inherits the admission", async () => {
