@@ -699,8 +699,9 @@ decision (provider-config bytes and digest), so a replay that resolves a differe
 refused before any new paid step — the stored-artifact path and the crash window (artifact stored, no
 decision) re-prove the configuration rather than trusting a mutable settings read. PAYMENT is never
 inferred from the admission: only a durable usage row for the attempt's own execution token counts as
-"already charged". After the charge a different configuration classifies as
-`review.input.config_changed` ("already charged … nothing further was charged"); without charge
+"already charged". After the charge, a different OR unverifiable configuration classifies as
+`review.input.config_changed` ("already charged … could not be verified … nothing further was
+charged"); without charge
 evidence a configuration that cannot fit is the ordinary pre-charge `review.input.oversized`
 refusal, and one that still fits REBINDS the uncharged decision to the configuration the next charge
 will use. The rebind is a CAS on the binding the caller read, and the refusal is guarded in its own
