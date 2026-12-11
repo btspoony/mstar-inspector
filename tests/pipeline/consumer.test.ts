@@ -141,6 +141,7 @@ import {
   makePayload,
 } from "../helpers/consumer-harness";
 import { withFrozenClock } from "../helpers/clock";
+import { resolvedRunnerInput } from "../helpers/review-input-bucket";
 import { AttemptUnknownError, ContainerUnavailableError } from "../../src/pipeline/review-attempt";
 import { findIncrementBase } from "../../src/pipeline/review-attempt-execution";
 import { PR_CONTEXT_MAX_ISSUES, REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
@@ -500,14 +501,20 @@ describe("createReviewConsumer", () => {
       expect.stringContaining("review-token-usage.json"),
     ]);
     const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as Record<string, unknown>;
-    expect(runnerInput).toEqual({
+    expect(structuredClone(runnerInput)).toMatchObject({
       worktreePath: "/workspace/repo",
       reconFacts: ["acme/widgets#42", `head ${SHA}`, "10\t2\tsrc/auth.ts", "5\t0\tdocs/readme.md"],
       capabilityHosts: [],
       outerDeadlineEpochMs: expect.any(Number),
-      seats: 1,
       tokenUsageNonce: expect.any(String),
+      artifact: {
+        kind: "manifest",
+        bytes: expect.any(Number),
+        digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
     });
+    // Snapshot-owned fields never ride the descriptor.
+    expect(runnerInput).not.toHaveProperty("seats");
     // Correlation rides the paid exec env only: the input contract has no
     // attempt field, so the env is the single carrier.
     expect(runnerInput).not.toHaveProperty("attemptId");
@@ -2899,8 +2906,13 @@ describe("createReviewConsumer", () => {
     const db = await createSeededTestD1();
     const failingDb = {
       ...db,
-      batch: mock(async () => {
-        throw new Error("d1 down");
+      batch: mock(async (statements: unknown[]) => {
+        // Everything before the posted review (input publication, claim writes)
+        // must succeed; the lifecycle apply this test faults comes after.
+        if (h.commenterCalls.some((call) => call.op === "post-prepared")) {
+          throw new Error("d1 down");
+        }
+        return db.batch(statements as never);
       }),
     } as typeof db;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: failingDb as never }), h.testLog, h.overrides);
@@ -5088,7 +5100,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = (await resolvedRunnerInput(h, db)) as {
       recheck?: { targets: RecheckTarget[]; evidence: unknown[]; discussion: { issueCoverage: string } };
       recheckAssignmentMaxBytes?: number;
     };
@@ -5209,7 +5221,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as { recheck?: { targets: RecheckTarget[] } };
+    const runnerInput = (await resolvedRunnerInput(h, db)) as { recheck?: { targets: RecheckTarget[] } };
     expect(runnerInput.recheck!.targets.map((target) => target.rowId)).toEqual([TARGET_ROW_ID]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("Reassessed 1/1 prior finding(s) this round");
@@ -5247,7 +5259,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = (await resolvedRunnerInput(h, db)) as {
       recheck?: Record<string, unknown>;
       recheckAssignmentMaxBytes?: number;
     };
@@ -5348,7 +5360,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = (await resolvedRunnerInput(h, db)) as {
       recheck?: {
         discussion: {
           items: Array<{ body: string }>;
@@ -6314,7 +6326,7 @@ describe("bind unbound review threads before the discussion capture (§7.5/§7.8
     await consumer(h.makeBatch(makePayload()));
 
     expect(capturedThreads).toContainEqual({ associationId: ASSOC_ID, threadId: boundThreadId });
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = (await resolvedRunnerInput(h, db)) as {
       recheck?: { discussion: { threads: { associationId: string; threadId: string }[] } };
     };
     expect(

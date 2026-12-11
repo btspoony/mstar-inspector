@@ -18,6 +18,7 @@ import {
   seedPriorPublication,
 } from "../helpers/consumer-fixtures";
 import { issueViewCommand } from "../../src/pipeline/gitops";
+import { resolvedRunnerInput } from "../helpers/review-input-bucket";
 import { createConsumerHarness, loadConsumer, makePayload } from "../helpers/consumer-harness";
 import type { TestD1 } from "../store/helpers";
 import { syncReviewBotColumn } from "../store/helpers";
@@ -76,8 +77,8 @@ function seedReview(
   syncReviewBotColumn(db);
 }
 
-function runnerInput(): Record<string, unknown> {
-  return JSON.parse(h.sandbox.writtenInputJson!) as Record<string, unknown>;
+async function runnerInput(db: Parameters<typeof resolvedRunnerInput>[1]): Promise<Record<string, unknown>> {
+  return resolvedRunnerInput(h, db);
 }
 
 function preparedBody(): string {
@@ -135,7 +136,7 @@ describe("prior-findings recheck", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const input = runnerInput() as { recheck?: { targets: Array<{ rowId: string }> } };
+    const input = (await runnerInput(db)) as { recheck?: { targets: Array<{ rowId: string }> } };
     expect(input.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
   });
 

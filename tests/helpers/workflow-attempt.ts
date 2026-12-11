@@ -50,6 +50,9 @@ export async function makeWorkflowDeps(
     runnerConfigs: new Map(),
     checkSettlements: new Map(),
     credentials: new Map(),
+    reviewInputUrls: {
+      sign: async (key: string, expiresSeconds: number) => `https://r2.test/${key}?expires=${expiresSeconds}`,
+    },
   };
   deps.appCommenters.set(TEST_APP_ID, {
     commenter: h.fakeCommenter,

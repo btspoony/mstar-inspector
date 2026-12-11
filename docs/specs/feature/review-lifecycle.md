@@ -730,7 +730,7 @@ All local updates require `(id,holder,lease_epoch,lease_until_ms > now)`; remote
 | Confirmed normal publication and the review row or its tally is unreadable | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]` — same approved wording; no floor or allowed list is printed, because none was readable. |
 | Confirmed degraded publication | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`. |
 | Definitive failure before any publication send | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`, optionally followed by `Recorded: <bounded detail>` when the settlement handed in its already-redacted `failureDetail`; the detail annotates and never replaces the approved sentence. |
-| Deterministic input refusal: the adoption input exceeds the workspace's effective input bound, or the material together with the provider configuration the runner document carries exceeds the review-input transport (`review.input.oversized`) | failure | `TERMINAL_FAILURE_TEXT["input-refused"]`, with NO detail appended — a refusal before any paid step carries its measurements in the operator diagnostics, never on the public Check. The failure summary names BOTH causes (workspace input bound and the combined material-plus-configuration transport), not only the artifact limit. |
+| Deterministic input refusal: the adoption input exceeds the platform admission ceiling, or the material together with the provider configuration the Worker preparation carries exceeds that ceiling (`review.input.oversized`) | failure | `TERMINAL_FAILURE_TEXT["input-refused"]`, with NO detail appended — a refusal before any paid step carries its measurements in the operator diagnostics, never on the public Check. The failure summary names BOTH causes (the platform limit and the combined material-plus-configuration preparation bound), not only the artifact limit. |
 | Post-charge decision drift: the provider settings resolved for the paid step are not — or cannot be verified as — the ones the attempt's admission was charged with (`review.input.config_changed`) | failure | The generic pre-publication Check text; the failure summary states the attempt was already charged and that nothing FURTHER was charged — it never claims "nothing was charged", and it does not assert a change when the settings merely cannot be verified. |
 | Definitive degraded send rejection and no earlier unknown send | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`. |
 | Any publication send with unconfirmed result, or expired attempt without proof | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`; the `unconfirmed` text (`CHECK_SUMMARIES.unconfirmed`) is the fallback for a row whose desired intent was already frozen. |
@@ -1006,16 +1006,17 @@ An unreadable launch fence (store fault or a decode refusal, after one bounded r
 
 ### Scheduled adoption of a persisted result
 
-Before the paid step, the prepare step stores the immutable FULL adoption input in the private
-review-input R2 bucket under a FRESH key (never a content address, never reused) and records that key
-(`workflow_input_key`) beside `adoption_next_attempt_ms`; the step result itself carries only a reference (attempt, head, bytes,
-digest), so the Workflow step-result limit never bounds the review input. An inline legacy
-`workflow_input_json` value is still readable and is promoted to an object by the reconciler's backfill. The snapshot is measured ONCE against the workspace's effective adoption-input bound (absent or
-unreadable answers the artifact-transport ceiling; see
-[review budget](../architecture/review-budget.md)), clamped to that ceiling. The `review` step resolves
-the reference from D1 and the object's own address before any paid launch — an absent, corrupt or
-mismatched artifact throws with no paid work — and scheduled collect reads the same full artifact,
-never a projection. An input above the bound is
+Before the paid step, the prepare step stores the immutable FULL adoption input as a content-addressed
+chunk manifest: 1 MiB chunks under `review-input-chunks/<sha256>` and a fresh manifest object under
+`review-input-manifests/<app>/<owner>/<repo>/<pr>/<head>/<attempt>/<uuid>`, recorded in
+`workflow_input_key` beside `adoption_next_attempt_ms`; the step result carries only a reference
+(attempt, head, bytes, digest). Legacy whole-object pointers and inline `workflow_input_json` values
+remain readable, and a legacy inline row without a manifest keeps the full-load fallback. The snapshot
+is measured ONCE against the platform admission ceiling `WORKFLOW_INPUT_MAX_BYTES`; the retired
+workspace column is never read. The `review` step proves the manifest and every chunk exist before any
+paid launch, passes the runner a small descriptor with short-lived presigned GET URLs (the runner
+reassembles and verifies the exact bytes), and scheduled collect loads the same full artifact on demand,
+never a projection. An input above the ceiling is
 a DETERMINISTIC refusal: one classified `workflow_review_classified` fact names the measured bytes, the
 limit and the heaviest retained field names, and the prepare step returns its terminal
 `review.input.oversized` record instead of throwing, so the platform never retries the attempt and

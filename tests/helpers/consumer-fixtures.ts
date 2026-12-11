@@ -36,6 +36,7 @@ import type {
 import { APPLIED_MODEL_PATH, REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import { RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
 import { REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
+import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import { createAppConfigStore } from "../../src/dashboard/app-config-store";
@@ -340,6 +341,15 @@ export function registerGitOpsCommands(
   for (const [command, kind] of gitOpsCommandsFor(payload)) state.gitOps.set(command, kind);
 }
 
+/**
+ * A bounded diff read whose content is one byte past the platform admission
+ * ceiling, so the prepare's deterministic refusal is exercised without any
+ * workspace-configured limit.
+ */
+export function oversizedDiffReadStdout(overBy = 4_096): string {
+  return `${"x".repeat(WORKFLOW_INPUT_MAX_BYTES + overBy)}\n0\n`;
+}
+
 const DEFAULT_GITOPS = gitOpsCommandsFor({
   owner: TEST_OWNER,
   repo: TEST_REPO,
@@ -437,6 +447,13 @@ export type FakeSandboxState = {
   runnerStdout: string;
   runnerStderr: string;
   runnerExitCode: number;
+  /** The attempt marker of the most recent runner-input write. */
+  lastAttemptId?: string;
+  /** The DB the current run uses, so a write-time hook can resolve the snapshot. */
+  activeDb?: unknown;
+  /** The descriptor resolved against the snapshot BEFORE settlement releases it. */
+  resolvedRunnerInput?: Record<string, unknown>;
+  onRunnerInput?: (content: Uint8Array) => void | Promise<void>;
   error: Error | undefined;
   runnerError: Error | undefined;
   destroyCalls: number;
@@ -747,7 +764,9 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
       return answerCommand(cmd, opts, state);
     }),
     writeFile: mock(
-      async (_marker: string, path: string, content: Uint8Array, opts?: { deadlineEpochMs: number }) => {
+      async (marker: string, path: string, content: Uint8Array, opts?: { deadlineEpochMs: number }) => {
+        state.lastAttemptId = marker.replace("mstar.review-attempt/v1:", "").trim() || undefined;
+        await state.onRunnerInput?.(content);
         state.calls.push({
           cmd: `${WRITE_INPUT_FILE}:${path}`,
           opts: { path, bytes: content.byteLength, deadlineEpochMs: opts?.deadlineEpochMs },

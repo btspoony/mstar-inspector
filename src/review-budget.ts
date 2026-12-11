@@ -1,12 +1,6 @@
 /** Review attempt budget: see docs/specs/architecture/review-budget.md. */
 
-import {
-  CHECK_TERMINALIZE_DEFAULT,
-  RuntimeConfigError,
-  UnknownWorkspaceError,
-  getReviewAttemptCap,
-  type DegradedReason,
-} from "./dashboard/runtime-config-store";
+import { CHECK_TERMINALIZE_DEFAULT, getReviewAttemptCap, type DegradedReason } from "./dashboard/runtime-config-store";
 import type { DashboardD1 } from "./dashboard/users";
 import {
   MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
@@ -65,11 +59,11 @@ export const PROVIDER_CONFIG_RESERVE_BYTES = CUSTOM_PROVIDER_MAX_BYTES + RUNNER_
 
 /**
  * The largest review ARTIFACT, i.e. the admission ceiling: the document ceiling
- * less the provider-configuration reserve. Derived from the sandbox FILE
- * transport, NOT from the Workflow step result: a step hands over an artifact
+ * less the provider-configuration reserve. Derived from the initial Worker
+ * preparation, NOT from the Workflow step result: a step hands over an artifact
  * REFERENCE, so `STEP_RESULT_MAX_BYTES` stays a separate step invariant far
- * above any reference. It is also the absent-row fallback of the workspace
- * adoption-input setting — one ceiling, never a parallel runtime copy.
+ * above any reference. Preparation still materializes the full input in Worker
+ * memory, so this platform ceiling remains the admission bound.
  */
 export const WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES;
 
@@ -83,130 +77,6 @@ export function documentFitsTransport(artifactBytes: number, providerConfigBytes
   return (
     artifactBytes + providerConfigBytes + RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES <= RUNNER_DOCUMENT_MAX_BYTES
   );
-}
-
-/** The smallest adoption-input bound a workspace may store: one byte. */
-export const WORKSPACE_ADOPTION_INPUT_MIN_BYTES = 1;
-
-/** The effective adoption-input bound plus whether the read could be trusted. */
-export type WorkspaceAdoptionInputBound = {
-  maxBytes: number;
-  min: number;
-  max: number;
-  degraded: boolean;
-  reason?: DegradedReason;
-};
-
-/**
- * The platform ceiling an absent or unreadable choice resolves to. A read that
- * could not be trusted still answers the SAME ceiling: it must never invent a
- * stricter bound the workspace never chose.
- */
-function ceilingBound(reason?: DegradedReason): WorkspaceAdoptionInputBound {
-  return {
-    maxBytes: WORKFLOW_INPUT_MAX_BYTES,
-    min: WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
-    max: WORKFLOW_INPUT_MAX_BYTES,
-    degraded: reason !== undefined,
-    ...(reason === undefined ? {} : { reason }),
-  };
-}
-
-/**
- * The workspace's adoption-input bound — the tenant face's read. NULL (the
- * absent choice) is the platform ceiling with no degraded flag; a stored value
- * outside 1..ceiling, a missing or retired workspace, a row without the column,
- * or a failed read answers that same ceiling with `degraded: true` and never
- * throws — collection must still run.
- */
-export async function getWorkspaceAdoptionInputMaxBytes(
-  db: DashboardD1,
-  workspaceId: string,
-): Promise<WorkspaceAdoptionInputBound> {
-  let row: { value?: unknown } | null;
-  try {
-    row = await db
-      .prepare(
-        "SELECT adoption_input_max_bytes AS value FROM workspaces WHERE id = ? AND deleted_at IS NULL",
-      )
-      .bind(workspaceId)
-      .first<{ value?: unknown }>();
-  } catch {
-    return ceilingBound("read-failed");
-  }
-  if (row === null) return ceilingBound("malformed");
-  if (row.value === undefined) return ceilingBound("malformed");
-  if (row.value === null) return ceilingBound();
-  if (
-    typeof row.value === "number" &&
-    Number.isInteger(row.value) &&
-    row.value >= WORKSPACE_ADOPTION_INPUT_MIN_BYTES &&
-    row.value <= WORKFLOW_INPUT_MAX_BYTES
-  ) {
-    return {
-      maxBytes: row.value,
-      min: WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
-      max: WORKFLOW_INPUT_MAX_BYTES,
-      degraded: false,
-    };
-  }
-  return ceilingBound("untrusted");
-}
-
-/**
- * The audit ledger's trust rule for a stored bound: a canonical in-range
- * integer is that value, anything else is NULL. Same rule as the concurrency
- * ledger, so a corrupt row cannot enter the audit as a number nobody chose.
- */
-const storedAdoptionBoundSql = (value: string) => `CASE
-      WHEN ${value} NOT GLOB '*[^0-9]*'
-       AND CAST(${value} AS INTEGER) BETWEEN ${WORKSPACE_ADOPTION_INPUT_MIN_BYTES} AND ${WORKFLOW_INPUT_MAX_BYTES}
-      THEN CAST(${value} AS INTEGER) ELSE NULL END`;
-
-const WORKSPACE_ADOPTION_AUDIT_SQL = `
-  INSERT INTO platform_audit_events
-    (id, actor_login, action, target_type, target_id, detail_json, created_at)
-  SELECT ?1, ?2, 'workspace.adoption_input_max_bytes.set', 'workspace', ?3,
-         json_object('before', (SELECT ${storedAdoptionBoundSql("adoption_input_max_bytes")}
-                                  FROM workspaces WHERE id = ?3),
-                     'after', ?4),
-         ?5
-   WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?3 AND deleted_at IS NULL)`;
-
-const WORKSPACE_ADOPTION_UPDATE_SQL = `
-  UPDATE workspaces SET adoption_input_max_bytes = ?2
-   WHERE id = ?1 AND deleted_at IS NULL`;
-
-/**
- * Set the workspace's adoption-input bound. An integer outside 1..ceiling is
- * `invalid_value` with no row and no audit entry; an accepted value is audited
- * with the actor and stored in ONE batch, and an unknown or retired workspace
- * is `unknown_workspace`.
- */
-export async function setWorkspaceAdoptionInputMaxBytes(
-  db: DashboardD1,
-  workspaceId: string,
-  value: number,
-  actor: string,
-): Promise<number> {
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < WORKSPACE_ADOPTION_INPUT_MIN_BYTES ||
-    value > WORKFLOW_INPUT_MAX_BYTES
-  ) {
-    throw new RuntimeConfigError(
-      "invalid_value",
-      `adoption input bound must be an integer in ${WORKSPACE_ADOPTION_INPUT_MIN_BYTES}..${WORKFLOW_INPUT_MAX_BYTES}`,
-    );
-  }
-  const now = new Date().toISOString();
-  const [, update] = await db.batch([
-    db.prepare(WORKSPACE_ADOPTION_AUDIT_SQL).bind(crypto.randomUUID(), actor, workspaceId, value, now),
-    db.prepare(WORKSPACE_ADOPTION_UPDATE_SQL).bind(workspaceId, value),
-  ]);
-  if (update?.meta.changes === 1) return value;
-  throw new UnknownWorkspaceError(workspaceId);
 }
 
 /**

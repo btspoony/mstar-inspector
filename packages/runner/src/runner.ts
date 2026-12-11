@@ -227,8 +227,30 @@ function parseCustomProviderModelsMeta(
   return meta;
 }
 
+/** The stored snapshot's identity and the private URLs that fetch it. */
+type RunnerArtifactDescriptor = {
+  attemptId: string;
+  headSha: string;
+  bytes: number;
+  digest: string;
+  recheckPresent: boolean;
+  prContextPresent: boolean;
+  seats?: number;
+  recheckAssignmentMaxBytes?: number;
+} & (
+  | {
+      kind: "manifest";
+      url: string;
+      manifestBytes: number;
+      manifestDigest: string;
+      chunks: Array<{ key: string; bytes: number; digest: string; url: string }>;
+    }
+  | { kind: "object"; url: string }
+);
+
 /** Validated shape of the --input JSON file. */
 export type RunnerInputJson = {
+  artifact?: RunnerArtifactDescriptor;
   capabilityHosts: CapabilityHost[];
   worktreePath?: string;
   reconFacts?: string[];
@@ -470,7 +492,233 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
     }
     input.tokenUsageNonce = nonce;
   }
+  if (record.artifact !== undefined) {
+    input.artifact = parseArtifactDescriptor(record.artifact);
+  }
   return input;
+}
+
+function parseArtifactDescriptor(raw: unknown): RunnerArtifactDescriptor {
+  const at = "input JSON field `artifact`";
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${at} must be an object`);
+  const value = raw as Record<string, unknown>;
+  if (typeof value.attemptId !== "string" || value.attemptId === "") throw new Error(`${at}.attemptId must be a nonempty string`);
+  if (typeof value.headSha !== "string" || value.headSha === "") throw new Error(`${at}.headSha must be a nonempty string`);
+  if (typeof value.bytes !== "number" || !Number.isInteger(value.bytes) || value.bytes < 0) {
+    throw new Error(`${at}.bytes must be a non-negative integer`);
+  }
+  if (typeof value.digest !== "string" || !/^[0-9a-f]{64}$/.test(value.digest)) {
+    throw new Error(`${at}.digest must be a lowercase sha256`);
+  }
+  if (typeof value.recheckPresent !== "boolean" || typeof value.prContextPresent !== "boolean") {
+    throw new Error(`${at}.recheckPresent/.prContextPresent must be booleans`);
+  }
+  if (value.seats !== undefined && (typeof value.seats !== "number" || !Number.isInteger(value.seats) || value.seats < 1)) {
+    throw new Error(`${at}.seats must be a positive integer when present`);
+  }
+  if (
+    value.recheckAssignmentMaxBytes !== undefined &&
+    (typeof value.recheckAssignmentMaxBytes !== "number" ||
+      !Number.isInteger(value.recheckAssignmentMaxBytes) ||
+      value.recheckAssignmentMaxBytes <= 0)
+  ) {
+    throw new Error(`${at}.recheckAssignmentMaxBytes must be a positive integer when present`);
+  }
+  const identity = {
+    attemptId: value.attemptId,
+    headSha: value.headSha,
+    bytes: value.bytes,
+    digest: value.digest,
+    recheckPresent: value.recheckPresent,
+    prContextPresent: value.prContextPresent,
+    ...(value.seats === undefined ? {} : { seats: value.seats as number }),
+    ...(value.recheckAssignmentMaxBytes === undefined
+      ? {}
+      : { recheckAssignmentMaxBytes: value.recheckAssignmentMaxBytes as number }),
+  };
+  if (value.kind === "object") {
+    if (typeof value.url !== "string" || !value.url.startsWith("https://")) {
+      throw new Error(`${at}.url must be an https URL`);
+    }
+    return { ...identity, kind: "object", url: value.url };
+  }
+  if (value.kind !== "manifest") throw new Error(`${at}.kind must be "manifest" or "object"`);
+  if (typeof value.url !== "string" || !value.url.startsWith("https://")) {
+    throw new Error(`${at}.url must be an https URL`);
+  }
+  if (typeof value.manifestBytes !== "number" || !Number.isInteger(value.manifestBytes) || value.manifestBytes <= 0) {
+    throw new Error(`${at}.manifestBytes must be a positive integer`);
+  }
+  if (typeof value.manifestDigest !== "string" || !/^[0-9a-f]{64}$/.test(value.manifestDigest)) {
+    throw new Error(`${at}.manifestDigest must be a lowercase sha256`);
+  }
+  if (!Array.isArray(value.chunks)) throw new Error(`${at}.chunks must be an array`);
+  const chunks = value.chunks.map((entry, index) => {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`${at}.chunks[${index}] must be an object`);
+    }
+    const chunk = entry as Record<string, unknown>;
+    if (typeof chunk.key !== "string" || chunk.key === "") throw new Error(`${at}.chunks[${index}].key must be a string`);
+    if (typeof chunk.digest !== "string" || !/^[0-9a-f]{64}$/.test(chunk.digest)) {
+      throw new Error(`${at}.chunks[${index}].digest must be a lowercase sha256`);
+    }
+    if (typeof chunk.bytes !== "number" || !Number.isInteger(chunk.bytes) || chunk.bytes <= 0) {
+      throw new Error(`${at}.chunks[${index}].bytes must be a positive integer`);
+    }
+    if (typeof chunk.url !== "string" || !chunk.url.startsWith("https://")) {
+      throw new Error(`${at}.chunks[${index}].url must be an https URL`);
+    }
+    return {
+      key: chunk.key,
+      digest: chunk.digest,
+      bytes: chunk.bytes,
+      url: chunk.url,
+    };
+  });
+  return {
+    ...identity,
+    kind: "manifest",
+    url: value.url,
+    manifestBytes: value.manifestBytes,
+    manifestDigest: value.manifestDigest,
+    chunks,
+  };
+}
+
+const URL_RE = /https?:\/\/[^\s"'<>]+/g;
+
+/** Every URL is a bearer secret: strip it before any message can leave. */
+function redactUrls(message: string): string {
+  return message.replace(URL_RE, "[redacted-url]");
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as unknown as ArrayBuffer);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Download one URL with no redirects and a deadline that covers the transfer. */
+async function fetchArtifactBytes(
+  url: string,
+  expectedBytes: number,
+  deadlineMs: number | undefined,
+): Promise<Uint8Array> {
+  const remaining = deadlineMs === undefined ? 120_000 : deadlineMs - Date.now();
+  if (remaining <= 0) throw new Error("the review input download window is spent");
+  const response = await fetch(url, {
+    redirect: "error",
+    signal: AbortSignal.timeout(remaining),
+  });
+  if (response.status !== 200) {
+    throw new Error(`the review input download failed with status ${response.status}`);
+  }
+  const declared = response.headers.get("content-length");
+  const body = new Uint8Array(await response.arrayBuffer());
+  if (declared !== null && Number(declared) !== body.byteLength) {
+    throw new Error("the review input download contradicted its declared length");
+  }
+  if (body.byteLength !== expectedBytes) throw new Error("the review input download contradicted its expected size");
+  return body;
+}
+
+type StoredSnapshot = {
+  version?: unknown;
+  ref?: { attemptId?: unknown };
+  prepared?: { headSha?: unknown; recheckInput?: unknown; recheckAssignmentMaxBytes?: unknown; prContext?: unknown; seatSelection?: { seats?: unknown } };
+};
+
+/**
+ * Fetch the exact artifact the admission approved, validate every boundary and
+ * merge the snapshot's side documents with the runtime-only configuration.
+ * Every failure message is URL-redacted before it can reach stderr.
+ */
+export async function hydrateArtifact(input: RunnerInputJson): Promise<void> {
+  const artifact = input.artifact;
+  if (artifact === undefined) return;
+  try {
+    let snapshotBytes: Uint8Array;
+    if (artifact.kind === "manifest") {
+      const manifestBytes = await fetchArtifactBytes(artifact.url, artifact.manifestBytes, input.outerDeadlineEpochMs);
+      if ((await sha256Hex(manifestBytes)) !== artifact.manifestDigest) {
+        throw new Error("the review input manifest contradicted its expected digest");
+      }
+      const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as Record<string, unknown>;
+      const chunks = manifest.chunks;
+      if (
+        manifest.version !== 1 ||
+        manifest.attemptId !== artifact.attemptId ||
+        manifest.headSha !== artifact.headSha ||
+        manifest.bytes !== artifact.bytes ||
+        manifest.digest !== artifact.digest ||
+        !Array.isArray(chunks)
+      ) {
+        throw new Error("the review input manifest contradicted the admitted identity");
+      }
+      const urls = new Map(artifact.chunks.map((chunk) => [chunk.key, chunk]));
+      const assembled = new Uint8Array(artifact.bytes);
+      let offset = 0;
+      for (let index = 0; index < chunks.length; index += 1) {
+        const chunk = chunks[index] as Record<string, unknown>;
+        if (
+          typeof chunk.key !== "string" ||
+          typeof chunk.digest !== "string" ||
+          typeof chunk.bytes !== "number" ||
+          !Number.isInteger(chunk.bytes) ||
+          chunk.bytes <= 0
+        ) {
+          throw new Error("the review input manifest named a malformed chunk");
+        }
+        const url = urls.get(chunk.key);
+        if (url === undefined || url.bytes !== chunk.bytes || url.digest !== chunk.digest) {
+          throw new Error("the review input manifest named a chunk without a matching URL");
+        }
+        const body = await fetchArtifactBytes(url.url, chunk.bytes, input.outerDeadlineEpochMs);
+        if ((await sha256Hex(body)) !== chunk.digest) throw new Error("a review input chunk contradicted its digest");
+        assembled.set(body, offset);
+        offset += body.byteLength;
+      }
+      if (offset !== artifact.bytes || (await sha256Hex(assembled)) !== artifact.digest) {
+        throw new Error("the reassembled review input contradicted its expected digest");
+      }
+      snapshotBytes = assembled;
+    } else {
+      snapshotBytes = await fetchArtifactBytes(artifact.url, artifact.bytes, input.outerDeadlineEpochMs);
+      if ((await sha256Hex(snapshotBytes)) !== artifact.digest) {
+        throw new Error("the review input contradicted its expected digest");
+      }
+    }
+    const snapshot = JSON.parse(new TextDecoder().decode(snapshotBytes)) as StoredSnapshot;
+    if (snapshot.ref?.attemptId !== artifact.attemptId || snapshot.prepared?.headSha !== artifact.headSha) {
+      throw new Error("the stored review input belongs to another attempt or head");
+    }
+    const prepared = snapshot.prepared;
+    if (prepared === undefined) throw new Error("the stored review input has no prepared snapshot");
+    const recheckPresent = prepared.recheckInput !== undefined;
+    const prContextPresent = prepared.prContext !== undefined;
+    if (recheckPresent !== artifact.recheckPresent || prContextPresent !== artifact.prContextPresent) {
+      throw new Error("the stored review input contradicted its admitted side-document presence");
+    }
+    if (
+      artifact.seats !== undefined &&
+      prepared.seatSelection?.seats !== artifact.seats
+    ) {
+      throw new Error("the stored review input contradicted its admitted seat count");
+    }
+    if (
+      artifact.recheckAssignmentMaxBytes !== undefined &&
+      prepared.recheckAssignmentMaxBytes !== artifact.recheckAssignmentMaxBytes
+    ) {
+      throw new Error("the stored review input contradicted its admitted recheck budget");
+    }
+    if (prepared.recheckInput !== undefined) input.recheck = prepared.recheckInput as RecheckInput;
+    if (prepared.recheckAssignmentMaxBytes !== undefined) {
+      input.recheckAssignmentMaxBytes = prepared.recheckAssignmentMaxBytes as number;
+    }
+    if (prepared.prContext !== undefined) input.prContext = prepared.prContext as PrContext;
+    if (prepared.seatSelection?.seats !== undefined) input.seats = prepared.seatSelection.seats as number;
+  } catch (error) {
+    throw new Error(redactUrls((error as Error).message));
+  }
 }
 
 function poolProviders(
@@ -877,6 +1125,7 @@ export async function main(
     try {
       const parsed: unknown = JSON.parse(readFileSync(inputPath, "utf8"));
       const json = parseRunnerInput(parsed);
+      await hydrateArtifact(json);
       tokenUsageNonce = json.tokenUsageNonce;
       anchorRecheckDeadline(Date.now(), level, json.outerDeadlineEpochMs);
       const skippedCollisions: string[] = [];
@@ -919,7 +1168,7 @@ export async function main(
         authStorage,
       };
     } catch (error) {
-      console.error(`review: cannot read runner input ${inputPath}: ${(error as Error).message}`);
+      console.error(`review: cannot read runner input ${inputPath}: ${redactUrls((error as Error).message)}`);
       return 1;
     }
 

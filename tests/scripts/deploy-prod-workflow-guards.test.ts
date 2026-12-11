@@ -236,6 +236,8 @@ describe("deploy-prod.yml guards", () => {
       "OAUTH_CLIENT_SECRET",
       "DASHBOARD_SESSION_SECRET",
       "DASHBOARD_ENCRYPTION_KEY",
+      "R2_PRESIGN_ACCESS_KEY_ID",
+      "R2_PRESIGN_SECRET_ACCESS_KEY",
     ]);
     expectSecrets("Assert usable encryption key (pre-deploy gate)", ["DASHBOARD_ENCRYPTION_KEY"]);
     expectSecrets("Write required secrets", [
@@ -243,6 +245,8 @@ describe("deploy-prod.yml guards", () => {
       "OAUTH_CLIENT_SECRET",
       "DASHBOARD_SESSION_SECRET",
       "DASHBOARD_ENCRYPTION_KEY",
+      "R2_PRESIGN_ACCESS_KEY_ID",
+      "R2_PRESIGN_SECRET_ACCESS_KEY",
     ]);
     expectSecrets("Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)", [
       TOKEN,
@@ -392,7 +396,7 @@ describe("deploy-prod.yml guards", () => {
     const serving = steps.find((s) => s.name === "Deploy serving version (prod)")!;
     expect(serving).toBeDefined();
     expect(serving.run?.trim()).toBe(
-      'bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}"',
+      'bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}"',
     );
     expect(serving.if).toBeUndefined();
 
@@ -807,7 +811,7 @@ describe("deploy-prod.yml guards", () => {
 
   test("deploy runs `wrangler deploy --env production`, tees deploy.log, records the Version ID", () => {
     expect(runsText).toContain(
-      'bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" 2>&1 | tee deploy.log',
+      'bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" 2>&1 | tee deploy.log',
     );
     expect(runsText).toContain("Current Version ID:");
     expect(runsText).toContain("version_id.txt");
@@ -832,6 +836,7 @@ printf 'Uploaded mstar-inspector-production\\nCurrent Version ID: %s\\n' "$WRANG
           ...process.env,
           PATH: `${dir}:${process.env.PATH}`,
           WRANGLER_VERSION_ID: payload,
+          CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
           GITHUB_SHA: "0123456789abcdef0123456789abcdef01234567",
         },
       });

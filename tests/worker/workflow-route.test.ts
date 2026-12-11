@@ -4,7 +4,8 @@ import type { WorkflowStep } from "cloudflare:workers";
 import "../helpers/cloudflare-workers-mock";
 
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
-import { createSeededTestD1, TEST_APP_ID, SHA, VALID_OUTPUT } from "../helpers/consumer-fixtures";
+import { createSeededTestD1,
+  oversizedDiffReadStdout, TEST_APP_ID, SHA, VALID_OUTPUT } from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { acquireInflight } from "../../src/store/inflight-store";
@@ -19,6 +20,7 @@ import {
 } from "../../src/store/review-route-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
 import { storedInputText } from "../helpers/review-input-bucket";
+import { readWorkflowInput } from "../../src/store/review-input-store";
 import type { AttemptRef } from "../../src/pipeline/review-attempt-execution";
 import { PhaseTransientError } from "../../src/pipeline/review-attempt-execution";
 import { CHUNK_MAX_BYTES, EVENT_DATA_MAX_BYTES } from "../../src/contracts/log-event";
@@ -200,7 +202,7 @@ describe("review route — a deterministic input refusal is never retried", () =
   test("the oversized adoption input settles once: ack, no queue retry, one failure row", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    h.sandbox.diffReadStdout = oversizedDiffReadStdout();
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
@@ -1031,7 +1033,8 @@ describe("review route — workflow step results stay bound and survive throws",
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
         if (name === "review") {
-          storedAtRejection = await storedInputText(h.reviewInputBucket, db as never, attemptId);
+          const stored = await readWorkflowInput(h.reviewInputBucket.bucket, db as never, attemptId);
+          storedAtRejection = stored.kind === "ok" ? stored.json : null;
           throw new Error("review platform rejected");
         }
         const result = await doStep(name, configOrCallback, maybeCallback);

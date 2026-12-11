@@ -20,6 +20,7 @@ import {
   readRecheckStatusCommand,
   readReportCommand,
 } from "../../src/pipeline/gitops";
+import { resolvedRunnerInput } from "../helpers/review-input-bucket";
 import { createConsumerHarness, loadConsumer, makePayload } from "../helpers/consumer-harness";
 import { withFrozenClock } from "../helpers/clock";
 import { CHECK_TERMINALIZE_DEFAULT } from "../../src/dashboard/runtime-config-store";
@@ -48,8 +49,8 @@ beforeEach(() => {
 
 const issueView = (issueNumber: number) => issueViewCommand(TEST_OWNER, TEST_REPO, issueNumber);
 
-function runnerInput(): Record<string, unknown> {
-  return JSON.parse(h.sandbox.writtenInputJson!) as Record<string, unknown>;
+async function runnerInput(db: Parameters<typeof resolvedRunnerInput>[1]): Promise<Record<string, unknown>> {
+  return resolvedRunnerInput(h, db);
 }
 
 function preparedBody(): string {
@@ -117,7 +118,7 @@ describe("PR-context capture", () => {
       [1, 2, 3, 4].some((number) => call.cmd === issueView(number)),
     );
     expect(issueReads).toHaveLength(PR_CONTEXT_MAX_ISSUES);
-    const context = runnerInput().prContext as { issues: Array<{ number: number }> };
+    const context = (await runnerInput(db)).prContext as { issues: Array<{ number: number }> };
     expect(context.issues.map((issue) => issue.number)).toEqual([1, 2, 3]);
   });
 
@@ -219,7 +220,7 @@ describe("PR-context capture", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const context = runnerInput().prContext as {
+    const context = (await runnerInput(db)).prContext as {
       prBody: string;
       issues: Array<{ title: string; body: string }>;
     };
@@ -243,7 +244,7 @@ describe("PR-context capture", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const context = runnerInput().prContext as { issues: Array<{ number: number }> };
+    const context = (await runnerInput(db)).prContext as { issues: Array<{ number: number }> };
     expect(context.issues.map((issue) => issue.number)).toEqual([1, 2, 3]);
     expect(context.issues).toHaveLength(PR_CONTEXT_MAX_ISSUES);
     const issueReads = h.sandbox.calls.filter((call) =>

@@ -2,21 +2,44 @@
  * The prepared review input's byte store: private R2 objects, with D1 holding the
  * pointer that makes an object readable.
  *
- * A pointer names a UNIQUE object (`review-input/<attemptId>/<uuid>`), never a
- * content address: no writer can ever publish into a key an earlier writer left
- * behind, so a sweep deleting an old orphan can never remove bytes a later
- * publication depends on. The bytes' identity is D1's: the admission records the
- * digest, and a read verifies the object against it.
+ * New writes publish a content-addressed CHUNK MANIFEST: fixed-size chunks live
+ * under `review-input-chunks/<sha256>` (shared by every attempt that needs the
+ * same bytes) and a manifest object under a fresh
+ * `review-input-manifests/<app>/<owner>/<repo>/<pr>/<head>/<attempt>/<uuid>` key
+ * names their order. Legacy whole-object pointers (`review-input/<attempt>/<uuid>`)
+ * remain readable and releasable; the two prefixes never overlap, so a reader
+ * never has to guess which shape a pointer names.
+ *
+ * Chunks are immutable. Reuse is idempotent only after an existing object's size
+ * and digest are verified; a conflicting object faults and is never overwritten.
+ * A shared chunk is protected by per-publication claims plus a GC deletion lock.
  *
  * The bucket is private (no public bucket, no custom domain): the only readers
- * are the Worker's own bindings.
+ * are the Worker's own bindings and the sandbox, through short-lived presigned
+ * URLs.
  */
 import type { R2Bucket } from "@cloudflare/workers-types";
 import type { D1Like } from "./types";
+import {
+  REVIEW_INPUT_CHUNK_PREFIX,
+  REVIEW_INPUT_MANIFEST_PREFIX,
+  REVIEW_INPUT_CHUNK_BYTES,
+  chunkKeyFor,
+  bytesToDigest,
+  digestBytes,
+  parseReviewInputManifest,
+  parseReviewInputManifestKey,
+  planReviewInputManifest,
+  reviewInputManifestKey,
+  type ReviewInputManifest,
+  type ReviewInputManifestIdentity,
+} from "./review-input-manifest";
 
-/** Every object this store owns lives under this prefix. */
+/** The legacy whole-object prefix. */
 const OBJECT_PREFIX = "review-input/";
 const OBJECT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Chunks read in a bounded parallel window when the Worker reassembles. */
+const CHUNK_READ_CONCURRENCY = 4;
 /**
  * Objects this store may delete in ONE pass. The pre-delete re-check costs a head
  * per object, so the deletion batch is kept far under the list page.
@@ -24,8 +47,13 @@ const OBJECT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const DELETE_CAP = 100;
 /** D1 caps a statement at 100 bound parameters; the re-check stays under it. */
 const MAX_BINDS = 90;
-/** The two persisted continuation cursors this store keeps. */
-export type ReviewInputSweepLane = "orphan" | "release" | "claim-retirement";
+/** The persisted continuation cursors this store keeps. */
+export type ReviewInputSweepLane =
+  | "orphan"
+  | "orphan-manifests"
+  | "orphan-chunks"
+  | "release"
+  | "claim-retirement";
 
 /** A fresh, never-before-used key for one attempt's input bytes. */
 export function reviewInputKey(attemptId: string, objectId = crypto.randomUUID()): string {
@@ -33,19 +61,23 @@ export function reviewInputKey(attemptId: string, objectId = crypto.randomUUID()
 }
 
 /** A stored row's pointer, decoded. `null` for anything this store never wrote. */
-export type ReviewInputPointer = { key: string; attemptId: string; objectId: string };
+export type ReviewInputPointer =
+  | { kind: "object"; key: string; attemptId: string; objectId: string }
+  | { kind: "manifest"; key: string; attemptId: string };
 
 /**
  * Decode a stored pointer. A legacy inline snapshot (or any other text) is not a
  * key: answering `null` keeps a body from ever being reinterpreted as one.
  */
 export function parseReviewInputPointer(key: string): ReviewInputPointer | null {
+  const manifest = parseReviewInputManifestKey(key);
+  if (manifest !== null) return { kind: "manifest", ...manifest };
   if (!key.startsWith(OBJECT_PREFIX)) return null;
   const parts = key.slice(OBJECT_PREFIX.length).split("/");
   if (parts.length !== 2) return null;
   const [attemptId, objectId] = parts as [string, string];
   if (attemptId === "" || !OBJECT_ID_RE.test(objectId)) return null;
-  return { key, attemptId, objectId };
+  return { kind: "object", key, attemptId, objectId };
 }
 
 /**
@@ -53,7 +85,7 @@ export function parseReviewInputPointer(key: string): ReviewInputPointer | null 
  * row names bytes the store cannot produce, which is a fact about the store and
  * not a licence to run something else.
  */
-export type ReviewInputFault = "pointer-unreadable" | "object-missing";
+export type ReviewInputFault = "pointer-unreadable" | "object-missing" | "object-corrupt";
 
 export type ReviewInputRead =
   /**
@@ -193,6 +225,60 @@ async function readObjectBytes(bucket: R2Bucket, key: string): Promise<Uint8Arra
 }
 
 /**
+ * One manifest object, strictly parsed. A missing object is an ANSWER; a body
+ * that does not parse or names another attempt contradicts the pointer.
+ */
+async function readManifest(
+  bucket: R2Bucket,
+  key: string,
+  attemptId: string,
+): Promise<{ kind: "ok"; manifest: ReviewInputManifest } | { kind: "missing" } | { kind: "corrupt" }> {
+  const bytes = await readObjectBytes(bucket, key);
+  if (bytes === null) return { kind: "missing" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return { kind: "corrupt" };
+  }
+  const manifest = parseReviewInputManifest(parsed);
+  if (manifest === null || manifest.attemptId !== attemptId) return { kind: "corrupt" };
+  return { kind: "ok", manifest };
+}
+
+/** Reassemble one manifest's chunks, verifying every boundary and the total. */
+async function readManifestBytes(
+  bucket: R2Bucket,
+  manifest: ReviewInputManifest,
+): Promise<{ kind: "ok"; bytes: Uint8Array } | { kind: "missing" } | { kind: "corrupt" }> {
+  const assembled = new Uint8Array(manifest.bytes);
+  let offset = 0;
+  for (let start = 0; start < manifest.chunks.length; start += CHUNK_READ_CONCURRENCY) {
+    const page = manifest.chunks.slice(start, start + CHUNK_READ_CONCURRENCY);
+    const bodies = await Promise.all(page.map((chunk) => readObjectBytes(bucket, chunk.key)));
+    for (let index = 0; index < page.length; index += 1) {
+      const chunk = page[index]!;
+      const body = bodies[index]!;
+      if (body === null) return { kind: "missing" };
+      if (body.byteLength !== chunk.bytes) return { kind: "corrupt" };
+      if (
+        bytesToDigest(
+          new Uint8Array(await crypto.subtle.digest("SHA-256", body as unknown as ArrayBuffer)),
+        ) !== chunk.digest
+      ) {
+        return { kind: "corrupt" };
+      }
+      assembled.set(body, offset);
+      offset += chunk.bytes;
+    }
+  }
+  if (bytesToDigest(new Uint8Array(await crypto.subtle.digest("SHA-256", assembled as unknown as ArrayBuffer))) !== manifest.digest) {
+    return { kind: "corrupt" };
+  }
+  return { kind: "ok", bytes: assembled };
+}
+
+/**
  * Read one attempt's stored input.
  *
  * A pointer's bytes are verified against the digest D1's admission recorded, so a
@@ -222,6 +308,19 @@ export async function readWorkflowInput(
   }
   const pointer = parseReviewInputPointer(row.pointer);
   if (pointer === null || pointer.attemptId !== attemptId) return { kind: "fault", fault: "pointer-unreadable" };
+  if (pointer.kind === "manifest") {
+    const read = await readManifest(bucket, pointer.key, attemptId);
+    if (read.kind === "missing") return { kind: "fault", fault: "object-missing" };
+    if (read.kind === "corrupt") return { kind: "fault", fault: "object-corrupt" };
+    const bytes = await readManifestBytes(bucket, read.manifest);
+    if (bytes.kind === "missing") return { kind: "fault", fault: "object-missing" };
+    if (bytes.kind === "corrupt") return { kind: "fault", fault: "object-corrupt" };
+    return {
+      kind: "ok",
+      json: new TextDecoder().decode(bytes.bytes),
+      verified: row.digest === null || (await digestOf(bytes.bytes)) === row.digest,
+    };
+  }
   const bytes = await readObjectBytes(bucket, pointer.key);
   if (bytes === null) return { kind: "fault", fault: "object-missing" };
   return {
@@ -239,16 +338,97 @@ export async function readWorkflowInput(
  */
 export type ReviewInputWriteOutcome = "stored" | "unchanged" | "conflict" | "missing" | "object-missing";
 
+/** A chunk publisher found a GC deletion lock: retry later, never write into it. */
+export class ReviewInputChunkGcError extends Error {
+  constructor(readonly chunkKey: string) {
+    super("a review input chunk is locked for deletion — retrying the publication later");
+    this.name = "ReviewInputChunkGcError";
+  }
+}
+
+/** An existing content-addressed object contradicts its own digest. Never overwritten. */
+export class ReviewInputChunkConflictError extends Error {
+  constructor(readonly chunkKey: string) {
+    super("a review input chunk contradicts its content address — refusing to overwrite it");
+    this.name = "ReviewInputChunkConflictError";
+  }
+}
+
 /**
- * Persist the immutable input for one attempt, ONCE, under a FRESH key. Same
+ * Claim one chunk for publication, atomically refusing while a GC deletion lock
+ * exists. This is the publisher half of the race: a GC that locked first makes
+ * the claim insert zero rows; a publisher that claimed first is visible to the
+ * GC's own claim check, which then aborts.
+ */
+async function claimChunk(db: D1Like, chunkKey: string, ownerKey: string): Promise<void> {
+  const claimed = await db
+    .prepare(
+      `INSERT INTO review_input_chunk_claims (chunk_key, owner_key, created_ms)
+       SELECT ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM review_input_chunk_deletions WHERE chunk_key = ?
+        )
+       ON CONFLICT DO NOTHING`,
+    )
+    .bind(chunkKey, ownerKey, Date.now(), chunkKey)
+    .run();
+  if (claimed.meta.changes !== 1) {
+    // Re-ensuring a chunk inside the SAME publication already owns its claim;
+    // only a claim this owner does not hold means the GC locked first.
+    const own = await db
+      .prepare(`SELECT 1 AS present FROM review_input_chunk_claims WHERE chunk_key = ? AND owner_key = ?`)
+      .bind(chunkKey, ownerKey)
+      .first<{ present: number }>();
+    if (own === null) throw new ReviewInputChunkGcError(chunkKey);
+  }
+}
+
+async function releaseChunkClaim(db: D1Like, chunkKey: string, ownerKey: string): Promise<void> {
+  await db
+    .prepare(`DELETE FROM review_input_chunk_claims WHERE chunk_key = ? AND owner_key = ?`)
+    .bind(chunkKey, ownerKey)
+    .run();
+}
+
+/**
+ * Publish one immutable chunk. An existing object is reused ONLY after its size
+ * and SHA-256 verify; a conflicting object faults and is never overwritten. The
+ * per-publication claim is taken BEFORE the deletion-lock check, so a concurrent
+ * GC that locked first is seen here and aborts this publication (and a GC that
+ * looks after this claim sees it and aborts its delete).
+ */
+async function ensureChunk(
+  bucket: R2Bucket,
+  db: D1Like,
+  ownerKey: string,
+  chunk: { key: string; bytes: number; digest: string },
+  body: Uint8Array,
+): Promise<void> {
+  await claimChunk(db, chunk.key, ownerKey);
+  const existing = await readObjectBytes(bucket, chunk.key);
+  if (existing !== null) {
+    if (existing.byteLength !== chunk.bytes || (await digestOf(existing)) !== chunk.digest) {
+      await releaseChunkClaim(db, chunk.key, ownerKey);
+      throw new ReviewInputChunkConflictError(chunk.key);
+    }
+    return;
+  }
+  await bucket.put(chunk.key, body);
+  const head = await bucket.head(chunk.key);
+  if (head === null || head.size !== chunk.bytes) {
+    throw new Error("a review input chunk was not stored at its content address");
+  }
+}
+
+/**
+ * Persist the immutable input for one attempt, ONCE, as a chunk manifest. Same
  * bytes are idempotent; a DIFFERENT value for an attempt that already stored one
  * is a refusal (`"conflict"`), because the prepared attempt is the input every
  * later adoption collects from — redefining it would change what gets published.
  *
- * Order is object FIRST, then the decision: a crash in between leaves an
- * unreferenced object (the orphan sweep's) and never a pointer to no bytes. The
- * D1 CAS on a still-empty pointer is the write-once authority: two writers can
- * never share a key, so the loser's bytes are simply their own orphan.
+ * Order is chunks, manifest, then the decision: a crash leaves only claimed
+ * objects (the sweep's once their claims age) and never a pointer to no bytes.
+ * The D1 CAS on a still-empty pointer is the write-once authority.
  */
 export async function storeWorkflowInput(
   bucket: R2Bucket,
@@ -263,10 +443,19 @@ export async function storeWorkflowInput(
     retentionMs: number;
     /** The attempt's frozen deadline bounds the fresh-key retries. */
     deadlineMs?: number;
+    /** Absent keeps the legacy whole-object shape (old rows and fixtures). */
+    identity?: ReviewInputManifestIdentity;
   },
 ): Promise<ReviewInputWriteOutcome> {
+  if (input.identity === undefined) return storeLegacyWorkflowInput(bucket, db, input);
   const bytes = new TextEncoder().encode(input.json);
   const submitted = await digestOf(bytes);
+  const plans = await planReviewInputManifest({
+    attemptId: input.attemptId,
+    headSha: input.identity.headSha,
+    bytes,
+  });
+  if (plans.manifest.digest !== submitted) throw new Error("the review input manifest digest contradicts its bytes");
   const readRow = () =>
     db
       .prepare(
@@ -279,12 +468,13 @@ export async function storeWorkflowInput(
   const existingOutcome = async (row: HandoffInputRow | null): Promise<ReviewInputWriteOutcome> => {
     if (row === null) return "missing";
     if (row.pointer !== null) {
-      const existing = await readObjectBytes(bucket, row.pointer);
-      // Bytes nobody can produce cannot be proved equal: a fault the reader
-      // classifies, never a different-bytes conflict to adopt.
-      if (existing === null) return "object-missing";
-      const stored = await digestOf(existing);
-      return stored === submitted ? "unchanged" : "conflict";
+      const pointer = parseReviewInputPointer(row.pointer);
+      if (pointer === null) return "object-missing";
+      const read = await readWorkflowInput(bucket, db, input.attemptId);
+      if (read.kind !== "ok") return "object-missing";
+      return read.verified && (await digestOf(new TextEncoder().encode(read.json))) === submitted
+        ? "unchanged"
+        : "conflict";
     }
     if (row.legacy !== null) return row.legacy === input.json ? "unchanged" : "conflict";
     return "missing";
@@ -293,16 +483,135 @@ export async function storeWorkflowInput(
   const before = await readRow();
   if (before === null || before.pointer !== null || before.legacy !== null) return existingOutcome(before);
 
+  const ownerKey = `publish:${input.attemptId}:${crypto.randomUUID()}`;
+  const uniqueChunks = new Map(plans.manifest.chunks.map((chunk, index) => [chunk.key, { chunk, body: plans.bodies[index]! }]));
+  const claimed: string[] = [];
+  try {
+    for (const { chunk, body } of uniqueChunks.values()) {
+      await ensureChunk(bucket, db, ownerKey, chunk, body);
+      claimed.push(chunk.key);
+    }
+    for (let attempt = 0; attempt < FRESH_ATTEMPTS; attempt += 1) {
+      // Re-ensure every chunk on each attempt: a retired claim may have let the
+      // GC remove a chunk while this publisher was paused, and the pointer CAS
+      // below re-proves each claim before it can reference them.
+      for (const { chunk, body } of uniqueChunks.values()) await ensureChunk(bucket, db, ownerKey, chunk, body);
+      const key = reviewInputManifestKey(input.identity);
+      await db
+        .prepare(`INSERT INTO review_input_claims (object_key, attempt_id, created_ms) VALUES (?, ?, ?)`)
+        .bind(key, input.attemptId, Date.now())
+        .run();
+      await bucket.put(key, plans.json);
+      const manifestBytes = await readObjectBytes(bucket, key);
+      if (manifestBytes === null || (await digestOf(manifestBytes)) !== (await digestOf(new TextEncoder().encode(plans.json)))) {
+        throw new Error("the review input manifest was not stored at its fresh key");
+      }
+      const guardedPointer = `EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                                        WHERE h.attempt_id = ? AND h.delivery_key = ? AND h.workflow_input_key = ?)`;
+      const uniqueChunkKeys = Array.from(uniqueChunks.keys());
+      // Correctness first: the pointer may name these chunks only while THIS
+      // publication still owns a claim on every one of them. A 1 MiB chunking
+      // keeps a maximal admitted manifest at eight keys, far under the
+      // statement's bind limit.
+      const chunkClaimGuard = uniqueChunkKeys
+        .map(
+          () =>
+            `AND EXISTS (SELECT 1 FROM review_input_chunk_claims cc
+                          WHERE cc.chunk_key = ? AND cc.owner_key = ?)`,
+        )
+        .join("\n                ");
+      const statements = [
+        db
+          .prepare(
+            `UPDATE review_attempt_handoffs
+                SET workflow_input_key = ?, adoption_next_attempt_ms = ?, updated_ms = ?
+              WHERE attempt_id = ? AND delivery_key = ?
+                AND workflow_input_key IS NULL AND workflow_input_json IS NULL
+                AND EXISTS (SELECT 1 FROM review_input_claims c WHERE c.object_key = ?)
+                ${chunkClaimGuard}`,
+          )
+          .bind(
+            key,
+            input.dueMs,
+            input.nowMs,
+            input.attemptId,
+            input.deliveryKey,
+            key,
+            ...uniqueChunkKeys.flatMap((chunkKey) => [chunkKey, ownerKey]),
+          ),
+        ...plans.manifest.chunks.map((chunk, ordinal) =>
+          db
+            .prepare(
+              `INSERT INTO review_input_manifest_chunks (manifest_key, chunk_key, ordinal)
+               SELECT ?, ?, ? WHERE ${guardedPointer}`,
+            )
+            .bind(key, chunk.key, ordinal, input.attemptId, input.deliveryKey, key),
+        ),
+        ...Array.from(uniqueChunks.values()).map(({ chunk }) =>
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO review_input_chunks (object_key, attempt_id, bytes, created_ms)
+               SELECT ?, ?, ?, ? WHERE ${guardedPointer}`,
+            )
+            .bind(chunk.key, input.attemptId, chunk.bytes, Date.now(), input.attemptId, input.deliveryKey, key),
+        ),
+      ];
+      const [cas] = await db.batch(statements);
+      await releaseInputClaim(db, key);
+      // The CAS is the first statement: a lost CAS inserted no reference rows.
+      if (cas?.meta.changes === 1) return "stored";
+      const row = await readRow();
+      if (row === null || row.pointer !== null || row.legacy !== null) return existingOutcome(row);
+    }
+    throw new Error("the review input manifest could not be published behind a fresh claim");
+  } finally {
+    for (const chunkKey of claimed) await releaseChunkClaim(db, chunkKey, ownerKey);
+  }
+}
+
+/** The legacy whole-object write: one fresh key, no manifest. */
+async function storeLegacyWorkflowInput(
+  bucket: R2Bucket,
+  db: D1Like,
+  input: {
+    attemptId: string;
+    deliveryKey: string;
+    json: string;
+    dueMs: number;
+    nowMs: number;
+    retentionMs: number;
+    deadlineMs?: number;
+  },
+): Promise<ReviewInputWriteOutcome> {
+  const bytes = new TextEncoder().encode(input.json);
+  const submitted = await digestOf(bytes);
+  const readRow = () =>
+    db
+      .prepare(
+        `SELECT workflow_input_key AS pointer, workflow_input_json AS legacy
+           FROM review_attempt_handoffs WHERE attempt_id = ? AND delivery_key = ?`,
+      )
+      .bind(input.attemptId, input.deliveryKey)
+      .first<HandoffInputRow>();
+  const existingOutcome = async (row: HandoffInputRow | null): Promise<ReviewInputWriteOutcome> => {
+    if (row === null) return "missing";
+    if (row.pointer !== null) {
+      const read = await readWorkflowInput(bucket, db, input.attemptId);
+      if (read.kind !== "ok") return "object-missing";
+      return read.verified && (await digestOf(new TextEncoder().encode(read.json))) === submitted
+        ? "unchanged"
+        : "conflict";
+    }
+    if (row.legacy !== null) return row.legacy === input.json ? "unchanged" : "conflict";
+    return "missing";
+  };
+  const before = await readRow();
+  if (before === null || before.pointer !== null || before.legacy !== null) return existingOutcome(before);
   for (let attempt = 0; attempt < FRESH_ATTEMPTS; attempt += 1) {
-    // Object FIRST, then the decision: a crash in between leaves a CLAIMED object
-    // (never selectable, then aged out by the claim retention) and never a pointer
-    // to no bytes.
     const key = await publishFreshKey(bucket, db, input.attemptId, bytes, {
       retentionMs: input.retentionMs,
       deadlineMs: input.deadlineMs,
     });
-    // The CAS REQUIRES the claim that fenced this key: if the claim cleanup
-    // retired it while this writer was paused, nothing may be published into it.
     const cas = await db
       .prepare(
         `UPDATE review_attempt_handoffs
@@ -314,26 +623,23 @@ export async function storeWorkflowInput(
       .bind(key, input.dueMs, input.nowMs, input.attemptId, input.deliveryKey, key)
       .run();
     if (cas.meta.changes === 1) {
-      // The pointer landed: the claim is finalized. Only genuine storage loss can
-      // leave the bytes unreadable here (the claim fenced every delete), and that
-      // repair goes to a FRESH claimed key.
       if (await isFresh(bucket, key, input.retentionMs)) {
         await releaseInputClaim(db, key);
-      } else if (!(await movePointerToFreshKey(bucket, db, {
-        attemptId: input.attemptId,
-        from: key,
-        bytes,
-        retentionMs: input.retentionMs,
-      }))) {
+      } else if (
+        !(await movePointerToFreshKey(bucket, db, {
+          attemptId: input.attemptId,
+          from: key,
+          bytes,
+          retentionMs: input.retentionMs,
+        }))
+      ) {
         throw new Error("the review input object could not be repaired behind its pointer");
       }
       return "stored";
     }
+    await releaseInputClaim(db, key);
     const row = await readRow();
-    // A row that now owns bytes is settled: this submission lost to them.
     if (row === null || row.pointer !== null || row.legacy !== null) return existingOutcome(row);
-    // The claim was retired (or a blank row was re-taken): claim a new key and try
-    // again, never the key that is no longer fenced.
   }
   throw new Error("the review input object could not be published behind a fresh claim");
 }
@@ -424,6 +730,112 @@ export async function backfillReviewInputs(
  * sandbox teardown that runs beside it. This is the fast path; the durable duty
  * that retries a failed deletion is {@link releaseFinalInputs}.
  */
+/** Every chunk key one manifest references, in ordinal order. */
+async function manifestChunkKeys(db: D1Like, manifestKey: string): Promise<string[]> {
+  const rows = await db
+    .prepare(
+      `SELECT chunk_key FROM review_input_manifest_chunks
+        WHERE manifest_key = ? ORDER BY ordinal`,
+    )
+    .bind(manifestKey)
+    .all<{ chunk_key: string }>();
+  return rows.results.map((row) => row.chunk_key);
+}
+
+/**
+ * Delete one chunk only while it is unreferenced AND unclaimed. The deletion lock
+ * is the mutual exclusion with publishers; a failed R2 delete keeps the lock so
+ * a bounded retirement pass, not a second racing delete, owns the retry.
+ */
+async function deleteUnreferencedChunk(bucket: R2Bucket, db: D1Like, chunkKey: string): Promise<boolean> {
+  const locked = await db
+    .prepare(
+      `INSERT INTO review_input_chunk_deletions (chunk_key, created_ms) VALUES (?, ?)
+       ON CONFLICT DO NOTHING`,
+    )
+    .bind(chunkKey, Date.now())
+    .run();
+  if (locked.meta.changes !== 1) return false;
+  const referenced = await db
+    .prepare(`SELECT 1 AS present FROM review_input_manifest_chunks WHERE chunk_key = ? LIMIT 1`)
+    .bind(chunkKey)
+    .first<{ present: number }>();
+  const claimed = await db
+    .prepare(`SELECT 1 AS present FROM review_input_chunk_claims WHERE chunk_key = ? LIMIT 1`)
+    .bind(chunkKey)
+    .first<{ present: number }>();
+  if (referenced !== null || claimed !== null) {
+    await db.prepare(`DELETE FROM review_input_chunk_deletions WHERE chunk_key = ?`).bind(chunkKey).run();
+    return false;
+  }
+  try {
+    await bucket.delete(chunkKey);
+  } catch {
+    return false;
+  }
+  await db.batch([
+    db.prepare(`DELETE FROM review_input_chunk_deletions WHERE chunk_key = ?`).bind(chunkKey),
+    db.prepare(`DELETE FROM review_input_chunks WHERE object_key = ?`).bind(chunkKey),
+  ]);
+  return true;
+}
+
+/**
+ * Release one row's stored input. The D1 batch clears the pointer AND (for a
+ * manifest) its reference rows together — a live pointer never loses its refs.
+ * R2 deletion comes after and is best-effort: a failed manifest delete is the
+ * manifest orphan sweep's, a failed chunk delete keeps its deletion lock until
+ * the bounded retirement pass.
+ */
+async function releaseStoredInput(
+  bucket: R2Bucket,
+  db: D1Like,
+  attemptId: string,
+  pointer: string | null,
+): Promise<boolean> {
+  if (pointer === null) {
+    const cleared = await db
+      .prepare(
+        `UPDATE review_attempt_handoffs SET workflow_input_key = NULL, workflow_input_json = NULL
+          WHERE attempt_id = ? AND ${FINAL_SQL}`,
+      )
+      .bind(attemptId)
+      .run();
+    return cleared.meta.changes === 1;
+  }
+  const parsed = parseReviewInputPointer(pointer);
+  if (parsed === null) return false;
+  // Read the ordered refs BEFORE the batch deletes them: immediate chunk GC
+  // after a successful clear only knows the keys captured here.
+  const chunkKeys = parsed.kind === "manifest" ? await manifestChunkKeys(db, pointer) : [];
+  const statements = [
+    db
+      .prepare(
+        `UPDATE review_attempt_handoffs SET workflow_input_key = NULL, workflow_input_json = NULL
+          WHERE attempt_id = ? AND ${FINAL_SQL} AND workflow_input_key = ?`,
+      )
+      .bind(attemptId, pointer),
+    ...(parsed.kind === "manifest"
+      ? [db.prepare(`DELETE FROM review_input_manifest_chunks WHERE manifest_key = ?`).bind(pointer)]
+      : []),
+  ];
+  const [cleared] = await db.batch(statements);
+  if (cleared?.meta.changes !== 1) return false;
+  try {
+    await bucket.delete(pointer);
+  } catch {
+    // The manifest/object orphan sweep retries after the retention window.
+  }
+  for (const chunkKey of chunkKeys) {
+    await deleteUnreferencedChunk(bucket, db, chunkKey);
+  }
+  return true;
+}
+
+/**
+ * Delete a FINAL attempt's input and clear both columns. A row whose settlement
+ * is not final keeps its input: an open lane may still collect it.
+ */
 export async function releaseReviewInput(bucket: R2Bucket, db: D1Like, attemptId: string): Promise<boolean> {
   const row = await db
     .prepare(
@@ -436,16 +848,7 @@ export async function releaseReviewInput(bucket: R2Bucket, db: D1Like, attemptId
   if (row === null) return false;
   if (row.settled_ms === null && row.settlement_dead_letter === null) return false;
   if (row.pointer === null && row.legacy === null) return false;
-  if (row.pointer !== null) await bucket.delete(row.pointer);
-  // Both columns: a settled attempt keeps no byte of its input anywhere.
-  await db
-    .prepare(
-      `UPDATE review_attempt_handoffs SET workflow_input_key = NULL, workflow_input_json = NULL
-        WHERE attempt_id = ? AND ${FINAL_SQL}`,
-    )
-    .bind(attemptId)
-    .run();
-  return true;
+  return releaseStoredInput(bucket, db, attemptId, row.pointer);
 }
 
 /**
@@ -480,15 +883,7 @@ export async function releaseFinalInputs(
   let faults = 0;
   for (const row of rows.results) {
     try {
-      if (row.pointer !== null) await bucket.delete(row.pointer);
-      const cleared = await db
-        .prepare(
-          `UPDATE review_attempt_handoffs SET workflow_input_key = NULL, workflow_input_json = NULL
-            WHERE attempt_id = ? AND ${FINAL_SQL}`,
-        )
-        .bind(row.attempt_id)
-        .run();
-      if (cleared.meta.changes === 1) released += 1;
+      if (await releaseStoredInput(bucket, db, row.attempt_id, row.pointer)) released += 1;
     } catch {
       // The row stays due: the next pass retries it, teardown notwithstanding.
       faults += 1;
@@ -553,14 +948,22 @@ export async function reapReviewInputOrphans(
   bucket: R2Bucket,
   db: D1Like,
   input: {
+    lane?: "orphan" | "orphan-manifests" | "orphan-chunks";
     uploadedBeforeMs: number;
     limit: number;
     after?: string | null;
     beforeDelete?: () => void | Promise<void>;
   },
 ): Promise<{ deleted: number; scanned: number; next: string | null }> {
+  const lane = input.lane ?? "orphan";
+  const prefix =
+    lane === "orphan-manifests"
+      ? REVIEW_INPUT_MANIFEST_PREFIX
+      : lane === "orphan-chunks"
+        ? REVIEW_INPUT_CHUNK_PREFIX
+        : OBJECT_PREFIX;
   const listed = await bucket.list({
-    prefix: OBJECT_PREFIX,
+    prefix,
     limit: input.limit,
     ...(input.after == null ? {} : { startAfter: input.after }),
   });
@@ -571,11 +974,31 @@ export async function reapReviewInputOrphans(
   if (stale.length === 0) return { deleted: 0, scanned, next };
 
   const staleKeys = stale.map((object) => object.key);
-  const fenced = new Set([...(await livePointers(db, staleKeys)), ...(await claimedKeys(db, staleKeys))]);
+  const fenced = new Set([
+    ...(await livePointers(db, staleKeys)),
+    ...(await claimedKeys(db, staleKeys)),
+    ...(lane === "orphan-chunks" ? await liveChunkReferences(db, staleKeys) : []),
+  ]);
   const candidates = staleKeys.filter((key) => !fenced.has(key)).slice(0, DELETE_CAP);
   if (candidates.length === 0) return { deleted: 0, scanned, next };
 
   await input.beforeDelete?.();
+
+  if (lane === "orphan-chunks") {
+    // The locked delete re-checks references and claims under the exclusion, so
+    // a manifest that lands between the selection and this call keeps its chunk.
+    let deleted = 0;
+    for (const key of candidates) {
+      try {
+        const head = await bucket.head(key);
+        if (head === null || head.uploaded.getTime() > input.uploadedBeforeMs) continue;
+        if (await deleteUnreferencedChunk(bucket, db, key)) deleted += 1;
+      } catch {
+        // Retried after the sweep wraps.
+      }
+    }
+    return { deleted, scanned, next };
+  }
 
   // The re-check: a pointer or a publication claim that appeared, or an object
   // that was refreshed after its put, is no longer an orphan.
@@ -713,6 +1136,134 @@ function parseClaimCursor(raw: string | null): ClaimCursor | null {
   const createdMs = Number(raw.slice(0, separator));
   if (!Number.isSafeInteger(createdMs)) return null;
   return { createdMs, objectKey: raw.slice(separator + 1) };
+}
+
+/** Whether any installed manifest still references these chunk keys. */
+async function liveChunkReferences(db: D1Like, keys: readonly string[]): Promise<Set<string>> {
+  const referenced = new Set<string>();
+  for (let index = 0; index < keys.length; index += MAX_BINDS) {
+    const chunk = keys.slice(index, index + MAX_BINDS);
+    const rows = await db
+      .prepare(
+        `SELECT DISTINCT chunk_key FROM review_input_manifest_chunks
+          WHERE chunk_key IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .bind(...chunk)
+      .all<{ chunk_key: string }>();
+    for (const row of rows.results) referenced.add(row.chunk_key);
+  }
+  return referenced;
+}
+
+/**
+ * Retire chunk claims whose publication never finalized. A claim protects only
+ * the publication window; once it is older than the retention window the chunk's
+ * reference rows (or the orphan lane) are the authority.
+ */
+export async function releaseStaleChunkClaims(
+  db: D1Like,
+  input: { createdBeforeMs: number; limit: number },
+): Promise<{ retired: number }> {
+  const retired = await db
+    .prepare(
+      `DELETE FROM review_input_chunk_claims WHERE rowid IN (
+         SELECT rowid FROM review_input_chunk_claims WHERE created_ms <= ? ORDER BY created_ms LIMIT ?
+       )`,
+    )
+    .bind(input.createdBeforeMs, input.limit)
+    .run();
+  return { retired: retired.meta.changes };
+}
+
+/**
+ * Retire deletion locks left by a failed R2 delete, so a later publisher or GC
+ * pass may retry. The object's own absence is what the retry proves.
+ */
+export async function releaseStaleChunkDeletions(
+  db: D1Like,
+  input: { createdBeforeMs: number },
+): Promise<{ retired: number }> {
+  const retired = await db
+    .prepare(`DELETE FROM review_input_chunk_deletions WHERE created_ms <= ?`)
+    .bind(input.createdBeforeMs)
+    .run();
+  return { retired: retired.meta.changes };
+}
+
+/** What the sandbox must download: the manifest's ordered chunks, or one legacy object. */
+export type StoredReviewInputDescriptor =
+  | { kind: "object"; key: string }
+  | { kind: "manifest"; key: string; chunks: Array<{ key: string; bytes: number; digest: string }> };
+
+/**
+ * Read only the small routing facts the descriptor needs: the pointer shape and,
+ * for a manifest, its ordered chunk keys and sizes. Never the full bytes.
+ */
+export async function describeStoredReviewInput(
+  db: D1Like,
+  attemptId: string,
+): Promise<StoredReviewInputDescriptor | null> {
+  const row = await db
+    .prepare(`SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?`)
+    .bind(attemptId)
+    .first<{ pointer: string | null }>();
+  if (row === null || row.pointer === null) return null;
+  const pointer = parseReviewInputPointer(row.pointer);
+  if (pointer === null || pointer.attemptId !== attemptId) return null;
+  if (pointer.kind === "object") return { kind: "object", key: pointer.key };
+  const rows = await db
+    .prepare(
+      `SELECT mc.chunk_key AS key, mc.ordinal, c.bytes AS bytes
+         FROM review_input_manifest_chunks mc
+         LEFT JOIN review_input_chunks c ON c.object_key = mc.chunk_key
+        WHERE mc.manifest_key = ? ORDER BY mc.ordinal`,
+    )
+    .bind(pointer.key)
+    .all<{ key: string; ordinal: number; bytes: number | null }>();
+  const chunks: Array<{ key: string; bytes: number; digest: string }> = [];
+  for (const chunk of rows.results) {
+    if (!Number.isSafeInteger(chunk.bytes) || (chunk.bytes as number) <= 0) {
+      throw new Error("a review input manifest names a chunk with no recorded size");
+    }
+    const digest = chunk.key.slice(REVIEW_INPUT_CHUNK_PREFIX.length);
+    if (chunkKeyFor(digest) !== chunk.key) throw new Error("a review input manifest names a malformed chunk key");
+    chunks.push({ key: chunk.key, bytes: chunk.bytes as number, digest });
+  }
+  return { kind: "manifest", key: pointer.key, chunks };
+}
+
+/**
+ * Prove the exact stored input is producible BEFORE the paid step, without
+ * loading it: the pointer's manifest/object and every chunk it names exist at
+ * the recorded size. A missing or short object is a store fault, never a run.
+ */
+export async function assertStoredReviewInputPresent(
+  bucket: R2Bucket,
+  db: D1Like,
+  attemptId: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?`)
+    .bind(attemptId)
+    .first<{ pointer: string | null }>();
+  if (row === null || row.pointer === null) return false;
+  const pointer = parseReviewInputPointer(row.pointer);
+  if (pointer === null || pointer.attemptId !== attemptId) return false;
+  if (pointer.kind === "object") return (await bucket.head(pointer.key)) !== null;
+  const manifestBytes = await readObjectBytes(bucket, pointer.key);
+  if (manifestBytes === null) return false;
+  let manifest: ReviewInputManifest | null;
+  try {
+    manifest = parseReviewInputManifest(JSON.parse(new TextDecoder().decode(manifestBytes)));
+  } catch {
+    return false;
+  }
+  if (manifest === null || manifest.attemptId !== attemptId) return false;
+  for (const chunk of manifest.chunks) {
+    const head = await bucket.head(chunk.key);
+    if (head === null || head.size !== chunk.bytes) return false;
+  }
+  return true;
 }
 
 /** Whether any row points at these keys, asked in bounded chunks. */

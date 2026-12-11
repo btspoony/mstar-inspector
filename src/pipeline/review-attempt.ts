@@ -47,6 +47,7 @@ import {
   RECHECK_OUTPUT_PATH,
   RECHECK_STATUS_ERROR_MAX_CHARS,
   validateRecheckDoc,
+  validateRecheckStructure,
   type RecheckDoc,
   type RecheckInput,
   type RecheckStatus,
@@ -96,6 +97,11 @@ import {
 } from "./sandbox-observer";
 import { constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import type { ShellCommand } from "./shell-command";
+import { describeStoredReviewInput } from "../store/review-input-store";
+import { readInputAdmission } from "../store/review-route-store";
+import { redactReviewInputUrls, reviewInputUrlExpirySeconds, reviewInputUrlSigner } from "../store/review-input-url";
+import type { ReviewInputUrlSigner } from "../store/review-input-url";
+import type { ArtifactRef, ReviewExecutionSummary } from "./review-attempt-execution";
 
 /**
  * The attempt token's exact bytes: literal prefix, lowercase attempt id, one
@@ -1420,10 +1426,24 @@ export type RecheckRead = {
   status: RecheckStatus | null;
 };
 
+/** What the round asked the recheck seat, without the bodies the runner owns. */
+export type RecheckExpectation = {
+  headSha: string;
+  rowIds: ReadonlySet<string>;
+  /** Present for a legacy full-load admission; absent for a summary admission. */
+  full: RecheckInput | null;
+};
+
+/**
+ * Structural validation for a summary admission: the Worker no longer holds the
+ * target/evidence bodies, so it proves the document's identity, schema and row
+ * membership and rejects anything foreign or duplicate. The full body-aware
+ * gate still runs whenever the legacy fallback loaded the snapshot.
+ */
 async function readRecheckDoc(
   sandbox: ReviewSandbox,
   marker: string,
-  recheckInput: RecheckInput,
+  expectation: RecheckExpectation,
 ): Promise<RecheckRead> {
   const [docRead, statusRead] = await Promise.all([
     boundedRead(sandbox, marker, readRecheckCommand(RECHECK_OUTPUT_PATH), POST_RUNNER_READ_TIMEOUT_MS),
@@ -1437,7 +1457,14 @@ async function readRecheckDoc(
   let anonymousRejectedRows = 0;
   if (docText !== null) {
     try {
-      const gate = validateRecheckDoc(JSON.parse(docText), recheckInput);
+      const parsedDoc = JSON.parse(docText);
+      const gate =
+        expectation.full !== null
+          ? validateRecheckDoc(parsedDoc, expectation.full)
+          : validateRecheckStructure(parsedDoc, {
+              headSha: expectation.headSha,
+              rowIds: expectation.rowIds,
+            });
       if (gate.ok) {
         doc = gate.doc;
         docFailure = null;
@@ -1452,8 +1479,8 @@ async function readRecheckDoc(
       docFailure = "invalid-document: not JSON";
     }
   }
-  const status = parseRecheckStatus(statusRead.text, recheckInput.headSha);
-  const sent = new Set(recheckInput.targets.map((target) => target.rowId));
+  const status = parseRecheckStatus(statusRead.text, expectation.headSha);
+  const sent = expectation.rowIds;
   const rejected = new Set(droppedRowIds);
   const answeredRowIds = new Set((doc?.results ?? []).map((row) => row.rowId));
   for (const rowId of status?.rejected_row_ids ?? []) {
@@ -2869,25 +2896,48 @@ export function runnerProviderConfigDocumentBytes(
  * leaves the attempt `launched` and refuses to confirm completion.
  */
 export async function runReviewAttempt(input: {
-  deps: { log: AttemptLog; env: { DB: D1Like; DASHBOARD_ENCRYPTION_KEY?: string } };
-  deadlineMs: number;
+  deps: {
+    log: AttemptLog;
+    env: {
+      DB: D1Like;
+      DASHBOARD_ENCRYPTION_KEY?: string;
+      REVIEW_INPUT_ACCOUNT_ID?: string;
+      REVIEW_INPUT_BUCKET_NAME?: string;
+      R2_PRESIGN_ACCESS_KEY_ID?: string;
+      R2_PRESIGN_SECRET_ACCESS_KEY?: string;
+    };
+    reviewInputUrls?: ReviewInputUrlSigner;
+  };
   sandbox: ReviewSandbox;
-  headSha: string;
   token: string;
   level: ReviewLevel;
   appCfg: RunnerAppConfig;
   fields: AttemptLogFields;
-  reconFacts: readonly string[];
   modelOverrides: Record<string, string> | undefined;
   customProviders: readonly CustomProviderConsumerConfig[] | undefined;
-  recheckInput: RecheckInput | undefined;
-  recheckAssignmentMaxBytes: number | undefined;
-  prContext: PrContext | undefined;
   runnerAnchor: RunnerBudgetAnchor;
-  observedChangedLines: number | null;
-  seats?: number;
   progress: ReviewAttemptProgress;
   attemptId: string;
+  /** The small control fields persisted with the admission. */
+  summary?: ReviewExecutionSummary;
+  /** The stored artifact's exact identity: the runner validates it end to end. */
+  artifact?: ArtifactRef;
+  /** Legacy/direct-call fields, used only when `summary` is absent. */
+  deadlineMs?: number;
+  headSha?: string;
+  reconFacts?: readonly string[];
+  recheckInput?: RecheckInput;
+  recheckAssignmentMaxBytes?: number;
+  prContext?: PrContext;
+  observedChangedLines?: number | null;
+  seats?: number;
+  /** Legacy admissions keep the whole-document write until they are re-prepared. */
+  legacy?: {
+    recheckInput: RecheckInput | undefined;
+    recheckAssignmentMaxBytes: number | undefined;
+    prContext: PrContext | undefined;
+    seats: number | undefined;
+  };
   /**
    * The admitted provider decision this callback resolved. Present on every
    * attempt with a decision row; the launch claim is then a CAS on it.
@@ -2898,27 +2948,57 @@ export async function runReviewAttempt(input: {
 }): Promise<ReviewAttemptExecution> {
   const {
     deps,
-    deadlineMs,
     sandbox,
-    headSha,
     token,
     level,
     appCfg,
     fields,
-    reconFacts,
     modelOverrides,
     customProviders,
-    recheckInput,
-    recheckAssignmentMaxBytes,
-    prContext,
     runnerAnchor,
-    observedChangedLines,
-    seats,
     progress,
     attemptId,
+    legacy,
     targetId,
     usageWorkspaceId,
   } = input;
+  const summary: ReviewExecutionSummary =
+    input.summary ?? {
+      headSha: input.headSha ?? "",
+      runnerDeadlineMs: input.deadlineMs ?? Date.now(),
+      runnerRequestedMs: runnerAnchor.requestedBudgetMs,
+      runnerEffectiveMs: runnerAnchor.effectiveBudgetMs,
+      runnerLimitedBy: runnerAnchor.limitedBy,
+      budget: {
+        requested_ms: runnerAnchor.requestedBudgetMs,
+        effective_ms: runnerAnchor.effectiveBudgetMs,
+        cutoff_ms: runnerAnchor.execDeadlineMs,
+        deadline_ms: runnerAnchor.execDeadlineMs,
+        work_units: null,
+      },
+      observedChangedLines: input.observedChangedLines ?? null,
+      reconFacts: [...(input.reconFacts ?? [])],
+      recheckPresent: input.recheckInput !== undefined,
+      prContextPresent: input.prContext !== undefined,
+      ...(input.seats === undefined ? {} : { seats: input.seats }),
+      ...(input.recheckAssignmentMaxBytes === undefined
+        ? {}
+        : { recheckAssignmentMaxBytes: input.recheckAssignmentMaxBytes }),
+    };
+  const legacyInput =
+    legacy ??
+    (input.summary === undefined
+      ? {
+          recheckInput: input.recheckInput,
+          recheckAssignmentMaxBytes: input.recheckAssignmentMaxBytes,
+          prContext: input.prContext,
+          seats: input.seats,
+        }
+      : undefined);
+  const { headSha, reconFacts, runnerDeadlineMs: deadlineMs } = summary;
+  const observedChangedLines = summary.observedChangedLines;
+  const recheckInput = legacyInput?.recheckInput;
+  const prContext = legacyInput?.prContext;
   let entry: LaunchVerdict;
   try {
     entry = launchVerdict(await readReviewLaunch(deps.env.DB, attemptId));
@@ -2975,32 +3055,109 @@ export async function runReviewAttempt(input: {
   const runnerProvider = runnerProviderConfig(modelOverrides, customProviders);
   const runnerModelOverrides = runnerProvider.modelOverrides;
   const runnerCustomProviders = runnerProvider.customProviders;
-  const runnerInput = {
+  const runtimeInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
     capabilityHosts: [],
     outerDeadlineEpochMs: deadlineMs,
     ...(runnerModelOverrides !== undefined ? { modelOverrides: runnerModelOverrides } : {}),
     ...(runnerCustomProviders !== undefined ? { customProviders: runnerCustomProviders } : {}),
-    ...(recheckInput !== undefined ? { recheck: recheckInput } : {}),
-    ...(recheckAssignmentMaxBytes !== undefined ? { recheckAssignmentMaxBytes } : {}),
-    ...(prContext !== undefined ? { prContext } : {}),
-    ...(seats !== undefined ? { seats } : {}),
     tokenUsageNonce,
   };
-  // The document WRITTEN to the sandbox file is artifact + provider
-  // configuration + framing: bound the document itself, not only the artifact,
-  // before any write or exec.
+  // NEW admissions fetch the snapshot themselves from short-lived private URLs:
+  // the Worker writes only this small descriptor. A legacy admission (no summary)
+  // keeps the whole-document write until it is re-prepared.
+  const manifestBound = summary.manifestBytes !== undefined && summary.manifestDigest !== undefined;
+  let runnerInputBytes: Uint8Array;
+  if (manifestBound) {
+    try {
+    const db = deps.env.DB;
+    const source = await describeStoredReviewInput(db, attemptId);
+    if (source === null) throw new Error("the admitted artifact has no stored pointer — refusing the paid step");
+    const expires = reviewInputUrlExpirySeconds(deadlineMs);
+    const signer = deps.reviewInputUrls ?? reviewInputUrlSigner(deps.env);
+    // Every bearer URL is a secret from the instant it exists: register it
+    // before any later fallible step so no log/failure formatter can print it.
+    const sign = async (key: string): Promise<string> => {
+      const url = await signer.sign(key, expires);
+      progress.secretValues.push(url);
+      return url;
+    };
+    const admitted =
+      input.artifact ??
+      (await readInputAdmission(deps.env.DB, attemptId)) ?? {
+        attemptId,
+        headSha,
+        bytes: 0,
+        digest: "",
+      };
+    const identity = {
+      attemptId,
+      headSha,
+      bytes: admitted.bytes,
+      digest: admitted.digest,
+      recheckPresent: summary.recheckPresent,
+      prContextPresent: summary.prContextPresent,
+      ...(summary.seats === undefined ? {} : { seats: summary.seats }),
+      ...(summary.recheckAssignmentMaxBytes === undefined
+        ? {}
+        : { recheckAssignmentMaxBytes: summary.recheckAssignmentMaxBytes }),
+    };
+    const runnerInput =
+      source.kind === "manifest"
+        ? {
+            ...runtimeInput,
+            artifact: {
+              ...identity,
+              kind: "manifest" as const,
+              url: await sign(source.key),
+              manifestBytes: summary.manifestBytes,
+              manifestDigest: summary.manifestDigest,
+              chunks: await Promise.all(
+                Array.from(new Map(source.chunks.map((chunk) => [chunk.key, chunk])).values()).map(
+                  async (chunk) => ({ ...chunk, url: await sign(chunk.key) }),
+                ),
+              ),
+            },
+          }
+        : {
+            ...runtimeInput,
+            artifact: {
+              ...identity,
+              kind: "object" as const,
+              url: await sign(source.key),
+            },
+          };
+    // The descriptor is provider configuration + ordered chunk URLs, and the
+    // admission already proved that combination fits the document ceiling.
+    // A second, smaller cap here would reject an admitted configuration AFTER
+    // the charge, so none is applied.
+    runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));
+    } catch (error) {
+      // Signing/descriptor errors may quote a URL; strip every URL before the
+      // message becomes a phase failure, log line or diagnostic.
+      throw new Error(redactReviewInputUrls(error instanceof Error ? error.message : String(error)));
+    }
+  } else {
+    const runnerInput = {
+      ...runtimeInput,
+      ...(legacyInput?.recheckInput !== undefined ? { recheck: legacyInput.recheckInput } : {}),
+      ...(legacyInput?.recheckAssignmentMaxBytes !== undefined
+        ? { recheckAssignmentMaxBytes: legacyInput.recheckAssignmentMaxBytes }
+        : {}),
+      ...(legacyInput?.prContext !== undefined ? { prContext: legacyInput.prContext } : {}),
+      ...(legacyInput?.seats !== undefined ? { seats: legacyInput.seats } : {}),
+    };
+    runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));
+    if (runnerInputBytes.byteLength > RUNNER_DOCUMENT_MAX_BYTES) {
+      throw new Error(
+        `the runner input document is ${runnerInputBytes.byteLength} bytes, above its ${RUNNER_DOCUMENT_MAX_BYTES}-byte file transport bound`,
+      );
+    }
+  }
   // A fresh path per execution: a write the SDK aborts can never touch the file
   // a later retry uses, even if the old shim's process is not yet quiescent.
   const runnerInputPath = `${RUNNER_INPUT_PATH}.${crypto.randomUUID()}`;
-  const runnerInputJson = JSON.stringify(runnerInput);
-  const runnerInputBytes = new TextEncoder().encode(runnerInputJson);
-  if (runnerInputBytes.byteLength > RUNNER_DOCUMENT_MAX_BYTES) {
-    throw new Error(
-      `the runner input document is ${runnerInputBytes.byteLength} bytes, above its ${RUNNER_DOCUMENT_MAX_BYTES}-byte file transport bound`,
-    );
-  }
   const inputWriteWindowMs = deadlineMs - Date.now();
   const inputWriteTimeoutMs = boundedStepTimeout(
     deadlineMs,
@@ -3066,18 +3223,33 @@ export async function runReviewAttempt(input: {
   progress.failureStage = "runner";
   const runnerEnv = buildRunnerEnv(appCfg, customProviderIds, attemptId);
   const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders, attemptId);
-  progress.secretValues = sessionSecretValues(runnerEnv, credentials.keyValues, token);
+  // MERGE, never replace: signed review-input URLs are bearer secrets and were
+  // registered before this point. Replacing would drop them from every later
+  // redaction and sealed-secret set.
+  progress.secretValues = [
+    ...new Set([...progress.secretValues, ...sessionSecretValues(runnerEnv, credentials.keyValues, token)]),
+  ];
   const gateSecretsEnc = await sealGateSecrets(
     deps.env.DASHBOARD_ENCRYPTION_KEY,
     attemptId,
     progress.secretValues,
   );
+  const recheckExpectation: RecheckExpectation | null =
+    recheckInput !== undefined
+      ? {
+          headSha: recheckInput.headSha,
+          rowIds: new Set(recheckInput.targets.map((target) => target.rowId)),
+          full: recheckInput,
+        }
+      : summary.recheckPresent && summary.recheckHeadSha !== undefined && summary.recheckRowIds !== undefined
+        ? { headSha: summary.recheckHeadSha, rowIds: new Set(summary.recheckRowIds), full: null }
+        : null;
   const runnerCmd = runnerCommand(
     RUNNER_PATH,
     level,
     runnerInputPath,
-    recheckInput !== undefined ? RECHECK_OUTPUT_PATH : undefined,
-    prContext !== undefined ? REPORT_OUTPUT_PATH : undefined,
+    recheckExpectation !== null ? RECHECK_OUTPUT_PATH : undefined,
+    summary.prContextPresent ? REPORT_OUTPUT_PATH : undefined,
   );
   const beforeClaimMs = deadlineMs - Date.now();
   if (beforeClaimMs <= 0) {
@@ -3261,10 +3433,10 @@ export async function runReviewAttempt(input: {
   progress.failureStage = "pipeline";
 
   const marker = attemptMarker(attemptId);
-  const recheck = recheckInput !== undefined ? await readRecheckDoc(sandbox, marker, recheckInput) : null;
+  const recheck = recheckExpectation !== null ? await readRecheckDoc(sandbox, marker, recheckExpectation) : null;
 
   const report: ReportDoc | null =
-    prContext !== undefined
+    summary.prContextPresent
       ? await readReportDoc(sandbox, marker, progress.secretValues, headSha, deps.log, fields, attemptId)
       : null;
 

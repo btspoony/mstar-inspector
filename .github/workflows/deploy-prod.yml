@@ -174,9 +174,12 @@ jobs:
           OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
           DASHBOARD_SESSION_SECRET: ${{ secrets.DASHBOARD_SESSION_SECRET }}
           DASHBOARD_ENCRYPTION_KEY: ${{ secrets.DASHBOARD_ENCRYPTION_KEY }}
+          R2_PRESIGN_ACCESS_KEY_ID: ${{ secrets.R2_PRESIGN_ACCESS_KEY_ID }}
+          R2_PRESIGN_SECRET_ACCESS_KEY: ${{ secrets.R2_PRESIGN_SECRET_ACCESS_KEY }}
         run: |
           : "${OAUTH_CLIENT_ID:?required}" "${OAUTH_CLIENT_SECRET:?required}" \
-            "${DASHBOARD_SESSION_SECRET:?required}" "${DASHBOARD_ENCRYPTION_KEY:?required}"
+            "${DASHBOARD_SESSION_SECRET:?required}" "${DASHBOARD_ENCRYPTION_KEY:?required}" \
+            "${R2_PRESIGN_ACCESS_KEY_ID:?required}" "${R2_PRESIGN_SECRET_ACCESS_KEY:?required}"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -354,7 +357,7 @@ jobs:
           # rely on `keep_vars` (see the serving deploy below).
           # PLATFORM_OPERATORS is the console allowlist; unset/empty means "no
           # operators", the safe default, and it rides `--var` the same way.
-          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" 2>&1 | tee deploy.log
+          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" 2>&1 | tee deploy.log
           # The deploy command succeeded: record the SHA it shipped before the
           # (non-fatal) version-id extraction below.
           echo "deployed_sha=$GITHUB_SHA"
@@ -396,11 +399,15 @@ jobs:
           OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
           DASHBOARD_SESSION_SECRET: ${{ secrets.DASHBOARD_SESSION_SECRET }}
           DASHBOARD_ENCRYPTION_KEY: ${{ secrets.DASHBOARD_ENCRYPTION_KEY }}
+          R2_PRESIGN_ACCESS_KEY_ID: ${{ secrets.R2_PRESIGN_ACCESS_KEY_ID }}
+          R2_PRESIGN_SECRET_ACCESS_KEY: ${{ secrets.R2_PRESIGN_SECRET_ACCESS_KEY }}
         run: |
           jq -n '{GITHUB_OAUTH_CLIENT_ID: env.OAUTH_CLIENT_ID,
                   GITHUB_OAUTH_CLIENT_SECRET: env.OAUTH_CLIENT_SECRET,
                   DASHBOARD_SESSION_SECRET: env.DASHBOARD_SESSION_SECRET,
-                  DASHBOARD_ENCRYPTION_KEY: env.DASHBOARD_ENCRYPTION_KEY}' \
+                  DASHBOARD_ENCRYPTION_KEY: env.DASHBOARD_ENCRYPTION_KEY,
+                  R2_PRESIGN_ACCESS_KEY_ID: env.R2_PRESIGN_ACCESS_KEY_ID,
+                  R2_PRESIGN_SECRET_ACCESS_KEY: env.R2_PRESIGN_SECRET_ACCESS_KEY}' \
             | bunx wrangler secret bulk --env production
 
       # One step for both arms: a step-level env is NOT visible to that step's
@@ -430,7 +437,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}"
+          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}"
 
       # Every `secret bulk` above creates AND immediately deploys a new Worker
       # version, so the id captured from the `wrangler deploy` log names a

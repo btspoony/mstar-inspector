@@ -1,3 +1,4 @@
+import { resolvedRunnerInput } from "../helpers/review-input-bucket";
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
   ASSESSMENT_TARGET_CAP,
@@ -40,7 +41,9 @@ beforeEach(() => {
 });
 
 
-type WireHarness = { sandbox: { writtenInputJson: string | undefined } };
+type WireHarness = {
+  sandbox: { writtenInputJson: string | undefined; resolvedRunnerInput?: Record<string, unknown> };
+};
 type SeededDb = Awaited<ReturnType<typeof createSeededTestD1>>;
 
 function jsonBytes(value: unknown): number {
@@ -48,6 +51,13 @@ function jsonBytes(value: unknown): number {
 }
 
 function wireRecheck(harness: WireHarness): { recheck: RecheckInput | undefined; budget: number | undefined } {
+  const resolved = harness.sandbox.resolvedRunnerInput;
+  if (resolved !== undefined) {
+    return {
+      recheck: resolved.recheck as RecheckInput | undefined,
+      budget: resolved.recheckAssignmentMaxBytes as number | undefined,
+    };
+  }
   const written = harness.sandbox.writtenInputJson;
   if (written === undefined) throw new Error("the round wrote no runner input");
   const input = JSON.parse(written) as { recheck?: RecheckInput; recheckAssignmentMaxBytes?: number };
@@ -592,7 +602,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     expect(findingRow.state).toBe("open");
     expect(findingRow.last_assessed_ms).toBeNull();
     expect(findingRow.last_scheduled_ms).toBeNull();
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as Record<string, unknown>;
+    const runnerInput = (await resolvedRunnerInput(h, db)) as Record<string, unknown>;
     expect(runnerInput.recheck).toBeUndefined();
     expect(runnerInput.recheckAssignmentMaxBytes).toBeUndefined();
   });
@@ -1294,7 +1304,7 @@ describe("the recheck ask is FITTED to the operator's assignment budget (§7.3/�
 
     await captureConsumer(h2.makeBatch(makePayload()));
 
-    expect(JSON.parse(h2.sandbox.writtenInputJson!).recheck).toBeUndefined();
+    expect((await resolvedRunnerInput(h2, captureDb)).recheck).toBeUndefined();
     const captureClocks = clockOf(captureDb);
     for (const rowId of capturedRows) expect(captureClocks.has(rowId)).toBe(true);
     for (const rowId of capturedRows) expect(captureClocks.get(rowId)).not.toBeNull();

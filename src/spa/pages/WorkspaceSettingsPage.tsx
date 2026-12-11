@@ -14,7 +14,6 @@ import {
   WorkspaceCheckMinScoreCard,
   WorkspaceConcurrencyCard,
   WorkspaceNameCard,
-  WorkspaceReviewInputMaxBytesCard,
 } from "./SettingsPage";
 import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 
@@ -65,7 +64,6 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                 <>
                   {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
                   <WorkspaceConcurrencyCard locale={boot.locale} />
-                  <WorkspaceReviewInputMaxBytesCard locale={boot.locale} />
                   <WorkspaceCheckMinScoreCard locale={boot.locale} />
                   {isOwner ? (
                     <WorkspaceDeleteCard

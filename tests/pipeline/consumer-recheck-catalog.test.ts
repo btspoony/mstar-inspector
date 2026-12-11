@@ -17,6 +17,7 @@ import {
   RECHECK_ASSIGNMENT_MAX,
   RECHECK_ASSIGNMENT_MIN,
 } from "../../src/dashboard/runtime-config-store";
+import { resolvedRunnerInput } from "../helpers/review-input-bucket";
 import {
   createConsumerHarness,
   DIFF_PREFETCH_MAX_BYTES,
@@ -84,7 +85,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = await resolvedRunnerInput(h, db) as {
       recheck: { targets: Array<{ rowId: string }>; evidence: Array<{ id: string; path: string }> };
     };
     expect(runnerInput.recheck.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
@@ -110,7 +111,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     const warn = h.logLines.find((l) => l.fields.diff_capture === "empty");
     expect(warn?.level).toBe("warn");
     expect(warn?.msg).toContain("context-unavailable");
-    const writtenInput = JSON.parse(h.sandbox.writtenInputJson!) as { recheck?: unknown };
+    const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
     expect(writtenInput.recheck).toBeUndefined();
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("unverifiable (context-incomplete)");
@@ -161,7 +162,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(warn?.fields.diff_capture).toBe("overflow");
     expect(warn?.level).toBe("warn");
     expect(warn?.msg).toContain("context-unavailable");
-    const writtenInput = JSON.parse(h.sandbox.writtenInputJson!) as { recheck?: unknown };
+    const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
     expect(writtenInput.recheck).toBeUndefined();
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
@@ -190,7 +191,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(warn?.fields.diff_capture).toBe("unreadable");
     expect(warn?.level).toBe("warn");
     expect(warn?.msg).toContain("context-unavailable");
-    const writtenInput = JSON.parse(h.sandbox.writtenInputJson!) as { recheck?: unknown };
+    const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
     expect(writtenInput.recheck).toBeUndefined();
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("unverifiable (context-incomplete)");
@@ -215,7 +216,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(false);
-    const writtenInput = JSON.parse(h.sandbox.writtenInputJson!) as { recheck?: unknown };
+    const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
     expect(writtenInput.recheck).toBeUndefined();
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
@@ -261,7 +262,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = await resolvedRunnerInput(h, db) as {
       recheck: { targets: Array<{ rowId: string }>; evidence: Array<{ id: string; path: string }> };
     };
     expect(runnerInput.recheck.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
@@ -299,7 +300,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = await resolvedRunnerInput(h, db) as {
       recheck: { targets: Array<{ rowId: string }>; evidence: Array<{ path: string }> };
     };
     const targets = runnerInput.recheck.targets.length;
@@ -364,7 +365,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = await resolvedRunnerInput(h, db) as {
       recheck: {
         targets: Array<{ rowId: string; original: { title: string; filePath: string; body: string } }>;
         evidence: Array<{ path: string }>;
@@ -456,7 +457,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = await resolvedRunnerInput(h, db) as {
       recheck: { targets: Array<{ rowId: string }>; evidence: Array<{ path: string }> };
     };
     expect(runnerInput.recheck.targets.map((target) => target.rowId)).toEqual([headRowId, affordableRowId]);
@@ -507,7 +508,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = await resolvedRunnerInput(h, db) as {
       recheck: {
         evidence: Array<{ id: string; oldStart: number; newStart: number; oldLines: string[]; newLines: string[] }>;
       };
@@ -560,7 +561,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = await resolvedRunnerInput(h, db) as {
       recheck: {
         evidence: Array<{
           id: string;
@@ -586,28 +587,14 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(prepared.body).toContain("addressed (verified-fix)");
   });
 
-  test("a quote outside the cited window still fails validation", async () => {
-    h.sandbox.diffStdout = oversizedAuthDiff(200);
+  test("a structurally malformed recheck row is unverifiable at the Worker boundary", async () => {
+    // Everything about the row is VALID and catalog-backed; only the extra key
+    // is wrong, so the rejection proves exact-key strictness alone.
+    const valid = JSON.parse(recheckDocWith({})) as { results: Array<{ evidence: Record<string, unknown> }> };
+    h.sandbox.diffStdout = VALID_DIFF;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    h.sandbox.recheckFileContent = JSON.stringify({
-      schema: "mstar.recheck/v1",
-      headSha: SHA,
-      results: [
-        {
-          rowId: TARGET_ROW_ID,
-          disposition: "addressed",
-          reason: "verified-fix",
-          evidence: {
-            kind: "current-code",
-            sliceId: "ev-1",
-            startLine: 190,
-            endLine: 190,
-            quote: "const v190 = 1;",
-            explanation: "Cited far outside the slice it names.",
-          },
-          relatedCurrentFindingIndexes: [],
-        },
-      ],
+    h.sandbox.recheckFileContent = recheckDocWith({
+      evidence: { ...valid.results[0]!.evidence, extra: true },
     });
     const db = await createSeededTestD1();
     await seedPriorPublication(db);
@@ -668,7 +655,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const runnerInput = JSON.parse(h.sandbox.writtenInputJson!) as {
+    const runnerInput = await resolvedRunnerInput(h, db) as {
       recheck: { targets: Array<{ rowId: string; original: { body: string } }>; evidence: unknown[] };
     };
     expect(runnerInput.recheck.targets).toHaveLength(1);

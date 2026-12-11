@@ -139,6 +139,9 @@ function dbAnchoringOnCapRead(db: TestD1, before: () => void): D1Like {
         },
       } as D1StatementLike;
     },
+    batch(statements: D1StatementLike[]) {
+      return db.batch(statements as never);
+    },
   } as unknown as D1Like;
 }
 

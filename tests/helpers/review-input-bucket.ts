@@ -1,5 +1,6 @@
 import type { R2Bucket, R2Object, R2ObjectBody } from "@cloudflare/workers-types";
 import type { D1Like } from "../../src/store/types";
+import { readWorkflowInput } from "../../src/store/review-input-store";
 
 /**
  * The private review-input bucket, in memory. Only the surface the store uses
@@ -167,4 +168,40 @@ export async function deleteStoredInput(
     .bind(attemptId)
     .first<{ pointer: string | null }>();
   if (row?.pointer != null) bucket.objects.delete(row.pointer);
+}
+
+/**
+ * The descriptor the sandbox received, resolved against the snapshot it points
+ * at. Tests that assert SNAPSHOT-OWNED fields (recheck, prContext, seats,
+ * recheck budget) use this; runtime-only fields stay on the descriptor.
+ */
+export async function resolvedRunnerInput(
+  harness: {
+    sandbox: { writtenInputJson?: string; lastAttemptId?: string; resolvedRunnerInput?: Record<string, unknown> };
+    reviewInputBucket: FakeReviewInputBucket;
+  },
+  db: D1Like,
+): Promise<Record<string, unknown>> {
+  if (harness.sandbox.resolvedRunnerInput !== undefined) return harness.sandbox.resolvedRunnerInput;
+  const written = harness.sandbox.writtenInputJson;
+  if (written === undefined) {
+    throw new Error("no runner input was written — the assertion would be vacuous");
+  }
+  const descriptor = JSON.parse(written) as Record<string, unknown>;
+  // A legacy whole-document write has no artifact and is already complete.
+  if (descriptor.artifact === undefined) return descriptor;
+  const attemptId = harness.sandbox.lastAttemptId;
+  if (attemptId === undefined) {
+    throw new Error("the runner descriptor has no attempt marker, so its snapshot cannot be resolved");
+  }
+  const read = await readWorkflowInput(harness.reviewInputBucket.bucket, db, attemptId);
+  if (read.kind !== "ok") throw new Error(`the runner snapshot is not readable: ${read.kind}`);
+  const prepared = (JSON.parse(read.json) as { prepared?: Record<string, unknown> }).prepared ?? {};
+  return {
+    ...descriptor,
+    recheck: prepared.recheckInput,
+    recheckAssignmentMaxBytes: prepared.recheckAssignmentMaxBytes,
+    prContext: prepared.prContext,
+    seats: (prepared.seatSelection as { seats?: unknown } | undefined)?.seats,
+  };
 }

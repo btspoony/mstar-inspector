@@ -690,34 +690,36 @@ retention window updates this page, `docs/deploy.md` § R2 review-input bucket,
 ## The persisted-adoption lane (QC3-05 decision)
 
 A paid result can be durable while its Workflow instance is gone. `collect` needs the prepared attempt,
-which existed only in the step's recorded result, so the live path writes it down ONCE: the prepare
-step stores the `{version, ref, prepared}` document in the private review-input R2 bucket under a FRESH
-key (`review-input/<attempt_id>/<uuid>`), records that key in
-`review_attempt_handoffs.workflow_input_key`, and arms `adoption_next_attempt_ms` — all BEFORE the paid
-step. Keys are never content addresses and are never reused, so an object the orphan sweep deletes can
-never be one a later publication depends on. A key is published only through a durable CLAIM
-(`review_input_claims`), inserted BEFORE the object exists: the orphan sweep excludes every claimed key as
-well as every key a row points at, so no delete can already be in flight when the pointer lands — however
-long that delay is. The pointer CAS is followed by a separate claim-release statement (the pointer is the
-stronger fence), a claim whose publication never finished ages out with the same retention window, and a
-claim whose pointer did land is skipped by the retirement lane while the row still names that key (it is
-dropped on a later pass, after the pointer is cleared). A pointer whose bytes are gone is repaired by
-MOVING it to a fresh claimed key — the old key is never rewritten. Timestamps alone are not a
-fence; the claim is. D1 stays the authority: the key makes an object readable, and only the row's admission decision
-(head, size, digest, configuration) makes it runnable. A row written while the input still lived inline
-in `workflow_input_json` keeps its exact bytes until the reconciler's backfill promotes it (object put,
-then a pointer compare-and-swap that clears the inline value); settlement deletes the object and clears
-both columns, independently of sandbox teardown. Input ADMISSION is decided inside the prepare phase BEFORE any billing: the
-exact snapshot is inspected against the workspace's `adoption_input_max_bytes`, read ONCE there and
-clamped to the platform ceiling (`WORKFLOW_INPUT_MAX_BYTES`); an absent, retired or unreadable choice
-answers the SAME ceiling rather than inventing a stricter bound. The ceiling is derived from the
-runner-input FILE transport, not from the Workflow step result and no longer from the credential stdin
-pipe. The runner input is one document streamed to a sandbox file by the Sandbox SDK
-`Files.writeFile`; its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = MAX_RUNNER_INPUT_FILE_BYTES` (8 MiB,
-the documented platform file cap), with no base64 expansion and no sharing with the credential stdin
-payload. The admission ceiling is
+which existed only in the step's recorded result, so the live path writes it down ONCE as a CHUNK
+MANIFEST. Fixed 1 MiB chunks live under content-addressed keys
+(`review-input-chunks/<sha256>`); a small manifest object under a fresh
+`review-input-manifests/<appId>/<owner>/<repo>/<pr>/<head>/<attemptId>/<uuid>` key names their order and
+the full snapshot's identity (bytes, SHA-256). Legacy whole-object pointers
+(`review-input/<attemptId>/<uuid>`) and inline `workflow_input_json` rows stay readable and releasable;
+the prefixes never overlap. The manifest key's path components are validated, never escaped, and a row
+records the manifest key in `review_attempt_handoffs.workflow_input_key` while arming
+`adoption_next_attempt_ms` — all BEFORE the paid step.
+
+Publication is chunk-first, then manifest, then the pointer. Every chunk put is fenced by a durable
+per-publication claim (`review_input_chunk_claims`), and an existing content-addressed object is reused
+only after its size and digest verify; a conflicting object faults and is never overwritten. The
+manifest's own key is fenced by `review_input_claims`. The pointer CAS additionally requires THIS
+publication's live claim on every chunk it references; a retired claim makes the CAS insert nothing and
+the publisher retries with a fresh manifest after re-ensuring its chunks, so it can never publish a
+manifest whose chunks the GC removed. GC takes a deletion lock (`review_input_chunk_deletions`) before
+deleting a chunk and re-checks that no manifest reference and no publication claim exists; a publisher
+that claimed first is seen and the GC aborts, while a GC that locked first makes the publisher's claim
+insert zero rows. A failed R2 delete keeps the lock only until the retention-bounded retirement pass.
+
+Input ADMISSION is decided inside the prepare phase BEFORE any billing: the exact snapshot is inspected
+against the platform ceiling `WORKFLOW_INPUT_MAX_BYTES` — the only limit; the workspace-configured
+column is retired. The ceiling is derived from the INITIAL Worker preparation bound, not from the
+sandbox transport and not from the Workflow step result: preparation still materializes the full input
+in Worker memory, so `RUNNER_DOCUMENT_MAX_BYTES = MAX_RUNNER_INPUT_FILE_BYTES` (8 MiB) remains the
+document/preparation ceiling and
 `WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (8,167,424
-bytes). `PROVIDER_CONFIG_RESERVE_BYTES` (221,184) is a NOMINAL reserve for the COMMON declaration
+bytes). The README is honest about this: presigned URL delivery removes the Worker's second full read and
+the full sandbox file write, NOT the initial preparation memory. `PROVIDER_CONFIG_RESERVE_BYTES` (221,184) is a NOMINAL reserve for the COMMON declaration
 shape — `MAX_CUSTOM_PROVIDER_COUNT` providers, each a 2,048-byte base URL, up to
 `MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters, plus JSON
 shape and 4 KiB of fixed document members. It is not a bound on every accepted declaration: a
@@ -761,10 +763,9 @@ no digest to prove what was billed, so it deterministically refuses — it is ne
 payment, and a real matching digest is required for the already-charged review path. Because the RP-only
 metering catch absorbs a lost-decision charge fault and still returns `prepared`, the review-step
 guard — not the prepare — is what prevents an uncharged execution. The refusal's recorded head is the
-RESOLVED admitted head, never a nullable event head. The artifact-only window likewise refuses an
-artifact above the CURRENT workspace bound with the existing atomic `review.input.oversized` record
-(that bound as the limit), never a retryable fault. The document itself
-is still bounded before the exec (`RUNNER_DOCUMENT_MAX_BYTES`) as a defence for an admitted input. A snapshot above that bound is a DETERMINISTIC refusal — the
+RESOLVED admitted head, never a nullable event head. The artifact-only window likewise refuses an artifact above the platform ceiling with the existing
+atomic `review.input.oversized` record (that ceiling as the limit), never a retryable fault. A snapshot
+above `WORKFLOW_INPUT_MAX_BYTES` is a DETERMINISTIC refusal — the
 phase returns a terminal `review.input.oversized` record without charging, so the reservation the
 preflight made is surrendered and no paid call starts. Its carrier and its one classified diagnostic
 (measured bytes, limit and the heaviest retained field NAMES — attribution hints, never a partition and
@@ -820,17 +821,16 @@ host never guesses one; only the live instance can still adopt them.
 
 ### Object ownership, retention, privacy and rollback
 
-**Ownership.** The bucket is private and the Worker binding is its only reachable surface — no custom
-domain, no `r2.dev` endpoint, no public access. `src/store/review-input-store.ts` is the only code that
-reads, writes or deletes an object, and a handoff row's `workflow_input_key` is the only name an object
-has. A key is FRESH at every publication (`review-input/<attempt_id>/<uuid>`) — never a content
-address, never rewritten, so a sweep can never have selected one a later pointer depends on. An object
-alone proves neither admission nor payment: D1's admission decision and usage rows stay the authority.
-Settlement and cleanup ATTEMPT the release before any teardown work: the pointed object is deleted,
-then both columns are cleared. A delete fault is never recorded as discharged — the object and its
-pointer stay durable, teardown proceeds independently, and the cursor-paged release duty retries that
-final row after its keyset cursor wraps, so private bytes are retained until R2 accepts the delete and
-no teardown path can lose or leak them.
+**Ownership.** The bucket is private — no custom domain, no `r2.dev` endpoint, no public access. The
+Worker binding reads and writes it; the sandbox reaches it only through short-lived presigned GET URLs.
+`src/store/review-input-store.ts` owns the object layout, and a handoff row's `workflow_input_key` is the
+only name an object has. Chunks are content addresses by construction; a manifest key is fresh at every
+publication, and legacy whole-object keys stay unique. An object alone proves neither admission nor
+payment: D1's admission decision and usage rows stay the authority. Settlement and cleanup clear the
+pointer AND the manifest reference rows in ONE finality-guarded D1 batch first, then delete the manifest
+and unlocked chunks best-effort; the cursor-paged release duty and the manifest/chunk orphan lanes retry
+the R2 deletes after their retention windows, so no live pointer can lose its refs and no private byte is
+silently leaked.
 
 **Retention.** `platform.reconcile.artifacts.orphan_retention_ms` (24 h default, 1 h–30 d) is ONE
 window for three duties: a publication claim must age that far before the claim-retirement lane may drop
@@ -851,10 +851,11 @@ trustworthy window instead of applying the default, which can be shorter than th
 the row-finality-driven release still runs.
 
 **Privacy.** The bytes never enter a Workflow step result, a log line, an error, a diagnostic or an exec
-argument: the step result carries only the reference (attempt, head, bytes, digest), and transport is
-one streaming `Files.writeFile` into the attempt's own private container, whose fresh per-execution path
-the container teardown removes. Credentials keep their separate stdin channel and are never part of the
-input document.
+argument: the step result carries only the reference (attempt, head, bytes, digest), and the sandbox
+receives a small descriptor FILE with short-lived presigned manifest/chunk URLs plus runtime-only
+fields. The runner validates every response, redirects are refused, and every URL is redacted from
+errors. Presigned URLs are never logged, stored, or passed through argv, env or stdin. Credentials keep
+their separate stdin channel and are never part of the input document or descriptor.
 
 **Crash windows.** Publication is claim → object → pointer CAS → claim release → admission record, all
 before the paid step; the CAS itself refuses a key whose claim was retired while the writer was paused.

@@ -10,6 +10,7 @@ import {
   TEST_PR_NUMBER,
   TEST_REPO,
   createSeededTestD1,
+  oversizedDiffReadStdout,
   registerGitOpsCommands,
 } from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
@@ -1070,7 +1071,7 @@ describe("prepareAttempt — the input admission happens before any charge", () 
   test("an oversized input settles with no debit, a released hold and no paid command", async () => {
     const db = await newDatabase();
     seedFundedPaidWorkspace(db);
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    h.sandbox.diffReadStdout = oversizedDiffReadStdout();
     const deps = await buildDeps(db, { deploymentMode: "saas" });
     const payload = makePayload();
     registerGitOpsCommands(h.sandbox, payload);
@@ -1096,7 +1097,7 @@ describe("prepareAttempt — the input admission happens before any charge", () 
     // The public summary must be honest about a WORKSPACE-bound refusal too (the
     // bound here is one byte), not only about the transport.
     const summary = FAILURE_SUMMARIES["review.input.oversized"];
-    expect(summary).toContain("exceeds the review input bound");
+    expect(summary).toContain("exceeds the platform's review input limit");
     expect(summary).toContain("review input transport");
     expect(summary).toContain("Nothing was charged");
     // The preflight DID reserve Credits; the finally surrendered that hold
@@ -1202,7 +1203,7 @@ describe("prepareAttempt — the input admission happens before any charge", () 
     db.raw.close();
   });
 
-  test("the admitted decision survives a lowered bound on the retry", async () => {
+  test("the admitted decision survives a retry, and a fresh oversized attempt is refused", async () => {
     const db = await newDatabase();
     seedFundedPaidWorkspace(db);
     const deps = await buildDeps(db, { deploymentMode: "saas" });
@@ -1231,16 +1232,16 @@ describe("prepareAttempt — the input admission happens before any charge", () 
       .get(ATTEMPT_ID) as { leaf: string | null };
     expect(admission.leaf).not.toBeNull();
 
-    // The workspace now lowers the bound; the SAME attempt must not re-measure.
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    // The SAME attempt must not re-measure: it consumes the recorded decision.
     const retry = await prepareAttempt(deps, ref);
     expect(retry.kind).toBe("prepared");
     expect(usageRows(db)).toHaveLength(1);
 
-    // A DIFFERENT attempt with no recorded decision uses the current bound.
+    // A DIFFERENT attempt with no recorded decision measures the CURRENT input,
+    // which is now above the platform ceiling.
     const freshDb = await newDatabase();
     seedFundedPaidWorkspace(freshDb);
-    freshDb.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    h.sandbox.diffReadStdout = oversizedDiffReadStdout();
     const freshDeps = await buildDeps(freshDb, { deploymentMode: "saas" });
     registerGitOpsCommands(h.sandbox, payload);
     const freshRef = makeRef(payload);
