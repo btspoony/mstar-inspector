@@ -3841,11 +3841,12 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
   }
   if (err instanceof ConfigDecisionMovedError) {
     // The launch-time CAS lost to a competing decision: the paid step never
-    // started, and the public classification is the same truthful one.
+    // started. The public classification follows the DURABLE charge evidence the
+    // throw site proved — never the admission, and never a guessed payment.
     return {
       ...base,
       class: "failure",
-      code: "review.input.config_changed",
+      code: err.charged ? "review.input.config_changed" : "review.input.decision_moved",
       sendAttemptPublicationId: null,
     };
   }
@@ -7917,9 +7918,12 @@ export async function resolveUnchargedDecision(
     }
     if (!recorded) {
       // A CLAIMED launch owns the attempt now: the no-charge refusal must never
-      // be written beside a runner that already started.
+      // be written beside a runner that already started. The classification
+      // follows durable charge evidence, never the admission.
       if (await launchClaimed(deps, ref.attemptId)) {
-        throw new WorkflowInputConfigChangedError(headSha);
+        const charged = await attemptChargeRecorded(deps, ref.attemptId).catch(() => false);
+        if (charged) throw new WorkflowInputConfigChangedError(headSha);
+        throw new ConfigDecisionMovedError(ref.attemptId, false);
       }
       throw new Error("the input refusal raced a concurrent writer — retrying the review step");
     }
@@ -7998,8 +8002,11 @@ export async function resolveUnchargedDecision(
   // An UNBOUND decision never counts as a match: the charge must have been
   // written under a digest that still equals the durable binding.
   const bindingMatches = decisionDigest !== undefined && bindingNow === decisionDigest;
-  if (!ownCharge || !bindingMatches) {
-    throw new WorkflowInputConfigChangedError(headSha);
+  if (!bindingMatches) throw new WorkflowInputConfigChangedError(headSha);
+  if (!ownCharge) {
+    // No durable usage row: the decision moved without a charge this callback
+    // can prove — the neutral wording, never "already charged".
+    throw new ConfigDecisionMovedError(ref.attemptId, false);
   }
   return providerConfig.digest;
 }

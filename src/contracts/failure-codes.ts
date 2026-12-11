@@ -23,6 +23,7 @@ export const FAILURE_CODES = [
   "review.budget.runner_spent",
   "review.input.oversized",
   "review.input.config_changed",
+  "review.input.decision_moved",
   "review.paid.reply_lost",
   "review.output.invalid",
   "review.output.degraded_published",
@@ -82,6 +83,8 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
     "This review was refused because the material prepared for it exceeds the review input bound, or because that material together with the provider configuration it needs is larger than the review input transport allows. Nothing was charged. Reduce the size of this change, then trigger a new review; the limit can only be changed within the platform's maximum.",
   "review.input.config_changed":
     "This review was already charged, but the provider settings it depends on could not be verified as the ones it was charged with, so it was not started again. Nothing further was charged; start a new review.",
+  "review.input.decision_moved":
+    "This review was not started because its provider settings decision changed before it could run. Nothing was charged; start a new review.",
   "review.paid.reply_lost":
     "The review process was started but its result never came back. Whether it finished is unknown, and nothing was published.",
   "review.output.invalid":

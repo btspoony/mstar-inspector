@@ -11,6 +11,7 @@ import {
   type CustomProviderModelsMeta,
 } from "../dashboard/app-config-store";
 import { createSecretbox } from "../dashboard/secretbox";
+import { hasUsageEventForExecutionToken } from "../store/usage-store";
 import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
@@ -444,7 +445,14 @@ WHERE attempt_id = ? AND state = 'provisioned'
 
 /** The paid step's decision moved under this callback: nothing may launch. */
 export class ConfigDecisionMovedError extends Error {
-  constructor(attemptId: string) {
+  constructor(
+    attemptId: string,
+    /**
+     * Whether a usage row for THIS attempt proved the charge before the decision
+     * moved. Public wording must never claim a charge that is not durable.
+     */
+    readonly charged: boolean,
+  ) {
     super(`attempt ${attemptId}: the provider configuration decision moved before the paid step — refusing to launch`);
     this.name = "ConfigDecisionMovedError";
   }
@@ -3125,7 +3133,15 @@ export async function runReviewAttempt(input: {
       progress.runnerReturned = true;
       return launch.execution;
     }
-    if (launch.reason === "decision-moved") throw new ConfigDecisionMovedError(attemptId);
+    if (launch.reason === "decision-moved") {
+      // Payment is proven only by the attempt's own durable usage row; a lost
+      // read means "cannot prove a charge", so the honest wording is used.
+      const charged = await hasUsageEventForExecutionToken(
+        deps.env.DB,
+        `usage-attempt:${attemptId}`,
+      ).catch(() => false);
+      throw new ConfigDecisionMovedError(attemptId, charged);
+    }
     throw new AttemptUnknownError(
       `attempt ${attemptId}: another entry owns the paid step (${launch.reason}) — refusing a second launch`,
       launch.reason === "failed"
