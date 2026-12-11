@@ -85,7 +85,10 @@ function decisionGuardSql(input: ChargeUsageInput): string {
                            input.decision.providerConfigDigest === undefined
                              ? ""
                              : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`
-                         })`;
+                         })
+               AND NOT EXISTS (SELECT 1 FROM review_launches l
+                                WHERE l.attempt_id = ?
+                                  AND l.state IN ('launched', 'persisted', 'failed'))`;
 }
 
 /**
@@ -99,10 +102,12 @@ function decisionLostSql(input: ChargeUsageInput): string {
     input.decision.providerConfigDigest === undefined
       ? ""
       : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`;
-  return `NOT EXISTS (SELECT 1 FROM review_attempt_handoffs h
-                       WHERE h.attempt_id = ?
-                         AND h.settled_ms IS NULL
-                         AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${digest})`;
+  return `(NOT EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                        WHERE h.attempt_id = ?
+                          AND h.settled_ms IS NULL
+                          AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${digest})
+            OR EXISTS (SELECT 1 FROM review_launches l
+                        WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed')))`;
 }
 
 /**
@@ -126,6 +131,7 @@ function decisionGuardBinds(input: ChargeUsageInput): unknown[] {
   return [
     input.decision.attemptId,
     ...(input.decision.providerConfigDigest === undefined ? [] : [input.decision.providerConfigDigest]),
+    input.decision.attemptId,
   ];
 }
 
@@ -404,7 +410,10 @@ function rpOnlyStatements(
                                     input.decision.providerConfigDigest === undefined
                                       ? ""
                                       : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`
-                                  })`
+                                  })
+                       AND NOT EXISTS (SELECT 1 FROM review_launches l
+                                        WHERE l.attempt_id = ?
+                                          AND l.state IN ('launched', 'persisted', 'failed'))`
             }`,
       )
       .bind(

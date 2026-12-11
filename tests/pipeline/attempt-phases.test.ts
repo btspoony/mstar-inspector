@@ -4788,9 +4788,18 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     test("an uncharged rebind is a CAS on the prior binding and loses to a charge", async () => {
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
-      // The fixture settles its handoff; the rebind's own guard is what this test
-      // proves, so start from an unsettled row.
+      // The fixture settles its handoff and owns a persisted launch; the rebind's
+      // own guards are what this test proves, so start from an unsettled,
+      // not-yet-launched attempt.
       db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      db.raw
+        .prepare(
+          `UPDATE review_launches
+              SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                  result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+            WHERE attempt_id = ?`,
+        )
+        .run(ATTEMPT_ID);
       // The fixture's own charge must not mask the CAS under test; a charge is
       // added back deliberately below.
       db.raw.prepare("DELETE FROM usage_events WHERE execution_token = ?").run(`usage-attempt:${ATTEMPT_ID}`);
