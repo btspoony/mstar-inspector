@@ -1872,6 +1872,38 @@ describe("the artifact-reference handoff", () => {
     expect(binding.digest).toBeNull();
   });
 
+  test("a charged legacy admission refuses unchanged settings with unverifiability wording", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES ('review-charged-unchanged', 1, ?, 'default', ?)`,
+      )
+      .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+
+    // UNCHANGED settings: the failure is unverifiability, not a change.
+    await replayWith(h, db, ref, cached);
+
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    const publicText = FAILURE_SUMMARIES["review.input.config_changed"];
+    expect(publicText).toContain("could not be verified as the ones it was charged with");
+    expect(publicText).toContain("Nothing further was charged");
+    expect(publicText).not.toContain("Nothing was charged");
+    // No rebind after payment: the binding stays exactly as it was.
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBeNull();
+  });
+
   test("a stored UNCHARGED legacy admission checks the transport fit before any rebind", async () => {
     const { h, db, ref } = await cachedPrepareAfterUsageFailure();
     stripBinding(db);
