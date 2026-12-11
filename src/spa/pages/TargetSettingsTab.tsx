@@ -755,11 +755,12 @@ export function TargetSettingsTab({
   const defaultsHref = `${apiBase()}/repos/all?tab=settings`;
 
   useEffect(() => {
-    if (pendingFocus.current === null) return;
+    if (busy || pendingFocus.current === null) return;
     const key = pendingFocus.current;
     pendingFocus.current = null;
-    editButtons.current[key]?.focus();
-  }, [editing, payload]);
+    const frame = requestAnimationFrame(() => editButtons.current[key]?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [editing, payload, busy]);
 
   const isOverridden = (key: RepositorySettingKey): boolean =>
     SETTING_RESTORE_KEYS[key].some((wireKey) => overrides[wireKey]);
