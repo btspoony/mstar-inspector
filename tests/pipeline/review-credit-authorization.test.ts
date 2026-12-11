@@ -14,6 +14,14 @@ import {
 } from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { QUOTA_STAGE, SHARED_BOT_ENTITLEMENT_STAGE } from "../../src/contracts/failure-stages";
+import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import {
+  MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+  assertCustomProviderModelIds,
+  assertCustomProviderModelsMeta,
+} from "../../src/dashboard/app-config-store";
+import { PROVIDER_CONFIG_RESERVE_BYTES } from "../../src/review-budget";
+import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
@@ -914,12 +922,94 @@ describe("prepareAttempt — the input admission happens before any charge", () 
     expect(step.kind).toBe("failed");
     if (step.kind !== "failed") throw new Error(`prepare did not refuse: ${step.kind}`);
     expect(failureCodeOf(step.failure)).toBe("review.input.oversized");
+    // The public summary must be honest about a WORKSPACE-bound refusal too (the
+    // bound here is one byte), not only about the transport.
+    const summary = FAILURE_SUMMARIES["review.input.oversized"];
+    expect(summary).toContain("exceeds the review input bound");
+    expect(summary).toContain("review input transport");
+    expect(summary).toContain("Nothing was charged");
     // The preflight DID reserve Credits; the finally surrendered that hold
     // because the refusal was decided before the charge.
     expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "released" });
     expect(usageRows(db)).toHaveLength(0);
     expect(h.sandbox.markedCalls).toHaveLength(0);
     expect(h.sandbox.calls.filter((call) => RUNNER_CMDS.has(call.cmd))).toHaveLength(0);
+    db.raw.close();
+  });
+
+  test("a VALID metadata-heavy configuration beside a near-ceiling artifact refuses before any charge", async () => {
+    const db = await newDatabase();
+    seedFundedPaidWorkspace(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    // A declaration that is fully VALID yet exceeds the nominal reserve through
+    // its per-model metadata.
+    const providers = Array.from({ length: 8 }, (_unused, index) => {
+      const modelIds = Array.from({ length: 128 }, (_id, model) =>
+        `model-${index}-${model}`.padEnd(128, "m"),
+      );
+      const modelsMeta = Object.fromEntries(
+        modelIds.map((id) => [id, { name: "n".repeat(96), contextWindow: 200_000 }]),
+      );
+      return {
+        provider_id: `provider-${index}`,
+        base_url: `https://${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - ".io/v1".length)}.io/v1`,
+        api: "openai-completions" as const,
+        model_ids: modelIds,
+        models_meta: modelsMeta,
+        api_keys: [],
+      };
+    });
+    for (const provider of providers) {
+      assertCustomProviderModelIds(provider.model_ids);
+      assertCustomProviderModelsMeta(provider.models_meta, provider.model_ids);
+    }
+    const providerBytes = runnerProviderConfigDocumentBytes(undefined, providers as never);
+    expect(providerBytes).toBeGreaterThan(PROVIDER_CONFIG_RESERVE_BYTES);
+    expect(providerBytes).toBeGreaterThan(400_000);
+    const [runnerKey, runnerConfig] = [...deps.runnerConfigs][0]!;
+    deps.runnerConfigs.set(runnerKey, { ...runnerConfig, customProviders: providers as never });
+
+    // A real capture whose artifact alone fits the ceiling, but not beside this
+    // configuration.
+    const lines = ["diff --git a/src/huge.ts b/src/huge.ts", "--- a/src/huge.ts", "+++ b/src/huge.ts", "@@ -1,1 +1,1 @@"];
+    for (let index = 0; index < 11_400; index += 1) {
+      lines.push(`+export const v${index} = "${"x".repeat(80)}";`);
+    }
+    h.sandbox.diffStdout = `${lines.join("\n")}\n`;
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+
+    const step = await prepareAttempt(deps, ref);
+
+    // Refused BEFORE any charge: no usage row, no debit, no paid command.
+    expect(step.kind).toBe("failed");
+    if (step.kind !== "failed") throw new Error(`prepare did not refuse: ${step.kind}`);
+    expect(failureCodeOf(step.failure)).toBe("review.input.oversized");
+    expect(usageRows(db)).toHaveLength(0);
+    const entries = db.raw
+      .query("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ?")
+      .get(`usage-attempt:${ATTEMPT_ID}`) as { n: number };
+    expect(entries.n).toBe(0);
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    const classified = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'")
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({
+      class: "adoption_input_overflow",
+      overflow_sections: ["provider_config"],
+    });
     db.raw.close();
   });
 
