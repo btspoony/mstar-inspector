@@ -697,10 +697,15 @@ admission also measures the assembled provider configuration exactly
 plus its real configuration always fits the document ceiling. That measurement is BOUND into the
 decision (provider-config bytes and digest), so a replay that resolves a different configuration is
 refused before any new paid step — the stored-artifact path and the crash window (artifact stored, no
-decision) re-prove the configuration rather than trusting a mutable settings read. The crash window is
-still PRE-charge, so a configuration that cannot fit there is the ordinary `review.input.oversized`
-refusal; a replay after the charge classifies as `review.input.config_changed`, whose public text says
-the attempt was charged and nothing FURTHER was charged. The document itself
+decision) re-prove the configuration rather than trusting a mutable settings read. PAYMENT is never
+inferred from the admission: only a durable usage row for the attempt's own execution token counts as
+"already charged". After the charge a different configuration classifies as
+`review.input.config_changed` ("already charged … nothing further was charged"); without charge
+evidence a configuration that cannot fit is the ordinary pre-charge `review.input.oversized`
+refusal, and one that still fits REBINDS the uncharged decision to the configuration the next charge
+will use (guarded against a charge appearing meanwhile). The artifact-only window likewise refuses an
+artifact above the CURRENT workspace bound with the existing atomic `review.input.oversized` record
+(that bound as the limit), never a retryable fault. The document itself
 is still bounded before the exec (`RUNNER_DOCUMENT_MAX_BYTES`) as a defence for an admitted input. A snapshot above that bound is a DETERMINISTIC refusal — the
 phase returns a terminal `review.input.oversized` record without charging, so the reservation the
 preflight made is surrendered and no paid call starts. Its carrier and its one classified diagnostic

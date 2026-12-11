@@ -61,6 +61,7 @@ import {
   type LatestCheckForKey,
 } from "../store/review-checks";
 import {
+  rebindInputAdmission,
   beginAttemptSettlement,
   clearRefusalPending,
   clearRecheckDuty,
@@ -5265,8 +5266,22 @@ export async function reviewAttempt(
   const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
   if (admittedDecision !== null) {
     const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
-    if (configBindingState(admittedDecision, providerConfig) !== "ok") {
-      throw new WorkflowInputConfigChangedError(ref.payload.head_sha ?? "");
+    const binding = configBindingState(admittedDecision, providerConfig);
+    if (binding !== "ok") {
+      const charged = await attemptChargeRecorded(deps, attemptId);
+      if (charged) {
+        throw new WorkflowInputConfigChangedError(ref.payload.head_sha ?? "");
+      }
+      // Never charged: a fitting document may run and be charged now; one that
+      // cannot fit is the ordinary pre-charge refusal.
+      if (binding === "overflow") {
+        throw new WorkflowInputOverflowError(
+          admittedDecision.bytes + providerConfig.bytes,
+          WORKFLOW_INPUT_MAX_BYTES,
+          ["provider_config"],
+          ref.payload.head_sha ?? "",
+        );
+      }
     }
   }
   const progress = beginProgress();
@@ -7654,6 +7669,15 @@ async function recordInputRefusalAtomic(
  */
 export type ProviderConfigMeasure = { bytes: number; digest: string };
 
+/**
+ * Whether THIS attempt's charge is durably recorded. The token is the attempt's
+ * own (`usage-attempt:<id>`), so a lost admission-before-charge window reads as
+ * "not charged" instead of being inferred from the admission itself.
+ */
+async function attemptChargeRecorded(deps: ProcessDeps, attemptId: string): Promise<boolean> {
+  return hasUsageEventForExecutionToken(deps.env.DB as unknown as D1Like, `usage-attempt:${attemptId}`);
+}
+
 /** Measure the provider members the runner document will carry right now. */
 async function measureProviderConfig(
   modelOverrides: Record<string, string> | undefined,
@@ -7684,11 +7708,7 @@ export async function admitAttemptInput(
     return { kind: "refused", failure: configChangedPhaseFailure(ref, stored.headSha) };
   }
   if (stored.kind === "overflow") {
-    const overflow = {
-      bytes: stored.bytes,
-      limit: WORKFLOW_INPUT_MAX_BYTES,
-      sections: ["provider_config"],
-    };
+    const overflow = { bytes: stored.bytes, limit: stored.limit, sections: stored.sections };
     await recordInputRefusalAtomic(deps, ref, prepared.headSha, overflow);
     return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, overflow) };
   }
@@ -7757,7 +7777,7 @@ async function readStoredAdmission(
   | { kind: "artifact"; prepared: PreparedAttempt }
   | { kind: "none" }
   | { kind: "config-changed"; headSha: string }
-  | { kind: "overflow"; bytes: number }
+  | { kind: "overflow"; bytes: number; limit: number; sections: readonly string[] }
   | { kind: "fault"; detail: string }
 > {
   const db = deps.env.DB as unknown as D1Like;
@@ -7797,25 +7817,53 @@ async function readStoredAdmission(
     // The configuration the decision was charged with is part of the decision:
     // a replay that resolves a DIFFERENT one (or one that no longer fits) must
     // not take a paid step.
-    if (providerConfig !== null && configBindingState(admission, providerConfig) !== "ok") {
-      // The attempt was already charged: refuse the NEW paid step with the
-      // accurate post-charge classification, not the "nothing was charged" one.
-      return { kind: "config-changed", headSha: decoded.prepared.headSha };
+    if (providerConfig !== null) {
+      const binding = configBindingState(admission, providerConfig);
+      if (binding !== "ok") {
+        // NEITHER kind infers payment from the admission: only durable charge
+        // evidence makes the attempt "already charged".
+        if (!(await attemptChargeRecorded(deps, ref.attemptId))) {
+          if (binding === "overflow") {
+            return {
+              kind: "overflow",
+              bytes: admission.bytes + providerConfig.bytes,
+              limit: WORKFLOW_INPUT_MAX_BYTES,
+              sections: ["provider_config"],
+            };
+          }
+          // Changed but fitting and never charged: the approved bytes still fit,
+          // so the attempt may proceed — and the decision is REBOUND to the
+          // configuration this charge will actually use. A lost rebind means a
+          // charge appeared since the read: the post-charge rule applies.
+          const rebound = await rebindInputAdmission(db, {
+            attemptId: ref.attemptId,
+            admission: {
+              ...admission,
+              providerConfigBytes: providerConfig.bytes,
+              providerConfigDigest: providerConfig.digest,
+            },
+            nowMs: Date.now(),
+          });
+          return rebound
+            ? { kind: "artifact", prepared: decoded.prepared }
+            : { kind: "config-changed", headSha: decoded.prepared.headSha };
+        }
+        return { kind: "config-changed", headSha: decoded.prepared.headSha };
+      }
     }
     return { kind: "artifact", prepared: decoded.prepared };
   }
   // An artifact without a decision: record the decision for THESE bytes.
   const bound = await getWorkspaceAdoptionInputMaxBytes(db, ref.usageWorkspaceId);
   if (bytes > bound.maxBytes) {
-    return {
-      kind: "fault",
-      detail: "the stored adoption input exceeds the current bound — refusing the paid step",
-    };
+    // A lowered workspace limit is a deterministic refusal of these bytes, not a
+    // retryable fault: nothing runs and nothing is charged.
+    return { kind: "overflow", bytes, limit: bound.maxBytes, sections: ["artifact"] };
   }
   // This window can still precede a charge, so the ACTUAL configuration must fit
   // BEFORE the decision (and the charge that follows it) is taken.
   if (providerConfig !== null && !documentFitsTransport(bytes, providerConfig.bytes)) {
-    return { kind: "overflow", bytes: bytes + providerConfig.bytes };
+    return { kind: "overflow", bytes: bytes + providerConfig.bytes, limit: WORKFLOW_INPUT_MAX_BYTES, sections: ["provider_config"] };
   }
   await recordInputAdmissionOnce(
     deps,
