@@ -16,6 +16,13 @@ import type { D1Like } from "./types";
 /** Every object this store owns lives under this prefix. */
 const OBJECT_PREFIX = "review-input/";
 const DIGEST_RE = /^[0-9a-f]{64}$/;
+/**
+ * Objects this store may delete in ONE pass. The re-check below costs a head per
+ * object, so the deletion batch is kept far under the list page.
+ */
+const DELETE_CAP = 100;
+/** D1 caps a statement at 100 bound parameters; the re-check stays under it. */
+const MAX_BINDS = 90;
 
 /** The immutable key of one attempt's input bytes. */
 export function reviewInputKey(attemptId: string, digest: string): string {
@@ -59,12 +66,10 @@ export type ReviewInputRead =
 
 type HandoffInputRow = { pointer: string | null; legacy: string | null };
 
-const INPUT_ROW_SQL = `SELECT workflow_input_key AS pointer, workflow_input_json AS legacy
-                         FROM review_attempt_handoffs WHERE attempt_id = ?`;
+/** The existence predicate every lane uses: inline OR object bytes. */
+const HAS_INPUT_SQL = "(workflow_input_key IS NOT NULL OR workflow_input_json IS NOT NULL)";
+const FINAL_SQL = "(settled_ms IS NOT NULL OR settlement_dead_letter IS NOT NULL)";
 
-function readInputRow(db: D1Like, attemptId: string): Promise<HandoffInputRow | null> {
-  return db.prepare(INPUT_ROW_SQL).bind(attemptId).first<HandoffInputRow>();
-}
 
 async function digestOf(bytes: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", bytes as unknown as ArrayBuffer);
@@ -72,16 +77,42 @@ async function digestOf(bytes: Uint8Array): Promise<string> {
 }
 
 /**
- * Write the bytes at their content address ONCE. A taken address must already
- * hold exactly these bytes, otherwise a same-digest key is holding other input.
+ * Write the bytes at their content address ONCE, and report whether the address
+ * was already taken.
+ *
+ * A taken address must already hold exactly these bytes, otherwise a same-digest
+ * key is holding other input. It is then REWRITTEN unconditionally: its upload
+ * time is what the orphan sweep ages, so a writer about to reference an object
+ * left by an earlier crash must not inherit that crash's age.
  */
-async function putOnce(bucket: R2Bucket, key: string, bytes: Uint8Array, digest: string): Promise<void> {
+async function putOnce(
+  bucket: R2Bucket,
+  key: string,
+  bytes: Uint8Array,
+  digest: string,
+): Promise<{ reused: boolean }> {
   const written = await bucket.put(key, bytes, { onlyIf: { etagDoesNotMatch: "*" } });
-  if (written !== null) return;
+  if (written !== null) return { reused: false };
   const existing = await bucket.get(key);
   const held = existing === null ? null : await digestOf(new Uint8Array(await existing.arrayBuffer()));
   if (held !== digest) {
     throw new Error("the review input object at its content address does not hold the submitted bytes");
+  }
+  await bucket.put(key, bytes);
+  return { reused: true };
+}
+
+/**
+ * Prove the object is readable after a reused address was referenced, and put it
+ * back if a concurrent sweep deleted it between the reference and this read. The
+ * rewrite also refreshes the age, so the object then sits inside the retention
+ * window for every later pass.
+ */
+async function ensureReferenced(bucket: R2Bucket, key: string, bytes: Uint8Array): Promise<void> {
+  if ((await bucket.head(key)) !== null) return;
+  await bucket.put(key, bytes);
+  if ((await bucket.head(key)) === null) {
+    throw new Error("the review input object could not be kept readable at its content address");
   }
 }
 
@@ -98,7 +129,13 @@ export async function readWorkflowInput(
   db: D1Like,
   attemptId: string,
 ): Promise<ReviewInputRead> {
-  const row = await readInputRow(db, attemptId);
+  const row = await db
+    .prepare(
+      `SELECT workflow_input_key AS pointer, workflow_input_json AS legacy
+         FROM review_attempt_handoffs WHERE attempt_id = ?`,
+    )
+    .bind(attemptId)
+    .first<HandoffInputRow>();
   if (row === null) return { kind: "absent" };
   if (row.pointer === null) {
     return row.legacy === null ? { kind: "absent" } : { kind: "ok", json: row.legacy, verified: true };
@@ -133,7 +170,7 @@ export async function storeWorkflowInput(
   const bytes = new TextEncoder().encode(input.json);
   const digest = await digestOf(bytes);
   const key = reviewInputKey(input.attemptId, digest);
-  await putOnce(bucket, key, bytes, digest);
+  const { reused } = await putOnce(bucket, key, bytes, digest);
   const cas = await db
     .prepare(
       `UPDATE review_attempt_handoffs
@@ -143,7 +180,12 @@ export async function storeWorkflowInput(
     )
     .bind(key, input.dueMs, input.nowMs, input.attemptId, input.deliveryKey)
     .run();
-  if (cas.meta.changes === 1) return "stored";
+  if (cas.meta.changes === 1) {
+    // A reused address may be swept between its put and this reference; the
+    // reference is only real once the bytes are readable behind it.
+    if (reused) await ensureReferenced(bucket, key, bytes);
+    return "stored";
+  }
   const row = await db
     .prepare(
       `SELECT workflow_input_key AS pointer, workflow_input_json AS legacy FROM review_attempt_handoffs
@@ -159,30 +201,32 @@ export async function storeWorkflowInput(
 
 /**
  * Promote legacy inline bytes into the object store: put the object at its
- * content address, then take the pointer in ONE compare-and-swap on the exact
- * inline value it was computed from. Clearing the inline column there is what
- * reclaims the D1 rows, and the CAS proves nobody rewrote the bytes in between.
+ * content address, then take the pointer in ONE compare-and-swap that also
+ * proves the row is still non-final and still holds the exact inline value the
+ * pointer was computed from.
  *
- * A row lost to the CAS (another host promoted or settled it) is left alone.
+ * A row that became final while the object write was in flight LOSES the CAS, so
+ * promotion can never make a settled attempt reference input again. The object
+ * that write left behind is unreferenced, and therefore the orphan sweep's once
+ * it ages — the one bounded cost of losing that race.
  */
 export async function backfillReviewInputs(
   bucket: R2Bucket,
   db: D1Like,
   input: { limit: number },
 ): Promise<{ promoted: number; reclaimed: number; scanned: number }> {
-  // A settled attempt's input is nobody's any more: reclaim the inline bytes
+  // A final attempt's input is nobody's any more: reclaim the inline bytes
   // directly, without creating an object no lane could ever read.
   const reclaimed = await db
     .prepare(
       `UPDATE review_attempt_handoffs SET workflow_input_json = NULL
-        WHERE workflow_input_json IS NOT NULL AND workflow_input_key IS NULL
-          AND (settled_ms IS NOT NULL OR settlement_dead_letter IS NOT NULL)`,
+        WHERE workflow_input_json IS NOT NULL AND workflow_input_key IS NULL AND ${FINAL_SQL}`,
     )
     .run();
   const rows = await db
     .prepare(
       `SELECT attempt_id, workflow_input_json AS legacy FROM review_attempt_handoffs
-        WHERE workflow_input_json IS NOT NULL AND workflow_input_key IS NULL
+        WHERE workflow_input_json IS NOT NULL AND workflow_input_key IS NULL AND NOT ${FINAL_SQL}
         ORDER BY created_ms, delivery_key
         LIMIT ?`,
     )
@@ -198,7 +242,8 @@ export async function backfillReviewInputs(
       .prepare(
         `UPDATE review_attempt_handoffs
             SET workflow_input_key = ?, workflow_input_json = NULL
-          WHERE attempt_id = ? AND workflow_input_key IS NULL AND workflow_input_json = ?`,
+          WHERE attempt_id = ? AND workflow_input_key IS NULL AND workflow_input_json = ?
+            AND NOT ${FINAL_SQL}`,
       )
       .bind(key, row.attempt_id, row.legacy)
       .run();
@@ -208,12 +253,12 @@ export async function backfillReviewInputs(
 }
 
 /**
- * Delete a SETTLED attempt's input object and clear its pointer. A row whose
- * settlement is not final (`settled_ms` and the dead letter both null) keeps its
- * input: an open lane may still collect it.
+ * Delete a FINAL attempt's input and clear both columns. A row whose settlement
+ * is not final keeps its input: an open lane may still collect it.
  *
  * Settled means settled: the deletion does not wait for, or depend on, the
- * sandbox teardown that runs beside it.
+ * sandbox teardown that runs beside it. This is the fast path; the durable duty
+ * that retries a failed deletion is {@link releaseFinalInputs}.
  */
 export async function releaseReviewInput(bucket: R2Bucket, db: D1Like, attemptId: string): Promise<boolean> {
   const row = await db
@@ -223,12 +268,7 @@ export async function releaseReviewInput(bucket: R2Bucket, db: D1Like, attemptId
          FROM review_attempt_handoffs WHERE attempt_id = ?`,
     )
     .bind(attemptId)
-    .first<{
-      pointer: string | null;
-      legacy: string | null;
-      settled_ms: number | null;
-      settlement_dead_letter: string | null;
-    }>();
+    .first<HandoffInputRow & { settled_ms: number | null; settlement_dead_letter: string | null }>();
   if (row === null) return false;
   if (row.settled_ms === null && row.settlement_dead_letter === null) return false;
   if (row.pointer === null && row.legacy === null) return false;
@@ -237,7 +277,7 @@ export async function releaseReviewInput(bucket: R2Bucket, db: D1Like, attemptId
   await db
     .prepare(
       `UPDATE review_attempt_handoffs SET workflow_input_key = NULL, workflow_input_json = NULL
-        WHERE attempt_id = ?`,
+        WHERE attempt_id = ? AND ${FINAL_SQL}`,
     )
     .bind(attemptId)
     .run();
@@ -245,29 +285,146 @@ export async function releaseReviewInput(bucket: R2Bucket, db: D1Like, attemptId
 }
 
 /**
- * Delete objects no row points at, once they are older than the retention
- * window. That window is the platform's: an object still inside it may belong
- * to a writer that has not recorded its pointer yet, so age — never a single
- * pass's snapshot of the rows — decides. `limit` bounds ONE list page.
+ * The durable deletion duty: every FINAL row that still names input is released
+ * and retried on the next pass until the object is gone and both columns are
+ * cleared. A dead letter, a corrupt object and a failed R2 delete are all the
+ * same duty — the ROW's finality decides, never a lane's success elsewhere.
  *
- * Returns how many objects this pass deleted.
+ * The clear runs only after the delete returned, so a failed delete cannot be
+ * recorded as discharged.
+ */
+export async function releaseFinalInputs(
+  bucket: R2Bucket,
+  db: D1Like,
+  input: { limit: number },
+): Promise<{ released: number; pending: number; faults: number }> {
+  const rows = await db
+    .prepare(
+      `SELECT attempt_id, workflow_input_key AS pointer FROM review_attempt_handoffs
+        WHERE ${FINAL_SQL} AND ${HAS_INPUT_SQL}
+        ORDER BY attempt_id
+        LIMIT ?`,
+    )
+    .bind(input.limit)
+    .all<{ attempt_id: string; pointer: string | null }>();
+  let released = 0;
+  let faults = 0;
+  for (const row of rows.results) {
+    try {
+      if (row.pointer !== null) await bucket.delete(row.pointer);
+      const cleared = await db
+        .prepare(
+          `UPDATE review_attempt_handoffs SET workflow_input_key = NULL, workflow_input_json = NULL
+            WHERE attempt_id = ? AND ${FINAL_SQL}`,
+        )
+        .bind(row.attempt_id)
+        .run();
+      if (cleared.meta.changes === 1) released += 1;
+    } catch {
+      // The rows stays due: the next pass retries it, teardown notwithstanding.
+      faults += 1;
+    }
+  }
+  return { released, pending: rows.results.length - released, faults };
+}
+
+/** Where the last orphan pass stopped. A complete sweep resets to the start. */
+export async function readInputSweepCursor(db: D1Like): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT after_key FROM review_input_sweep WHERE id = 1`)
+    .first<{ after_key: string }>();
+  return row?.after_key === undefined || row.after_key === "" ? null : row.after_key;
+}
+
+export async function writeInputSweepCursor(db: D1Like, after: string | null): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO review_input_sweep (id, after_key) VALUES (1, ?)
+        ON CONFLICT(id) DO UPDATE SET after_key = excluded.after_key`,
+    )
+    .bind(after ?? "")
+    .run();
+}
+
+/**
+ * Delete objects no row points at, once they are older than the retention
+ * window, ONE list page per pass and starting where the last pass stopped — so a
+ * page full of retained objects can never hide the pages behind it.
+ *
+ * `after` is this pass's start; the answer's `next` is where the next pass
+ * resumes (`null` once the sweep reached the end, which restarts it).
+ *
+ * `beforeDelete` runs after the candidate set is chosen and before anything is
+ * deleted: it is the point at which a concurrent writer must already be visible,
+ * so the re-check below is what decides. Every candidate is re-read for a live
+ * pointer and re-headed for its age, so an object that was referenced or
+ * refreshed in the meantime is not deleted.
  */
 export async function reapReviewInputOrphans(
   bucket: R2Bucket,
   db: D1Like,
-  input: { uploadedBeforeMs: number; limit: number },
-): Promise<number> {
-  const listed = await bucket.list({ prefix: OBJECT_PREFIX, limit: input.limit });
+  input: {
+    uploadedBeforeMs: number;
+    limit: number;
+    after?: string | null;
+    beforeDelete?: () => void | Promise<void>;
+  },
+): Promise<{ deleted: number; scanned: number; next: string | null }> {
+  const listed = await bucket.list({
+    prefix: OBJECT_PREFIX,
+    limit: input.limit,
+    ...(input.after == null ? {} : { startAfter: input.after }),
+  });
+  const last = listed.objects.at(-1)?.key ?? null;
+  const next = listed.truncated ? last : null;
+  const scanned = listed.objects.length;
   const stale = listed.objects.filter((object) => object.uploaded.getTime() <= input.uploadedBeforeMs);
-  if (stale.length === 0) return 0;
-  // Every live pointer, in one read: the batch bound would cap a key list at
-  // D1's bind limit, and one small column is cheaper than paging it.
-  const rows = await db
-    .prepare(`SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE workflow_input_key IS NOT NULL`)
-    .all<{ pointer: string }>();
-  const referenced = new Set(rows.results.map((row) => row.pointer));
-  const orphans = stale.filter((object) => !referenced.has(object.key)).map((object) => object.key);
-  if (orphans.length === 0) return 0;
-  await bucket.delete(orphans);
-  return orphans.length;
+  if (stale.length === 0) return { deleted: 0, scanned, next };
+
+  const referenced = await livePointers(db);
+  const candidates = stale
+    .filter((object) => !referenced.has(object.key))
+    .slice(0, DELETE_CAP)
+    .map((object) => object.key);
+  if (candidates.length === 0) return { deleted: 0, scanned, next };
+
+  await input.beforeDelete?.();
+
+  // The re-check: a pointer that appeared, or an object that was refreshed
+  // after its put, is no longer an orphan.
+  const nowReferenced = await livePointers(db, candidates);
+  const deletable: string[] = [];
+  for (const key of candidates) {
+    if (nowReferenced.has(key)) continue;
+    const head = await bucket.head(key);
+    if (head === null || head.uploaded.getTime() > input.uploadedBeforeMs) continue;
+    deletable.push(key);
+  }
+  if (deletable.length === 0) return { deleted: 0, scanned, next };
+  await bucket.delete(deletable);
+  return { deleted: deletable.length, scanned, next };
+}
+
+/** Every live pointer, or the subset naming `keys` when given. */
+async function livePointers(db: D1Like, keys?: readonly string[]): Promise<Set<string>> {
+  if (keys === undefined) {
+    // One read: a key list would hit D1's bind cap, and this column is tiny.
+    const rows = await db
+      .prepare(`SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE workflow_input_key IS NOT NULL`)
+      .all<{ pointer: string }>();
+    return new Set(rows.results.map((row) => row.pointer));
+  }
+  const referenced = new Set<string>();
+  for (let index = 0; index < keys.length; index += MAX_BINDS) {
+    const chunk = keys.slice(index, index + MAX_BINDS);
+    const rows = await db
+      .prepare(
+        `SELECT workflow_input_key AS pointer FROM review_attempt_handoffs
+          WHERE workflow_input_key IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .bind(...chunk)
+      .all<{ pointer: string }>();
+    for (const row of rows.results) referenced.add(row.pointer);
+  }
+  return referenced;
 }

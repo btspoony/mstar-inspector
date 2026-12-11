@@ -22,7 +22,14 @@ import {
 import { readAttemptEventClock } from "./sandbox-observer";
 import type { ConsumerLogFields, DiagnosticQueue, WorkflowInputSnapshot } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
-import { backfillReviewInputs, readWorkflowInput, reapReviewInputOrphans } from "../store/review-input-store";
+import {
+  backfillReviewInputs,
+  readInputSweepCursor,
+  readWorkflowInput,
+  reapReviewInputOrphans,
+  releaseFinalInputs,
+  writeInputSweepCursor,
+} from "../store/review-input-store";
 
 import {
   beginAttemptSettlementStatement,
@@ -1245,22 +1252,31 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
 }
 
 /**
- * Keep the input byte store honest, in two bounded steps.
+ * Keep the input byte store honest, in three bounded steps.
  *
- * 1. BACKFILL: a row written before the object store existed still holds its
+ * 1. RELEASE: every FINAL row (settled, or dead-lettered) that still names input
+ *    is released here until it succeeds. This is the durable duty, not a lane's
+ *    side effect: a failed R2 delete, a corrupt body the cleanup lane refused to
+ *    decode, and a dead letter are all retried on the next pass.
+ * 2. BACKFILL: a row written before the object store existed still holds its
  *    exact bytes inline. Promoting it (object put, then a pointer CAS that
  *    clears the inline value) is the cutover that lets a later release drop the
  *    column; until then, reads fall back to those bytes. A row whose settlement
- *    is already final has its inline bytes reclaimed instead — nobody may read
- *    them again, and an object nothing can read is worse than none.
- * 2. REAP: an object no row points at is an orphan — a writer that died before
- *    recording its pointer, or a conflict's losing bytes — and is deleted only
- *    once it is past the platform's retention window, which is what keeps a
- *    live writer's object from being collected between its put and its CAS.
+ *    is already final has its inline bytes reclaimed instead.
+ * 3. REAP: an object no row points at is an orphan — a writer that died before
+ *    recording its pointer, a conflict's losing bytes, or a promotion that lost
+ *    its CAS to a settlement — and is deleted once it is past the platform's
+ *    retention window. One list page per pass, resuming where the last pass
+ *    stopped, so a page full of retained objects cannot hide the pages behind it.
  */
 async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): Promise<void> {
   const bucket = env.pipeline?.REVIEW_INPUT_BUCKET;
   if (bucket === undefined) return;
+  try {
+    await releaseFinalInputs(bucket, env.DB, { limit: ROUTE_RECOVERY_LIMIT });
+  } catch {
+    // The rows stay due; the next pass retries them.
+  }
   try {
     await backfillReviewInputs(bucket, env.DB, { limit: REVIEW_INPUT_REAP_LIMIT });
   } catch {
@@ -1268,12 +1284,14 @@ async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): P
   }
   try {
     const { values } = await getReconcileSettings(env.DB as never);
-    await reapReviewInputOrphans(bucket, env.DB, {
+    const pass = await reapReviewInputOrphans(bucket, env.DB, {
       uploadedBeforeMs: nowMs - values.artifactsOrphanRetentionMs,
       limit: REVIEW_INPUT_REAP_LIMIT,
+      after: await readInputSweepCursor(env.DB),
     });
+    await writeInputSweepCursor(env.DB, pass.next);
   } catch {
-    // A fault leaves the objects for the next pass; no other lane moves.
+    // A fault leaves the object and the cursor for the next pass.
   }
 }
 

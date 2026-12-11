@@ -5880,6 +5880,37 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(row.adoption_next_attempt_ms! > Date.now()).toBe(true);
     });
 
+    test("a deployed legacy row is adopted from its inline bytes when promotion is unavailable", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // The pre-object-store shape: bytes inline, no pointer. A deployed row
+      // looks exactly like this until the backfill promotes it.
+      const json = storedInput(db);
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ?, workflow_input_key = NULL WHERE attempt_id = ?")
+        .run(json, ATTEMPT_ID);
+      // Promotion is unavailable this pass (an R2 write fault).
+      h.reviewInputBucket.failPut = true;
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      try {
+        await reconcileReviewRoute(env as never, Date.now());
+      } finally {
+        h.reviewInputBucket.failPut = false;
+      }
+
+      // The legacy row KEEPS its adoption owner: the paid result was collected
+      // and published from the inline bytes, never settled as input-less.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(paidRuns()).toBe(1);
+    });
+
     test("the generic incomplete lane never selects a snapshot-backed persisted attempt", async () => {
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);

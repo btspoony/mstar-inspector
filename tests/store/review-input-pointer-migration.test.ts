@@ -49,6 +49,20 @@ describe("0163 review input object pointer", () => {
     expect(inline(db)).toEqual({ json: '{"version":1,"prepared":{}}', pointer: null });
   });
 
+  test("the durable release index and the sweep cursor are created with the pointer", () => {
+    const db = createTestD1();
+    applyMigration(db.raw, PREREQUISITES);
+
+    applyMigration(db.raw, [MIGRATION]);
+
+    const indexes = db.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_review_attempt_handoffs_input_release'")
+      .all() as Array<{ name: string }>;
+    expect(indexes).toHaveLength(1);
+    // A completed sweep resets the cursor to the empty string; one row only.
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM review_input_sweep").get()).toEqual({ n: 0 });
+  });
+
   test("an empty table migrates to a null pointer with no inline bytes", () => {
     const db = createTestD1();
     applyMigration(db.raw, PREREQUISITES);

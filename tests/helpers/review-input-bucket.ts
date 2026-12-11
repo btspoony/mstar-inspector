@@ -13,6 +13,12 @@ export type FakeReviewInputBucket = {
   /** Write/replace an object directly, as a previous writer (or a corrupt one) left it. */
   seed(key: string, text: string, uploaded?: Date): void;
   keys(): string[];
+  /** Fail every delete, as an R2 fault the retrying lane must survive. */
+  failDelete: boolean;
+  /** Fail every put, as an R2 fault that makes promotion unavailable. */
+  failPut: boolean;
+  /** Run inside a put, before the object lands: the seam an interleaving test needs. */
+  onPut?: (key: string, bytes: Uint8Array) => void;
 };
 
 function objectOf(key: string, bytes: Uint8Array, uploaded: Date): R2Object {
@@ -47,15 +53,23 @@ function bytesOf(value: unknown): Uint8Array {
 
 export function createFakeReviewInputBucket(): FakeReviewInputBucket {
   const objects: FakeReviewInputBucket["objects"] = new Map();
-
-  function seed(key: string, text: string, uploaded = new Date()): void {
-    objects.set(key, { bytes: new TextEncoder().encode(text), uploaded });
-  }
+  const state: FakeReviewInputBucket = {
+    bucket: undefined as unknown as R2Bucket,
+    objects,
+    seed: (key, text, uploaded = new Date()) => {
+      objects.set(key, { bytes: new TextEncoder().encode(text), uploaded });
+    },
+    keys: () => [...objects.keys()].sort(),
+    failDelete: false,
+    failPut: false,
+  };
 
   const bucket = {
     async put(key: string, value: unknown, options?: { onlyIf?: { etagDoesNotMatch?: string } }) {
+      if (state.failPut) throw new Error("R2 put failed");
       if (options?.onlyIf?.etagDoesNotMatch === "*" && objects.has(key)) return null;
       const bytes = bytesOf(value);
+      state.onPut?.(key, bytes);
       const uploaded = new Date();
       objects.set(key, { bytes, uploaded });
       return objectOf(key, bytes, uploaded);
@@ -69,28 +83,27 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
       return held === undefined ? null : objectOf(key, held.bytes, held.uploaded);
     },
     async delete(keys: string | string[]) {
+      if (state.failDelete) throw new Error("R2 delete failed");
       for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key);
     },
-    async list(options?: { prefix?: string; limit?: number }) {
+    async list(options?: { prefix?: string; limit?: number; startAfter?: string }) {
       const prefix = options?.prefix ?? "";
       const limit = options?.limit ?? 1_000;
       const matched = [...objects.entries()]
-        .filter(([key]) => key.startsWith(prefix))
+        .filter(([key]) => key.startsWith(prefix) && (options?.startAfter === undefined || key > options.startAfter))
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      const page = matched.slice(0, limit);
+      const truncated = matched.length > page.length;
       return {
-        objects: matched.slice(0, limit).map(([key, held]) => objectOf(key, held.bytes, held.uploaded)),
+        objects: page.map(([key, held]) => objectOf(key, held.bytes, held.uploaded)),
         delimitedPrefixes: [],
-        truncated: false as const,
+        ...(truncated ? { truncated: true as const, cursor: page.at(-1)![0] } : { truncated: false as const }),
       };
     },
   } as unknown as R2Bucket;
 
-  return {
-    bucket,
-    objects,
-    seed,
-    keys: () => [...objects.keys()].sort(),
-  };
+  state.bucket = bucket;
+  return state;
 }
 
 /** The exact input text the attempt's row points at, or null when it names none. */

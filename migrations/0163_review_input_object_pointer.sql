@@ -7,10 +7,22 @@
 -- keeps only that key beside the admission decision (head, size, digest,
 -- configuration). The pointer alone proves nothing — only the row does.
 --
--- COEXISTENCE, not replacement: this column ships after the parent release, so
--- deployed databases can hold real rows written by 0155's inline column. Those
--- rows keep their exact bytes and are read from there until the backfill lane
--- below promotes them (store sequence: object put, then the pointer CAS that
+-- COEXISTENCE, not replacement: deployed databases can hold real rows written by
+-- 0155's inline column, so existence means EITHER column (every lane's predicate
+-- states both). Those rows keep their exact bytes and are read from there until
+-- the reconciler's backfill promotes them (object put, then a pointer CAS that
 -- clears the inline value). A later release may drop the inline column, guarded
 -- by a migration that refuses while any non-null legacy value remains.
 ALTER TABLE review_attempt_handoffs ADD COLUMN workflow_input_key TEXT;
+
+-- The durable release duty scans final rows that still name input; the partial
+-- index keeps that scan off the settled backlog that has already been released.
+CREATE INDEX idx_review_attempt_handoffs_input_release
+  ON review_attempt_handoffs (attempt_id)
+  WHERE workflow_input_key IS NOT NULL;
+
+-- Where the orphan sweep resumes. A complete sweep resets it to the start.
+CREATE TABLE review_input_sweep (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  after_key TEXT NOT NULL
+);

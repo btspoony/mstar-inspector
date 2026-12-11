@@ -22,8 +22,10 @@ Merging to `main` triggers the **Deploy** workflow
   (emergency channel, not subject to the path filter). Deploys are serialized
   (`concurrency` group, no cancel-in-progress).
 - **Sequence** — `test` job (typecheck + `build:spa` + unit tests, mirrors `ci.yml`) →
-  `deploy` job: account verification → secrets injection (`wrangler secret
-  bulk`, required + optional alert) → D1 migrations (`--remote`) →
+  `deploy` job: account verification → D1 migrations (`--remote`) → orphan-App
+  and encryption-key gates → **review-input bucket provisioning** (§ R2
+  review-input bucket) → secrets injection (`wrangler secret
+  bulk`, required + optional alert) →
   `bun run build:spa` → `wrangler deploy` → post-deploy smoke (healthz / cron / digest) → digest
   recorded in the run summary + `deploy-evidence` artifacts (§ Image pins and
   digest record).
@@ -33,6 +35,28 @@ Merging to `main` triggers the **Deploy** workflow
   (see § Rollback); a deploy that succeeded but failed to record its digest
   baseline is also red — the digest is recoverable from the run's
   `deploy-evidence` artifact (see § Image pins and digest record).
+
+### R2 review-input bucket (prerequisite)
+
+The Worker binds a private R2 bucket (`REVIEW_INPUT_BUCKET`) that holds the full
+prepared review input; D1 keeps only the content-addressed object key beside the
+admission decision. Both deploy workflows provision it **before the first
+version-publishing step** (`wrangler secret bulk` publishes a version just as
+`wrangler deploy` does), because a Worker published against a missing binding
+fails at runtime rather than at deploy time.
+
+- Staging (top-level `wrangler.jsonc`): `mstar-inspector-review-input`.
+- Production (`env.production`): `mstar-inspector-production-review-input`.
+- The step runs `bunx wrangler r2 bucket create <name>` and accepts exactly the
+  already-exists answer, so a re-run is a no-op; every other failure aborts the
+  deploy. `r2 bucket create` is not documented as idempotent on the pinned CLI,
+  which is why the tolerance is explicit rather than assumed.
+- The bucket stays **private**: no custom domain, no `r2.dev` endpoint, no
+  public access. Objects are reachable only through the Worker's own binding,
+  and an object alone proves neither admission nor payment.
+- Manual equivalent for a hand-run deploy:
+  `bunx wrangler r2 bucket create mstar-inspector-review-input` (staging) and
+  `bunx wrangler r2 bucket create mstar-inspector-production-review-input`.
 
 ## Production environment
 

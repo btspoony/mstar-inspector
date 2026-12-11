@@ -5,10 +5,13 @@ import { createFakeReviewInputBucket, type FakeReviewInputBucket } from "../../t
 import {
   backfillReviewInputs,
   parseReviewInputPointer,
+  readInputSweepCursor,
+  releaseFinalInputs,
   readWorkflowInput,
   reapReviewInputOrphans,
   releaseReviewInput,
   storeWorkflowInput,
+  writeInputSweepCursor,
 } from "./review-input-store";
 
 const ATTEMPT = "attempt-1";
@@ -322,7 +325,7 @@ describe("review input orphan retention", () => {
     bucket.seed("review-input/attempt-loser/deadbeef", "{}", new Date(now - 2 * DAY));
     bucket.seed("review-input/attempt-loser/young", "{}", new Date(now - 1_000));
 
-    expect(await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: now - DAY, limit: 100 })).toBe(1);
+    expect((await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: now - DAY, limit: 100 })).deleted).toBe(1);
 
     expect(bucket.keys()).toEqual([referenced, "review-input/attempt-loser/young"]);
   });
@@ -332,7 +335,201 @@ describe("review input orphan retention", () => {
     const bucket = createFakeReviewInputBucket();
     bucket.seed("review-input/attempt-1/fresh", "{}", new Date(now - 1_000));
 
-    expect(await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: now - DAY, limit: 100 })).toBe(0);
+    expect((await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: now - DAY, limit: 100 })).deleted).toBe(0);
     expect(bucket.keys()).toHaveLength(1);
+  });
+});
+
+describe("final-row input deletion is a durable duty", () => {
+  test("a failed R2 delete keeps the obligation and the next pass discharges it", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    await store(db, bucket, '{"v":1}');
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 99 WHERE attempt_id = ?").run(ATTEMPT);
+    const pointer = rowOf(db).pointer;
+
+    // The teardown path may already have "succeeded" — this duty does not care.
+    bucket.failDelete = true;
+    expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({ released: 0, pending: 1, faults: 1 });
+    expect(rowOf(db).pointer).toBe(pointer);
+    expect(bucket.keys()).toHaveLength(1);
+
+    bucket.failDelete = false;
+    expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({ released: 1, pending: 0, faults: 0 });
+    expect(rowOf(db).pointer).toBeNull();
+    expect(bucket.keys()).toEqual([]);
+  });
+
+  test("a corrupt final input is released without decoding it", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    await store(db, bucket, '{"v":1}');
+    const pointer = rowOf(db).pointer!;
+    bucket.seed(pointer, "{not json");
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 99 WHERE attempt_id = ?").run(ATTEMPT);
+
+    expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({ released: 1, pending: 0, faults: 0 });
+    expect(bucket.keys()).toEqual([]);
+    expect(rowOf(db).pointer).toBeNull();
+  });
+
+  test("a dead-lettered row is released like a settled one", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    await store(db, bucket, '{"v":1}');
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settlement_dead_letter = 'claim-stamp-unowned' WHERE attempt_id = ?")
+      .run(ATTEMPT);
+
+    expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({ released: 1, pending: 0, faults: 0 });
+    expect(bucket.keys()).toEqual([]);
+  });
+
+  test("an open row is never a release candidate", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    await store(db, bucket, '{"v":1}');
+
+    expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({ released: 0, pending: 0, faults: 0 });
+    expect(bucket.keys()).toHaveLength(1);
+  });
+
+  test("a legacy inline-only final row is reclaimed without touching the bucket", async () => {
+    const db = createMigratedTestD1();
+    seedLegacyRow(db, '{"version":1}');
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 99 WHERE attempt_id = ?").run(ATTEMPT);
+    const bucket = createFakeReviewInputBucket();
+
+    expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({ released: 1, pending: 0, faults: 0 });
+    expect(rowOf(db).legacy).toBeNull();
+  });
+});
+
+describe("orphan reaping against concurrent writers", () => {
+  const now = 10 * 86_400_000;
+
+  test("an object referenced between selection and deletion is not deleted", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    const json = '{"v":1}';
+    // A previous crash left the object at its content address; nobody points at
+    // it any more and it is older than the retention window.
+    await storeWorkflowInput(bucket.bucket, db, { attemptId: ATTEMPT, deliveryKey: DELIVERY, json, dueMs: 1, nowMs: 1 });
+    const stored = rowOf(db).pointer!;
+    db.raw.prepare("UPDATE review_attempt_handoffs SET workflow_input_key = NULL WHERE attempt_id = ?").run(ATTEMPT);
+    bucket.objects.get(stored)!.uploaded = new Date(now - 2 * 86_400_000);
+
+    // Between selection and deletion the writer re-takes the address and commits
+    // its pointer: the re-check must see both.
+    const pass = await reapReviewInputOrphans(bucket.bucket, db, {
+      uploadedBeforeMs: now - 86_400_000,
+      limit: 100,
+      beforeDelete: async () => {
+        await storeWorkflowInput(bucket.bucket, db, { attemptId: ATTEMPT, deliveryKey: DELIVERY, json, dueMs: 1, nowMs: 1 });
+      },
+    });
+
+    expect(pass.deleted).toBe(0);
+    expect(rowOf(db).pointer).toBe(stored);
+    expect(bucket.objects.has(stored)).toBe(true);
+  });
+
+  test("a reused object is rewritten young, so a stale age cannot reach it", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    const json = '{"v":1}';
+    await storeWorkflowInput(bucket.bucket, db, { attemptId: ATTEMPT, deliveryKey: DELIVERY, json, dueMs: 1, nowMs: 1 });
+    const key = rowOf(db).pointer!;
+    bucket.objects.get(key)!.uploaded = new Date(0);
+
+    // A replay reuses the same address: the rewrite refreshes its age.
+    expect(await store(db, bucket, json)).toBe("unchanged");
+    expect(bucket.objects.get(key)!.uploaded.getTime()).toBeGreaterThan(Date.now() - 60_000);
+  });
+});
+
+describe("orphan reaping advances across pages", () => {
+  const now = 10 * 86_400_000;
+  const DAY = 86_400_000;
+
+  test("a later page is reached through the persisted cursor", async () => {
+    const db = createMigratedTestD1();
+    const bucket = createFakeReviewInputBucket();
+    // Two retained objects fill the first page; the orphan sorts behind them.
+    bucket.seed(`review-input/aaa/${"1".repeat(64)}`, "{}", new Date(now - 2 * DAY));
+    bucket.seed(`review-input/aab/${"2".repeat(64)}`, "{}", new Date(now - 2 * DAY));
+    bucket.seed(`review-input/zzz/${"3".repeat(64)}`, "{}", new Date(now - 2 * DAY));
+    const first = `review-input/aaa/${"1".repeat(64)}`;
+    const second = `review-input/aab/${"2".repeat(64)}`;
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, workflow_input_key)
+         VALUES ('delivery:a', 'aaa', '{}', 'owed', 1, 1, ?), ('delivery:b', 'aab', '{}', 'owed', 1, 1, ?)`,
+      )
+      .run(first, second);
+
+    const pageOne = await reapReviewInputOrphans(bucket.bucket, db, {
+      uploadedBeforeMs: now - DAY,
+      limit: 2,
+      after: await readInputSweepCursor(db),
+    });
+    expect(pageOne.scanned).toBe(2);
+    expect(pageOne.deleted).toBe(0);
+    expect(pageOne.next).toBe(second);
+    await writeInputSweepCursor(db, pageOne.next);
+
+    const pageTwo = await reapReviewInputOrphans(bucket.bucket, db, {
+      uploadedBeforeMs: now - DAY,
+      limit: 2,
+      after: await readInputSweepCursor(db),
+    });
+    expect(pageTwo.deleted).toBe(1);
+    expect(pageTwo.next).toBeNull();
+    await writeInputSweepCursor(db, pageTwo.next);
+
+    expect(bucket.keys()).toEqual([first, second]);
+    expect(await readInputSweepCursor(db)).toBeNull();
+  });
+});
+
+describe("promotion loses to settlement", () => {
+  test("a row that becomes final mid-promotion keeps no object reference and the object is reapable", async () => {
+    const db = createMigratedTestD1();
+    seedLegacyRow(db, '{"version":1,"prepared":{}}');
+    const bucket = createFakeReviewInputBucket();
+    bucket.onPut = () => {
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 99 WHERE attempt_id = ?").run(ATTEMPT);
+    };
+
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10 })).toEqual({
+      promoted: 0,
+      reclaimed: 0,
+      scanned: 1,
+    });
+    expect(rowOf(db).pointer).toBeNull();
+    expect(bucket.keys()).toHaveLength(1);
+
+    // The next pass reclaims the final row's inline bytes, and the object the
+    // lost CAS left behind is unreferenced, so the sweep owns it.
+    bucket.onPut = undefined;
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10 })).toEqual({
+      promoted: 0,
+      reclaimed: 1,
+      scanned: 0,
+    });
+    expect(rowOf(db).legacy).toBeNull();
+    const orphan = bucket.keys()[0]!;
+    bucket.objects.get(orphan)!.uploaded = new Date(0);
+    expect(
+      (await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: Date.now(), limit: 100 })).deleted,
+    ).toBe(1);
+    expect(bucket.keys()).toEqual([]);
   });
 });
