@@ -1005,10 +1005,14 @@ An unreadable launch fence (store fault or a decode refusal, after one bounded r
 
 ### Scheduled adoption of a persisted result
 
-Before the paid step, the prepare step stores the immutable adoption input (`workflow_input_json`) and
-arms `adoption_next_attempt_ms`. The snapshot is measured ONCE against the workspace's effective
-adoption-input bound (absent or unreadable answers the platform ceiling; see
-[review budget](../architecture/review-budget.md)), clamped to that ceiling. An input above the bound is
+Before the paid step, the prepare step stores the immutable FULL adoption input
+(`workflow_input_json`) and arms `adoption_next_attempt_ms`; the step result itself carries only a
+reference (attempt, head, bytes, digest), so the Workflow step-result limit never bounds the review
+input. The snapshot is measured ONCE against the workspace's effective adoption-input bound (absent or
+unreadable answers the artifact-transport ceiling; see
+[review budget](../architecture/review-budget.md)), clamped to that ceiling. The `review` step resolves
+the reference from D1 before any paid launch — an absent, corrupt or mismatched artifact throws with no
+paid work — and scheduled collect reads the same full artifact, never a projection. An input above the bound is
 a DETERMINISTIC refusal: one classified `workflow_review_classified` fact names the measured bytes, the
 limit and the heaviest retained field names, and the prepare step returns its terminal
 `review.input.oversized` record instead of throwing, so the platform never retries the attempt and
@@ -1027,8 +1031,10 @@ decision is bound to the bytes it approved: the snapshot is stored as the attemp
 before the charge and the decision records its digest, head, measured bytes and effective limit, so a
 rebuilt snapshot that differs in size or content never inherits the admission — the stored artifact is
 what the paid step runs on, and that artifact preserves the FULL prepared input (report context, target
-bodies, recheck targets and evidence); the compact projection is applied only where collect/publish
-consume it. The classified
+bodies, recheck targets and evidence) whenever it fits the bound; a large recheck whose full form
+exceeds it is admitted on its compact projection instead, so a legitimate large input is never refused
+and no oversized artifact is stored. The compact projection collect/publish consume is derived at that
+boundary. The classified
 `workflow_review_classified` event is the operator diagnostic and is atomically once per attempt and
 class (a partial UNIQUE index plus `ON CONFLICT DO NOTHING`), so a lost reply or an overlapping retry
 cannot double it; it bypasses the ordinary event budget because the budget may already be spent when a

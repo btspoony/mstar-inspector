@@ -10,7 +10,6 @@ import {
   cleanupAttempt,
   createDiagnosticQueue,
   decodeWorkflowInput,
-  recoveryPrepared,
   enqueueDiagnostic,
   payloadIdentityFields,
   settleAttemptFailureResult,
@@ -885,7 +884,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         // The stored artifact is the FULL paid input; the collect/publish boundary
         // works from its compact projection, exactly as before the artifact kept
         // the full snapshot.
-        const conclusion = await adoptStoredResult(deps, ref, collectInputOf(snapshot), {
+        const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
           adoptionToken: { owner: "adoption", untilMs: claimToken },
           finalizeOnly: true,
         });
@@ -976,7 +975,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         });
         continue;
       }
-      const conclusion = await adoptStoredResult(deps, ref, collectInputOf(snapshot), {
+      const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
         adoptionToken: { owner: "adoption", untilMs: claimToken },
       });
       // Effects are only what a DURABLE receipt proves: an `ok`/unknown without
@@ -1145,16 +1144,6 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
       // The due instant remains durable; a later pass retries teardown.
     }
   }
-}
-
-/**
- * The ONE collect/publish input for a stored artifact: its COMPACT projection.
- * The artifact keeps the full paid input (the Workflow's paid replay uses it);
- * collect/publish work from this projection, as they always have. Both scheduled
- * adoption branches call this helper, so the boundary cannot drift.
- */
-export function collectInputOf(snapshot: { prepared: WorkflowInputSnapshot["prepared"] }): WorkflowInputSnapshot["prepared"] {
-  return recoveryPrepared(snapshot.prepared);
 }
 
 export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now()): Promise<void> {

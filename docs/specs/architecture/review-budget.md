@@ -682,19 +682,26 @@ step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_inpu
 `adoption_next_attempt_ms`, both BEFORE the paid step. Input ADMISSION is decided inside the prepare phase BEFORE any billing: the
 exact snapshot is inspected against the workspace's `adoption_input_max_bytes`, read ONCE there and
 clamped to the platform ceiling (`WORKFLOW_INPUT_MAX_BYTES`); an absent, retired or unreadable choice
-answers the SAME ceiling rather than inventing a stricter bound. A snapshot above that bound is a
-DETERMINISTIC refusal — the phase returns a terminal `review.input.oversized` record without charging,
-so the reservation the preflight made is surrendered and no paid call starts. Its carrier and its one
-classified diagnostic (measured bytes, limit and the heaviest retained field NAMES — attribution hints,
-never a partition and never a value) commit in ONE D1 batch, and a replay CONSUMES the first recorded
-refusal instead of re-reading the mutable bound. An admission is bound to the ARTIFACT it approved: the
-serialized snapshot is stored as the attempt's workflow input BEFORE the charge and the decision records
-its digest, head, bytes and effective limit. Any replay decodes the STORED artifact and runs the paid
-step on exactly those bytes, so a rebuilt snapshot that differs — larger or smaller — never inherits the
-admission or replaces the admitted input. The artifact keeps the FULL paid input (report context, target
-bodies, recheck targets and evidence); the COMPACT projection collect/publish work from stays at that
-boundary, never in the stored bytes. An admitted snapshot keeps the existing charge path
-unchanged. A snapshot that cannot be serialized,
+answers the SAME ceiling rather than inventing a stricter bound. The ceiling is derived from the
+ARTIFACT transport, not from the Workflow step result: the runner-input document is base64-encoded onto
+the sandbox exec stdin, so `WORKFLOW_INPUT_MAX_BYTES = floor((MAX_EXEC_STDIN_BYTES -
+ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3` (1,523,712 bytes), the reserve being two provider credential
+blobs at the existing per-provider bounds. A snapshot above that bound is a DETERMINISTIC refusal — the
+phase returns a terminal `review.input.oversized` record without charging, so the reservation the
+preflight made is surrendered and no paid call starts. Its carrier and its one classified diagnostic
+(measured bytes, limit and the heaviest retained field NAMES — attribution hints, never a partition and
+never a value) commit in ONE D1 batch, and a replay CONSUMES the first recorded refusal instead of
+re-reading the mutable bound.
+
+An admission is bound to the ARTIFACT it approved: the FULL serialized snapshot (report context, target
+bodies, recheck targets and evidence) is stored as the attempt's workflow input BEFORE the charge and
+the decision records its digest, head, bytes and effective limit. The Workflow's `prepare` step hands
+over only a REFERENCE (attempt, head, bytes, digest) — the `STEP_RESULT_MAX_BYTES` bound applies to
+that step result, never to the input — and the `review` step resolves the reference from D1 before any
+paid launch; an absent, corrupt or mismatched artifact throws (no paid work, no second artifact), and a
+rebuilt snapshot that differs never replaces the admitted input. Scheduled collect resolves the same
+artifact by the attempt's stored row, with no projection: the full input is what both the paid step and
+recovery work from. An admitted snapshot keeps the existing charge path unchanged. A snapshot that cannot be serialized,
 does not round-trip, cannot be stored or would redefine an existing input also REFUSES the paid step;
 only the size refusal is terminal-by-classification — the others remain ordinary retryable failures.
 

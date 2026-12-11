@@ -20,6 +20,8 @@ import {
   readDurablePaid,
   settleAttemptFailureResult,
   inputRefusalPhaseFailure,
+  loadAdmittedArtifact,
+  type ArtifactRef,
   decodeWorkflowInput,
   phaseFailureRecord,
   failureCodeOf,
@@ -68,6 +70,7 @@ import {
 } from "../review-budget";
 import {
   acquireAdoptionFence,
+  readInputAdmission,
   readInputRefusal,
   beginAttemptSettlement,
   deliveryKeyOf,
@@ -84,6 +87,16 @@ import type { PipelineEnv } from "../pipeline/review-attempt-execution";
 
 /** The Worker env a Workflow instance sees (the platform binding intersection). */
 export type ReviewWorkflowEnv = Env & PipelineEnv;
+
+/**
+ * What the `prepare` step hands over: a REFERENCE to the artifact D1 holds, never
+ * the input itself. The step-result bound stays far above it, so a legitimate
+ * large review input no longer competes with the platform's step-result limit.
+ */
+export type WorkflowPrepareStep =
+  | Extract<PrepareStep, { kind: "settled" }>
+  | Extract<PrepareStep, { kind: "failed" }>
+  | { kind: "prepared"; artifact: ArtifactRef };
 
 /** How the workflow re-admits a head that displaced the frozen identity. */
 export type SuccessorQueue = (payload: ReviewJobPayload) => Promise<void>;
@@ -506,9 +519,9 @@ function rebuiltError(record: RecordedThrown["error"]): Error {
 async function boundPrepareResult(
   deps: ProcessDeps,
   ref: AttemptRef,
-  outcome: PrepareStep,
+  outcome: WorkflowPrepareStep,
   batches: AttemptEventInput[][],
-): Promise<PhaseStepResult<PrepareStep> | PrepareStep> {
+): Promise<PhaseStepResult<WorkflowPrepareStep> | WorkflowPrepareStep> {
   const bounded = boundPhaseStepResult(
     batches,
     (diagnostics) => ({ status: "ok" as const, outcome, diagnostics, recorded: null }),
@@ -1167,12 +1180,12 @@ export async function runReviewAttemptWorkflow(
       return;
     }
     await ensureHandoffRow(deps, ref);
-    const step1 = await tracedStep<PhaseStepResult<PrepareStep> | PrepareStep>(
+    const step1 = await tracedStep<PhaseStepResult<WorkflowPrepareStep> | WorkflowPrepareStep>(
       deps,
       ref,
       step,
       "prepare",
-      async (): Promise<PhaseStepResult<PrepareStep> | PrepareStep> => {
+      async (): Promise<PhaseStepResult<WorkflowPrepareStep> | WorkflowPrepareStep> => {
         try {
           // A committed refusal is the attempt's first durable decision: consume
           // it BEFORE resolving config, preflighting Credits or checking out a
@@ -1180,11 +1193,11 @@ export async function runReviewAttemptWorkflow(
           // config has since broken.
           const committed = await readInputRefusal(deps.env.DB, ref.attemptId);
           if (committed !== null) {
-            const outcome: PrepareStep = {
+            const refused: WorkflowPrepareStep = {
               kind: "failed",
               failure: inputRefusalPhaseFailure(ref, committed.headSha, committed),
             };
-            return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
+            return boundPrepareResult(deps, ref, refused, drainSandboxDiagnostics(ref.attemptId));
           }
           try {
             await ensureRunnerConfig(ref.payload, deps);
@@ -1203,15 +1216,33 @@ export async function runReviewAttemptWorkflow(
               new ConfigUnresolvedError(err instanceof Error ? err.message : String(err)),
             );
             if (failure !== null) {
-              const outcome: PrepareStep = { kind: "failed", failure };
-              return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
+              const configFailed: WorkflowPrepareStep = { kind: "failed", failure };
+              return boundPrepareResult(deps, ref, configFailed, drainSandboxDiagnostics(ref.attemptId));
             }
             throw err;
           }
           const outcome = await prepareAttempt(deps, ref);
-          // The adoption input is durable BEFORE any paid work: a later host can
-          // collect the result even if this instance dies after the paid step.
-          if (outcome.kind === "prepared") await persistAdoptionInput(deps, ref);
+          if (outcome.kind === "prepared") {
+            // The adoption input is durable BEFORE any paid work: a later host can
+            // collect the result even if this instance dies after the paid step.
+            await persistAdoptionInput(deps, ref);
+            const admission = await readInputAdmission(deps.env.DB, ref.attemptId);
+            if (admission === null) {
+              throw new Error("the admitted input has no decision on the attempt — refusing the paid step");
+            }
+            // The step result is the REFERENCE, never the input: the artifact
+            // stays in D1 and every step that needs it loads it by this identity.
+            const compact: WorkflowPrepareStep = {
+              kind: "prepared",
+              artifact: {
+                attemptId: ref.attemptId,
+                headSha: admission.headSha,
+                bytes: admission.bytes,
+                digest: admission.digest,
+              },
+            };
+            return boundPrepareResult(deps, ref, compact, drainSandboxDiagnostics(ref.attemptId));
+          }
           // The recorded step result is the durable handoff: a replay reuses it.
           return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
         } catch (err) {
@@ -1232,7 +1263,7 @@ export async function runReviewAttemptWorkflow(
             throw err;
           }
           // A classified terminal prepare failure may hand off a replayable record.
-          const bounded = boundPhaseStepResult<PrepareStep, PhaseStepResult<PrepareStep>>(
+          const bounded = boundPhaseStepResult<WorkflowPrepareStep, PhaseStepResult<WorkflowPrepareStep>>(
             batches,
             (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
             { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
@@ -1245,15 +1276,17 @@ export async function runReviewAttemptWorkflow(
         }
       },
     );
-    const step1IsResult = isPhaseStepResult<PrepareStep>(step1);
+    const step1IsResult = isPhaseStepResult<WorkflowPrepareStep>(step1);
     if (step1IsResult) retainDiagnostics(step1.diagnostics);
     if (step1IsResult && step1.status === "thrown") {
       throw new RecordedFailureError(step1.recorded);
     }
-    const prepareOutcome: PrepareStep = step1IsResult ? step1.outcome : step1;
+    const prepareOutcome: WorkflowPrepareStep = step1IsResult ? step1.outcome : step1;
     if (prepareOutcome.kind === "settled") return;
     if (prepareOutcome.kind === "failed") throw new PhaseFailed(prepareOutcome.failure);
-    prepared = prepareOutcome.prepared;
+    // Load the FULL input from D1 by the reference: an absent, corrupt or
+    // mismatched artifact throws here, before any paid launch.
+    prepared = await loadAdmittedArtifact(deps, ref, prepareOutcome.artifact);
     const handoff = prepared;
     cleanup.headSha = handoff.headSha;
     inPhase = "review";

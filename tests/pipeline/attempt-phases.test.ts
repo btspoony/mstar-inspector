@@ -25,7 +25,7 @@ import { createConsumerHarness, failureRows, makePayload } from "../helpers/cons
 import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
-import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
+import { STEP_RESULT_MAX_BYTES, WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import {
@@ -45,7 +45,6 @@ import {
   freezeAttemptIdentity,
   readReviewLaunch,
 } from "../../src/pipeline/review-attempt";
-import { collectInputOf } from "../../src/pipeline/route-reconcile";
 import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, claimPublication, claimPublicationLease, readLineBatchState, recordLineDispatchIntent, recordPublicationProof, readPublication } from "../../src/store/finding-lifecycle";
 import {
   claimAdoption,
@@ -98,6 +97,7 @@ const {
   settleAttemptFailureResult,
   decodeWorkflowInput,
   admitAttemptInput,
+  WORKFLOW_INPUT_VERSION,
   inspectWorkflowInput,
   failureCodeOf,
   WorkflowInputOverflowError,
@@ -2705,17 +2705,8 @@ describe("the SEC-01 publish gate", () => {
     // is what a Workflow's paid replay receives.
     expect(decoded.prepared.recheckInput).toEqual(prepared.recheckInput);
     expect(decoded.prepared.recheckInput?.evidence.length).toBeGreaterThan(0);
-    // The scheduled adopt/finalize boundary — the PRODUCTION caller's helper —
-    // consumes the compact projection.
-    const compact = collectInputOf(decoded);
-    expect(compact.recheckInput).toMatchObject({
-      schema: prepared.recheckInput!.schema,
-      headSha: prepared.recheckInput!.headSha,
-      targets: [],
-      evidence: [],
-    });
-
-    await collectAttempt(deps, decoded.ref, compact);
+    // Collect receives the SAME full input the paid path did: no projection.
+    await collectAttempt(deps, decoded.ref, decoded.prepared);
 
     // The recovered round still emits its attribution and records the shipped
     // seat detail the refusal/duty paths read.
@@ -3955,8 +3946,26 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     if (!("failure" in failed)) throw new Error(`collect did not fail: ${failed.kind}`);
     expect(failed.failure.class).toBe("budget");
 
+    // The prepare step's recorded result is the artifact REFERENCE, not the input:
+    // build it from the admission the prepare phase recorded.
+    const admissionLeaf = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputAdmission' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    if (admissionLeaf.leaf === null) throw new Error("prepare did not record its admission");
+    const admission = JSON.parse(admissionLeaf.leaf) as { headSha: string; bytes: number; digest: string };
     const store = new Map<string, unknown>([
-      ["prepare", prepared],
+      [
+        "prepare",
+        {
+          kind: "prepared",
+          artifact: {
+            attemptId: ATTEMPT_ID,
+            headSha: admission.headSha,
+            bytes: admission.bytes,
+            digest: admission.digest,
+          },
+        },
+      ],
       ["review", reviewed],
       ["collect", failed],
     ]);
@@ -11101,12 +11110,15 @@ describe("the adoption-input inspection and its typed refusal", () => {
 
   test("the exact byte boundary is accepted and one byte over is refused with the measurement", async () => {
     const { ref, prepared } = await preparedAttempt();
-    const at = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
+    // Measure the full input: the hard boundary is the refusal, and no
+    // projection is ever applied to fit the bound.
+    const plain = prepared;
+    const at = inspectWorkflowInput(ref, plain, WORKFLOW_INPUT_MAX_BYTES);
     if (at.kind !== "ok") throw new Error(`the fixture snapshot does not fit the ceiling: ${at.kind}`);
     const bytes = new TextEncoder().encode(at.json).byteLength;
     expect(bytes).toBe(at.bytes);
-    expect(inspectWorkflowInput(ref, prepared, bytes)).toEqual({ ...at, limit: bytes });
-    expect(inspectWorkflowInput(ref, prepared, bytes - 1)).toMatchObject({ kind: "overflow", bytes, limit: bytes - 1 });
+    expect(inspectWorkflowInput(ref, plain, bytes)).toEqual({ ...at, limit: bytes });
+    expect(inspectWorkflowInput(ref, plain, bytes - 1)).toMatchObject({ kind: "overflow", bytes, limit: bytes - 1 });
   });
 
   test("the bound is measured in UTF-8 bytes, never in code units", async () => {
@@ -11347,6 +11359,68 @@ describe("the adoption-input inspection and its typed refusal", () => {
       .get(ATTEMPT_ID) as { json: string | null };
     expect(stored.json).toContain("The PR body the report needs");
     expect(stored.json).toContain("the original finding body");
+  });
+
+  test("a large recheck input is admitted WHOLE under the artifact ceiling", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const body = "a".repeat(520 * 1024);
+    const target = (rowId: string, title: string, text: string, filePath: string) => ({
+      rowId,
+      findingId: `finding-${rowId}`,
+      original: {
+        title,
+        body: text,
+        filePath,
+        lineStart: 1,
+        lineEnd: 1,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: null,
+      associationIds: [],
+    });
+    const full = {
+      ...prepared,
+      targets: [
+        target("row-big", "Oversized neighbour", body, "src/b01.ts"),
+        target("row-affordable", "Affordable row", "b".repeat(515_000), "src/other.ts"),
+      ],
+    } as unknown as PreparedAttempt;
+    const fullBytes = new TextEncoder().encode(
+      JSON.stringify({ version: WORKFLOW_INPUT_VERSION, ref, prepared: full }),
+    ).byteLength;
+    // The exact CI fixture size, above the OLD step-result-derived ceiling and
+    // under the artifact transport ceiling.
+    expect(fullBytes).toBeGreaterThan(STEP_RESULT_MAX_BYTES);
+    expect(fullBytes).toBeLessThan(WORKFLOW_INPUT_MAX_BYTES);
+
+    const admitted = await admitAttemptInput(deps, ref, full);
+    expect(admitted.kind).toBe("admitted");
+    if (admitted.kind !== "admitted") throw new Error("the large recheck was refused");
+    expect(admitted.prepared.targets[0]?.original.body).toBe(body);
+
+    // The durable artifact is the whole input: no truncation, no projection.
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(fullBytes);
+    expect(stored.json).toContain(body);
   });
 
   test("a LARGER rebuild never replaces the admitted artifact", async () => {
