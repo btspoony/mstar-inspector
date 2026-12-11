@@ -34,11 +34,18 @@ import {
 } from "./redact";
 import { type D1ArtifactStore } from "../store/artifact-store";
 import {
+  describeStoredReviewInput,
   readWorkflowInput,
   releaseReviewInput,
   storeWorkflowInput,
   type ReviewInputRead,
 } from "../store/review-input-store";
+import { planReviewInputManifest } from "../store/review-input-manifest";
+import {
+  redactReviewInputUrls,
+  reviewInputUrlExpirySeconds,
+  reviewInputUrlSigner,
+} from "../store/review-input-url";
 import {
   type FailureStage,
   type FailureStore,
@@ -100,7 +107,9 @@ import {
   successorIntentOf,
   type SettlementEffect,
   type KnownStop,
+  type KnownRunnerSummary,
 } from "../store/review-route-store";
+import type { ReviewInputUrlSigner } from "../store/review-input-url";
 import {
   applyPublishedLifecycle,
   captureLineComments,
@@ -296,7 +305,6 @@ import {
   EXEC_TIMEOUT_GIT_MS,
   INLINE_RESOLVE_BUDGET_MS,
   POST_RUNNER_READ_BUDGET_MS,
-  getWorkspaceAdoptionInputMaxBytes,
   runnerTimeoutMs,
   WORKFLOW_INPUT_MAX_BYTES,
   documentFitsTransport,
@@ -313,6 +321,13 @@ export type PipelineEnv = {
    * pointer; the object alone proves neither admission nor payment.
    */
   REVIEW_INPUT_BUCKET: R2Bucket;
+  /** R2 S3 endpoint account id — a deployment-shape var, not a secret. */
+  REVIEW_INPUT_ACCOUNT_ID?: string;
+  /** The bucket's own name (the binding does not expose it) — deployment shape. */
+  REVIEW_INPUT_BUCKET_NAME?: string;
+  /** Object Read Only for the one bucket: presigned GETs, never the API token. */
+  R2_PRESIGN_ACCESS_KEY_ID?: string;
+  R2_PRESIGN_SECRET_ACCESS_KEY?: string;
   DASHBOARD_ENCRYPTION_KEY?: string;
   /**
    * The deployment shape the delivery runs in. Absent reads as self-hosted, the
@@ -2249,6 +2264,8 @@ export type ProcessDeps = {
   credentials: Map<string, string>;
   /** This invocation's diagnostic write queue; never shared across invocations. */
   eventQueue?: DiagnosticQueue;
+  /** Test seam for the private URL signer; production resolves it from env. */
+  reviewInputUrls?: ReviewInputUrlSigner;
 };
 
 /**
@@ -2837,6 +2854,73 @@ export type PreparedAttempt = {
   catalogBudgetExcluded: string[];
   budgetExcluded: string[];
 };
+
+/**
+ * The small control fields the review callback, cleanup and settlement read. It
+ * is persisted on the admission so a new admission never loads the full R2
+ * artifact merely to learn its deadline or seat count.
+ */
+export type ReviewExecutionSummary = {
+  headSha: string;
+  runnerDeadlineMs: number;
+  runnerRequestedMs: number;
+  runnerEffectiveMs: number;
+  runnerLimitedBy: LimitedBy;
+  budget: PreparedAttempt["budget"];
+  observedChangedLines: number | null;
+  reconFacts: string[];
+  recheckPresent: boolean;
+  prContextPresent: boolean;
+  seats?: number;
+  recheckAssignmentMaxBytes?: number;
+  /** The manifest object's own identity when the stored input is chunked. */
+  manifestBytes?: number;
+  manifestDigest?: string;
+};
+
+export function reviewExecutionSummaryOf(prepared: PreparedAttempt): ReviewExecutionSummary {
+  return {
+    headSha: prepared.headSha,
+    runnerDeadlineMs: prepared.runnerDeadlineMs,
+    runnerRequestedMs: prepared.runnerRequestedMs,
+    runnerEffectiveMs: prepared.runnerEffectiveMs,
+    runnerLimitedBy: prepared.runnerLimitedBy,
+    budget: prepared.budget,
+    observedChangedLines: prepared.observedChangedLines,
+    reconFacts: prepared.reconFacts,
+    recheckPresent: prepared.recheckInput !== undefined,
+    prContextPresent: prepared.prContext !== undefined,
+    ...(prepared.seatSelection === undefined ? {} : { seats: prepared.seatSelection.seats }),
+    ...(prepared.recheckAssignmentMaxBytes === undefined
+      ? {}
+      : { recheckAssignmentMaxBytes: prepared.recheckAssignmentMaxBytes }),
+  };
+}
+
+/** The stored admission's summary, or null for a legacy/full-load admission. */
+export function runnerSummaryOf(admission: { runnerSummary?: KnownRunnerSummary }): ReviewExecutionSummary | null {
+  const summary = admission.runnerSummary;
+  if (summary === undefined) return null;
+  return {
+    headSha: summary.headSha,
+    runnerDeadlineMs: summary.runnerDeadlineMs,
+    runnerRequestedMs: summary.runnerRequestedMs,
+    runnerEffectiveMs: summary.runnerEffectiveMs,
+    runnerLimitedBy: summary.runnerLimitedBy as LimitedBy,
+    budget: summary.budget,
+    observedChangedLines: summary.observedChangedLines,
+    reconFacts: summary.reconFacts,
+    recheckPresent: summary.recheckPresent,
+    prContextPresent: summary.prContextPresent,
+    ...(summary.seats === undefined ? {} : { seats: summary.seats }),
+    ...(summary.recheckAssignmentMaxBytes === undefined
+      ? {}
+      : { recheckAssignmentMaxBytes: summary.recheckAssignmentMaxBytes }),
+    ...(summary.manifestBytes === undefined || summary.manifestDigest === undefined
+      ? {}
+      : { manifestBytes: summary.manifestBytes, manifestDigest: summary.manifestDigest }),
+  };
+}
 
 export type PrepareStep = { kind: "prepared"; prepared: PreparedAttempt } | SettledAttempt | PhaseFailureStep;
 
@@ -5288,9 +5372,19 @@ export async function readDurablePaid(deps: Pick<ProcessDeps, "env">, attemptId:
 export async function reviewAttempt(
   deps: ProcessDeps,
   ref: AttemptRef,
-  prepared: PreparedAttempt,
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
+  artifact?: ArtifactRef,
 ): Promise<ReviewOutcome> {
   const { payload, attemptId, level } = ref;
+  const preparedOnly = "recheckPresent" in summaryOrPrepared ? null : summaryOrPrepared;
+  const summary: ReviewExecutionSummary =
+    preparedOnly === null ? (summaryOrPrepared as ReviewExecutionSummary) : reviewExecutionSummaryOf(preparedOnly);
+  const admission = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  const artifactRef: ArtifactRef =
+    artifact ??
+    (admission === null
+      ? { attemptId, headSha: summary.headSha, bytes: 0, digest: "" }
+      : { attemptId, headSha: admission.headSha, bytes: admission.bytes, digest: admission.digest });
   // A callback replayed after this attempt's paid result became durable owns
   // nothing here: the credentials the model saw are sealed on the row, and a
   // set derived from today's config would be a DIFFERENT one. Return the row's
@@ -5349,35 +5443,39 @@ export async function reviewAttempt(
   const token =
     deps.credentials.get(attemptId) ??
     (await mintSandboxReadToken({ payload, commenter: requireCommenter(deps, payload) }));
-  const fields = attemptFields(payload, level, attemptId, prepared.headSha, prepared.budget);
+  const fields = attemptFields(payload, level, attemptId, summary.headSha, summary.budget);
   try {
     await runReviewAttempt({
       deps,
-      deadlineMs: prepared.runnerDeadlineMs,
       sandbox,
-      headSha: prepared.headSha,
       token,
       level,
       appCfg: runner.appCfg,
       fields,
-      reconFacts: prepared.reconFacts,
       modelOverrides: runner.modelOverrides,
       customProviders: runner.customProviders,
       ...(launchDecision === undefined
         ? {}
         : { decision: { providerConfigDigest: launchDecision } }),
-      recheckInput: prepared.recheckInput,
-      recheckAssignmentMaxBytes: prepared.recheckAssignmentMaxBytes,
-      prContext: prepared.prContext,
+      summary,
+      artifact: artifactRef,
+      ...(preparedOnly === null
+        ? {}
+        : {
+            legacy: {
+              recheckInput: preparedOnly.recheckInput,
+              recheckAssignmentMaxBytes: preparedOnly.recheckAssignmentMaxBytes,
+              prContext: preparedOnly.prContext,
+              seats: preparedOnly.seatSelection?.seats,
+            },
+          }),
       runnerAnchor: {
         kind: "allocated",
-        requestedBudgetMs: prepared.runnerRequestedMs,
-        effectiveBudgetMs: prepared.runnerEffectiveMs,
-        execDeadlineMs: prepared.runnerDeadlineMs,
-        limitedBy: prepared.runnerLimitedBy,
+        requestedBudgetMs: summary.runnerRequestedMs,
+        effectiveBudgetMs: summary.runnerEffectiveMs,
+        execDeadlineMs: summary.runnerDeadlineMs,
+        limitedBy: summary.runnerLimitedBy,
       },
-      observedChangedLines: prepared.observedChangedLines,
-      seats: prepared.seatSelection?.seats,
       progress,
       attemptId,
       targetId: payload.targetId,
@@ -5388,13 +5486,13 @@ export async function reviewAttempt(
       {
         phase: "review",
         stage: progress.failureStage,
-        headSha: prepared.headSha,
+        headSha: summary.headSha,
         runnerReturned: progress.runnerReturned,
         ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
         tier: ref.level,
-        budgetMs: prepared.runnerEffectiveMs,
-        limitedBy: prepared.runnerLimitedBy,
-        changedLines: prepared.observedChangedLines,
+        budgetMs: summary.runnerEffectiveMs,
+        limitedBy: summary.runnerLimitedBy,
+        changedLines: summary.observedChangedLines,
         sendAttemptPublicationId: null,
       },
       err,
@@ -5403,7 +5501,7 @@ export async function reviewAttempt(
       throw new PhaseTransientError(
         {
           stage: progress.failureStage,
-          headSha: prepared.headSha,
+          headSha: summary.headSha,
           runnerReturned: progress.runnerReturned,
           sendAttemptPublicationId: null,
           rateLimited: classifyGithubRateLimit(err),
@@ -8073,8 +8171,7 @@ export async function admitAttemptInput(
     return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, overflow) };
   }
 
-  const bound = await getWorkspaceAdoptionInputMaxBytes(db, ref.usageWorkspaceId);
-  const inspection = inspectWorkflowInput(ref, prepared, bound.maxBytes);
+  const inspection = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
   if (inspection.kind === "unserializable") {
     throw new Error("the adoption input did not serialize — refusing the paid step");
   }
@@ -8113,6 +8210,14 @@ export async function admitAttemptInput(
     nowMs: Date.now(),
     retentionMs: reconcile.artifactsOrphanRetentionMs,
     deadlineMs: ref.deadlineMs,
+    identity: {
+      appId: ref.payload.botRef.appId,
+      owner: ref.payload.owner,
+      repo: ref.payload.repo,
+      prNumber: ref.payload.pr_number,
+      headSha: prepared.headSha,
+      attemptId: ref.attemptId,
+    },
   });
   if (written === "missing") {
     // Only an attempt that owns NO handoff can reach this (a bare pipeline call;
@@ -8132,7 +8237,7 @@ export async function admitAttemptInput(
     if (adopted.kind !== "artifact") throw new Error("the stored adoption input could not be adopted");
     return { kind: "admitted", prepared: adopted.prepared };
   }
-  await recordInputAdmissionOnce(deps, ref, prepared.headSha, inspection, inspection.json, providerConfig);
+  await recordInputAdmissionOnce(deps, ref, prepared, inspection, inspection.json, providerConfig);
   return { kind: "admitted", prepared };
 }
 
@@ -8299,11 +8404,10 @@ async function readStoredAdmission(
     return { kind: "artifact", prepared: decoded.prepared };
   }
   // An artifact without a decision: record the decision for THESE bytes.
-  const bound = await getWorkspaceAdoptionInputMaxBytes(db, ref.usageWorkspaceId);
-  if (bytes > bound.maxBytes) {
-    // A lowered workspace limit is a deterministic refusal of these bytes, not a
+  if (bytes > WORKFLOW_INPUT_MAX_BYTES) {
+    // Bytes above the platform ceiling are a deterministic refusal, not a
     // retryable fault: nothing runs and nothing is charged.
-    return { kind: "overflow", bytes, limit: bound.maxBytes, sections: ["artifact"] };
+    return { kind: "overflow", bytes, limit: WORKFLOW_INPUT_MAX_BYTES, sections: ["artifact"] };
   }
   // This window can still precede a charge, so the ACTUAL configuration must fit
   // BEFORE the decision (and the charge that follows it) is taken.
@@ -8313,8 +8417,8 @@ async function readStoredAdmission(
   await recordInputAdmissionOnce(
     deps,
     ref,
-    decoded.prepared.headSha,
-    { bytes, limit: bound.maxBytes },
+    decoded.prepared,
+    { bytes, limit: WORKFLOW_INPUT_MAX_BYTES },
     json,
     providerConfig,
   );
@@ -8362,20 +8466,30 @@ function configChangedPhaseFailure(ref: AttemptRef, headSha: string): PhaseFailu
 async function recordInputAdmissionOnce(
   deps: ProcessDeps,
   ref: AttemptRef,
-  headSha: string,
+  prepared: PreparedAttempt,
   measurements: { bytes: number; limit: number },
   json: string,
   providerConfig: ProviderConfigMeasure | null,
 ): Promise<void> {
   const db = deps.env.DB as unknown as D1Like;
+  const manifest = await planReviewInputManifest({
+    attemptId: ref.attemptId,
+    headSha: prepared.headSha,
+    bytes: new TextEncoder().encode(json),
+  });
   const recorded = await recordInputAdmission(db, {
     attemptId: ref.attemptId,
     admission: {
       code: "review.input.admitted",
-      headSha,
+      headSha: prepared.headSha,
       bytes: measurements.bytes,
       limit: measurements.limit,
       digest: await sha256Hex(json),
+      runnerSummary: {
+        ...reviewExecutionSummaryOf(prepared),
+        manifestBytes: new TextEncoder().encode(manifest.json).byteLength,
+        manifestDigest: await sha256Hex(manifest.json),
+      },
       ...(providerConfig === null
         ? {}
         : { providerConfigBytes: providerConfig.bytes, providerConfigDigest: providerConfig.digest }),
@@ -8504,7 +8618,10 @@ export async function adoptStoredResult(
     // A TYPED collect/publish failure is a classification, not a transient
     // fault: the existing settlement owns it (row, Check, claim stamp). Only an
     // untyped fault keeps the result adoptable for a later pass.
-    return await settleAttemptFailureResult(deps, ref, adopted.failure, prepared, { adoptPersisted: false });
+    return await settleAttemptFailureResult(deps, ref, adopted.failure, reviewExecutionSummaryOf(prepared), {
+      adoptPersisted: false,
+      prepared,
+    });
   }
   return {
     outcome: { kind: "unknown" },
@@ -8546,7 +8663,15 @@ export async function settleAttemptFailure(
   prepared: PreparedAttempt | null,
   options: { adoptPersisted?: boolean } = {},
 ): Promise<ProcessOutcome> {
-  return (await settleAttemptFailureResult(deps, ref, failure, prepared, options)).outcome;
+  return (
+    await settleAttemptFailureResult(
+      deps,
+      ref,
+      failure,
+      prepared === null ? null : reviewExecutionSummaryOf(prepared),
+      { ...options, prepared },
+    )
+  ).outcome;
 }
 
 /**
@@ -8558,8 +8683,10 @@ export async function settleAttemptFailureResult(
   deps: ProcessDeps,
   ref: AttemptRef,
   failure: PhaseFailure,
-  prepared: PreparedAttempt | null,
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt | null,
   options: {
+    /** A legacy caller that already holds the full snapshot. */
+    prepared?: PreparedAttempt | null;
     adoptPersisted?: boolean;
     /**
      * The scheduled expiry path: the failure row + mark go through ONE guarded
@@ -8569,6 +8696,15 @@ export async function settleAttemptFailureResult(
     expiry?: { expectedNextAttemptMs: number };
   } = {},
 ): Promise<SettlementConclusion> {
+  const summary =
+    summaryOrPrepared === null
+      ? null
+      : "recheckPresent" in summaryOrPrepared
+        ? summaryOrPrepared
+        : reviewExecutionSummaryOf(summaryOrPrepared);
+  const heldPrepared =
+    options.prepared ??
+    (summaryOrPrepared === null || "recheckPresent" in summaryOrPrepared ? null : summaryOrPrepared);
   // The launch row is read BEFORE any failure classification: a `persisted` row
   // means the paid result is durable, so the failure settles into collecting
   // that result instead of into a failure row and a failed Check.
@@ -8625,7 +8761,7 @@ export async function settleAttemptFailureResult(
   let retryable = false;
   if (
     options.adoptPersisted !== false &&
-    prepared !== null &&
+    (summary !== null || heldPrepared !== null) &&
     // Only the paid step's own failure is adopted: `collect`/`publish` have
     // already concluded (or are re-throwing) their own outcome, and an
     // `unknown` failure is the workflow's "unobserved" verdict, not a paid result.
@@ -8633,6 +8769,46 @@ export async function settleAttemptFailureResult(
     failure.phase === "review" &&
     launchJudgement.kind === "persisted"
   ) {
+    // Adoption genuinely needs the full snapshot, so it loads it here rather
+    // than making the tradeoff hold the bytes for a failure path.
+    let prepared = heldPrepared;
+    if (prepared === null) {
+      try {
+        const admission = await readInputAdmission(deps.env.DB as unknown as D1Like, ref.attemptId);
+        prepared =
+          admission === null
+            ? null
+            : await loadAdmittedArtifact(deps, ref, {
+                attemptId: ref.attemptId,
+                headSha: admission.headSha,
+                bytes: admission.bytes,
+                digest: admission.digest,
+              });
+      } catch {
+        // The persisted result exists but cannot be read: keep the attempt owed
+        // rather than settling a result nobody observed.
+        return {
+          outcome: { kind: "unknown" },
+          adopted: false,
+          fence,
+          persistedAtMs: fence.persistedAtMs,
+          errorClass: null,
+          discharge: { discharged: true },
+          adoptionRetryable: true,
+        };
+      }
+    }
+    if (prepared === null) {
+      return {
+        outcome: { kind: "unknown" },
+        adopted: false,
+        fence,
+        persistedAtMs: fence.persistedAtMs,
+        errorClass: null,
+        discharge: { discharged: true },
+        adoptionRetryable: true,
+      };
+    }
     const adopted = await adoptPersistedResult(deps, ref, prepared);
     retryable = adopted.retryable;
     if (adopted.outcome !== null) {
@@ -8660,7 +8836,7 @@ export async function settleAttemptFailureResult(
       };
     }
   }
-  const settled = await settleAttemptFailureCore(deps, ref, failure, prepared, launch, launchJudgement, options.expiry);
+  const settled = await settleAttemptFailureCore(deps, ref, failure, null, launch, launchJudgement, options.expiry);
   return {
     outcome: settled.outcome,
     adopted: false,

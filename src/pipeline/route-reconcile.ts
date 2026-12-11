@@ -15,6 +15,7 @@ import {
   payloadIdentityFields,
   settleAttemptFailureResult,
   type AttemptRef,
+  reviewExecutionSummaryOf,
   type CleanupRef,
   type PipelineEnv,
   type ProcessDeps,
@@ -25,6 +26,8 @@ import { settlementFailureRowStatement, type ReviewFailureInput } from "../store
 import {
   backfillReviewInputs,
   readInputSweepCursor,
+  releaseStaleChunkClaims,
+  releaseStaleChunkDeletions,
   releaseStaleInputClaims,
   readWorkflowInput,
   reapReviewInputOrphans,
@@ -1120,8 +1123,9 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
           code: "review.publish.deadline_spent" as const,
           sendAttemptPublicationId: null,
         };
-        const expired = await settleAttemptFailureResult(deps, ref, failure, snapshot.prepared, {
+        const expired = await settleAttemptFailureResult(deps, ref, failure, reviewExecutionSummaryOf(snapshot.prepared), {
           adoptPersisted: false,
+          prepared: snapshot.prepared,
           expiry: { expectedNextAttemptMs: claimToken },
         });
         // The insert receipt proves only the failure row. Cleanup belongs to the
@@ -1382,15 +1386,34 @@ async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): P
   } catch {
     // A fault leaves the claims (and their objects) fenced for the next pass.
   }
+  // Chunk publication claims cover only the publication window; once it is
+  // past, the manifest reference rows are the authority. Deletion locks left by
+  // a failed R2 delete retire here so a later pass can retry.
   try {
-    const pass = await reapReviewInputOrphans(bucket, env.DB, {
-      uploadedBeforeMs: nowMs - retentionMs,
-      limit: REVIEW_INPUT_REAP_LIMIT,
-      after: await readInputSweepCursor(env.DB, "orphan"),
+    await releaseStaleChunkClaims(env.DB, {
+      createdBeforeMs: nowMs - retentionMs,
+      limit: ROUTE_RECOVERY_LIMIT,
     });
-    await writeInputSweepCursor(env.DB, "orphan", pass.next);
   } catch {
-    // A fault leaves the object and the cursor for the next pass.
+    // A fault leaves the claims for the next pass.
+  }
+  try {
+    await releaseStaleChunkDeletions(env.DB, { createdBeforeMs: nowMs - retentionMs });
+  } catch {
+    // A stuck lock keeps its chunk fenced until a later pass retires it.
+  }
+  for (const lane of ["orphan", "orphan-manifests", "orphan-chunks"] as const) {
+    try {
+      const pass = await reapReviewInputOrphans(bucket, env.DB, {
+        lane,
+        uploadedBeforeMs: nowMs - retentionMs,
+        limit: REVIEW_INPUT_REAP_LIMIT,
+        after: await readInputSweepCursor(env.DB, lane),
+      });
+      await writeInputSweepCursor(env.DB, lane, pass.next);
+    } catch {
+      // A fault leaves the object and the cursor for the next pass.
+    }
   }
 }
 

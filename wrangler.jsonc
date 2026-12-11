@@ -233,7 +233,13 @@
   // on an unset var. There is no default in code: `deploymentModeOf` throws on
   // unset/empty/invalid.
   "vars": {
-    "DEPLOYMENT_MODE": "self-hosted"
+    "DEPLOYMENT_MODE": "self-hosted",
+    // The R2 S3 endpoint account id and the bucket's own name (the binding does
+    // not expose it). Both are deployment shape, not secrets; the deploy
+    // workflows re-supply the account id as `--var`. An empty account id fails
+    // CLOSED when a presigned URL would be signed.
+    "REVIEW_INPUT_ACCOUNT_ID": "",
+    "REVIEW_INPUT_BUCKET_NAME": "mstar-inspector-review-input"
   },
   // Production: one release-gated Worker served at inspector.mstar.page, built
   // only by the non-prerelease release workflow; the top-level Worker above
@@ -431,7 +437,9 @@
       // deploy workflows pass `--var DEPLOYMENT_MODE:saas`; this block is the
       // manual-deploy value for the SaaS production instance.
       "vars": {
-        "DEPLOYMENT_MODE": "saas"
+        "DEPLOYMENT_MODE": "saas",
+        "REVIEW_INPUT_ACCOUNT_ID": "",
+        "REVIEW_INPUT_BUCKET_NAME": "mstar-inspector-production-review-input"
       }
     }
   }

@@ -5,8 +5,10 @@ import "../helpers/cloudflare-workers-mock";
 
 import { createConsumerHarness, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
 import { deleteStoredInput, storedInputText } from "../helpers/review-input-bucket";
+import { readWorkflowInput } from "../../src/store/review-input-store";
 import {
   createSeededTestD1,
+  oversizedDiffReadStdout,
   registerGitOpsCommands,
   seedOpenTarget,
   seedPriorPublication,
@@ -443,13 +445,11 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
   });
 });
 
-describe("the adoption input's effective bound is a workspace choice", () => {
+describe("the adoption input is bounded by the platform ceiling", () => {
   test("an oversized input refuses the prepare ONCE: no review step, no paid command, one classified fact", async () => {
     const h = createConsumerHarness();
     const { deps, db } = await makeWorkflowDeps(h);
-    // The workspace's own choice, below the platform ceiling, proves the bound
-    // is resolved from the workspace AT PREPARE TIME rather than hard-coded.
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    h.sandbox.diffReadStdout = oversizedDiffReadStdout();
     const payload = makePayload();
     registerGitOpsCommands(h.sandbox, payload);
     h.sandbox.resolvedSha = SHA;
@@ -480,7 +480,7 @@ describe("the adoption input's effective bound is a workspace choice", () => {
     expect(classified).toHaveLength(1);
     const data = JSON.parse(classified[0]!.data_json) as Record<string, unknown>;
     expect(data.class).toBe("adoption_input_overflow");
-    expect(data.max_bytes).toBe(1);
+    expect(data.max_bytes).toBe(WORKFLOW_INPUT_MAX_BYTES);
     expect(Number.isInteger(data.required_bytes)).toBe(true);
     expect(data.required_bytes as number).toBeGreaterThan(1);
     expect(Array.isArray(data.overflow_sections)).toBe(true);
@@ -567,7 +567,7 @@ describe("a fresh Workflow instance replays the refusal and keeps its Check auth
   test("the resumed settlement re-adopts the frozen Check and delivers input-refused", async () => {
     const h = createConsumerHarness();
     const { deps, db } = await makeWorkflowDeps(h);
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    h.sandbox.diffReadStdout = oversizedDiffReadStdout();
     // A real Check row is what prepare freezes its attempt identity against; the
     // lifecycle double below only answers the seam, so no second row is minted.
     const claimed = await claimAttempt(db as never, {
@@ -703,7 +703,7 @@ describe("the refusal's measurement is durable before anything settles", () => {
   async function refusalDeps(terminalized: string[]) {
     const h = createConsumerHarness();
     const { deps, db } = await makeWorkflowDeps(h);
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    h.sandbox.diffReadStdout = oversizedDiffReadStdout();
     const payload = makePayload();
     registerGitOpsCommands(h.sandbox, payload);
     h.sandbox.resolvedSha = SHA;
@@ -776,7 +776,7 @@ describe("the refusal's measurement is durable before anything settles", () => {
     expect(prepares).toBe(2);
     expect(fault.faults()).toBe(1);
     // One carrier, one classified row, one terminal record.
-    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA, limit: 1 });
+    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA, limit: WORKFLOW_INPUT_MAX_BYTES });
     expect(classifiedRows(db)).toBe(1);
     expect(terminalized).toEqual(["input-refused"]);
     const failures = db.raw
@@ -1226,6 +1226,11 @@ function deathStep(
   test("a cached reference with its artifact replays into the review on the full input", async () => {
     const { h, db, cached, ref } = await interruptedAtReview();
     const paidBefore = h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH)).length;
+    // The settlement releases the artifact after the replay; the approved bytes
+    // are captured here, still referenced by the row.
+    const beforeReplay = await readWorkflowInput(h.reviewInputBucket.bucket, db as never, ATTEMPT_ID);
+    if (beforeReplay.kind !== "ok") throw new Error(`the stored artifact is not readable: ${beforeReplay.kind}`);
+    const artifactJson = beforeReplay.json;
 
     const { ran, error, input } = await replayWith(h, db, ref, cached);
 
@@ -1249,8 +1254,8 @@ function deathStep(
       db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(ATTEMPT_ID),
     ).toEqual({ n: 0 });
     // The ADMITTED ARTIFACT (the input the replay runs) holds both open targets
-    // with their complete bodies, as the prepare step recorded them.
-    const artifactJson = input!;
+    // with their complete bodies, as the prepare step recorded them. The
+    // descriptor the runner receives only names it.
     const prepared = (JSON.parse(artifactJson) as {
       prepared: {
         targets: Array<{ findingId: string; original: { body: string } }>;
@@ -1260,11 +1265,17 @@ function deathStep(
     const bodies = new Map(prepared.targets.map((target) => [target.findingId, target.original.body]));
     expect(bodies.get("finding-oversized-neighbour")).toBe("a".repeat(520 * 1024));
     expect(bodies.get("finding-affordable")).toBe("b".repeat(515_000));
-    // The runner receives exactly the recheck the prepare step decided — the
-    // 512 KiB runner recheck bound is pre-existing, so the full bodies stay in
-    // the artifact while the replay carries the same bounded recheck.
-    const written = JSON.parse(h.sandbox.writtenInputJson ?? "{}") as { recheck?: unknown };
-    expect(JSON.stringify(written.recheck)).toBe(JSON.stringify(prepared.recheckInput));
+    // The descriptor carries the artifact's identity and no side-document body:
+    // the runner fetches the bound recheck from the exact stored snapshot.
+    const written = JSON.parse(h.sandbox.writtenInputJson ?? "{}") as {
+      recheck?: unknown;
+      artifact?: { kind?: string; bytes?: number; digest?: string };
+    };
+    expect(written.recheck).toBeUndefined();
+    expect(written.artifact).toMatchObject({
+      kind: "manifest",
+      bytes: new TextEncoder().encode(artifactJson).byteLength,
+    });
   });
 
   test("a transient read of the admitted artifact is retried: one charge, one paid launch", async () => {
@@ -1480,75 +1491,6 @@ function deathStep(
       )
       .run(ATTEMPT_ID);
   }
-
-  test("a lowered workspace limit refuses the artifact-only window instead of faulting", async () => {
-    const { h, db } = await largeRecheckH();
-    const payload = makePayload();
-    registerGitOpsCommands(h.sandbox, payload);
-    h.sandbox.resolvedSha = SHA;
-    const ref = makeAttemptRef(payload, ATTEMPT_ID);
-    const { deps } = await makeWorkflowDeps(h, { db });
-    deps.background = { waitUntil: () => {} };
-    // Crash between the artifact write and the decision.
-    deps.env = {
-      ...deps.env,
-      DB: {
-        prepare: (sql: string) => {
-          if (sql.includes("json_set") && sql.includes("knownInputAdmission")) {
-            throw new Error("the instance died before the decision");
-          }
-          return db.prepare(sql);
-        },
-        batch: (statements: unknown[]) => db.batch(statements as never),
-      } as never,
-    };
-    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {}).catch(() => undefined);
-    db.raw.prepare("DELETE FROM review_failures WHERE id = ? OR head_sha = ?").run(ATTEMPT_ID, SHA);
-    db.raw
-      .prepare(
-        `UPDATE review_launches
-            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
-                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
-          WHERE attempt_id = ?`,
-      )
-      .run(ATTEMPT_ID);
-
-    // The operator lowers the workspace bound below the stored artifact.
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1000 WHERE id = 'default'").run();
-
-    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
-    replayDeps.background = { waitUntil: () => {} };
-    const steps: Array<{ name: string; result: unknown }> = [];
-    const base = inlineWorkflowStep();
-    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
-    const recording = {
-      ...base,
-      do: async (name: string, a: unknown, b?: unknown) => {
-        const out = await inner(name, a, b);
-        steps.push({ name, result: out });
-        return out;
-      },
-    } as unknown as WorkflowStep;
-    await runReviewAttemptWorkflow(replayDeps, ref, recording, async () => {});
-
-    // The stored bytes above the CURRENT bound are a durable, atomic refusal —
-    // not a retryable fault — with the workspace's own limit.
-    const prepare = steps.find((step) => step.name === "prepare")!.result as {
-      outcome: { kind: string; failure?: { code?: string; message?: string } };
-    };
-    expect(prepare.outcome.kind).toBe("failed");
-    expect(prepare.outcome.failure?.code).toBe("review.input.oversized");
-    expect(prepare.outcome.failure?.message).toContain("1000-byte bound");
-    const classified = db.raw
-      .prepare(
-        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
-      )
-      .all() as Array<{ data_json: string }>;
-    expect(classified.length).toBeGreaterThan(0);
-    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({ max_bytes: 1000, class: "adoption_input_overflow" });
-    expect(usageCount(db)).toBe(0);
-    expect(paidCommandCount(h)).toBe(0);
-  });
 
   /** An admission recorded while the charge write failed, then the instance died. */
   async function unchargedAdmission() {
@@ -2820,6 +2762,7 @@ function deathStep(
     registerGitOpsCommands(h.sandbox, payload);
     h.sandbox.resolvedSha = SHA;
     const steps: Array<{ name: string; result: unknown }> = [];
+    let storedSnapshot: string | null = null;
     const base = inlineWorkflowStep();
     const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
     const recording = {
@@ -2827,6 +2770,10 @@ function deathStep(
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
         const output = await inner(name, configOrCallback, maybeCallback);
         steps.push({ name, result: output });
+        if (name === "prepare") {
+          const stored = await readWorkflowInput(h.reviewInputBucket.bucket, db as never, ATTEMPT_ID);
+          if (stored.kind === "ok") storedSnapshot = stored.json;
+        }
         return output;
       },
     } as unknown as WorkflowStep;
@@ -2849,16 +2796,18 @@ function deathStep(
     expect(artifact.bytes).toBeLessThanOrEqual(WORKFLOW_INPUT_MAX_BYTES);
     expect((await readAttemptEvents(db as never, ATTEMPT_ID)).length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
 
-    const stored = pinned.input()!;
+    const stored = storedSnapshot as string | null;
+    if (stored === null) throw new Error("the prepare step stored no artifact");
     expect(new TextEncoder().encode(stored).byteLength).toBe(artifact.bytes);
-    // FULL bodies stay in the private R2 object; the runner input the sandbox
-    // received is the raw document, below the file transport cap.
+    // FULL bodies stay in the private R2 snapshot; the descriptor the sandbox
+    // receives stays proportional to the chunk count, never the artifact.
     expect(stored).toContain("a".repeat(1024));
     expect(h.sandbox.writtenInputJson).toBeDefined();
     const document = h.sandbox.writtenInputJson!;
-    expect(new TextEncoder().encode(document).byteLength).toBeLessThanOrEqual(RUNNER_DOCUMENT_MAX_BYTES);
-    const recheck = (JSON.parse(document) as { recheck?: { targets?: unknown[] } }).recheck;
-    expect(recheck?.targets?.length).toBeGreaterThan(0);
+    expect(new TextEncoder().encode(document).byteLength).toBeLessThanOrEqual(256 * 1024);
+    const descriptor = JSON.parse(document) as { recheck?: unknown; artifact?: { kind?: string } };
+    expect(descriptor.recheck).toBeUndefined();
+    expect(descriptor.artifact?.kind).toBe("manifest");
   });
 
 });

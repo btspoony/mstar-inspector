@@ -85,20 +85,6 @@ describe("t() interpolation", () => {
     expect(t("en", "notice.success.invited")).toBe("Invited {login} — they can accept from this workspace now.");
   });
 
-  test("review input limit copy interpolates the shared platform ceiling", () => {
-    for (const locale of LOCALES) {
-      for (const key of [
-        "workspace.reviewInputMaxBytesDescription",
-        "workspace.reviewInputMaxBytesRange",
-        "workspace.reviewInputMaxBytesUnreadable",
-      ] as const) {
-        const rendered = t(locale, key, { min: 1, max: WORKFLOW_INPUT_MAX_BYTES });
-        expect(rendered, `${locale} ${key}`).toContain(String(WORKFLOW_INPUT_MAX_BYTES));
-        expect(rendered, `${locale} ${key}`).not.toMatch(/\{(?:min|max)\}/);
-      }
-    }
-  });
-
   test("language toggle label pair: en shows 中文, zh_CN shows EN", () => {
     expect(t("en", "nav.language")).toBe("中文");
     expect(t("zh_CN", "nav.language")).toBe("EN");

@@ -8,7 +8,6 @@ import { withSpaAssets } from "../../tests/helpers/spa";
 import { t } from "../i18n";
 import { SWEEP_LIMITS, getProAppLimit, getReviewRouteWorkflowGate } from "./runtime-config-store";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
-import { WORKFLOW_INPUT_MAX_BYTES } from "../review-budget";
 
 const SESSION_SECRET = ["test", "runtime", "routes", "session", "32-bytes!"].join("-");
 const OPERATOR = "Support-Bot";
@@ -545,119 +544,6 @@ describe("PUT /dashboard/<ref>/api/settings/concurrency", () => {
     expect((await getConcurrency(db, "ws-acme", "frank")).status).toBe(404);
   });
 
-});
-
-async function reviewInputApi(
-  db: TestD1,
-  method: "GET" | "PUT",
-  ref: string,
-  login: string | null,
-  body?: unknown,
-): Promise<Response> {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (method === "PUT") headers["Content-Type"] = "application/json";
-  if (login !== null) headers.Cookie = `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
-  return worker.fetch(
-    new Request(`https://worker.local/dashboard/${ref}/api/settings/review-input-max-bytes`, {
-      method,
-      headers,
-      ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
-    }),
-    withSpaAssets(envFor(db)),
-  );
-}
-
-function storedAdoptionInputBound(db: TestD1): number | null {
-  const row = db.raw
-    .prepare("SELECT adoption_input_max_bytes AS value FROM workspaces WHERE id = 'ws-acme'")
-    .get() as { value: number | null } | null;
-  return row?.value ?? null;
-}
-
-describe("GET/PUT /dashboard/<ref>/api/settings/review-input-max-bytes", () => {
-  test("GET answers the platform ceiling before any write; owner and admin writes store and audit", async () => {
-    const { db } = fixture();
-    expect(await (await reviewInputApi(db, "GET", "ws-acme", "dana")).json()).toEqual({
-      max_bytes: WORKFLOW_INPUT_MAX_BYTES,
-      min: 1,
-      max: WORKFLOW_INPUT_MAX_BYTES,
-      degraded: false,
-    });
-    for (const [login, maxBytes] of [
-      ["dana", 262_144],
-      ["erin", WORKFLOW_INPUT_MAX_BYTES],
-    ] as const) {
-      const res = await reviewInputApi(db, "PUT", "ws-acme", login, { max_bytes: maxBytes });
-      expect(res.status, login).toBe(200);
-      expect(await res.json()).toEqual({ max_bytes: maxBytes });
-      expect(storedAdoptionInputBound(db)).toBe(maxBytes);
-    }
-    expect(auditRows(db)).toEqual([
-      { action: "workspace.adoption_input_max_bytes.set", actor_login: "dana", target_type: "workspace", target_id: "ws-acme" },
-      { action: "workspace.adoption_input_max_bytes.set", actor_login: "erin", target_type: "workspace", target_id: "ws-acme" },
-    ]);
-  });
-
-  test("member, foreign and deleted workspaces get the same denial shape as concurrency", async () => {
-    const { db } = fixture();
-    expect((await reviewInputApi(db, "GET", "ws-acme", "frank")).status).toBe(404);
-    expect((await reviewInputApi(db, "PUT", "ws-acme", "frank", { max_bytes: 1024 })).status).toBe(404);
-    expect((await reviewInputApi(db, "GET", "ws-missing", "erin")).status).toBe(404);
-    expect((await reviewInputApi(db, "PUT", "ws-missing", "erin", { max_bytes: 1024 })).status).toBe(404);
-    seed(db, "UPDATE workspaces SET deleted_at = ? WHERE id = 'ws-acme'", new Date().toISOString());
-    expect((await reviewInputApi(db, "GET", "ws-acme", "dana")).status).toBe(404);
-    expect((await reviewInputApi(db, "PUT", "ws-acme", "dana", { max_bytes: 1024 })).status).toBe(404);
-    expect((await reviewInputApi(db, "PUT", "ws-acme", null, { max_bytes: 1024 })).status).toBe(302);
-    expect(auditRows(db)).toEqual([]);
-  });
-
-  test("malformed or out-of-range bodies get a keyed 400 with min/max and leave stored state unchanged", async () => {
-    const { db } = fixture();
-    await reviewInputApi(db, "PUT", "ws-acme", "dana", { max_bytes: 65_536 });
-    for (const body of [
-      { max_bytes: 0 },
-      { max_bytes: WORKFLOW_INPUT_MAX_BYTES + 1 },
-      { max_bytes: 2.5 },
-      { max_bytes: "65536" },
-      { max_bytes: null },
-      {},
-      "not json",
-    ]) {
-      const res = await reviewInputApi(db, "PUT", "ws-acme", "dana", body);
-      expect(res.status, JSON.stringify(body)).toBe(400);
-      expect(await res.json()).toEqual({
-        key: "settings.error.reviewInputMaxBytesInvalid",
-        message: t("en", "settings.error.reviewInputMaxBytesInvalid", { min: 1, max: WORKFLOW_INPUT_MAX_BYTES }),
-        params: { min: 1, max: WORKFLOW_INPUT_MAX_BYTES },
-      });
-      expect(storedAdoptionInputBound(db)).toBe(65_536);
-    }
-    expect(auditRows(db)).toHaveLength(1);
-  });
-
-  test("a failed workspace read degrades the route answer to the platform ceiling", async () => {
-    const { db } = fixture();
-    const failingDb: TestD1 = {
-      ...db,
-      prepare(query: string) {
-        const stmt = db.prepare(query);
-        if (!query.includes("SELECT adoption_input_max_bytes AS value")) return stmt;
-        return {
-          ...stmt,
-          bind() {
-            return this;
-          },
-          first: () => Promise.reject(new Error("D1_ERROR: read failed")),
-        };
-      },
-    };
-    expect(await (await reviewInputApi(failingDb, "GET", "ws-acme", "erin")).json()).toEqual({
-      max_bytes: WORKFLOW_INPUT_MAX_BYTES,
-      min: 1,
-      max: WORKFLOW_INPUT_MAX_BYTES,
-      degraded: true,
-    });
-  });
 });
 
 describe("GET/PATCH /_internal_admin/api/runtime", () => {

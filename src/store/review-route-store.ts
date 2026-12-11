@@ -595,6 +595,36 @@ function toKnownInputRefusal(raw: unknown): KnownInputRefusal | null {
  * snapshot was measured against. Written BEFORE the charge, so a retry consumes
  * the decision instead of re-reading a bound that may since have changed.
  */
+/**
+ * The SMALL control fields the review callback, cleanup and the route sweep read
+ * from a prepared attempt. Large bodies stay in R2; this summary rides the
+ * admission so the paid step never has to load the full artifact just to learn
+ * its deadline or whether a recheck/report side document exists.
+ */
+export type KnownRunnerSummary = {
+  headSha: string;
+  runnerDeadlineMs: number;
+  runnerRequestedMs: number;
+  runnerEffectiveMs: number;
+  runnerLimitedBy: string;
+  budget: {
+    requested_ms: number;
+    effective_ms: number;
+    cutoff_ms: number;
+    deadline_ms: number;
+    work_units: number | null;
+  };
+  observedChangedLines: number | null;
+  reconFacts: string[];
+  recheckPresent: boolean;
+  prContextPresent: boolean;
+  seats?: number;
+  recheckAssignmentMaxBytes?: number;
+  /** The manifest object's own identity, so the descriptor never reads it. */
+  manifestBytes?: number;
+  manifestDigest?: string;
+};
+
 export type KnownInputAdmission = {
   code: "review.input.admitted";
   headSha: string;
@@ -602,6 +632,11 @@ export type KnownInputAdmission = {
   limit: number;
   /** SHA-256 of the admitted artifact: a rebuilt snapshot never inherits it. */
   digest: string;
+  /**
+   * The small control fields of the admitted snapshot. Absent on admissions
+   * written before this summary existed; those fall back to a full artifact load.
+   */
+  runnerSummary?: KnownRunnerSummary;
   /**
    * The provider configuration the decision was charged with: the exact bytes
    * the runner document adds outside the artifact, and their digest. A replay
@@ -680,6 +715,70 @@ export async function recordInputAdmission(
   return written.meta.changes === 1;
 }
 
+const isInteger = (value: unknown, minimum = 0): value is number =>
+  Number.isInteger(value) && (value as number) >= minimum;
+
+/** A malformed summary is ABSENT (the legacy full-load fallback), never a guess. */
+function toKnownRunnerSummary(raw: unknown): KnownRunnerSummary | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Partial<KnownRunnerSummary>;
+  if (typeof value.headSha !== "string" || value.headSha === "") return undefined;
+  if (!isInteger(value.runnerDeadlineMs) || !isInteger(value.runnerRequestedMs) || !isInteger(value.runnerEffectiveMs)) {
+    return undefined;
+  }
+  if (typeof value.runnerLimitedBy !== "string" || value.runnerLimitedBy === "") return undefined;
+  const budget = value.budget;
+  if (budget === null || typeof budget !== "object" || Array.isArray(budget)) return undefined;
+  const { requested_ms, effective_ms, cutoff_ms, deadline_ms, work_units } = budget as Partial<
+    KnownRunnerSummary["budget"]
+  >;
+  if (!isInteger(requested_ms) || !isInteger(effective_ms) || !isInteger(cutoff_ms) || !isInteger(deadline_ms)) {
+    return undefined;
+  }
+  if (
+    value.observedChangedLines !== null &&
+    !isInteger(value.observedChangedLines)
+  ) {
+    return undefined;
+  }
+  if (
+    !Array.isArray(value.reconFacts) ||
+    value.reconFacts.some((fact) => typeof fact !== "string")
+  ) {
+    return undefined;
+  }
+  if (typeof value.recheckPresent !== "boolean" || typeof value.prContextPresent !== "boolean") return undefined;
+  if (value.seats !== undefined && !isInteger(value.seats)) return undefined;
+  if (value.recheckAssignmentMaxBytes !== undefined && !isInteger(value.recheckAssignmentMaxBytes)) return undefined;
+  const manifestBound = isInteger(value.manifestBytes) && typeof value.manifestDigest === "string";
+  if ((value.manifestBytes === undefined) !== (value.manifestDigest === undefined)) return undefined;
+  return {
+    headSha: value.headSha,
+    runnerDeadlineMs: value.runnerDeadlineMs,
+    runnerRequestedMs: value.runnerRequestedMs,
+    runnerEffectiveMs: value.runnerEffectiveMs,
+    runnerLimitedBy: value.runnerLimitedBy,
+    budget: {
+      requested_ms,
+      effective_ms,
+      cutoff_ms,
+      deadline_ms,
+      work_units: isInteger(work_units) ? work_units : null,
+    },
+    observedChangedLines: value.observedChangedLines as number | null,
+    reconFacts: value.reconFacts as string[],
+    recheckPresent: value.recheckPresent,
+    prContextPresent: value.prContextPresent,
+    ...(value.seats === undefined ? {} : { seats: value.seats }),
+    ...(value.recheckAssignmentMaxBytes === undefined
+      ? {}
+      : { recheckAssignmentMaxBytes: value.recheckAssignmentMaxBytes }),
+    ...(manifestBound
+      ? { manifestBytes: value.manifestBytes as number, manifestDigest: value.manifestDigest as string }
+      : {}),
+  };
+}
+
 function toKnownInputAdmission(raw: unknown): KnownInputAdmission | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw as Partial<KnownInputAdmission>;
@@ -694,6 +793,7 @@ function toKnownInputAdmission(raw: unknown): KnownInputAdmission | null {
     (providerConfigBytes as number) >= 0 &&
     typeof providerConfigDigest === "string" &&
     providerConfigDigest !== "";
+  const runnerSummary = toKnownRunnerSummary(value.runnerSummary);
   return {
     code: value.code,
     headSha: value.headSha,
@@ -703,6 +803,7 @@ function toKnownInputAdmission(raw: unknown): KnownInputAdmission | null {
     ...(bound
       ? { providerConfigBytes: providerConfigBytes as number, providerConfigDigest: providerConfigDigest as string }
       : {}),
+    ...(runnerSummary === undefined ? {} : { runnerSummary }),
   };
 }
 

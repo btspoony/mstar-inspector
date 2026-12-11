@@ -36,6 +36,7 @@ import type {
 import { APPLIED_MODEL_PATH, REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import { RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
 import { REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
+import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import { createAppConfigStore } from "../../src/dashboard/app-config-store";
@@ -338,6 +339,15 @@ export function registerGitOpsCommands(
   payload: { owner: string; repo: string; pr_number: number },
 ): void {
   for (const [command, kind] of gitOpsCommandsFor(payload)) state.gitOps.set(command, kind);
+}
+
+/**
+ * A bounded diff read whose content is one byte past the platform admission
+ * ceiling, so the prepare's deterministic refusal is exercised without any
+ * workspace-configured limit.
+ */
+export function oversizedDiffReadStdout(overBy = 4_096): string {
+  return `${"x".repeat(WORKFLOW_INPUT_MAX_BYTES + overBy)}\n0\n`;
 }
 
 const DEFAULT_GITOPS = gitOpsCommandsFor({

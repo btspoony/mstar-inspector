@@ -96,6 +96,11 @@ import {
 } from "./sandbox-observer";
 import { constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import type { ShellCommand } from "./shell-command";
+import { describeStoredReviewInput } from "../store/review-input-store";
+import { readInputAdmission } from "../store/review-route-store";
+import { reviewInputUrlExpirySeconds, reviewInputUrlSigner } from "../store/review-input-url";
+import type { ReviewInputUrlSigner } from "../store/review-input-url";
+import type { ArtifactRef, ReviewExecutionSummary } from "./review-attempt-execution";
 
 /**
  * The attempt token's exact bytes: literal prefix, lowercase attempt id, one
@@ -2869,25 +2874,48 @@ export function runnerProviderConfigDocumentBytes(
  * leaves the attempt `launched` and refuses to confirm completion.
  */
 export async function runReviewAttempt(input: {
-  deps: { log: AttemptLog; env: { DB: D1Like; DASHBOARD_ENCRYPTION_KEY?: string } };
-  deadlineMs: number;
+  deps: {
+    log: AttemptLog;
+    env: {
+      DB: D1Like;
+      DASHBOARD_ENCRYPTION_KEY?: string;
+      REVIEW_INPUT_ACCOUNT_ID?: string;
+      REVIEW_INPUT_BUCKET_NAME?: string;
+      R2_PRESIGN_ACCESS_KEY_ID?: string;
+      R2_PRESIGN_SECRET_ACCESS_KEY?: string;
+    };
+    reviewInputUrls?: ReviewInputUrlSigner;
+  };
   sandbox: ReviewSandbox;
-  headSha: string;
   token: string;
   level: ReviewLevel;
   appCfg: RunnerAppConfig;
   fields: AttemptLogFields;
-  reconFacts: readonly string[];
   modelOverrides: Record<string, string> | undefined;
   customProviders: readonly CustomProviderConsumerConfig[] | undefined;
-  recheckInput: RecheckInput | undefined;
-  recheckAssignmentMaxBytes: number | undefined;
-  prContext: PrContext | undefined;
   runnerAnchor: RunnerBudgetAnchor;
-  observedChangedLines: number | null;
-  seats?: number;
   progress: ReviewAttemptProgress;
   attemptId: string;
+  /** The small control fields persisted with the admission. */
+  summary?: ReviewExecutionSummary;
+  /** The stored artifact's exact identity: the runner validates it end to end. */
+  artifact?: ArtifactRef;
+  /** Legacy/direct-call fields, used only when `summary` is absent. */
+  deadlineMs?: number;
+  headSha?: string;
+  reconFacts?: readonly string[];
+  recheckInput?: RecheckInput;
+  recheckAssignmentMaxBytes?: number;
+  prContext?: PrContext;
+  observedChangedLines?: number | null;
+  seats?: number;
+  /** Legacy admissions keep the whole-document write until they are re-prepared. */
+  legacy?: {
+    recheckInput: RecheckInput | undefined;
+    recheckAssignmentMaxBytes: number | undefined;
+    prContext: PrContext | undefined;
+    seats: number | undefined;
+  };
   /**
    * The admitted provider decision this callback resolved. Present on every
    * attempt with a decision row; the launch claim is then a CAS on it.
@@ -2898,27 +2926,57 @@ export async function runReviewAttempt(input: {
 }): Promise<ReviewAttemptExecution> {
   const {
     deps,
-    deadlineMs,
     sandbox,
-    headSha,
     token,
     level,
     appCfg,
     fields,
-    reconFacts,
     modelOverrides,
     customProviders,
-    recheckInput,
-    recheckAssignmentMaxBytes,
-    prContext,
     runnerAnchor,
-    observedChangedLines,
-    seats,
     progress,
     attemptId,
+    legacy,
     targetId,
     usageWorkspaceId,
   } = input;
+  const summary: ReviewExecutionSummary =
+    input.summary ?? {
+      headSha: input.headSha ?? "",
+      runnerDeadlineMs: input.deadlineMs ?? Date.now(),
+      runnerRequestedMs: runnerAnchor.requestedBudgetMs,
+      runnerEffectiveMs: runnerAnchor.effectiveBudgetMs,
+      runnerLimitedBy: runnerAnchor.limitedBy,
+      budget: {
+        requested_ms: runnerAnchor.requestedBudgetMs,
+        effective_ms: runnerAnchor.effectiveBudgetMs,
+        cutoff_ms: runnerAnchor.execDeadlineMs,
+        deadline_ms: runnerAnchor.execDeadlineMs,
+        work_units: null,
+      },
+      observedChangedLines: input.observedChangedLines ?? null,
+      reconFacts: [...(input.reconFacts ?? [])],
+      recheckPresent: input.recheckInput !== undefined,
+      prContextPresent: input.prContext !== undefined,
+      ...(input.seats === undefined ? {} : { seats: input.seats }),
+      ...(input.recheckAssignmentMaxBytes === undefined
+        ? {}
+        : { recheckAssignmentMaxBytes: input.recheckAssignmentMaxBytes }),
+    };
+  const legacyInput =
+    legacy ??
+    (input.summary === undefined
+      ? {
+          recheckInput: input.recheckInput,
+          recheckAssignmentMaxBytes: input.recheckAssignmentMaxBytes,
+          prContext: input.prContext,
+          seats: input.seats,
+        }
+      : undefined);
+  const { headSha, reconFacts, runnerDeadlineMs: deadlineMs } = summary;
+  const observedChangedLines = summary.observedChangedLines;
+  const recheckInput = legacyInput?.recheckInput;
+  const prContext = legacyInput?.prContext;
   let entry: LaunchVerdict;
   try {
     entry = launchVerdict(await readReviewLaunch(deps.env.DB, attemptId));
@@ -2975,32 +3033,97 @@ export async function runReviewAttempt(input: {
   const runnerProvider = runnerProviderConfig(modelOverrides, customProviders);
   const runnerModelOverrides = runnerProvider.modelOverrides;
   const runnerCustomProviders = runnerProvider.customProviders;
-  const runnerInput = {
+  const runtimeInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
     capabilityHosts: [],
     outerDeadlineEpochMs: deadlineMs,
     ...(runnerModelOverrides !== undefined ? { modelOverrides: runnerModelOverrides } : {}),
     ...(runnerCustomProviders !== undefined ? { customProviders: runnerCustomProviders } : {}),
-    ...(recheckInput !== undefined ? { recheck: recheckInput } : {}),
-    ...(recheckAssignmentMaxBytes !== undefined ? { recheckAssignmentMaxBytes } : {}),
-    ...(prContext !== undefined ? { prContext } : {}),
-    ...(seats !== undefined ? { seats } : {}),
     tokenUsageNonce,
   };
-  // The document WRITTEN to the sandbox file is artifact + provider
-  // configuration + framing: bound the document itself, not only the artifact,
-  // before any write or exec.
+  // NEW admissions fetch the snapshot themselves from short-lived private URLs:
+  // the Worker writes only this small descriptor. A legacy admission (no summary)
+  // keeps the whole-document write until it is re-prepared.
+  const manifestBound = summary.manifestBytes !== undefined && summary.manifestDigest !== undefined;
+  let runnerInputBytes: Uint8Array;
+  if (manifestBound) {
+    const db = deps.env.DB;
+    const source = await describeStoredReviewInput(db, attemptId);
+    if (source === null) throw new Error("the admitted artifact has no stored pointer — refusing the paid step");
+    const expires = reviewInputUrlExpirySeconds(deadlineMs);
+    const signer = deps.reviewInputUrls ?? reviewInputUrlSigner(deps.env);
+    const admitted =
+      input.artifact ??
+      (await readInputAdmission(deps.env.DB, attemptId)) ?? {
+        attemptId,
+        headSha,
+        bytes: 0,
+        digest: "",
+      };
+    const identity = {
+      attemptId,
+      headSha,
+      bytes: admitted.bytes,
+      digest: admitted.digest,
+      recheckPresent: summary.recheckPresent,
+      prContextPresent: summary.prContextPresent,
+      ...(summary.seats === undefined ? {} : { seats: summary.seats }),
+      ...(summary.recheckAssignmentMaxBytes === undefined
+        ? {}
+        : { recheckAssignmentMaxBytes: summary.recheckAssignmentMaxBytes }),
+    };
+    const runnerInput =
+      source.kind === "manifest"
+        ? {
+            ...runtimeInput,
+            artifact: {
+              ...identity,
+              kind: "manifest" as const,
+              url: await signer.sign(source.key, expires),
+              manifestBytes: summary.manifestBytes,
+              manifestDigest: summary.manifestDigest,
+              chunks: await Promise.all(
+                Array.from(new Map(source.chunks.map((chunk) => [chunk.key, chunk])).values()).map(
+                  async (chunk) => ({ ...chunk, url: await signer.sign(chunk.key, expires) }),
+                ),
+              ),
+            },
+          }
+        : {
+            ...runtimeInput,
+            artifact: {
+              ...identity,
+              kind: "object" as const,
+              url: await signer.sign(source.key, expires),
+            },
+          };
+    runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));
+    // The descriptor is chunk-count proportional and never the artifact itself.
+    // A generous sanity cap keeps a bug from writing an unbounded file.
+    if (runnerInputBytes.byteLength > 256 * 1024) {
+      throw new Error("the runner descriptor is above its 256 KiB sanity bound");
+    }
+  } else {
+    const runnerInput = {
+      ...runtimeInput,
+      ...(legacyInput?.recheckInput !== undefined ? { recheck: legacyInput.recheckInput } : {}),
+      ...(legacyInput?.recheckAssignmentMaxBytes !== undefined
+        ? { recheckAssignmentMaxBytes: legacyInput.recheckAssignmentMaxBytes }
+        : {}),
+      ...(legacyInput?.prContext !== undefined ? { prContext: legacyInput.prContext } : {}),
+      ...(legacyInput?.seats !== undefined ? { seats: legacyInput.seats } : {}),
+    };
+    runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));
+    if (runnerInputBytes.byteLength > RUNNER_DOCUMENT_MAX_BYTES) {
+      throw new Error(
+        `the runner input document is ${runnerInputBytes.byteLength} bytes, above its ${RUNNER_DOCUMENT_MAX_BYTES}-byte file transport bound`,
+      );
+    }
+  }
   // A fresh path per execution: a write the SDK aborts can never touch the file
   // a later retry uses, even if the old shim's process is not yet quiescent.
   const runnerInputPath = `${RUNNER_INPUT_PATH}.${crypto.randomUUID()}`;
-  const runnerInputJson = JSON.stringify(runnerInput);
-  const runnerInputBytes = new TextEncoder().encode(runnerInputJson);
-  if (runnerInputBytes.byteLength > RUNNER_DOCUMENT_MAX_BYTES) {
-    throw new Error(
-      `the runner input document is ${runnerInputBytes.byteLength} bytes, above its ${RUNNER_DOCUMENT_MAX_BYTES}-byte file transport bound`,
-    );
-  }
   const inputWriteWindowMs = deadlineMs - Date.now();
   const inputWriteTimeoutMs = boundedStepTimeout(
     deadlineMs,

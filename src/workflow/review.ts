@@ -21,7 +21,10 @@ import {
   settleAttemptFailureResult,
   inputRefusalPhaseFailure,
   loadAdmittedArtifact,
+  reviewExecutionSummaryOf,
+  runnerSummaryOf,
   type ArtifactRef,
+  type ReviewExecutionSummary,
   decodeWorkflowInput,
   phaseFailureRecord,
   failureCodeOf,
@@ -81,7 +84,7 @@ import {
   recordSuccessorIntent,
   successorIntentOf,
 } from "../store/review-route-store";
-import { readWorkflowInput } from "../store/review-input-store";
+import { assertStoredReviewInputPresent, readWorkflowInput } from "../store/review-input-store";
 import type { Env } from "../worker/env";
 import type { PipelineEnv } from "../pipeline/review-attempt-execution";
 
@@ -432,7 +435,7 @@ function recordThrownFailure(
   phase: AttemptPhase,
   transient: TransientFacts | undefined,
   err: unknown,
-  prepared: PreparedAttempt | null,
+  summary: ReviewExecutionSummary | null,
   /** Exact-then-shape on COMPLETE text, or null when no usable set exists. */
   sanitize?: (text: string) => string | null,
 ): RecordedThrown {
@@ -443,12 +446,12 @@ function recordThrownFailure(
     {
       phase,
       stage: transient?.stage ?? "pipeline",
-      headSha: transient?.headSha ?? prepared?.headSha ?? null,
-      runnerReturned: transient?.runnerReturned ?? prepared !== null,
+      headSha: transient?.headSha ?? summary?.headSha ?? null,
+      runnerReturned: transient?.runnerReturned ?? summary !== null,
       tier: ref.level,
-      budgetMs: prepared?.runnerEffectiveMs ?? 0,
-      ...(prepared === null ? {} : { limitedBy: prepared.runnerLimitedBy }),
-      changedLines: prepared?.observedChangedLines ?? null,
+      budgetMs: summary?.runnerEffectiveMs ?? 0,
+      ...(summary === null ? {} : { limitedBy: summary.runnerLimitedBy }),
+      changedLines: summary?.observedChangedLines ?? null,
       sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
       ...(transient?.rateLimited === undefined ? {} : { rateLimited: transient.rateLimited }),
     },
@@ -1168,7 +1171,7 @@ export async function runReviewAttemptWorkflow(
   const cleanup: CleanupInput = {};
   let handedOff = false;
   let settlementOwed = false;
-  let prepared: PreparedAttempt | null = null;
+  let summary: ReviewExecutionSummary | null = null;
   let inPhase: AttemptPhase = "prepare";
   /**
    * Diagnostics retained across phases. A checkpoint here would spend the
@@ -1289,11 +1292,36 @@ export async function runReviewAttemptWorkflow(
     const prepareOutcome: WorkflowPrepareStep = step1IsResult ? step1.outcome : step1;
     if (prepareOutcome.kind === "settled") return;
     if (prepareOutcome.kind === "failed") throw new PhaseFailed(prepareOutcome.failure);
-    // Load the FULL input from D1 by the reference: an absent, corrupt or
-    // mismatched artifact throws here, before any paid launch.
-    prepared = await loadAdmittedArtifact(deps, ref, prepareOutcome.artifact);
-    const handoff = prepared;
-    cleanup.headSha = handoff.headSha;
+    // The snapshot was decoded against the deadline it was ADMITTED with; a
+    // later in-flight adjustment of the attempt's clock never changes that
+    // identity, so collect decodes under the admitted value.
+    const admittedDeadlineMs = ref.deadlineMs;
+    // A NEW admission carries the small runner summary, so the paid step never
+    // loads the full artifact. A legacy admission (written before the summary)
+    // still loads it exactly once and derives the same summary.
+    const admission = await readInputAdmission(deps.env.DB as never, ref.attemptId);
+    // The cached step result is a REFERENCE, never authority: it must name the
+    // same artifact the admission approved before anything paid can use it.
+    if (
+      admission !== null &&
+      (prepareOutcome.artifact.attemptId !== ref.attemptId ||
+        prepareOutcome.artifact.headSha !== admission.headSha ||
+        prepareOutcome.artifact.bytes !== admission.bytes ||
+        prepareOutcome.artifact.digest !== admission.digest)
+    ) {
+      throw new Error("the cached artifact reference does not match its recorded decision — refusing the paid step");
+    }
+    const storedSummary = admission === null ? null : runnerSummaryOf(admission);
+    const legacyPrepared =
+      storedSummary === null ? await loadAdmittedArtifact(deps, ref, prepareOutcome.artifact) : null;
+    summary = storedSummary ?? reviewExecutionSummaryOf(legacyPrepared!);
+    if (
+      summary.manifestBytes !== undefined &&
+      !(await assertStoredReviewInputPresent(deps.env.REVIEW_INPUT_BUCKET, deps.env.DB, ref.attemptId))
+    ) {
+      throw new Error("the admitted artifact or one of its chunks is missing — refusing the paid step");
+    }
+    cleanup.headSha = summary.headSha;
     inPhase = "review";
     /**
      * Facts the review callback states before its result returns. A platform
@@ -1317,7 +1345,7 @@ export async function runReviewAttemptWorkflow(
         // a timeout that drops the reserve kills those before they finish.
         timeout: Math.max(
           1,
-          handoff.runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) - Date.now(),
+          summary.runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) - Date.now(),
         ),
       },
       async (ctx: WorkflowStepContext): Promise<PhaseStepResult<ReviewOutcome> | ReviewOutcome> => {
@@ -1327,7 +1355,12 @@ export async function runReviewAttemptWorkflow(
             await ensureRunnerConfig(ref.payload, deps);
           }
           reviewBoundary.lastOperation = "review.runner";
-          const outcome = await reviewAttempt(deps, ref, handoff);
+          const outcome = await reviewAttempt(
+            deps,
+            ref,
+            legacyPrepared ?? summary!,
+            prepareOutcome.artifact,
+          );
           const bounded = boundPhaseStepResult(
             drainSandboxDiagnostics(ref.attemptId),
             (diagnostics) => ({ status: "ok" as const, outcome, diagnostics, recorded: null }),
@@ -1355,7 +1388,7 @@ export async function runReviewAttemptWorkflow(
             "review",
             transient,
             err,
-            handoff,
+            summary,
             await stepSanitizer(deps, ref.attemptId),
           );
           const bounded = boundPhaseStepResult<ReviewOutcome, PhaseStepResult<ReviewOutcome>>(
@@ -1382,8 +1415,15 @@ export async function runReviewAttemptWorkflow(
     const reviewOutcome: ReviewOutcome = reviewedIsResult ? reviewed.outcome : reviewed;
     if ("failure" in reviewOutcome) throw new PhaseFailed(reviewOutcome.failure);
     inPhase = "collect";
-    const collected = await tracedStep<CollectStep>(deps, ref, step, "collect", () =>
-      collectAttempt(deps, ref, handoff),
+    // Collect genuinely needs the full snapshot; it loads it on demand here,
+    // never as part of the paid step's runner-input construction.
+    const admittedRef = { ...ref, deadlineMs: admittedDeadlineMs };
+    const collected = await tracedStep<CollectStep>(deps, ref, step, "collect", async () =>
+      collectAttempt(
+        deps,
+        admittedRef,
+        legacyPrepared ?? (await loadAdmittedArtifact(deps, admittedRef, prepareOutcome.artifact)),
+      ),
     );
     if (collected.kind === "settled") {
       if (collected.discharge !== undefined && !collected.discharge.discharged) {
@@ -1392,7 +1432,7 @@ export async function runReviewAttemptWorkflow(
           class: "unknown",
           phase: "collect",
           stage: "pipeline",
-          headSha: handoff.headSha,
+          headSha: summary.headSha,
           runnerReturned: true,
           containerStateUnknown: false,
           message: "collection handed the attempt to its current owner",
@@ -1447,12 +1487,12 @@ export async function runReviewAttemptWorkflow(
               {
                 phase: inPhase,
                 stage: transient?.stage ?? "pipeline",
-                headSha: transient?.headSha ?? prepared?.headSha ?? null,
-                runnerReturned: transient?.runnerReturned ?? prepared !== null,
+                headSha: transient?.headSha ?? summary?.headSha ?? null,
+                runnerReturned: transient?.runnerReturned ?? summary !== null,
                 tier: ref.level,
-                budgetMs: prepared?.runnerEffectiveMs ?? 0,
-                ...(prepared === null ? {} : { limitedBy: prepared.runnerLimitedBy }),
-                changedLines: prepared?.observedChangedLines ?? null,
+                budgetMs: summary?.runnerEffectiveMs ?? 0,
+                ...(summary === null ? {} : { limitedBy: summary.runnerLimitedBy }),
+                changedLines: summary?.observedChangedLines ?? null,
                 sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
               },
               err instanceof PhaseTransientError ? err.cause : err,
@@ -1462,7 +1502,7 @@ export async function runReviewAttemptWorkflow(
     // The settlement and the teardown share ONE effective failure: an
     // unclassified throw still settles as an ordinary failure, and any process
     // evidence it carries must reach cleanup just the same.
-    const settleFailure = failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient);
+    const settleFailure = failure ?? ordinaryFailure(thrownError, inPhase, summary, transient);
     // The originating invocation issued the paid exec and lost its reply: the
     // child may still run and its result can never be collected, so cleanup
     // destroys the container as the stop proof before releasing the guard
@@ -1534,8 +1574,8 @@ export async function runReviewAttemptWorkflow(
         // Adoption is a first-class result: a persisted paid result that this
         // settlement published is a NORMAL step outcome, so the unrecognized
         // error that brought the instance here is not rethrown afterwards.
-        const settledFailure = failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient);
-        const settlement = await settleAttemptFailureResult(deps, ref, settledFailure, prepared);
+        const settledFailure = failure ?? ordinaryFailure(thrownError, inPhase, summary, transient);
+        const settlement = await settleAttemptFailureResult(deps, ref, settledFailure, summary);
         const outcome = settlement.outcome;
         /**
          * A persisted result whose adoption faulted BEFORE any journal existed:
@@ -1667,9 +1707,15 @@ export async function runReviewAttemptWorkflow(
 export function ordinaryFailure(
   err: unknown,
   phase: AttemptPhase,
-  prepared: PreparedAttempt | null,
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt | null,
   transient?: PhaseTransientError["facts"],
 ): PhaseFailure {
+  const summary =
+    summaryOrPrepared === null
+      ? null
+      : "recheckPresent" in summaryOrPrepared
+        ? summaryOrPrepared
+        : reviewExecutionSummaryOf(summaryOrPrepared);
   let raw: string;
   try {
     raw = err instanceof Error ? String(err.message) : safeStringify(err);
@@ -1684,7 +1730,7 @@ export function ordinaryFailure(
     class: "failure",
     phase,
     stage: transient?.stage ?? "pipeline",
-    headSha: transient?.headSha ?? prepared?.headSha ?? null,
+    headSha: transient?.headSha ?? summary?.headSha ?? null,
     runnerReturned: transient?.runnerReturned ?? false,
     message,
     cause: errorCauseText(err) ?? (errorClass === undefined ? message : `${errorClass}: ${message}`),

@@ -14,6 +14,7 @@ import {
   VALID_DIFF,
   VALID_OUTPUT,
   createSeededTestD1,
+  oversizedDiffReadStdout,
   RUNNER_CMDS,
   registerGitOpsCommands,
   seedOpenTarget,
@@ -78,6 +79,7 @@ import {
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
 import { storeWorkflowInput } from "../../src/store/review-input-store";
+import { parseReviewInputManifest } from "../../src/store/review-input-manifest";
 import { CHECK_NAME, attachCheckRunId, attemptKey, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
 import { acquireInflight } from "../../src/store/inflight-store";
 import type { WorkflowStep } from "cloudflare:workers";
@@ -246,7 +248,31 @@ function storedInputOrNull(db: TestD1, attemptId = ATTEMPT_ID): string | null {
     .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
     .get(attemptId) as { pointer: string | null } | null;
   const held = row?.pointer == null ? undefined : h.reviewInputBucket.objects.get(row.pointer);
-  return held === undefined ? null : new TextDecoder().decode(held.bytes);
+  if (held === undefined) return null;
+  const text = new TextDecoder().decode(held.bytes);
+  // A manifest names chunks; the tests assert on the exact FULL snapshot, so
+  // reassemble it from the same fake bucket the store wrote.
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  const manifest = parseReviewInputManifest(parsed);
+  if (manifest === null) return text;
+  const parts = manifest.chunks.map((chunk) => {
+    const object = h.reviewInputBucket.objects.get(chunk.key);
+    if (object === undefined) throw new Error(`the manifest chunk ${chunk.key} is missing`);
+    return object.bytes;
+  });
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+  const assembled = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    assembled.set(part, offset);
+    offset += part.byteLength;
+  }
+  return new TextDecoder().decode(assembled);
 }
 
 /** The stored input's exact text, refusing when the attempt stores none. */
@@ -12300,13 +12326,13 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(refusal.leaf).toBeNull();
   });
 
-  test("a replayed admission keeps the FIRST refusal after the bound is raised", async () => {
+  test("a replayed refusal is consumed without re-measuring the platform ceiling", async () => {
     const { deps, db } = await makeDeps();
     const payload = makePayload();
     registerGitOpsCommands(h.sandbox, payload);
     h.sandbox.resolvedSha = SHA;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    h.sandbox.diffReadStdout = oversizedDiffReadStdout();
     const ref = makeRef(payload);
     // Production always owns the attempt's handoff before prepare; the carrier
     // is written onto it.
@@ -12328,8 +12354,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(frozen.leaf).not.toBeNull();
     const frozenMeasures = JSON.parse(frozen.leaf!) as { bytes: number; limit: number };
 
-    // The workspace widens the bound; the SAME attempt must not re-measure.
-    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 100000 WHERE id = 'default'").run();
+    // The SAME attempt must not re-measure: it consumes the frozen refusal.
     const replay = await prepareAttempt(deps, ref);
     expect(replay.kind).toBe("failed");
     if (replay.kind !== "failed") throw new Error(`the replay did not refuse: ${replay.kind}`);

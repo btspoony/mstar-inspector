@@ -233,13 +233,18 @@ jobs:
           OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
           DASHBOARD_SESSION_SECRET: ${{ secrets.DASHBOARD_SESSION_SECRET }}
           DASHBOARD_ENCRYPTION_KEY: ${{ secrets.DASHBOARD_ENCRYPTION_KEY }}
+          R2_PRESIGN_ACCESS_KEY_ID: ${{ secrets.R2_PRESIGN_ACCESS_KEY_ID }}
+          R2_PRESIGN_SECRET_ACCESS_KEY: ${{ secrets.R2_PRESIGN_SECRET_ACCESS_KEY }}
         run: |
           : "${OAUTH_CLIENT_ID:?required}" "${OAUTH_CLIENT_SECRET:?required}" \
-            "${DASHBOARD_SESSION_SECRET:?required}" "${DASHBOARD_ENCRYPTION_KEY:?required}"
+            "${DASHBOARD_SESSION_SECRET:?required}" "${DASHBOARD_ENCRYPTION_KEY:?required}" \
+            "${R2_PRESIGN_ACCESS_KEY_ID:?required}" "${R2_PRESIGN_SECRET_ACCESS_KEY:?required}"
           jq -n '{GITHUB_OAUTH_CLIENT_ID: env.OAUTH_CLIENT_ID,
                   GITHUB_OAUTH_CLIENT_SECRET: env.OAUTH_CLIENT_SECRET,
                   DASHBOARD_SESSION_SECRET: env.DASHBOARD_SESSION_SECRET,
-                  DASHBOARD_ENCRYPTION_KEY: env.DASHBOARD_ENCRYPTION_KEY}' \
+                  DASHBOARD_ENCRYPTION_KEY: env.DASHBOARD_ENCRYPTION_KEY,
+                  R2_PRESIGN_ACCESS_KEY_ID: env.R2_PRESIGN_ACCESS_KEY_ID,
+                  R2_PRESIGN_SECRET_ACCESS_KEY: env.R2_PRESIGN_SECRET_ACCESS_KEY}' \
             | bunx wrangler secret bulk
 
       - name: Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)
@@ -268,7 +273,7 @@ jobs:
           # PLATFORM_OPERATORS is the console allowlist: unset/empty means "no
           # operators", the safe default. It must ride `--var` — the Worker
           # reads it from its own `vars`, never from this job's environment.
-          bunx wrangler deploy --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" 2>&1 | tee deploy.log
+          bunx wrangler deploy --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" 2>&1 | tee deploy.log
           # The deploy command succeeded: this run's SHA is what it shipped.
           # The summary key is derived from this step's outcome in the
           # always-run summary step, never from the version-id capture below.

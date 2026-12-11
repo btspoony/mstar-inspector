@@ -119,7 +119,10 @@ describe("review input objects", () => {
     const a = rowOf(db, "attempt-a").pointer!;
     const b = rowOf(db, "attempt-b").pointer!;
     expect(a).not.toBe(b);
-    expect(parseReviewInputPointer(a)?.objectId).not.toBe(parseReviewInputPointer(b)?.objectId);
+    const pa = parseReviewInputPointer(a);
+    const pb = parseReviewInputPointer(b);
+    if (pa?.kind !== "object" || pb?.kind !== "object") throw new Error("the fixtures are not legacy objects");
+    expect(pa.objectId).not.toBe(pb.objectId);
     expect(bucket.keys()).toHaveLength(2);
   });
 
@@ -416,26 +419,16 @@ describe("review input release", () => {
 });
 
 describe("final-row input deletion is a durable duty", () => {
-  test("a failed R2 delete keeps the obligation and the next pass discharges it", async () => {
+  test("D1 clears first and a failed R2 delete becomes the orphan sweep's", async () => {
     const db = createMigratedTestD1();
     seedRow(db);
     const bucket = createFakeReviewInputBucket();
     await store(db, bucket, '{"v":1}');
     db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 99 WHERE attempt_id = ?").run(ATTEMPT);
-    const pointer = rowOf(db).pointer;
 
-    // The teardown path may already have "succeeded" — this duty does not care.
+    // The pointer is cleared in the release batch; a failed object delete can no
+    // longer strand the row (and a live pointer never loses its refs).
     bucket.failDelete = true;
-    expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({
-      released: 0,
-      pending: 1,
-      faults: 1,
-      next: null,
-    });
-    expect(rowOf(db).pointer).toBe(pointer);
-    expect(bucket.keys()).toHaveLength(1);
-
-    bucket.failDelete = false;
     expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({
       released: 1,
       pending: 0,
@@ -443,7 +436,17 @@ describe("final-row input deletion is a durable duty", () => {
       next: null,
     });
     expect(rowOf(db).pointer).toBeNull();
-    expect(bucket.keys()).toEqual([]);
+    expect(bucket.keys()).toHaveLength(1);
+
+    bucket.failDelete = false;
+    expect(await releaseFinalInputs(bucket.bucket, db, { limit: 10 })).toEqual({
+      released: 0,
+      pending: 0,
+      faults: 0,
+      next: null,
+    });
+    // The object is unreferenced now: the orphan lane deletes it after retention.
+    expect(bucket.keys()).toHaveLength(1);
   });
 
   test("a corrupt final input is released without decoding it", async () => {
@@ -511,10 +514,10 @@ describe("final-row input deletion is a durable duty", () => {
     const stuck = new Set(ids.slice(0, 25).map((attemptId) => rowOf(db, attemptId).pointer!));
     for (const key of stuck) bucket.failDeleteKeys.add(key);
 
-    // The first 25 are undeliverable forever; the pass that fills its limit
-    // resumes AFTER its last key instead of retrying the same 25.
+    // A failed object delete never strands the row: D1 clears first, and the
+    // page that fills its limit resumes AFTER its last key.
     const first = await releaseFinalInputs(bucket.bucket, db, { limit: 25 });
-    expect(first).toMatchObject({ released: 0, faults: 25, next: ids[24]! });
+    expect(first).toMatchObject({ released: 25, faults: 0, next: ids[24]! });
     await writeInputSweepCursor(db, "release", first.next);
 
     const second = await releaseFinalInputs(bucket.bucket, db, {
@@ -524,8 +527,7 @@ describe("final-row input deletion is a durable duty", () => {
     expect(second.released).toBe(5);
     expect(second.next).toBeNull();
 
-    for (const attemptId of ids.slice(25)) expect(rowOf(db, attemptId).pointer).toBeNull();
-    for (const attemptId of ids.slice(0, 25)) expect(rowOf(db, attemptId).pointer).not.toBeNull();
+    for (const attemptId of ids) expect(rowOf(db, attemptId).pointer).toBeNull();
   });
 });
 
