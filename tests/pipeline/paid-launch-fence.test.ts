@@ -63,6 +63,12 @@ type SandboxDouble = {
   counts: { paidCalls: number };
   provision(marker: string, opts: { deadlineEpochMs: number }): Promise<ProvisionOutcome>;
   runMarked(marker: string, command: string): Promise<MarkedRun>;
+  writeFile(
+    marker: string,
+    path: string,
+    content: Uint8Array,
+    opts: { deadlineEpochMs: number },
+  ): Promise<{ kind: "written" } | { kind: "not-running" }>;
   runCommand(command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   destroyMarked(): Promise<DestroyOutcome>;
   destroy(): Promise<void>;
@@ -127,6 +133,12 @@ function sandboxDouble(
         stderr: "",
         exitCode: command.includes(RUNNER_PATH) ? (decision.paidExitCode ?? 0) : 0,
       };
+    },
+    async writeFile(_marker: string, path: string) {
+      events.push(`write:${path}`);
+      // Same fence as runMarked: only this attempt's own container is written to.
+      if (!container.marked) return { kind: "not-running" as const };
+      return { kind: "written" as const };
     },
     async runCommand(command: string) {
       events.push(`run:${command}`);

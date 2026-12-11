@@ -355,13 +355,26 @@ export async function backfillReviewInputs(
     if (cas.meta.changes !== 1) continue;
     if (await isFresh(bucket, key, input.retentionMs)) {
       await releaseInputClaim(db, key);
-    } else {
-      await movePointerToFreshKey(bucket, db, {
+    } else if (
+      !(await movePointerToFreshKey(bucket, db, {
         attemptId: row.attempt_id,
         from: key,
         bytes,
         retentionMs: input.retentionMs,
-      });
+      }))
+    ) {
+      // The CAS above already cleared the inline bytes: an unrepairable pointer
+      // would take them with it. Hand them back under the pointer this pass
+      // installed, so the row stays promotable, then refuse to count it.
+      await db
+        .prepare(
+          `UPDATE review_attempt_handoffs
+              SET workflow_input_key = NULL, workflow_input_json = ?
+            WHERE attempt_id = ? AND workflow_input_key = ? AND workflow_input_json IS NULL`,
+        )
+        .bind(row.legacy, row.attempt_id, key)
+        .run();
+      throw new Error("the review input object could not be repaired behind its pointer");
     }
     promoted += 1;
   }

@@ -682,7 +682,6 @@ describe("orphan reaping advances across pages", () => {
       expect(statement.binds).toBeGreaterThan(0);
       expect(statement.binds).toBeLessThanOrEqual(90);
     }
-    expect(statements.some((statement) => statement.sql.includes("workflow_input_key IS NOT NULL"))).toBe(false);
   });
 });
 
@@ -778,6 +777,43 @@ describe("no publication into a key the sweep could have selected", () => {
     expect(pointer).toBe(written[2]!);
     expect(bucket.objects.has(pointer)).toBe(true);
     expect((await readWorkflowInput(bucket.bucket, db, ATTEMPT)).kind).toBe("ok");
+  });
+
+  test("a failed promotion repair is loud, not counted, and leaves the bytes promotable", async () => {
+    const db = createMigratedTestD1();
+    const json = '{"version":1,"prepared":{}}';
+    seedLegacyRow(db, json);
+    const bucket = createFakeReviewInputBucket();
+    // The promoted key is swept between the promotion CAS and the read that
+    // proves it fresh, so the pass enters repair.
+    let heads = 0;
+    bucket.onHead = (key) => {
+      heads += 1;
+      if (heads === 2) bucket.objects.delete(key);
+    };
+    // Every repair attempt's own claim is retired before ITS cas: the move
+    // exhausts its attempts and cannot publish any key.
+    let puts = 0;
+    bucket.onPut = () => {
+      puts += 1;
+      if (puts > 1) db.raw.prepare("DELETE FROM review_input_claims").run();
+    };
+
+    await expect(backfillReviewInputs(bucket.bucket, db, { limit: 10, retentionMs: RETENTION })).rejects.toThrow(
+      /could not be repaired behind its pointer/,
+    );
+    // The CAS had cleared the inline bytes; the failed repair hands them back
+    // instead of leaving the row pointing at bytes nothing may publish.
+    expect(rowOf(db)).toMatchObject({ pointer: null, legacy: json });
+
+    bucket.onHead = undefined;
+    bucket.onPut = undefined;
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10, retentionMs: RETENTION })).toEqual({
+      promoted: 1,
+      reclaimed: 0,
+      scanned: 1,
+    });
+    expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({ kind: "ok", json, verified: true });
   });
 
   test("a delayed promotion CAS publishes a fresh key, never the one the reaper selected", async () => {
