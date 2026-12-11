@@ -184,6 +184,7 @@ import {
   lastStageField,
   openGateSecrets,
   runReviewAttempt,
+  ConfigDecisionMovedError,
   runnerProviderConfigDocumentBytes,
   runnerProviderConfigJson,
   readGateSecretsEnvelope,
@@ -3838,6 +3839,16 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
   if (err instanceof MovedHeadError && ctx.phase === "prepare") {
     return { ...base, class: "moved-head", phase: "prepare" };
   }
+  if (err instanceof ConfigDecisionMovedError) {
+    // The launch-time CAS lost to a competing decision: the paid step never
+    // started, and the public classification is the same truthful one.
+    return {
+      ...base,
+      class: "failure",
+      code: "review.input.config_changed",
+      sendAttemptPublicationId: null,
+    };
+  }
   if (err instanceof WorkflowInputConfigChangedError) {
     // The attempt was charged before this decision: the record must say the
     // configuration changed, never that nothing was charged.
@@ -5285,6 +5296,7 @@ export async function reviewAttempt(
   // artifact) must not take a new paid step. The typed refusal classifies as
   // `review.input.oversized`, so the settlement states it cost nothing.
   const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  let launchDecision: string | undefined;
   if (admittedDecision !== null) {
     const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
     const binding = configBindingState(admittedDecision, providerConfig);
@@ -5302,8 +5314,9 @@ export async function reviewAttempt(
       if (binding !== "ok" || !proofsMatch) {
         throw new WorkflowInputConfigChangedError(admittedDecision.headSha);
       }
+      launchDecision = providerConfig.digest;
     } else {
-      await resolveUnchargedDecision(
+      launchDecision = await resolveUnchargedDecision(
         deps,
         ref,
         admittedDecision,
@@ -5334,6 +5347,9 @@ export async function reviewAttempt(
       reconFacts: prepared.reconFacts,
       modelOverrides: runner.modelOverrides,
       customProviders: runner.customProviders,
+      ...(launchDecision === undefined
+        ? {}
+        : { decision: { providerConfigDigest: launchDecision } }),
       recheckInput: prepared.recheckInput,
       recheckAssignmentMaxBytes: prepared.recheckAssignmentMaxBytes,
       prContext: prepared.prContext,
@@ -7867,7 +7883,7 @@ async function resolveUnchargedDecision(
   level: ReviewLevel,
   headSha: string,
   usageWorkspaceId: string,
-): Promise<void> {
+): Promise<string> {
   const db = deps.env.DB as unknown as D1Like;
   if (await chargeEvidenceForReview(deps, ref.attemptId)) {
     throw new WorkflowInputConfigChangedError(headSha);
@@ -7908,7 +7924,7 @@ async function resolveUnchargedDecision(
       if (!rebound) {
         const facts = await rereadDecisionFacts(deps, ref, providerConfig);
         if (facts.kind === "charged") throw new WorkflowInputConfigChangedError(headSha);
-        if (facts.kind === "already-ours") return;
+        if (facts.kind === "already-ours") return providerConfig.digest;
         if (facts.kind === "settled") {
           throw new Error("the attempt was settled before its charge — a new attempt is required");
         }
@@ -7918,7 +7934,7 @@ async function resolveUnchargedDecision(
         throw new Error("the input decision changed concurrently — retrying the review step");
       }
     }
-    return;
+    return providerConfig.digest;
   }
   let decisionDigest = admission.providerConfigDigest;
   if (binding === "changed" || decisionDigest === undefined) {
@@ -7965,6 +7981,7 @@ async function resolveUnchargedDecision(
   if (!ownCharge || !bindingMatches) {
     throw new WorkflowInputConfigChangedError(headSha);
   }
+  return providerConfig.digest;
 }
 
 /** Measure the provider members the runner document will carry right now. */

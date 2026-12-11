@@ -424,6 +424,51 @@ SET state = 'launched', launched_at_ms = ?
 WHERE attempt_id = ? AND state = 'provisioned'
 `;
 
+/**
+ * The launch-time DECISION fence: the paid step may start only while the
+ * attempt's admission still binds EXACTLY the runner configuration this
+ * callback measured, and no no-charge refusal has replaced it. A competing
+ * callback that rebound or charged a different configuration wins the race at
+ * this statement, so a stale runner never executes.
+ */
+const CLAIM_LAUNCH_DECISION_SQL = `
+UPDATE review_launches
+SET state = 'launched', launched_at_ms = ?
+WHERE attempt_id = ? AND state = 'provisioned'
+  AND EXISTS (SELECT 1 FROM review_attempt_handoffs h
+               WHERE h.attempt_id = ?
+                 AND h.settled_ms IS NULL
+                 AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL
+                 AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?)
+`;
+
+/** The paid step's decision moved under this callback: nothing may launch. */
+export class ConfigDecisionMovedError extends Error {
+  constructor(attemptId: string) {
+    super(`attempt ${attemptId}: the provider configuration decision moved before the paid step — refusing to launch`);
+    this.name = "ConfigDecisionMovedError";
+  }
+}
+
+/** Whether the handoff still binds this exact configuration (and no refusal). */
+async function decisionStillHolds(
+  db: D1Like,
+  attemptId: string,
+  providerConfigDigest: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present FROM review_attempt_handoffs h
+        WHERE h.attempt_id = ?
+          AND h.settled_ms IS NULL
+          AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL
+          AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`,
+    )
+    .bind(attemptId, providerConfigDigest)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
 const COMPLETE_LAUNCH_SQL = `
 UPDATE review_launches
 SET state = 'persisted', persisted_at_ms = ?, result_json = ?, gate_secrets_enc = ?, result_outcome = 'persisted'
@@ -659,7 +704,8 @@ export type LaunchClaim =
   | { ok: false; reason: "already-launched" }
   | { ok: false; reason: "persisted"; execution: ReviewAttemptExecution }
   | { ok: false; reason: "failed" }
-  | { ok: false; reason: "no-claim" };
+  | { ok: false; reason: "no-claim" }
+  | { ok: false; reason: "decision-moved" };
 
 /**
  * Claim the right to provision this attempt's container. `claimed` means THIS
@@ -745,9 +791,27 @@ export async function claimReviewLaunch(
   db: D1Like,
   attemptId: string,
   nowMs: number,
+  /**
+   * The exact provider configuration this callback measured. When given, the
+   * claim is a CAS on the durable admission binding: a competing callback that
+   * rebound or charged another configuration makes this launch lose.
+   */
+  decision?: { providerConfigDigest: string },
 ): Promise<LaunchClaim> {
-  const written = await db.prepare(CLAIM_LAUNCH_SQL).bind(nowMs, attemptId).run();
+  const written =
+    decision === undefined
+      ? await db.prepare(CLAIM_LAUNCH_SQL).bind(nowMs, attemptId).run()
+      : await db
+          .prepare(CLAIM_LAUNCH_DECISION_SQL)
+          .bind(nowMs, attemptId, attemptId, decision.providerConfigDigest)
+          .run();
   if (written.meta.changes === 1) return { ok: true };
+  if (
+    decision !== undefined &&
+    !(await decisionStillHolds(db, attemptId, decision.providerConfigDigest))
+  ) {
+    return { ok: false, reason: "decision-moved" };
+  }
   const verdict = launchVerdict(await readReviewLaunch(db, attemptId));
   switch (verdict.kind) {
     case "persisted":
@@ -2867,6 +2931,11 @@ export async function runReviewAttempt(input: {
   seats?: number;
   progress: ReviewAttemptProgress;
   attemptId: string;
+  /**
+   * The admitted provider decision this callback resolved. Present on every
+   * attempt with a decision row; the launch claim is then a CAS on it.
+   */
+  decision?: { providerConfigDigest: string };
   targetId?: string;
   usageWorkspaceId?: string;
 }): Promise<ReviewAttemptExecution> {
@@ -3033,7 +3102,12 @@ export async function runReviewAttempt(input: {
   }
   let launch: LaunchClaim;
   try {
-    launch = await claimReviewLaunch(deps.env.DB, attemptId, Date.now());
+    launch = await claimReviewLaunch(
+      deps.env.DB,
+      attemptId,
+      Date.now(),
+      input.decision === undefined ? undefined : { providerConfigDigest: input.decision.providerConfigDigest },
+    );
   } catch (err) {
     if (err instanceof AttemptUnknownError) throw err;
     const detail = redactExactSecrets(
@@ -3051,6 +3125,7 @@ export async function runReviewAttempt(input: {
       progress.runnerReturned = true;
       return launch.execution;
     }
+    if (launch.reason === "decision-moved") throw new ConfigDecisionMovedError(attemptId);
     throw new AttemptUnknownError(
       `attempt ${attemptId}: another entry owns the paid step (${launch.reason}) — refusing a second launch`,
       launch.reason === "failed"

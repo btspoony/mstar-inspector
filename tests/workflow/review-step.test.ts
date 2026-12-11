@@ -1494,6 +1494,145 @@ describe("the artifact-reference handoff", () => {
     return { h, db, ref, cached, originalDigest: original.digest, payload };
   }
 
+  /** The elected state: the metering-fault row SURVIVES (the prepare's election). */
+  function resetKeepingMetering(db: TestD1): void {
+    db.raw
+      .prepare("DELETE FROM review_failures WHERE id = ? OR (head_sha = ? AND error_code <> 'review.metering.unrecorded')")
+      .run(ATTEMPT_ID, SHA);
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settled_ms = NULL, settle_attempt_ms = NULL, settling_ms = NULL,
+                settled_effects = NULL, adoption_fence = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+  }
+
+  /** Apply a competing decision change at the launch-claim statement. */
+  function beforeLaunchClaim(db: TestD1, apply: () => void) {
+    return (deps: { env: { DB: unknown } }): void => {
+      let fired = false;
+      const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            if (!fired && sql.includes("SET state = 'launched'")) {
+              fired = true;
+              apply();
+            }
+            return real.prepare(sql);
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      };
+    };
+  }
+
+  async function electedAfterMeteringFault() {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    deps.env = { ...deps.env, DB: chargeFailingDb(db) };
+    const store = new Map<string, unknown>();
+    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
+      () => undefined,
+    );
+    const cached = store.get("prepare") as { outcome: { kind: string; artifact?: unknown } };
+    expect(cached.outcome.kind).toBe("prepared");
+    expect(usageCount(db)).toBe(0);
+    expect(
+      db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.metering.unrecorded'")
+        .get(),
+    ).toEqual({ n: 1 });
+    resetKeepingMetering(db);
+    return { h, db, ref, cached };
+  }
+
+  test("the elected continuation launches once when its configuration still holds", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    const { error } = await replayWith(h, db, ref, cached);
+
+    // Intentional RP-only election: the review runs once, uncharged.
+    expect(error).toBeNull();
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(ATTEMPT_ID),
+    ).toEqual({ n: 0 });
+  });
+
+  test("an elected continuation loses the launch when a competing rebind lands first", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      beforeLaunchClaim(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+      })(deps as never);
+    });
+
+    // The stale runner never launches; the durable decision is the competitor's.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(0);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe("c".repeat(64));
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
+  test("an elected continuation loses the launch when a competing charge lands first", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      beforeLaunchClaim(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+        db.raw
+          .prepare(
+            `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+             VALUES ('review-competitor', 1, ?, 'default', ?)`,
+          )
+          .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+      })(deps as never);
+    });
+
+    // The competitor's binding + charge win; the stale runner never executes.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
   test("a cached prepare replay with the ORIGINAL fitting configuration bills once", async () => {
     const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
 
