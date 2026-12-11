@@ -194,6 +194,10 @@ function makeEnv(overrides: Partial<PipelineEnv> = {}): PipelineEnv {
     IDEMPOTENCY_KV: kv as never,
     SANDBOX: {} as never,
     REVIEW_INPUT_BUCKET: createFakeReviewInputBucket().bucket,
+    REVIEW_INPUT_ACCOUNT_ID: "test-account",
+    REVIEW_INPUT_BUCKET_NAME: "test-review-input",
+    R2_PRESIGN_ACCESS_KEY_ID: "test-presign-key",
+    R2_PRESIGN_SECRET_ACCESS_KEY: "test-presign-secret",
     DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
     ...overrides,
   };

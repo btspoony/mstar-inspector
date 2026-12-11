@@ -447,6 +447,13 @@ export type FakeSandboxState = {
   runnerStdout: string;
   runnerStderr: string;
   runnerExitCode: number;
+  /** The attempt marker of the most recent runner-input write. */
+  lastAttemptId?: string;
+  /** The DB the current run uses, so a write-time hook can resolve the snapshot. */
+  activeDb?: unknown;
+  /** The descriptor resolved against the snapshot BEFORE settlement releases it. */
+  resolvedRunnerInput?: Record<string, unknown>;
+  onRunnerInput?: (content: Uint8Array) => void | Promise<void>;
   error: Error | undefined;
   runnerError: Error | undefined;
   destroyCalls: number;
@@ -757,7 +764,9 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
       return answerCommand(cmd, opts, state);
     }),
     writeFile: mock(
-      async (_marker: string, path: string, content: Uint8Array, opts?: { deadlineEpochMs: number }) => {
+      async (marker: string, path: string, content: Uint8Array, opts?: { deadlineEpochMs: number }) => {
+        state.lastAttemptId = marker.replace("mstar.review-attempt/v1:", "").trim() || undefined;
+        await state.onRunnerInput?.(content);
         state.calls.push({
           cmd: `${WRITE_INPUT_FILE}:${path}`,
           opts: { path, bytes: content.byteLength, deadlineEpochMs: opts?.deadlineEpochMs },

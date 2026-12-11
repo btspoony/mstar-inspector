@@ -7,7 +7,11 @@ import type { MarkedRun, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { ReviewCommenter } from "../../src/pipeline/comment";
 import type { TestD1 } from "../store/helpers";
 import type { CommenterCall, FakeCommenterState } from "./review-commenter";
-import { createFakeReviewInputBucket, type FakeReviewInputBucket } from "./review-input-bucket";
+import {
+  createFakeReviewInputBucket,
+  resolvedRunnerInput,
+  type FakeReviewInputBucket,
+} from "./review-input-bucket";
 import { createFakeCommenter, initialFakeCommenterState } from "./review-commenter";
 import type { FakeSandboxState, TestLogLine } from "./consumer-fixtures";
 import {
@@ -122,6 +126,19 @@ export function createConsumerHarness(): ConsumerHarness {
     startAttempt: inlineWorkflowStarter(successorEnqueues),
   };
 
+  // Resolve the descriptor against the snapshot WHILE the attempt still owns it:
+  // settlement releases the pointer before a test can inspect it afterwards.
+  sandbox.onRunnerInput = async (content: Uint8Array) => {
+    const descriptor = JSON.parse(new TextDecoder().decode(content)) as Record<string, unknown>;
+    if (descriptor.artifact === undefined || sandbox.lastAttemptId === undefined || sandbox.activeDb === undefined) {
+      return;
+    }
+    sandbox.resolvedRunnerInput = await resolvedRunnerInput(
+      { sandbox: { writtenInputJson: JSON.stringify(descriptor), lastAttemptId: sandbox.lastAttemptId }, reviewInputBucket },
+      sandbox.activeDb as never,
+    );
+  };
+
   const { lines: logLines, log: testLog } = createTestLog();
 
   const kvState: ConsumerHarness["kvState"] = {
@@ -150,7 +167,7 @@ export function createConsumerHarness(): ConsumerHarness {
   const messageAckCalls: ConsumerHarness["messageAckCalls"] = [];
 
   async function makeEnv(envOverrides: Partial<PipelineEnv> = {}): Promise<PipelineEnv> {
-    return {
+    const env = {
       DB: envOverrides.DB ?? ((await createSeededTestD1()) as never),
       IDEMPOTENCY_KV: kv as never,
       SANDBOX: {} as never,
@@ -162,6 +179,8 @@ export function createConsumerHarness(): ConsumerHarness {
       DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
       ...envOverrides,
     };
+    sandbox.activeDb = env.DB;
+    return env;
   }
 
   function makeBatch(payload: ReviewJobPayload): MessageBatch<ReviewJobPayload> {
