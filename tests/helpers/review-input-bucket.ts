@@ -183,9 +183,17 @@ export async function resolvedRunnerInput(
   db: D1Like,
 ): Promise<Record<string, unknown>> {
   if (harness.sandbox.resolvedRunnerInput !== undefined) return harness.sandbox.resolvedRunnerInput;
-  const descriptor = JSON.parse(harness.sandbox.writtenInputJson ?? "{}") as Record<string, unknown>;
+  const written = harness.sandbox.writtenInputJson;
+  if (written === undefined) {
+    throw new Error("no runner input was written — the assertion would be vacuous");
+  }
+  const descriptor = JSON.parse(written) as Record<string, unknown>;
+  // A legacy whole-document write has no artifact and is already complete.
+  if (descriptor.artifact === undefined) return descriptor;
   const attemptId = harness.sandbox.lastAttemptId;
-  if (descriptor.artifact === undefined || attemptId === undefined) return descriptor;
+  if (attemptId === undefined) {
+    throw new Error("the runner descriptor has no attempt marker, so its snapshot cannot be resolved");
+  }
   const read = await readWorkflowInput(harness.reviewInputBucket.bucket, db, attemptId);
   if (read.kind !== "ok") throw new Error(`the runner snapshot is not readable: ${read.kind}`);
   const prepared = (JSON.parse(read.json) as { prepared?: Record<string, unknown> }).prepared ?? {};

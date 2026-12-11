@@ -588,28 +588,13 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
   });
 
   test("a structurally malformed recheck row is unverifiable at the Worker boundary", async () => {
-    h.sandbox.diffStdout = oversizedAuthDiff(200);
+    // Everything about the row is VALID and catalog-backed; only the extra key
+    // is wrong, so the rejection proves exact-key strictness alone.
+    const valid = JSON.parse(recheckDocWith({})) as { results: Array<{ evidence: Record<string, unknown> }> };
+    h.sandbox.diffStdout = VALID_DIFF;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    h.sandbox.recheckFileContent = JSON.stringify({
-      schema: "mstar.recheck/v1",
-      headSha: SHA,
-      results: [
-        {
-          rowId: TARGET_ROW_ID,
-          disposition: "addressed",
-          reason: "verified-fix",
-          evidence: {
-            kind: "current-code",
-            sliceId: "ev-1",
-            startLine: 190,
-            endLine: 190,
-            quote: "const v190 = 1;",
-            explanation: "Structurally invalid: the evidence carries an extra key.",
-            extra: true,
-          },
-          relatedCurrentFindingIndexes: [],
-        },
-      ],
+    h.sandbox.recheckFileContent = recheckDocWith({
+      evidence: { ...valid.results[0]!.evidence, extra: true },
     });
     const db = await createSeededTestD1();
     await seedPriorPublication(db);
