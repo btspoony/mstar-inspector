@@ -481,6 +481,29 @@ describe("collection refuses an unproven container", () => {
     expect(sandbox.events.filter((event) => event.includes("bun run"))).toEqual([]);
   });
 
+  test("a rejected file-write RPC retains no document text in its cause", async () => {
+    const db = createMigratedTestD1();
+    await claimReviewAttempt(db, ATTEMPT_A, Date.now(), null);
+    const sandbox = attemptSandboxDouble({});
+    const fragment = "review-snippet-alpha-not-a-secret";
+    sandbox.writeFile = async () => {
+      throw new Error(`rpc rejected payload ${fragment}`);
+    };
+
+    let thrown: unknown;
+    try {
+      await runReviewAttempt(executionInput(sandbox, db));
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(AttemptUnknownError);
+    const failure = thrown as InstanceType<typeof AttemptUnknownError>;
+    expect(failure.code).toBe("review.paid.reply_lost");
+    expect(failure.cause).not.toContain(fragment);
+    expect(failure.cause).toContain("the runner input file RPC failed");
+  });
+
   test("a rejected guarded read is unknown, not an unreadable document", async () => {
     const db = createMigratedTestD1();
     await claimReviewAttempt(db, ATTEMPT_A, Date.now(), null);

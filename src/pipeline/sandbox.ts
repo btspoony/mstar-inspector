@@ -1,6 +1,6 @@
 
 import { DurableObject } from "cloudflare:workers";
-import { Files } from "@cloudflare/sandbox";
+import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import type { SandboxObservation, SandboxProcessState } from "./sandbox-observation";
 import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
 import { REDACTED, redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
@@ -485,6 +485,20 @@ export type WriteFileOutcome =
   | { kind: "deadline-spent"; remainingMs: number }
   | { kind: "retired" }
   | { kind: "failed"; cause: string };
+
+/**
+ * The cause of a write fault, proven input-free: our OWN sentence plus, for a
+ * typed SDK file error, its fixed errno CODE. The SDK/transport message is
+ * never retained — it is arbitrary text that may echo a document fragment, and
+ * a fragment of ordinary source is not a recognizable secret shape.
+ */
+function writeFailureCause(err: unknown, openedAtMs: number): string {
+  const code = SandboxFileError.is(err) ? err.code : undefined;
+  return constantCause(
+    code === undefined ? "the sandbox file write failed" : `the sandbox file write failed (${code})`,
+    openedAtMs,
+  );
+}
 
 /** Locked contract (compass contracts B). */
 export type ReviewSandbox = {
@@ -1142,7 +1156,7 @@ export class SandboxV1 extends DurableObject {
         return { kind: "written" };
       } catch (err) {
         if (deadlineEpochMs - Date.now() <= 0) return { kind: "deadline-spent", remainingMs: 0 };
-        return { kind: "failed", cause: execCause(err, openedAtMs, { values: [], complete: true }) };
+        return { kind: "failed", cause: writeFailureCause(err, openedAtMs) };
       }
     });
   }

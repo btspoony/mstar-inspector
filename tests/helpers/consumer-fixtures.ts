@@ -349,15 +349,17 @@ const DEFAULT_GITOPS = gitOpsCommandsFor({
  * note: The runner exec for EVERY legal tier, with and without the optional
  * `--recheck-out`: the consumer forwards the resolved review depth verbatim.
  */
-/** note: The paid runner's command shapes — the boundary a case can assert was never reached. */
-export const RUNNER_CMDS: ReadonlySet<string> = new Set(
-  REVIEW_LEVELS.flatMap((level) => [
-    runnerCommand(RUNNER_PATH, level, RUNNER_INPUT_PATH),
-    runnerCommand(RUNNER_PATH, level, RUNNER_INPUT_PATH, RECHECK_OUTPUT_PATH),
-    runnerCommand(RUNNER_PATH, level, RUNNER_INPUT_PATH, undefined, REPORT_OUTPUT_PATH),
-    runnerCommand(RUNNER_PATH, level, RUNNER_INPUT_PATH, RECHECK_OUTPUT_PATH, REPORT_OUTPUT_PATH),
-  ]),
+/**
+ * The paid runner's command SHAPES — the boundary a case can assert was never
+ * reached. The input path carries a per-execution UUID suffix, so the shapes
+ * are prefix-matched rather than enumerated.
+ */
+const RUNNER_CMD_PREFIXES = REVIEW_LEVELS.map(
+  (level) => `bun run '${RUNNER_PATH}' --level '${level}' --input '${RUNNER_INPUT_PATH}.`,
 );
+export const RUNNER_CMDS = {
+  has: (command: string): boolean => RUNNER_CMD_PREFIXES.some((prefix) => command.startsWith(prefix)),
+};
 const DIFF_READ = boundedFileReadCommand(DIFF_PATH, DIFF_PREFETCH_MAX_BYTES);
 const RECHECK_DOC_READ = readRecheckCommand(RECHECK_OUTPUT_PATH);
 const RECHECK_STATUS_READ = readRecheckStatusCommand(RECHECK_STATUS_PATH);
@@ -747,7 +749,7 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
     writeFile: mock(
       async (_marker: string, path: string, content: Uint8Array, opts?: { deadlineEpochMs: number }) => {
         state.calls.push({
-          cmd: `${WRITE_INPUT_FILE}`,
+          cmd: `${WRITE_INPUT_FILE}:${path}`,
           opts: { path, bytes: content.byteLength, deadlineEpochMs: opts?.deadlineEpochMs },
         });
         const outcome: WriteFileOutcome["kind"] =

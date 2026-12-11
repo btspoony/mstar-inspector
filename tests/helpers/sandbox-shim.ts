@@ -17,6 +17,11 @@ export function isShimWrite(cmd: readonly string[]): boolean {
   return cmd[0] === SHIM_PATH && cmd[1] === "write";
 }
 
+/** True when `cmd` is the shim's `rename` operation. */
+export function isShimRename(cmd: readonly string[]): boolean {
+  return cmd[0] === SHIM_PATH && cmd[1] === "rename";
+}
+
 /** The one path a shim write targets (`cmd[2]`). */
 export function shimWritePath(cmd: readonly string[]): string {
   return cmd[2] ?? "";
@@ -24,9 +29,14 @@ export function shimWritePath(cmd: readonly string[]): string {
 
 /**
  * The fake process for one shim write: stdin collects the document, stdout
- * carries the opening + terminal success frames, exit code 0.
+ * carries the opening + terminal success frames, exit code 0. `gate` models a
+ * stalled transport: the chunk is delivered (and recorded by the caller) only
+ * when the gate resolves — possibly AFTER the SDK aborted the call.
  */
-export function fakeShimWriteProcess(onBytes: (chunk: Uint8Array) => void) {
+export function fakeShimWriteProcess(
+  onBytes: (chunk: Uint8Array) => void,
+  opts?: { gate?: Promise<void> },
+) {
   const stdout = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(SUCCESS_FRAME);
@@ -36,7 +46,11 @@ export function fakeShimWriteProcess(onBytes: (chunk: Uint8Array) => void) {
   });
   const stdin = new WritableStream<Uint8Array>({
     write(chunk) {
-      onBytes(chunk);
+      if (opts?.gate === undefined) {
+        onBytes(chunk);
+        return;
+      }
+      return opts.gate.then(() => onBytes(chunk));
     },
   });
   return {

@@ -94,7 +94,7 @@ import {
   observeSandbox,
   type SandboxObserve,
 } from "./sandbox-observer";
-import { execCause, execSensitiveValues } from "./sandbox-errors";
+import { constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import type { ShellCommand } from "./shell-command";
 
 /**
@@ -3031,6 +3031,9 @@ export async function runReviewAttempt(input: {
   // The document WRITTEN to the sandbox file is artifact + provider
   // configuration + framing: bound the document itself, not only the artifact,
   // before any write or exec.
+  // A fresh path per execution: a write the SDK aborts can never touch the file
+  // a later retry uses, even if the old shim's process is not yet quiescent.
+  const runnerInputPath = `${RUNNER_INPUT_PATH}.${crypto.randomUUID()}`;
   const runnerInputJson = JSON.stringify(runnerInput);
   const runnerInputBytes = new TextEncoder().encode(runnerInputJson);
   if (runnerInputBytes.byteLength > RUNNER_DOCUMENT_MAX_BYTES) {
@@ -3049,13 +3052,15 @@ export async function runReviewAttempt(input: {
   const writeStartedAt = Date.now();
   let writeInput: Awaited<ReturnType<ReviewSandbox["writeFile"]>>;
   try {
-    writeInput = await sandbox.writeFile(attemptMarker(attemptId), RUNNER_INPUT_PATH, runnerInputBytes, {
+    writeInput = await sandbox.writeFile(attemptMarker(attemptId), runnerInputPath, runnerInputBytes, {
       deadlineEpochMs: Math.min(deadlineMs, Date.now() + inputWriteTimeoutMs),
     });
-  } catch (err) {
+  } catch {
+    const cause = constantCause("the runner input file RPC failed", writeStartedAt);
     throw new AttemptUnknownError(
-      `the attempt container could not be read at the review step (reply-lost) — ${execCause(err, writeStartedAt, { values: [RUNNER_INPUT_PATH], complete: true })} — nothing may be concluded`,
+      `the attempt container could not be read at the review step (reply-lost) — ${cause} — nothing may be concluded`,
       "review.paid.reply_lost",
+      cause,
     );
   }
   switch (writeInput.kind) {
@@ -3110,7 +3115,7 @@ export async function runReviewAttempt(input: {
   const runnerCmd = runnerCommand(
     RUNNER_PATH,
     level,
-    RUNNER_INPUT_PATH,
+    runnerInputPath,
     recheckInput !== undefined ? RECHECK_OUTPUT_PATH : undefined,
     prContext !== undefined ? REPORT_OUTPUT_PATH : undefined,
   );

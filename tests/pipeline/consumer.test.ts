@@ -191,7 +191,7 @@ function runnerExecDeadline(): number | undefined {
 }
 
 function inputWriteOpts(): { deadlineEpochMs?: number; bytes?: number } | undefined {
-  const write = h.sandbox.calls.find((c) => c.cmd === WRITE_INPUT_FILE);
+  const write = h.sandbox.calls.find((c) => c.cmd.startsWith(WRITE_INPUT_FILE));
   return write?.opts as { deadlineEpochMs?: number; bytes?: number } | undefined;
 }
 
@@ -492,9 +492,9 @@ describe("createReviewConsumer", () => {
       expect.stringContaining("gh pr diff '42' --repo 'acme/widgets'"),
       expect.stringContaining("git apply --numstat '/workspace/pr.diff'"),
       expect.stringContaining("gh pr view '42' --repo 'acme/widgets' --json body"),
-      WRITE_INPUT_FILE,
+      expect.stringContaining(WRITE_INPUT_FILE),
       expect.stringContaining(
-        "bun run '/opt/runner/packages/runner/src/runner.ts' --level 'default' --input '/workspace/review-input.json'",
+        "bun run '/opt/runner/packages/runner/src/runner.ts' --level 'default' --input '/workspace/review-input.json.",
       ),
       expect.stringContaining("review-applied-model.json"),
       expect.stringContaining("review-token-usage.json"),
@@ -527,7 +527,7 @@ describe("createReviewConsumer", () => {
       timeout: PR_CONTEXT_EXEC_TIMEOUT_MS,
     });
     expect(h.sandbox.calls[5]!.opts).toEqual({
-      path: "/workspace/review-input.json",
+      path: expect.stringMatching(/^\/workspace\/review-input\.json\.[0-9a-f-]{36}$/),
       bytes: expect.any(Number),
       deadlineEpochMs: expect.any(Number),
     });
@@ -643,13 +643,13 @@ describe("createReviewConsumer", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const writeIndex = h.sandbox.calls.findIndex((c) => c.cmd === WRITE_INPUT_FILE);
+    const writeIndex = h.sandbox.calls.findIndex((c) => c.cmd.startsWith(WRITE_INPUT_FILE));
     expect(writeIndex).toBeGreaterThanOrEqual(0);
     const inputJson = h.sandbox.writtenInputJson!;
     expect(Buffer.byteLength(inputJson)).toBeGreaterThan(128 * 1024);
     expect(h.sandbox.calls.every((c) => !c.cmd.includes(inputJson.slice(0, 256)))).toBe(true);
     const runnerCmd = h.sandbox.calls[writeIndex + 1]!.cmd;
-    expect(runnerCmd).toContain("--input '/workspace/review-input.json'");
+    expect(runnerCmd).toContain("--input '/workspace/review-input.json.");
     expect(runnerCmd).not.toContain(inputJson.slice(0, 256));
     const written = JSON.parse(inputJson) as { reconFacts: string[] };
     expect(written.reconFacts).toHaveLength(2 + 2_800);
@@ -667,8 +667,12 @@ describe("createReviewConsumer", () => {
     expect(Buffer.byteLength(inputJson)).toBeGreaterThan(2 * 1024 * 1024);
     const written = JSON.parse(inputJson) as { reconFacts: string[] };
     expect(written.reconFacts).toHaveLength(2 + 40_000);
-    const write = h.sandbox.calls.find((call) => call.cmd === WRITE_INPUT_FILE)!;
+    const write = h.sandbox.calls.find((call) => call.cmd.startsWith(WRITE_INPUT_FILE))!;
     expect((write.opts as { bytes: number }).bytes).toBe(Buffer.byteLength(inputJson));
+    // The paid runner reads the SAME per-execution path the write targeted.
+    const inputPath = (write.opts as { path: string }).path;
+    expect(inputPath).toMatch(/^\/workspace\/review-input\.json\.[0-9a-f-]{36}$/);
+    expect(h.sandbox.calls.find((call) => call.cmd.startsWith("bun run"))!.cmd).toContain(`--input '${inputPath}'`);
     expect(reviewCount(db)).toBe(1);
     expect(failureRows(db)).toHaveLength(0);
   });
@@ -2409,7 +2413,7 @@ describe("createReviewConsumer", () => {
       await expect(consumer(h.makeBatch(makePayload()))).resolves.toBeUndefined();
     });
 
-    expect(h.sandbox.calls.some((c) => c.cmd === WRITE_INPUT_FILE)).toBe(false);
+    expect(h.sandbox.calls.some((c) => c.cmd.startsWith(WRITE_INPUT_FILE))).toBe(false);
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--input"))).toBe(false);
     expect(failureRows(db)).toHaveLength(1);
     expect(String(failureRows(db)[0]!.error)).toContain("budget-exhausted:");
@@ -4496,7 +4500,7 @@ describe("createReviewConsumer", () => {
     // Concurrent groups add commands without windows: the recheck pair bills
     // `recheck-reads` once (+1) and the token-usage read rides
     // `applied-model-read` (+1), so issued = billed + 2.
-    const inputWrite = h.sandbox.calls.filter((call) => call.cmd === WRITE_INPUT_FILE);
+    const inputWrite = h.sandbox.calls.filter((call) => call.cmd.startsWith(WRITE_INPUT_FILE));
     expect(inputWrite).toHaveLength(1);
     expect((inputWrite[0]!.opts as { deadlineEpochMs?: number }).deadlineEpochMs).toBeGreaterThan(Date.now());
     expect(timed.length + inputWrite.length + captured.length + postRunner.length).toBe(

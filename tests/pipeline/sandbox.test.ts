@@ -50,6 +50,12 @@ let execStdinEof = false;
 let stdinEvents: string[] = [];
 /** The chunks the sandbox-shim file write received. */
 let shimWriteChunks: Uint8Array[] = [];
+/** The fake container's file system: what each shim write finally delivered. */
+let shimFiles: Map<string, Uint8Array> = new Map();
+/** A stalled transport: the chunk lands only when this resolves. */
+let shimWriteGate: Promise<void> | undefined;
+/** A fault the shim/transport throws before any byte lands. */
+let shimWriteError: Error | undefined;
 let stdinWriteSawDrain = false;
 let drainStarted = false;
 let openWriteGate: () => void = () => {};
@@ -81,7 +87,19 @@ function makeContainer(): FakeContainer {
     exec: mock(async (cmd: string[], opts?: unknown) => {
       execCalls.push({ cmd, opts });
       if (execError) throw execError;
-      if (isShimWrite(cmd)) return fakeShimWriteProcess((chunk) => shimWriteChunks.push(chunk)) as never;
+      if (isShimWrite(cmd)) {
+        if (shimWriteError !== undefined) throw shimWriteError;
+        const path = shimWritePath(cmd);
+        const chunks: Uint8Array[] = [];
+        return fakeShimWriteProcess(
+          (chunk) => {
+            chunks.push(chunk);
+            shimWriteChunks.push(chunk);
+            shimFiles.set(path, concatChunks(chunks));
+          },
+          shimWriteGate === undefined ? undefined : { gate: shimWriteGate },
+        ) as never;
+      }
       const line = cmd[cmd.length - 1] ?? "";
       if (line.includes("/tmp/mstar-review-attempt")) {
         if (line.includes("printf")) {
@@ -180,7 +198,7 @@ const {
   boundResultSummary,
 } = await import("../../src/pipeline/sandbox");
 const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
-const { fakeShimWriteProcess, isShimWrite } = await import("../helpers/sandbox-shim");
+const { fakeShimWriteProcess, isShimWrite, shimWritePath } = await import("../helpers/sandbox-shim");
 // The launcher's result cap is shared with the recovery read, so it lives beside
 // the audited in-image reads (./gitops) rather than in the container module.
 const {
@@ -240,6 +258,9 @@ function reset() {
   execStdinEof = false;
   stdinEvents = [];
   shimWriteChunks = [];
+  shimFiles = new Map();
+  shimWriteGate = undefined;
+  shimWriteError = undefined;
   stdinWriteSawDrain = false;
   drainStarted = false;
   openWriteGate = () => {};
@@ -1163,6 +1184,54 @@ describe("SandboxV1 runner-input file transport (Files.writeFile)", () => {
       kind: "marker-mismatch",
     });
     expect(execCalls.some((call) => isShimWrite(call.cmd))).toBe(false);
+  });
+
+  test("a file-write fault retains no document text in its cause", async () => {
+    reset();
+    markerBytes = MARKER;
+    // A fragment of ordinary review text — not a recognizable secret shape.
+    const fragment = "review-snippet-alpha-not-a-secret";
+    shimWriteError = new Error(`shim refused payload ${fragment}`);
+    const { sandbox } = makeDo(true);
+
+    const outcome = await sandbox.writeFile(
+      MARKER,
+      PATH,
+      encoder.encode(JSON.stringify({ snippet: fragment })),
+      { deadlineEpochMs: DEADLINE() },
+    );
+    expect(outcome.kind).toBe("failed");
+    if (outcome.kind !== "failed") return;
+    expect(outcome.cause).not.toContain(fragment);
+    expect(outcome.cause).toContain("the sandbox file write failed");
+  });
+
+  test("a write the deadline abandons cannot touch the file a later execution uses", async () => {
+    reset();
+    markerBytes = MARKER;
+    const { sandbox } = makeDo(true);
+    const first = encoder.encode(JSON.stringify({ snippet: "first-document-fragment" }));
+    const second = encoder.encode(JSON.stringify({ snippet: "second-document-fragment" }));
+    const gate = Promise.withResolvers<void>();
+    shimWriteGate = gate.promise;
+
+    // The stalled write spends its deadline and the fence returns.
+    expect((await sandbox.writeFile(MARKER, `${PATH}.first`, first, { deadlineEpochMs: Date.now() + 20 })).kind).toBe(
+      "deadline-spent",
+    );
+
+    // The retry uses a fresh path and completes while the old shim may still run.
+    shimWriteGate = undefined;
+    expect(
+      await sandbox.writeFile(MARKER, `${PATH}.second`, second, { deadlineEpochMs: DEADLINE() }),
+    ).toEqual({ kind: "written" });
+    expect(shimFiles.get(`${PATH}.second`)).toEqual(second);
+
+    // The abandoned write delivers LATE — only to its own abandoned path.
+    gate.resolve();
+    await Bun.sleep(5);
+    expect(shimFiles.get(`${PATH}.first`)).toEqual(first);
+    expect(shimFiles.get(`${PATH}.second`)).toEqual(second);
   });
 
   test("a spent deadline refuses the write without opening a shim process", async () => {
