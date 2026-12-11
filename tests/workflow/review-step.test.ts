@@ -21,6 +21,7 @@ import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
 import { RUNNER_PATH } from "../../src/pipeline/gitops";
+import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import {
   deliveryKeyOf,
@@ -38,6 +39,8 @@ import {
   MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
   MAX_CUSTOM_PROVIDER_COUNT,
   MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+  assertCustomProviderModelIds,
+  isValidCustomProviderBaseUrl,
 } from "../../src/dashboard/app-config-store";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
 import { STEP_RESULT_MAX_BYTES, WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
@@ -1191,7 +1194,7 @@ describe("the artifact-reference handoff", () => {
   function maximalProviders(count: number) {
     return Array.from({ length: count }, (_unused, index) => ({
       provider_id: `provider-${index}`,
-      base_url: `https://${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - 2)}.io/v1`,
+      base_url: `${"https://"}${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - ".io/v1".length)}.io/v1`,
       api: "openai-completions" as const,
       model_ids: Array.from({ length: MAX_CUSTOM_PROVIDER_MODEL_IDS }, (_id, model) =>
         `${model}`.padStart(MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH, "m"),
@@ -1204,33 +1207,127 @@ describe("the artifact-reference handoff", () => {
     return h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH)).length;
   }
 
+  function usageCount(db: TestD1): number {
+    return (db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get() as { n: number }).n;
+  }
+
   test("a replay whose provider configuration changed is refused before any paid step", async () => {
     const { h, db, cached, ref } = await interruptedAtReview();
     const paidBefore = paidCommandCount(h);
-    const usageBefore = db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get();
+    const usageBefore = usageCount(db);
 
     const { ran, error } = await replayWith(h, db, ref, cached, (deps) => {
       const [key, config] = [...deps.runnerConfigs][0]!;
       deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
     });
 
-    // The changed configuration is refused as an oversize input BEFORE any paid
-    // step: no runner command, no new usage charge, and a terminal failure.
+    // The changed configuration is refused BEFORE any paid step: no runner
+    // command and no NEW usage. The ORIGINAL charge stands, so the classification
+    // and its public text say exactly that.
     expect(error).toBeNull();
     expect(ran).toContain("review");
     expect(ran).toContain("settle-failure");
     expect(paidCommandCount(h)).toBe(paidBefore);
-    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual(usageBefore);
+    const usageAfter = usageCount(db);
+    expect(usageAfter).toEqual(usageBefore);
+    expect(usageAfter).toBeGreaterThan(0);
     const failure = db.raw
       .prepare("SELECT error_code FROM review_failures WHERE id = ?")
       .get(ATTEMPT_ID) as { error_code: string } | null;
-    expect(failure?.error_code).toBe("review.input.oversized");
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    const publicText = FAILURE_SUMMARIES["review.input.config_changed"];
+    expect(publicText).toContain("already charged");
+    expect(publicText).not.toContain("Nothing was charged");
     // The refusal never launched the paid command; the settlement then abandons
     // the provisioning claim.
     const launch = db.raw
       .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { state: string };
     expect(["provisioned", "abandoned"]).toContain(launch.state);
+  });
+
+  test("the crash window measures the ACTUAL configuration before recording a decision", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    // Model the crash BETWEEN the artifact write and the decision: the admission
+    // write fails, so no decision and no charge exist, while the artifact does.
+    deps.env = {
+      ...deps.env,
+      DB: {
+        prepare: (sql: string) => {
+          if (sql.includes("json_set") && sql.includes("knownInputAdmission")) {
+            throw new Error("the instance died before the decision");
+          }
+          return db.prepare(sql);
+        },
+        batch: (statements: unknown[]) => db.batch(statements as never),
+      } as never,
+    };
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {}).catch(() => undefined);
+    const crashed = db.raw
+      .prepare(
+        "SELECT workflow_input_json AS json, json_extract(payload_json, '$.knownInputAdmission') AS admission FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { json: string | null; admission: string | null };
+    expect(crashed.json).not.toBeNull();
+    expect(crashed.admission).toBeNull();
+    // The in-process crash wrote a failure row; a real death before the catch
+    // would not have, so the retry starts with none.
+    db.raw.prepare("DELETE FROM review_failures WHERE id = ?").run(ATTEMPT_ID);
+    expect(usageCount(db)).toBe(0);
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+
+    // The retry resolves a configuration far beyond the stored artifact's
+    // headroom, through the real conversion path.
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const [key, config] = [...replayDeps.runnerConfigs][0]!;
+    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    const paidBefore = paidCommandCount(h);
+    const steps: Array<{ name: string; result: unknown }> = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    const recording = { ...base, do: async (name: string, a: unknown, b?: unknown) => { const out = await inner(name, a, b); steps.push({ name, result: out }); return out; } } as unknown as WorkflowStep;
+    await runReviewAttemptWorkflow(replayDeps, ref, recording, async () => {});
+
+    // Refused BEFORE the decision is recorded, so it is also before any charge
+    // or paid command. The prepare step's typed outcome and its classified event
+    // are the durable refusal.
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      outcome: { kind: string; failure?: { code?: string } };
+    };
+    expect(prepare.outcome.kind).toBe("failed");
+    expect(prepare.outcome.failure?.code).toBe("review.input.oversized");
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+      )
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({
+      class: "adoption_input_overflow",
+    });
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(paidBefore);
+    expect(
+      db.raw
+        .prepare(
+          "SELECT json_extract(payload_json, '$.knownInputAdmission') AS admission FROM review_attempt_handoffs WHERE attempt_id = ?",
+        )
+        .get(ATTEMPT_ID),
+    ).toEqual({ admission: null });
   });
 
   test("a maximal supported configuration is admitted and the paid step runs", async () => {
@@ -1242,6 +1339,14 @@ describe("the artifact-reference handoff", () => {
     deps.background = { waitUntil: () => {} };
     const [key, config] = [...deps.runnerConfigs][0]!;
     const providers = maximalProviders(MAX_CUSTOM_PROVIDER_COUNT);
+    // The fixture is a VALID maximal declaration: exactly the supported URL
+    // length (no overflow that production validation would have refused) and
+    // model ids at their documented bound.
+    for (const provider of providers) {
+      expect(provider.base_url.length).toBe(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH);
+      expect(isValidCustomProviderBaseUrl(provider.base_url)).toBe(true);
+      expect(() => assertCustomProviderModelIds(provider.model_ids)).not.toThrow();
+    }
     deps.runnerConfigs.set(key, { ...config, customProviders: providers });
 
     await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), inlineWorkflowStep(), async () => {});
