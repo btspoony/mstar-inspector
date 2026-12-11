@@ -128,7 +128,6 @@
   }
   .page-sub { margin: var(--spacing-2) 0 0; max-width: 640px; color: var(--text-muted); font-size: var(--typo-copy-14-size); }
   .head-status { display: flex; align-items: center; gap: var(--spacing-2); }
-  .head-status-label { font-size: var(--typo-label-12-size); color: var(--text-muted); }
 
   .tabs {
     display: flex; gap: var(--spacing-6); overflow-x: auto;
@@ -341,8 +340,6 @@
         <p class="page-sub">这里显示的是此仓库当前实际生效的评审配置。直接修改某项即可覆盖工作区默认值，其余项继续跟随共享配置。</p>
       </div>
       <div class="head-status">
-        <span class="head-status-label">评审准入</span>
-        <span class="pill pill-success" id="repo-status-pill">接收新评审</span>
         <span class="pill" id="role-pill">管理员视图</span>
       </div>
     </header>
@@ -651,11 +648,6 @@
       contextBadge.className = "pill pill-accent";
       contextText.textContent = `此仓库继承 Wood's Inspector 工作区的共享配置（${inheritedCount} 项继承中，${count} 项由此仓库覆盖）`;
     }
-
-    const paused = Boolean(effectiveValue("paused"));
-    const statusPill = document.getElementById("repo-status-pill");
-    statusPill.textContent = paused ? "已暂停新评审" : "接收新评审";
-    statusPill.className = `pill ${paused ? "pill-warn" : "pill-success"}`;
 
     rowsEl.innerHTML = [
       renderRow("trigger"),

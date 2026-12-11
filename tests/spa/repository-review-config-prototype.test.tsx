@@ -1,24 +1,21 @@
 import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import { describe, expect, test } from "bun:test";
 import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
-import { renderToStaticMarkup } from "react-dom/server";
-import type { Element as DomElement, Window as DomWindow } from "happy-dom";
+import { Window, type Element as DomElement, type Window as DomWindow } from "happy-dom";
 import { isDictionaryKey, t, type DictionaryKey, type Locale } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { TargetDetailPage } from "../../src/spa/pages/TargetsPage";
 import { parseTargetDetailTab, targetDetailTabQuery } from "../../src/spa/pages/data";
 import {
-  parseTargetPolicyPayload,
   ReviewAdmissionFields,
   ReviewGateField,
   ReviewTriggerField,
-  TargetSettingsTab,
-  type TargetPolicyPayload,
   type TargetPolicySettings,
 } from "../../src/spa/pages/TargetSettingsTab";
-import { withLocation } from "./browser-stub";
-import { installDom } from "./dom";
+import { reviewDepthOptions } from "../../src/spa/pages/SettingsPage";
+import { installDom, withMarkup } from "./dom";
 
 type SettingKey = "trigger" | "depth" | "gate" | "drafts" | "paused";
 type RowState = "inherited" | "overridden" | "unreadable";
@@ -36,7 +33,6 @@ type FixtureScenario = {
     stateKey: DictionaryKey;
     overriddenCount: number;
     inheritedCount: number;
-    statusPill: "accepting" | "paused";
     states: Record<SettingKey, RowState>;
     values: Record<SettingKey, unknown>;
     editable: SettingKey[];
@@ -90,6 +86,83 @@ const FIXTURE: PrototypeFixture = JSON.parse(
     "utf8",
   ),
 ) as PrototypeFixture;
+const PROTOTYPE_HTML = readFileSync(
+  new URL("../../src/design-system/prototypes/repository-review-config.html", import.meta.url),
+  "utf8",
+);
+
+const TAB_LABEL_KEYS = [
+  "targets.tabPullRequests",
+  "targets.tabInsights",
+  "targets.settings.heading",
+  "targets.connection.heading",
+] as const;
+
+const TRIGGER_VALUE_KEYS = {
+  open: { label: "settings.triggerModeOpen", hint: "targets.settings.triggerHintOpen" },
+  every_push: { label: "settings.triggerModeEveryPush", hint: "targets.settings.triggerHintEveryPush" },
+  manual: { label: "settings.triggerModeManual", hint: "targets.settings.triggerHintManual" },
+} as const;
+
+function expectedRowValueText(key: SettingKey, scenario: FixtureScenario, locale: Locale): string {
+  const value = scenario.expected.values[key];
+  if (key === "trigger") {
+    const keys = TRIGGER_VALUE_KEYS[value as keyof typeof TRIGGER_VALUE_KEYS];
+    return `${t(locale, keys.label)} ${t(locale, keys.hint)}`;
+  }
+  if (key === "depth") {
+    const level = value === "standard" ? "default" : value;
+    const option = reviewDepthOptions(locale, "default").find((entry) => entry.value === level);
+    if (!option) throw new Error(`unknown fixture depth: ${String(value)}`);
+    return option.label;
+  }
+  if (key === "gate") {
+    if (value === null) {
+      return `${t(locale, "targets.settings.unreadableValue")} ${t(locale, "targets.settings.unreadableHint")}`;
+    }
+    const gate = value as GateValue;
+    return [
+      t(locale, "targets.settings.gateScoreValue", { score: gate.score }),
+      ...gate.verdicts,
+    ].join(" ");
+  }
+  const on = Boolean(value);
+  if (key === "drafts") {
+    return `${t(locale, on ? "targets.settings.switchOn" : "targets.settings.switchOff")} ${t(locale, on ? "targets.settings.draftsHintOn" : "targets.settings.draftsHintOff")}`;
+  }
+  return `${t(locale, on ? "targets.settings.switchOn" : "targets.settings.switchOff")} ${t(locale, on ? "targets.settings.pausedHintOn" : "targets.settings.pausedHintOff")}`;
+}
+
+/** Reads the visible leaf texts of a value cell after its sr-only label. */
+function visibleValueText(cell: DomElement, srOnlyLabel: string): string {
+  const srOnly = cell.querySelector(".sr-only");
+  expect(srOnly?.textContent?.trim().startsWith(srOnlyLabel)).toBe(true);
+  return [...cell.querySelectorAll("*")]
+    .filter((node) => !node.classList.contains("sr-only") && node.children.length === 0)
+    .map((node) => (node.textContent ?? "").replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join(" ");
+}
+
+function readSpaRowValue(row: DomElement, locale: Locale): string {
+  const label = t(locale, "targets.settings.currentValue");
+  const cells = [...row.children].filter((child) =>
+    child.querySelector(".sr-only")?.textContent?.trim().startsWith(label),
+  );
+  expect(cells, `current value cell for ${row.getAttribute("data-setting")}`).toHaveLength(1);
+  return visibleValueText(cells[0]!, label);
+}
+
+function mountPrototype(scenario: string) {
+  const match = PROTOTYPE_HTML.match(/<script>([\s\S]*?)<\/script>/);
+  if (!match) throw new Error("prototype inline script is missing");
+  const win = new Window({
+    url: `http://localhost/repository-review-config.html?scenario=${scenario}&theme=dark`,
+  });
+  win.document.write(PROTOTYPE_HTML.replace(match[0], ""));
+  vm.runInContext(match[1]!, win as unknown as vm.Context);
+  return win;
+}
 
 function scenarioById(id: string): FixtureScenario {
   const scenario = FIXTURE.scenarios[id];
@@ -303,25 +376,6 @@ async function mountComponent<T extends Record<string, unknown>>(
   };
 }
 
-const hasSingleValueReviewUx = (() => {
-  let cached: boolean | null = null;
-  return (): boolean => {
-    if (cached !== null) return cached;
-    const markup = withLocation("/dashboard/acme/repos/t-1?tab=settings", () =>
-      renderToStaticMarkup(
-        createElement(TargetSettingsTab, {
-          locale: "en",
-          payload: serverPayload(createServerState(scenarioById("partial"))) as unknown as TargetPolicyPayload,
-          onReload: async () => true,
-          onNotice: () => {},
-        }),
-      ),
-    );
-    cached = markup.includes(`data-slot="${FIXTURE.slots.row}"`);
-    return cached;
-  };
-})();
-
 async function mountDetailScenario(
   scenario: FixtureScenario,
   options: { locale?: Locale; path?: string } = {},
@@ -426,42 +480,98 @@ describe("repository-review-config fixture contract", () => {
     expect(FIXTURE.settingMapping.paused.wireKeys).toEqual(["review_enabled"]);
   });
 
-  test("every scenario's expected badges and values match its overrides and shared defaults", () => {
-    for (const scenario of Object.values(FIXTURE.scenarios)) {
-      const merged = effectiveValues(scenario);
-      const overridden = SETTING_KEYS.filter((key) => scenario.overrides[key]);
-      expect(scenario.expected.overriddenCount).toBe(overridden.length);
-      expect(scenario.expected.inheritedCount).toBe(SETTING_KEYS.length - overridden.length);
-      for (const key of SETTING_KEYS) {
-        const expectedState: RowState = scenario.gateUnreadable && key === "gate"
-          ? "unreadable"
-          : scenario.overrides[key]
-            ? "overridden"
-            : "inherited";
-        expect(scenario.expected.states[key]).toBe(expectedState);
-        if (!scenario.gateUnreadable || key !== "gate") {
-          expect(scenario.expected.values[key]).toEqual(merged[key]);
-        }
-      }
+  test("tab labels and order match the SPA dictionary and the prototype tab strip", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const expected = TAB_LABEL_KEYS.map((key) => t(locale, key));
+      expect(FIXTURE.tabs.labels[locale]).toEqual(expected);
+      const markup = await withMarkup(PROTOTYPE_HTML, (container) => ({
+        tabs: [...container.querySelectorAll('.tabs [role="tab"]')].map((node) => node.textContent),
+        hasAdmissionPill: container.querySelector("#repo-status-pill") !== null,
+      }));
+      expect(markup.tabs).toEqual(FIXTURE.tabs.labels.zh_CN);
+      expect(markup.hasAdmissionPill).toBe(false);
     }
   });
 
-  test("the shared wire payload maps depth, gate and inverted pause for every scenario", () => {
-    for (const scenario of Object.values(FIXTURE.scenarios)) {
-      const wire = serverPayload(createServerState(scenario));
-      const parsed = parseTargetPolicyPayload(wire);
-      expect(parsed).not.toBeNull();
-      const expected = wireSettingsFrom(effectiveValues(scenario), scenario.gateUnreadable);
-      expect(parsed?.effective).toEqual(expected);
-      expect(parsed?.defaults).toEqual(wireSettingsFrom(FIXTURE.sharedDefaults, false));
-      expect(parsed?.target.follow_workspace_defaults).toBe(
-        scenario.expected.overriddenCount > 0 ? 0 : 1,
+  test("prototype renders every fixture scenario's tabs, seeds and single-value row states", () => {
+    const scenarioIds = Object.keys(FIXTURE.scenarios);
+    const win = mountPrototype(scenarioIds[0]!);
+    try {
+      const doc = win.document;
+      const scenarioButtons = [...doc.querySelectorAll("[data-scenario]")];
+      expect(scenarioButtons.map((node) => node.getAttribute("data-scenario"))).toEqual(scenarioIds);
+      expect([...doc.querySelectorAll('.tabs [role="tab"]')].map((node) => node.textContent)).toEqual(
+        FIXTURE.tabs.labels.zh_CN,
       );
+      expect(doc.getElementById("repo-status-pill")).toBeNull();
+
+      for (const id of scenarioIds) {
+        const scenario = scenarioById(id);
+        const button = scenarioButtons.find((node) => node.getAttribute("data-scenario") === id);
+        expect(button).toBeDefined();
+        button?.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+        expect(button?.getAttribute("aria-pressed")).toBe("true");
+        expect(doc.getElementById("override-count")?.textContent).toBe(
+          `${scenario.expected.inheritedCount} 项继承 · ${scenario.expected.overriddenCount} 项已覆盖`,
+        );
+        expect((doc.getElementById("readonly-notice") as unknown as HTMLElement | null)?.hidden).toBe(
+          !scenario.readOnly,
+        );
+        expect((doc.getElementById("gate-unreadable-banner") as unknown as HTMLElement | null)?.hidden).toBe(
+          !scenario.gateUnreadable,
+        );
+
+        const rows = [...doc.querySelectorAll("[data-row]")];
+        expect(rows.map((row) => row.getAttribute("data-row"))).toEqual([...SETTING_KEYS]);
+        for (const row of rows) {
+          const key = row.getAttribute("data-row") as SettingKey;
+          const state = scenario.expected.states[key];
+          expect(row.classList.contains("is-overridden"), `${id}/${key} overridden`).toBe(
+            state !== "inherited",
+          );
+          expect(row.classList.contains("is-unreadable"), `${id}/${key} unreadable`).toBe(
+            state === "unreadable",
+          );
+          const valueCells = row.querySelectorAll(".current-value");
+          expect(valueCells).toHaveLength(1);
+          const valueCell = valueCells[0]!;
+          const valueNodes = valueCell.querySelectorAll(".value-text, .value-unreadable");
+          expect(valueNodes, `${id}/${key} single current value`).toHaveLength(1);
+          if (key === "depth") {
+            // Prototype renders the depth hint in its own span, without the SPA's " — " joiner.
+            const level = scenario.expected.values.depth === "standard" ? "default" : scenario.expected.values.depth;
+            const option = reviewDepthOptions("zh_CN", "default").find((entry) => entry.value === level);
+            const [depthLabel, depthHint] = option?.label.split(" — ") ?? [];
+            expect(valueCell.querySelector(".value-text")?.textContent).toBe(depthLabel);
+            expect(valueCell.querySelector(".value-hint")?.textContent).toBe(depthHint);
+          } else if (key === "drafts" || key === "paused") {
+            expect(valueCell.querySelector(".value-text")?.textContent).toBe(
+              t("zh_CN", scenario.expected.values[key] ? "targets.settings.switchOn" : "targets.settings.switchOff"),
+            );
+          } else {
+            expect(visibleValueText(valueCell, "此仓库当前生效值")).toBe(
+              expectedRowValueText(key, scenario, "zh_CN"),
+            );
+          }
+          const buttons = [...row.querySelectorAll(".row-actions button")];
+          const edit = buttons[0];
+          const restore = buttons[1];
+          expect(edit?.hasAttribute("disabled"), `${id}/${key} edit`).toBe(
+            !scenario.expected.editable.includes(key),
+          );
+          if (scenario.expected.restorable.includes(key)) {
+            expect(restore?.hasAttribute("disabled"), `${id}/${key} restore`).toBe(false);
+          } else {
+            expect(
+              restore === undefined || restore.hasAttribute("disabled"),
+              `${id}/${key} no restore`,
+            ).toBe(true);
+          }
+        }
+      }
+    } finally {
+      win.close();
     }
-    expect(wireSettingsFrom({ ...FIXTURE.sharedDefaults, depth: "standard", paused: true }, false)).toMatchObject({
-      review_level: "default",
-      review_enabled: false,
-    });
   });
 
   test("detail tab deep links resolve through the shared parser", () => {
@@ -620,13 +730,8 @@ describe("existing review field components against fixture scenarios", () => {
   });
 });
 
-// Task 2 owns the production TargetSettingsTab/TargetsPage refactor. Until it
-// merges into this base, these shared-contract assertions are deferred and
-// skipped explicitly; once single-value rows land they run automatically.
-const uxTest = test.skipIf(!hasSingleValueReviewUx());
-
 describe("single-value review configuration UX (shared contract)", () => {
-  uxTest("bare repository URL defaults to Pull requests and tabs follow the approved order", async () => {
+  test("bare repository URL defaults to Pull requests and tabs follow the approved order", async () => {
     const view = await mountDetailScenario(scenarioById("all-inherited"), {
       path: "/dashboard/acme/repos/t-1",
     });
@@ -650,15 +755,25 @@ describe("single-value review configuration UX (shared contract)", () => {
   });
 
   for (const id of ["all-inherited", "partial", "all-overridden", "readonly", "unreadable"]) {
-    uxTest(`scenario ${id}: one value per row with expected badges and action availability`, async () => {
+    test(`scenario ${id}: one value per row with expected badges and action availability`, async () => {
       const scenario = scenarioById(id);
       const view = await mountDetailScenario(scenario, { locale: "zh_CN" });
       try {
         expect(view.text()).toContain(t("zh_CN", scenario.expected.stateKey));
+        expect(view.text()).toContain(
+          t("zh_CN", scenario.expected.summaryKey, {
+            inherited: scenario.expected.inheritedCount,
+            overridden: scenario.expected.overriddenCount,
+          }),
+        );
+        expect(view.row("missing" as SettingKey)).toBeNull();
         for (const key of SETTING_KEYS) {
           const row = view.row(key);
           expect(row !== null, key).toBe(true);
           expect(row?.getAttribute("data-state")).toBe(scenario.expected.states[key]);
+          expect(readSpaRowValue(row!, "zh_CN"), `${id}/${key} current value`).toBe(
+            expectedRowValueText(key, scenario, "zh_CN"),
+          );
           const edit = view.rowButton(key, t("zh_CN", "common.edit" as DictionaryKey));
           if (scenario.expected.editable.includes(key)) {
             expect(edit?.hasAttribute("disabled"), `edit ${key}`).toBe(false);
@@ -680,7 +795,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     });
   }
 
-  uxTest("saving an inherited row overrides only that setting and updates its badge", async () => {
+  test("saving an inherited row overrides only that setting and updates its badge", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "override-inherited-trigger");
     expect(spec).toBeDefined();
     const view = await mountDetailScenario(scenarioById("all-inherited"));
@@ -702,7 +817,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     }
   });
 
-  uxTest("editing an already-overridden row keeps it overridden without touching siblings", async () => {
+  test("editing an already-overridden row keeps it overridden without touching siblings", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "update-overridden-trigger");
     const view = await mountDetailScenario(scenarioById("partial"));
     try {
@@ -722,7 +837,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     }
   });
 
-  uxTest("restoring one setting clears only its override and returns to the workspace default", async () => {
+  test("restoring one setting clears only its override and returns to the workspace default", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "restore-trigger-only");
     const view = await mountDetailScenario(scenarioById("partial"));
     try {
@@ -749,7 +864,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     }
   });
 
-  uxTest("gate score boundaries: 0 and 100 save; empty, 101, negative, non-integer and NaN refuse inline", async () => {
+  test("gate score boundaries: 0 and 100 save; empty, 101, negative, non-integer and NaN refuse inline", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "gate-score-valid-boundaries");
     const cases = (spec?.cases ?? []) as Array<{ raw: string; valid: boolean; expectedBody?: Record<string, unknown> }>;
     for (const item of cases) {
@@ -775,7 +890,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     }
   });
 
-  uxTest("empty verdict selection warns fail-closed and saves []", async () => {
+  test("empty verdict selection warns fail-closed and saves []", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "empty-verdicts-warn-and-save-fail-closed");
     const view = await mountDetailScenario(scenarioById("partial"));
     try {
@@ -793,7 +908,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     }
   });
 
-  uxTest("cancel and Escape discard drafts, write nothing and return focus to the row action", async () => {
+  test("cancel and Escape discard drafts, write nothing and return focus to the row action", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "cancel-and-escape-write-nothing");
     for (const mode of ["cancel", "Escape"] as const) {
       const view = await mountDetailScenario(scenarioById("partial"));
@@ -820,7 +935,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     }
   });
 
-  uxTest("opening an inline editor moves focus into its first control", async () => {
+  test("opening an inline editor moves focus into its first control", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "keyboard-focus-contract");
     const cases = (spec?.cases ?? []) as Array<{ setting: SettingKey; firstControl: string }>;
     for (const item of cases) {
@@ -838,7 +953,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     }
   });
 
-  uxTest("member read-only disables every edit and restore action and never posts", async () => {
+  test("member read-only disables every edit and restore action and never posts", async () => {
     const view = await mountDetailScenario(scenarioById("readonly"));
     try {
       for (const key of SETTING_KEYS) {
@@ -854,7 +969,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     }
   });
 
-  uxTest("unreadable gate stays fail-closed on forged write while other settings remain editable", async () => {
+  test("unreadable gate stays fail-closed on forged write while other settings remain editable", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "unreadable-gate-fails-closed");
     const view = await mountDetailScenario(scenarioById("unreadable"));
     try {
