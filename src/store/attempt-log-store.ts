@@ -627,15 +627,28 @@ export async function appendAttemptEvents(
  * failed write both THROW, so the caller retries the step instead of settling
  * without the diagnostic.
  */
-export function requiredClassifiedEventStatement(db: D1Like, input: AttemptEventInput): D1StatementLike {
+export function requiredClassifiedEventStatement(
+  db: D1Like,
+  input: AttemptEventInput,
+  /**
+   * Insert only while NO usage row exists for this execution token. Paired with a
+   * carrier guarded the same way, a refusal that races a charge leaves neither
+   * half behind.
+   */
+  options?: { onlyIfUnchargedToken?: string },
+): D1StatementLike {
   const envelope = buildAttemptEvent(input, Date.now());
   if (envelope === null) {
     throw new Error("the required classified event was refused by the envelope validator");
   }
+  const guard =
+    options?.onlyIfUnchargedToken === undefined
+      ? ""
+      : ` WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)`;
   return db
     .prepare(
       `INSERT INTO review_attempt_events ${COLUMNS}
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${guard}
        ON CONFLICT DO NOTHING
        RETURNING id`,
     )
@@ -653,6 +666,7 @@ export function requiredClassifiedEventStatement(db: D1Like, input: AttemptEvent
       envelope.duration_ms,
       JSON.stringify(envelope.data),
       envelope.content ?? null,
+      ...(options?.onlyIfUnchargedToken === undefined ? [] : [options.onlyIfUnchargedToken]),
     );
 }
 

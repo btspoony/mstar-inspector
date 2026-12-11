@@ -5268,20 +5268,16 @@ export async function reviewAttempt(
     const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
     const binding = configBindingState(admittedDecision, providerConfig);
     if (binding !== "ok") {
-      const charged = await attemptChargeRecorded(deps, attemptId);
-      if (charged) {
-        throw new WorkflowInputConfigChangedError(ref.payload.head_sha ?? "");
-      }
-      // Never charged: a fitting document may run and be charged now; one that
-      // cannot fit is the ordinary pre-charge refusal.
-      if (binding === "overflow") {
-        throw new WorkflowInputOverflowError(
-          admittedDecision.bytes + providerConfig.bytes,
-          WORKFLOW_INPUT_MAX_BYTES,
-          ["provider_config"],
-          ref.payload.head_sha ?? "",
-        );
-      }
+      await resolveUnchargedDecision(
+        deps,
+        ref,
+        admittedDecision,
+        providerConfig,
+        binding,
+        level,
+        ref.payload.head_sha ?? "",
+        ref.usageWorkspaceId,
+      );
     }
   }
   const progress = beginProgress();
@@ -7604,7 +7600,8 @@ async function recordInputRefusalAtomic(
   ref: AttemptRef,
   headSha: string,
   overflow: { bytes: number; limit: number; sections: readonly string[] },
-): Promise<void> {
+  options?: { onlyIfUncharged?: boolean },
+): Promise<boolean> {
   const nowMs = Date.now();
   const carrier = inputRefusalStatement(deps.env.DB, {
     attemptId: ref.attemptId,
@@ -7616,8 +7613,11 @@ async function recordInputRefusalAtomic(
       sections: [...overflow.sections],
     },
     nowMs,
+    ...(options?.onlyIfUncharged === true ? { onlyIfUncharged: true } : {}),
   });
-  const event = requiredClassifiedEventStatement(deps.env.DB, {
+  const event = requiredClassifiedEventStatement(
+    deps.env.DB,
+    {
     source: "workflow",
     event: "workflow_review_classified",
     attempt_id: ref.attemptId,
@@ -7632,18 +7632,26 @@ async function recordInputRefusalAtomic(
       required_bytes: overflow.bytes,
       overflow_sections: [...overflow.sections],
     },
-  });
+    },
+    options?.onlyIfUncharged === true
+      ? { onlyIfUnchargedToken: `usage-attempt:${ref.attemptId}` }
+      : undefined,
+  );
   const db = deps.env.DB as unknown as D1Like;
   const results = await db.batch([carrier, event]);
   // The carrier's UPDATE is the authority: a batch that matched no handoff row
   // (and left no fact behind) is a store fault, never a refusal without
   // evidence. An attempt that owns no handoff at all has nowhere to record it —
   // the Workflow creates that row before prepare in every real path.
-  if ((results[0]?.meta.changes ?? 0) === 0 && (await readInputRefusal(db, ref.attemptId)) === null) {
-    if ((await readAttemptHandoffByAttempt(db, ref.attemptId)) !== null) {
-      throw new Error("the input refusal was not recorded on the attempt — retrying the prepare step");
+  if ((results[0]?.meta.changes ?? 0) === 0) {
+    if (options?.onlyIfUncharged === true) return false;
+    if ((await readInputRefusal(db, ref.attemptId)) === null) {
+      if ((await readAttemptHandoffByAttempt(db, ref.attemptId)) !== null) {
+        throw new Error("the input refusal was not recorded on the attempt — retrying the prepare step");
+      }
     }
   }
+  return true;
 }
 
 /**
@@ -7678,6 +7686,150 @@ async function attemptChargeRecorded(deps: ProcessDeps, attemptId: string): Prom
   return hasUsageEventForExecutionToken(deps.env.DB as unknown as D1Like, `usage-attempt:${attemptId}`);
 }
 
+/**
+ * Charge an attempt whose admission is durable but whose charge never landed
+ * (a prepare that died between the decision and the bill, e.g. the RP-only
+ * usage-write failure). Reuses the production charge path and token; the caller
+ * only proceeds once the row is provably there.
+ */
+async function chargeUnchargedAttempt(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  level: ReviewLevel,
+  headSha: string,
+  usageWorkspaceId: string,
+): Promise<void> {
+  const payload = ref.payload;
+  const reviewId = idemKey({
+    installation_id: payload.installation_id,
+    owner: payload.owner,
+    repo: payload.repo,
+    pr_number: payload.pr_number,
+    head_sha: payload.head_sha || "no-sha",
+  });
+  const executionToken = `usage-attempt:${ref.attemptId}`;
+  const usageNow = new Date();
+  const multiplier = await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId);
+  if (multiplier === null) {
+    throw new Error(`no live review bot '${payload.botRef.botId}' to price this execution`);
+  }
+  try {
+    await chargeUsage(deps.env.DB, {
+      reviewId,
+      executionToken,
+      workspaceId: usageWorkspaceId,
+      occurredAt: usageNow.toISOString(),
+      month: quotaMonth(usageNow).month,
+      level,
+      multiplier,
+      source: ref.usageSource,
+      botId: payload.botRef.botId,
+    });
+  } catch (err) {
+    throw new Error(
+      `the uncharged admission could not be billed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!(await hasUsageEventForExecutionToken(deps.env.DB as unknown as D1Like, executionToken))) {
+    throw new Error(`the uncharged admission was not billed (${headSha}) — refusing the paid step`);
+  }
+}
+
+/** What a lost rebind re-read proves about the decision it tried to update. */
+type DecisionFacts =
+  | { kind: "charged" }
+  | { kind: "admission-missing" }
+  | { kind: "settled" }
+  | { kind: "already-ours" }
+  | { kind: "changed" };
+
+async function rereadDecisionFacts(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  providerConfig: ProviderConfigMeasure,
+): Promise<DecisionFacts> {
+  if (await attemptChargeRecorded(deps, ref.attemptId)) return { kind: "charged" };
+  const db = deps.env.DB as unknown as D1Like;
+  const admission = await readInputAdmission(db, ref.attemptId);
+  if (admission === null) return { kind: "admission-missing" };
+  if (
+    admission.providerConfigDigest === providerConfig.digest &&
+    admission.providerConfigBytes === providerConfig.bytes
+  ) {
+    return { kind: "already-ours" };
+  }
+  const handoff = await readAttemptHandoffByAttempt(db, ref.attemptId);
+  if (handoff === null) return { kind: "admission-missing" };
+  if (handoff.settledMs !== null) return { kind: "settled" };
+  return { kind: "changed" };
+}
+
+/**
+ * The cached-prepare path: the admission is durable but its charge may never
+ * have landed. Resolve it BEFORE the paid command — a fitting configuration is
+ * rebound and billed once through the production charge path; one that cannot
+ * fit records the existing atomic refusal (guarded so a charge that raced the
+ * lookup wins and the honest post-charge classification applies). Every lost
+ * race re-reads the durable facts instead of guessing.
+ */
+async function resolveUnchargedDecision(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  admission: KnownInputAdmission,
+  providerConfig: ProviderConfigMeasure,
+  binding: "changed" | "overflow",
+  level: ReviewLevel,
+  headSha: string,
+  usageWorkspaceId: string,
+): Promise<void> {
+  const db = deps.env.DB as unknown as D1Like;
+  if (await attemptChargeRecorded(deps, ref.attemptId)) {
+    throw new WorkflowInputConfigChangedError(headSha);
+  }
+  if (binding === "overflow") {
+    const overflow = {
+      bytes: admission.bytes + providerConfig.bytes,
+      limit: WORKFLOW_INPUT_MAX_BYTES,
+      sections: ["provider_config"],
+    };
+    const recorded = await recordInputRefusalAtomic(deps, ref, headSha, overflow, {
+      onlyIfUncharged: true,
+    });
+    if (await attemptChargeRecorded(deps, ref.attemptId)) {
+      // A charge landed between the lookup and the refusal: state that, never
+      // "nothing was charged".
+      throw new WorkflowInputConfigChangedError(headSha);
+    }
+    if (!recorded) throw new Error("the input refusal raced a concurrent writer — retrying the review step");
+    throw new WorkflowInputOverflowError(overflow.bytes, overflow.limit, overflow.sections, headSha);
+  }
+  // Changed but fitting: rebind FIRST (CAS on the binding THIS caller read), then
+  // bill once through the production path, then run.
+  const rebound = await rebindInputAdmission(db, {
+    attemptId: ref.attemptId,
+    priorProviderConfigDigest: admission.providerConfigDigest ?? null,
+    admission: {
+      ...admission,
+      providerConfigBytes: providerConfig.bytes,
+      providerConfigDigest: providerConfig.digest,
+    },
+    nowMs: Date.now(),
+  });
+  if (!rebound) {
+    const facts = await rereadDecisionFacts(deps, ref, providerConfig);
+    if (facts.kind === "charged") throw new WorkflowInputConfigChangedError(headSha);
+    if (facts.kind === "already-ours") return;
+    if (facts.kind === "settled") {
+      throw new Error("the attempt was settled before its charge — a new attempt is required");
+    }
+    if (facts.kind === "admission-missing") {
+      throw new Error("the input decision disappeared — refusing the paid step");
+    }
+    throw new Error("the input decision changed concurrently — retrying the review step");
+  }
+  await chargeUnchargedAttempt(deps, ref, level, headSha, usageWorkspaceId);
+}
+
 /** Measure the provider members the runner document will carry right now. */
 async function measureProviderConfig(
   modelOverrides: Record<string, string> | undefined,
@@ -7709,7 +7861,15 @@ export async function admitAttemptInput(
   }
   if (stored.kind === "overflow") {
     const overflow = { bytes: stored.bytes, limit: stored.limit, sections: stored.sections };
-    await recordInputRefusalAtomic(deps, ref, prepared.headSha, overflow);
+    const recorded = await recordInputRefusalAtomic(deps, ref, prepared.headSha, overflow, {
+      onlyIfUncharged: true,
+    });
+    if (await attemptChargeRecorded(deps, ref.attemptId)) {
+      // A charge raced the lookup: refuse with the post-charge classification
+      // instead of a "Nothing was charged" record that is no longer true.
+      return { kind: "refused", failure: configChangedPhaseFailure(ref, prepared.headSha) };
+    }
+    if (!recorded) throw new Error("the input refusal raced a concurrent writer — retrying the prepare step");
     return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, overflow) };
   }
 
@@ -7837,6 +7997,7 @@ async function readStoredAdmission(
           // charge appeared since the read: the post-charge rule applies.
           const rebound = await rebindInputAdmission(db, {
             attemptId: ref.attemptId,
+            priorProviderConfigDigest: admission.providerConfigDigest ?? null,
             admission: {
               ...admission,
               providerConfigBytes: providerConfig.bytes,
@@ -7844,9 +8005,26 @@ async function readStoredAdmission(
             },
             nowMs: Date.now(),
           });
-          return rebound
-            ? { kind: "artifact", prepared: decoded.prepared }
-            : { kind: "config-changed", headSha: decoded.prepared.headSha };
+          if (rebound) return { kind: "artifact", prepared: decoded.prepared };
+          // A lost CAS is NOT proof of a charge: re-read the durable facts.
+          const facts = await rereadDecisionFacts(deps, ref, providerConfig);
+          if (facts.kind === "charged") {
+            return { kind: "config-changed", headSha: decoded.prepared.headSha };
+          }
+          if (facts.kind === "already-ours") return { kind: "artifact", prepared: decoded.prepared };
+          if (facts.kind === "settled") {
+            return {
+              kind: "fault",
+              detail: "the attempt was settled before its charge — refusing the paid step",
+            };
+          }
+          if (facts.kind === "admission-missing") {
+            return { kind: "fault", detail: "the input decision disappeared — refusing the paid step" };
+          }
+          return {
+            kind: "fault",
+            detail: "the input decision changed concurrently — retrying the prepare step",
+          };
         }
         return { kind: "config-changed", headSha: decoded.prepared.headSha };
       }

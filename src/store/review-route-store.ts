@@ -526,17 +526,35 @@ const KNOWN_REFUSAL_KEY = "knownInputRefusal";
  */
 export function inputRefusalStatement(
   db: D1Like,
-  input: { attemptId: string; refusal: KnownInputRefusal; nowMs: number },
+  input: {
+    attemptId: string;
+    refusal: KnownInputRefusal;
+    nowMs: number;
+    /**
+     * Only write while this attempt has NO usage row. The pre-charge refusal must
+     * never land beside a charge that raced its lookup; a lost write means the
+     * caller re-reads the durable facts.
+     */
+    onlyIfUncharged?: boolean;
+  },
 ): D1StatementLike {
+  const guard = input.onlyIfUncharged
+    ? ` AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)`
+    : "";
   return db
     .prepare(
       `UPDATE review_attempt_handoffs
           SET payload_json = json_set(payload_json, '$.${KNOWN_REFUSAL_KEY}', json(?)),
               updated_ms = ?
         WHERE attempt_id = ?
-          AND json_extract(payload_json, '$.${KNOWN_REFUSAL_KEY}') IS NULL`,
+          AND json_extract(payload_json, '$.${KNOWN_REFUSAL_KEY}') IS NULL${guard}`,
     )
-    .bind(JSON.stringify(input.refusal), input.nowMs, input.attemptId);
+    .bind(
+      JSON.stringify(input.refusal),
+      input.nowMs,
+      input.attemptId,
+      ...(input.onlyIfUncharged ? [`usage-attempt:${input.attemptId}`] : []),
+    );
 }
 
 /** The refusal a stored leaf names, or null when the leaf is not one. */
@@ -604,7 +622,13 @@ export function inputAdmissionStatement(
  */
 export async function rebindInputAdmission(
   db: D1Like,
-  input: { attemptId: string; admission: KnownInputAdmission; nowMs: number },
+  input: {
+    attemptId: string;
+    /** The binding THIS caller read: a competing rebind must lose the CAS. */
+    priorProviderConfigDigest: string | null;
+    admission: KnownInputAdmission;
+    nowMs: number;
+  },
 ): Promise<boolean> {
   const written = await db
     .prepare(
@@ -612,7 +636,7 @@ export async function rebindInputAdmission(
           SET payload_json = json_set(payload_json, '$.${KNOWN_ADMISSION_KEY}', json(?)),
               updated_ms = ?
         WHERE attempt_id = ?
-          AND json_extract(payload_json, '$.${KNOWN_ADMISSION_KEY}') IS NOT NULL
+          AND json_extract(payload_json, '$.${KNOWN_ADMISSION_KEY}.providerConfigDigest') IS ?
           AND settled_ms IS NULL
           AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)`,
     )
@@ -620,6 +644,7 @@ export async function rebindInputAdmission(
       JSON.stringify(input.admission),
       input.nowMs,
       input.attemptId,
+      input.priorProviderConfigDigest,
       `usage-attempt:${input.attemptId}`,
     )
     .run();

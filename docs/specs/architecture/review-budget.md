@@ -703,7 +703,12 @@ inferred from the admission: only a durable usage row for the attempt's own exec
 `review.input.config_changed` ("already charged … nothing further was charged"); without charge
 evidence a configuration that cannot fit is the ordinary pre-charge `review.input.oversized`
 refusal, and one that still fits REBINDS the uncharged decision to the configuration the next charge
-will use (guarded against a charge appearing meanwhile). The artifact-only window likewise refuses an
+will use. The rebind is a CAS on the binding the caller read, and the refusal is guarded in its own
+write (`NOT EXISTS` a usage row for the attempt's token), so a charge that races either step wins and
+the honest post-charge classification applies; every lost write re-reads the durable facts instead of
+assuming payment. A cached prepare replay (the step result replayed after the RP usage write failed)
+therefore resolves the uncharged decision in the review step itself: rebind, charge ONCE through the
+production charge path, then run — or record the existing atomic refusal and run nothing. The artifact-only window likewise refuses an
 artifact above the CURRENT workspace bound with the existing atomic `review.input.oversized` record
 (that bound as the limit), never a retryable fault. The document itself
 is still bounded before the exec (`RUNNER_DOCUMENT_MAX_BYTES`) as a defence for an admitted input. A snapshot above that bound is a DETERMINISTIC refusal — the

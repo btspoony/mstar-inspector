@@ -1460,6 +1460,185 @@ describe("the artifact-reference handoff", () => {
     return { h, db, ref };
   }
 
+  /** Prepare COMPLETED (its result is cached) while the RP usage write failed. */
+  async function cachedPrepareAfterUsageFailure() {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    deps.env = { ...deps.env, DB: chargeFailingDb(db) };
+    const store = new Map<string, unknown>();
+    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
+      () => undefined,
+    );
+    // The prepare result IS a durable checkpoint that a replay reuses.
+    const cached = store.get("prepare") as { outcome: { kind: string; artifact?: unknown } };
+    expect(cached.outcome.kind).toBe("prepared");
+    expect(cached.outcome.artifact).toBeDefined();
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const original = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    resetAfterCrash(db);
+    return { h, db, ref, cached, originalDigest: original.digest };
+  }
+
+  test("a cached prepare replay bills an uncharged fitting configuration once and rebinds", async () => {
+    const { h, db, ref, cached, originalDigest } = await cachedPrepareAfterUsageFailure();
+
+    const { ran, error } = await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+    });
+
+    // The cached prepare never re-charged; the review resolves the uncharged
+    // decision itself: rebind, bill once through the production path, then run.
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(ran).not.toContain("settle-failure");
+    expect(usageCount(db)).toBe(1);
+    expect(paidCommandCount(h)).toBe(1);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).not.toBeNull();
+    expect(binding.digest).not.toBe(originalDigest);
+    const launch = db.raw
+      .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
+    expect(launch).toMatchObject({ state: "persisted", result_outcome: "persisted" });
+  });
+
+  test("a cached prepare replay records the atomic refusal for an uncharged overflow", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+
+    const { ran } = await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    });
+
+    expect(ran).toContain("review");
+    // The existing atomic refusal (carrier + classified event) is written, and
+    // nothing is charged or paid.
+    const carrier = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputRefusal') AS refusal FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { refusal: string | null };
+    expect(carrier.refusal).not.toBeNull();
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+      )
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.oversized");
+    expect(FAILURE_SUMMARIES["review.input.oversized"]).toContain("Nothing was charged");
+  });
+
+  test("a settled uncharged decision is never reported as already charged", async () => {
+    const { h, db, ref, cached, originalDigest } = await cachedPrepareAfterUsageFailure();
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+
+    const { ran } = await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+    });
+
+    // The rebind lost to the SETTLEMENT, not to a charge: the review step
+    // refuses without running, and the attempt's own (already durable)
+    // settlement owns the public record — no "already charged" claim is made
+    // for a decision that was never billed.
+    expect(ran).toContain("review");
+    expect(ran).toContain("settle-failure");
+    const failures = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .all() as Array<{ error_code: string }>;
+    expect(failures.some((row) => row.error_code === "review.input.config_changed")).toBe(false);
+    expect(failures.some((row) => row.error_code === "review.input.oversized")).toBe(false);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe(originalDigest);
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
+  test("a charge that races the refusal lookup wins over the no-charge record", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    // The concurrent writer's charge is already durable; the double lies ONCE to
+    // the lookup, so the refusal's guarded write is what loses.
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES (?, 1, ?, 'default', ?)`,
+      )
+      .run("review-race", `usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+      let lied = false;
+      const real = deps.env.DB;
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            const statement = real.prepare(sql);
+            if (sql.includes("SELECT 1 AS present FROM usage_events WHERE execution_token")) {
+              return {
+                bind: (...values: unknown[]) => {
+                  const bound = statement.bind(...values);
+                  return {
+                    first: async () => {
+                      if (!lied) {
+                        lied = true;
+                        return null;
+                      }
+                      return bound.first();
+                    },
+                    all: () => bound.all(),
+                    run: () => bound.run(),
+                  };
+                },
+              };
+            }
+            return statement;
+          },
+          batch: (statements: unknown[]) => real.batch(statements as never),
+        } as never,
+      };
+    });
+
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    const carrier = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputRefusal') AS refusal FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { refusal: string | null };
+    expect(carrier.refusal).toBeNull();
+    expect(usageCount(db)).toBe(1);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
   test("an admission without a charge is never reported as already charged", async () => {
     const { h, db, ref } = await unchargedAdmission();
 
