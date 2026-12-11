@@ -184,6 +184,7 @@ import {
   openGateSecrets,
   runReviewAttempt,
   runnerProviderConfigDocumentBytes,
+  runnerProviderConfigJson,
   readGateSecretsEnvelope,
   AttemptUnknownError,
   AttemptRetiredError,
@@ -5041,7 +5042,7 @@ async function preparePhase(
     deps,
     ref,
     admittedSnapshot,
-    runnerProviderConfigDocumentBytes(runnerConfig.modelOverrides, runnerConfig.customProviders),
+    await measureProviderConfig(runnerConfig.modelOverrides, runnerConfig.customProviders),
   );
   if (admission.kind === "refused") return { kind: "failed", failure: admission.failure };
   const { reviewId, executionToken, authorization } = credit;
@@ -5246,6 +5247,22 @@ export async function reviewAttempt(
     );
   }
   const runner = requireRunnerConfig(deps, payload);
+  // The provider configuration is part of the ADMITTED decision: a replay that
+  // resolves a different one (or one that no longer fits beside the admitted
+  // artifact) must not take a new paid step. The typed refusal classifies as
+  // `review.input.oversized`, so the settlement states it cost nothing.
+  const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  if (admittedDecision !== null) {
+    const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
+    if (!providerConfigMatchesAdmission(admittedDecision, providerConfig)) {
+      throw new WorkflowInputOverflowError(
+        admittedDecision.bytes + providerConfig.bytes,
+        WORKFLOW_INPUT_MAX_BYTES,
+        ["provider_config"],
+        ref.payload.head_sha ?? "",
+      );
+    }
+  }
   const progress = beginProgress();
   const sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
   const token =
@@ -7612,18 +7629,37 @@ async function recordInputRefusalAtomic(
  * snapshot whose attempt already owns a stored artifact is the same rule: the
  * stored artifact is the admitted one, so no second decision is taken.
  */
+/**
+ * The provider configuration a paid step would carry beside the artifact: the
+ * exact bytes and their digest. Bound in the admission so a replay that resolves
+ * a DIFFERENT configuration is refused before any new paid step.
+ */
+export type ProviderConfigMeasure = { bytes: number; digest: string };
+
+/** Measure the provider members the runner document will carry right now. */
+async function measureProviderConfig(
+  modelOverrides: Record<string, string> | undefined,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+): Promise<ProviderConfigMeasure> {
+  const json = runnerProviderConfigJson(modelOverrides, customProviders);
+  return {
+    bytes: new TextEncoder().encode(json).byteLength,
+    digest: await sha256Hex(json),
+  };
+}
+
 export async function admitAttemptInput(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
-  providerConfigBytes = 0,
+  providerConfig: ProviderConfigMeasure | null = null,
 ): Promise<InputAdmission> {
   const db = deps.env.DB as unknown as D1Like;
   const recorded = await readInputRefusal(db, ref.attemptId);
   if (recorded !== null) {
     return { kind: "refused", failure: inputRefusalPhaseFailure(ref, recorded.headSha, recorded) };
   }
-  const stored = await readStoredAdmission(deps, ref);
+  const stored = await readStoredAdmission(deps, ref, providerConfig);
   if (stored.kind === "artifact") return { kind: "admitted", prepared: stored.prepared };
   if (stored.kind === "fault") throw new Error(stored.detail);
 
@@ -7635,6 +7671,7 @@ export async function admitAttemptInput(
   // The artifact is not the whole document: provider configuration rides beside
   // it. Measure both against the transport BEFORE anything is charged, so an
   // admitted input can never fail the document guard after its charge.
+  const providerConfigBytes = providerConfig?.bytes ?? 0;
   const documentOverflow =
     inspection.kind === "ok" && !documentFitsTransport(inspection.bytes, providerConfigBytes);
   if (inspection.kind === "overflow" || documentOverflow) {
@@ -7670,11 +7707,11 @@ export async function admitAttemptInput(
   }
   if (written === "conflict") {
     // Another writer stored different bytes first: adopt THEM, never ours.
-    const adopted = await readStoredAdmission(deps, ref);
+    const adopted = await readStoredAdmission(deps, ref, providerConfig);
     if (adopted.kind !== "artifact") throw new Error("the stored adoption input could not be adopted");
     return { kind: "admitted", prepared: adopted.prepared };
   }
-  await recordInputAdmissionOnce(deps, ref, prepared.headSha, inspection, inspection.json);
+  await recordInputAdmissionOnce(deps, ref, prepared.headSha, inspection, inspection.json, providerConfig);
   return { kind: "admitted", prepared };
 }
 
@@ -7685,6 +7722,7 @@ export async function admitAttemptInput(
 async function readStoredAdmission(
   deps: ProcessDeps,
   ref: AttemptRef,
+  providerConfig: ProviderConfigMeasure | null,
 ): Promise<
   | { kind: "artifact"; prepared: PreparedAttempt }
   | { kind: "none" }
@@ -7724,6 +7762,18 @@ async function readStoredAdmission(
         detail: "the rebuilt adoption input does not match its admitted artifact — refusing the paid step",
       };
     }
+    // The configuration the decision was charged with is part of the decision:
+    // a replay that resolves a DIFFERENT one (or one that no longer fits) must
+    // not take a paid step.
+    if (
+      providerConfig !== null &&
+      !providerConfigMatchesAdmission(admission, providerConfig)
+    ) {
+      return {
+        kind: "fault",
+        detail: "the provider configuration changed since this input was admitted — refusing the paid step",
+      };
+    }
     return { kind: "artifact", prepared: decoded.prepared };
   }
   // An artifact without a decision: record the decision for THESE bytes.
@@ -7734,8 +7784,32 @@ async function readStoredAdmission(
       detail: "the stored adoption input exceeds the current bound — refusing the paid step",
     };
   }
-  await recordInputAdmissionOnce(deps, ref, decoded.prepared.headSha, { bytes, limit: bound.maxBytes }, json);
+  await recordInputAdmissionOnce(
+    deps,
+    ref,
+    decoded.prepared.headSha,
+    { bytes, limit: bound.maxBytes },
+    json,
+    providerConfig,
+  );
   return { kind: "artifact", prepared: decoded.prepared };
+}
+
+/**
+ * Whether THIS configuration is the one the decision was charged with and still
+ * fits beside the admitted artifact. An unbound decision (written before the
+ * binding) is accepted only when the document still fits.
+ */
+function providerConfigMatchesAdmission(
+  admission: KnownInputAdmission,
+  providerConfig: ProviderConfigMeasure,
+): boolean {
+  if (!documentFitsTransport(admission.bytes, providerConfig.bytes)) return false;
+  if (admission.providerConfigDigest === undefined) return true;
+  return (
+    admission.providerConfigDigest === providerConfig.digest &&
+    admission.providerConfigBytes === providerConfig.bytes
+  );
 }
 
 /** Record the admission once; a write that cannot prove the decision is a fault. */
@@ -7745,6 +7819,7 @@ async function recordInputAdmissionOnce(
   headSha: string,
   measurements: { bytes: number; limit: number },
   json: string,
+  providerConfig: ProviderConfigMeasure | null,
 ): Promise<void> {
   const db = deps.env.DB as unknown as D1Like;
   const recorded = await recordInputAdmission(db, {
@@ -7755,6 +7830,9 @@ async function recordInputAdmissionOnce(
       bytes: measurements.bytes,
       limit: measurements.limit,
       digest: await sha256Hex(json),
+      ...(providerConfig === null
+        ? {}
+        : { providerConfigBytes: providerConfig.bytes, providerConfigDigest: providerConfig.digest }),
     },
     nowMs: Date.now(),
   });

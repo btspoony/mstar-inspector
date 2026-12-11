@@ -694,8 +694,11 @@ the artifact — `MAX_CUSTOM_PROVIDER_COUNT` providers, each a 2,048-byte base U
 shape and 4 KiB of fixed document members. Model overrides have no fixed bound, so the SAME
 admission also measures the assembled provider configuration exactly
 (`documentFitsTransport(artifactBytes, providerConfigBytes)`) BEFORE charging: an admitted artifact
-plus its real configuration always fits the document ceiling. The document itself is still bounded
-before the exec (`RUNNER_DOCUMENT_MAX_BYTES`) as a defence — for an admitted input it cannot fire. A snapshot above that bound is a DETERMINISTIC refusal — the
+plus its real configuration always fits the document ceiling. That measurement is BOUND into the
+decision (provider-config bytes and digest), so a replay that resolves a different configuration is
+refused before any new paid step — the stored-artifact path and the crash window (artifact stored, no
+decision) re-prove the configuration rather than trusting a mutable settings read. The document itself
+is still bounded before the exec (`RUNNER_DOCUMENT_MAX_BYTES`) as a defence for an admitted input. A snapshot above that bound is a DETERMINISTIC refusal — the
 phase returns a terminal `review.input.oversized` record without charging, so the reservation the
 preflight made is surrendered and no paid call starts. Its carrier and its one classified diagnostic
 (measured bytes, limit and the heaviest retained field NAMES — attribution hints, never a partition and
@@ -732,8 +735,10 @@ only the size refusal is terminal-by-classification — the others remain ordina
   branches: a same-attempt, same-head replacement with different bytes is never collected or
   published. A mismatch inside the window re-arms; at/after the deadline it settles the SAME terminal
   failure on the ADMISSION's head with no prepared bytes, then cleans up; a `failed` journal is
-  settlement-only, so it parks operator-owned instead of finalizing from unapproved bytes. The
-  mismatch therefore cannot hold an already-paid result open forever without a terminal disposition.
+  settlement-only at ANY point in the window — it published no body, so the expiry guard admits it and
+  the attempt lands its OWN terminal failure and cleanup (a non-failed journal still owns the
+  outcome). The mismatch therefore cannot hold an already-paid result open without a terminal
+  disposition, and never publishes unapproved content.
 
 Generic isolation: a snapshot-backed persisted attempt with no refusal, no failure record and no
 landed effect is excluded from `listIncompleteSettlements`, `replayEligibleSql`,

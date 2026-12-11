@@ -20,6 +20,7 @@ import { attemptPostRunnerReserveMs, runnerTimeoutMs } from "../../src/review-bu
 import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
+import { RUNNER_PATH } from "../../src/pipeline/gitops";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import {
   deliveryKeyOf,
@@ -33,6 +34,12 @@ import {
 } from "../../src/store/attempt-log-store";
 import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
 import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
+import {
+  MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+  MAX_CUSTOM_PROVIDER_COUNT,
+  MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+} from "../../src/dashboard/app-config-store";
+import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
 import { STEP_RESULT_MAX_BYTES, WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
@@ -1067,6 +1074,7 @@ describe("the artifact-reference handoff", () => {
     db: TestD1,
     ref: ReturnType<typeof makeAttemptRef>,
     prepareResult: unknown,
+    mutateDeps?: (deps: Awaited<ReturnType<typeof makeWorkflowDeps>>["deps"]) => void,
   ): Promise<{ ran: string[]; error: string | null }> {
     const base = inlineWorkflowStep();
     const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
@@ -1082,6 +1090,7 @@ describe("the artifact-reference handoff", () => {
     } as unknown as WorkflowStep;
     const { deps } = await makeWorkflowDeps(h, { db });
     deps.background = { waitUntil: () => {} };
+    mutateDeps?.(deps);
     let error: string | null = null;
     await runReviewAttemptWorkflow(deps, ref, replaying, async () => {}).catch((err: unknown) => {
       error = err instanceof Error ? err.message : String(err);
@@ -1134,16 +1143,31 @@ describe("the artifact-reference handoff", () => {
 
   test("a cached reference with its artifact replays into the review on the full input", async () => {
     const { h, db, cached, ref } = await interruptedAtReview();
-    const markedBefore = h.sandbox.markedCalls.length;
+    const paidBefore = h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH)).length;
 
     const { ran, error } = await replayWith(h, db, ref, cached);
 
-    // The replay loads the referenced artifact and RUNS the paid consumer.
+    // The replay loads the referenced artifact and runs the PAID runner command
+    // (the marked calls also carry the pre-paid input write, so the command
+    // itself is what proves payment), and no failure settlement ran.
     expect(error).toBeNull();
     expect(ran).toContain("review");
-    expect(h.sandbox.markedCalls.length).toBeGreaterThan(markedBefore);
-    // The input the replay ran is the FULL artifact: both open targets with
-    // their complete bodies, as the prepare step recorded them.
+    expect(ran).not.toContain("settle-failure");
+    const paidCommands = h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH));
+    expect(paidCommands.length).toBe(paidBefore + 1);
+    // The paid outcome is durable: the launch row persisted a successful result.
+    const launch = db.raw
+      .prepare("SELECT state, result_outcome, persisted_at_ms FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; result_outcome: string | null; persisted_at_ms: number | null };
+    expect(launch).toMatchObject({ state: "persisted", result_outcome: "persisted" });
+    expect(launch.persisted_at_ms).toEqual(expect.any(Number));
+    // No settlement of THIS attempt (a separate recheck-unaccounted row is the
+    // fixture's own lane, not the review settlement).
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(ATTEMPT_ID),
+    ).toEqual({ n: 0 });
+    // The ADMITTED ARTIFACT (the input the replay runs) holds both open targets
+    // with their complete bodies, as the prepare step recorded them.
     const artifactJson = (db.raw
       .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { json: string }).json;
@@ -1156,10 +1180,91 @@ describe("the artifact-reference handoff", () => {
     const bodies = new Map(prepared.targets.map((target) => [target.findingId, target.original.body]));
     expect(bodies.get("finding-oversized-neighbour")).toBe("a".repeat(520 * 1024));
     expect(bodies.get("finding-affordable")).toBe("b".repeat(515_000));
-    // The paid consumer receives exactly the recheck the prepare step decided —
-    // a replay can neither drop a target nor degrade the bounded runner input.
+    // The runner receives exactly the recheck the prepare step decided — the
+    // 512 KiB runner recheck bound is pre-existing, so the full bodies stay in
+    // the artifact while the replay carries the same bounded recheck.
     const written = JSON.parse(h.sandbox.writtenInputJson ?? "{}") as { recheck?: unknown };
     expect(JSON.stringify(written.recheck)).toBe(JSON.stringify(prepared.recheckInput));
+  });
+
+  /** One supported custom provider declaration at its maximal stored bounds. */
+  function maximalProviders(count: number) {
+    return Array.from({ length: count }, (_unused, index) => ({
+      provider_id: `provider-${index}`,
+      base_url: `https://${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - 2)}.io/v1`,
+      api: "openai-completions" as const,
+      model_ids: Array.from({ length: MAX_CUSTOM_PROVIDER_MODEL_IDS }, (_id, model) =>
+        `${model}`.padStart(MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH, "m"),
+      ),
+      api_keys: [],
+    }));
+  }
+
+  function paidCommandCount(h: ReturnType<typeof createConsumerHarness>): number {
+    return h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH)).length;
+  }
+
+  test("a replay whose provider configuration changed is refused before any paid step", async () => {
+    const { h, db, cached, ref } = await interruptedAtReview();
+    const paidBefore = paidCommandCount(h);
+    const usageBefore = db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get();
+
+    const { ran, error } = await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+    });
+
+    // The changed configuration is refused as an oversize input BEFORE any paid
+    // step: no runner command, no new usage charge, and a terminal failure.
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(ran).toContain("settle-failure");
+    expect(paidCommandCount(h)).toBe(paidBefore);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual(usageBefore);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.oversized");
+    // The refusal never launched the paid command; the settlement then abandons
+    // the provisioning claim.
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string };
+    expect(["provisioned", "abandoned"]).toContain(launch.state);
+  });
+
+  test("a maximal supported configuration is admitted and the paid step runs", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    const [key, config] = [...deps.runnerConfigs][0]!;
+    const providers = maximalProviders(MAX_CUSTOM_PROVIDER_COUNT);
+    deps.runnerConfigs.set(key, { ...config, customProviders: providers });
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), inlineWorkflowStep(), async () => {});
+
+    // A configuration at every SUPPORTED bound fits its reserve, is admitted and
+    // paid once, and reaches the runner through the actual conversion.
+    expect(paidCommandCount(h)).toBe(1);
+    const failure = db.raw.prepare("SELECT error_code FROM review_failures WHERE id = ?").get(ATTEMPT_ID);
+    expect(failure).toBeNull();
+    const document = JSON.parse(h.sandbox.writtenInputJson ?? "{}") as {
+      customProviders?: Array<{ provider_id: string; model_ids: string[] }>;
+    };
+    expect(document.customProviders).toHaveLength(MAX_CUSTOM_PROVIDER_COUNT);
+    for (const provider of document.customProviders ?? []) {
+      expect(provider.model_ids).toHaveLength(MAX_CUSTOM_PROVIDER_MODEL_IDS);
+    }
+    expect(
+      Math.ceil(new TextEncoder().encode(h.sandbox.writtenInputJson ?? "").byteLength / 3) * 4,
+    ).toBeLessThan(MAX_EXEC_STDIN_BYTES);
+    const launch = db.raw
+      .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
+    expect(launch).toMatchObject({ state: "persisted", result_outcome: "persisted" });
   });
 
   test("the 1,050,634-byte recheck runs from D1 with full bodies and a small step result", async () => {
