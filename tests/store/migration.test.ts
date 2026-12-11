@@ -2304,6 +2304,8 @@ const KEPT_DUPLICATE_ORDINALS: ReadonlyMap<number, readonly string[]> = new Map(
   [48, ["0048_comment_trigger_claims.sql", "0048_review_failures_pipeline_window.sql"]],
   [49, ["0049_reviews_duration_ms.sql", "0049_workspace_check_min_score.sql"]],
   [87, ["0087_review_attempt_queue_wait.sql", "0087_terminal_failure_status.sql"]],
+  [159, ["0159_review_config_override_mask.sql", "0159_workspace_review_input_bound.sql"]],
+  [160, ["0160_review_check_input_refused.sql", "0160_review_config_override_value_bits.sql"]],
 ]);
 
 function groupByOrdinal(names: readonly string[]): Map<number, string[]> {
@@ -2333,7 +2335,7 @@ describe("migrations/ ordinals", () => {
     .filter((name) => name.endsWith(".sql"))
     .sort();
 
-  test("only the five recorded ordinals repeat, each as its recorded pair", () => {
+  test("only the seven recorded ordinals repeat, each as its recorded pair", () => {
     assertOnlyRecordedDuplicates(names);
   });
 
@@ -2344,7 +2346,7 @@ describe("migrations/ ordinals", () => {
     }
   });
 
-  test("a second file for an unrecorded ordinal — a hypothetical fifth duplicate — fails the guard", () => {
+  test("a second file for an unrecorded ordinal — a hypothetical new duplicate — fails the guard", () => {
     expect(() => assertOnlyRecordedDuplicates([...names, "0050_reviews_round_second.sql"])).toThrow(
       /ordinal 0050 repeats as \[0050_reviews_round\.sql, 0050_reviews_round_second\.sql\]/,
     );

@@ -39,7 +39,7 @@ function nameOf(step: string): string {
 }
 
 function bucketSteps(steps: Step[]): Step[] {
-  return steps.filter((step) => step.text.includes("wrangler r2 bucket create"));
+  return steps.filter((step) => commandText(step.text).includes("wrangler r2 bucket create"));
 }
 
 /** A step's executable lines: a comment that NAMES a command runs nothing. */
