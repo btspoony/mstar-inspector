@@ -47,6 +47,7 @@ import {
   RECHECK_OUTPUT_PATH,
   RECHECK_STATUS_ERROR_MAX_CHARS,
   validateRecheckDoc,
+  validateRecheckStructure,
   type RecheckDoc,
   type RecheckInput,
   type RecheckStatus,
@@ -1439,43 +1440,6 @@ export type RecheckExpectation = {
  * membership and rejects anything foreign or duplicate. The full body-aware
  * gate still runs whenever the legacy fallback loaded the snapshot.
  */
-function validateRecheckRows(
-  value: unknown,
-  expectation: RecheckExpectation,
-): { ok: true; doc: RecheckDoc; rejected: Array<{ rowId: string | null; index: number; error: string }> } | { ok: false; error: string } {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return { ok: false, error: "document must be an object" };
-  }
-  const doc = value as Record<string, unknown>;
-  if (doc.schema !== "mstar.recheck/v1") return { ok: false, error: "schema must be \"mstar.recheck/v1\"" };
-  if (typeof doc.headSha !== "string" || doc.headSha === "" || doc.headSha !== expectation.headSha) {
-    return { ok: false, error: "headSha does not equal the input HEAD" };
-  }
-  if (!Array.isArray(doc.results)) return { ok: false, error: "results must be an array" };
-  const seen = new Set<string>();
-  const results: RecheckDoc["results"] = [];
-  const rejected: Array<{ rowId: string | null; index: number; error: string }> = [];
-  for (let index = 0; index < doc.results.length; index += 1) {
-    const entry = doc.results[index];
-    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
-      rejected.push({ rowId: null, index, error: "result must be an object" });
-      continue;
-    }
-    const rowId = (entry as { rowId?: unknown }).rowId;
-    if (typeof rowId !== "string" || rowId === "") {
-      rejected.push({ rowId: null, index, error: "result.rowId must be a nonempty string" });
-      continue;
-    }
-    if (seen.has(rowId)) return { ok: false, error: `result.rowId ${JSON.stringify(rowId)} is duplicated` };
-    seen.add(rowId);
-    if (!expectation.rowIds.has(rowId)) {
-      return { ok: false, error: `result.rowId ${JSON.stringify(rowId)} is not in the input targets` };
-    }
-    results.push(entry as RecheckDoc["results"][number]);
-  }
-  return { ok: true, doc: { schema: "mstar.recheck/v1", headSha: doc.headSha, results }, rejected };
-}
-
 async function readRecheckDoc(
   sandbox: ReviewSandbox,
   marker: string,
@@ -1497,7 +1461,10 @@ async function readRecheckDoc(
       const gate =
         expectation.full !== null
           ? validateRecheckDoc(parsedDoc, expectation.full)
-          : validateRecheckRows(parsedDoc, expectation);
+          : validateRecheckStructure(parsedDoc, {
+              headSha: expectation.headSha,
+              rowIds: expectation.rowIds,
+            });
       if (gate.ok) {
         doc = gate.doc;
         docFailure = null;

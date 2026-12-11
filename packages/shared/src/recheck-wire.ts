@@ -503,6 +503,37 @@ function addressedProofError(
   return null;
 }
 
+/** The body-free half of evidence validation: shape, closed kind and bounds. */
+function evidenceStructureError(
+  evidence: Record<string, unknown>,
+  where: string,
+  disposition: string,
+): string | null {
+  if (!EVIDENCE_KINDS.has(String(evidence.kind))) {
+    return `${where}.evidence.kind is outside the closed enum`;
+  }
+  if (!isNonemptyString(evidence.sliceId)) return `${where}.evidence.sliceId must be a nonempty string`;
+  if (!isInt(evidence.startLine) || !isInt(evidence.endLine)) return `${where}.evidence range must be integers`;
+  if ((evidence.startLine as number) < 0 || (evidence.endLine as number) < (evidence.startLine as number)) {
+    return `${where}.evidence range must be a non-negative, ordered interval`;
+  }
+  if (typeof evidence.quote !== 'string') return `${where}.evidence.quote must be a string`;
+  const quote = normalizeQuoteText(evidence.quote);
+  if (quote.trim() === '' && disposition === 'addressed') {
+    return `${where}.evidence.quote must be nonblank (visible characters)`;
+  }
+  if (quote.length > QUOTE_MAX_CHARS) {
+    return `${where}.evidence.quote must be 1–${QUOTE_MAX_CHARS} visible chars`;
+  }
+  if (
+    typeof evidence.explanation !== 'string' || evidence.explanation.trim().length === 0 ||
+    evidence.explanation.length > EXPLANATION_MAX_CHARS
+  ) {
+    return `${where}.evidence.explanation must be a nonblank string ≤${EXPLANATION_MAX_CHARS} chars`;
+  }
+  return null;
+}
+
 function evidenceShapeError(
   evidence: Record<string, unknown>,
   slices: ReadonlyMap<string, EvidenceSlice>,
@@ -548,8 +579,9 @@ function rowContentError(
   result: Record<string, unknown>,
   rowId: string,
   where: string,
-  slices: ReadonlyMap<string, EvidenceSlice>,
-  targets: RecheckTarget[],
+  /** Present only when the caller holds the full input bodies. */
+  slices: ReadonlyMap<string, EvidenceSlice> | null,
+  targets: RecheckTarget[] | null,
 ): string | null {
   if (typeof result.disposition !== 'string' || !DISPOSITIONS.has(result.disposition)) {
     return `${where}.disposition is outside the closed enum`;
@@ -576,7 +608,10 @@ function rowContentError(
     if (evidence === null) {
       return `${where}.evidence must be an object with exactly {kind, sliceId, startLine, endLine, quote, explanation} or null`;
     }
-    const shapeError = evidenceShapeError(evidence, slices, where, result.disposition as string);
+    const shapeError =
+      slices === null
+        ? evidenceStructureError(evidence, where, result.disposition as string)
+        : evidenceShapeError(evidence, slices, where, result.disposition as string);
     if (shapeError !== null) return shapeError;
   } else if (result.disposition === 'addressed') {
     return `${where}: addressed requires eligible evidence (got null)`;
@@ -591,7 +626,7 @@ function rowContentError(
     }
   }
 
-  if (result.disposition === 'addressed' && evidence !== null) {
+  if (result.disposition === 'addressed' && evidence !== null && slices !== null && targets !== null) {
     const target = targets.find((t) => t.rowId === rowId);
     if (target === undefined) {
       return `${where}: row ID ${JSON.stringify(rowId)} is not in the input targets`;
@@ -623,10 +658,15 @@ function rowContentError(
  * Omitted selected rows becoming unverifiable is the consumer's
  * reconciliation job, not this validator's.
  */
-export function validateRecheckDoc(
-  value: unknown,
-  input: RecheckInput,
-): RecheckGateResult {
+type RecheckGateInput = {
+  headSha: string;
+  rowIds: ReadonlySet<string>;
+  /** Full content context; absent on the summary-only Worker boundary. */
+  slices: ReadonlyMap<string, EvidenceSlice> | null;
+  targets: RecheckTarget[] | null;
+};
+
+function recheckGate(value: unknown, input: RecheckGateInput): RecheckGateResult {
   const doc = exactObject(value, ['schema', 'headSha', 'results']);
   if (doc === null) return fail('document must be an object with exactly {schema, headSha, results}');
   if (doc.schema !== 'mstar.recheck/v1') {
@@ -641,8 +681,6 @@ export function validateRecheckDoc(
     return fail(`at most ${RECHECK_MAX_TARGETS} results allowed, got ${doc.results.length}`);
   }
 
-  const slices = new Map(input.evidence.map((slice) => [slice.id, slice]));
-  const inputRowIds = new Set(input.targets.map((target) => target.rowId));
   const seenRowIds = new Set<string>();
   const results: Assessment[] = [];
   const rejected: RecheckRowRejection[] = [];
@@ -654,7 +692,7 @@ export function validateRecheckDoc(
     if (rawRowId !== null) {
       if (seenRowIds.has(rawRowId)) return fail(`${where}.rowId ${JSON.stringify(rawRowId)} is a duplicate row ID`);
       seenRowIds.add(rawRowId);
-      if (!inputRowIds.has(rawRowId)) {
+      if (!input.rowIds.has(rawRowId)) {
         return fail(`${where}.rowId ${JSON.stringify(rawRowId)} is not in the input targets (foreign row)`);
       }
     }
@@ -668,7 +706,7 @@ export function validateRecheckDoc(
       continue;
     }
 
-    const contentError = rowContentError(result, result.rowId, where, slices, input.targets);
+    const contentError = rowContentError(result, result.rowId, where, input.slices, input.targets);
     if (contentError !== null) {
       rejected.push({ rowId: result.rowId, index: i, error: contentError });
       continue;
@@ -677,4 +715,29 @@ export function validateRecheckDoc(
   }
 
   return { ok: true, doc: { schema: 'mstar.recheck/v1', headSha: doc.headSha, results }, rejected };
+}
+
+/**
+ * The body-free Worker boundary: the document and every result are held to the
+ * SAME exact-key, closed-enum, evidence-shape and row-identity contract as the
+ * full gate. Citation ownership and target-line proof stay in the full gate,
+ * because they need bodies this path intentionally does not load.
+ */
+export function validateRecheckStructure(
+  value: unknown,
+  input: { headSha: string; rowIds: ReadonlySet<string> },
+): RecheckGateResult {
+  return recheckGate(value, { headSha: input.headSha, rowIds: input.rowIds, slices: null, targets: null });
+}
+
+export function validateRecheckDoc(
+  value: unknown,
+  input: RecheckInput,
+): RecheckGateResult {
+  return recheckGate(value, {
+    headSha: input.headSha,
+    rowIds: new Set(input.targets.map((target) => target.rowId)),
+    slices: new Map(input.evidence.map((slice) => [slice.id, slice])),
+    targets: input.targets,
+  });
 }
