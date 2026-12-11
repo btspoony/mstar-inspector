@@ -5,7 +5,7 @@
     "order": ["pull-requests", "insights", "settings", "connection"],
     "default": "pull-requests",
     "labels": {
-      "en": ["Pull requests", "Insights", "Review settings", "Repository configuration"],
+      "en": ["Pull requests", "Insights", "Review configuration", "Repository configuration"],
       "zh_CN": ["拉取请求", "洞察", "评审配置", "仓库配置"]
     },
     "deepLinks": {
@@ -64,7 +64,6 @@
         "stateKey": "targets.settings.stateAllInherited",
         "overriddenCount": 0,
         "inheritedCount": 5,
-        "statusPill": "accepting",
         "states": {
           "trigger": "inherited",
           "depth": "inherited",
@@ -96,7 +95,6 @@
         "stateKey": "targets.settings.statePartial",
         "overriddenCount": 2,
         "inheritedCount": 3,
-        "statusPill": "accepting",
         "states": {
           "trigger": "overridden",
           "depth": "inherited",
@@ -131,7 +129,6 @@
         "stateKey": "targets.settings.stateAllOverridden",
         "overriddenCount": 5,
         "inheritedCount": 0,
-        "statusPill": "paused",
         "states": {
           "trigger": "overridden",
           "depth": "overridden",
@@ -163,7 +160,6 @@
         "stateKey": "targets.settings.statePartial",
         "overriddenCount": 2,
         "inheritedCount": 3,
-        "statusPill": "accepting",
         "states": {
           "trigger": "overridden",
           "depth": "inherited",
@@ -195,7 +191,6 @@
         "stateKey": "targets.settings.statePartial",
         "overriddenCount": 2,
         "inheritedCount": 3,
-        "statusPill": "accepting",
         "states": {
           "trigger": "overridden",
           "depth": "inherited",
