@@ -71,8 +71,6 @@ export type Facts = {
 
 export type Outcome = "reject" | "stop" | "proceed" | "admission-only";
 
-export type CandidateClass = "eligible" | "foreign" | "unresolved" | "unparsable";
-
 export type Decision = {
   outcome: Outcome;
   gate: string | null;

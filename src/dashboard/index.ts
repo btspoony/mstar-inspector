@@ -65,7 +65,6 @@ import {
   AppCountExceededError,
   AppPlanRefusedError,
   createReviewBotsStore,
-  type AppInstallationRow,
   type AppInstallationSetupFacts,
   type DeliveryFilters,
   type DeliverySummary,
