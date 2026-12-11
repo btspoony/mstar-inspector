@@ -102,3 +102,57 @@ describe("migration 0159: the per-setting review override mask", () => {
     ).toThrow();
   });
 });
+
+describe("migration 0160: a legacy value write states its override bit", () => {
+  const ROLLING = "0160_review_config_override_value_bits.sql";
+
+  /** A row the new code has already partially detached: one setting owned, five inheriting. */
+  function dbAt0160(): TestD1 {
+    const db = dbAt0158();
+    insertTarget(db, "t-1", 1, 601);
+    migrate(db);
+    applyMigrations(db, [ROLLING]);
+    db.raw.prepare("UPDATE review_targets SET review_config_override_mask = 1 WHERE id = 't-1'").run();
+    return db;
+  }
+
+  test("a value write that states no mask overrides exactly that setting", () => {
+    const db = dbAt0160();
+
+    // A pre-0159 writer sets the gate score only: the gate is one setting, so
+    // both halves answer from the row, as that writer's model said they did.
+    db.raw.prepare("UPDATE review_targets SET check_min_score = 80 WHERE id = 't-1'").run();
+    expect(row(db, "t-1")).toEqual({ follow_workspace_defaults: 0, review_config_override_mask: 13 });
+
+    db.raw.prepare("UPDATE review_targets SET review_enabled = 0 WHERE id = 't-1'").run();
+    expect(row(db, "t-1")).toEqual({ follow_workspace_defaults: 0, review_config_override_mask: 45 });
+
+    // A setting that already owns its bit is not moved.
+    db.raw.prepare("UPDATE review_targets SET review_trigger_mode = 'open' WHERE id = 't-1'").run();
+    expect(row(db, "t-1")).toEqual({ follow_workspace_defaults: 0, review_config_override_mask: 45 });
+  });
+
+  test("a restore names no value column, so no bit comes back", () => {
+    const db = dbAt0160();
+    db.raw.prepare("UPDATE review_targets SET check_min_score = 80 WHERE id = 't-1'").run();
+    expect(row(db, "t-1")).toEqual({ follow_workspace_defaults: 0, review_config_override_mask: 13 });
+
+    // The new code's restore path writes only the mask.
+    db.raw.prepare("UPDATE review_targets SET review_config_override_mask = 1 WHERE id = 't-1'").run();
+
+    expect(row(db, "t-1")).toEqual({ follow_workspace_defaults: 0, review_config_override_mask: 1 });
+  });
+
+  test("a still-inheriting row states its switch, as the pre-0159 policy write did", () => {
+    const db = dbAt0158();
+    insertTarget(db, "t-2", 1, 602);
+    migrate(db);
+    applyMigrations(db, [ROLLING]);
+
+    db.raw
+      .prepare("UPDATE review_targets SET follow_workspace_defaults = 0, check_min_score = 80 WHERE id = 't-2'")
+      .run();
+
+    expect(row(db, "t-2")).toEqual({ follow_workspace_defaults: 0, review_config_override_mask: 63 });
+  });
+});

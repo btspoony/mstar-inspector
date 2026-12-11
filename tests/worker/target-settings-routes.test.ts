@@ -355,7 +355,7 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
       trigger_mode: "manual",
       review_level: "deep",
       check_min_score: 70,
-      check_pass_verdicts: [],
+      check_pass_verdicts: ["ship it", "blocked"],
       review_drafts: true,
       review_enabled: true,
     });
@@ -390,6 +390,72 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
       review_config_override_mask: 0,
       follow_workspace_defaults: 1,
       check_min_score: 70,
+      check_pass_verdicts: '["ship it","blocked"]',
+    });
+  });
+
+  test("a score-only patch pins the verdicts the target answers with, not the row's dormant copy", async () => {
+    // The row stores 90 / [] while it inherits the gate that answers 45 / [ship it, blocked].
+    const { db, targetId } = await seededWorld();
+
+    const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      check_min_score: 70,
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      effective: Record<string, unknown>;
+      overrides: Record<string, boolean>;
+    };
+    expect(body.overrides).toMatchObject({ check_min_score: true, check_pass_verdicts: true });
+    expect(body.effective).toMatchObject({
+      check_min_score: 70,
+      check_pass_verdicts: ["ship it", "blocked"],
+    });
+    // Both halves and both bits move together.
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_config_override_mask: 12,
+      check_min_score: 70,
+      check_pass_verdicts: '["ship it","blocked"]',
+    });
+  });
+
+  test("a verdict-only patch keeps the score the target answers with", async () => {
+    const { db, targetId } = await seededWorld();
+
+    const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", {
+      check_pass_verdicts: ["blocked"],
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { effective: Record<string, unknown> };
+    expect(body.effective).toMatchObject({ check_min_score: 45, check_pass_verdicts: ["blocked"] });
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_config_override_mask: 12,
+      check_min_score: 45,
+      check_pass_verdicts: '["blocked"]',
+    });
+  });
+
+  test("a half-gate patch on a restored gate pins the workspace answer it just went back to", async () => {
+    const { db, targetId } = await seededWorld();
+    const path = `/dashboard/default/api/targets/${targetId}`;
+
+    expect((await post(db, path, "mallory", { check_min_score: 70 })).status).toBe(200);
+    expect((await post(db, path, "mallory", { restore: ["check_min_score"] })).status).toBe(200);
+    expect(targetRow(db, targetId)).toMatchObject({ review_config_override_mask: 0 });
+
+    const res = await post(db, path, "mallory", { check_min_score: 80 });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { effective: Record<string, unknown> };
+    expect(body.effective).toMatchObject({
+      check_min_score: 80,
+      check_pass_verdicts: ["ship it", "blocked"],
+    });
+    expect(targetRow(db, targetId)).toMatchObject({
+      review_config_override_mask: 12,
+      check_pass_verdicts: '["ship it","blocked"]',
     });
   });
 
@@ -397,7 +463,15 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId", () => {
     const { db, targetId } = await seededWorld();
     const before = targetRow(db, targetId);
 
-    for (const body of [{ restore: "trigger_mode" }, { restore: ["gate"] }, { restore: [1] }, { restore: null }]) {
+    // Inherited `Object.prototype` names are not wire keys either.
+    for (const body of [
+      { restore: "trigger_mode" },
+      { restore: ["gate"] },
+      { restore: [1] },
+      { restore: null },
+      { restore: ["toString"] },
+      { restore: ["__proto__"] },
+    ]) {
       const res = await post(db, `/dashboard/default/api/targets/${targetId}`, "mallory", body);
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ error: "invalid restore" });

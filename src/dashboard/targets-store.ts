@@ -1410,7 +1410,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         setBits |= REVIEW_CONFIG_OVERRIDE_BITS.review_enabled;
       }
       for (const key of config.restore ?? []) {
-        if (!(key in REVIEW_CONFIG_OVERRIDE_BITS)) {
+        if (!Object.hasOwn(REVIEW_CONFIG_OVERRIDE_BITS, key)) {
           throw new Error(
             `targets-store: restore key ${JSON.stringify(key)} is not a review config override (${Object.keys(REVIEW_CONFIG_OVERRIDE_BITS).join(" | ")}) — zero rows written`,
           );

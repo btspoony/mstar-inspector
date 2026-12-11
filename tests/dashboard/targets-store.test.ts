@@ -1720,6 +1720,10 @@ describe("per-setting review configuration overrides", () => {
     await expect(
       store.setReviewConfig(WS, targetId, { restore: ["gate" as never] }),
     ).rejects.toThrow(/restore key/);
+    // An inherited `Object.prototype` name is not an override key.
+    await expect(
+      store.setReviewConfig(WS, targetId, { restore: ["toString" as never] }),
+    ).rejects.toThrow(/restore key/);
     expect(targetRow(db, targetId).review_config_override_mask).toBe(50);
   });
 
