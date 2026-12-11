@@ -1012,7 +1012,8 @@ describe("review route — workflow step results stay bound and survive throws",
 
   test("a reference prepare survives a platform-rejected review step with no cuts", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const hunk = `+${"z".repeat(100)}\n`.repeat(8840);
+    // Multibyte on purpose: a character count must not stand in for the bytes.
+    const hunk = `+${"z".repeat(100)}界\n`.repeat(8840);
     h.sandbox.diffStdout = `diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +1,9000 @@\n${hunk}`;
     const db = await createSeededTestD1();
     const steps: Array<{ name: string; result?: unknown }> = [];
@@ -1053,7 +1054,7 @@ describe("review route — workflow step results stay bound and survive throws",
 
     const prepare = steps.find((step) => step.name === "prepare")!.result as {
       diagnostics: { dropped_batches: number; dropped_events: number; dropped_bytes: number };
-      outcome: { kind: string; artifact?: { attemptId: string } };
+      outcome: { kind: string; artifact?: { attemptId: string; bytes: number } };
     };
     // Nothing was cut: the prepare result is a reference, not the input.
     expect(prepare.diagnostics).toMatchObject({ dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 });
@@ -1063,7 +1064,11 @@ describe("review route — workflow step results stay bound and survive throws",
     // whole admitted input the step was handed.
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).message).toContain("review platform rejected");
-    expect((prepare.outcome.artifact as { bytes?: number } | undefined)?.bytes).toBeGreaterThan(64 * 1024);
+    // R2 owns the bytes; read the exact object behind the attempt's pointer and
+    // measure UTF-8 bytes, never SQLite characters or the inline column.
+    const stored = await storedInputText(h.env.REVIEW_INPUT_BUCKET, h.env.DB as never, attemptId);
+    expect(stored).not.toBeNull();
+    expect(new TextEncoder().encode(stored!).byteLength).toBe(prepare.outcome.artifact?.bytes ?? -1);
     const marker = db.raw
       .prepare(
         `SELECT data_json FROM review_attempt_events
