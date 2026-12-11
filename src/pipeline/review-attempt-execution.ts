@@ -7887,7 +7887,7 @@ async function rereadDecisionFacts(
  * lookup wins and the honest post-charge classification applies). Every lost
  * race re-reads the durable facts instead of guessing.
  */
-async function resolveUnchargedDecision(
+export async function resolveUnchargedDecision(
   deps: ProcessDeps,
   ref: AttemptRef,
   admission: KnownInputAdmission,
@@ -8005,7 +8005,7 @@ async function resolveUnchargedDecision(
 }
 
 /** Measure the provider members the runner document will carry right now. */
-async function measureProviderConfig(
+export async function measureProviderConfig(
   modelOverrides: Record<string, string> | undefined,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
 ): Promise<ProviderConfigMeasure> {

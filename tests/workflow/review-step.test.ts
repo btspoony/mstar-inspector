@@ -54,7 +54,12 @@ import { STEP_RESULT_MAX_BYTES, WORKFLOW_INPUT_MAX_BYTES } from "../../src/revie
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // module (and its pipeline graph) is evaluated.
 const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
-const { settlementFenceOf } = await import("../../src/pipeline/review-attempt-execution");
+const {
+  settlementFenceOf,
+  measureProviderConfig,
+  resolveUnchargedDecision,
+  WorkflowInputConfigChangedError,
+} = await import("../../src/pipeline/review-attempt-execution");
 const { sealGateSecrets } = await import("../../src/pipeline/review-attempt");
 
 const ATTEMPT_ID = "attempt-step-proxy-0001";
@@ -1629,7 +1634,7 @@ describe("the artifact-reference handoff", () => {
   test("a competing rebind AFTER the claim cannot move the launched decision", async () => {
     const { h, db, ref, cached } = await electedAfterMeteringFault();
     const admission = await readInputAdmission(db as never, ATTEMPT_ID);
-    const outcome: { rebound?: boolean; chargedAfterClaim?: boolean } = {};
+    const outcome: { rebound?: boolean; chargedAfterClaim?: boolean; error?: string } = {};
 
     await replayWith(h, db, ref, cached, (deps) => {
       afterLaunchClaim(deps as never, async () => {
@@ -1657,15 +1662,20 @@ describe("the artifact-reference handoff", () => {
             },
           });
           outcome.chargedAfterClaim = true;
-        } catch {
+          outcome.error = "none";
+        } catch (err) {
           // The decision guard aborts the whole charge batch.
           outcome.chargedAfterClaim = false;
+          outcome.error = err instanceof Error ? err.message : String(err);
         }
       });
     });
 
     // Both stale writes were refused; the elected A ran once, uncharged, on A.
-    expect(outcome).toEqual({ rebound: false, chargedAfterClaim: false });
+    expect(outcome.rebound).toBe(false);
+    expect(outcome.chargedAfterClaim).toBe(false);
+    // The ACTUAL decision abort, not an arbitrary exception.
+    expect(outcome.error).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
     expect(paidCommandCount(h)).toBe(1);
     expect(usageCount(db)).toBe(0);
     const binding = db.raw
@@ -1682,7 +1692,7 @@ describe("the artifact-reference handoff", () => {
   test("a competing rebind+charge AFTER the claim cannot move the launched decision", async () => {
     const { h, db, ref, cached } = await electedAfterMeteringFault();
     const admission = await readInputAdmission(db as never, ATTEMPT_ID);
-    const outcome: { rebound?: boolean; charged?: boolean } = {};
+    const outcome: { rebound?: boolean; charged?: boolean; error?: string } = {};
 
     await replayWith(h, db, ref, cached, (deps) => {
       afterLaunchClaim(deps as never, async () => {
@@ -1707,13 +1717,17 @@ describe("the artifact-reference handoff", () => {
             decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "b".repeat(64) },
           });
           outcome.charged = true;
-        } catch {
+          outcome.error = "none";
+        } catch (err) {
           outcome.charged = false;
+          outcome.error = err instanceof Error ? err.message : String(err);
         }
       });
     });
 
-    expect(outcome).toEqual({ rebound: false, charged: false });
+    expect(outcome.rebound).toBe(false);
+    expect(outcome.charged).toBe(false);
+    expect(outcome.error).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
     expect(paidCommandCount(h)).toBe(1);
     expect(usageCount(db)).toBe(0);
     const binding = db.raw
@@ -1722,6 +1736,55 @@ describe("the artifact-reference handoff", () => {
       )
       .get(ATTEMPT_ID) as { digest: string | null };
     expect(binding.digest ?? null).toBe(admission?.providerConfigDigest ?? null);
+  });
+
+  test("a real overflowing competitor after the claim is refused without a refusal record", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+    const admission = await readInputAdmission(db as never, ATTEMPT_ID);
+    const outcome: { kind?: string; code?: string } = {};
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      afterLaunchClaim(deps as never, async () => {
+        // The competitor's ACTUAL overflow: a real provider measurement beside
+        // the admitted artifact, then the production resolver.
+        const providerConfig = await measureProviderConfig(
+          { primary: "p".repeat(600_000) },
+          undefined,
+        );
+        try {
+          await resolveUnchargedDecision(
+            deps as never,
+            ref,
+            admission!,
+            providerConfig,
+            "overflow",
+            "default",
+            SHA,
+            "default",
+          );
+          outcome.kind = "resolved";
+        } catch (err) {
+          outcome.kind = err instanceof WorkflowInputConfigChangedError ? "config-changed" : "other";
+          outcome.code = err instanceof Error ? err.message : String(err);
+        }
+      });
+    });
+
+    // The launched decision owns the attempt: the competitor is classified as a
+    // decision change, and no refusal pair lands; A completes its paid run.
+    expect(outcome.kind).toBe("config-changed");
+    expect((await readInputRefusal(db as never, ATTEMPT_ID))).toBeNull();
+    expect(
+      (
+        db.raw
+          .prepare(
+            "SELECT id FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+          )
+          .all() as unknown[]
+      ).length,
+    ).toBe(0);
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
   });
 
   test("a post-claim overflow refusal cannot land beside the launched runner", async () => {
