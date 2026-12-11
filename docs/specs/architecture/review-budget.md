@@ -708,7 +708,14 @@ write (`NOT EXISTS` a usage row for the attempt's token), so a charge that races
 the honest post-charge classification applies; every lost write re-reads the durable facts instead of
 assuming payment. A cached prepare replay (the step result replayed after the RP usage write failed)
 therefore resolves the uncharged decision in the review step itself: rebind, charge ONCE through the
-production charge path, then run — or record the existing atomic refusal and run nothing. The artifact-only window likewise refuses an
+production charge path, then run — or record the existing atomic refusal and run nothing. The charge
+is decided on CHARGE EVIDENCE, not on the binding: a replay whose configuration is unchanged is just
+as uncharged. And the charge itself carries the decision guard in its usage INSERT — the attempt
+unsettled, no no-charge refusal, and (when bound) exactly this provider configuration — so the
+binding, the settlement, the refusal and the charge are ONE write-time authority in both orderings
+(refusal then charge, charge then refusal). A lost guard writes no usage row and the caller re-reads
+the durable facts; nothing executes on a decision that moved. The refusal's recorded head is the
+RESOLVED admitted head, never a nullable event head. The artifact-only window likewise refuses an
 artifact above the CURRENT workspace bound with the existing atomic `review.input.oversized` record
 (that bound as the limit), never a retryable fault. The document itself
 is still bounded before the exec (`RUNNER_DOCUMENT_MAX_BYTES`) as a defence for an admitted input. A snapshot above that bound is a DETERMINISTIC refusal — the

@@ -5070,6 +5070,7 @@ async function preparePhase(
     if (multiplier === null) {
       throw new Error(`no live review bot '${payload.botRef.botId}' to price this execution`);
     }
+    const recordedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, ref.attemptId);
     const { charged, refused } = await chargeUsage(deps.env.DB, {
       reviewId,
       executionToken,
@@ -5081,6 +5082,18 @@ async function preparePhase(
       source: usageSource,
       botId: payload.botRef.botId,
       ...(authorization === null ? {} : { creditAuthorization: authorization }),
+      // The binding, the settlement and the no-charge refusal are ONE decision:
+      // a charge that no longer matches them writes no usage row at all.
+      ...(recordedDecision === null
+        ? {}
+        : {
+            decision: {
+              attemptId: ref.attemptId,
+              ...(recordedDecision.providerConfigDigest === undefined
+                ? {}
+                : { providerConfigDigest: recordedDecision.providerConfigDigest }),
+            },
+          }),
     });
     if (!charged) {
       if (authorization !== null && refused !== undefined) {
@@ -5099,6 +5112,17 @@ async function preparePhase(
         );
       }
       if (!(await hasUsageEventForExecutionToken(deps.env.DB, executionToken))) {
+        const handoff = await readAttemptHandoffByAttempt(
+          deps.env.DB as unknown as D1Like,
+          ref.attemptId,
+        );
+        const decisionLost =
+          handoff !== null &&
+          (handoff.settledMs !== null ||
+            (await readInputRefusal(deps.env.DB as unknown as D1Like, ref.attemptId)) !== null);
+        if (decisionLost) {
+          throw new Error("the attempt's input decision changed before its charge — retrying the prepare step");
+        }
         throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
       }
       deps.log.info(
@@ -5267,7 +5291,12 @@ export async function reviewAttempt(
   if (admittedDecision !== null) {
     const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
     const binding = configBindingState(admittedDecision, providerConfig);
-    if (binding !== "ok") {
+    // The decision is resolved on the CHARGE, not on the binding: a cached
+    // prepare replay with the ORIGINAL configuration is just as uncharged as one
+    // with a changed configuration.
+    if (await attemptChargeRecorded(deps, attemptId)) {
+      if (binding !== "ok") throw new WorkflowInputConfigChangedError(admittedDecision.headSha);
+    } else {
       await resolveUnchargedDecision(
         deps,
         ref,
@@ -5275,7 +5304,7 @@ export async function reviewAttempt(
         providerConfig,
         binding,
         level,
-        ref.payload.head_sha ?? "",
+        admittedDecision.headSha,
         ref.usageWorkspaceId,
       );
     }
@@ -7698,6 +7727,7 @@ async function chargeUnchargedAttempt(
   level: ReviewLevel,
   headSha: string,
   usageWorkspaceId: string,
+  decisionDigest: string | undefined,
 ): Promise<void> {
   const payload = ref.payload;
   const reviewId = idemKey({
@@ -7724,6 +7754,10 @@ async function chargeUnchargedAttempt(
       multiplier,
       source: ref.usageSource,
       botId: payload.botRef.botId,
+      decision: {
+        attemptId: ref.attemptId,
+        ...(decisionDigest === undefined ? {} : { providerConfigDigest: decisionDigest }),
+      },
     });
   } catch (err) {
     throw new Error(
@@ -7731,7 +7765,9 @@ async function chargeUnchargedAttempt(
     );
   }
   if (!(await hasUsageEventForExecutionToken(deps.env.DB as unknown as D1Like, executionToken))) {
-    throw new Error(`the uncharged admission was not billed (${headSha}) — refusing the paid step`);
+    // The decision authority moved under us (a settlement, a refusal or a
+    // competing rebind): the charge writes nothing and NOTHING may execute.
+    throw new Error(`the input decision changed before its charge (${headSha}) — refusing the paid step`);
   }
 }
 
@@ -7777,7 +7813,7 @@ async function resolveUnchargedDecision(
   ref: AttemptRef,
   admission: KnownInputAdmission,
   providerConfig: ProviderConfigMeasure,
-  binding: "changed" | "overflow",
+  binding: "ok" | "changed" | "overflow",
   level: ReviewLevel,
   headSha: string,
   usageWorkspaceId: string,
@@ -7803,31 +7839,41 @@ async function resolveUnchargedDecision(
     if (!recorded) throw new Error("the input refusal raced a concurrent writer — retrying the review step");
     throw new WorkflowInputOverflowError(overflow.bytes, overflow.limit, overflow.sections, headSha);
   }
-  // Changed but fitting: rebind FIRST (CAS on the binding THIS caller read), then
-  // bill once through the production path, then run.
-  const rebound = await rebindInputAdmission(db, {
-    attemptId: ref.attemptId,
-    priorProviderConfigDigest: admission.providerConfigDigest ?? null,
-    admission: {
-      ...admission,
-      providerConfigBytes: providerConfig.bytes,
-      providerConfigDigest: providerConfig.digest,
-    },
-    nowMs: Date.now(),
-  });
-  if (!rebound) {
-    const facts = await rereadDecisionFacts(deps, ref, providerConfig);
-    if (facts.kind === "charged") throw new WorkflowInputConfigChangedError(headSha);
-    if (facts.kind === "already-ours") return;
-    if (facts.kind === "settled") {
-      throw new Error("the attempt was settled before its charge — a new attempt is required");
+  let decisionDigest = admission.providerConfigDigest;
+  if (binding === "changed") {
+    // Changed but fitting: rebind FIRST (CAS on the binding THIS caller read).
+    const rebound = await rebindInputAdmission(db, {
+      attemptId: ref.attemptId,
+      priorProviderConfigDigest: admission.providerConfigDigest ?? null,
+      admission: {
+        ...admission,
+        providerConfigBytes: providerConfig.bytes,
+        providerConfigDigest: providerConfig.digest,
+      },
+      nowMs: Date.now(),
+    });
+    if (!rebound) {
+      const facts = await rereadDecisionFacts(deps, ref, providerConfig);
+      if (facts.kind === "charged") throw new WorkflowInputConfigChangedError(headSha);
+      if (facts.kind === "settled") {
+        throw new Error("the attempt was settled before its charge — a new attempt is required");
+      }
+      if (facts.kind === "admission-missing") {
+        throw new Error("the input decision disappeared — refusing the paid step");
+      }
+      if (facts.kind === "changed") {
+        throw new Error("the input decision changed concurrently — retrying the review step");
+      }
+      // `already-ours`: the binding IS this configuration, but authority still
+      // requires an unsettled, refusal-free attempt — the guarded charge below
+      // is what proves it.
     }
-    if (facts.kind === "admission-missing") {
-      throw new Error("the input decision disappeared — refusing the paid step");
-    }
-    throw new Error("the input decision changed concurrently — retrying the review step");
+    decisionDigest = providerConfig.digest;
   }
-  await chargeUnchargedAttempt(deps, ref, level, headSha, usageWorkspaceId);
+  // Uncharged (original binding or just rebound): bill through the production
+  // path under the decision guard, then run. A lost guard writes no usage row
+  // and this throws, so nothing executes.
+  await chargeUnchargedAttempt(deps, ref, level, headSha, usageWorkspaceId, decisionDigest);
 }
 
 /** Measure the provider members the runner document will carry right now. */
