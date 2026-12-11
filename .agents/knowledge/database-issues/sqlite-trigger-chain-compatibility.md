@@ -66,7 +66,7 @@ Each trigger's action produces a state in which the other trigger's `WHEN` is fa
 
 ## How to verify
 
-- Apply the real migration files and repeat every write with the connection default and after `PRAGMA recursive_triggers = ON`; every row must match. `tests/store/review-config-override-migration.test.ts` runs the real SQL under the default; the `ON` pass goes through `db.raw`.
+- Apply the real migration files and repeat every write with the connection default and after `PRAGMA recursive_triggers = ON`; every row must match. `tests/store/review-config-override-migration.test.ts` runs the real SQL under the connection default only. The `ON` pass is manual verification, not part of the automated suite: set `PRAGMA recursive_triggers = ON` on the test handle's `db.raw` connection and repeat the same writes.
 - When a trigger changes, ask whether its action makes the other trigger's `WHEN` true. With guards, `0159` and `0160` agree under `OFF` and `ON`; without them, `OFF` runs each trigger once and `ON` raises the recursion error (observed on SQLite 3.50, 3.51 and 3.54).
 - Assert the writer side from the route: `tests/worker/target-settings-routes.test.ts` covers the half-gate pin and the refused write-and-restore body; `tests/dashboard/targets-store.test.ts` covers that a restore rewrites no column.
 
