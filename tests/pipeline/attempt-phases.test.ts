@@ -11768,9 +11768,11 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(h.sandbox.markedCalls).toHaveLength(0);
 
     // Settle the ACTUAL refusal through the production settlement, then route
-    // the CAPTURED arguments through the production decision the Check
-    // lifecycle uses (null proof/gate/review, no inheritance, the attempt head
-    // and no executor), and assert the resulting CheckConclusion itself.
+    // EVERY captured value through the production decision under lifecycle
+    // semantics: the captured outcome; a captured inherited head as
+    // `inherited.reviewedHeadSha` (never as the attempt head); a captured detail
+    // as `failureDetail`; and the lifecycle's own null proof/gate/review,
+    // attempt head and null executor.
     const concluded: Array<{
       outcome: string;
       head: string | undefined;
@@ -11800,6 +11802,10 @@ describe("the adoption-input inspection and its typed refusal", () => {
       review: null,
       headSha: SHA,
       executor: null,
+      ...(concluded[0]!.head === undefined
+        ? {}
+        : { inherited: { headSha: SHA, reviewedHeadSha: concluded[0]!.head } }),
+      ...(concluded[0]!.detail === undefined ? {} : { failureDetail: concluded[0]!.detail }),
     });
     expect(conclusion).toEqual({
       desired: "failure",
