@@ -8920,6 +8920,24 @@ function parseReviewSettingsBody(raw: unknown): ReviewSettingsParse {
     if (enabled === undefined) return { ok: false, error: "invalid review_enabled" };
     patch.reviewEnabled = enabled;
   }
+  // A setting cannot be both written and given back in one body: the store's
+  // mask would net to zero while the value column is still written, which is
+  // exactly the shape a value-column trigger reads as an override.
+  if (patch.restore !== undefined) {
+    const written = new Set<ReviewConfigOverrideKey>();
+    if (patch.triggerMode !== undefined) written.add("trigger_mode");
+    if (patch.level !== undefined) written.add("review_level");
+    if (patch.checkMinScore !== undefined || patch.checkPassVerdicts !== undefined) {
+      // The gate is one setting: either half written and either half restored
+      // is the same contradiction.
+      written.add("check_min_score").add("check_pass_verdicts");
+    }
+    if (patch.reviewDrafts !== undefined) written.add("review_drafts");
+    if (patch.reviewEnabled !== undefined) written.add("review_enabled");
+    if (patch.restore.some((key) => written.has(key))) {
+      return { ok: false, error: "invalid conflicting settings" };
+    }
+  }
   return { ok: true, patch };
 }
 
