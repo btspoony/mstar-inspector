@@ -13,7 +13,6 @@ import {
   applyPublishedLifecycle,
   authorizePublicationRepublish,
   authorizedDispatchOperation,
-  PHASE_PREPARED_DISPATCH_EVIDENCE,
   captureLineComments,
   claimDegradedTarget,
   claimPublication,
@@ -534,7 +533,7 @@ async function reconcilePublications(
     summary.examined += 1;
     if (row.phase === "failed" || row.phase === "applied" || row.phase === "superseded") continue;
     if (row.phase === "confirmed") {
-      await applyConfirmedPublication(db, now, budget, row, summary, waitUntil, queue);
+      await applyConfirmedPublication(db, now, row, summary, waitUntil, queue);
       continue;
     }
     // A budget a crash spent on the final claim leaves nothing the lanes can
@@ -608,7 +607,6 @@ async function settlementTailStatements(
 async function applyConfirmedPublication(
   db: D1Like,
   now: () => number,
-  budget: RunBudget,
   row: PublicationRow,
   summary: LifecycleReconcileSummary,
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,

@@ -41,7 +41,6 @@ import {
 } from "./SettingsPage";
 import { settingsErrorMessage } from "./settings-helpers";
 import { AppDeliveryTab } from "./AppDeliveryTab";
-import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { useActivatedTabs } from "../components/use-activated-tabs";
 import { fetchJson, patchJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
@@ -1099,7 +1098,6 @@ const BLOCKED_REASON_KEYS = {
  */
 export function TargetHeader({
   locale,
-  appId,
   payload,
 }: {
   locale: SpaBoot["locale"];
