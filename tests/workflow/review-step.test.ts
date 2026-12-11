@@ -1840,6 +1840,60 @@ describe("the artifact-reference handoff", () => {
     expect(binding.bytes).toEqual(expect.any(Number));
   });
 
+  test("a CHARGED legacy admission cannot prove its configuration and refuses", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+    // The attempt WAS charged, but the decision carries no digest to prove the
+    // configuration that was billed.
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES ('review-charged-legacy', 1, ?, 'default', ?)`,
+      )
+      .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+    });
+
+    // Never execute a paid step on an unprovable binding, and never rebind after
+    // payment.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBeNull();
+  });
+
+  test("a stored UNCHARGED legacy admission checks the transport fit before any rebind", async () => {
+    const { h, db, ref } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    const [key, config] = [...deps.runnerConfigs][0]!;
+    deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+
+    // The huge configuration is refused PRE-charge with the existing atomic
+    // record: no usage row, no paid command, durable carrier.
+    const carrier = await readInputRefusal(db as never, ATTEMPT_ID);
+    expect(carrier).not.toBeNull();
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.oversized");
+  });
+
   test("a legacy admission loses to a competitor that binds and charges first", async () => {
     const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
     stripBinding(db);
