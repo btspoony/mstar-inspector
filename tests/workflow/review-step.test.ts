@@ -65,6 +65,7 @@ const {
   resolveUnchargedDecision,
   WorkflowInputConfigChangedError,
 } = await import("../../src/pipeline/review-attempt-execution");
+const { ConfigDecisionMovedError } = await import("../../src/pipeline/review-attempt");
 const { sealGateSecrets } = await import("../../src/pipeline/review-attempt");
 
 const ATTEMPT_ID = "attempt-step-proxy-0001";
@@ -1775,7 +1776,12 @@ describe("the artifact-reference handoff", () => {
           );
           outcome.kind = "resolved";
         } catch (err) {
-          outcome.kind = err instanceof WorkflowInputConfigChangedError ? "config-changed" : "other";
+          outcome.kind =
+            err instanceof ConfigDecisionMovedError
+              ? "decision-moved"
+              : err instanceof WorkflowInputConfigChangedError
+                ? "config-changed"
+                : "other";
           outcome.code = err instanceof Error ? err.message : String(err);
         }
       });
@@ -1783,7 +1789,7 @@ describe("the artifact-reference handoff", () => {
 
     // The launched decision owns the attempt: the competitor is classified as a
     // decision change, and no refusal pair lands; A completes its paid run.
-    expect(outcome.kind).toBe("config-changed");
+    expect(outcome.kind).toBe("decision-moved");
     expect((await readInputRefusal(db as never, ATTEMPT_ID))).toBeNull();
     expect(
       (
@@ -1889,7 +1895,40 @@ describe("the artifact-reference handoff", () => {
     const failure = db.raw
       .prepare("SELECT error_code FROM review_failures WHERE id = ?")
       .get(ATTEMPT_ID) as { error_code: string } | null;
+    // NO durable charge exists, so the neutral wording is used — never
+    // "already charged".
+    expect(failure?.error_code).toBe("review.input.decision_moved");
+    const publicText = FAILURE_SUMMARIES["review.input.decision_moved"];
+    expect(publicText).toContain("Nothing was charged");
+    expect(publicText).not.toContain("already charged");
+  });
+
+  test("a CHARGED decision that moves before the claim keeps the charged wording", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      beforeLaunchClaim(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+        db.raw
+          .prepare(
+            `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+             VALUES ('review-competitor', 1, ?, 'default', ?)`,
+          )
+          .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+      })(deps as never);
+    });
+
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
     expect(failure?.error_code).toBe("review.input.config_changed");
+    expect(FAILURE_SUMMARIES["review.input.config_changed"]).toContain("already charged");
   });
 
   test("an elected continuation loses the launch when a competing charge lands first", async () => {
