@@ -1330,6 +1330,174 @@ describe("the artifact-reference handoff", () => {
     ).toEqual({ admission: null });
   });
 
+  /** A DB double whose usage-event INSERT fails: the admission lands, the charge does not. */
+  function chargeFailingDb(db: TestD1) {
+    return {
+      prepare: (sql: string) => {
+        if (sql.includes("INSERT INTO usage_events")) throw new Error("the charge write failed");
+        return db.prepare(sql);
+      },
+      batch: (statements: unknown[]) => db.batch(statements as never),
+    } as never;
+  }
+
+  /** Reset the in-process failure of a crashed run to what a real death leaves. */
+  function resetAfterCrash(db: TestD1): void {
+    db.raw.prepare("DELETE FROM review_failures WHERE id = ? OR head_sha = ?").run(ATTEMPT_ID, SHA);
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settled_ms = NULL, settle_attempt_ms = NULL, settling_ms = NULL,
+                settled_effects = NULL, adoption_fence = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+  }
+
+  test("a lowered workspace limit refuses the artifact-only window instead of faulting", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    // Crash between the artifact write and the decision.
+    deps.env = {
+      ...deps.env,
+      DB: {
+        prepare: (sql: string) => {
+          if (sql.includes("json_set") && sql.includes("knownInputAdmission")) {
+            throw new Error("the instance died before the decision");
+          }
+          return db.prepare(sql);
+        },
+        batch: (statements: unknown[]) => db.batch(statements as never),
+      } as never,
+    };
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {}).catch(() => undefined);
+    db.raw.prepare("DELETE FROM review_failures WHERE id = ? OR head_sha = ?").run(ATTEMPT_ID, SHA);
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+
+    // The operator lowers the workspace bound below the stored artifact.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1000 WHERE id = 'default'").run();
+
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const steps: Array<{ name: string; result: unknown }> = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    const recording = {
+      ...base,
+      do: async (name: string, a: unknown, b?: unknown) => {
+        const out = await inner(name, a, b);
+        steps.push({ name, result: out });
+        return out;
+      },
+    } as unknown as WorkflowStep;
+    await runReviewAttemptWorkflow(replayDeps, ref, recording, async () => {});
+
+    // The stored bytes above the CURRENT bound are a durable, atomic refusal —
+    // not a retryable fault — with the workspace's own limit.
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      outcome: { kind: string; failure?: { code?: string; message?: string } };
+    };
+    expect(prepare.outcome.kind).toBe("failed");
+    expect(prepare.outcome.failure?.code).toBe("review.input.oversized");
+    expect(prepare.outcome.failure?.message).toContain("1000-byte bound");
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+      )
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({ max_bytes: 1000, class: "adoption_input_overflow" });
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
+  /** An admission recorded while the charge write failed, then the instance died. */
+  async function unchargedAdmission() {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    deps.env = { ...deps.env, DB: chargeFailingDb(db) };
+    const store = new Map<string, unknown>();
+    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
+      () => undefined,
+    );
+    // The window is real: the admission exists, no usage row does, and the paid
+    // step never started.
+    expect(
+      db.raw
+        .prepare(
+          "SELECT json_extract(payload_json, '$.knownInputAdmission') AS admission FROM review_attempt_handoffs WHERE attempt_id = ?",
+        )
+        .get(ATTEMPT_ID),
+    ).not.toEqual({ admission: null });
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    resetAfterCrash(db);
+    return { h, db, ref };
+  }
+
+  test("an admission without a charge is never reported as already charged", async () => {
+    const { h, db, ref } = await unchargedAdmission();
+
+    // A DIFFERENT configuration that still fits may now run and be charged: the
+    // admission is not evidence of payment, so nothing claims it was.
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const [key, config] = [...replayDeps.runnerConfigs][0]!;
+    replayDeps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+    await runReviewAttemptWorkflow(replayDeps, ref, inlineWorkflowStep(), async () => {});
+
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure).toBeNull();
+  });
+
+  test("an uncharged admission whose new configuration cannot fit keeps the no-charge refusal", async () => {
+    const { h, db, ref } = await unchargedAdmission();
+
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const [key, config] = [...replayDeps.runnerConfigs][0]!;
+    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    await runReviewAttemptWorkflow(replayDeps, ref, inlineWorkflowStep(), async () => {});
+
+    // Never charged, so the classification and text are the pre-charge ones.
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.oversized");
+    expect(FAILURE_SUMMARIES["review.input.oversized"]).toContain("Nothing was charged");
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
   test("a maximal supported configuration is admitted and the paid step runs", async () => {
     const { h, db } = await largeRecheckH();
     const payload = makePayload();

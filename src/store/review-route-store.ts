@@ -596,6 +596,36 @@ export function inputAdmissionStatement(
     .bind(JSON.stringify(input.admission), input.nowMs, input.attemptId);
 }
 
+/**
+ * Rebind an UNCHARGED admission to the configuration the next charge will use.
+ * Guarded inside the write: a usage row for this attempt's execution token (or a
+ * settled attempt) means the decision already priced other settings, so the
+ * rebind loses and the caller must re-read.
+ */
+export async function rebindInputAdmission(
+  db: D1Like,
+  input: { attemptId: string; admission: KnownInputAdmission; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET payload_json = json_set(payload_json, '$.${KNOWN_ADMISSION_KEY}', json(?)),
+              updated_ms = ?
+        WHERE attempt_id = ?
+          AND json_extract(payload_json, '$.${KNOWN_ADMISSION_KEY}') IS NOT NULL
+          AND settled_ms IS NULL
+          AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)`,
+    )
+    .bind(
+      JSON.stringify(input.admission),
+      input.nowMs,
+      input.attemptId,
+      `usage-attempt:${input.attemptId}`,
+    )
+    .run();
+  return written.meta.changes === 1;
+}
+
 export async function recordInputAdmission(
   db: D1Like,
   input: { attemptId: string; admission: KnownInputAdmission; nowMs: number },
