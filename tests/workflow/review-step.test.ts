@@ -1321,8 +1321,35 @@ function deathStep(
     const failures = db.raw
       .prepare("SELECT error FROM review_failures WHERE head_sha = ?")
       .all(SHA) as Array<{ error: string | null }>;
+    expect(failures.length).toBeGreaterThan(0);
     expect(failures.map((row) => row.error ?? "").join(" ")).not.toContain("r2.example");
     expect(JSON.stringify(h.logLines)).not.toContain("r2.example");
+  });
+
+  test("signed URLs survive the post-run secret replacement and are redacted from failures", async () => {
+    const { h, db, cached, ref } = await interruptedAtReview();
+    const signed = "https://signed.example/exact-bearer-url";
+    h.sandbox.runnerExitCode = 1;
+    h.sandbox.runnerStderr = `runner failed while fetching ${signed}`;
+    let signedCalls = 0;
+    const { error } = await replayWith(h, db, ref, cached, (deps) => {
+      deps.reviewInputUrls = {
+        sign: async () => {
+          signedCalls += 1;
+          return signed;
+        },
+      };
+    });
+
+    expect(signedCalls).toBeGreaterThan(0);
+    expect(error).not.toBeNull();
+    expect(error).not.toContain(signed);
+    const failures = db.raw
+      .prepare("SELECT error FROM review_failures WHERE head_sha = ?")
+      .all(SHA) as Array<{ error: string | null }>;
+    expect(failures.length).toBeGreaterThan(0);
+    expect(failures.map((row) => row.error ?? "").join(" ")).not.toContain(signed);
+    expect(JSON.stringify(h.logLines)).not.toContain(signed);
   });
 
   test("a transient read of the admitted artifact is retried: one charge, one paid launch", async () => {

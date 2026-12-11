@@ -3223,7 +3223,12 @@ export async function runReviewAttempt(input: {
   progress.failureStage = "runner";
   const runnerEnv = buildRunnerEnv(appCfg, customProviderIds, attemptId);
   const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders, attemptId);
-  progress.secretValues = sessionSecretValues(runnerEnv, credentials.keyValues, token);
+  // MERGE, never replace: signed review-input URLs are bearer secrets and were
+  // registered before this point. Replacing would drop them from every later
+  // redaction and sealed-secret set.
+  progress.secretValues = [
+    ...new Set([...progress.secretValues, ...sessionSecretValues(runnerEnv, credentials.keyValues, token)]),
+  ];
   const gateSecretsEnc = await sealGateSecrets(
     deps.env.DASHBOARD_ENCRYPTION_KEY,
     attemptId,
