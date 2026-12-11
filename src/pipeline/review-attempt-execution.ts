@@ -3747,11 +3747,19 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
   // A throw site's own process evidence rides EVERY class it can classify into:
   // a recovered exit can become a budget stop, an ordinary failure, or unknown.
   const evidence = err !== null && typeof err === "object" ? teardownEvidenceOf(err) : {};
+  // A decision / launch / refusal error can only be raised BEFORE the paid
+  // runner starts. Whatever the caller derived from `prepared !== null`, the
+  // runner did NOT return: settlement's paid-unknown guard must keep a live
+  // launch (and its container) instead of releasing or terminalizing it.
+  const preRunnerDecision =
+    err instanceof ConfigDecisionMovedError ||
+    err instanceof WorkflowInputConfigChangedError ||
+    err instanceof WorkflowInputOverflowError;
   const base = {
     phase: ctx.phase,
     stage: ctx.stage,
     headSha: ctx.headSha,
-    runnerReturned: ctx.runnerReturned,
+    runnerReturned: preRunnerDecision ? false : ctx.runnerReturned,
     message: strippedMessage(err),
     ...(typeof cause === "string" ? { cause } : {}),
     ...(ctx.rateLimited === undefined || ctx.rateLimited === null ? {} : { rateLimited: ctx.rateLimited }),

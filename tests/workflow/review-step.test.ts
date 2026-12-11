@@ -27,6 +27,7 @@ import {
   readInputRefusal,
   rebindInputAdmission,
 } from "../../src/store/review-route-store";
+import { acquireInflight } from "../../src/store/inflight-store";
 import { chargeUsage } from "../../src/store/usage-store";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import {
@@ -60,6 +61,7 @@ import {
 const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
 const {
   settlementFenceOf,
+  settleAttemptFailureResult,
   measureProviderConfig,
   configBindingState,
   resolveUnchargedDecision,
@@ -1746,103 +1748,133 @@ describe("the artifact-reference handoff", () => {
     expect(binding.digest ?? null).toBe(admission?.providerConfigDigest ?? null);
   });
 
-  test("a real overflowing competitor after the claim is refused without a refusal record", async () => {
+  test("a real overflowing competitor never releases the winner's live launch", async () => {
     const { h, db, ref, cached } = await electedAfterMeteringFault();
     const admission = await readInputAdmission(db as never, ATTEMPT_ID);
-    const outcome: { kind?: string; code?: string; err?: unknown } = {};
-    let competitorDeps: Awaited<ReturnType<typeof makeWorkflowDeps>>["deps"] | undefined;
+    const outcome: { settlement?: string; runnerReturned?: boolean; code?: string } = {};
 
     await replayWith(h, db, ref, cached, (deps) => {
-      competitorDeps = deps;
       afterLaunchClaim(deps as never, async () => {
-        // The competitor's ACTUAL overflow: read the CURRENT admission, measure
-        // the real configuration, and let PRODUCTION classify the binding before
-        // the resolver sees it.
+        // A slot the winner's cleanup WOULD release if the competitor settled.
+        expect(
+          await acquireInflight(
+            db as never,
+            {
+              installation_id: 123,
+              owner: "acme",
+              repo: "widgets",
+              pr_number: 42,
+              workspace_id: "default",
+            },
+            {
+              systemCap: 32,
+              workspaceCap: 16,
+              attemptId: ATTEMPT_ID,
+              ttlSeconds: 900,
+              headSha: SHA,
+              now: new Date().toISOString(),
+            },
+          ),
+        ).toEqual({ ok: true });
+
+        // The competitor's REAL overflow classification path.
         const current = (await readInputAdmission(db as never, ATTEMPT_ID)) ?? admission!;
         const providerConfig = await measureProviderConfig(
           { primary: "p".repeat(600_000) },
           undefined,
         );
-        // Explicit premise: the artifact does not fit beside this configuration.
         expect(documentFitsTransport(current.bytes, providerConfig.bytes)).toBe(false);
         const binding = configBindingState(current, providerConfig);
         expect(binding).toBe("overflow");
-        try {
-          await resolveUnchargedDecision(
-            deps as never,
-            ref,
-            current,
-            providerConfig,
-            binding,
-            "default",
-            SHA,
-            "default",
-          );
-          outcome.kind = "resolved";
-        } catch (err) {
-          outcome.kind =
-            err instanceof ConfigDecisionMovedError
-              ? "decision-moved"
-              : err instanceof WorkflowInputConfigChangedError
-                ? "config-changed"
-                : "other";
-          outcome.code = err instanceof Error ? err.message : String(err);
-          outcome.err = err;
-        }
+        const err = await resolveUnchargedDecision(
+          deps as never,
+          ref,
+          current,
+          providerConfig,
+          binding,
+          "default",
+          SHA,
+          "default",
+        ).then(
+          () => null,
+          (thrown: unknown) => thrown,
+        );
+        expect(err).toBeInstanceOf(ConfigDecisionMovedError);
+
+        // The WORKFLOW's own context (prepared non-null ⇒ runnerReturned true)
+        // is overridden by production: this error can only precede the runner.
+        const record = phaseFailureRecord(
+          {
+            phase: "review",
+            stage: "pipeline",
+            headSha: SHA,
+            runnerReturned: true,
+            tier: "default",
+            budgetMs: 0,
+            changedLines: null,
+            sendAttemptPublicationId: null,
+          },
+          err,
+        );
+        expect(record).not.toBeNull();
+        outcome.runnerReturned = record!.runnerReturned;
+        outcome.code = failureCodeOf(record!);
+        expect(record!.runnerReturned).toBe(false);
+        expect(failureCodeOf(record!)).toBe("review.input.decision_moved");
+
+        // Production settlement on the SAME attempt while A is still in flight.
+        const settlement = await settleAttemptFailureResult(deps as never, ref, record!, null);
+        outcome.settlement = settlement.outcome.kind;
+        expect(settlement.outcome.kind).toBe("unknown");
+
+        // The winner's live launch is NOT released, terminalized or cleaned: the
+        // paid-unknown guard holds it for the still-running child.
+        const held = db.raw
+          .prepare(
+            "SELECT settled_ms, json_extract(payload_json, '$.attemptObservation') AS observation FROM review_attempt_handoffs WHERE attempt_id = ?",
+          )
+          .get(ATTEMPT_ID) as { settled_ms: number | null; observation: string | null };
+        expect(held.settled_ms).toBeNull();
+        expect(held.observation).not.toBeNull();
+        expect(JSON.parse(held.observation!)).toMatchObject({ code: "review.input.decision_moved" });
+        expect(
+          (db.raw.prepare("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+            state: string;
+          }).state,
+        ).toBe("launched");
+        expect(
+          db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID),
+        ).toHaveLength(1);
+        // The competitor's diagnostic never masquerades as the winner's failure row.
+        expect(db.raw.prepare("SELECT id FROM review_failures WHERE id = ?").all(ATTEMPT_ID)).toHaveLength(0);
       });
     });
 
-    // The launched decision owns the attempt: the competitor is classified as a
-    // decision change, and no refusal pair lands; A completes its paid run.
-    expect(outcome.kind).toBe("decision-moved");
-    // The captured competitor error goes through PRODUCTION classification and is
-    // persisted as the consumer-visible code.
-    const record = phaseFailureRecord(
-      {
-        phase: "review",
-        stage: "pipeline",
-        headSha: SHA,
-        runnerReturned: false,
-        tier: "default",
-        budgetMs: 0,
-        changedLines: null,
-        sendAttemptPublicationId: null,
-      },
-      outcome.err,
-    );
-    expect(record).not.toBeNull();
-    expect(failureCodeOf(record!)).toBe("review.input.decision_moved");
-    await competitorDeps!.failureStore.record({
-      target_id: ref.payload.targetId,
-      installation_id: 123,
-      owner: "acme",
-      repo: "widgets",
-      pr_number: 42,
-      head_sha: SHA,
-      stage: "pipeline",
+    expect(outcome).toMatchObject({
+      settlement: "unknown",
+      runnerReturned: false,
       code: "review.input.decision_moved",
-      id: "attempt-competitor",
-      trackId: "attempt-competitor",
-      message: FAILURE_SUMMARIES["review.input.decision_moved"],
-      error: outcome.code ?? "",
     });
+    // A completed its one paid run and persisted; the competitor's diagnostic
+    // stayed durable beside it.
     expect(
-      (db.raw
-        .prepare("SELECT error_code FROM review_failures WHERE id = 'attempt-competitor'")
-        .get() as { error_code: string }).error_code,
-    ).toBe("review.input.decision_moved");
-    expect((await readInputRefusal(db as never, ATTEMPT_ID))).toBeNull();
-    expect(
-      (
-        db.raw
+      JSON.parse(
+        (db.raw
           .prepare(
-            "SELECT id FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+            "SELECT json_extract(payload_json, '$.attemptObservation') AS observation FROM review_attempt_handoffs WHERE attempt_id = ?",
           )
-          .all() as unknown[]
-      ).length,
-    ).toBe(0);
+          .get(ATTEMPT_ID) as { observation: string }).observation,
+      ),
+    ).toMatchObject({ code: "review.input.decision_moved" });
+    expect(db.raw.prepare("SELECT id FROM review_failures WHERE id = ?").all(ATTEMPT_ID)).toHaveLength(0);
     expect(paidCommandCount(h)).toBe(1);
     expect(usageCount(db)).toBe(0);
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string };
+    expect(launch.state).toBe("persisted");
+    // And nothing was published from a refusal pair.
+    expect(await readInputRefusal(db as never, ATTEMPT_ID)).toBeNull();
   });
 
   test("a post-claim overflow refusal cannot land beside the launched runner", async () => {
