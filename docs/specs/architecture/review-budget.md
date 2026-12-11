@@ -683,10 +683,15 @@ step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_inpu
 exact snapshot is inspected against the workspace's `adoption_input_max_bytes`, read ONCE there and
 clamped to the platform ceiling (`WORKFLOW_INPUT_MAX_BYTES`); an absent, retired or unreadable choice
 answers the SAME ceiling rather than inventing a stricter bound. The ceiling is derived from the
-ARTIFACT transport, not from the Workflow step result: the runner-input document is base64-encoded onto
-the sandbox exec stdin, so `WORKFLOW_INPUT_MAX_BYTES = floor((MAX_EXEC_STDIN_BYTES -
-ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3` (1,523,712 bytes), the reserve being two provider credential
-blobs at the existing per-provider bounds. A snapshot above that bound is a DETERMINISTIC refusal — the
+ARTIFACT transport, not from the Workflow step result. The runner input is one document, base64-encoded
+onto the sandbox exec stdin: its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = floor((MAX_EXEC_STDIN_BYTES -
+ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3` (1,523,712 bytes), reserved for two provider credential blobs at
+the existing per-provider bounds. The admission ceiling is
+`WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (1,490,944
+bytes), where the provider reserve is `MAX_CUSTOM_PROVIDER_COUNT x MAX_PROVIDER_KEY_LENGTH` — the
+configuration the document carries OUTSIDE the artifact — so a maximal artifact plus maximal provider
+configuration is exactly the document ceiling. The document itself is bounded before the exec
+(`RUNNER_DOCUMENT_MAX_BYTES`): the admission arithmetic never claims stdin safety alone. A snapshot above that bound is a DETERMINISTIC refusal — the
 phase returns a terminal `review.input.oversized` record without charging, so the reservation the
 preflight made is surrendered and no paid call starts. Its carrier and its one classified diagnostic
 (measured bytes, limit and the heaviest retained field NAMES — attribution hints, never a partition and

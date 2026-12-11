@@ -1232,7 +1232,7 @@ export async function runReviewAttemptWorkflow(
             }
             // The step result is the REFERENCE, never the input: the artifact
             // stays in D1 and every step that needs it loads it by this identity.
-            const compact: WorkflowPrepareStep = {
+            const artifactStep: WorkflowPrepareStep = {
               kind: "prepared",
               artifact: {
                 attemptId: ref.attemptId,
@@ -1241,7 +1241,7 @@ export async function runReviewAttemptWorkflow(
                 digest: admission.digest,
               },
             };
-            return boundPrepareResult(deps, ref, compact, drainSandboxDiagnostics(ref.attemptId));
+            return boundPrepareResult(deps, ref, artifactStep, drainSandboxDiagnostics(ref.attemptId));
           }
           // The recorded step result is the durable handoff: a replay reuses it.
           return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));

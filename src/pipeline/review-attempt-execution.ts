@@ -75,6 +75,7 @@ import {
   readInputAdmission,
   readInputRefusal,
   recordInputAdmission,
+  type KnownInputAdmission,
   recordKnownStop,
   recordReviewedHead,
   attemptFailureStoryExists,
@@ -7401,12 +7402,10 @@ function measureSnapshot(
 /**
  * Serialize the snapshot and measure it against the effective bound.
  *
- * The DURABLE ARTIFACT is what the paid replay runs on, so the full prepared
- * input is preferred. For a legitimate large recheck (multi-hundred-KB target
- * bodies) the full form can exceed the bound while the compact projection — the
- * pre-existing recovery input — fits; admitting the compact one keeps such
- * attempts runnable instead of refusing them, and the admission records exactly
- * the bytes it approved. Nothing larger than the bound is ever stored.
+ * The DURABLE ARTIFACT is what the paid replay runs on and it is the FULL
+ * prepared input: nothing is truncated or projected to fit. The ceiling is the
+ * artifact-transport bound, so an input above it is a policy refusal, not a
+ * storage problem.
  */
 export function inspectWorkflowInput(
   ref: AttemptRef,
@@ -7440,6 +7439,21 @@ export type ArtifactRef = {
 };
 
 /**
+ * Whether a stored artifact is EXACTLY the bytes its admission approved: same
+ * head, same size, same digest. A same-attempt, same-head artifact whose content
+ * was replaced is therefore never adopted or collected as if it were approved.
+ */
+export async function artifactMatchesAdmission(
+  json: string,
+  admission: KnownInputAdmission | null,
+  preparedHeadSha: string,
+): Promise<boolean> {
+  if (admission === null || admission.headSha !== preparedHeadSha) return false;
+  if (admission.bytes !== new TextEncoder().encode(json).byteLength) return false;
+  return admission.digest === (await sha256Hex(json));
+}
+
+/**
  * Resolve an artifact reference to the FULL prepared input. Throws (never
  * returns a projection) when the artifact is absent, its digest or size does not
  * match the reference, or it does not round-trip to this attempt — the caller
@@ -7458,11 +7472,18 @@ export async function loadAdmittedArtifact(
   if (json === null) {
     throw new Error("the admitted adoption input is missing from the attempt — refusing the paid step");
   }
-  if ((await sha256Hex(json)) !== artifact.digest) {
-    throw new Error("the admitted artifact does not match its digest — refusing the paid step");
-  }
-  if (new TextEncoder().encode(json).byteLength !== artifact.bytes) {
-    throw new Error("the admitted artifact does not match its recorded size — refusing the paid step");
+  const admission = await readInputAdmission(db, ref.attemptId);
+  // The REFERENCE and the recorded DECISION must name the same artifact, and the
+  // stored bytes must be exactly it: a reference with a wrong size or digest is
+  // refused even when the stored artifact itself is intact.
+  if (
+    admission === null ||
+    artifact.headSha !== admission.headSha ||
+    artifact.bytes !== admission.bytes ||
+    artifact.digest !== admission.digest ||
+    !(await artifactMatchesAdmission(json, admission, artifact.headSha))
+  ) {
+    throw new Error("the admitted artifact does not match its recorded decision — refusing the paid step");
   }
   const handoff = await readAttemptHandoff(db, deliveryKeyOf(ref.payload));
   const decoded = decodeWorkflowInput(json, {

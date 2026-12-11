@@ -3844,3 +3844,73 @@ describe("migrations/0160_review_check_input_refused.sql", () => {
     expect(twice.rows).toEqual(once.rows);
   });
 });
+
+describe("migrations/0162_review_input_bound_stdin_ceiling.sql", () => {
+  const MIGRATION = "0162_review_input_bound_stdin_ceiling.sql";
+
+  /** The schema the migration upgrades: every file before it, applied as D1 does. */
+  function preMigration(): TestD1 {
+    const db = createTestD1();
+    const before = readdirSync(MIGRATIONS_DIR)
+      .filter((name) => name.endsWith(".sql") && name >= "0003_dashboard_users.sql" && name < MIGRATION)
+      .sort();
+    applyMigration(db.raw, before);
+    return db;
+  }
+
+  function snapshot(db: TestD1) {
+    return {
+      columns: db.raw.query("PRAGMA table_info(workspaces)").all(),
+      foreignKeys: (db.raw.query("PRAGMA foreign_key_list(workspaces)").all() as Array<Record<string, unknown>>).map(
+        (key) => ({ from: key.from, table: key.table, to: key.to }),
+      ),
+      indexes: db.raw
+        .query("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'workspaces' ORDER BY name")
+        .all(),
+      workspaces: db.raw.query("SELECT * FROM workspaces ORDER BY id").all(),
+      children: db.raw.query("SELECT * FROM app_workspaces ORDER BY app_id").all(),
+    };
+  }
+
+  test("the rebuild moves the ceiling and preserves every row, child row, column, index and foreign key", () => {
+    const db = preMigration();
+    db.raw
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by, status,
+            deleted_at, created_at, updated_at)
+         VALUES ('app-ceiling', 1002, 'app-ceiling', 'enc', 'enc', 'tester', 'active', NULL,
+                 datetime('now'), datetime('now'))`,
+      )
+      .run();
+    db.raw
+      .prepare("INSERT OR IGNORE INTO app_workspaces (app_id, workspace_id) VALUES ('app-ceiling', 'default')")
+      .run();
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 917504 WHERE id = 'default'").run();
+    db.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_at, adoption_input_max_bytes)
+         VALUES ('ws-small', 'ws-small', 'Small', '2026-01-01T00:00:00.000Z', 42)`,
+      )
+      .run();
+    const before = snapshot(db);
+
+    applyMigration(db.raw, [MIGRATION]);
+
+    const after = snapshot(db);
+    expect(after.columns).toEqual(before.columns);
+    expect(after.foreignKeys).toEqual(before.foreignKeys);
+    expect(after.indexes).toEqual(before.indexes);
+    expect(after.workspaces).toEqual(before.workspaces);
+    expect(after.children).toEqual(before.children);
+    // The new ceiling: accepts the derived value, refuses one byte more, a
+    // fraction and zero.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1490944 WHERE id = 'default'").run();
+    for (const bad of [1490945, 60.5, 0]) {
+      expect(() =>
+        db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = ? WHERE id = 'default'").run(bad),
+      ).toThrow(/CHECK constraint failed/);
+    }
+    expect((db.raw.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
+  });
+});

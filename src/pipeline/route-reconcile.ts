@@ -7,6 +7,7 @@ import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
 import {
   adoptStoredResult,
+  artifactMatchesAdmission,
   cleanupAttempt,
   createDiagnosticQueue,
   decodeWorkflowInput,
@@ -61,6 +62,7 @@ import {
   settleForeignPublicationLoser,
   claimAdoption,
   advanceAdoption,
+  readInputAdmission,
   listUnpublishedLaunchSettlements,
   markSuccessorDelivered,
   recordSettlementAttempt,
@@ -832,6 +834,29 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         });
         continue;
       }
+      // Both adoption branches below MUST collect the artifact the admission
+      // approved: a valid-JSON, same-attempt, same-head replacement is a store
+      // fault, never a licence to publish different content.
+      if (
+        !(await artifactMatchesAdmission(
+          snapshotJson,
+          await readInputAdmission(env.DB, handoff.attemptId),
+          snapshot.prepared.headSha,
+        ))
+      ) {
+        await advanceAdoption(env.DB, {
+          attemptId: handoff.attemptId,
+          dueMs: nowMs + ADOPTION_RETRY_MS,
+          expectedNextAttemptMs: claimToken,
+          nowMs,
+        });
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "artifact-mismatch",
+        });
+        continue;
+      }
       // Loaded lazily: the consumer graph reaches the sandbox binding, and the
       // route module must stay importable by every caller that does not adopt.
       const { createProcessDeps, hydrateAttemptHost } = await import("./consumer");
@@ -881,9 +906,6 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       if (journalPhase === "failed") {
         // A selected rejected journal is settlement-only BEFORE and AFTER the
         // deadline. Never recollect, stage a degraded body or claim a new Check.
-        // The stored artifact is the FULL paid input; the collect/publish boundary
-        // works from its compact projection, exactly as before the artifact kept
-        // the full snapshot.
         const conclusion = await adoptStoredResult(deps, ref, snapshot.prepared, {
           adoptionToken: { owner: "adoption", untilMs: claimToken },
           finalizeOnly: true,

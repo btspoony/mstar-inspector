@@ -20,6 +20,7 @@ import { redactDocument, redactExactSecrets, redactReviewOutput, redactReviewOut
 import {
   EXEC_TIMEOUT_GIT_MS,
   POST_RUNNER_READ_TIMEOUT_MS,
+  RUNNER_DOCUMENT_MAX_BYTES,
   STEP_RESULT_MAX_BYTES,
   STEP_RESULT_SAFETY_BYTES,
   type RunnerBudgetAnchor,
@@ -2913,7 +2914,16 @@ export async function runReviewAttempt(input: {
     ...(seats !== undefined ? { seats } : {}),
     tokenUsageNonce,
   };
-  const runnerInputStdin = toBase64Utf8(JSON.stringify(runnerInput));
+  // The document WRITTEN to stdin is artifact + provider configuration + framing:
+  // bound the document itself, not only the artifact, before any exec.
+  const runnerInputJson = JSON.stringify(runnerInput);
+  const runnerInputBytes = new TextEncoder().encode(runnerInputJson).byteLength;
+  if (runnerInputBytes > RUNNER_DOCUMENT_MAX_BYTES) {
+    throw new Error(
+      `the runner input document is ${runnerInputBytes} bytes, above its ${RUNNER_DOCUMENT_MAX_BYTES}-byte transport bound`,
+    );
+  }
+  const runnerInputStdin = toBase64Utf8(runnerInputJson);
   const inputWriteWindowMs = deadlineMs - Date.now();
   const writeInput = await runReviewEntryCommand(
     sandbox,

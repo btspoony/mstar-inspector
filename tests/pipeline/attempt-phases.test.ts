@@ -57,6 +57,7 @@ import {
   recordSettlementAttempt,
   listAdoptionSettlements,
   storeWorkflowInput,
+  recordInputAdmission,
   readAttemptHandoff,
   readKnownStopForCheck,
   readRecheckDuty,
@@ -127,6 +128,22 @@ function snapshotJson(ref: AttemptRef, prepared: PreparedAttempt): string {
     throw new Error(`the test prepared attempt has no encodable snapshot (${inspected.kind})`);
   }
   return inspected.json;
+}
+
+/** The admission a stored artifact must have: the route verifies it exactly. */
+async function recordAdmission(db: TestD1, attemptId: string, headSha: string, json: string): Promise<void> {
+  const { sha256Hex } = await import("../../src/pipeline/review-threads");
+  await recordInputAdmission(db as never, {
+    attemptId,
+    admission: {
+      code: "review.input.admitted",
+      headSha,
+      bytes: new TextEncoder().encode(json).byteLength,
+      limit: WORKFLOW_INPUT_MAX_BYTES,
+      digest: await sha256Hex(json),
+    },
+    nowMs: Date.now(),
+  });
 }
 
 const SCOPE: Scope = {
@@ -4643,12 +4660,55 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         dueMs,
         nowMs: Date.now(),
       });
+      await recordAdmission(base.db as never, ATTEMPT_ID, base.prepared.headSha, json);
       return { ...base, payload, json };
     }
 
     function routeEnv(db: TestD1) {
       return { DB: db as never, REVIEW_QUEUE: { send: async () => {} } as never };
     }
+
+    test("a stored artifact replaced after admission is never collected", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // Same attempt, same head, VALID JSON — different content.
+      const stored = db.raw
+        .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { json: string };
+      const parsed = JSON.parse(stored.json) as { prepared: { diffText: string } };
+      parsed.prepared.diffText = `${parsed.prepared.diffText}\n+replaced`;
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
+        .run(JSON.stringify(parsed), ATTEMPT_ID);
+      const runs = paidRuns();
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env, Date.now());
+
+      // Nothing was collected or published, the lane re-armed, and the mismatch
+      // is stated as an operator fact.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+      expect(
+        (db.raw
+          .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+          .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null }).adoption_next_attempt_ms,
+      ).not.toBeNull();
+      const events = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'",
+        )
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(events.some((event) => (JSON.parse(event.data_json) as { reason?: string }).reason === "artifact-mismatch")).toBe(
+        true,
+      );
+    });
 
     test("the route adopts the stored result exactly once and never pays again", async () => {
       const recorder = checkRecorder();
@@ -5131,6 +5191,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         dueMs: expiredDeadline,
         nowMs: expiredDeadline,
       });
+      await recordAdmission(base.db as never, ATTEMPT_ID, base.prepared.headSha, json);
       const { deps } = await makeDeps({ db: base.db });
       const env = {
         ...routeEnv(base.db),

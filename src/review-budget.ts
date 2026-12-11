@@ -8,7 +8,11 @@ import {
   type DegradedReason,
 } from "./dashboard/runtime-config-store";
 import type { DashboardD1 } from "./dashboard/users";
-import { MAX_KEYS_PER_PROVIDER, MAX_PROVIDER_KEY_LENGTH } from "./dashboard/app-config-store";
+import {
+  MAX_CUSTOM_PROVIDER_COUNT,
+  MAX_KEYS_PER_PROVIDER,
+  MAX_PROVIDER_KEY_LENGTH,
+} from "./dashboard/app-config-store";
 import { MAX_EXEC_STDIN_BYTES } from "./contracts/exec-bounds";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../packages/shared/src/runtime";
 import type { LimitedBy } from "../packages/shared/src/budget-exhausted-wire";
@@ -30,20 +34,30 @@ export const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
 export const ARTIFACT_STDIN_RESERVE_BYTES = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROVIDER_KEY_LENGTH;
 
 /**
- * The largest review ARTIFACT the platform can carry: the runner-input document
- * is base64-encoded onto the sandbox stdin, so the raw JSON ceiling is
- * `floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3` — 1,523,712 bytes, with
- * base64 at exactly `MAX_EXEC_STDIN_BYTES - reserve`.
- *
- * The Workflow step-result limit does NOT bound it: a step hands over an
- * artifact REFERENCE, never the document. The step-result ceiling stays a
- * separate step invariant (`STEP_RESULT_MAX_BYTES`, far above any reference).
- * The encoder bounds the stored snapshot by this ceiling, and it is the
- * absent-row fallback of the workspace adoption-input setting — one ceiling,
- * never a parallel runtime copy.
+ * The document WRITTEN to the sandbox stdin: the runner input, base64-encoded.
+ * Its raw JSON ceiling is `floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3` —
+ * 1,523,712 bytes, with base64 at exactly `MAX_EXEC_STDIN_BYTES - reserve`.
  */
-export const WORKFLOW_INPUT_MAX_BYTES =
+export const RUNNER_DOCUMENT_MAX_BYTES =
   Math.floor((MAX_EXEC_STDIN_BYTES - ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3;
+
+/**
+ * Provider configuration the runner document carries OUTSIDE the artifact —
+ * custom declarations at the existing per-provider bounds (`MAX_CUSTOM_PROVIDER_COUNT`
+ * ids of `MAX_PROVIDER_KEY_LENGTH`). Reserved so artifact + provider config
+ * together stay within the document ceiling.
+ */
+export const PROVIDER_CONFIG_RESERVE_BYTES = MAX_CUSTOM_PROVIDER_COUNT * MAX_PROVIDER_KEY_LENGTH;
+
+/**
+ * The largest review ARTIFACT, i.e. the admission ceiling: the document ceiling
+ * less the provider-configuration reserve — 1,490,944 bytes. Derived from the
+ * exec stdin transport, NOT from the Workflow step result: a step hands over an
+ * artifact REFERENCE, so `STEP_RESULT_MAX_BYTES` stays a separate step invariant
+ * far above any reference. It is also the absent-row fallback of the workspace
+ * adoption-input setting — one ceiling, never a parallel runtime copy.
+ */
+export const WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES;
 
 /** The smallest adoption-input bound a workspace may store: one byte. */
 export const WORKSPACE_ADOPTION_INPUT_MIN_BYTES = 1;
