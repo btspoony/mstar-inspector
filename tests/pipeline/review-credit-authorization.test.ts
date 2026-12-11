@@ -23,7 +23,9 @@ import {
 import { PROVIDER_CONFIG_RESERVE_BYTES } from "../../src/review-budget";
 import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
 import { terminalFailureSummary } from "../../src/pipeline/checks";
-import { chargeUsage } from "../../src/store/usage-store";
+import { chargeUsage, type AuthorizedCredit } from "../../src/store/usage-store";
+import { authorizeReviewExecution } from "../../src/store/review-credits";
+import { recordInputAdmission } from "../../src/store/review-route-store";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
@@ -835,7 +837,10 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
   }
 
   /** Put the attempt's launch row into a claimed/terminal state. */
-  function claimLaunchState(db: TestD1, state: "launched" | "persisted" | "failed" | "abandoned"): void {
+  function claimLaunchState(
+    db: TestD1,
+    state: "provisioned" | "launched" | "persisted" | "failed" | "abandoned",
+  ): void {
     const at = Date.now();
     db.raw
       .prepare(
@@ -855,42 +860,105 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
       );
   }
 
-  test("a funded Credit charge after the claim refuses with the decision abort and side effects untouched", async () => {
+  /** A valid unsettled attempt with a matching admitted digest. */
+  async function validDecisionFixture(db: TestD1, payload: ReturnType<typeof makePayload>): Promise<AttemptRef> {
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    await recordInputAdmission(db as never, {
+      attemptId: ATTEMPT_ID,
+      admission: {
+        code: "review.input.admitted",
+        headSha: SHA,
+        bytes: 1,
+        limit: 1_302_528,
+        digest: "a".repeat(64),
+        providerConfigBytes: 1,
+        providerConfigDigest: "a".repeat(64),
+      },
+      nowMs: Date.now(),
+    });
+    return ref;
+  }
+
+  function launchProvisioned(db: TestD1): void {
+    claimLaunchState(db, "provisioned");
+  }
+
+  async function fundedCredit(db: TestD1, reviewId: string): Promise<AuthorizedCredit> {
+    const at = new Date();
+    const decision = await authorizeReviewExecution(db as never, {
+      mode: "saas",
+      workspaceId: WORKSPACE,
+      reviewId,
+      executionToken: `usage-attempt:${ATTEMPT_ID}`,
+      level: "default",
+      source: "byok",
+      multiplier: 1,
+      now: at,
+    });
+    expect(decision.kind).toBe("authorized");
+    return decision as unknown as AuthorizedCredit;
+  }
+
+  function chargeInput(credit: AuthorizedCredit | undefined, reviewId: string) {
+    const at = new Date().toISOString();
+    return {
+      reviewId,
+      executionToken: `usage-attempt:${ATTEMPT_ID}`,
+      workspaceId: WORKSPACE,
+      occurredAt: at,
+      month: at.slice(0, 7),
+      level: "default" as const,
+      multiplier: 1,
+      source: "byok" as const,
+      botId: TEST_APP_ID,
+      decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "a".repeat(64) },
+      ...(credit === undefined ? {} : { creditAuthorization: credit }),
+    };
+  }
+
+  test("a funded Credit charge is the LAUNCH predicate's abort, proven against a pre-claim control", async () => {
+    // CONTROL: the same fixture with a provisioned launch charges successfully.
+    const controlDb = await newDatabase();
+    seedFunded(controlDb);
+    const controlDeps = await buildDeps(controlDb, { deploymentMode: "saas" });
+    const controlPayload = makePayload();
+    await validDecisionFixture(controlDb, controlPayload);
+    launchProvisioned(controlDb);
+    const controlCredit = await fundedCredit(controlDb, "review-control");
+    const control = await chargeUsage(controlDeps.env.DB as never, chargeInput(controlCredit, "review-control"));
+    expect(control.charged).toBe(true);
+    expect(holdOf(controlDb, `usage-attempt:${ATTEMPT_ID}`)?.status).toBe("consumed");
+    controlDb.raw.close();
+
+    // POST-CLAIM: only the launch state differs.
     const db = await newDatabase();
     seedFunded(db);
-    const deps = await buildDeps(db, { deploymentMode: "saas" });
-    const profile = db.raw.prepare("SELECT id FROM quota_profiles LIMIT 1").get() as { id: string };
-    const at = new Date().toISOString();
-    db.raw
-      .prepare(
-        `INSERT INTO billing_credit_holds (execution_token, workspace_id, amount_micros, status, catalog_version_id, review_id, quota_profile_id, level, source, multiplier, created_at, expires_at)
-         VALUES (?, ?, 50000, 'active', 'cat-pro', 'review-post-claim', ?, 'default', 'byok', 1, ?, ?)`,
-      )
-      .run(`usage-attempt:${ATTEMPT_ID}`, WORKSPACE, profile.id, at, at);
+    const payload = makePayload();
+    await validDecisionFixture(db, payload);
     claimLaunchState(db, "launched");
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const credit = await fundedCredit(db, "review-post-claim");
     const lotBefore = db.raw
       .prepare("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
       .get() as { remaining_micros: number };
 
     let abort: string | null = null;
     try {
-      await chargeUsage(deps.env.DB as never, {
-        reviewId: "review-post-claim",
-        executionToken: `usage-attempt:${ATTEMPT_ID}`,
-        workspaceId: WORKSPACE,
-        occurredAt: at,
-        month: at.slice(0, 7),
-        level: "default",
-        multiplier: 1,
-        source: "byok",
-        botId: TEST_APP_ID,
-        decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "a".repeat(64) },
-      });
+      await chargeUsage(deps.env.DB as never, chargeInput(credit, "review-post-claim"));
     } catch (err) {
       abort = err instanceof Error ? err.message : String(err);
     }
 
-    // The ACTUAL decision-abort refusal, not an arbitrary exception.
+    // The ACTUAL decision-abort refusal, with Credit state untouched.
     expect(abort).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
     expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "active" });
     const entries = db.raw
@@ -905,25 +973,23 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
     db.raw.close();
   });
 
-  test("an RP-only charge after the claim aborts and pins no month binding", async () => {
+  test("an RP-only charge after the claim aborts and pins no month binding, proven against a control", async () => {
+    const controlDb = await newDatabase();
+    const controlDeps = await buildDeps(controlDb, { deploymentMode: "self-hosted" });
+    await validDecisionFixture(controlDb, makePayload());
+    launchProvisioned(controlDb);
+    const control = await chargeUsage(controlDeps.env.DB as never, chargeInput(undefined, "review-control-rp"));
+    expect(control.charged).toBe(true);
+    controlDb.raw.close();
+
     const db = await newDatabase();
     const deps = await buildDeps(db, { deploymentMode: "self-hosted" });
+    await validDecisionFixture(db, makePayload());
     claimLaunchState(db, "launched");
 
     let abort: string | null = null;
     try {
-      await chargeUsage(deps.env.DB as never, {
-        reviewId: "review-post-claim-rp",
-        executionToken: `usage-attempt:${ATTEMPT_ID}`,
-        workspaceId: WORKSPACE,
-        occurredAt: new Date().toISOString(),
-        month: new Date().toISOString().slice(0, 7),
-        level: "default",
-        multiplier: 1,
-        source: "byok",
-        botId: TEST_APP_ID,
-        decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "a".repeat(64) },
-      });
+      await chargeUsage(deps.env.DB as never, chargeInput(undefined, "review-post-claim-rp"));
     } catch (err) {
       abort = err instanceof Error ? err.message : String(err);
     }
