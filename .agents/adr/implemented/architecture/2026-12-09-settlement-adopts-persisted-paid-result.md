@@ -109,6 +109,9 @@ runnable. Settlement and cleanup ATTEMPT that deletion independently of teardown
 object and its pointer durable for the release duty to retry — and a retention-guarded sweep deletes
 only objects no row points at and no claim fences. Keys are never content addresses and
 never rewritten: an object whose bytes are gone is repaired by moving the pointer to a fresh claimed key.
+A scheduled adoption that finds a pointer or object no read can produce at/after the attempt's frozen
+deadline is never repaired: it lands the guarded adoption-expiry failure, keyed by the handoff and the
+admission, while a transient read rejection re-arms.
 
 `workflow_input_json` is retained for rows written before the store existed: those bytes stay readable,
 the reconciler's backfill promotes them (object put, then a pointer compare-and-swap that clears the

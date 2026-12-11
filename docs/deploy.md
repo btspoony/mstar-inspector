@@ -59,9 +59,14 @@ fails at runtime rather than at deploy time.
   faults keeps its object and pointer durable for the cursor-paged release duty to retry after its
   keyset cursor wraps. The scheduled reconciler also sweeps only objects no row points at and no claim
   fences, once they pass
-  `platform.reconcile.artifacts.orphan_retention_ms` (`docs/runtime-configuration.md`). A page-level R2
-  fault ends that sweep lane's pass with its cursor unchanged, so later pages wait for a pass that
-  succeeds; only the release lane catches a row's own delete fault and keeps moving.
+  `platform.reconcile.artifacts.orphan_retention_ms` (`docs/runtime-configuration.md`). A failed head or
+  a rejected delete belongs to that one candidate: the sweep skips it (falling back to per-key deletes
+  after a rejected batch) and advances its cursor, so the key returns after the cursor wraps; only a
+  page-listing fault ends that lane's pass with its cursor unchanged, so later pages wait for a pass
+  that succeeds. An unreadable or degraded reconcile policy read runs no retention-dependent lane —
+  backfill, claim retirement and the orphan sweep all wait for a trustworthy window instead of applying
+  the default, which can be shorter than the configured one — while the release of a settled row's own
+  input still runs.
 - **A rollback is NOT lossless once R2-only attempts exist.** A version that predates this storage
   reads only the legacy inline column, so a promoted attempt (inline value cleared, pointer set) is
   snapshot-less to it. While that attempt's deadline is open it only stalls: its object stays private

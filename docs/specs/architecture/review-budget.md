@@ -793,10 +793,13 @@ only the size refusal is terminal-by-classification — the others remain ordina
 - The lane builds its own deps (`createProcessDeps` + `hydrateAttemptHost`) and calls the SAME journal
   resolution, `collectAttempt` and `publishAttempt` the live settlement uses. It never prepares,
   reviews or resolves a runner config, so it cannot pay again.
-- A fault before any journal re-arms the due time and keeps the result adoptable; a TYPED
-  collect/publish failure goes through the existing failure settlement. At/after the attempt's frozen
-  deadline the existing failure classification and `cleanupAttempt` own it — the clock is never
-  extended.
+- A transient store read REJECTION before any journal re-arms the due time and keeps the result
+  adoptable; a TYPED collect/publish failure goes through the existing failure settlement. A DEFINITE
+  unusable artifact never becomes usable by waiting: a pointer the store answers `pointer-unreadable`
+  or `object-missing`, or a body no admission verifies, re-arms inside the window and at/after the
+  attempt's frozen deadline lands the guarded adoption-expiry failure (identity from the handoff and
+  the admission, never from bytes nobody can verify), after which the settled-cleanup lane tears it
+  down. The clock is never extended.
 - The artifact is verified against its admission (head, UTF-8 size, digest) BEFORE both adoption
   branches: a same-attempt, same-head replacement with different bytes is never collected or
   published. A mismatch inside the window re-arms; at/after the deadline it settles the SAME terminal
@@ -833,16 +836,19 @@ no teardown path can lose or leak them.
 window for three duties: a publication claim must age that far before the claim-retirement lane may drop
 it; an object no row points at and no claim fences is deleted only once it is that old; and a key at
 least that old is never published into (the store abandons it and mints another). A reconciled pass runs
-four bounded lanes. Release, claim retirement and the orphan sweep each keep a persisted cursor, but
-only the release lane catches a fault and keeps going: a row's own delete fault is counted, the cursor
-advances, and that row is retried after the cursor wraps — so one bad row cannot starve rows behind it.
-The other two lanes do not survive a page-level R2 fault: the orphan sweep deletes a whole page in ONE
-`bucket.delete`, and claim retirement does not catch a per-claim delete error, so such a fault ends that
-pass with the cursor unchanged and later pages wait until a pass succeeds. The backfill has NO cursor:
-it selects the OLDEST batch (`created_ms, delivery_key`) on every pass and a fault aborts that pass, so a
-persistent fault on an early legacy row can keep later rows un-promoted — they stay readable inline
-until it clears. An unreadable policy read runs neither the sweep nor the backfill rather than
-inventing a window.
+four bounded lanes. Release, claim retirement and the orphan sweep each keep a persisted cursor. Release
+and the orphan sweep survive a PER-CANDIDATE fault: a row's own delete fault (release), or a failed head
+or rejected delete (the sweep skips that key and falls back to per-key deletes after a rejected batch),
+is counted while the cursor still advances, so one bad key cannot starve the rows behind it and the
+failures return after the cursor wraps. Only a page-level fault — a lane's own listing or page query,
+before any candidate is processed — ends that pass with the cursor unchanged, so later pages wait until a
+pass succeeds; claim retirement also does not catch a per-claim D1 delete error, so that fault stalls the
+same way. The backfill has NO cursor: it selects the OLDEST batch (`created_ms, delivery_key`) on every
+pass and a fault aborts that pass, so a persistent fault on an early legacy row can keep later rows
+un-promoted — they stay readable inline until it clears. An unreadable or DEGRADED policy read runs no
+retention-dependent work at all — backfill, claim retirement and the orphan sweep each wait for a
+trustworthy window instead of applying the default, which can be shorter than the configured one — while
+the row-finality-driven release still runs.
 
 **Privacy.** The bytes never enter a Workflow step result, a log line, an error, a diagnostic or an exec
 argument: the step result carries only the reference (attempt, head, bytes, digest), and transport is
@@ -859,8 +865,9 @@ the orphan sweep still excludes the claimed key, and the retirement lane skips (
 any row points at, so it is harmless and goes on a later pass once the pointer is cleared; a death after
 the pointer but before the admission record is the documented stored-artifact window the next prepare
 pass adopts and records; a pointer whose object is gone is repaired by MOVING it to a fresh claimed key,
-never by rewriting the old one. The launch fence and the attempt's own usage row stay the paid step's
-authority, so no window pays twice.
+never by rewriting the old one, while the attempt is still inside its window — at/after its frozen
+deadline the definite fault expires through the adoption-expiry batch (see the adoption bullets above).
+The launch fence and the attempt's own usage row stay the paid step's authority, so no window pays twice.
 
 **Rollback.** The migration is additive: `workflow_input_json` is retained, still readable, and the
 reconciler's backfill is the cutover; no release may drop it until a guarded migration refuses while any
