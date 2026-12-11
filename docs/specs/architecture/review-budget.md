@@ -682,7 +682,9 @@ step stores the `{version, ref, prepared}` document in the private review-input 
 key (`review-input/<attempt_id>/<uuid>`), records that key in
 `review_attempt_handoffs.workflow_input_key`, and arms `adoption_next_attempt_ms` — all BEFORE the paid
 step. Keys are never content addresses and are never reused, so an object the orphan sweep deletes can
-never be one a later publication depends on. D1 stays the authority: the key makes an object readable, and only the row's admission decision
+never be one a later publication depends on. A key is published only after a head proves it is younger
+than the platform's retention window, and a pointer whose bytes are gone or already that old is repaired
+by MOVING it to a fresh key — the old key is never rewritten. D1 stays the authority: the key makes an object readable, and only the row's admission decision
 (head, size, digest, configuration) makes it runnable. A row written while the input still lived inline
 in `workflow_input_json` keeps its exact bytes until the reconciler's backfill promotes it (object put,
 then a pointer compare-and-swap that clears the inline value); settlement deletes the object and clears

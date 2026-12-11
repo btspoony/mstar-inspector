@@ -8110,12 +8110,17 @@ export async function admitAttemptInput(
   }
   // Artifact FIRST, then the decision: a crash between them leaves an artifact
   // the next pass adopts (and records), never a decision with no bytes to run.
+  // The platform's retention window is what makes a stored key publishable: a
+  // key the sweep could already have selected is never pointed at.
+  const { values: reconcile } = await getReconcileSettings(db as never);
   const written = await storeWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, {
     attemptId: ref.attemptId,
     deliveryKey: deliveryKeyOf(ref.payload),
     json: inspection.json,
     dueMs: Date.now() + SETTLEMENT_ADOPTION_QUIET_MS,
     nowMs: Date.now(),
+    retentionMs: reconcile.artifactsOrphanRetentionMs,
+    deadlineMs: ref.deadlineMs,
   });
   if (written === "missing") {
     // Only an attempt that owns NO handoff can reach this (a bare pipeline call;

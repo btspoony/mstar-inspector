@@ -1283,15 +1283,21 @@ async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): P
   } catch {
     // The rows stay due; the next pass retries them, cursor unchanged.
   }
+  let retentionMs: number;
   try {
-    await backfillReviewInputs(bucket, env.DB, { limit: REVIEW_INPUT_REAP_LIMIT });
+    ({ values: { artifactsOrphanRetentionMs: retentionMs } } = await getReconcileSettings(env.DB as never));
+  } catch {
+    // No policy read, no sweep or promotion this pass: neither may invent one.
+    return;
+  }
+  try {
+    await backfillReviewInputs(bucket, env.DB, { limit: REVIEW_INPUT_REAP_LIMIT, retentionMs });
   } catch {
     // A fault leaves every legacy row readable from its own bytes.
   }
   try {
-    const { values } = await getReconcileSettings(env.DB as never);
     const pass = await reapReviewInputOrphans(bucket, env.DB, {
-      uploadedBeforeMs: nowMs - values.artifactsOrphanRetentionMs,
+      uploadedBeforeMs: nowMs - retentionMs,
       limit: REVIEW_INPUT_REAP_LIMIT,
       after: await readInputSweepCursor(env.DB, "orphan"),
     });

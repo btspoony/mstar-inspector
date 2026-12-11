@@ -937,6 +937,7 @@ describe("cleanupAttempt", () => {
       json: '{"v":1}',
       dueMs: 1,
       nowMs: 1,
+      retentionMs: RECONCILE_DEFAULTS.artifactsOrphanRetentionMs,
     });
     db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 1 WHERE attempt_id = ?").run(ATTEMPT_ID);
     expect(storedInputOrNull(db)).not.toBeNull();
@@ -4738,6 +4739,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         json,
         dueMs,
         nowMs: Date.now(),
+        retentionMs: RECONCILE_DEFAULTS.artifactsOrphanRetentionMs,
       });
       await recordAdmission(base.db as never, ATTEMPT_ID, base.prepared.headSha, json);
       return { ...base, payload, json };
@@ -5494,6 +5496,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         json,
         dueMs: expiredDeadline,
         nowMs: expiredDeadline,
+        retentionMs: RECONCILE_DEFAULTS.artifactsOrphanRetentionMs,
       });
       await recordAdmission(base.db as never, ATTEMPT_ID, base.prepared.headSha, json);
       const { deps } = await makeDeps({ db: base.db });

@@ -85,16 +85,61 @@ async function digestOf(bytes: Uint8Array): Promise<string> {
 }
 
 /**
- * Keep the object readable behind a pointer that already landed. A put that was
- * separated from its CAS by more than the retention window can be swept in
- * between; the pointer is only real once the bytes are readable.
+ * The window that decides whether a key may be published into: an object at
+ * least this old can already be selected by the orphan sweep, so a pointer must
+ * never come to name one. It is the platform's retention setting, passed in —
+ * never a second tunable of this module's own.
  */
-async function ensureReferenced(bucket: R2Bucket, key: string, bytes: Uint8Array): Promise<void> {
-  if ((await bucket.head(key)) !== null) return;
-  await bucket.put(key, bytes);
-  if ((await bucket.head(key)) === null) {
-    throw new Error("the review input object could not be kept readable behind its pointer");
+export type ReviewInputFreshness = { retentionMs: number; deadlineMs?: number };
+/** Puts one transfer spends before the store refuses to publish anything. */
+const FRESH_ATTEMPTS = 3;
+
+async function isFresh(bucket: R2Bucket, key: string, retentionMs: number): Promise<boolean> {
+  const head = await bucket.head(key);
+  return head !== null && Date.now() - head.uploaded.getTime() < retentionMs;
+}
+
+/**
+ * Write the bytes under a FRESH key and prove the store kept it fresh. A key the
+ * store did not keep, or returned already old enough for the sweep to have
+ * selected it, is ABANDONED — never repaired in place — and the next attempt uses
+ * a new key, bounded by the attempt's own deadline.
+ */
+async function putFreshKey(
+  bucket: R2Bucket,
+  attemptId: string,
+  bytes: Uint8Array,
+  freshness: ReviewInputFreshness,
+): Promise<string> {
+  for (let attempt = 0; attempt < FRESH_ATTEMPTS; attempt += 1) {
+    if (freshness.deadlineMs !== undefined && Date.now() >= freshness.deadlineMs) break;
+    const key = reviewInputKey(attemptId);
+    await bucket.put(key, bytes);
+    if (await isFresh(bucket, key, freshness.retentionMs)) return key;
   }
+  throw new Error("the review input object could not be written fresh behind a pointer");
+}
+
+/**
+ * Point the row at a FRESH key holding the same bytes. Used after a pointer has
+ * landed on bytes that are gone or already old enough to be swept: the OLD key is
+ * never rewritten (a delete may already have selected it), so the repair is a new
+ * object plus one compare-and-swap of the pointer, old → new.
+ */
+async function movePointerToFreshKey(
+  bucket: R2Bucket,
+  db: D1Like,
+  input: { attemptId: string; from: string; bytes: Uint8Array; retentionMs: number },
+): Promise<boolean> {
+  const key = await putFreshKey(bucket, input.attemptId, input.bytes, { retentionMs: input.retentionMs });
+  const moved = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs SET workflow_input_key = ?
+        WHERE attempt_id = ? AND workflow_input_key = ?`,
+    )
+    .bind(key, input.attemptId, input.from)
+    .run();
+  return moved.meta.changes === 1;
 }
 
 /**
@@ -143,7 +188,17 @@ export type ReviewInputWriteOutcome = "stored" | "unchanged" | "conflict" | "mis
 export async function storeWorkflowInput(
   bucket: R2Bucket,
   db: D1Like,
-  input: { attemptId: string; deliveryKey: string; json: string; dueMs: number; nowMs: number },
+  input: {
+    attemptId: string;
+    deliveryKey: string;
+    json: string;
+    dueMs: number;
+    nowMs: number;
+    /** The platform retention window: a key this old is never published into. */
+    retentionMs: number;
+    /** The attempt's frozen deadline bounds the fresh-key retries. */
+    deadlineMs?: number;
+  },
 ): Promise<ReviewInputWriteOutcome> {
   const bytes = new TextEncoder().encode(input.json);
   const submitted = await digestOf(bytes);
@@ -173,9 +228,12 @@ export async function storeWorkflowInput(
   if (before === null || before.pointer !== null || before.legacy !== null) return existingOutcome(before);
 
   // Object FIRST, then the decision: a crash in between leaves an unreferenced
-  // object (the orphan sweep's) and never a pointer to no bytes.
-  const key = reviewInputKey(input.attemptId);
-  await bucket.put(key, bytes);
+  // object (the orphan sweep's) and never a pointer to no bytes. The key is only
+  // used once the store proves it is younger than the retention window.
+  const key = await putFreshKey(bucket, input.attemptId, bytes, {
+    retentionMs: input.retentionMs,
+    deadlineMs: input.deadlineMs,
+  });
   const cas = await db
     .prepare(
       `UPDATE review_attempt_handoffs
@@ -186,7 +244,17 @@ export async function storeWorkflowInput(
     .bind(key, input.dueMs, input.nowMs, input.attemptId, input.deliveryKey)
     .run();
   if (cas.meta.changes === 1) {
-    await ensureReferenced(bucket, key, bytes);
+    // The pointer landed; prove the bytes behind it are still readable and still
+    // too young to have been selected. A delete that started before this write
+    // can have removed them, so the repair goes to a FRESH key.
+    if (!(await isFresh(bucket, key, input.retentionMs))) {
+      await movePointerToFreshKey(bucket, db, {
+        attemptId: input.attemptId,
+        from: key,
+        bytes,
+        retentionMs: input.retentionMs,
+      });
+    }
     return "stored";
   }
   // Lost the pointer to a concurrent writer: the attempt owns THEIR bytes now.
@@ -201,12 +269,13 @@ export async function storeWorkflowInput(
  * A row that became final while the object write was in flight LOSES the CAS, so
  * promotion can never make a settled attempt reference input again. The object
  * that write left behind is unreferenced, and therefore the orphan sweep's once
- * it ages — the one bounded cost of losing that race.
+ * it ages — the one bounded cost of losing that race. A key the store does not
+ * return fresh is abandoned for a new one, never repaired in place.
  */
 export async function backfillReviewInputs(
   bucket: R2Bucket,
   db: D1Like,
-  input: { limit: number },
+  input: { limit: number; retentionMs: number },
 ): Promise<{ promoted: number; reclaimed: number; scanned: number }> {
   // A final attempt's input is nobody's any more: reclaim the inline bytes
   // directly, without creating an object no lane could ever read.
@@ -228,8 +297,9 @@ export async function backfillReviewInputs(
   let promoted = 0;
   for (const row of rows.results) {
     const bytes = new TextEncoder().encode(row.legacy);
-    const key = reviewInputKey(row.attempt_id);
-    await bucket.put(key, bytes);
+    // Same rule as the live path: the promoted key must be provably fresh, and a
+    // key that is not is abandoned for a new one.
+    const key = await putFreshKey(bucket, row.attempt_id, bytes, { retentionMs: input.retentionMs });
     const cas = await db
       .prepare(
         `UPDATE review_attempt_handoffs
@@ -239,7 +309,16 @@ export async function backfillReviewInputs(
       )
       .bind(key, row.attempt_id, row.legacy)
       .run();
-    if (cas.meta.changes === 1) promoted += 1;
+    if (cas.meta.changes !== 1) continue;
+    if (!(await isFresh(bucket, key, input.retentionMs))) {
+      await movePointerToFreshKey(bucket, db, {
+        attemptId: row.attempt_id,
+        from: key,
+        bytes,
+        retentionMs: input.retentionMs,
+      });
+    }
+    promoted += 1;
   }
   return { promoted, reclaimed: reclaimed.meta.changes, scanned: rows.results.length };
 }

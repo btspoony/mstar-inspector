@@ -49,16 +49,22 @@ describe("0163 review input object pointer", () => {
     expect(inline(db)).toEqual({ json: '{"version":1,"prepared":{}}', pointer: null });
   });
 
-  test("the durable release index and the sweep cursor are created with the pointer", () => {
+  test("candidate pointer lookups are index seeks on the key", () => {
     const db = createTestD1();
     applyMigration(db.raw, PREREQUISITES);
 
     applyMigration(db.raw, [MIGRATION]);
 
-    const indexes = db.raw
-      .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_review_attempt_handoffs_input_release'")
-      .all() as Array<{ name: string }>;
-    expect(indexes).toHaveLength(1);
+    // The sweep asks "does any row point at THESE keys": the index must lead with
+    // the key, or every candidate check scans the handoff table.
+    const plan = db.raw
+      .query(
+        `EXPLAIN QUERY PLAN
+         SELECT workflow_input_key FROM review_attempt_handoffs
+          WHERE workflow_input_key IN ('review-input/a/1', 'review-input/b/2')`,
+      )
+      .all() as Array<{ detail: string }>;
+    expect(plan.map((step) => step.detail).join(" | ")).toContain("idx_review_attempt_handoffs_input_key");
     // A completed sweep resets the cursor to the empty string; one row only.
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_input_sweep").get()).toEqual({ n: 0 });
   });

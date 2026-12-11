@@ -15,6 +15,8 @@ import {
 } from "./review-input-store";
 
 const ATTEMPT = "attempt-1";
+/** The retention window the platform would configure; the store only uses it. */
+const RETENTION = 86_400_000;
 
 function seedRow(db: TestD1, attemptId = ATTEMPT): void {
   db.raw
@@ -79,6 +81,8 @@ function store(db: TestD1, bucket: FakeReviewInputBucket, json: string, attemptI
     json,
     dueMs: 5,
     nowMs: 7,
+    retentionMs: RETENTION,
+    deadlineMs: Date.now() + 3_600_000,
   });
 }
 
@@ -251,7 +255,7 @@ describe("legacy inline rows", () => {
     seedLegacyRow(db, json);
     const bucket = createFakeReviewInputBucket();
 
-    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10 })).toEqual({
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10, retentionMs: RETENTION })).toEqual({
       promoted: 1,
       reclaimed: 0,
       scanned: 1,
@@ -267,7 +271,7 @@ describe("legacy inline rows", () => {
     const bucket = createFakeReviewInputBucket();
     seedRow(db);
 
-    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10 })).toEqual({
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10, retentionMs: RETENTION })).toEqual({
       promoted: 0,
       reclaimed: 0,
       scanned: 0,
@@ -283,7 +287,7 @@ describe("settled legacy rows", () => {
     db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 99 WHERE attempt_id = ?").run(ATTEMPT);
     const bucket = createFakeReviewInputBucket();
 
-    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10 })).toEqual({
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10, retentionMs: RETENTION })).toEqual({
       promoted: 0,
       reclaimed: 1,
       scanned: 0,
@@ -594,6 +598,7 @@ describe("orphan reaping advances across pages", () => {
       json: "{}",
       dueMs: 1,
       nowMs: 1,
+      retentionMs: RETENTION,
     });
     const statements: Array<{ sql: string; binds: number }> = [];
     const recording = {
@@ -639,7 +644,7 @@ describe("promotion loses to settlement", () => {
       db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 99 WHERE attempt_id = ?").run(ATTEMPT);
     };
 
-    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10 })).toEqual({
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10, retentionMs: RETENTION })).toEqual({
       promoted: 0,
       reclaimed: 0,
       scanned: 1,
@@ -650,7 +655,7 @@ describe("promotion loses to settlement", () => {
     // The next pass reclaims the final row's inline bytes, and the object the
     // lost CAS left behind is unreferenced, so the sweep owns it.
     bucket.onPut = undefined;
-    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10 })).toEqual({
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10, retentionMs: RETENTION })).toEqual({
       promoted: 0,
       reclaimed: 1,
       scanned: 0,
@@ -662,5 +667,87 @@ describe("promotion loses to settlement", () => {
       (await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: Date.now(), limit: 100 })).deleted,
     ).toBe(1);
     expect(bucket.keys()).toEqual([]);
+  });
+});
+
+describe("no publication into a key the sweep could have selected", () => {
+  const DAY = 86_400_000;
+
+  test("a key the store returns already old enough is abandoned for a fresh one", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    const written: string[] = [];
+    const json = '{"v":1}';
+    bucket.onPut = (key) => {
+      written.push(key);
+      // The store handed this key back already older than the retention window.
+      if (written.length === 1) bucket.objects.get(key)!.uploaded = new Date(0);
+    };
+
+    expect(await store(db, bucket, json)).toBe("stored");
+
+    const pointer = rowOf(db).pointer!;
+    expect(written).toHaveLength(2);
+    expect(pointer).toBe(written[1]!);
+    expect(pointer).not.toBe(written[0]!);
+    expect(bucket.objects.has(pointer)).toBe(true);
+    expect((await readWorkflowInput(bucket.bucket, db, ATTEMPT)).kind).toBe("ok");
+  });
+
+  test("bytes swept just after the CAS are repaired by MOVING the pointer to a fresh key", async () => {
+    const db = createMigratedTestD1();
+    seedRow(db);
+    const bucket = createFakeReviewInputBucket();
+    const written: string[] = [];
+    const json = '{"v":1}';
+    // The reaper's delete, paused before this pass, lands between the pre-CAS
+    // freshness proof and the post-CAS read of the same key.
+    let heads = 0;
+    bucket.onPut = (key) => written.push(key);
+    bucket.onHead = (key) => {
+      heads += 1;
+      if (heads === 2) bucket.objects.delete(key);
+    };
+
+    expect(await store(db, bucket, json)).toBe("stored");
+    bucket.onHead = undefined;
+
+    const pointer = rowOf(db).pointer!;
+    expect(pointer).not.toBe(written[0]!);
+    expect(pointer).toBe(written[1]!);
+    expect(bucket.objects.has(pointer)).toBe(true);
+    expect((await readWorkflowInput(bucket.bucket, db, ATTEMPT)).kind).toBe("ok");
+  });
+
+  test("a delayed promotion CAS publishes a fresh key, never the one the reaper selected", async () => {
+    const db = createMigratedTestD1();
+    const json = '{"version":1,"prepared":{}}';
+    seedLegacyRow(db, json);
+    const bucket = createFakeReviewInputBucket();
+    const written: string[] = [];
+    // The first key comes back already sweepable: promotion must abandon it.
+    bucket.onPut = (key) => {
+      written.push(key);
+      if (written.length === 1) bucket.objects.get(key)!.uploaded = new Date(0);
+    };
+
+    expect(await backfillReviewInputs(bucket.bucket, db, { limit: 10, retentionMs: RETENTION })).toMatchObject({
+      promoted: 1,
+    });
+
+    const pointer = rowOf(db).pointer!;
+    expect(pointer).toBe(written[1]!);
+    expect(pointer).not.toBe(written[0]!);
+    // The abandoned key is an orphan the sweep owns; the published one is inside
+    // the window and stays.
+    const pass = await reapReviewInputOrphans(bucket.bucket, db, {
+      uploadedBeforeMs: Date.now() - 1_000,
+      limit: 100,
+    });
+    expect(pass.deleted).toBe(1);
+    expect(bucket.objects.has(pointer)).toBe(true);
+    expect((await readWorkflowInput(bucket.bucket, db, ATTEMPT)).kind).toBe("ok");
+    expect(DAY).toBe(RETENTION);
   });
 });

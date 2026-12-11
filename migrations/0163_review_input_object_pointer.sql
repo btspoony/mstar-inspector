@@ -17,10 +17,12 @@
 -- by a migration that refuses while any non-null legacy value remains.
 ALTER TABLE review_attempt_handoffs ADD COLUMN workflow_input_key TEXT;
 
--- The durable release duty scans final rows that still name input; the partial
--- index keeps that scan off the settled backlog that has already been released.
-CREATE INDEX idx_review_attempt_handoffs_input_release
-  ON review_attempt_handoffs (attempt_id)
+-- The pointer lookups (`workflow_input_key IN (...)`, used by the orphan sweep's
+-- candidate and pre-delete re-checks) must be index seeks, so this partial index
+-- LEADS with the key. The release duty orders by attempt_id over final rows and
+-- needs no second index: it reuses whatever the planner picks while paging.
+CREATE INDEX idx_review_attempt_handoffs_input_key
+  ON review_attempt_handoffs (workflow_input_key)
   WHERE workflow_input_key IS NOT NULL;
 
 -- Where a lane's last pass stopped: `orphan` is the object sweep's key, `release`

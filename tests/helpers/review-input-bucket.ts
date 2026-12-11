@@ -24,8 +24,14 @@ export type FakeReviewInputBucket = {
    * the seam in which a publication lands AFTER the reaper's final re-check.
    */
   onDelete?: (keys: string[]) => void | Promise<void>;
-  /** Run inside a put, before the object lands: the seam an interleaving test needs. */
+  /**
+   * Run inside a put, once the object has landed and before the call returns:
+   * the seam for "the store handed this key back already old" and for a
+   * concurrent settlement that lands before the pointer CAS.
+   */
   onPut?: (key: string, bytes: Uint8Array) => void;
+  /** Run inside a head, before it reads: the seam a lands-after-the-CAS delete needs. */
+  onHead?: (key: string) => void;
 };
 
 function objectOf(key: string, bytes: Uint8Array, uploaded: Date): R2Object {
@@ -78,9 +84,9 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
       if (state.failPut) throw new Error("R2 put failed");
       if (options?.onlyIf?.etagDoesNotMatch === "*" && objects.has(key)) return null;
       const bytes = bytesOf(value);
-      state.onPut?.(key, bytes);
       const uploaded = new Date();
       objects.set(key, { bytes, uploaded });
+      state.onPut?.(key, bytes);
       return objectOf(key, bytes, uploaded);
     },
     async get(key: string) {
@@ -88,6 +94,7 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
       return held === undefined ? null : bodyOf(key, held.bytes, held.uploaded);
     },
     async head(key: string) {
+      state.onHead?.(key);
       const held = objects.get(key);
       return held === undefined ? null : objectOf(key, held.bytes, held.uploaded);
     },
