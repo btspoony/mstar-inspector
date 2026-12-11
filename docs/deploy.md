@@ -54,6 +54,15 @@ fails at runtime rather than at deploy time.
 - The bucket stays **private**: no custom domain, no `r2.dev` endpoint, no
   public access. Objects are reachable only through the Worker's own binding,
   and an object alone proves neither admission nor payment.
+- **Retention and rollback.** The bucket keeps an attempt's bytes until the Worker releases them:
+  settlement and cleanup delete that object, and the scheduled reconciler sweeps only objects no row
+  points at and no claim fences, once they pass
+  `platform.reconcile.artifacts.orphan_retention_ms` (`docs/runtime-configuration.md`). A rollback to a
+  version that predates this storage reads only the legacy inline column, so an in-flight result
+  already promoted to an object stalls there instead of publishing; its objects stay private and
+  unswept until a version that owns the sweep runs. Rolling forward resolves it — the pointer and the
+  object are both still there. The inline column is retained for that reason; a later release drops it
+  only through a guarded migration that refuses while any legacy value remains.
 - Manual equivalent for a hand-run deploy:
   `bunx wrangler r2 bucket create mstar-inspector-review-input` (staging) and
   `bunx wrangler r2 bucket create mstar-inspector-production-review-input`.

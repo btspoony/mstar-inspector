@@ -63,6 +63,7 @@ writes one parameter, and every accepted write lands with its
 | `platform.reconcile.check.row_max_requests` | `6` | integer `6..100` | `getReconcileSettings` | Requests one Check row may spend; must be ≤ the Check request total |
 | `platform.reconcile.check.select_limit` | `25` | integer `1..100` | `getReconcileSettings` | Check rows selected per pass |
 | `platform.reconcile.check.max_attempts` | `5` | integer `1..10` | `getReconcileSettings` | Attempts before a Check row is given up |
+| `platform.reconcile.artifacts.orphan_retention_ms` | `86400000` (24 hours) | integer `3600000..2592000000` | `getReconcileSettings` (read once per pass by `maintainStoredReviewInputs` in `src/pipeline/route-reconcile.ts`, and by the prepare step before it publishes a key) | How long a review-input object may live with no handoff row pointing at it before the orphan sweep may delete it, and the age a publication claim must reach before the retirement lane may drop it. Also the window that makes a fresh key publishable: a key the sweep could already have selected is never pointed at |
 | `platform.pro_app_limit` | `5` | integer `1..100` | `getProAppLimit` | How many Apps a Pro workspace may own |
 | `platform.official_workspace_id` | absent = no official workspace | a live workspace id the setter admits | `readOfficialWorkspaceId` | The tenant whose bots may be offered platform-wide. `null` clears it |
 | `platform.maintenance.enabled` | absent = off (`'0'`) | `'1'` \| `'0'` | `getMaintenanceMode` | `'1'` closes the platform. An unreadable read is closed, not open |
@@ -119,6 +120,7 @@ of pinning a value nobody can change.
 | `default_check_pass_verdicts` (migration `0067_repo_target_identity.sql`) | `["ship it"]` | JSON array of `PR_VERDICTS` spellings | `POST /<workspaceRef>/api/targets/defaults` | Passing verdicts a following target inherits. An empty set fails closed |
 | `default_review_drafts` (migration `0108_workspace_admission_defaults.sql`) | `1` | `0` \| `1` | `POST /<workspaceRef>/api/targets/defaults` | Whether a following target reviews draft pull requests |
 | `default_review_enabled` (migration `0108_workspace_admission_defaults.sql`) | `1` | `0` \| `1` | `POST /<workspaceRef>/api/targets/defaults` | Business pause a following target inherits. `0` pauses; queued work is untouched |
+| `adoption_input_max_bytes` (migration `0162_review_input_bound_stdin_ceiling.sql`, re-capped by `0164_review_input_file_transport_ceiling.sql`) | `NULL` = the artifact-transport ceiling (`WORKFLOW_INPUT_MAX_BYTES`, 8,167,424) | integer `1..8167424` | workspace owner/admin — `PUT /<workspaceRef>/api/settings/review-input-max-bytes` (`setWorkspaceAdoptionInputMaxBytes`, audited as `workspace.adoption_input_max_bytes.set`) | The largest FULL prepared review input (UTF-8 bytes) this workspace will pay to review. Above it the attempt settles once with the terminal `review.input.oversized` refusal and nothing is charged; an absent, retired or unreadable value reads the ceiling, never a stricter invented bound |
 
 ## Target layer — `review_targets`
 

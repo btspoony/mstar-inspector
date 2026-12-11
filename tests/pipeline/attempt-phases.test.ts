@@ -5951,6 +5951,45 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(paidRuns()).toBe(1);
     });
 
+    test("a deployed legacy row is promoted in the pass that adopts it", async () => {
+      const recorder = checkRecorder();
+      const { db, json } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const storedBefore = db.raw
+        .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { pointer: string | null };
+      // The pre-object-store shape again: exact bytes inline, no pointer. This
+      // pass can promote, so adoption must read the PROMOTED object, not the row.
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ?, workflow_input_key = NULL WHERE attempt_id = ?")
+        .run(json, ATTEMPT_ID);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The cutover landed: the row names a FRESH object holding the exact
+      // legacy bytes, and keeps no inline copy.
+      const row = db.raw
+        .prepare(
+          "SELECT workflow_input_key AS pointer, workflow_input_json AS legacy FROM review_attempt_handoffs WHERE attempt_id = ?",
+        )
+        .get(ATTEMPT_ID) as { pointer: string | null; legacy: string | null };
+      expect(row.legacy).toBeNull();
+      expect(row.pointer?.startsWith(`review-input/${ATTEMPT_ID}/`)).toBe(true);
+      expect(row.pointer).not.toBe(storedBefore.pointer);
+      expect(storedInput(db)).toBe(json);
+      expect(h.reviewInputBucket.keys()).toContain(row.pointer!);
+      // The same paid result was published once, with no second paid call.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(paidRuns()).toBe(1);
+    });
+
     test("the generic incomplete lane never selects a snapshot-backed persisted attempt", async () => {
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);

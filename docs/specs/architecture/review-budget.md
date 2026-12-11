@@ -608,8 +608,16 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
   the lease to that settled value, and records a terminal guard drop as an owed retry.
 - `src/store/review-route-store.ts` — the handoff, settle-once (completion) mark, successor outbox and
   the comment-claim payload lifecycle the recovery pass replays.
+- `src/store/review-input-store.ts` — the private object store: fresh-key publication behind a durable
+  claim, pointer reads/release/repoint, the legacy-inline backfill, the settlement release duty, and the
+  retention-guarded orphan sweep and claim retirement.
+- `migrations/0163_review_input_object_pointer.sql` — the pointer, its index and the publication-claim
+  table. Additive: the legacy inline column is retained for reads and the backfill's cutover.
+- `src/store/review-input-store.test.ts` and `tests/store/review-input-pointer-migration.test.ts` — the
+  store contracts and the migration shape (including the ordered claim-retirement page plan).
 - `src/pipeline/route-reconcile.ts` — the pass that delivers what an interrupted host left owed:
-  successors, unconfirmed handoffs and orphaned comment claims.
+  successors, unconfirmed handoffs and orphaned comment claims, and the one that maintains the stored
+  review inputs.
 - `src/workflow/review.ts` — the five durable phases, the settlement step and the successor step.
 - `src/store/inflight-store.ts` — the guard row; an expired row whose paid state is unknown holds the
   PR and its capacity until a fact says the paid process stopped. A FAILED attempt is one exception:
@@ -635,6 +643,11 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
 A change to the cap's read or absent-row default, the cap's clock origin, the reserve ledger, the
 tier table, the per-tier floors, the saturation point or the refusal vocabulary updates this page,
 `docs/runtime-configuration.md` and `tests/pipeline/review-budget.test.ts` in the same change.
+
+A change to the review-input store's ownership, key format, publication order, release path or
+retention window updates this page, `docs/deploy.md` § R2 review-input bucket,
+`docs/runtime-configuration.md` (the orphan-retention setting) and
+`src/store/review-input-store.test.ts` in the same change.
 
 ## Known limits
 
@@ -799,6 +812,46 @@ it.
 Compatibility: historical rows have both columns NULL and keep the old behavior. They cannot
 reconstruct the prepared attempt — the Workflow checkpoint is not durable state — so the scheduled
 host never guesses one; only the live instance can still adopt them.
+
+### Object ownership, retention, privacy and rollback
+
+**Ownership.** The bucket is private and the Worker binding is its only reachable surface — no custom
+domain, no `r2.dev` endpoint, no public access. `src/store/review-input-store.ts` is the only code that
+reads, writes or deletes an object, and a handoff row's `workflow_input_key` is the only name an object
+has. A key is FRESH at every publication (`review-input/<attempt_id>/<uuid>`) — never a content
+address, never rewritten, so a sweep can never have selected one a later pointer depends on. An object
+alone proves neither admission nor payment: D1's admission decision and usage rows stay the authority.
+Settlement and cleanup release the bytes before any teardown work, so a faulted or impossible teardown
+cannot retain private input.
+
+**Retention.** `platform.reconcile.artifacts.orphan_retention_ms` (24 h default, 1 h–30 d) is ONE
+window for three duties: a publication claim must age that far before the claim-retirement lane may drop
+it; an object no row points at and no claim fences is deleted only once it is that old; and a key at
+least that old is never published into (the store abandons it and mints another). A reconciled pass runs
+the bounded release, backfill, claim-retirement and orphan-sweep lanes behind their own cursors, so a
+page full of retained objects cannot hide the pages behind it. An unreadable policy read runs neither
+the sweep nor the backfill rather than inventing a window.
+
+**Privacy.** The bytes never enter a Workflow step result, a log line, an error, a diagnostic or an exec
+argument: the step result carries only the reference (attempt, head, bytes, digest), and transport is
+one streaming `Files.writeFile` into the attempt's own private container, whose fresh per-execution path
+the container teardown removes. Credentials keep their separate stdin channel and are never part of the
+input document.
+
+**Crash windows.** Publication is claim → object → pointer CAS (which deletes the claim) → admission
+record, all before the paid step. A death after the claim leaves a claimed key no sweep may take until
+the window passes; a death after the object leaves unpointed bytes under a live claim, reachable as an
+orphan only after that claim retires; a death after the pointer but before the admission record is the
+documented stored-artifact window the next prepare pass adopts and records; a pointer whose object is
+gone is repaired by MOVING it to a fresh claimed key, never by rewriting the old one. The launch fence
+and the attempt's own usage row stay the paid step's authority, so no window pays twice.
+
+**Rollback.** The migration is additive: `workflow_input_json` is retained, still readable, and the
+reconciler's backfill is the cutover; no release may drop it until a guarded migration refuses while any
+non-null legacy value remains. A Worker rolled back to a pre-R2 version reads only the inline column, so
+an in-flight persisted result already promoted to a pointer stalls instead of publishing, and its
+objects stay private and unswept until a version that owns the sweep runs. Rolling forward restores the
+work: the pointer and the object are both still there.
 
 ### Exclusive adoption ownership and terminal rules
 
