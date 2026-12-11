@@ -1774,6 +1774,77 @@ describe("the artifact-reference handoff", () => {
     deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
   }
 
+  /** Apply a competing write before OUR usage INSERT is composed into the batch. */
+  function beforeOurCharge(db: TestD1, apply: () => void) {
+    return (deps: { env: { DB: unknown } }): void => {
+      let fired = false;
+      const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            if (!fired && sql.includes("INSERT INTO usage_events")) {
+              fired = true;
+              apply();
+            }
+            return real.prepare(sql);
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      };
+    };
+  }
+
+  function competitorWins(db: TestD1): void {
+    db.raw
+      .prepare(
+        "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+      )
+      .run("c".repeat(64), ATTEMPT_ID);
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES ('review-competitor', 1, ?, 'default', ?)`,
+      )
+      .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+  }
+
+  test("a competitor that rebinds AND charges before our guarded insert prevents OUR run", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      beforeOurCharge(db, () => competitorWins(db))(deps as never);
+    });
+
+    // The durable decision is C and the charge belongs to it: our B never runs.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe("c".repeat(64));
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
+  test("the original binding is equally refused when a competitor charges first", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    await replayWith(h, db, ref, cached, (deps) => {
+      beforeOurCharge(db, () => competitorWins(db))(deps as never);
+    });
+
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
   test("a competing rebind after ours blocks the charge", async () => {
     const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
     await replayWith(h, db, ref, cached, (deps) => {

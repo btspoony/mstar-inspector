@@ -5050,12 +5050,11 @@ async function preparePhase(
   };
   // Input admission is decided BEFORE any billing or paid step: a deterministic
   // refusal must cost nothing and record itself once.
-  const admission = await admitAttemptInput(
-    deps,
-    ref,
-    admittedSnapshot,
-    await measureProviderConfig(runnerConfig.modelOverrides, runnerConfig.customProviders),
+  const providerConfig = await measureProviderConfig(
+    runnerConfig.modelOverrides,
+    runnerConfig.customProviders,
   );
+  const admission = await admitAttemptInput(deps, ref, admittedSnapshot, providerConfig);
   if (admission.kind === "refused") return { kind: "failed", failure: admission.failure };
   const { reviewId, executionToken, authorization } = credit;
   const usageNow = new Date();
@@ -5070,7 +5069,6 @@ async function preparePhase(
     if (multiplier === null) {
       throw new Error(`no live review bot '${payload.botRef.botId}' to price this execution`);
     }
-    const recordedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, ref.attemptId);
     const { charged, refused } = await chargeUsage(deps.env.DB, {
       reviewId,
       executionToken,
@@ -5083,16 +5081,15 @@ async function preparePhase(
       botId: payload.botRef.botId,
       ...(authorization === null ? {} : { creditAuthorization: authorization }),
       // The binding, the settlement and the no-charge refusal are ONE decision:
-      // a charge that no longer matches them writes no usage row at all.
-      ...(recordedDecision === null
+      // a charge that no longer matches them writes no usage row at all. The
+      // expected digest is THIS caller's measured configuration (the one the
+      // admission was just decided on), never a fresh competitor read. A bare
+      // pipeline call owns no handoff row and carries no durable decision, so
+      // it is exempt exactly like every other handoff-backed guard.
+      ...((await readAttemptHandoffByAttempt(deps.env.DB as unknown as D1Like, ref.attemptId)) === null
         ? {}
         : {
-            decision: {
-              attemptId: ref.attemptId,
-              ...(recordedDecision.providerConfigDigest === undefined
-                ? {}
-                : { providerConfigDigest: recordedDecision.providerConfigDigest }),
-            },
+            decision: { attemptId: ref.attemptId, providerConfigDigest: providerConfig.digest },
           }),
     });
     if (!charged) {
@@ -7760,6 +7757,14 @@ async function chargeUnchargedAttempt(
       },
     });
   } catch (err) {
+    // A lost decision aborts the charge batch. Name it as the decision change it
+    // is (the attempt may already be charged by the winner), never as a generic
+    // billing fault.
+    const chargedNow = await attemptChargeRecorded(deps, ref.attemptId);
+    const bindingNow = (await readInputAdmission(deps.env.DB as unknown as D1Like, ref.attemptId))
+      ?.providerConfigDigest;
+    const bindingMoved = decisionDigest !== undefined && bindingNow !== decisionDigest;
+    if (chargedNow || bindingMoved) throw new WorkflowInputConfigChangedError(headSha);
     throw new Error(
       `the uncharged admission could not be billed: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -7871,9 +7876,17 @@ async function resolveUnchargedDecision(
     decisionDigest = providerConfig.digest;
   }
   // Uncharged (original binding or just rebound): bill through the production
-  // path under the decision guard, then run. A lost guard writes no usage row
-  // and this throws, so nothing executes.
+  // path under the decision guard, then run.
   await chargeUnchargedAttempt(deps, ref, level, headSha, usageWorkspaceId, decisionDigest);
+  // A concurrent host may have rebound again OR charged a different decision:
+  // proceed only when the durable usage row is OURS and the durable binding is
+  // still the one this runner config was billed under.
+  const ownCharge = await attemptChargeRecorded(deps, ref.attemptId);
+  const bindingNow = (await readInputAdmission(db, ref.attemptId))?.providerConfigDigest;
+  const bindingMatches = decisionDigest === undefined || bindingNow === decisionDigest;
+  if (!ownCharge || !bindingMatches) {
+    throw new WorkflowInputConfigChangedError(headSha);
+  }
 }
 
 /** Measure the provider members the runner document will carry right now. */
