@@ -25,7 +25,7 @@ import { createConsumerHarness, failureRows, makePayload } from "../helpers/cons
 import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
-import { terminalFailureSummary } from "../../src/pipeline/checks";
+import { decideConclusion } from "../../src/pipeline/checks";
 import {
   assertCustomProviderModelIds,
   assertCustomProviderModelsMeta,
@@ -11752,34 +11752,62 @@ describe("the adoption-input inspection and its typed refusal", () => {
       )
       .all() as Array<{ data_json: string }>;
     expect(classified.length).toBeGreaterThan(0);
-    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({
+    const eventData = JSON.parse(classified.at(-1)!.data_json) as {
+      class: string;
+      overflow_sections: string[];
+      max_bytes: number;
+      required_bytes: number;
+    };
+    expect(eventData).toMatchObject({
       class: "adoption_input_overflow",
       overflow_sections: ["provider_config"],
     });
+    expect(eventData.max_bytes).toBeGreaterThan(0);
+    expect(eventData.required_bytes).toBeGreaterThan(0);
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
     expect(h.sandbox.markedCalls).toHaveLength(0);
 
-    // Settle the ACTUAL refusal through the production settlement and capture
-    // what the Check is concluded with: category, detail, and the public text.
-    const concluded: Array<{ outcome: string; detail: string | undefined }> = [];
+    // Settle the ACTUAL refusal through the production settlement, then route
+    // the CAPTURED arguments through the production decision the Check
+    // lifecycle uses (null proof/gate/review, no inheritance, the attempt head
+    // and no executor), and assert the resulting CheckConclusion itself.
+    const concluded: Array<{
+      outcome: string;
+      head: string | undefined;
+      detail: string | undefined;
+    }> = [];
     deps.checkSettlements.set(ATTEMPT_ID, {
       terminalize: async (
         _publicationId: string | null,
         outcome: string,
-        _head?: string,
+        head?: string,
         _budget?: unknown,
         detail?: string,
       ) => {
-        concluded.push({ outcome, detail });
+        concluded.push({ outcome, head, detail });
       },
     } as never);
     await settleAttemptFailureResult(deps, ref, admitted.failure, null);
 
     expect(concluded).toHaveLength(1);
     expect(concluded[0]!.outcome).toBe("input-refused");
+    expect(concluded[0]!.head).toBeUndefined();
     expect(concluded[0]!.detail).toBeUndefined();
-    const publicSummary = terminalFailureSummary(concluded[0]!.outcome as never);
-    expect(publicSummary).toBe(TERMINAL_FAILURE_TEXT["input-refused"]);
+    const conclusion = decideConclusion({
+      proof: null,
+      outcome: concluded[0]!.outcome as never,
+      gate: null,
+      review: null,
+      headSha: SHA,
+      executor: null,
+    });
+    expect(conclusion).toEqual({
+      desired: "failure",
+      title: CHECK_NAME,
+      summary: TERMINAL_FAILURE_TEXT["input-refused"],
+      failureStatus: "input-refused",
+    });
+    const publicSummary = conclusion.summary;
     expect(publicSummary).toContain("exceeded its input bound");
     expect(publicSummary).toContain("together with its provider configuration");
     expect(publicSummary).toContain("review input transport limit");
