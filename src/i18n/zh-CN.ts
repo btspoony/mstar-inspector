@@ -880,14 +880,14 @@ export const zhCN: WorkspaceDictionary = {
       "无法读取已存储的审查并发数，因此审查可能仍逐个运行。显示的数字只是兜底值。保存 {min}–{max} 之间的值会设置本工作区的值，重新读取可刷新；若刷新后仍提示，请联系平台运维。",
     reviewInputMaxBytesHeading: "审查输入上限",
     reviewInputMaxBytesDescription:
-      "传入审查步骤的 Pull Request 输入最大字节数。未设置时默认采用平台硬上限 917,504 字节；超出上限的输入会在付费审查开始前被拒绝。",
+      "传入审查步骤的 Pull Request 输入最大字节数。未设置时默认采用平台硬上限 {max} 字节；超出上限的输入会在付费审查开始前被拒绝。",
     reviewInputMaxBytesLabel: "输入大小上限（字节）",
     reviewInputMaxBytesSave: "保存输入上限",
     reviewInputMaxBytesSaved: "审查输入上限已更新。",
     reviewInputMaxBytesFailed: "无法修改审查输入上限——请重试。",
-    reviewInputMaxBytesRange: "可设置 {min}–{max} 字节。平台硬上限：917,504 字节。",
+    reviewInputMaxBytesRange: "可设置 {min}–{max} 字节。平台硬上限：{max} 字节。",
     reviewInputMaxBytesUnreadable:
-      "无法读取已存储的审查输入上限，因此审查将回退到平台硬上限 917,504 字节。保存 {min}–{max} 之间的值会设置本工作区的上限，重新读取可刷新；若刷新后仍提示，请联系平台运维。",
+      "无法读取已存储的审查输入上限，因此审查将回退到平台硬上限 {max} 字节。保存 {min}–{max} 之间的值会设置本工作区的上限，重新读取可刷新；若刷新后仍提示，请联系平台运维。",
     deleteHeading: "删除工作区",
     deleteDescription: "永久移除本工作区及全部内容（仅所有者可操作）。",
     deleteButton: "删除工作区",

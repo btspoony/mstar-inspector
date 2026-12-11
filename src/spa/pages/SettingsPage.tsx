@@ -997,7 +997,10 @@ function NumberSettingCard({
     }
   }
   return (
-    <FlowSection title={t(locale, copy.heading)} subtitle={t(locale, copy.description)}>
+    <FlowSection
+      title={t(locale, copy.heading)}
+      subtitle={loaded ? t(locale, copy.description, { min: loaded.min, max: loaded.max }) : undefined}
+    >
       {failed ? (
         <LoadFailedNotice locale={locale} />
       ) : loaded === null ? (

@@ -5,6 +5,7 @@ import type { Element as DomElement, Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
+import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 import { installDom } from "./dom";
 
 const PATH = "/dashboard/ws_acme/settings";
@@ -52,7 +53,7 @@ function stubPageFetch(): typeof fetch {
       return json({ min_score: 60, min: 3, max: 100, degraded: false });
     }
     if (url.endsWith("/api/settings/review-input-max-bytes")) {
-      return json({ max_bytes: 917504, min: 1, max: 917504, degraded: false });
+      return json({ max_bytes: WORKFLOW_INPUT_MAX_BYTES, min: 1, max: WORKFLOW_INPUT_MAX_BYTES, degraded: false });
     }
     return json({ grants: [] });
   }) as unknown as typeof fetch;
@@ -300,11 +301,16 @@ describe("workspace settings tabs", () => {
     await click(page.win, pageTabs(page.container)[1]);
     const input = page.container.querySelector("#workspace-review-input-max-bytes") as unknown as HTMLInputElement;
     expect(input).not.toBeNull();
-    expect(input.value).toBe("917504");
-    expect(page.container.textContent).toContain(t("en", "workspace.reviewInputMaxBytesRange", { min: 1, max: 917504 }));
+    expect(input.value).toBe(String(WORKFLOW_INPUT_MAX_BYTES));
+    expect(page.container.textContent).toContain(
+      t("en", "workspace.reviewInputMaxBytesDescription", { min: 1, max: WORKFLOW_INPUT_MAX_BYTES }),
+    );
+    expect(page.container.textContent).toContain(
+      t("en", "workspace.reviewInputMaxBytesRange", { min: 1, max: WORKFLOW_INPUT_MAX_BYTES }),
+    );
 
     const calls: Array<{ method: string; body: string }> = [];
-    let stored = 917504;
+    let stored = WORKFLOW_INPUT_MAX_BYTES;
     const jsonWithStatus = (status: number, body: unknown): Response =>
       new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
     const realFetch = globalThis.fetch;
@@ -318,10 +324,10 @@ describe("workspace settings tabs", () => {
           throw new Error(`unexpected PUT body: ${body}`);
         }
         const next = parsed.max_bytes;
-        if (next > 917504) {
+        if (next > WORKFLOW_INPUT_MAX_BYTES) {
           return jsonWithStatus(400, {
             key: "settings.error.reviewInputMaxBytesInvalid",
-            params: { min: 1, max: 917504 },
+            params: { min: 1, max: WORKFLOW_INPUT_MAX_BYTES },
             message: "server message never rendered",
           });
         }
@@ -329,7 +335,7 @@ describe("workspace settings tabs", () => {
         return jsonWithStatus(200, { max_bytes: stored });
       }
       if (String(inputArg).endsWith("/api/settings/review-input-max-bytes")) {
-        return jsonWithStatus(200, { max_bytes: stored, min: 1, max: 917504, degraded: false });
+        return jsonWithStatus(200, { max_bytes: stored, min: 1, max: WORKFLOW_INPUT_MAX_BYTES, degraded: false });
       }
       if (String(inputArg).endsWith("/api/settings/concurrency")) {
         return jsonWithStatus(200, { concurrency: 8, min: 1, max: 32, degraded: false });
@@ -358,10 +364,10 @@ describe("workspace settings tabs", () => {
       expect(input.value).toBe("262144");
       expect(page.container.textContent).toContain(t("en", "workspace.reviewInputMaxBytesSaved"));
 
-      await submit("917505");
+      await submit(String(WORKFLOW_INPUT_MAX_BYTES + 1));
       expect(stored).toBe(262144);
       expect(page.container.textContent).toContain(
-        t("en", "settings.error.reviewInputMaxBytesInvalid", { min: 1, max: 917504 }),
+        t("en", "settings.error.reviewInputMaxBytesInvalid", { min: 1, max: WORKFLOW_INPUT_MAX_BYTES }),
       );
       expect(page.container.textContent).not.toContain("server message never rendered");
 
@@ -385,7 +391,7 @@ describe("workspace settings tabs", () => {
         return json({ max_bytes: 65536 });
       }
       if (String(input).endsWith("/api/settings/review-input-max-bytes")) {
-        return json({ max_bytes: 917504, min: 1, max: 917504, degraded });
+        return json({ max_bytes: WORKFLOW_INPUT_MAX_BYTES, min: 1, max: WORKFLOW_INPUT_MAX_BYTES, degraded });
       }
       if (String(input).endsWith("/api/settings/concurrency")) {
         return json({ concurrency: 8, min: 1, max: 32, degraded: false });
@@ -405,7 +411,7 @@ describe("workspace settings tabs", () => {
       const input = container.querySelector("#workspace-review-input-max-bytes") as unknown as HTMLInputElement;
       expect(input.value).toBe("");
       expect(container.textContent).toContain(
-        t("en", "workspace.reviewInputMaxBytesUnreadable", { min: 1, max: 917504 }),
+        t("en", "workspace.reviewInputMaxBytesUnreadable", { min: 1, max: WORKFLOW_INPUT_MAX_BYTES }),
       );
       await act(async () => {
         input.closest("form")?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
@@ -418,9 +424,9 @@ describe("workspace settings tabs", () => {
         (node) => node.textContent === t("en", "common.retry"),
       ) as unknown as DomElement | undefined;
       await click(win, retry);
-      expect(input.value).toBe("917504");
+      expect(input.value).toBe(String(WORKFLOW_INPUT_MAX_BYTES));
       expect(container.textContent).not.toContain(
-        t("en", "workspace.reviewInputMaxBytesUnreadable", { min: 1, max: 917504 }),
+        t("en", "workspace.reviewInputMaxBytesUnreadable", { min: 1, max: WORKFLOW_INPUT_MAX_BYTES }),
       );
     } finally {
       await act(async () => root.unmount());

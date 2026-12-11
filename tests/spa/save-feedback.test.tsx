@@ -12,6 +12,7 @@ import { AddKeyDialog, CustomProviderDialog } from "../../src/spa/pages/provider
 import type { ProviderManagementPayload } from "../../src/spa/pages/data";
 import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
 import type { SpaBoot } from "../../src/spa/boot";
+import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 import { installDom } from "./dom";
 
 const PLAIN_BUTTON_MARKUP =
@@ -319,7 +320,7 @@ function stubWorkspaceSettingsFetch(put: (body: string) => Response) {
       });
     }
     if (url.endsWith("/api/settings/review-input-max-bytes")) {
-      return new Response(JSON.stringify({ max_bytes: 917504, min: 1, max: 917504, degraded: false }), {
+      return new Response(JSON.stringify({ max_bytes: WORKFLOW_INPUT_MAX_BYTES, min: 1, max: WORKFLOW_INPUT_MAX_BYTES, degraded: false }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
@@ -639,7 +640,7 @@ describe("in-flight save announcement", () => {
         });
       }
       if (url.endsWith("/api/settings/review-input-max-bytes")) {
-        return new Response(JSON.stringify({ max_bytes: 917504, min: 1, max: 917504, degraded: false }), {
+        return new Response(JSON.stringify({ max_bytes: WORKFLOW_INPUT_MAX_BYTES, min: 1, max: WORKFLOW_INPUT_MAX_BYTES, degraded: false }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -707,7 +708,7 @@ describe("in-flight save announcement", () => {
         });
       }
       if (url.endsWith("/api/settings/review-input-max-bytes")) {
-        return new Response(JSON.stringify({ max_bytes: 917504, min: 1, max: 917504, degraded: false }), {
+        return new Response(JSON.stringify({ max_bytes: WORKFLOW_INPUT_MAX_BYTES, min: 1, max: WORKFLOW_INPUT_MAX_BYTES, degraded: false }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
