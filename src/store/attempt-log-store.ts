@@ -644,7 +644,9 @@ export function requiredClassifiedEventStatement(
   const guard =
     options?.onlyIfUnchargedToken === undefined
       ? ""
-      : ` WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)`;
+      : ` WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)
+               AND NOT EXISTS (SELECT 1 FROM review_launches l
+                                WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed'))`;
   return db
     .prepare(
       `INSERT INTO review_attempt_events ${COLUMNS}
@@ -666,7 +668,9 @@ export function requiredClassifiedEventStatement(
       envelope.duration_ms,
       JSON.stringify(envelope.data),
       envelope.content ?? null,
-      ...(options?.onlyIfUnchargedToken === undefined ? [] : [options.onlyIfUnchargedToken]),
+      ...(options?.onlyIfUnchargedToken === undefined
+        ? []
+        : [options.onlyIfUnchargedToken, envelope.attempt_id]),
     );
 }
 

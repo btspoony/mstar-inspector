@@ -1724,6 +1724,72 @@ describe("the artifact-reference handoff", () => {
     expect(binding.digest ?? null).toBe(admission?.providerConfigDigest ?? null);
   });
 
+  test("a post-claim overflow refusal cannot land beside the launched runner", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+    const landed = { carrier: false, event: false };
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      afterLaunchClaim(deps as never, async () => {
+        const nowMs = Date.now();
+        const deliveryKey = deliveryKeyOf(ref.payload);
+        // The EXACT composition `recordInputRefusalAtomic` uses.
+        await db.batch([
+          inputRefusalStatement(db as never, {
+            attemptId: ATTEMPT_ID,
+            refusal: {
+              code: "review.input.oversized",
+              headSha: SHA,
+              bytes: 2_000_000,
+              limit: 1_302_528,
+              sections: ["provider_config"],
+            },
+            nowMs,
+            onlyIfUncharged: true,
+          }),
+          requiredClassifiedEventStatement(
+            db as never,
+            {
+              source: "workflow",
+              event: "workflow_review_classified",
+              attempt_id: ATTEMPT_ID,
+              delivery_key: deliveryKey,
+              workflow_instance: ATTEMPT_ID,
+              phase: "prepare",
+              outcome: "refused",
+              error_code: "review.input.oversized",
+              data: {
+                class: "adoption_input_overflow",
+                max_bytes: 1_302_528,
+                required_bytes: 2_000_000,
+                overflow_sections: ["provider_config"],
+              },
+            },
+            { onlyIfUnchargedToken: `usage-attempt:${ATTEMPT_ID}` },
+          ),
+        ]);
+        landed.carrier = (await readInputRefusal(db as never, ATTEMPT_ID)) !== null;
+        landed.event =
+          (
+            db.raw
+              .prepare(
+                "SELECT id FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+              )
+              .all() as unknown[]
+          ).length > 0;
+      });
+    });
+
+    // The launched decision owns the attempt: neither half of the false
+    // no-charge refusal may land, and A's paid run stays valid.
+    expect(landed).toEqual({ carrier: false, event: false });
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string };
+    expect(launch.state).toBe("persisted");
+  });
+
   test("an elected continuation loses the launch when a competing rebind lands first", async () => {
     const { h, db, ref, cached } = await electedAfterMeteringFault();
 
