@@ -2195,46 +2195,6 @@ async function runPreparedCommand(
 }
 
 /**
- * A pre-paid command at the review step's own entry. The row is `provisioned`,
- * so a slot that stopped or was replaced means the attempt cannot continue —
- * but nothing was charged. `reply-lost` and `retired` stay explicit unknowns:
- * neither proves that nothing runs (docs/specs/architecture/review-budget.md).
- */
-async function runReviewEntryCommand(
-  sandbox: ReviewSandbox,
-  marker: string,
-  command: ShellCommand,
-  opts?: { env?: Record<string, string>; cwd?: string; timeout?: number; deadlineEpochMs?: number; stdin?: string },
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const read = await markedCommand(sandbox, marker, command, opts);
-  switch (read.kind) {
-    case "ran":
-      return { stdout: read.stdout, stderr: read.stderr, exitCode: read.exitCode };
-    case "deadline-spent":
-      throw new Error("the exec deadline was spent before the runner input write started");
-    case "not-running":
-    case "marker-mismatch":
-      throw new ContainerLostBeforePaidError(
-        `the attempt container did not carry this attempt's preparation (${read.kind}) — nothing was charged, a new attempt runs`,
-      );
-    case "marker-unreadable":
-    case "reply-lost":
-      throw new AttemptUnknownError(
-        `the attempt container could not be read at the review step (${read.kind})${lostReplyCause(read)} — nothing may be concluded`,
-        "review.paid.reply_lost",
-        read.kind === "reply-lost" ? read.cause : undefined,
-      );
-    case "retired":
-      throw new AttemptUnknownError(
-        "the attempt's slot is retired — nothing may run on it and nothing is charged",
-        "review.container.retired",
-      );
-    default:
-      return noMarkedOutcome(read);
-  }
-}
-
-/**
  * The PAID exec. The marker proof precedes the exec, so every proof outcome
  * proves the paid exec was never issued: that is a confirmed no-result, not a
  * lost reply. Only `reply-lost` leaves the child possibly alive, and only
