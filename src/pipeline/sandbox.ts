@@ -1,6 +1,6 @@
 
 import { DurableObject } from "cloudflare:workers";
-import { Files, SandboxFileError } from "@cloudflare/sandbox";
+import { Files } from "@cloudflare/sandbox";
 import type { SandboxObservation, SandboxProcessState } from "./sandbox-observation";
 import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
 import { REDACTED, redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
@@ -487,17 +487,13 @@ export type WriteFileOutcome =
   | { kind: "failed"; cause: string };
 
 /**
- * The cause of a write fault, proven input-free: our OWN sentence plus, for a
- * typed SDK file error, its fixed errno CODE. The SDK/transport message is
- * never retained — it is arbitrary text that may echo a document fragment, and
- * a fragment of ordinary source is not a recognizable secret shape.
+ * The cause of a write fault, proven input-free: our OWN sentence only. Neither
+ * the SDK/transport message NOR its `code` is retained — `SandboxFileError.is`
+ * is a structural guard, so a native error carrying that shape and an arbitrary
+ * `E…` code could smuggle document text into the cause.
  */
-function writeFailureCause(err: unknown, openedAtMs: number): string {
-  const code = SandboxFileError.is(err) ? err.code : undefined;
-  return constantCause(
-    code === undefined ? "the sandbox file write failed" : `the sandbox file write failed (${code})`,
-    openedAtMs,
-  );
+function writeFailureCause(openedAtMs: number): string {
+  return constantCause("the sandbox file write failed", openedAtMs);
 }
 
 /** Locked contract (compass contracts B). */
@@ -1154,9 +1150,9 @@ export class SandboxV1 extends DurableObject {
         );
         if (written === AWAIT_EXPIRED) return { kind: "deadline-spent", remainingMs: 0 };
         return { kind: "written" };
-      } catch (err) {
+      } catch {
         if (deadlineEpochMs - Date.now() <= 0) return { kind: "deadline-spent", remainingMs: 0 };
-        return { kind: "failed", cause: writeFailureCause(err, openedAtMs) };
+        return { kind: "failed", cause: writeFailureCause(openedAtMs) };
       }
     });
   }

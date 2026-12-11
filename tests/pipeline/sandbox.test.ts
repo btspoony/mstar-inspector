@@ -1206,6 +1206,36 @@ describe("SandboxV1 runner-input file transport (Files.writeFile)", () => {
     expect(outcome.cause).toContain("the sandbox file write failed");
   });
 
+  test("a structurally valid SandboxFileError cannot carry review text or its code into the cause", async () => {
+    reset();
+    markerBytes = MARKER;
+    const fragment = "review-snippet-alpha-not-a-secret";
+    // The SDK's `SandboxFileError.is` is STRUCTURAL: any Error named
+    // SandboxFileError with an `E[A-Z0-9]+` code passes it. A constant UUID
+    // suffix or a real typed error must not become a text channel.
+    const shaped = Object.assign(new Error(`shim refused payload ${fragment}`), {
+      name: "SandboxFileError",
+      code: "EPRIVATEREVIEWTEXT",
+      operation: "writeFile",
+      path: PATH,
+      detail: `detail ${fragment}`,
+    });
+    shimWriteError = shaped;
+    const { sandbox } = makeDo(true);
+
+    const outcome = await sandbox.writeFile(
+      MARKER,
+      PATH,
+      encoder.encode(JSON.stringify({ snippet: fragment })),
+      { deadlineEpochMs: DEADLINE() },
+    );
+    expect(outcome.kind).toBe("failed");
+    if (outcome.kind !== "failed") return;
+    expect(outcome.cause).not.toContain(fragment);
+    expect(outcome.cause).not.toContain("EPRIVATEREVIEWTEXT");
+    expect(outcome.cause).toContain("the sandbox file write failed");
+  });
+
   test("a write the deadline abandons cannot touch the file a later execution uses", async () => {
     reset();
     markerBytes = MARKER;

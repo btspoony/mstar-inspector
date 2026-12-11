@@ -522,6 +522,33 @@ describe("collection refuses an unproven container", () => {
     expect(sandbox.events.filter((event) => event.startsWith("marked:"))).toHaveLength(2);
   });
 
+  test("two production executions mint DISTINCT runner-input paths", async () => {
+    const db = createMigratedTestD1();
+    await claimReviewAttempt(db, ATTEMPT_A, Date.now(), null);
+    const sandbox = attemptSandboxDouble({});
+    const paths: string[] = [];
+    const realWrite = sandbox.writeFile.bind(sandbox);
+    let writes = 0;
+    sandbox.writeFile = async (marker: string, path: string, content: Uint8Array) => {
+      paths.push(path);
+      writes += 1;
+      // The first execution fails before its launch claim; the retry succeeds.
+      if (writes === 1) throw new Error("rpc refused before the write");
+      return realWrite(marker, path, content);
+    };
+
+    await expect(runReviewAttempt(executionInput(sandbox, db))).rejects.toBeInstanceOf(AttemptUnknownError);
+    await expect(runReviewAttempt(executionInput(sandbox, db))).resolves.toBeDefined();
+
+    expect(paths).toHaveLength(2);
+    expect(paths[0]).not.toBe(paths[1]);
+    for (const path of paths) {
+      expect(path).toMatch(/^\/workspace\/review-input\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    }
+    const runner = sandbox.events.find((event) => event.startsWith("marked:") && event.includes("--input"));
+    expect(runner).toContain(`--input '${paths[1]}'`);
+  });
+
   test("a rejected paid RPC yields one bounded, sanitized cause at the caller boundary", async () => {
     const db = createMigratedTestD1();
     await claimReviewAttempt(db, ATTEMPT_A, Date.now(), null);
