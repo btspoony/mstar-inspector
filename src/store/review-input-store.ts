@@ -23,10 +23,8 @@ import type { D1Like } from "./types";
 import {
   REVIEW_INPUT_CHUNK_PREFIX,
   REVIEW_INPUT_MANIFEST_PREFIX,
-  REVIEW_INPUT_CHUNK_BYTES,
   chunkKeyFor,
   bytesToDigest,
-  digestBytes,
   parseReviewInputManifest,
   parseReviewInputManifestKey,
   planReviewInputManifest,
