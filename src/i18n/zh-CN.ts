@@ -456,6 +456,9 @@ export const zhCN: WorkspaceDictionary = {
     columnFailures: "失败",
     emptyTitle: "还没有拉取请求",
     emptyDescription: "你的 GitHub App 收到的每个拉取请求都会显示在这里。",
+    forbiddenTitle: "拉取请求列表仅对管理员开放",
+    forbiddenDescription: "你的角色可查看此处的评审配置，但拉取请求列表仅对工作区 Owner / Admin 开放。",
+    openReviewConfig: "前往评审配置",
     state: {
       open: "打开",
       closed: "已关闭",
@@ -1101,6 +1104,7 @@ export const zhCN: WorkspaceDictionary = {
     reviewDepthDeep: "深入",
     reviewDepthDeepHint: "最彻底，耗时更长",
     reviewDepthInherit: "跟随平台默认（当前：{level}）",
+    reviewDepthInheritUnknown: "跟随平台默认（当前级别未知）",
     confirmPauseTitle: "暂停 {slug} 的审查？",
     confirmPauseBody: "Webhook 保持连接 — 投递会被应答并忽略，直到你恢复。",
     confirmResumeTitle: "恢复 {slug} 的审查？",

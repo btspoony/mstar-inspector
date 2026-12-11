@@ -263,7 +263,7 @@ export function ReviewDepthField({
   onSave,
 }: Pick<ReviewPolicyProps, "locale" | "settings" | "levelDefault" | "readOnly" | "onSave">) {
   const level: ReviewDepthChoice = settings.review_level ?? REVIEW_DEPTH_INHERIT;
-  const levelOptions = reviewDepthOptions(locale, levelDefault ?? "default");
+  const levelOptions = reviewDepthOptions(locale, levelDefault);
   const levelLabel = t(locale, "settings.reviewDepth");
   return (
     <div className="w-fit max-w-xs">
@@ -538,7 +538,6 @@ function RepositorySettingEditor({
   locale,
   settingKey,
   settings,
-  levelDefault,
   busy,
   overridden,
   error,
@@ -548,7 +547,6 @@ function RepositorySettingEditor({
   locale: Locale;
   settingKey: RepositorySettingKey;
   settings: TargetPolicySettings;
-  levelDefault: ReviewLevel | null;
   busy: boolean;
   overridden: boolean;
   error: string | null;
@@ -598,7 +596,8 @@ function RepositorySettingEditor({
     }
   }
 
-  const levelOptions = reviewDepthOptions(locale, levelDefault ?? "default");
+  // The target payload carries workspace defaults, not the operator default.
+  const levelOptions = reviewDepthOptions(locale, null);
   return (
     <div
       ref={containerRef}
@@ -744,7 +743,7 @@ export function TargetSettingsTab({
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   onNotice: (notice: OpNotice) => void;
 }) {
-  const { effective, defaults, overrides } = payload;
+  const { effective, overrides } = payload;
   const gateUnreadable = !effective.check_pass_verdicts_readable;
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<RepositorySettingKey | null>(null);
@@ -817,9 +816,7 @@ export function TargetSettingsTab({
     }
     if (key === "depth") {
       const level: ReviewDepthChoice = effective.review_level ?? REVIEW_DEPTH_INHERIT;
-      const option = reviewDepthOptions(locale, defaults.review_level ?? "default").find(
-        (entry) => entry.value === level,
-      );
+      const option = reviewDepthOptions(locale, null).find((entry) => entry.value === level);
       return <div className="text-sm font-medium text-(--text-primary)">{option?.label}</div>;
     }
     if (key === "gate") {
@@ -948,7 +945,6 @@ export function TargetSettingsTab({
                 locale={locale}
                 settingKey={key}
                 settings={effective}
-                levelDefault={defaults.review_level}
                 busy={busy}
                 overridden={isOverridden(key)}
                 error={rowError?.key === key ? rowError.message : null}
@@ -999,7 +995,6 @@ export function TargetSettingsTab({
                 locale={locale}
                 settingKey={key}
                 settings={effective}
-                levelDefault={defaults.review_level}
                 busy={busy}
                 overridden={isOverridden(key)}
                 error={rowError?.key === key ? rowError.message : null}

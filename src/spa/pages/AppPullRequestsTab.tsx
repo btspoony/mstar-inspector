@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { LockKeyhole, RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { EmptyState } from "../components/state/EmptyState";
@@ -14,9 +14,11 @@ import {
   Skeleton,
   StatusBadge,
 } from "@design-system";
+import { ApiError } from "../api";
 import { cachedApiJson, normalizeCacheKey } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
+import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { PageNotice } from "./PageNotice";
 import { PullRequestDetail } from "./PullRequestDetail";
@@ -47,7 +49,7 @@ export type ListRead = {
   url: string;
   rows: PullRequestRow[] | null;
   repos: string[] | null;
-  kind: "loading" | "ok" | "error";
+  kind: "loading" | "ok" | "error" | "forbidden";
 };
 /**
  * The read for the ACTIVE scope — the loading face when the stamp names
@@ -83,8 +85,10 @@ export function currentListRead(read: ListRead, scope: string, url: string): Lis
  * never the number alone; one App can see the same number on several repos.
  * The tab owns the list read and the list face;
  * the detail face and its read live in `PullRequestDetail.tsx`. No h1: the
- * tab rides the shell's identity header (the shell mounts this only for
- * managers — 403s cannot occur for an authorized viewer).
+ * tab rides the shell's identity header. Members may open the bare detail
+ * route (Pull requests is the default tab) but the list APIs are
+ * manager-only, so a 403 renders a permission state linking to the readable
+ * Review configuration tab instead of a retryable error.
  */
 export function AppPullRequestsTab({
   locale,
@@ -175,9 +179,15 @@ export function AppPullRequestsTab({
         setRead({ scope: scopeKey, url: readUrl, rows: parsed.rows, repos: parsed.repos, kind: "ok" });
         setNotice(null);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
         setRefreshing(false);
+        if (error instanceof ApiError && error.status === 403) {
+          // Retrying an always-denied list cannot succeed, and a warm snapshot
+          // from an earlier manager session must not paint over the refusal.
+          setRead({ scope: scopeKey, url: readUrl, rows: null, repos: null, kind: "forbidden" });
+          return;
+        }
         if (warm !== null) {
           setRead({ scope: scopeKey, url: readUrl, rows: warm.rows, repos: warm.repos, kind: "ok" });
           setNotice(t(locale, "common.loadFailed"));
@@ -204,6 +214,23 @@ export function AppPullRequestsTab({
         prKey={search.pr}
         prRef={ref}
         onBack={closePr}
+      />
+    );
+  }
+  if (current.kind === "forbidden") {
+    const reviewConfigHref = `${apiBase()}/repos/${scope.kind === "target" ? encodeURIComponent(scope.targetId) : "all"}?tab=settings`;
+    return (
+      <EmptyState
+        icon={<LockKeyhole aria-hidden="true" />}
+        title={t(locale, "pullRequests.forbiddenTitle")}
+        description={t(locale, "pullRequests.forbiddenDescription")}
+        action={
+          <Button asChild variant="outline" size="sm">
+            <a href={reviewConfigHref} onClick={(event) => spaClick(reviewConfigHref, event)}>
+              {t(locale, "pullRequests.openReviewConfig")}
+            </a>
+          </Button>
+        }
       />
     );
   }

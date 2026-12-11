@@ -496,6 +496,10 @@ export const en = {
     columnFailures: "Failures",
     emptyTitle: "No pull requests yet",
     emptyDescription: "Every pull request your GitHub App receives shows up here.",
+    forbiddenTitle: "Pull request list requires manager access",
+    forbiddenDescription:
+      "Your role can view review configuration here, but the pull request list requires the workspace Owner or Admin role.",
+    openReviewConfig: "Open Review configuration",
     state: {
       open: "open",
       closed: "closed",
@@ -1177,6 +1181,7 @@ export const en = {
     reviewDepthDeep: "Deep",
     reviewDepthDeepHint: "most thorough, slower",
     reviewDepthInherit: "Follow operator default (currently {level})",
+    reviewDepthInheritUnknown: "Follow operator default (current level unknown)",
     confirmPauseTitle: "Pause reviews for {slug}?",
     confirmPauseBody: "Webhooks stay connected — deliveries are answered and ignored until you resume.",
     confirmResumeTitle: "Resume reviews for {slug}?",

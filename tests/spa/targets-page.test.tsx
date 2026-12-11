@@ -2467,9 +2467,10 @@ describe("target settings tab (static SSR)", () => {
 
 async function mountDetail(
   respond: (wire: Wire) => Response | Promise<Response>,
-  options: { path?: string; targetId?: string } = {},
+  options: { path?: string; targetId?: string; boot?: SpaBoot } = {},
 ) {
   const targetId = options.targetId ?? "t-1";
+  const boot = options.boot ?? BOOT;
   const { win, cleanup } = installDom(
     `http://localhost${options.path ?? `/dashboard/acme/repos/${targetId}`}`,
   );
@@ -2490,13 +2491,13 @@ async function mountDetail(
   const settle = async () => {
     for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
   };
-  await act(async () => root.render(createElement(TargetDetailPage, { boot: BOOT, targetId })));
+  await act(async () => root.render(createElement(TargetDetailPage, { boot, targetId })));
   await settle();
   return {
     win,
     sent,
     rerender: async (next: string) => {
-      await act(async () => root.render(createElement(TargetDetailPage, { boot: BOOT, targetId: next })));
+      await act(async () => root.render(createElement(TargetDetailPage, { boot, targetId: next })));
       await settle();
     },
     tabs: () => [...win.document.querySelectorAll('[role="tab"]')].map((node) => node.textContent),
@@ -2591,6 +2592,47 @@ describe("repository detail page (mounted)", () => {
       expect(view.activeTab()).toBe(t("en", "targets.settings.heading"));
       expect(view.text()).toContain("Min score 45");
     } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a member's bare repository URL keeps Pull requests default and turns the list 403 into a link to Review configuration", async () => {
+    const memberBoot: SpaBoot = {
+      ...BOOT,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
+    };
+    const view = await mountDetail(
+      (wire) => {
+        if (wire.url.endsWith("/api/targets/t-1")) return wireJson(targetPayload(1));
+        if (wire.url.includes("/pull-requests")) return wireJson({ error: "forbidden" }, 403);
+        return wireJson({}, 500);
+      },
+      { boot: memberBoot },
+    );
+    const scope = globalThis as unknown as Record<string, unknown>;
+    const prevPopState = scope.PopStateEvent;
+    scope.PopStateEvent = view.win.PopStateEvent;
+    try {
+      expect(view.activeTab()).toBe(t("en", "targets.tabPullRequests"));
+      expect(view.win.location.search).toBe("");
+      expect(view.text()).toContain(t("en", "pullRequests.forbiddenTitle"));
+      expect(view.text()).toContain(t("en", "pullRequests.forbiddenDescription"));
+      expect(view.text()).not.toContain(t("en", "common.loadFailed"));
+      expect(view.text()).not.toContain(t("en", "common.retry"));
+
+      const link = [...view.win.document.querySelectorAll('[data-slot="empty-state"] a')].find(
+        (node) => node.textContent === t("en", "pullRequests.openReviewConfig"),
+      ) as unknown as Element | undefined;
+      expect(link?.getAttribute("href")).toBe("/dashboard/acme/repos/t-1?tab=settings");
+      await press(view.win, link);
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      expect(view.win.location.search).toBe("?tab=settings");
+      expect(view.activeTab()).toBe(t("en", "targets.settings.heading"));
+      expect(view.text()).toContain(t("en", "targets.settings.readOnlyNotice"));
+    } finally {
+      if (prevPopState === undefined) delete scope.PopStateEvent;
+      else scope.PopStateEvent = prevPopState;
       await view.unmount();
     }
   });
@@ -2782,6 +2824,70 @@ describe("repository review configuration rows (mounted)", () => {
     }
   });
 
+  test("an overridden NULL depth never labels the workspace Deep as the operator default, and keeps the NULL save distinct from restore", async () => {
+    const base = {
+      ...targetPayload(1, { overrideFlags: { review_level: true } }),
+      defaults: { ...targetPayload(1).defaults, review_level: "deep" as const },
+    };
+    let currentLevel: "deep" | null = null;
+    const view = await mountDetail(
+      (wire) => {
+        if (wire.method === "POST") {
+          const body = JSON.parse(wire.body ?? "null");
+          if (body.restore) {
+            currentLevel = "deep";
+            return wireJson({
+              ...base,
+              effective: { ...base.effective, review_level: "deep" },
+              overrides: { ...base.overrides, review_level: false },
+            });
+          }
+          return wireJson(base);
+        }
+        return wire.url.endsWith("/api/targets/t-1")
+          ? wireJson({
+              ...base,
+              effective: { ...base.effective, review_level: currentLevel },
+              overrides: { ...base.overrides, review_level: currentLevel === null },
+            })
+          : wireJson({}, 500);
+      },
+      { path: "/dashboard/acme/repos/t-1?tab=settings" },
+    );
+    try {
+      const row = () => rowBy(view.win, "depth");
+      expect(row()?.getAttribute("data-state")).toBe("overridden");
+      expect(row()?.textContent).toContain(t("en", "settings.reviewDepthInheritUnknown"));
+      expect(row()?.textContent).not.toContain("currently Deep");
+
+      await press(view.win, editButton(view.win, "depth"));
+      const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"][data-setting="depth"]');
+      const trigger = editor()?.querySelector('[role="combobox"]') as unknown as Element | null;
+      expect(trigger?.textContent).toContain(t("en", "settings.reviewDepthInheritUnknown"));
+      await press(view.win, trigger);
+      const options = [...view.win.document.querySelectorAll('[role="option"]')];
+      expect(options.map((node) => node.textContent)).toContain(t("en", "settings.reviewDepthInheritUnknown"));
+      expect(options.map((node) => node.textContent)).toContain("Deep — most thorough, slower");
+      await press(
+        view.win,
+        options.find((node) => node.textContent === t("en", "settings.reviewDepthInheritUnknown")) as unknown as Element | undefined,
+      );
+
+      await press(view.win, editorButton(view.win, t("en", "common.save")));
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(JSON.parse(posts(view)[0]?.body ?? "null")).toEqual({ review_level: null });
+      expect(row()?.textContent).toContain(t("en", "settings.reviewDepthInheritUnknown"));
+
+      await press(view.win, restoreButton(view.win, "depth"));
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(JSON.parse(posts(view)[1]?.body ?? "null")).toEqual({ restore: ["review_level"] });
+      expect(row()?.getAttribute("data-state")).toBe("inherited");
+      expect(row()?.textContent).toContain("Deep — most thorough, slower");
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("depth inline editor saves the picked review_level through the house Select", async () => {
     const view = await mountDetail(
       (wire) => (wire.url.endsWith("/api/targets/t-1") ? wireJson(targetPayload(1)) : wireJson({}, 500)),
@@ -2896,6 +3002,41 @@ describe("all-repositories detail (mounted)", () => {
       expect((score as unknown as { value: string } | null)?.value).toBe("60");
       expect((score as unknown as { disabled: boolean } | null)?.disabled).toBe(false);
     } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a member's bare All repositories route turns the list 403 into a link to shared Review configuration", async () => {
+    const memberBoot: SpaBoot = {
+      ...BOOT,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
+    };
+    const view = await mountDetail(
+      (wire) => {
+        if (wire.url.endsWith("/api/targets/all")) return wireJson(workspaceDefaults());
+        if (wire.url.endsWith("/api/pull-requests")) return wireJson({ error: "forbidden" }, 403);
+        return wireJson({}, 500);
+      },
+      { path: "/dashboard/acme/repos/all", targetId: "all", boot: memberBoot },
+    );
+    const scope = globalThis as unknown as Record<string, unknown>;
+    const prevPopState = scope.PopStateEvent;
+    scope.PopStateEvent = view.win.PopStateEvent;
+    try {
+      expect(view.activeTab()).toBe(t("en", "targets.tabPullRequests"));
+      expect(view.text()).toContain(t("en", "pullRequests.forbiddenTitle"));
+      expect(view.text()).not.toContain(t("en", "common.retry"));
+      const link = [...view.win.document.querySelectorAll('[data-slot="empty-state"] a')].find(
+        (node) => node.textContent === t("en", "pullRequests.openReviewConfig"),
+      ) as unknown as Element | undefined;
+      expect(link?.getAttribute("href")).toBe("/dashboard/acme/repos/all?tab=settings");
+      await press(view.win, link);
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(view.activeTab()).toBe(t("en", "targets.settings.heading"));
+      expect(view.win.document.querySelector('input[type="number"]')?.getAttribute("disabled")).not.toBeNull();
+    } finally {
+      if (prevPopState === undefined) delete scope.PopStateEvent;
+      else scope.PopStateEvent = prevPopState;
       await view.unmount();
     }
   });
