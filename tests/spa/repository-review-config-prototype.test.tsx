@@ -4,7 +4,7 @@ import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Element as DomElement, Window as DomWindow } from "happy-dom";
-import { t, type DictionaryKey, type Locale } from "../../src/i18n";
+import { isDictionaryKey, t, type DictionaryKey, type Locale } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { TargetDetailPage } from "../../src/spa/pages/TargetsPage";
 import { parseTargetDetailTab, targetDetailTabQuery } from "../../src/spa/pages/data";
@@ -324,7 +324,7 @@ const hasSingleValueReviewUx = (() => {
 
 async function mountDetailScenario(
   scenario: FixtureScenario,
-  options: { locale?: Locale; path?: string; onPost?: (body: Record<string, unknown>) => Response | undefined } = {},
+  options: { locale?: Locale; path?: string } = {},
 ) {
   const locale = options.locale ?? "en";
   const state = createServerState(scenario);
@@ -349,8 +349,6 @@ async function mountDetailScenario(
       typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
     sent.push({ url, method, body });
     if (method === "POST" && body) {
-      const custom = options.onPost?.(body);
-      if (custom) return custom;
       const result = applyServerWrite(state, body);
       return wireJson(result.body, result.status);
     }
@@ -395,6 +393,12 @@ async function mountDetailScenario(
     openEditor: async (key: SettingKey) => {
       await click(win, rowButton(key, t(locale, "common.edit" as DictionaryKey)));
     },
+    request: (body: Record<string, unknown>) =>
+      globalThis.fetch("/dashboard/acme/api/targets/t-1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
     unmount: async () => {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
@@ -668,7 +672,8 @@ describe("single-value review configuration UX (shared contract)", () => {
             expect(restore === null || restore.hasAttribute("disabled"), `no restore ${key}`).toBe(true);
           }
         }
-        expect(view.text()).not.toContain(t("zh_CN", "targets.settings.follow"));
+        expect(isDictionaryKey("targets.settings.follow")).toBe(false);
+        expect(view.text()).not.toContain("继承工作区默认");
       } finally {
         await view.unmount();
       }
@@ -851,20 +856,15 @@ describe("single-value review configuration UX (shared contract)", () => {
 
   uxTest("unreadable gate stays fail-closed on forged write while other settings remain editable", async () => {
     const spec = FIXTURE.interactions.find((entry) => entry.id === "unreadable-gate-fails-closed");
-    const view = await mountDetailScenario(scenarioById("unreadable"), {
-      onPost: (body) =>
-        body.check_min_score !== undefined || body.check_pass_verdicts !== undefined
-          ? wireJson({ error: spec?.expectedError }, spec?.expectedStatus ?? 400)
-          : undefined,
-    });
+    const view = await mountDetailScenario(scenarioById("unreadable"));
     try {
       expect(view.row("gate")?.getAttribute("data-state")).toBe("unreadable");
-      const response = await view.win.fetch("/dashboard/acme/api/targets/t-1", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(spec?.forgedBody),
-      });
-      expect(response.status).toBe(400);
+      const forged = spec?.forgedBody ?? {};
+      const response = await view.request(forged);
+      expect(response.status).toBe(spec?.expectedStatus ?? 400);
+      expect(await response.json()).toEqual({ error: spec?.expectedError });
+      expect(view.posts()).toHaveLength(1);
+      expect(view.posts()[0]?.body).toEqual(forged);
       expect(view.row("gate")?.getAttribute("data-state")).toBe("unreadable");
       expect(view.row("trigger")?.getAttribute("data-state")).toBe("overridden");
       await view.openEditor("depth");
