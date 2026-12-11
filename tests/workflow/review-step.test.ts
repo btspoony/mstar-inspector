@@ -1285,6 +1285,27 @@ function deathStep(
     });
   });
 
+  test("an old summary without recheck identity falls back and still asks for the recheck output", async () => {
+    const { h, db, cached, ref } = await interruptedAtReview();
+    // The shape 54b8d209 could write: presence without the identity fields.
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET payload_json = json_remove(payload_json,
+                  '$.knownInputAdmission.runnerSummary.recheckHeadSha',
+                  '$.knownInputAdmission.runnerSummary.recheckRowIds')
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+
+    const { ran, error } = await replayWith(h, db, ref, cached);
+
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    const runner = h.sandbox.markedCalls.find((command) => command.includes(RUNNER_PATH)) ?? "";
+    expect(runner).toContain("--recheck-out");
+  });
+
   test("a transient read of the admitted artifact is retried: one charge, one paid launch", async () => {
     const { h, db, cached, ref } = await interruptedAtReview();
     const paidBefore = paidCommandCount(h);

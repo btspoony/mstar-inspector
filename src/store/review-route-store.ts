@@ -764,6 +764,18 @@ function toKnownRunnerSummary(raw: unknown): KnownRunnerSummary | undefined {
   ) {
     return undefined;
   }
+  // A summary written before the recheck identity existed cannot drive the
+  // runner's side documents: treat it as absent so the caller full-loads.
+  if (value.recheckPresent) {
+    if (
+      typeof value.recheckHeadSha !== "string" ||
+      value.recheckHeadSha === "" ||
+      !Array.isArray(value.recheckRowIds) ||
+      value.recheckRowIds.some((row) => typeof row !== "string")
+    ) {
+      return undefined;
+    }
+  }
   if (value.seats !== undefined && !isInteger(value.seats)) return undefined;
   if (value.recheckAssignmentMaxBytes !== undefined && !isInteger(value.recheckAssignmentMaxBytes)) return undefined;
   const manifestBound = isInteger(value.manifestBytes) && typeof value.manifestDigest === "string";
