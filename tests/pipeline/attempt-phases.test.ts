@@ -918,6 +918,39 @@ describe("§7.9a condition 1 — a refused dispatch keeps the publication link",
 });
 
 describe("cleanupAttempt", () => {
+  test("a settled attempt's input is released even when no teardown can happen", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    await storeWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db as never, {
+      attemptId: ATTEMPT_ID,
+      deliveryKey: deliveryKeyOf(payload),
+      json: '{"v":1}',
+      dueMs: 1,
+      nowMs: 1,
+    });
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 1 WHERE attempt_id = ?").run(ATTEMPT_ID);
+    expect(storedInputOrNull(db)).not.toBeNull();
+    // A launched row with no persisted result: the teardown concludes nothing.
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
+
+    // The input is gone even though the teardown released nothing: its deletion
+    // rides the settlement, never the teardown, so a faulted teardown cannot
+    // retain private bytes.
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown", released: false });
+    expect(storedInputOrNull(db)).toBeNull();
+  });
+
   test("a launched row with no persisted result destroys nothing and releases nothing", async () => {
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());
