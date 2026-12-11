@@ -1301,10 +1301,12 @@ async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): P
   try {
     // A claim whose publication never finalized ages out with the same window;
     // only then can its object be swept.
-    await releaseStaleInputClaims(env.DB, {
+    const pass = await releaseStaleInputClaims(env.DB, {
       createdBeforeMs: nowMs - retentionMs,
-      limit: REVIEW_INPUT_REAP_LIMIT,
+      limit: ROUTE_RECOVERY_LIMIT,
+      after: await readInputSweepCursor(env.DB, "claim-retirement"),
     });
+    await writeInputSweepCursor(env.DB, "claim-retirement", pass.next);
   } catch {
     // A fault leaves the claims (and their objects) fenced for the next pass.
   }

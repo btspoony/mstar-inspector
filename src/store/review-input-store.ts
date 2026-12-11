@@ -25,7 +25,7 @@ const DELETE_CAP = 100;
 /** D1 caps a statement at 100 bound parameters; the re-check stays under it. */
 const MAX_BINDS = 90;
 /** The two persisted continuation cursors this store keeps. */
-export type ReviewInputSweepLane = "orphan" | "release";
+export type ReviewInputSweepLane = "orphan" | "release" | "claim-retirement";
 
 /** A fresh, never-before-used key for one attempt's input bytes. */
 export function reviewInputKey(attemptId: string, objectId = crypto.randomUUID()): string {
@@ -561,46 +561,84 @@ async function claimedKeys(db: D1Like, keys: readonly string[]): Promise<Set<str
  * Retire claims whose publication never finalized, once they are past the same
  * retention window the sweep uses.
  *
- * A claim a row still points at is NEVER retired, and that exclusion lives in the
- * SELECTOR: the scan walks `created_ms` in order through the claims index and
- * skips referenced claims there, so a long run of published keys cannot fill the
- * page and starve the abandoned claims behind them. The delete re-proves the same
- * exclusion, so a pointer that appears mid-pass keeps its claim.
+ * Work is a bounded AGE PAGE, not a filtered scan: the page reads at most `limit`
+ * claims in `(created_ms, object_key)` order through the claims index — no
+ * reference test in the selector, so a long run of published keys cannot make a
+ * pass examine them all. Only that page is checked against the pointers, and the
+ * pass resumes after the LAST EXAMINED candidate whether or not any of them could
+ * be retired. A full page therefore always advances; a short one means the range
+ * is exhausted and the next pass starts over.
+ *
+ * The delete re-proves BOTH the exact candidate identity and pointer absence, so a
+ * pointer that appears mid-pass keeps its claim.
  */
 export async function releaseStaleInputClaims(
   db: D1Like,
-  input: { createdBeforeMs: number; limit: number },
-): Promise<number> {
+  input: { createdBeforeMs: number; limit: number; after?: string | null },
+): Promise<{ retired: number; scanned: number; next: string | null }> {
+  const after = parseClaimCursor(input.after ?? null);
   const rows = await db
     .prepare(
-      `SELECT c.object_key FROM review_input_claims c
-        WHERE c.created_ms <= ?
-          AND NOT EXISTS (
-            SELECT 1 FROM review_attempt_handoffs h WHERE h.workflow_input_key = c.object_key
-          )
-        ORDER BY c.created_ms
+      `SELECT object_key, created_ms FROM review_input_claims
+        WHERE created_ms <= ?
+          AND (created_ms > ? OR (created_ms = ? AND object_key > ?))
+        ORDER BY created_ms, object_key
         LIMIT ?`,
     )
-    .bind(input.createdBeforeMs, input.limit)
-    .all<{ object_key: string }>();
-  if (rows.results.length === 0) return 0;
-  const keys = rows.results.map((row) => row.object_key);
+    .bind(
+      input.createdBeforeMs,
+      after?.createdMs ?? -1,
+      after?.createdMs ?? -1,
+      after?.objectKey ?? "",
+      input.limit,
+    )
+    .all<{ object_key: string; created_ms: number }>();
+  const page = rows.results;
+  if (page.length === 0) return { retired: 0, scanned: 0, next: null };
+
+  const referenced = await livePointers(db, page.map((row) => row.object_key));
   let retired = 0;
-  for (let index = 0; index < keys.length; index += MAX_BINDS) {
-    const chunk = keys.slice(index, index + MAX_BINDS);
+  for (const row of page) {
+    if (referenced.has(row.object_key)) continue;
     const deleted = await db
       .prepare(
         `DELETE FROM review_input_claims AS c
-          WHERE c.object_key IN (${chunk.map(() => "?").join(", ")})
+          WHERE c.object_key = ? AND c.created_ms = ?
             AND NOT EXISTS (
               SELECT 1 FROM review_attempt_handoffs h WHERE h.workflow_input_key = c.object_key
             )`,
       )
-      .bind(...chunk)
+      .bind(row.object_key, row.created_ms)
       .run();
     retired += deleted.meta.changes;
   }
-  return retired;
+  const last = page.at(-1)!;
+  return {
+    retired,
+    scanned: page.length,
+    next: page.length < input.limit ? null : encodeClaimCursor({ createdMs: last.created_ms, objectKey: last.object_key }),
+  };
+}
+
+/**
+ * One retirement page's cursor. The `(created_ms, object_key)` pair is the order
+ * the age index returns, so the next pass resumes exactly where this one stopped
+ * even when every candidate on the page was referenced.
+ */
+type ClaimCursor = { createdMs: number; objectKey: string };
+
+function encodeClaimCursor(cursor: ClaimCursor): string {
+  // A key never contains `|`; the separator keeps one text cursor per lane.
+  return `${cursor.createdMs}|${cursor.objectKey}`;
+}
+
+function parseClaimCursor(raw: string | null): ClaimCursor | null {
+  if (raw === null || raw === "") return null;
+  const separator = raw.indexOf("|");
+  if (separator <= 0) return null;
+  const createdMs = Number(raw.slice(0, separator));
+  if (!Number.isSafeInteger(createdMs)) return null;
+  return { createdMs, objectKey: raw.slice(separator + 1) };
 }
 
 /** Whether any row points at these keys, asked in bounded chunks. */

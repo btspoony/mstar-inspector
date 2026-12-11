@@ -665,7 +665,7 @@ describe("promotion loses to settlement", () => {
     const orphan = bucket.keys()[0]!;
     bucket.objects.get(orphan)!.uploaded = new Date(0);
     // The lost promotion's claim is what keeps that object alive until it ages.
-    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).toBe(1);
+    expect((await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).retired).toBe(1);
     expect(
       (await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: Date.now(), limit: 100 })).deleted,
     ).toBe(1);
@@ -751,7 +751,7 @@ describe("no publication into a key the sweep could have selected", () => {
     expect(pointer).not.toBe(written[0]!);
     // The abandoned key's claim is what keeps it alive until it ages; once
     // retired, only that key is sweepable — the published one is fresh.
-    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).toBe(1);
+    expect((await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).retired).toBe(1);
     const pass = await reapReviewInputOrphans(bucket.bucket, db, {
       uploadedBeforeMs: Date.now() - 1_000,
       limit: 100,
@@ -805,10 +805,10 @@ describe("publication claims fence keys before their objects exist", () => {
 
     // Inside the window: fenced, never selected, never retired.
     expect((await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: Date.now(), limit: 100 })).deleted).toBe(0);
-    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now() - RETENTION, limit: 100 })).toBe(0);
+    expect((await releaseStaleInputClaims(db, { createdBeforeMs: Date.now() - RETENTION, limit: 100 })).retired).toBe(0);
 
     // Past the window the claim retires, and only then is the object the sweep's.
-    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).toBe(1);
+    expect((await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).retired).toBe(1);
     expect((await reapReviewInputOrphans(bucket.bucket, db, { uploadedBeforeMs: Date.now(), limit: 100 })).deleted).toBe(1);
     expect(bucket.keys()).toEqual([]);
   });
@@ -823,14 +823,14 @@ describe("publication claims fence keys before their objects exist", () => {
       .prepare("INSERT INTO review_input_claims (object_key, attempt_id, created_ms) VALUES (?, ?, ?)")
       .run(pointer, ATTEMPT, 1);
 
-    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).toBe(0);
+    expect((await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 100 })).retired).toBe(0);
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims").get()).toEqual({ n: 1 });
     expect(bucket.objects.has(pointer)).toBe(true);
   });
 });
 
-describe("claim retirement is not starved by published keys", () => {
-  test("an abandoned claim behind 1000 referenced old claims still retires", async () => {
+describe("claim retirement is a bounded progressing page", () => {
+  test("a 1000-key referenced prefix is walked page by page, then the abandoned claim retires and the cursor wraps", async () => {
     const db = createMigratedTestD1();
     const abandoned = `review-input/${ATTEMPT}/99999999-9999-4999-8999-999999999999`;
     const claim = db.raw.prepare(
@@ -845,21 +845,42 @@ describe("claim retirement is not starved by published keys", () => {
       for (let index = 0; index < 1_000; index += 1) {
         const id = `attempt-${String(index).padStart(4, "0")}`;
         const key = `review-input/${id}/00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
-        // Older than the abandoned claim, so a naive page of the oldest 25 would
-        // never reach it.
         claim.run(key, id, 1);
         published.run(`delivery:${id}`, id, key);
       }
       claim.run(abandoned, "attempt-abandoned", 2);
     })();
 
-    expect(await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 25 })).toBe(1);
+    let cursor: string | null = null;
+    let retired = 0;
+    let passes = 0;
+    do {
+      const pass = await releaseStaleInputClaims(db, {
+        createdBeforeMs: Date.now(),
+        limit: 25,
+        after: cursor,
+      });
+      // Every pass is bounded: no page ever exceeds its limit.
+      expect(pass.scanned).toBeLessThanOrEqual(25);
+      retired += pass.retired;
+      passes += 1;
+      cursor = pass.next;
+    } while (cursor !== null && passes < 100);
 
-    // The abandoned claim is gone; every published key keeps its claim.
+    // 1001 candidates at 25 a page: the walk needs 41 passes, and the abandoned
+    // claim behind the whole referenced prefix is finally reached.
+    expect(passes).toBe(41);
+    expect(retired).toBe(1);
     expect(
       db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims WHERE object_key = ?").get(abandoned),
     ).toEqual({ n: 0 });
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims").get()).toEqual({ n: 1_000 });
+
+    // Wraparound: an exhausted range restarts, and the referenced claims stay.
+    const wrapped = await releaseStaleInputClaims(db, { createdBeforeMs: Date.now(), limit: 25 });
+    expect(wrapped.retired).toBe(0);
+    expect(wrapped.scanned).toBe(25);
+    expect(wrapped.next).not.toBeNull();
   });
 });
 
