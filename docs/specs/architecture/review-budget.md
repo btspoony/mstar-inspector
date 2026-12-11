@@ -713,8 +713,15 @@ is decided on CHARGE EVIDENCE, not on the binding: a replay whose configuration 
 as uncharged. And the charge itself carries the decision guard in its usage INSERT — the attempt
 unsettled, no no-charge refusal, and (when bound) exactly this provider configuration — so the
 binding, the settlement, the refusal and the charge are ONE write-time authority in both orderings
-(refusal then charge, charge then refusal). A lost guard writes no usage row and the caller re-reads
-the durable facts; nothing executes on a decision that moved. The refusal's recorded head is the
+(refusal then charge, charge then refusal). A lost guard writes no usage row and rolls the WHOLE charge batch
+back — the RP-only month-profile pin, the Credit hold finalization and the ledger debit are all
+dependent on the OWN usage row landing, so a lost decision leaves no pin, no consumed hold and no
+debit. The caller then re-reads the durable facts and proceeds only when the durable usage row is its
+own and the durable binding is still the configuration it billed; nothing executes on a decision that
+moved. The fresh prepare charges with ITS measured configuration digest (never a fresh competitor
+read), and a bare pipeline call that owns no handoff row keeps the exempt path. Because the RP-only
+metering catch absorbs a lost-decision charge fault and still returns `prepared`, the review-step
+guard — not the prepare — is what prevents an uncharged execution. The refusal's recorded head is the
 RESOLVED admitted head, never a nullable event head. The artifact-only window likewise refuses an
 artifact above the CURRENT workspace bound with the existing atomic `review.input.oversized` record
 (that bound as the limit), never a retryable fault. The document itself

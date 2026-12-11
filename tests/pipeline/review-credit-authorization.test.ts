@@ -642,6 +642,156 @@ describe("prepareAttempt — own-bot levels pin their Credits before the sandbox
   }
 });
 
+describe("chargeUsage — the charge carries the attempt's decision authority", () => {
+  /** A funded paid period (same catalog as the admission suite). */
+  function seedFunded(db: TestD1): void {
+    seedUnfundedPaidWorkspace(db);
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots
+           (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence,
+            catalog_version_id, source_ref, created_at)
+         VALUES ('lot-funded', ?, 'comp', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(WORKSPACE, at);
+  }
+
+  /** Apply a competing durable write immediately before a usage INSERT runs. */
+  function beforeUsageInsert(db: TestD1, apply: () => void) {
+    return (deps: ProcessDeps): void => {
+      let fired = false;
+      const real = deps.env.DB as unknown as {
+        prepare: (sql: string) => unknown;
+        batch: (statements: unknown[]) => unknown;
+      };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            const statement = real.prepare(sql) as {
+              bind: (...values: unknown[]) => { run: () => Promise<unknown>; first: () => Promise<unknown>; all: () => Promise<unknown> };
+            };
+            if (sql.includes("INSERT INTO usage_events")) {
+              return {
+                bind: (...values: unknown[]) => {
+                  const bound = statement.bind(...values);
+                  return {
+                    run: async () => {
+                      if (!fired) {
+                        fired = true;
+                        apply();
+                      }
+                      return bound.run();
+                    },
+                    first: () => bound.first(),
+                    all: () => bound.all(),
+                  };
+                },
+              };
+            }
+            return statement;
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      } as never;
+    };
+  }
+
+  test("a settled decision aborts the Credit debit and leaves another token's seq alone", async () => {
+    const db = await newDatabase();
+    seedFunded(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    // Another execution already owns the first (review_id, seq) slot.
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES (?, 1, 'usage-attempt:other', ?, ?)`,
+      )
+      .run(
+        `idem:${payload.installation_id}:${payload.owner}/${payload.repo}:${payload.pr_number}:${payload.head_sha}`,
+        WORKSPACE,
+        new Date().toISOString(),
+      );
+    beforeUsageInsert(db, () => {
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+    })(deps);
+
+    await prepareAttempt(deps, ref).catch(() => undefined);
+
+    // The guard aborted the batch: no own usage row, no debit, no consumed hold.
+    expect(usageRows(db).filter((row) => row.execution_token === `usage-attempt:${ATTEMPT_ID}`)).toHaveLength(0);
+    const entries = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ?")
+      .get(`usage-attempt:${ATTEMPT_ID}`) as { n: number };
+    expect(entries.n).toBe(0);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)?.status).not.toBe("consumed");
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    db.raw.close();
+  });
+
+  test("a lost RP-only decision leaves the month's quota binding unpinned", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "self-hosted" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    beforeUsageInsert(db, () => {
+      db.raw
+        .prepare(
+          `UPDATE review_attempt_handoffs
+              SET payload_json = json_set(payload_json, '$.knownInputRefusal', json(?))
+            WHERE attempt_id = ?`,
+        )
+        .run(
+          JSON.stringify({
+            code: "review.input.oversized",
+            headSha: SHA,
+            bytes: 2_000_000,
+            limit: 1_302_528,
+            sections: ["provider_config"],
+          }),
+          ATTEMPT_ID,
+        );
+    })(deps);
+
+    const step = await prepareAttempt(deps, ref);
+
+    // The RP-only path keeps reviewing after a metering fault, but a lost
+    // decision writes neither the usage row nor the month's profile pin.
+    expect(step.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(0);
+    const binding = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM workspace_quota_binding WHERE workspace_id = ?")
+      .get(WORKSPACE) as { n: number };
+    expect(binding.n).toBe(0);
+    db.raw.close();
+  });
+});
+
 describe("prepareAttempt — the input admission happens before any charge", () => {
   /** A funded paid period: the same pro catalog, with Credits to reserve. */
   function seedFundedPaidWorkspace(db: TestD1): void {
