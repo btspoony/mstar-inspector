@@ -8280,7 +8280,7 @@ async function readStoredAdmission(
  * binding) is accepted only when the document still fits. Both failure kinds are
  * POST-charge conditions, so neither may claim that nothing was charged.
  */
-function configBindingState(
+export function configBindingState(
   admission: KnownInputAdmission,
   providerConfig: ProviderConfigMeasure,
 ): "ok" | "changed" | "overflow" {

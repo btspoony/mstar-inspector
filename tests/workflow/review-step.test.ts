@@ -49,7 +49,11 @@ import {
   isValidCustomProviderBaseUrl,
 } from "../../src/dashboard/app-config-store";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
-import { STEP_RESULT_MAX_BYTES, WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
+import {
+  STEP_RESULT_MAX_BYTES,
+  WORKFLOW_INPUT_MAX_BYTES,
+  documentFitsTransport,
+} from "../../src/review-budget";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // module (and its pipeline graph) is evaluated.
@@ -57,6 +61,7 @@ const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
 const {
   settlementFenceOf,
   measureProviderConfig,
+  configBindingState,
   resolveUnchargedDecision,
   WorkflowInputConfigChangedError,
 } = await import("../../src/pipeline/review-attempt-execution");
@@ -1745,19 +1750,25 @@ describe("the artifact-reference handoff", () => {
 
     await replayWith(h, db, ref, cached, (deps) => {
       afterLaunchClaim(deps as never, async () => {
-        // The competitor's ACTUAL overflow: a real provider measurement beside
-        // the admitted artifact, then the production resolver.
+        // The competitor's ACTUAL overflow: read the CURRENT admission, measure
+        // the real configuration, and let PRODUCTION classify the binding before
+        // the resolver sees it.
+        const current = (await readInputAdmission(db as never, ATTEMPT_ID)) ?? admission!;
         const providerConfig = await measureProviderConfig(
           { primary: "p".repeat(600_000) },
           undefined,
         );
+        // Explicit premise: the artifact does not fit beside this configuration.
+        expect(documentFitsTransport(current.bytes, providerConfig.bytes)).toBe(false);
+        const binding = configBindingState(current, providerConfig);
+        expect(binding).toBe("overflow");
         try {
           await resolveUnchargedDecision(
             deps as never,
             ref,
-            admission!,
+            current,
             providerConfig,
-            "overflow",
+            binding,
             "default",
             SHA,
             "default",
