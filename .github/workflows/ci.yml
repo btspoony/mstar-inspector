@@ -9,11 +9,13 @@ on:
       - main
 
 # A superseded pull request run answers a commit nobody will merge, so only
-# those are cancelled. A push to `main` always finishes: the landing commit
-# must report its own result. The group is per workflow and ref, so two
-# different pull requests never cancel each other.
+# those are cancelled, and the group is per ref, so two different pull requests
+# never cancel each other. A push to `main` always finishes: the landing commit
+# must report its own result. `cancel-in-progress: false` alone does not give a
+# push that, because a group holds one running and one pending run and a newer
+# pending run replaces the older one — so each non-PR run gets its own group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

@@ -575,6 +575,15 @@ describe("ci.yml test sharding", () => {
   });
 });
 
+// GitHub keeps one running and one pending run per concurrency group, and a
+// newer pending run replaces the older one, so only evaluating the group
+// expression shows whether two runs share a slot.
+function renderExpression(template: string, context: Record<string, string>): string {
+  return template.replace(/\$\{\{(.+?)\}\}/g, (_, expression: string) =>
+    String(new Function("github", `return (${expression});`)(context)),
+  );
+}
+
 describe("ci.yml check context", () => {
   const aggregate = CI_JOBS.test!;
 
@@ -589,22 +598,65 @@ describe("ci.yml check context", () => {
   test("the aggregate fails whenever an upstream job did not succeed", () => {
     const step = aggregate!.steps.find((s) => s.name === "Assert the gate and every shard succeeded")!;
     expect(step, "ci.yml: the aggregate has no result assertion").toBeDefined();
-    const passed = runStep(step, { CHECKS_RESULT: "success", SHARDS_RESULT: "success" });
-    expect(passed.code, `ci.yml: a green run must pass\n${passed.out}`).toBe(0);
-    for (const result of ["failure", "cancelled", "skipped"]) {
-      const failed = runStep(step, { CHECKS_RESULT: "success", SHARDS_RESULT: result });
-      expect(failed.code, `ci.yml: "${result}" must fail the test check\n${failed.out}`).not.toBe(0);
-      expect(failed.out).toContain(result);
+    // Drive the step from its own bindings: injecting the values directly would
+    // pass even if SHARDS_RESULT were wired to the gate's result.
+    const bindings = Object.entries(step.env ?? {}).map(([key, expression]) => {
+      const match = /^\$\{\{\s*needs\.([\w-]+)\.result\s*\}\}$/.exec(expression);
+      expect(match, `ci.yml: ${key} does not read a needs.<job>.result: ${expression}`).not.toBeNull();
+      return [key, match![1]!] as const;
+    });
+    expect(bindings.map(([, job]) => job).sort(), "ci.yml: the aggregate must read every upstream result").toEqual(
+      [CI_GATE_JOB, CI_SHARD_JOB].sort(),
+    );
+
+    const green = { [CI_GATE_JOB]: "success", [CI_SHARD_JOB]: "success" };
+    const cases = [
+      { [CI_GATE_JOB]: "failure", [CI_SHARD_JOB]: "success" },
+      ...["failure", "cancelled", "skipped"].map((result) => ({ [CI_GATE_JOB]: "success", [CI_SHARD_JOB]: result })),
+    ];
+    for (const results of [green, ...cases]) {
+      const downstream = runStep(
+        step,
+        Object.fromEntries(bindings.map(([key, job]) => [key, results[job]!])),
+      );
+      const failed = Object.values(results).find((result) => result !== "success");
+      expect(
+        downstream.code === 0,
+        `ci.yml: ${JSON.stringify(results)} must ${failed ? "fail" : "pass"} the test check\n${downstream.out}`,
+      ).toBe(failed === undefined);
+      if (failed) expect(downstream.out).toContain(failed);
     }
   });
 
   test("concurrency cancels only superseded pull request runs", () => {
-    const concurrency = CI.concurrency as { group?: string; "cancel-in-progress"?: string } | undefined;
-    expect(concurrency?.group, "ci.yml: the group must be per workflow and ref").toContain("${{ github.workflow }}");
-    expect(concurrency?.group).toContain("${{ github.ref }}");
-    expect(concurrency?.["cancel-in-progress"], "ci.yml: pushes must never be cancelled").toContain(
-      "github.event_name == 'pull_request'",
+    const concurrency = CI.concurrency as { group: string; "cancel-in-progress": string };
+    const main = "refs/heads/main";
+    const groupOf = (event: string, ref: string, runId: string) =>
+      renderExpression(concurrency.group, { workflow: "CI", event_name: event, ref, run_id: runId });
+
+    expect(groupOf("pull_request", "refs/pull/7/merge", "1"), "ci.yml: one PR's runs must share a group").toBe(
+      groupOf("pull_request", "refs/pull/7/merge", "2"),
     );
+    expect(
+      groupOf("pull_request", "refs/pull/7/merge", "1"),
+      "ci.yml: two pull requests must not cancel each other",
+    ).not.toBe(groupOf("pull_request", "refs/pull/8/merge", "3"));
+    expect(
+      groupOf("push", main, "4"),
+      "ci.yml: a later push must not replace a pending push run",
+    ).not.toBe(groupOf("push", main, "5"));
+    for (const [event, expected] of [
+      ["pull_request", "true"],
+      ["push", "false"],
+    ] as const) {
+      const cancels = renderExpression(concurrency["cancel-in-progress"], {
+        workflow: "CI",
+        event_name: event,
+        ref: main,
+        run_id: "1",
+      });
+      expect(cancels, `ci.yml: a ${event} run must report cancellation ${expected}`).toBe(expected);
+    }
   });
 });
 
