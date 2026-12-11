@@ -864,10 +864,13 @@ authority, so no window pays twice.
 
 **Rollback.** The migration is additive: `workflow_input_json` is retained, still readable, and the
 reconciler's backfill is the cutover; no release may drop it until a guarded migration refuses while any
-non-null legacy value remains. A Worker rolled back to a pre-R2 version reads only the inline column, so
-an in-flight persisted result already promoted to a pointer stalls instead of publishing, and its
-objects stay private and unswept until a version that owns the sweep runs. Rolling forward restores the
-work: the pointer and the object are both still there.
+non-null legacy value remains. A pre-R2 version is NOT a lossless rollback target once R2-only attempts
+exist: it reads only the inline column, so a promoted attempt (inline value cleared, pointer set) is
+snapshot-less to its adoption selectors. While the attempt's deadline is open the result merely stalls,
+the object staying private and unswept; once the deadline passes the pre-R2 unpublished lane records a
+terminal failure for work it cannot see, and the pointer and object cannot undo that row. Roll back only
+to an R2-aware version or forward-fix; a pre-R2 rollback requires a verified drain in which no
+pointer-backed attempt still owes publication or settlement.
 
 ### Exclusive adoption ownership and terminal rules
 

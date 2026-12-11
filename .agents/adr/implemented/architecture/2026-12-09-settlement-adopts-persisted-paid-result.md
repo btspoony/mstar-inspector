@@ -113,6 +113,9 @@ never rewritten: an object whose bytes are gone is repaired by moving the pointe
 `workflow_input_json` is retained for rows written before the store existed: those bytes stay readable,
 the reconciler's backfill promotes them (object put, then a pointer compare-and-swap that clears the
 inline value), and a later release may drop the column only behind a guard that refuses while any
-non-null value remains. Rolling the Worker back to a pre-R2 version leaves already-promoted rows
-unreadable to it, but loses nothing: the pointer and the object both survive, and a forward deploy
-resumes the work.
+non-null value remains. Rolling back to a pre-R2 version is NOT lossless once an R2-only attempt exists:
+such a row is snapshot-less to the old adoption selectors, so it stalls while its deadline is open and
+the pre-R2 unpublished lane records a terminal failure once that deadline passes. The pointer and the
+object survive, but a forward deploy cannot resume work the old Worker already concluded. An R2-aware
+rollback or forward fix is required; a pre-R2 rollback needs a verified drain in which no pointer-backed
+attempt still owes publication or settlement.

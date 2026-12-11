@@ -61,12 +61,18 @@ fails at runtime rather than at deploy time.
   fences, once they pass
   `platform.reconcile.artifacts.orphan_retention_ms` (`docs/runtime-configuration.md`). A page-level R2
   fault ends that sweep lane's pass with its cursor unchanged, so later pages wait for a pass that
-  succeeds; only the release lane catches a row's own delete fault and keeps moving. A rollback to a
-  version that predates this storage reads only the legacy inline column, so an in-flight result
-  already promoted to an object stalls there instead of publishing; its objects stay private and
-  unswept until a version that owns the sweep runs. Rolling forward resolves it — the pointer and the
-  object are both still there. The inline column is retained for that reason; a later release drops it
-  only through a guarded migration that refuses while any legacy value remains.
+  succeeds; only the release lane catches a row's own delete fault and keeps moving.
+- **A rollback is NOT lossless once R2-only attempts exist.** A version that predates this storage
+  reads only the legacy inline column, so a promoted attempt (inline value cleared, pointer set) is
+  snapshot-less to it. While that attempt's deadline is open it only stalls: its object stays private
+  and unswept until a version that owns the sweep runs. Once the deadline passes, the old recovery
+  pass records a terminal "publication never started" failure and the attempt leaves adoption — a
+  conclusion a later forward deploy does NOT resume, because the intact pointer and object cannot
+  undo the terminal row the old Worker wrote. Roll back only to an R2-aware version, or forward-fix
+  the R2-aware build. If a pre-R2 rollback is unavoidable, drain and verify first: no pointer-backed
+  attempt may still owe publication or settlement. The inline column is retained for the legacy
+  window; a later release drops it only through a guarded migration that refuses while any legacy
+  value remains.
 - Manual equivalent for a hand-run deploy:
   `bunx wrangler r2 bucket create mstar-inspector-review-input` (staging) and
   `bunx wrangler r2 bucket create mstar-inspector-production-review-input`.
@@ -547,6 +553,10 @@ restores by hand.
   not). Before dispatching, review the `production` environment's secrets
   and `env.production.vars` **at that tag**; rotate anything the older values
   would silently restore.
+- **Pre-R2 versions are not a lossless rollback target** once an R2-only attempt exists
+  ([§ R2 review-input bucket](#r2-review-input-bucket-prerequisite)): the old recovery pass can
+  terminalize paid work it cannot see. Use an R2-aware version or a forward fix; a pre-R2 version
+  needs a verified drain first.
 - **D1 migrations are forward-only** — roll back code, never the schema; a
   rollback after migrations applied would be a schema mismatch (§ Rollback).
   The re-dispatch door above is not a data restore: it re-applies migrations
@@ -2518,6 +2528,9 @@ Operationally that means:
   ```
 - Secrets/vars are untouched by rollback — rotate explicitly when the
   rollback is security-motivated.
+- A version predating R2 review-input storage is **not** a lossless rollback target once a pointer-backed
+  attempt exists (§ R2 review-input bucket): use an R2-aware version or a forward fix, or drain and
+  verify first.
 
 ## Network egress (architect verdict AL-4 — FINAL)
 

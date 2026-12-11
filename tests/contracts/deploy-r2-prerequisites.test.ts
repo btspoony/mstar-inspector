@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { stripJsonComments } from "../../scripts/check-image-inputs";
@@ -53,6 +55,53 @@ function publishingSteps(steps: Step[]): Step[] {
   return steps.filter((step) => /wrangler (secret bulk|deploy)\b/.test(commandText(step.text)));
 }
 
+/** The step's `run:` script, dedented: the exact text GitHub executes. */
+function runScript(step: Step): string {
+  const lines = step.text.split("\n");
+  const start = lines.findIndex((line) => /^\s*run:\s*\|$/.test(line));
+  if (start === -1) throw new Error(`${step.name}: no run block`);
+  const header = /^\s*/.exec(lines[start]!)?.[0].length ?? 0;
+  const body: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() !== "" && (/^\s*/.exec(line)?.[0].length ?? 0) <= header) break;
+    body.push(line);
+  }
+  const indent = Math.min(
+    ...body.filter((line) => line.trim() !== "").map((line) => /^\s*/.exec(line)![0].length),
+  );
+  return body.map((line) => line.slice(Math.min(indent, line.length))).join("\n");
+}
+
+/**
+ * The `bunx` the step resolves instead of the real one: no Cloudflare call ever
+ * leaves this machine. `created` and `duplicate` are the two answers the step
+ * must accept; `unrelated` is any other failure it must abort on.
+ */
+const FAKE_BUNX = `#!/usr/bin/env bash
+case "\${FAKE_R2_RESULT:-created}" in
+  created) echo "create $*"; exit 0 ;;
+  duplicate) echo "A bucket with that name already exists." >&2; echo "code: 10004" >&2; exit 1 ;;
+  unrelated) echo "Authentication error [code: 10000]" >&2; exit 1 ;;
+esac
+`;
+
+/** Run the step's own script with the fake CLI first on PATH. */
+function runStep(step: Step, result: "created" | "duplicate" | "unrelated") {
+  const bin = mkdtempSync(join(tmpdir(), "deploy-r2-"));
+  try {
+    const fake = join(bin, "bunx");
+    writeFileSync(fake, FAKE_BUNX);
+    chmodSync(fake, 0o755);
+    return spawnSync("bash", ["-c", runScript(step)], {
+      encoding: "utf8",
+      timeout: 15_000,
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_R2_RESULT: result },
+    });
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
+}
+
 describe("deploy prerequisites — the private review-input bucket", () => {
   const config = JSON.parse(stripJsonComments(readFileSync(CONFIG, "utf8"))) as {
     r2_buckets?: Array<{ binding?: string; bucket_name?: string }>;
@@ -85,15 +134,24 @@ describe("deploy prerequisites — the private review-input bucket", () => {
     }
   });
 
-  test("the create step is re-runnable: an existing same-account bucket is accepted", () => {
-    for (const path of [STAGING, PRODUCTION]) {
+  test("the create step is re-runnable: an existing same-account bucket is accepted, any other failure aborts", () => {
+    for (const [label, path, expected] of [
+      ["staging", STAGING, config.r2_buckets?.[0]?.bucket_name],
+      ["production", PRODUCTION, config.env?.production?.r2_buckets?.[0]?.bucket_name],
+    ] as const) {
+      expect(expected, `${label}: wrangler.jsonc declares no review-input bucket`).toBeString();
       const [step] = bucketSteps(deployJobSteps(path));
-      expect(step, `${path}: no r2 bucket create step`).toBeDefined();
-      // `r2 bucket create` is not documented as idempotent on the pinned CLI, so
-      // the step accepts exactly the already-exists answer and fails otherwise.
-      expect(step!.text).toContain("already exists");
-      expect(step!.text).toContain("code: 10004");
-      expect(step!.text).toContain("exit 1");
+      expect(step, `${label}: no r2 bucket create step`).toBeDefined();
+      // `r2 bucket create` is not documented as idempotent on the pinned CLI, so the step must
+      // ACCEPT the already-exists answer and reject everything else. Stating that in the shell is
+      // not enough: run the step's own script against a fake CLI and judge its exit status.
+      const created = runStep(step!, "created");
+      expect(created.status, `${label}: a first create must pass\n${created.stderr}`).toBe(0);
+      expect(created.stdout, `${label}: the step must create the bucket its Worker binds`).toContain(expected!);
+      const duplicate = runStep(step!, "duplicate");
+      expect(duplicate.status, `${label}: an already-exists answer must pass\n${duplicate.stderr}`).toBe(0);
+      const unrelated = runStep(step!, "unrelated");
+      expect(unrelated.status, `${label}: an unrelated failure must abort the deploy\n${unrelated.stderr}`).toBe(1);
     }
   });
 
