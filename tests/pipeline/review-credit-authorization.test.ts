@@ -14,6 +14,18 @@ import {
 } from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { QUOTA_STAGE, SHARED_BOT_ENTITLEMENT_STAGE } from "../../src/contracts/failure-stages";
+import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import {
+  MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+  assertCustomProviderModelIds,
+  assertCustomProviderModelsMeta,
+} from "../../src/dashboard/app-config-store";
+import { PROVIDER_CONFIG_RESERVE_BYTES } from "../../src/review-budget";
+import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
+import { terminalFailureSummary } from "../../src/pipeline/checks";
+import { chargeUsage, type AuthorizedCredit } from "../../src/store/usage-store";
+import { authorizeReviewExecution } from "../../src/store/review-credits";
+import { recordInputAdmission } from "../../src/store/review-route-store";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
@@ -34,6 +46,7 @@ import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import type { TestD1 } from "../store/helpers";
+import { deliveryKeyOf, reserveAttemptHandoff } from "../../src/store/review-route-store";
 
 const ATTEMPT_ID = "attempt-credit-0001";
 const WORKSPACE = "default";
@@ -639,4 +652,622 @@ describe("prepareAttempt — own-bot levels pin their Credits before the sandbox
       db.raw.close();
     });
   }
+});
+
+describe("chargeUsage — the charge carries the attempt's decision authority", () => {
+  /** A funded paid period (same catalog as the admission suite). */
+  function seedFunded(db: TestD1): void {
+    seedUnfundedPaidWorkspace(db);
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots
+           (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence,
+            catalog_version_id, source_ref, created_at)
+         VALUES ('lot-funded', ?, 'comp', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(WORKSPACE, at);
+  }
+
+  /** Apply a competing durable write immediately before a usage INSERT runs. */
+  function beforeUsageInsert(db: TestD1, apply: () => void) {
+    return (deps: ProcessDeps): void => {
+      let fired = false;
+      const real = deps.env.DB as unknown as {
+        prepare: (sql: string) => unknown;
+        batch: (statements: unknown[]) => unknown;
+      };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            const statement = real.prepare(sql) as {
+              bind: (...values: unknown[]) => { run: () => Promise<unknown>; first: () => Promise<unknown>; all: () => Promise<unknown> };
+            };
+            if (sql.includes("INSERT INTO usage_events")) {
+              return {
+                bind: (...values: unknown[]) => {
+                  const bound = statement.bind(...values);
+                  return {
+                    run: async () => {
+                      if (!fired) {
+                        fired = true;
+                        apply();
+                      }
+                      return bound.run();
+                    },
+                    first: () => bound.first(),
+                    all: () => bound.all(),
+                  };
+                },
+              };
+            }
+            return statement;
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      } as never;
+    };
+  }
+
+  /**
+   * Lose the decision and interpose a competitor's usage row at the sequence the
+   * settlement ALREADY selected: the hook fires while the charge batch is being
+   * composed (after `prepareCreditSettlement` read `nextSeq`) and before any of
+   * its statements runs.
+   */
+  function loseAtChargeComposition(db: TestD1, reviewId: string, lose: () => void) {
+    const state = { fired: false };
+    return {
+      state,
+      hook: (deps: ProcessDeps): void => {
+        const real = deps.env.DB as unknown as {
+          prepare: (sql: string) => unknown;
+          batch: (statements: unknown[]) => unknown;
+        };
+        deps.env = {
+          ...deps.env,
+          DB: {
+            prepare: (sql: string) => {
+              if (!state.fired && sql.includes("INSERT INTO usage_events")) {
+                state.fired = true;
+                db.raw
+                  .prepare(
+                    `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+                     VALUES (?, 1, 'usage-attempt:other', ?, ?)`,
+                  )
+                  .run(reviewId, WORKSPACE, new Date().toISOString());
+                lose();
+              }
+              return real.prepare(sql);
+            },
+            batch: (statements: unknown[]) => real.batch(statements),
+          },
+        } as never;
+      },
+    };
+  }
+
+  /** Assert the durable facts of a lost decision on the Credit path. */
+  function expectNoCreditEffects(db: TestD1, reviewId: string): void {
+    // The competitor's row survives; ours never landed.
+    const competitor = db.raw
+      .query("SELECT COUNT(*) AS n FROM usage_events WHERE execution_token = 'usage-attempt:other'")
+      .get() as { n: number };
+    expect(competitor.n).toBe(1);
+    expect(usageRows(db).filter((row) => row.execution_token === `usage-attempt:${ATTEMPT_ID}`)).toHaveLength(0);
+    // No ledger entry, no consumed hold, no debit against the selected seq.
+    const entries = db.raw
+      .query("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ?")
+      .get(`usage-attempt:${ATTEMPT_ID}`) as { n: number };
+    expect(entries.n).toBe(0);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)?.status).not.toBe("consumed");
+    const other = db.raw
+      .query("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE review_id = ? AND seq = 1")
+      .get(reviewId) as { n: number };
+    expect(other.n).toBe(0);
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+  }
+
+  for (const guard of ["settled", "binding changed", "refusal present"] as const) {
+    test(`a lost decision (${guard}) aborts the Credit settlement before any dependent effect`, async () => {
+      const db = await newDatabase();
+      seedFunded(db);
+      const deps = await buildDeps(db, { deploymentMode: "saas" });
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      const ref = makeRef(payload);
+      const reviewId = `idem:${payload.installation_id}:${payload.owner}/${payload.repo}:${payload.pr_number}:${payload.head_sha}`;
+      await reserveAttemptHandoff(db as never, {
+        deliveryKey: deliveryKeyOf(payload),
+        attemptId: ATTEMPT_ID,
+        payload,
+        nowMs: Date.now(),
+        createdMs: Date.now(),
+        enqueuedMs: 0,
+        deadlineMs: ref.deadlineMs,
+      });
+      const lotBefore = db.raw
+        .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
+        .get() as { remaining_micros: number };
+      const { state, hook } = loseAtChargeComposition(db, reviewId, () => {
+        if (guard === "settled") {
+          db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+        } else if (guard === "binding changed") {
+          db.raw
+            .prepare(
+              `UPDATE review_attempt_handoffs
+                  SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?)
+                WHERE attempt_id = ?`,
+            )
+            .run("c".repeat(64), ATTEMPT_ID);
+        } else {
+          db.raw
+            .prepare(
+              `UPDATE review_attempt_handoffs
+                  SET payload_json = json_set(payload_json, '$.knownInputRefusal', json(?))
+                WHERE attempt_id = ?`,
+            )
+            .run(
+              JSON.stringify({
+                code: "review.input.oversized",
+                headSha: SHA,
+                bytes: 2_000_000,
+                limit: 1_302_528,
+                sections: ["provider_config"],
+              }),
+              ATTEMPT_ID,
+            );
+        }
+      });
+      hook(deps);
+
+      await prepareAttempt(deps, ref).catch(() => undefined);
+
+      // The interposition was NOT swallowed: the competitor owns seq 1.
+      expect(state.fired).toBe(true);
+      expectNoCreditEffects(db, reviewId);
+      const lotAfter = db.raw
+        .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
+        .get() as { remaining_micros: number };
+      expect(lotAfter.remaining_micros).toBe(lotBefore.remaining_micros);
+      db.raw.close();
+    });
+  }
+
+  /** Put the attempt's launch row into a claimed/terminal state. */
+  function claimLaunchState(
+    db: TestD1,
+    state: "provisioned" | "launched" | "persisted" | "failed" | "abandoned",
+  ): void {
+    const at = Date.now();
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, failed_at_ms, abandoned_at_ms, result_json, result_outcome)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ATTEMPT_ID,
+        state,
+        at,
+        state === "launched" || state === "persisted" || state === "failed" ? at : null,
+        state === "persisted" ? at : null,
+        state === "failed" ? at : null,
+        state === "abandoned" ? at : null,
+        state === "persisted" ? JSON.stringify({ run: { stdout: "", exitCode: 0 }, recheck: null, report: null, appliedProvider: null }) : null,
+        state === "persisted" ? "persisted" : state === "failed" ? "failed" : null,
+      );
+  }
+
+  /** A valid unsettled attempt with a matching admitted digest. */
+  async function validDecisionFixture(db: TestD1, payload: ReturnType<typeof makePayload>): Promise<AttemptRef> {
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    await recordInputAdmission(db as never, {
+      attemptId: ATTEMPT_ID,
+      admission: {
+        code: "review.input.admitted",
+        headSha: SHA,
+        bytes: 1,
+        limit: 1_302_528,
+        digest: "a".repeat(64),
+        providerConfigBytes: 1,
+        providerConfigDigest: "a".repeat(64),
+      },
+      nowMs: Date.now(),
+    });
+    return ref;
+  }
+
+  function launchProvisioned(db: TestD1): void {
+    claimLaunchState(db, "provisioned");
+  }
+
+  async function fundedCredit(db: TestD1, reviewId: string): Promise<AuthorizedCredit> {
+    const at = new Date();
+    const decision = await authorizeReviewExecution(db as never, {
+      mode: "saas",
+      workspaceId: WORKSPACE,
+      reviewId,
+      executionToken: `usage-attempt:${ATTEMPT_ID}`,
+      level: "default",
+      source: "byok",
+      multiplier: 1,
+      now: at,
+    });
+    expect(decision.kind).toBe("authorized");
+    return decision as unknown as AuthorizedCredit;
+  }
+
+  function chargeInput(credit: AuthorizedCredit | undefined, reviewId: string) {
+    const at = new Date().toISOString();
+    return {
+      reviewId,
+      executionToken: `usage-attempt:${ATTEMPT_ID}`,
+      workspaceId: WORKSPACE,
+      occurredAt: at,
+      month: at.slice(0, 7),
+      level: "default" as const,
+      multiplier: 1,
+      source: "byok" as const,
+      botId: TEST_APP_ID,
+      decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "a".repeat(64) },
+      ...(credit === undefined ? {} : { creditAuthorization: credit }),
+    };
+  }
+
+  test("a funded Credit charge is the LAUNCH predicate's abort, proven against a pre-claim control", async () => {
+    // CONTROL: the same fixture with a provisioned launch charges successfully.
+    const controlDb = await newDatabase();
+    seedFunded(controlDb);
+    const controlDeps = await buildDeps(controlDb, { deploymentMode: "saas" });
+    const controlPayload = makePayload();
+    await validDecisionFixture(controlDb, controlPayload);
+    launchProvisioned(controlDb);
+    const controlCredit = await fundedCredit(controlDb, "review-control");
+    const control = await chargeUsage(controlDeps.env.DB as never, chargeInput(controlCredit, "review-control"));
+    expect(control.charged).toBe(true);
+    expect(holdOf(controlDb, `usage-attempt:${ATTEMPT_ID}`)?.status).toBe("consumed");
+    controlDb.raw.close();
+
+    // POST-CLAIM: only the launch state differs.
+    const db = await newDatabase();
+    seedFunded(db);
+    const payload = makePayload();
+    await validDecisionFixture(db, payload);
+    claimLaunchState(db, "launched");
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const credit = await fundedCredit(db, "review-post-claim");
+    const lotBefore = db.raw
+      .prepare("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
+      .get() as { remaining_micros: number };
+
+    let abort: string | null = null;
+    try {
+      await chargeUsage(deps.env.DB as never, chargeInput(credit, "review-post-claim"));
+    } catch (err) {
+      abort = err instanceof Error ? err.message : String(err);
+    }
+
+    // The ACTUAL decision-abort refusal, with Credit state untouched.
+    expect(abort).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "active" });
+    const entries = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ?")
+      .get(`usage-attempt:${ATTEMPT_ID}`) as { n: number };
+    expect(entries.n).toBe(0);
+    const lotAfter = db.raw
+      .prepare("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-funded'")
+      .get() as { remaining_micros: number };
+    expect(lotAfter.remaining_micros).toBe(lotBefore.remaining_micros);
+    expect(usageRows(db).filter((row) => row.execution_token === `usage-attempt:${ATTEMPT_ID}`)).toHaveLength(0);
+    db.raw.close();
+  });
+
+  test("an RP-only charge after the claim aborts and pins no month binding, proven against a control", async () => {
+    const controlDb = await newDatabase();
+    const controlDeps = await buildDeps(controlDb, { deploymentMode: "self-hosted" });
+    await validDecisionFixture(controlDb, makePayload());
+    launchProvisioned(controlDb);
+    const control = await chargeUsage(controlDeps.env.DB as never, chargeInput(undefined, "review-control-rp"));
+    expect(control.charged).toBe(true);
+    controlDb.raw.close();
+
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "self-hosted" });
+    await validDecisionFixture(db, makePayload());
+    claimLaunchState(db, "launched");
+
+    let abort: string | null = null;
+    try {
+      await chargeUsage(deps.env.DB as never, chargeInput(undefined, "review-post-claim-rp"));
+    } catch (err) {
+      abort = err instanceof Error ? err.message : String(err);
+    }
+
+    expect(abort).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
+    expect(usageRows(db)).toHaveLength(0);
+    const binding = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM workspace_quota_binding WHERE workspace_id = ?")
+      .get(WORKSPACE) as { n: number };
+    expect(binding.n).toBe(0);
+    db.raw.close();
+  });
+
+  test("a lost RP-only decision leaves the month's quota binding unpinned", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "self-hosted" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    beforeUsageInsert(db, () => {
+      db.raw
+        .prepare(
+          `UPDATE review_attempt_handoffs
+              SET payload_json = json_set(payload_json, '$.knownInputRefusal', json(?))
+            WHERE attempt_id = ?`,
+        )
+        .run(
+          JSON.stringify({
+            code: "review.input.oversized",
+            headSha: SHA,
+            bytes: 2_000_000,
+            limit: 1_302_528,
+            sections: ["provider_config"],
+          }),
+          ATTEMPT_ID,
+        );
+    })(deps);
+
+    const step = await prepareAttempt(deps, ref);
+
+    // The RP-only path keeps reviewing after a metering fault, but a lost
+    // decision writes neither the usage row nor the month's profile pin.
+    expect(step.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(0);
+    const binding = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM workspace_quota_binding WHERE workspace_id = ?")
+      .get(WORKSPACE) as { n: number };
+    expect(binding.n).toBe(0);
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — the input admission happens before any charge", () => {
+  /** A funded paid period: the same pro catalog, with Credits to reserve. */
+  function seedFundedPaidWorkspace(db: TestD1): void {
+    seedUnfundedPaidWorkspace(db);
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots
+           (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence,
+            catalog_version_id, source_ref, created_at)
+         VALUES ('lot-funded', ?, 'comp', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(WORKSPACE, at);
+  }
+
+  test("an oversized input settles with no debit, a released hold and no paid command", async () => {
+    const db = await newDatabase();
+    seedFundedPaidWorkspace(db);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    // Production always owns the attempt's handoff before prepare: the refusal
+    // carrier is written onto it.
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+
+    const step = await prepareAttempt(deps, ref);
+
+    expect(step.kind).toBe("failed");
+    if (step.kind !== "failed") throw new Error(`prepare did not refuse: ${step.kind}`);
+    expect(failureCodeOf(step.failure)).toBe("review.input.oversized");
+    // The public summary must be honest about a WORKSPACE-bound refusal too (the
+    // bound here is one byte), not only about the transport.
+    const summary = FAILURE_SUMMARIES["review.input.oversized"];
+    expect(summary).toContain("exceeds the review input bound");
+    expect(summary).toContain("review input transport");
+    expect(summary).toContain("Nothing was charged");
+    // The preflight DID reserve Credits; the finally surrendered that hold
+    // because the refusal was decided before the charge.
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "released" });
+    expect(usageRows(db)).toHaveLength(0);
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    expect(h.sandbox.calls.filter((call) => RUNNER_CMDS.has(call.cmd))).toHaveLength(0);
+    db.raw.close();
+  });
+
+  test("a VALID metadata-heavy configuration beside a near-ceiling artifact refuses before any charge", async () => {
+    const db = await newDatabase();
+    seedFundedPaidWorkspace(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    // A declaration that is fully VALID yet exceeds the nominal reserve through
+    // its per-model metadata.
+    const providers = Array.from({ length: 8 }, (_unused, index) => {
+      const modelIds = Array.from({ length: 128 }, (_id, model) =>
+        `model-${index}-${model}`.padEnd(128, "m"),
+      );
+      const modelsMeta = Object.fromEntries(
+        modelIds.map((id) => [id, { name: "n".repeat(96), contextWindow: 200_000 }]),
+      );
+      return {
+        provider_id: `provider-${index}`,
+        base_url: `https://${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - ".io/v1".length)}.io/v1`,
+        api: "openai-completions" as const,
+        model_ids: modelIds,
+        models_meta: modelsMeta,
+        api_keys: [],
+      };
+    });
+    for (const provider of providers) {
+      assertCustomProviderModelIds(provider.model_ids);
+      assertCustomProviderModelsMeta(provider.models_meta, provider.model_ids);
+    }
+    const providerBytes = runnerProviderConfigDocumentBytes(undefined, providers as never);
+    expect(providerBytes).toBeGreaterThan(PROVIDER_CONFIG_RESERVE_BYTES);
+    expect(providerBytes).toBeGreaterThan(400_000);
+    const [runnerKey, runnerConfig] = [...deps.runnerConfigs][0]!;
+    deps.runnerConfigs.set(runnerKey, { ...runnerConfig, customProviders: providers as never });
+
+    // A real capture whose artifact alone fits the ceiling, but not beside this
+    // configuration.
+    const lines = ["diff --git a/src/huge.ts b/src/huge.ts", "--- a/src/huge.ts", "+++ b/src/huge.ts", "@@ -1,1 +1,1 @@"];
+    for (let index = 0; index < 11_400; index += 1) {
+      lines.push(`+export const v${index} = "${"x".repeat(80)}";`);
+    }
+    h.sandbox.diffStdout = `${lines.join("\n")}\n`;
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+
+    const step = await prepareAttempt(deps, ref);
+
+    // Refused BEFORE any charge: no usage row, no debit, no paid command.
+    expect(step.kind).toBe("failed");
+    if (step.kind !== "failed") throw new Error(`prepare did not refuse: ${step.kind}`);
+    expect(failureCodeOf(step.failure)).toBe("review.input.oversized");
+    expect(usageRows(db)).toHaveLength(0);
+    const entries = db.raw
+      .query("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ?")
+      .get(`usage-attempt:${ATTEMPT_ID}`) as { n: number };
+    expect(entries.n).toBe(0);
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    const classified = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'")
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    const eventData = JSON.parse(classified.at(-1)!.data_json) as {
+      class: string;
+      overflow_sections: string[];
+      max_bytes: number;
+      required_bytes: number;
+    };
+    expect(eventData).toMatchObject({
+      class: "adoption_input_overflow",
+      overflow_sections: ["provider_config"],
+    });
+    // Measurements stay in the operator diagnostic; the public Check uses the
+    // fixed, measurement-free input-refused sentence.
+    expect(eventData.max_bytes).toBeGreaterThan(0);
+    expect(eventData.required_bytes).toBeGreaterThan(0);
+    expect(terminalFailureSummary("input-refused")).not.toMatch(/\d/);
+    db.raw.close();
+  });
+
+  test("the admitted decision survives a lowered bound on the retry", async () => {
+    const db = await newDatabase();
+    seedFundedPaidWorkspace(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+
+    // First callback: admitted and charged. The durable admission is written
+    // BEFORE the charge, so it already exists when the post-charge adoption
+    // persistence fails and the step retries.
+    const first = await prepareAttempt(deps, ref);
+    expect(first.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(1);
+    const admission = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputAdmission' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(admission.leaf).not.toBeNull();
+
+    // The workspace now lowers the bound; the SAME attempt must not re-measure.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    const retry = await prepareAttempt(deps, ref);
+    expect(retry.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(1);
+
+    // A DIFFERENT attempt with no recorded decision uses the current bound.
+    const freshDb = await newDatabase();
+    seedFundedPaidWorkspace(freshDb);
+    freshDb.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = ?").run(WORKSPACE);
+    const freshDeps = await buildDeps(freshDb, { deploymentMode: "saas" });
+    registerGitOpsCommands(h.sandbox, payload);
+    const freshRef = makeRef(payload);
+    await reserveAttemptHandoff(freshDb as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: freshRef.deadlineMs,
+    });
+    const refused = await prepareAttempt(freshDeps, freshRef);
+    expect(refused.kind).toBe("failed");
+    if (refused.kind !== "failed") throw new Error(`the fresh attempt was not refused: ${refused.kind}`);
+    expect(failureCodeOf(refused.failure)).toBe("review.input.oversized");
+    expect(usageRows(freshDb)).toHaveLength(0);
+    db.raw.close();
+    freshDb.raw.close();
+  });
+
+  test("an admitted input keeps the existing charge behavior", async () => {
+    const db = await newDatabase();
+    seedFundedPaidWorkspace(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(1);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).not.toMatchObject({ status: "released" });
+    db.raw.close();
+  });
 });

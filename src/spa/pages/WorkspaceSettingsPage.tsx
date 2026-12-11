@@ -10,7 +10,12 @@ import { workspaceMembershipForRef } from "../shell";
 import { useLiveMemberships } from "../workspace-memberships";
 import { ReviewUsageCard } from "./ReviewUsageCard";
 import { WorkspaceBillingCard } from "./WorkspaceBillingCard";
-import { WorkspaceCheckMinScoreCard, WorkspaceConcurrencyCard, WorkspaceNameCard } from "./SettingsPage";
+import {
+  WorkspaceCheckMinScoreCard,
+  WorkspaceConcurrencyCard,
+  WorkspaceNameCard,
+  WorkspaceReviewInputMaxBytesCard,
+} from "./SettingsPage";
 import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 
 type WorkspaceSettingsTab = "quota" | "configuration";
@@ -60,6 +65,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                 <>
                   {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
                   <WorkspaceConcurrencyCard locale={boot.locale} />
+                  <WorkspaceReviewInputMaxBytesCard locale={boot.locale} />
                   <WorkspaceCheckMinScoreCard locale={boot.locale} />
                   {isOwner ? (
                     <WorkspaceDeleteCard

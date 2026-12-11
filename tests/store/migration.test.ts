@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { syncReviewBotColumn, createMigratedTestD1, createTestD1, execMigrationScript, migrationNumber, migrationsAfter } from "./helpers";
+import {
+  applyMigration,
+  syncReviewBotColumn,
+  createMigratedTestD1,
+  createTestD1,
+  execMigrationScript,
+  migrationNumber,
+  migrationsAfter,
+} from "./helpers";
 import {
   WORKSPACE_CONCURRENCY_MAX,
   getEffectiveConcurrency,
@@ -3592,5 +3600,318 @@ describe("migrations/0129_app_visibility_indexes.sql", () => {
         .get(index, table) as { n: number } | null;
       expect(count?.n, index).toBe(1);
     }
+  });
+});
+
+describe("migrations/0160_review_check_input_refused.sql", () => {
+  const MIGRATION = "0160_review_check_input_refused.sql";
+
+  /**
+   * The schema the migration upgrades, built from the files before it through
+   * the production apply path: `0115`-era renames carry their child foreign
+   * keys only inside one enforced transaction, exactly as D1 runs a file.
+   */
+  function preMigration(): TestD1 {
+    const db = createTestD1();
+    const before = readdirSync(MIGRATIONS_DIR)
+      .filter(
+        (name) => name.endsWith(".sql") && name >= "0003_dashboard_users.sql" && name < MIGRATION,
+      )
+      .sort();
+    applyMigration(db.raw, before);
+    return db;
+  }
+
+  /** Only the App row is required: `review_checks.app_id` references it. */
+  function insertApp(db: TestD1): string {
+    const appId = "app-input-refused";
+    db.raw
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by, status,
+            deleted_at, created_at, updated_at)
+         VALUES (?, 1001, ?, 'enc', 'enc', 'tester', 'active', NULL, datetime('now'), datetime('now'))`,
+      )
+      .run(appId, appId);
+    return appId;
+  }
+
+  type CheckRow = {
+    id: string;
+    app_id: string;
+    github_app_id: number;
+    installation_id: number;
+    owner: string;
+    repo: string;
+    pr_number: number;
+    head_sha: string;
+    triggered_by: string;
+    action: string;
+    attempt_key: string;
+    generation: number;
+    external_id: string;
+    create_state: string;
+    execution_deadline_ms: number;
+    desired: string;
+    observed: string;
+    recovery_state: string;
+    attempts: number;
+    created_ms: number;
+    updated_ms: number;
+    terminal_failure_status: string | null;
+  };
+
+  function insertCheck(db: TestD1, appId: string, id: string, status: string | null): void {
+    const row: CheckRow = {
+      id,
+      app_id: appId,
+      github_app_id: 424242,
+      installation_id: 123,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 42,
+      head_sha: "0123456789abcdef0123456789abcdef01234567",
+      triggered_by: "octocat",
+      action: "review",
+      attempt_key: `key-${id}`,
+      generation: 1,
+      external_id: `mstar-check:v1:${id}`,
+      create_state: "known",
+      execution_deadline_ms: 1_700_000_000_000,
+      desired: "failure",
+      observed: "failure",
+      recovery_state: "done",
+      attempts: 1,
+      created_ms: 1_700_000_000_000,
+      updated_ms: 1_700_000_000_000,
+      terminal_failure_status: status,
+    };
+    db.raw
+      .prepare(
+        `INSERT INTO review_checks
+           (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
+            triggered_by, action, attempt_key, generation, external_id, create_state,
+            execution_deadline_ms, desired, observed, recovery_state, attempts,
+            created_ms, updated_ms, terminal_failure_status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)`,
+      )
+      .run(
+        row.id,
+        row.app_id,
+        row.github_app_id,
+        row.installation_id,
+        row.owner,
+        row.repo,
+        row.pr_number,
+        row.head_sha,
+        row.triggered_by,
+        row.action,
+        row.attempt_key,
+        row.generation,
+        row.external_id,
+        row.create_state,
+        row.execution_deadline_ms,
+        row.desired,
+        row.observed,
+        row.recovery_state,
+        row.attempts,
+        row.created_ms,
+        row.updated_ms,
+        row.terminal_failure_status,
+      );
+  }
+
+  function snapshot(db: TestD1) {
+    return {
+      columns: db.raw.query("PRAGMA table_info(review_checks)").all(),
+      foreignKeys: (db.raw.query("PRAGMA foreign_key_list(review_checks)").all() as Array<Record<string, unknown>>).map(
+        (key) => ({ from: key.from, table: key.table, to: key.to }),
+      ),
+      indexes: db.raw
+        .query(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'review_checks' ORDER BY name",
+        )
+        .all(),
+      rows: db.raw
+        .query("SELECT * FROM review_checks ORDER BY id")
+        .all(),
+    };
+  }
+
+  test("the rebuild preserves every column, foreign key, index and row, and only widens the category", () => {
+    const db = preMigration();
+    const appId = insertApp(db);
+    insertCheck(db, appId, "check-unknown", "unknown-failure");
+    insertCheck(db, appId, "check-null", null);
+    const before = snapshot(db);
+
+    execMigrationScript(db.raw, readFileSync(join(MIGRATIONS_DIR, MIGRATION), "utf8"));
+
+    const after = snapshot(db);
+    expect(after.columns).toEqual(before.columns);
+    expect(after.foreignKeys).toEqual(before.foreignKeys);
+    expect(after.indexes).toEqual(before.indexes);
+    expect(after.rows).toEqual(before.rows);
+    const ddl = (
+      db.raw
+        .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_checks'")
+        .get() as { sql: string }
+    ).sql;
+    expect(ddl).toContain("'input-refused'");
+    // The staging table is a means, never a resident.
+    expect(schemaNames(db, "table")).not.toContain("review_checks_staging");
+    expect((db.raw.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
+  });
+
+  test("the widened set accepts input-refused, keeps the old members, and still refuses unknown ones", () => {
+    const db = preMigration();
+    const appId = insertApp(db);
+    insertCheck(db, appId, "check-idem", "cap-stop");
+    execMigrationScript(db.raw, readFileSync(join(MIGRATIONS_DIR, MIGRATION), "utf8"));
+
+    for (const status of ["paused", "unknown-failure", "budget-stop", "cap-stop", "input-refused"]) {
+      expect(() =>
+        db.raw.prepare("UPDATE review_checks SET terminal_failure_status = ? WHERE id = 'check-idem'").run(status),
+      ).not.toThrow();
+    }
+    expect(() =>
+      db.raw
+        .prepare("UPDATE review_checks SET terminal_failure_status = 'runner-timeout' WHERE id = 'check-idem'")
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+    // The narrow checks the rebuild carries are still enforced.
+    expect(() =>
+      db.raw.prepare("UPDATE review_checks SET desired = 'maybe' WHERE id = 'check-idem'").run(),
+    ).toThrow(/CHECK constraint failed/);
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = 'check-idem'")
+      .get() as { attempt_key: string; generation: number };
+    expect(() =>
+      db.raw
+        .prepare(
+          `INSERT INTO review_checks
+             (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
+              triggered_by, action, attempt_key, generation, external_id, create_state,
+              execution_deadline_ms, desired, observed, recovery_state, created_ms, updated_ms)
+           VALUES ('check-dup', ?, 424242, 123, 'acme', 'widgets', 42, 'ffff',
+                   'octocat', 'review', ?, ?, 'mstar-check:v1:dup', 'known',
+                   1, 'failure', 'unknown', 'pending', 1, 1)`,
+        )
+        .run(appId, pair.attempt_key, pair.generation),
+    ).toThrow(/UNIQUE constraint failed/);
+  });
+
+  test("applies through the production transactional path, not only the script runner", () => {
+    const db = preMigration();
+    const appId = insertApp(db);
+    insertCheck(db, appId, "check-tx", "cap-stop");
+    const before = snapshot(db);
+
+    // `applyMigration` is what production and every migrated fixture use.
+    applyMigration(db.raw, [MIGRATION]);
+
+    const after = snapshot(db);
+    expect(after.columns).toEqual(before.columns);
+    expect(after.foreignKeys).toEqual(before.foreignKeys);
+    expect(after.indexes).toEqual(before.indexes);
+    expect(after.rows).toEqual(before.rows);
+    expect((db.raw.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
+    expect(() =>
+      db.raw
+        .prepare("UPDATE review_checks SET terminal_failure_status = 'runner-timeout' WHERE id = 'check-tx'")
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      db.raw
+        .prepare("UPDATE review_checks SET terminal_failure_status = 'input-refused' WHERE id = 'check-tx'")
+        .run(),
+    ).not.toThrow();
+  });
+
+  test("a second application preserves the same shape and rows", () => {
+    const db = preMigration();
+    const appId = insertApp(db);
+    insertCheck(db, appId, "check-replay", "budget-stop");
+    execMigrationScript(db.raw, readFileSync(join(MIGRATIONS_DIR, MIGRATION), "utf8"));
+    const once = snapshot(db);
+
+    execMigrationScript(db.raw, readFileSync(join(MIGRATIONS_DIR, MIGRATION), "utf8"));
+
+    const twice = snapshot(db);
+    expect(twice.columns).toEqual(once.columns);
+    expect(twice.foreignKeys).toEqual(once.foreignKeys);
+    expect(twice.indexes).toEqual(once.indexes);
+    expect(twice.rows).toEqual(once.rows);
+  });
+});
+
+describe("migrations/0162_review_input_bound_stdin_ceiling.sql", () => {
+  const MIGRATION = "0162_review_input_bound_stdin_ceiling.sql";
+
+  /** The schema the migration upgrades: every file before it, applied as D1 does. */
+  function preMigration(): TestD1 {
+    const db = createTestD1();
+    const before = readdirSync(MIGRATIONS_DIR)
+      .filter((name) => name.endsWith(".sql") && name >= "0003_dashboard_users.sql" && name < MIGRATION)
+      .sort();
+    applyMigration(db.raw, before);
+    return db;
+  }
+
+  function snapshot(db: TestD1) {
+    return {
+      columns: db.raw.query("PRAGMA table_info(workspaces)").all(),
+      foreignKeys: (db.raw.query("PRAGMA foreign_key_list(workspaces)").all() as Array<Record<string, unknown>>).map(
+        (key) => ({ from: key.from, table: key.table, to: key.to }),
+      ),
+      indexes: db.raw
+        .query("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'workspaces' ORDER BY name")
+        .all(),
+      workspaces: db.raw.query("SELECT * FROM workspaces ORDER BY id").all(),
+      children: db.raw.query("SELECT * FROM app_workspaces ORDER BY app_id").all(),
+    };
+  }
+
+  test("the rebuild moves the ceiling and preserves every row, child row, column, index and foreign key", () => {
+    const db = preMigration();
+    db.raw
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by, status,
+            deleted_at, created_at, updated_at)
+         VALUES ('app-ceiling', 1002, 'app-ceiling', 'enc', 'enc', 'tester', 'active', NULL,
+                 datetime('now'), datetime('now'))`,
+      )
+      .run();
+    db.raw
+      .prepare("INSERT OR IGNORE INTO app_workspaces (app_id, workspace_id) VALUES ('app-ceiling', 'default')")
+      .run();
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 917504 WHERE id = 'default'").run();
+    db.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_at, adoption_input_max_bytes)
+         VALUES ('ws-small', 'ws-small', 'Small', '2026-01-01T00:00:00.000Z', 42)`,
+      )
+      .run();
+    const before = snapshot(db);
+
+    applyMigration(db.raw, [MIGRATION]);
+
+    const after = snapshot(db);
+    expect(after.columns).toEqual(before.columns);
+    expect(after.foreignKeys).toEqual(before.foreignKeys);
+    expect(after.indexes).toEqual(before.indexes);
+    expect(after.workspaces).toEqual(before.workspaces);
+    expect(after.children).toEqual(before.children);
+    // The new ceiling: accepts the derived value, refuses one byte more, a
+    // fraction and zero.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1302528 WHERE id = 'default'").run();
+    for (const bad of [1302529, 60.5, 0]) {
+      expect(() =>
+        db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = ? WHERE id = 'default'").run(bad),
+      ).toThrow(/CHECK constraint failed/);
+    }
+    expect((db.raw.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
   });
 });

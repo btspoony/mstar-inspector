@@ -689,7 +689,7 @@ export type CheckExecutor = { appId: string; appName: string | null; botId: stri
 export function decideConclusion(input: {
   proof: PublicationProof | null;
   outcome: 'pre-publication-failure' | 'degraded-not-posted' | 'publication-unknown' | 'expired' | 'local-error'
-    | 'skipped' | 'superseded' | 'budget-exhausted';
+    | 'skipped' | 'superseded' | 'budget-exhausted' | 'input-refused';
   gate: ReviewGate | null;
   review: PublishedReview | null;
   inherited?: { headSha: string; reviewedHeadSha: string };
@@ -730,6 +730,8 @@ All local updates require `(id,holder,lease_epoch,lease_until_ms > now)`; remote
 | Confirmed normal publication and the review row or its tally is unreadable | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]` — same approved wording; no floor or allowed list is printed, because none was readable. |
 | Confirmed degraded publication | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`. |
 | Definitive failure before any publication send | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`, optionally followed by `Recorded: <bounded detail>` when the settlement handed in its already-redacted `failureDetail`; the detail annotates and never replaces the approved sentence. |
+| Deterministic input refusal: the adoption input exceeds the workspace's effective input bound, or the material together with the provider configuration the runner document carries exceeds the review-input transport (`review.input.oversized`) | failure | `TERMINAL_FAILURE_TEXT["input-refused"]`, with NO detail appended — a refusal before any paid step carries its measurements in the operator diagnostics, never on the public Check. The failure summary names BOTH causes (workspace input bound and the combined material-plus-configuration transport), not only the artifact limit. |
+| Post-charge decision drift: the provider settings resolved for the paid step are not — or cannot be verified as — the ones the attempt's admission was charged with (`review.input.config_changed`) | failure | The generic pre-publication Check text; the failure summary states the attempt was already charged and that nothing FURTHER was charged — it never claims "nothing was charged", and it does not assert a change when the settings merely cannot be verified. |
 | Definitive degraded send rejection and no earlier unknown send | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`. |
 | Any publication send with unconfirmed result, or expired attempt without proof | failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`; the `unconfirmed` text (`CHECK_SUMMARIES.unconfirmed`) is the fallback for a row whose desired intent was already frozen. |
 | Recovery exhausted | Preserve proof-derived desired; if none, failure | `TERMINAL_FAILURE_TEXT["unknown-failure"]`; the frozen `CHECK_SUMMARIES.unconfirmed` text is the fallback when no proof-derived intent exists. |
@@ -748,7 +750,7 @@ Titles/summaries are redacted and bounded; summary ≤2000 chars, error ≤300. 
 
 **Verdict-bearing — always closes with the sentence:** the gate-met and gate-missed summaries, and their inherited-review variants (an empty increment's baseline result, a duplicate delivery's own-head result). The success/failure summary also names the verdict, score, floor and allowed verdicts, so a red Check says what bar was missed. The sentence names the executing Review Bot AND the publishing GitHub App — two names, because a Bot name alone does not say which GitHub identity published, and a rerun of one head under a different Bot may use a different model chain or sandbox image. It is omitted in exactly one case: `executor: null`, an attempt with no recorded executor row, where there is no id to name. Partial seat coverage (§7.8's formatter) is appended BETWEEN the verdict facts and that sentence, so the sentence stays the summary's final text: `<gate verdict line> <coverage line><executor sentence>`. With no coverage line the summary is the frozen template unchanged, and with `executor: null` the coverage line simply ends it. `begin` records the executing Bot's id on the check row (first write wins), so the recovery lane composes the same sentence with no job payload; each name is redacted and flattened with the other summaries, and a name that cannot be resolved prints the id the caller already holds. A row that carries NO executor id (written before `0126`) is the `executor: null` case: nothing is invented in its place, so the sentence is absent rather than saying `"unknown"`.
 
-**Cause-bearing — deliberately omits the sentence, and must:** it reports why no verdict exists, not a verdict a Bot produced. The classes are the frozen terminal failures (`TERMINAL_FAILURE_TEXT`: `paused`, `unknown-failure`, `cap-stop`), the `budget-exhausted` summary, the skip texts (`skipped`, `skippedByDelivery`, `superseded`), and `unconfirmed`. Their wording is fixed text or the trusted formatter, so appending a Bot name would assert an executor that produced no conclusion. The gate and the applied review are read cold at decision time (App store + `reviews` by **exact App/scope/SHA**); the Check lane reads the proof of the publication THIS attempt linked in `publication_id` — another generation's proof for the same exact App/scope/SHA proves nothing about this attempt — while the store's exact scope/SHA read keeps preferring a normal proof over a degraded one. Prepared payload is never publication proof.
+**Cause-bearing — deliberately omits the sentence, and must:** it reports why no verdict exists, not a verdict a Bot produced. The classes are the frozen terminal failures (`TERMINAL_FAILURE_TEXT`: `paused`, `unknown-failure`, `cap-stop`, `input-refused`), the `budget-exhausted` summary, the skip texts (`skipped`, `skippedByDelivery`, `superseded`), and `unconfirmed`. Their wording is fixed text or the trusted formatter, so appending a Bot name would assert an executor that produced no conclusion. The gate and the applied review are read cold at decision time (App store + `reviews` by **exact App/scope/SHA**); the Check lane reads the proof of the publication THIS attempt linked in `publication_id` — another generation's proof for the same exact App/scope/SHA proves nothing about this attempt — while the store's exact scope/SHA read keeps preferring a normal proof over a degraded one. Prepared payload is never publication proof.
 
 **Two lease lifetimes and the takeover evidence.** An attempt holds two independent leases, and neither is evidence for the other. The EXECUTION lease is the attempt row's own `(holder, lease_epoch, lease_until_ms)`: the claim fixes the lease window, and no renewal path exists — a lapsed window is re-acquired only by `claimCheckRecovery` claiming an attempt that is still eligible and due (expiry alone is not eligibility), and that claim moves the epoch. The PUBLICATION lease is a separate `(attempt_id, action_key)` row with the fixed 120,000ms window, non-renewable, taken only around one bounded GitHub action — a send or the recovery of an already-issued request — and released at settlement or handoff; `send` and `recover` claim the SAME key, so no mode bypasses a live holder. Reusing another attempt's PR lock and capacity slot is a successor transition and is subject to §7.9a: **binding** — the row's own `attempt_id`, never "the latest row for this PR"; **evidence** — an observation from that attempt's own sandbox that no container is running (its id is per attempt), because a lapsed lease, a Workflow wait or elapsed time only proves that nobody has written recently; **guarded commit and use** — the acquisition repeats `expires_at <= now`, the unaccounted-paid-state rule and `attempt_id = <the attempt whose stop was observed>` inside the ONE conditional write, so a probe taken for one attempt can never replace another. A request that may already have reached GitHub is not cancelled by any fence: the recovery reconciles the exact target by readback (adopt-before-create, fetch-before-update) under a fresh claim and sends only when no matching effect is observable.
 
@@ -1004,8 +1006,51 @@ An unreadable launch fence (store fault or a decode refusal, after one bounded r
 
 ### Scheduled adoption of a persisted result
 
-Before the paid step, the prepare step stores the immutable adoption input (`workflow_input_json`) and
-arms `adoption_next_attempt_ms`. A persisted result whose instance died is then collected and published
+Before the paid step, the prepare step stores the immutable FULL adoption input
+(`workflow_input_json`) and arms `adoption_next_attempt_ms`; the step result itself carries only a
+reference (attempt, head, bytes, digest), so the Workflow step-result limit never bounds the review
+input. The snapshot is measured ONCE against the workspace's effective adoption-input bound (absent or
+unreadable answers the artifact-transport ceiling; see
+[review budget](../architecture/review-budget.md)), clamped to that ceiling. The `review` step resolves
+the reference from D1 before any paid launch — an absent, corrupt or mismatched artifact throws with no
+paid work — and scheduled collect reads the same full artifact, never a projection. An input above the bound is
+a DETERMINISTIC refusal: one classified `workflow_review_classified` fact names the measured bytes, the
+limit and the heaviest retained field names, and the prepare step returns its terminal
+`review.input.oversized` record instead of throwing, so the platform never retries the attempt and
+nothing paid or published starts. The Check carries the distinct `input-refused` category and the
+approved sentence; no byte count or field name reaches it.
+
+The refusal is decided by the prepare's input ADMISSION, which runs BEFORE billing and before any paid
+step: no charge is taken for a refused snapshot, and the reservation the Credit preflight made is
+surrendered. The refusal's measurement is durable BEFORE the terminal record, on two carriers committed
+in ONE batch. Its AUTHORITATIVE copy is a typed fact on the attempt's own handoff row
+(`knownInputRefusal`: code, resolved head, bytes, limit, section names), written once and re-read by any
+host; the classified event commits with it, and a failed batch leaves neither, so the prepare step
+retries instead of settling with its only size evidence lost. A replay consumes the FIRST recorded
+refusal — its frozen measurements — rather than re-reading the mutable workspace bound. An ADMITTED
+decision is bound to the bytes it approved: the snapshot is stored as the attempt's workflow input
+before the charge and the decision records its digest, head, measured bytes and effective limit, so a
+rebuilt snapshot that differs in size or content never inherits the admission — the stored artifact is
+what the paid step runs on, and that artifact IS the FULL prepared input (report context, target bodies,
+recheck targets and evidence): nothing is truncated or projected to fit. The prepare step hands its
+successor only a reference (attempt, head, bytes, digest); the paid step resolves the full artifact
+from D1, and an input whose full form exceeds the bound is a DETERMINISTIC refusal
+(`review.input.oversized`) rather than a degraded projection — there is no compact fallback, no
+oversized artifact is stored, and collect/publish consume that same full artifact. The classified
+`workflow_review_classified` event is the operator diagnostic and is atomically once per attempt and
+class (a partial UNIQUE index plus `ON CONFLICT DO NOTHING`), so a lost reply or an overlapping retry
+cannot double it; it bypasses the ordinary event budget because the budget may already be spent when a
+deterministic refusal is decided, while remaining bounded to that one row.
+
+That fact is what closes the dead-instance case. A resumed instance re-adopts the attempt's FROZEN
+Check identity when the lease is free (never a head-derived guess), so its terminal record concludes
+the exact Check. When the original instance still holds a LIVE consumer lease, the resumed host steals
+nothing: recovery later reads the refusal through the Check's frozen `(attempt_key, generation)` pair
+(the same association rule as a known stop) and concludes that SAME Check with `input-refused`, never a
+second Check and never a generic unconfirmed failure. A Check send that cannot run — its budget spent,
+or its hook faulted before the intent froze — freezes the SAME outcome-derived category and keeps the
+send's inherited-head evidence, so an inherited verdict is never downgraded to a generic fault. A value
+that cannot be serialized stays an ordinary retryable failure. A persisted result whose instance died is then collected and published
 by the scheduled route host: same journal resolution, same `collect`/`publish`, no prepare and no paid
 call. A definitive pre-send rejection remains that publication's conclusion; a transient fault only
 re-arms the lane. Rows written before this column existed keep the old behavior and cannot be

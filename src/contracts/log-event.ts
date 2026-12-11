@@ -254,6 +254,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
       "trigger_coalesced",
       "trigger_deferred",
       "trigger_refused",
+      "adoption_input_overflow",
     ],
   },
   workflow_settlement_path: {

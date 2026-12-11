@@ -678,10 +678,81 @@ tier table, the per-tier floors, the saturation point or the refusal vocabulary 
 
 A paid result can be durable while its Workflow instance is gone. `collect` needs the prepared attempt,
 which existed only in the step's recorded result, so the live path writes it down ONCE: the prepare
-step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_input_json` (bounded by the
-prepare step-result bound) and arms `adoption_next_attempt_ms`, both BEFORE the paid step. A snapshot
-that cannot be encoded, does not round-trip, cannot be stored or would redefine an existing input
-REFUSES the paid step.
+step stores `{version, ref, prepared}` in `review_attempt_handoffs.workflow_input_json` and arms
+`adoption_next_attempt_ms`, both BEFORE the paid step. Input ADMISSION is decided inside the prepare phase BEFORE any billing: the
+exact snapshot is inspected against the workspace's `adoption_input_max_bytes`, read ONCE there and
+clamped to the platform ceiling (`WORKFLOW_INPUT_MAX_BYTES`); an absent, retired or unreadable choice
+answers the SAME ceiling rather than inventing a stricter bound. The ceiling is derived from the
+ARTIFACT transport, not from the Workflow step result. The runner input is one document, base64-encoded
+onto the sandbox exec stdin: its ceiling is `RUNNER_DOCUMENT_MAX_BYTES = floor((MAX_EXEC_STDIN_BYTES -
+ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3` (1,523,712 bytes), reserved for two provider credential blobs at
+the existing per-provider bounds. The admission ceiling is
+`WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES` (1,302,528
+bytes). `PROVIDER_CONFIG_RESERVE_BYTES` (221,184) is a NOMINAL reserve for the COMMON declaration
+shape — `MAX_CUSTOM_PROVIDER_COUNT` providers, each a 2,048-byte base URL, up to
+`MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters, plus JSON
+shape and 4 KiB of fixed document members. It is not a bound on every accepted declaration: a
+provider's `models_meta` repeats per-model entries (names and other metadata) and model overrides have
+no fixed bound, so an ACCEPTED configuration can legitimately exceed the nominal reserve. The reserve
+therefore never proves transport safety by itself: the admission ALWAYS measures the assembled
+configuration exactly (`documentFitsTransport(artifactBytes, providerConfigBytes)`) BEFORE charging,
+and an artifact plus its real configuration that does not fit is refused as a combined review-input
+transport overflow attributed to `provider_config` (never to the artifact's heaviest fields, which may
+have fit on their own). That measurement is BOUND into the
+decision (provider-config bytes and digest), so a replay that resolves a different configuration is
+refused before any new paid step — the stored-artifact path and the crash window (artifact stored, no
+decision) re-prove the configuration rather than trusting a mutable settings read. PAYMENT is never
+inferred from the admission: only a durable usage row for the attempt's own execution token counts as
+"already charged". After the charge, a different OR unverifiable configuration classifies as
+`review.input.config_changed` ("already charged … could not be verified … nothing further was
+charged"); without charge
+evidence a configuration that cannot fit is the ordinary pre-charge `review.input.oversized`
+refusal, and one that still fits REBINDS the uncharged decision to the configuration the next charge
+will use. The rebind is a CAS on the binding the caller read, and the refusal is guarded in its own
+write (`NOT EXISTS` a usage row for the attempt's token), so a charge that races either step wins and
+the honest post-charge classification applies; every lost write re-reads the durable facts instead of
+assuming payment. A cached prepare replay (the step result replayed after the RP usage write failed)
+therefore resolves the uncharged decision in the review step itself: rebind, charge ONCE through the
+production charge path, then run — or record the existing atomic refusal and run nothing. The charge
+is decided on CHARGE EVIDENCE, not on the binding: a replay whose configuration is unchanged is just
+as uncharged. And the charge itself carries the decision guard in its usage INSERT — the attempt
+unsettled, no no-charge refusal, and (when bound) exactly this provider configuration — so the
+binding, the settlement, the refusal and the charge are ONE write-time authority in both orderings
+(refusal then charge, charge then refusal). A lost guard writes no usage row and rolls the WHOLE charge batch
+back — the RP-only month-profile pin, the Credit hold finalization and the ledger debit are all
+dependent on the OWN usage row landing, so a lost decision leaves no pin, no consumed hold and no
+debit. The caller then re-reads the durable facts and proceeds only when the durable usage row is its
+own and the durable binding is still the configuration it billed; nothing executes on a decision that
+moved. The fresh prepare charges with ITS measured configuration digest (never a fresh competitor
+read); a bare pipeline call that owns no handoff row keeps the exempt path. An admission written
+before the binding existed is UNBOUND, not "matching": while it is UNCHARGED the transport fit is
+checked FIRST (an oversized configuration is the ordinary pre-charge refusal), then it is rebound to
+the measured configuration before it may bill. Once CHARGED, an unbound admission is frozen: there is
+no digest to prove what was billed, so it deterministically refuses — it is never rebound after
+payment, and a real matching digest is required for the already-charged review path. Because the RP-only
+metering catch absorbs a lost-decision charge fault and still returns `prepared`, the review-step
+guard — not the prepare — is what prevents an uncharged execution. The refusal's recorded head is the
+RESOLVED admitted head, never a nullable event head. The artifact-only window likewise refuses an
+artifact above the CURRENT workspace bound with the existing atomic `review.input.oversized` record
+(that bound as the limit), never a retryable fault. The document itself
+is still bounded before the exec (`RUNNER_DOCUMENT_MAX_BYTES`) as a defence for an admitted input. A snapshot above that bound is a DETERMINISTIC refusal — the
+phase returns a terminal `review.input.oversized` record without charging, so the reservation the
+preflight made is surrendered and no paid call starts. Its carrier and its one classified diagnostic
+(measured bytes, limit and the heaviest retained field NAMES — attribution hints, never a partition and
+never a value) commit in ONE D1 batch, and a replay CONSUMES the first recorded refusal instead of
+re-reading the mutable bound.
+
+An admission is bound to the ARTIFACT it approved: the FULL serialized snapshot (report context, target
+bodies, recheck targets and evidence) is stored as the attempt's workflow input BEFORE the charge and
+the decision records its digest, head, bytes and effective limit. The Workflow's `prepare` step hands
+over only a REFERENCE (attempt, head, bytes, digest) — the `STEP_RESULT_MAX_BYTES` bound applies to
+that step result, never to the input — and the `review` step resolves the reference from D1 before any
+paid launch; an absent, corrupt or mismatched artifact throws (no paid work, no second artifact), and a
+rebuilt snapshot that differs never replaces the admitted input. Scheduled collect resolves the same
+artifact by the attempt's stored row, with no projection: the full input is what both the paid step and
+recovery work from. An admitted snapshot keeps the existing charge path unchanged. A snapshot that cannot be serialized,
+does not round-trip, cannot be stored or would redefine an existing input also REFUSES the paid step;
+only the size refusal is terminal-by-classification — the others remain ordinary retryable failures.
 
 `reconcileReviewRoute` runs the adoption family before the generic lanes:
 
@@ -697,6 +768,14 @@ REFUSES the paid step.
   collect/publish failure goes through the existing failure settlement. At/after the attempt's frozen
   deadline the existing failure classification and `cleanupAttempt` own it — the clock is never
   extended.
+- The artifact is verified against its admission (head, UTF-8 size, digest) BEFORE both adoption
+  branches: a same-attempt, same-head replacement with different bytes is never collected or
+  published. A mismatch inside the window re-arms; at/after the deadline it settles the SAME terminal
+  failure on the ADMISSION's head with no prepared bytes, then cleans up; a `failed` journal is
+  settlement-only at ANY point in the window — it published no body, so the expiry guard admits it and
+  the attempt lands its OWN terminal failure and cleanup (a non-failed journal still owns the
+  outcome). The mismatch therefore cannot hold an already-paid result open without a terminal
+  disposition, and never publishes unapproved content.
 
 Generic isolation: a snapshot-backed persisted attempt with no refusal, no failure record and no
 landed effect is excluded from `listIncompleteSettlements`, `replayEligibleSql`,

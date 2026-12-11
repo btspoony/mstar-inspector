@@ -11,6 +11,7 @@ import {
   type CustomProviderModelsMeta,
 } from "../dashboard/app-config-store";
 import { createSecretbox } from "../dashboard/secretbox";
+import { hasUsageEventForExecutionToken } from "../store/usage-store";
 import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
@@ -20,6 +21,7 @@ import { redactDocument, redactExactSecrets, redactReviewOutput, redactReviewOut
 import {
   EXEC_TIMEOUT_GIT_MS,
   POST_RUNNER_READ_TIMEOUT_MS,
+  RUNNER_DOCUMENT_MAX_BYTES,
   STEP_RESULT_MAX_BYTES,
   STEP_RESULT_SAFETY_BYTES,
   type RunnerBudgetAnchor,
@@ -423,6 +425,58 @@ SET state = 'launched', launched_at_ms = ?
 WHERE attempt_id = ? AND state = 'provisioned'
 `;
 
+/**
+ * The launch-time DECISION fence: the paid step may start only while the
+ * attempt's admission still binds EXACTLY the runner configuration this
+ * callback measured, and no no-charge refusal has replaced it. A competing
+ * callback that rebound or charged a different configuration wins the race at
+ * this statement, so a stale runner never executes.
+ */
+const CLAIM_LAUNCH_DECISION_SQL = `
+UPDATE review_launches
+SET state = 'launched', launched_at_ms = ?
+WHERE attempt_id = ? AND state = 'provisioned'
+  AND EXISTS (SELECT 1 FROM review_attempt_handoffs h
+               WHERE h.attempt_id = ?
+                 AND h.settled_ms IS NULL
+                 AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL
+                 AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?)
+`;
+
+/** The paid step's decision moved under this callback: nothing may launch. */
+export class ConfigDecisionMovedError extends Error {
+  constructor(
+    attemptId: string,
+    /**
+     * Whether a usage row for THIS attempt proved the charge before the decision
+     * moved. Public wording must never claim a charge that is not durable.
+     */
+    readonly charged: boolean,
+  ) {
+    super(`attempt ${attemptId}: the provider configuration decision moved before the paid step — refusing to launch`);
+    this.name = "ConfigDecisionMovedError";
+  }
+}
+
+/** Whether the handoff still binds this exact configuration (and no refusal). */
+async function decisionStillHolds(
+  db: D1Like,
+  attemptId: string,
+  providerConfigDigest: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present FROM review_attempt_handoffs h
+        WHERE h.attempt_id = ?
+          AND h.settled_ms IS NULL
+          AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL
+          AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`,
+    )
+    .bind(attemptId, providerConfigDigest)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
 const COMPLETE_LAUNCH_SQL = `
 UPDATE review_launches
 SET state = 'persisted', persisted_at_ms = ?, result_json = ?, gate_secrets_enc = ?, result_outcome = 'persisted'
@@ -658,7 +712,8 @@ export type LaunchClaim =
   | { ok: false; reason: "already-launched" }
   | { ok: false; reason: "persisted"; execution: ReviewAttemptExecution }
   | { ok: false; reason: "failed" }
-  | { ok: false; reason: "no-claim" };
+  | { ok: false; reason: "no-claim" }
+  | { ok: false; reason: "decision-moved" };
 
 /**
  * Claim the right to provision this attempt's container. `claimed` means THIS
@@ -744,9 +799,27 @@ export async function claimReviewLaunch(
   db: D1Like,
   attemptId: string,
   nowMs: number,
+  /**
+   * The exact provider configuration this callback measured. When given, the
+   * claim is a CAS on the durable admission binding: a competing callback that
+   * rebound or charged another configuration makes this launch lose.
+   */
+  decision?: { providerConfigDigest: string },
 ): Promise<LaunchClaim> {
-  const written = await db.prepare(CLAIM_LAUNCH_SQL).bind(nowMs, attemptId).run();
+  const written =
+    decision === undefined
+      ? await db.prepare(CLAIM_LAUNCH_SQL).bind(nowMs, attemptId).run()
+      : await db
+          .prepare(CLAIM_LAUNCH_DECISION_SQL)
+          .bind(nowMs, attemptId, attemptId, decision.providerConfigDigest)
+          .run();
   if (written.meta.changes === 1) return { ok: true };
+  if (
+    decision !== undefined &&
+    !(await decisionStillHolds(db, attemptId, decision.providerConfigDigest))
+  ) {
+    return { ok: false, reason: "decision-moved" };
+  }
   const verdict = launchVerdict(await readReviewLaunch(db, attemptId));
   switch (verdict.kind) {
     case "persisted":
@@ -2777,6 +2850,62 @@ export async function prepareReviewAttempt(input: {
 }
 
 /**
+ * The provider configuration the runner document carries: converted model chains
+ * and custom declarations, exactly as they are serialized into the document.
+ */
+export function runnerProviderConfig(
+  modelOverrides: Record<string, string> | undefined,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+): {
+  modelOverrides: Record<string, string> | undefined;
+  customProviders: CustomProviderDeclaration[] | undefined;
+} {
+  const customProviderIds: ReadonlySet<string> = new Set(
+    (customProviders ?? []).map((provider) => provider.provider_id),
+  );
+  return {
+    modelOverrides:
+      modelOverrides === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(modelOverrides).map(([role, chain]) => [
+              role,
+              runtimeModelChain(chain, customProviderIds),
+            ]),
+          ),
+    customProviders:
+      customProviders === undefined ? undefined : customProviders.map(toRunnerCustomProvider),
+  };
+}
+
+/**
+ * The provider-configuration members the runner document adds outside the
+ * artifact, serialized exactly as the document carries them.
+ */
+export function runnerProviderConfigJson(
+  modelOverrides: Record<string, string> | undefined,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+): string {
+  const config = runnerProviderConfig(modelOverrides, customProviders);
+  return JSON.stringify({
+    ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
+    ...(config.customProviders !== undefined ? { customProviders: config.customProviders } : {}),
+  });
+}
+
+/**
+ * The UTF-8 size of those members. Measured before admission, because model
+ * overrides have no fixed bound: an assembled configuration that cannot fit the
+ * transport must be refused as oversize input rather than fail after the charge.
+ */
+export function runnerProviderConfigDocumentBytes(
+  modelOverrides: Record<string, string> | undefined,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+): number {
+  return new TextEncoder().encode(runnerProviderConfigJson(modelOverrides, customProviders)).byteLength;
+}
+
+/**
  * `runReviewAttempt` takes the prepared checkout, writes the runner input,
  * makes the blocking paid call at the attempt's absolute deadline and collects
  * the result documents. The caller's failure path reads the same
@@ -2810,6 +2939,11 @@ export async function runReviewAttempt(input: {
   seats?: number;
   progress: ReviewAttemptProgress;
   attemptId: string;
+  /**
+   * The admitted provider decision this callback resolved. Present on every
+   * attempt with a decision row; the launch claim is then a CAS on it.
+   */
+  decision?: { providerConfigDigest: string };
   targetId?: string;
   usageWorkspaceId?: string;
 }): Promise<ReviewAttemptExecution> {
@@ -2889,31 +3023,32 @@ export async function runReviewAttempt(input: {
   const customProviderIds: ReadonlySet<string> = new Set(
     (customProviders ?? []).map((provider) => provider.provider_id),
   );
-  const runnerModelOverrides =
-    modelOverrides === undefined
-      ? undefined
-      : Object.fromEntries(
-          Object.entries(modelOverrides).map(([role, chain]) => [
-            role,
-            runtimeModelChain(chain, customProviderIds),
-          ]),
-        );
+  const runnerProvider = runnerProviderConfig(modelOverrides, customProviders);
+  const runnerModelOverrides = runnerProvider.modelOverrides;
+  const runnerCustomProviders = runnerProvider.customProviders;
   const runnerInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
     capabilityHosts: [],
     outerDeadlineEpochMs: deadlineMs,
     ...(runnerModelOverrides !== undefined ? { modelOverrides: runnerModelOverrides } : {}),
-    ...(customProviders !== undefined
-      ? { customProviders: customProviders.map(toRunnerCustomProvider) }
-      : {}),
+    ...(runnerCustomProviders !== undefined ? { customProviders: runnerCustomProviders } : {}),
     ...(recheckInput !== undefined ? { recheck: recheckInput } : {}),
     ...(recheckAssignmentMaxBytes !== undefined ? { recheckAssignmentMaxBytes } : {}),
     ...(prContext !== undefined ? { prContext } : {}),
     ...(seats !== undefined ? { seats } : {}),
     tokenUsageNonce,
   };
-  const runnerInputStdin = toBase64Utf8(JSON.stringify(runnerInput));
+  // The document WRITTEN to stdin is artifact + provider configuration + framing:
+  // bound the document itself, not only the artifact, before any exec.
+  const runnerInputJson = JSON.stringify(runnerInput);
+  const runnerInputBytes = new TextEncoder().encode(runnerInputJson).byteLength;
+  if (runnerInputBytes > RUNNER_DOCUMENT_MAX_BYTES) {
+    throw new Error(
+      `the runner input document is ${runnerInputBytes} bytes, above its ${RUNNER_DOCUMENT_MAX_BYTES}-byte transport bound`,
+    );
+  }
+  const runnerInputStdin = toBase64Utf8(runnerInputJson);
   const inputWriteWindowMs = deadlineMs - Date.now();
   const writeInput = await runReviewEntryCommand(
     sandbox,
@@ -2975,7 +3110,12 @@ export async function runReviewAttempt(input: {
   }
   let launch: LaunchClaim;
   try {
-    launch = await claimReviewLaunch(deps.env.DB, attemptId, Date.now());
+    launch = await claimReviewLaunch(
+      deps.env.DB,
+      attemptId,
+      Date.now(),
+      input.decision === undefined ? undefined : { providerConfigDigest: input.decision.providerConfigDigest },
+    );
   } catch (err) {
     if (err instanceof AttemptUnknownError) throw err;
     const detail = redactExactSecrets(
@@ -2992,6 +3132,15 @@ export async function runReviewAttempt(input: {
     if (launch.reason === "persisted") {
       progress.runnerReturned = true;
       return launch.execution;
+    }
+    if (launch.reason === "decision-moved") {
+      // Payment is proven only by the attempt's own durable usage row; a lost
+      // read means "cannot prove a charge", so the honest wording is used.
+      const charged = await hasUsageEventForExecutionToken(
+        deps.env.DB,
+        `usage-attempt:${attemptId}`,
+      ).catch(() => false);
+      throw new ConfigDecisionMovedError(attemptId, charged);
     }
     throw new AttemptUnknownError(
       `attempt ${attemptId}: another entry owns the paid step (${launch.reason}) — refusing a second launch`,

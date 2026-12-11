@@ -1,7 +1,22 @@
 /** Review attempt budget: see docs/specs/architecture/review-budget.md. */
 
-import { CHECK_TERMINALIZE_DEFAULT, getReviewAttemptCap, type DegradedReason } from "./dashboard/runtime-config-store";
+import {
+  CHECK_TERMINALIZE_DEFAULT,
+  RuntimeConfigError,
+  UnknownWorkspaceError,
+  getReviewAttemptCap,
+  type DegradedReason,
+} from "./dashboard/runtime-config-store";
 import type { DashboardD1 } from "./dashboard/users";
+import {
+  MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+  MAX_CUSTOM_PROVIDER_COUNT,
+  MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+  MAX_KEYS_PER_PROVIDER,
+  MAX_PROVIDER_KEY_LENGTH,
+} from "./dashboard/app-config-store";
+import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "./contracts/provider-models";
+import { MAX_EXEC_STDIN_BYTES } from "./contracts/exec-bounds";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../packages/shared/src/runtime";
 import type { LimitedBy } from "../packages/shared/src/budget-exhausted-wire";
 
@@ -13,6 +28,195 @@ import type { LimitedBy } from "../packages/shared/src/budget-exhausted-wire";
  */
 export const STEP_RESULT_MAX_BYTES = 1_048_576;
 export const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
+
+/**
+ * Stdin bytes reserved for credential material sharing the exec transport with
+ * the runner-input document: two provider blobs at the EXISTING per-provider
+ * bounds (`MAX_KEYS_PER_PROVIDER` keys of `MAX_PROVIDER_KEY_LENGTH` each).
+ */
+export const ARTIFACT_STDIN_RESERVE_BYTES = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROVIDER_KEY_LENGTH;
+
+/**
+ * The document WRITTEN to the sandbox stdin: the runner input, base64-encoded.
+ * Its raw JSON ceiling is `floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3` —
+ * 1,523,712 bytes, with base64 at exactly `MAX_EXEC_STDIN_BYTES - reserve`.
+ */
+export const RUNNER_DOCUMENT_MAX_BYTES =
+  Math.floor((MAX_EXEC_STDIN_BYTES - ARTIFACT_STDIN_RESERVE_BYTES) / 4) * 3;
+
+/** JSON room one model id needs beyond the id itself (quotes, separators, a label). */
+const MODEL_ID_JSON_OVERHEAD_BYTES = 64;
+
+/** JSON room one provider entry needs beyond its base URL and model ids. */
+const PROVIDER_ENTRY_OVERHEAD_BYTES = 512;
+
+/** The document's own fixed members: worktree path, deadline, nonce, seats, recheck budget. */
+export const RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES = 4 * 1024;
+
+/**
+ * Custom provider declarations at EVERY supported bound (`MAX_CUSTOM_PROVIDER_COUNT`
+ * providers, each a base URL and up to `MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of
+ * `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters) plus their JSON shape.
+ */
+export const CUSTOM_PROVIDER_MAX_BYTES =
+  MAX_CUSTOM_PROVIDER_COUNT *
+  (MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH +
+    MAX_CUSTOM_PROVIDER_MODEL_IDS * (MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH + MODEL_ID_JSON_OVERHEAD_BYTES) +
+    PROVIDER_ENTRY_OVERHEAD_BYTES);
+
+/**
+ * Provider configuration the runner document carries OUTSIDE the artifact:
+ * custom declarations at every supported bound plus the document framing. Model
+ * overrides have no fixed bound, so the ADMISSION also measures the assembled
+ * configuration exactly (`documentFitsTransport`) before anything is charged.
+ */
+export const PROVIDER_CONFIG_RESERVE_BYTES = CUSTOM_PROVIDER_MAX_BYTES + RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES;
+
+/**
+ * The largest review ARTIFACT, i.e. the admission ceiling: the document ceiling
+ * less the provider-configuration reserve — 1,302,528 bytes. Derived from the
+ * exec stdin transport, NOT from the Workflow step result: a step hands over an
+ * artifact REFERENCE, so `STEP_RESULT_MAX_BYTES` stays a separate step invariant
+ * far above any reference. It is also the absent-row fallback of the workspace
+ * adoption-input setting — one ceiling, never a parallel runtime copy.
+ */
+export const WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES;
+
+/**
+ * Whether an admitted artifact plus the provider configuration the document will
+ * carry fit the transport ceiling. Measured BEFORE charging, so a document that
+ * cannot be written is refused as oversize input instead of failing after the
+ * charge.
+ */
+export function documentFitsTransport(artifactBytes: number, providerConfigBytes: number): boolean {
+  return (
+    artifactBytes + providerConfigBytes + RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES <= RUNNER_DOCUMENT_MAX_BYTES
+  );
+}
+
+/** The smallest adoption-input bound a workspace may store: one byte. */
+export const WORKSPACE_ADOPTION_INPUT_MIN_BYTES = 1;
+
+/** The effective adoption-input bound plus whether the read could be trusted. */
+export type WorkspaceAdoptionInputBound = {
+  maxBytes: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+/**
+ * The platform ceiling an absent or unreadable choice resolves to. A read that
+ * could not be trusted still answers the SAME ceiling: it must never invent a
+ * stricter bound the workspace never chose.
+ */
+function ceilingBound(reason?: DegradedReason): WorkspaceAdoptionInputBound {
+  return {
+    maxBytes: WORKFLOW_INPUT_MAX_BYTES,
+    min: WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
+    max: WORKFLOW_INPUT_MAX_BYTES,
+    degraded: reason !== undefined,
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+/**
+ * The workspace's adoption-input bound — the tenant face's read. NULL (the
+ * absent choice) is the platform ceiling with no degraded flag; a stored value
+ * outside 1..ceiling, a missing or retired workspace, a row without the column,
+ * or a failed read answers that same ceiling with `degraded: true` and never
+ * throws — collection must still run.
+ */
+export async function getWorkspaceAdoptionInputMaxBytes(
+  db: DashboardD1,
+  workspaceId: string,
+): Promise<WorkspaceAdoptionInputBound> {
+  let row: { value?: unknown } | null;
+  try {
+    row = await db
+      .prepare(
+        "SELECT adoption_input_max_bytes AS value FROM workspaces WHERE id = ? AND deleted_at IS NULL",
+      )
+      .bind(workspaceId)
+      .first<{ value?: unknown }>();
+  } catch {
+    return ceilingBound("read-failed");
+  }
+  if (row === null) return ceilingBound("malformed");
+  if (row.value === undefined) return ceilingBound("malformed");
+  if (row.value === null) return ceilingBound();
+  if (
+    typeof row.value === "number" &&
+    Number.isInteger(row.value) &&
+    row.value >= WORKSPACE_ADOPTION_INPUT_MIN_BYTES &&
+    row.value <= WORKFLOW_INPUT_MAX_BYTES
+  ) {
+    return {
+      maxBytes: row.value,
+      min: WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
+      max: WORKFLOW_INPUT_MAX_BYTES,
+      degraded: false,
+    };
+  }
+  return ceilingBound("untrusted");
+}
+
+/**
+ * The audit ledger's trust rule for a stored bound: a canonical in-range
+ * integer is that value, anything else is NULL. Same rule as the concurrency
+ * ledger, so a corrupt row cannot enter the audit as a number nobody chose.
+ */
+const storedAdoptionBoundSql = (value: string) => `CASE
+      WHEN ${value} NOT GLOB '*[^0-9]*'
+       AND CAST(${value} AS INTEGER) BETWEEN ${WORKSPACE_ADOPTION_INPUT_MIN_BYTES} AND ${WORKFLOW_INPUT_MAX_BYTES}
+      THEN CAST(${value} AS INTEGER) ELSE NULL END`;
+
+const WORKSPACE_ADOPTION_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  SELECT ?1, ?2, 'workspace.adoption_input_max_bytes.set', 'workspace', ?3,
+         json_object('before', (SELECT ${storedAdoptionBoundSql("adoption_input_max_bytes")}
+                                  FROM workspaces WHERE id = ?3),
+                     'after', ?4),
+         ?5
+   WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?3 AND deleted_at IS NULL)`;
+
+const WORKSPACE_ADOPTION_UPDATE_SQL = `
+  UPDATE workspaces SET adoption_input_max_bytes = ?2
+   WHERE id = ?1 AND deleted_at IS NULL`;
+
+/**
+ * Set the workspace's adoption-input bound. An integer outside 1..ceiling is
+ * `invalid_value` with no row and no audit entry; an accepted value is audited
+ * with the actor and stored in ONE batch, and an unknown or retired workspace
+ * is `unknown_workspace`.
+ */
+export async function setWorkspaceAdoptionInputMaxBytes(
+  db: DashboardD1,
+  workspaceId: string,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < WORKSPACE_ADOPTION_INPUT_MIN_BYTES ||
+    value > WORKFLOW_INPUT_MAX_BYTES
+  ) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `adoption input bound must be an integer in ${WORKSPACE_ADOPTION_INPUT_MIN_BYTES}..${WORKFLOW_INPUT_MAX_BYTES}`,
+    );
+  }
+  const now = new Date().toISOString();
+  const [, update] = await db.batch([
+    db.prepare(WORKSPACE_ADOPTION_AUDIT_SQL).bind(crypto.randomUUID(), actor, workspaceId, value, now),
+    db.prepare(WORKSPACE_ADOPTION_UPDATE_SQL).bind(workspaceId, value),
+  ]);
+  if (update?.meta.changes === 1) return value;
+  throw new UnknownWorkspaceError(workspaceId);
+}
 
 /**
  * The one warn a degraded cap read owes. Its fields are this module's payload,

@@ -25,6 +25,19 @@ import { createConsumerHarness, failureRows, makePayload } from "../helpers/cons
 import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import { decideConclusion } from "../../src/pipeline/checks";
+import {
+  assertCustomProviderModelIds,
+  assertCustomProviderModelsMeta,
+} from "../../src/dashboard/app-config-store";
+import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
+import {
+  CUSTOM_PROVIDER_MAX_BYTES,
+  PROVIDER_CONFIG_RESERVE_BYTES,
+  RUNNER_DOCUMENT_MAX_BYTES,
+  STEP_RESULT_MAX_BYTES,
+  WORKFLOW_INPUT_MAX_BYTES,
+} from "../../src/review-budget";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import {
@@ -56,6 +69,9 @@ import {
   recordSettlementAttempt,
   listAdoptionSettlements,
   storeWorkflowInput,
+  recordInputAdmission,
+  readInputAdmission,
+  rebindInputAdmission,
   readAttemptHandoff,
   readKnownStopForCheck,
   readRecheckDuty,
@@ -95,7 +111,11 @@ const {
   settleAttemptFailure,
   settleAttemptFailureResult,
   decodeWorkflowInput,
-  encodeWorkflowInput,
+  admitAttemptInput,
+  WORKFLOW_INPUT_VERSION,
+  inspectWorkflowInput,
+  failureCodeOf,
+  WorkflowInputOverflowError,
   settleSkippedRow,
   transientFactsOf,
 } = await import("../../src/pipeline/review-attempt-execution");
@@ -114,6 +134,32 @@ import type { ChecksOctokit } from "../../src/pipeline/checks";
 
 const TEST_RUNNER_KEY = `${TEST_APP_ID}:${TEST_APP_ID}`; // composite appId:botId — consumer.ts writes it so; both equal this release
 const ATTEMPT_ID = "attempt-4b-0001";
+
+/** The adoption snapshot as the stored JSON string, at the platform ceiling. */
+function snapshotJson(ref: AttemptRef, prepared: PreparedAttempt): string {
+  const inspected = inspectWorkflowInput(ref, prepared, WORKFLOW_INPUT_MAX_BYTES);
+  if (inspected.kind !== "ok") {
+    throw new Error(`the test prepared attempt has no encodable snapshot (${inspected.kind})`);
+  }
+  return inspected.json;
+}
+
+/** The admission a stored artifact must have: the route verifies it exactly. */
+async function recordAdmission(db: TestD1, attemptId: string, headSha: string, json: string): Promise<void> {
+  const { sha256Hex } = await import("../../src/pipeline/review-threads");
+  await recordInputAdmission(db as never, {
+    attemptId,
+    admission: {
+      code: "review.input.admitted",
+      headSha,
+      bytes: new TextEncoder().encode(json).byteLength,
+      limit: WORKFLOW_INPUT_MAX_BYTES,
+      digest: await sha256Hex(json),
+    },
+    nowMs: Date.now(),
+  });
+}
+
 const SCOPE: Scope = {
   appId: TEST_APP_ID,
   installationId: 123,
@@ -309,6 +355,66 @@ describe("createCheckSettlement", () => {
 
     expect(await settlement.abandon(HANDLE, "proof is not durable", { outcome: "publication-unknown" })).toBe(true);
     expect(abandoned).toEqual({ reason: "proof is not durable", outcome: "publication-unknown" });
+  });
+
+  /** The give-up lane freezes its category from the outcome the send carried. */
+  async function giveUp(
+    terminalize: () => Promise<void>,
+    checkBudgets: { terminalizeMs: number; updateMs: number; degraded: boolean } | null,
+    call: (settlement: ReturnType<typeof createCheckSettlement>) => Promise<unknown> = (settlement) =>
+      settlement.terminalize(null, "input-refused"),
+  ): Promise<{ outcome?: string; inheritedHeadSha?: string; budgetExhaustion?: unknown } | undefined> {
+    const { deps } = await makeDeps();
+    let abandoned: { outcome?: string; inheritedHeadSha?: string; budgetExhaustion?: unknown } | undefined;
+    deps.checks = {
+      begin: async () => HANDLE,
+      terminalize,
+      abandonTerminalize: async (input) => {
+        abandoned = {
+          outcome: input.outcome,
+          inheritedHeadSha: input.inheritedHeadSha,
+          budgetExhaustion: input.budgetExhaustion,
+        };
+        return true;
+      },
+    };
+    const settlement = createCheckSettlement({
+      deps,
+      payload: makePayload(),
+      attemptId: ATTEMPT_ID,
+      checkBudgets,
+      deadlineMs: Date.now() + 900_000,
+    });
+    settlement.handle = HANDLE;
+    await call(settlement);
+    return abandoned;
+  }
+
+  test("a terminalize hook fault hands the refusal outcome to the give-up freeze", async () => {
+    expect((await giveUp(async () => { throw new Error("hook exploded"); }, null))?.outcome).toBe("input-refused");
+  });
+
+  test("a terminalize budget timeout hands the refusal outcome to the give-up freeze", async () => {
+    expect(
+      (await giveUp(() => new Promise<void>(() => {}), { terminalizeMs: 5, updateMs: 5, degraded: false }))?.outcome,
+    ).toBe("input-refused");
+  });
+
+  test("a give-up keeps the inherited head, so an inherited verdict is not downgraded", async () => {
+    const inheritedHeadSha = "fedcba9876543210fedcba9876543210fedcba98";
+    for (const terminalize of [
+      async () => {
+        throw new Error("hook exploded");
+      },
+      () => new Promise<void>(() => {}),
+    ]) {
+      const abandoned = await giveUp(
+        terminalize,
+        { terminalizeMs: 5, updateMs: 5, degraded: false },
+        (settlement) => settlement.terminalize(null, "skipped", inheritedHeadSha),
+      );
+      expect(abandoned).toMatchObject({ outcome: "skipped", inheritedHeadSha });
+    }
   });
 });
 
@@ -2599,8 +2705,9 @@ describe("the SEC-01 publish gate", () => {
 
   test("a recovered snapshot keeps the shipped recheck round's attribution and duty", async () => {
     // The snapshot exists for a host that lost its instance: the recovered
-    // collect must account the SAME shipped round the live invocation did, with
-    // the recheck input's presence (never its bodies) carried across the encode.
+    // collect must account the SAME shipped round the live invocation did. The
+    // durable artifact keeps the FULL paid input; the collect/publish boundary
+    // works from its compact projection.
     const { deps, db, ref, prepared } = await reviewedEcho("plain text", false, async (seedDb) => {
       await seedPriorPublication(seedDb);
       await seedOpenTarget(seedDb);
@@ -2616,8 +2723,7 @@ describe("the SEC-01 publish gate", () => {
       });
     });
     expect(prepared.recheckInput).toBeDefined();
-    const json = encodeWorkflowInput(ref, prepared);
-    if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+    const json = snapshotJson(ref, prepared);
     const decoded = decodeWorkflowInput(json, {
       attemptId: ref.attemptId,
       payload: ref.payload,
@@ -2626,13 +2732,11 @@ describe("the SEC-01 publish gate", () => {
     });
     if (decoded === null) throw new Error("the snapshot did not round-trip");
 
-    expect(decoded.prepared.recheckInput).toMatchObject({
-      schema: prepared.recheckInput!.schema,
-      headSha: prepared.recheckInput!.headSha,
-      targets: [],
-      evidence: [],
-    });
-
+    // The artifact carries the shipped round's full input, bodies included — this
+    // is what a Workflow's paid replay receives.
+    expect(decoded.prepared.recheckInput).toEqual(prepared.recheckInput);
+    expect(decoded.prepared.recheckInput?.evidence.length).toBeGreaterThan(0);
+    // Collect receives the SAME full input the paid path did: no projection.
     await collectAttempt(deps, decoded.ref, decoded.prepared);
 
     // The recovered round still emits its attribution and records the shipped
@@ -3873,8 +3977,26 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     if (!("failure" in failed)) throw new Error(`collect did not fail: ${failed.kind}`);
     expect(failed.failure.class).toBe("budget");
 
+    // The prepare step's recorded result is the artifact REFERENCE, not the input:
+    // build it from the admission the prepare phase recorded.
+    const admissionLeaf = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputAdmission' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    if (admissionLeaf.leaf === null) throw new Error("prepare did not record its admission");
+    const admission = JSON.parse(admissionLeaf.leaf) as { headSha: string; bytes: number; digest: string };
     const store = new Map<string, unknown>([
-      ["prepare", prepared],
+      [
+        "prepare",
+        {
+          kind: "prepared",
+          artifact: {
+            attemptId: ATTEMPT_ID,
+            headSha: admission.headSha,
+            bytes: admission.bytes,
+            digest: admission.digest,
+          },
+        },
+      ],
       ["review", reviewed],
       ["collect", failed],
     ]);
@@ -4544,8 +4666,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         // must carry the same instant the snapshot names.
         deadlineMs: base.ref.deadlineMs,
       });
-      const json = encodeWorkflowInput(base.ref, base.prepared);
-      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      const json = snapshotJson(base.ref, base.prepared);
       await storeWorkflowInput(base.db as never, {
         attemptId: ATTEMPT_ID,
         deliveryKey: deliveryKeyOf(payload),
@@ -4553,12 +4674,326 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         dueMs,
         nowMs: Date.now(),
       });
+      await recordAdmission(base.db as never, ATTEMPT_ID, base.prepared.headSha, json);
       return { ...base, payload, json };
     }
 
     function routeEnv(db: TestD1) {
       return { DB: db as never, REVIEW_QUEUE: { send: async () => {} } as never };
     }
+
+    test("a stored artifact replaced after admission is never collected", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // Same attempt, same head, VALID JSON — different content.
+      const stored = db.raw
+        .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { json: string };
+      const parsed = JSON.parse(stored.json) as { prepared: { diffText: string } };
+      parsed.prepared.diffText = `${parsed.prepared.diffText}\n+replaced`;
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
+        .run(JSON.stringify(parsed), ATTEMPT_ID);
+      const runs = paidRuns();
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env, Date.now());
+
+      // Nothing was collected or published, the lane re-armed, and the mismatch
+      // is stated as an operator fact.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+      expect(
+        (db.raw
+          .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+          .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number | null }).adoption_next_attempt_ms,
+      ).not.toBeNull();
+      const events = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'",
+        )
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(events.some((event) => (JSON.parse(event.data_json) as { reason?: string }).reason === "artifact-mismatch")).toBe(
+        true,
+      );
+    });
+
+    test("a legacy handoff without a recorded admission keeps the pre-change adoption path", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // A handoff written before the admission contract: no decision to verify.
+      db.raw
+        .prepare(
+          "UPDATE review_attempt_handoffs SET payload_json = json_remove(payload_json, '$.knownInputAdmission') WHERE attempt_id = ?",
+        )
+        .run(ATTEMPT_ID);
+      expect(await readInputAdmission(db as never, ATTEMPT_ID)).toBeNull();
+      const runs = paidRuns();
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+
+      await reconcileReviewRoute(env, Date.now());
+
+      // Collected and published from the stored snapshot, never re-paid.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+      expect(failureRows(db)).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+    });
+
+    /** Replace the stored artifact with VALID JSON the admission never approved. */
+    function replaceStoredArtifact(db: TestD1): void {
+      const stored = db.raw
+        .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { json: string };
+      const parsed = JSON.parse(stored.json) as { prepared: { diffText: string } };
+      parsed.prepared.diffText = `${parsed.prepared.diffText}\n+replaced`;
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
+        .run(JSON.stringify(parsed), ATTEMPT_ID);
+    }
+
+    test("an expired mismatched artifact settles its failure without trusting the bytes", async () => {
+      const recorder = checkRecorder();
+      const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      replaceStoredArtifact(db);
+      const runs = paidRuns();
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // The frozen clock ran out: the failure is written on the admission's
+      // identity, and none of the replaced bytes are collected or published.
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      expect(rows[0]!.error).toContain("admitted artifact");
+      const handoff = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null };
+      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      const events = db.raw
+        .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(
+        events.some((row) => (JSON.parse(row.data_json) as { reason?: string }).reason === "artifact-mismatch-expired"),
+      ).toBe(true);
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+    });
+
+    /** Seed a FAILED publication journal owned by this attempt. */
+    function seedFailedJournal(db: TestD1, payload: ReviewJobPayload): void {
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'review', 'failed', ?, NULL, 1, 'pending', 1, 1)`,
+        )
+        .run(
+          "pub-failed-mismatch",
+          payload.botRef!.appId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          SHA,
+          JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+        );
+    }
+
+    test("an uncharged rebind is a CAS on the prior binding and loses to a charge", async () => {
+      const recorder = checkRecorder();
+      const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      // The fixture settles its handoff and owns a persisted launch; the rebind's
+      // own guards are what this test proves, so start from an unsettled,
+      // not-yet-launched attempt.
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      db.raw
+        .prepare(
+          `UPDATE review_launches
+              SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                  result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+            WHERE attempt_id = ?`,
+        )
+        .run(ATTEMPT_ID);
+      // The fixture's own charge must not mask the CAS under test; a charge is
+      // added back deliberately below.
+      db.raw.prepare("DELETE FROM usage_events WHERE execution_token = ?").run(`usage-attempt:${ATTEMPT_ID}`);
+      const admission = await readInputAdmission(db as never, ATTEMPT_ID);
+      expect(admission).not.toBeNull();
+      const prior = admission!.providerConfigDigest ?? null;
+      const rebind = (digest: string, priorDigest: string | null) =>
+        rebindInputAdmission(db as never, {
+          attemptId: ATTEMPT_ID,
+          priorProviderConfigDigest: priorDigest,
+          admission: { ...admission!, providerConfigBytes: 1, providerConfigDigest: digest },
+          nowMs: Date.now(),
+        });
+
+      // The first writer wins against the binding it read...
+      expect(await rebind("c".repeat(64), prior)).toBe(true);
+      // ...a second writer that read the OLD binding loses the CAS...
+      expect(await rebind("d".repeat(64), prior)).toBe(false);
+      // ...and reading the CURRENT binding wins again.
+      expect(await rebind("e".repeat(64), "c".repeat(64))).toBe(true);
+      expect((await readInputAdmission(db as never, ATTEMPT_ID))?.providerConfigDigest).toBe("e".repeat(64));
+
+      // A durable charge blocks every rebind.
+      db.raw
+        .prepare(
+          `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+           VALUES ('review-rebind', 1, ?, 'default', ?)`,
+        )
+        .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      // A settled attempt blocks it too.
+      db.raw.prepare("DELETE FROM usage_events WHERE execution_token = ?").run(`usage-attempt:${ATTEMPT_ID}`);
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(1, ATTEMPT_ID);
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      expect((await readInputAdmission(db as never, ATTEMPT_ID))?.providerConfigDigest).toBe("e".repeat(64));
+
+      // The CLAIMED launch is equally final; an abandoned (never paid) row is not.
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+      const setLaunch = (sql: string): void => {
+        db.raw.prepare(sql).run(ATTEMPT_ID);
+      };
+      setLaunch(
+        "UPDATE review_launches SET state='launched', launched_at_ms=1, persisted_at_ms=NULL, failed_at_ms=NULL, abandoned_at_ms=NULL, result_json=NULL, result_outcome=NULL WHERE attempt_id=?",
+      );
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      setLaunch(
+        `UPDATE review_launches SET state='persisted', launched_at_ms=1, persisted_at_ms=1,
+                result_json='{"run":{"stdout":"","exitCode":0},"recheck":null,"report":null,"appliedProvider":null}',
+                result_outcome='persisted', failed_at_ms=NULL, abandoned_at_ms=NULL WHERE attempt_id=?`,
+      );
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      setLaunch(
+        "UPDATE review_launches SET state='failed', launched_at_ms=1, failed_at_ms=1, result_outcome='failed', persisted_at_ms=NULL, result_json=NULL, abandoned_at_ms=NULL WHERE attempt_id=?",
+      );
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(false);
+      setLaunch(
+        "UPDATE review_launches SET state='abandoned', abandoned_at_ms=1, launched_at_ms=NULL, persisted_at_ms=NULL, failed_at_ms=NULL, result_json=NULL, result_outcome=NULL WHERE attempt_id=?",
+      );
+      expect(await rebind("f".repeat(64), "e".repeat(64))).toBe(true);
+    });
+
+    /** The durable facts of a terminal mismatch settlement on a failed journal. */
+    function expectTerminalMismatch(db: TestD1, runs: number): void {
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.publish.deadline_spent");
+      expect(rows[0]!.error).toContain("admitted artifact");
+      const handoff = db.raw
+        .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+      // The durable effects ARE the ownership: the row landed and the attempt
+      // recorded it. (A frozen Check may still own its own conclusion.)
+      expect(handoff.settled_effects).toContain("failure-row");
+      expect(handoff.settled_effects).toContain("claim-stamp");
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(paidRuns()).toBe(runs);
+    }
+
+    test("a failed journal with a mismatched artifact settles terminally inside the window", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const { deps } = await makeDeps({ db });
+      const env = {
+        ...routeEnv(db),
+        pipeline: deps.env,
+        overrides: { getSandbox: h.overrides.getSandbox, createAppCommenter: () => h.fakeCommenter },
+        checks: recorder.checks,
+      } as never;
+      seedFailedJournal(db, payload);
+      replaceStoredArtifact(db);
+      const runs = paidRuns();
+      await acquireInflight(
+        db as never,
+        {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        },
+      );
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      // A failed journal published no body: this attempt owns its terminal
+      // failure, written on the admission's identity with no prepared bytes.
+      // Its frozen Check still owns the final settlement, so `settled_ms` —
+      // and therefore cleanup — stays open: the durable row and effects ARE
+      // the ownership here.
+      expectTerminalMismatch(db, runs);
+      // The deadline has NOT run out: the reason names the rejected journal,
+      // not the expiry.
+      const events = db.raw
+        .prepare(
+          "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'",
+        )
+        .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+      expect(
+        events.some((row) => (JSON.parse(row.data_json) as { reason?: string }).reason === "artifact-mismatch-failed-journal"),
+      ).toBe(true);
+      expect(db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID)).toHaveLength(1);
+    });
+
+    test("a failed journal already present at expiry settles terminally and cleans up", async () => {
+      const recorder = checkRecorder();
+      const { db, env, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      seedFailedJournal(db, payload);
+      replaceStoredArtifact(db);
+      const runs = paidRuns();
+      await acquireInflight(
+        db as never,
+        {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        },
+      );
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      expectTerminalMismatch(db, runs);
+      // No frozen Check in this fixture: terminal ownership permits the
+      // settlement AND its cleanup (the admission slot is released).
+      const handoff = db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null };
+      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      expect(db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID)).toEqual([]);
+    });
 
     test("the route adopts the stored result exactly once and never pays again", async () => {
       const recorder = checkRecorder();
@@ -5033,8 +5468,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       base.db.raw.prepare("DELETE FROM review_checks").run();
       // The snapshot is BUILT with the same expired instant: the frozen deadline
       // is part of the attempt's identity, not something to rewrite later.
-      const json = encodeWorkflowInput({ ...base.ref, deadlineMs: expiredDeadline }, base.prepared);
-      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      const json = snapshotJson({ ...base.ref, deadlineMs: expiredDeadline }, base.prepared);
       await storeWorkflowInput(base.db as never, {
         attemptId: ATTEMPT_ID,
         deliveryKey: deliveryKeyOf(payload),
@@ -5042,6 +5476,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         dueMs: expiredDeadline,
         nowMs: expiredDeadline,
       });
+      await recordAdmission(base.db as never, ATTEMPT_ID, base.prepared.headSha, json);
       const { deps } = await makeDeps({ db: base.db });
       const env = {
         ...routeEnv(base.db),
@@ -5084,8 +5519,10 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       const handoff = db.raw
         .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
         .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
-      expect(handoff.settled_ms).toEqual(expect.any(Number));
+      // The durable effects ARE the ownership: the row landed and the attempt
+      // recorded it. (A frozen Check may still own its own conclusion.)
       expect(handoff.settled_effects).toContain("failure-row");
+      expect(handoff.settled_effects).toContain("claim-stamp");
       // The receipt that landed the effect is the guarded insert's own.
       const events = db.raw
         .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'reconcile_settlement_replayed'")
@@ -5523,8 +5960,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // The headless delivery's snapshot must itself carry a null payload head:
       // the reviewed head is the authority, never an inferred one.
       const payload = { ...ref.payload, head_sha: null };
-      const json = encodeWorkflowInput({ ...ref, payload }, prepared);
-      if (json === null) throw new Error("the test prepared attempt has no encodable snapshot");
+      const json = snapshotJson({ ...ref, payload }, prepared);
       // The reviewed head is the only authority a headless delivery has.
       expect(
         decodeWorkflowInput(json, {
@@ -11002,5 +11438,721 @@ describe("the review-attempt log · fix 2 regressions", () => {
       }),
     ]);
     expect(classified[0]!.required_bytes as number).toBeGreaterThan(8_192);
+  });
+});
+
+describe("the adoption-input inspection and its typed refusal", () => {
+  type Prepared = Awaited<ReturnType<typeof prepareAttempt>>;
+
+  async function preparedAttempt(): Promise<{ ref: AttemptRef; prepared: PreparedAttempt }> {
+    const { deps } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    const step: Prepared = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    return { ref, prepared: step.prepared };
+  }
+
+  test("the exact byte boundary is accepted and one byte over is refused with the measurement", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    // Measure the full input: the hard boundary is the refusal, and no
+    // projection is ever applied to fit the bound.
+    const plain = prepared;
+    const at = inspectWorkflowInput(ref, plain, WORKFLOW_INPUT_MAX_BYTES);
+    if (at.kind !== "ok") throw new Error(`the fixture snapshot does not fit the ceiling: ${at.kind}`);
+    const bytes = new TextEncoder().encode(at.json).byteLength;
+    expect(bytes).toBe(at.bytes);
+    expect(inspectWorkflowInput(ref, plain, bytes)).toEqual({ ...at, limit: bytes });
+    expect(inspectWorkflowInput(ref, plain, bytes - 1)).toMatchObject({ kind: "overflow", bytes, limit: bytes - 1 });
+  });
+
+  test("the bound is measured in UTF-8 bytes, never in code units", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const ascii = { ...prepared, diffText: "a".repeat(20_000) };
+    const wide = { ...prepared, diffText: "é".repeat(20_000) };
+    const fitted = inspectWorkflowInput(ref, ascii, WORKFLOW_INPUT_MAX_BYTES);
+    if (fitted.kind !== "ok") throw new Error(`the ascii snapshot does not fit: ${fitted.kind}`);
+    const limit = new TextEncoder().encode(fitted.json).byteLength;
+    expect(inspectWorkflowInput(ref, ascii, limit).kind).toBe("ok");
+    const overflow = inspectWorkflowInput(ref, wide, limit);
+    if (overflow.kind !== "overflow") throw new Error(`the multibyte snapshot was not refused: ${overflow.kind}`);
+    expect(overflow.limit).toBe(limit);
+    // Same character count, two bytes per character: exactly 20,000 more bytes.
+    expect(overflow.bytes).toBe(limit + 20_000);
+  });
+
+  test("a caller's bound can never raise the platform ceiling", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const overflow = inspectWorkflowInput(
+      ref,
+      { ...prepared, diffText: "x".repeat(WORKFLOW_INPUT_MAX_BYTES) },
+      WORKFLOW_INPUT_MAX_BYTES * 10,
+    );
+    if (overflow.kind !== "overflow") throw new Error(`the oversized snapshot was not refused: ${overflow.kind}`);
+    expect(overflow.limit).toBe(WORKFLOW_INPUT_MAX_BYTES);
+  });
+
+  test("overflow attributes the heaviest retained fields by name, never by value", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const marker = "LEAK-MARKER-VALUE";
+    const diffHeavy = inspectWorkflowInput(ref, { ...prepared, diffText: marker.repeat(1_000) }, 1_024);
+    if (diffHeavy.kind !== "overflow") throw new Error("a diff-heavy snapshot was not refused");
+    expect(diffHeavy.sections[0]).toBe("diffText");
+    expect(JSON.stringify(diffHeavy)).not.toContain(marker);
+
+    const targets = Array.from({ length: 40 }, (_, index) => ({
+      rowId: `row-${index}`,
+      findingId: `finding-${index}`,
+      original: {
+        title: "t",
+        body: "",
+        filePath: "src/a.ts",
+        lineStart: 1,
+        lineEnd: 1,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: null,
+      associationIds: Array.from({ length: 20 }, (_, id) => `association-${index}-${id}-${"y".repeat(40)}`),
+    }));
+    const targetHeavy = inspectWorkflowInput(ref, { ...prepared, diffText: "", targets }, 1_024);
+    if (targetHeavy.kind !== "overflow") throw new Error("a target-heavy snapshot was not refused");
+    expect(targetHeavy.sections[0]).toBe("targets");
+  });
+
+  test("absent optional fields are never named, and the result carries integers only", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    expect(prepared.recheckInput).toBeUndefined();
+    expect(prepared.prContext).toBeUndefined();
+    const overflow = inspectWorkflowInput(ref, prepared, 1);
+    if (overflow.kind !== "overflow") throw new Error("a 1-byte bound did not refuse the snapshot");
+    expect(overflow.sections).not.toContain("recheckInput");
+    expect(overflow.sections).not.toContain("prContext");
+    expect(Number.isInteger(overflow.bytes)).toBe(true);
+    expect(Number.isInteger(overflow.limit)).toBe(true);
+    expect(overflow.sections.length).toBeLessThanOrEqual(3);
+  });
+
+  test("a value that cannot be serialized stays a distinct outcome, never an overflow", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(inspectWorkflowInput(ref, { ...prepared, modelChain: circular as unknown as string }, 1)).toEqual({
+      kind: "unserializable",
+    });
+  });
+
+  test("the typed refusal classifies as a terminal review.input.oversized failure", () => {
+    const failure = phaseFailureRecord(
+      {
+        phase: "prepare",
+        stage: "pipeline",
+        headSha: SHA,
+        runnerReturned: false,
+        tier: "default",
+        budgetMs: 0,
+        changedLines: null,
+        sendAttemptPublicationId: null,
+      },
+      new WorkflowInputOverflowError(2_048, 1_024, ["diffText"], SHA),
+    );
+    expect(failure).toMatchObject({
+      class: "failure",
+      code: "review.input.oversized",
+      phase: "prepare",
+      // The resolved head rides the refusal: a replay has no prepared checkpoint.
+      headSha: SHA,
+    });
+    if (failure === null) throw new Error("the typed refusal produced no record");
+    expect(FAILURE_SUMMARIES[failureCodeOf(failure)]).toContain("Nothing was charged");
+  });
+
+  /** A prepared attempt on a db that owns its handoff and its admitted artifact. */
+  async function admittedFixture() {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    if (stored.json === null) throw new Error("the admitted artifact was not stored");
+    return { deps, db, ref, prepared: step.prepared, artifact: stored.json };
+  }
+
+  /** The same snapshot with a heavy target set a rebuild could produce. */
+  function largerSnapshot(prepared: PreparedAttempt): PreparedAttempt {
+    const targets = Array.from({ length: 60 }, (_, index) => ({
+      rowId: `row-${index}`,
+      findingId: `finding-${index}`,
+      original: {
+        title: "t",
+        body: "",
+        filePath: "src/a.ts",
+        lineStart: 1,
+        lineEnd: 1,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: null,
+      associationIds: Array.from({ length: 30 }, (_, id) => `association-${index}-${id}-${"y".repeat(60)}`),
+    }));
+    return { ...prepared, targets };
+  }
+
+  test("the admitted artifact keeps the FULL paid input and the replay returns it", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const target = {
+      rowId: "row-1",
+      findingId: "finding-1",
+      original: {
+        title: "A finding",
+        body: "the original finding body",
+        filePath: "src/a.ts",
+        lineStart: 3,
+        lineEnd: 4,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: { verdict: "still present", explanation: "the line is unchanged" },
+      associationIds: ["a-1"],
+    };
+    const full = {
+      ...prepared,
+      prContext: { prBody: "The PR body the report needs", issues: [{ number: 7, title: "An issue", body: "issue body" }] },
+      discussion: {
+        ...prepared.discussion,
+        items: [
+          {
+            source: "issue" as const,
+            associationId: null,
+            id: "comment-1",
+            author: "octocat",
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+            body: "a comment body",
+            ownAuthor: false,
+          },
+        ],
+      },
+      targets: [target],
+      recheckInput: {
+        schema: "mstar-recheck/1",
+        headSha: SHA,
+        targets: [target],
+        evidence: [{ kind: "comment", id: "c-1", body: "an evidence body" }],
+        discussion: { ...prepared.discussion, items: [] },
+      },
+    } as unknown as PreparedAttempt;
+
+    const admitted = await admitAttemptInput(deps, ref, full);
+    expect(admitted.kind).toBe("admitted");
+    if (admitted.kind !== "admitted") throw new Error("the full input was not admitted");
+
+    // A differing rebuild must not replace the artifact; the replay decodes the
+    // FULL stored paid input, not a compact projection.
+    const rebuilt: PreparedAttempt = { ...full, diffText: "a different rebuild" };
+    const replay = await admitAttemptInput(deps, ref, rebuilt);
+    expect(replay.kind).toBe("admitted");
+    if (replay.kind !== "admitted") throw new Error("the replay was not admitted");
+
+    const paid = replay.prepared;
+    expect(paid).toEqual(admitted.prepared);
+    expect(paid.prContext?.prBody).toBe("The PR body the report needs");
+    expect(paid.targets[0]?.original.body).toBe("the original finding body");
+    expect(paid.targets[0]?.lastAssessment).toMatchObject({ verdict: "still present" });
+    expect(paid.discussion.items[0]?.body).toBe("a comment body");
+    expect(paid.recheckInput?.evidence).toHaveLength(1);
+    expect(paid.recheckInput?.targets[0]?.original.body).toBe("the original finding body");
+    expect(paid.diffText).toBe(prepared.diffText);
+    // The durable artifact itself keeps those bytes.
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(stored.json).toContain("The PR body the report needs");
+    expect(stored.json).toContain("the original finding body");
+  });
+
+  test("a near-ceiling input is REFUSED before the charge when its provider config cannot fit", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    // Just under the artifact ceiling, so the ARTIFACT alone is admissible.
+    const probe = inspectWorkflowInput(ref, { ...prepared, diffText: "" }, WORKFLOW_INPUT_MAX_BYTES);
+    if (probe.kind !== "ok") throw new Error(`the probe artifact did not measure: ${probe.kind}`);
+    const nearCeiling = {
+      ...prepared,
+      diffText: "x".repeat(WORKFLOW_INPUT_MAX_BYTES - probe.bytes - 1_024),
+    };
+    const artifactOnly = inspectWorkflowInput(ref, nearCeiling, WORKFLOW_INPUT_MAX_BYTES);
+    if (artifactOnly.kind !== "ok") throw new Error(`the near-ceiling artifact did not measure: ${artifactOnly.kind}`);
+    expect(artifactOnly.bytes).toBeGreaterThan(1_000_000);
+    expect(artifactOnly.bytes).toBeLessThanOrEqual(WORKFLOW_INPUT_MAX_BYTES);
+
+    // The assembled document would not fit its transport: refused, as data.
+    const admitted = await admitAttemptInput(deps, ref, nearCeiling, {
+      bytes: RUNNER_DOCUMENT_MAX_BYTES,
+      digest: "0".repeat(64),
+    });
+    expect(admitted.kind).toBe("refused");
+    if (admitted.kind !== "refused") throw new Error("the oversized document was admitted");
+    expect(failureCodeOf(admitted.failure)).toBe("review.input.oversized");
+    // Nothing was stored for a paid run and the refusal is the recorded fact.
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(stored.json).toBeNull();
+  });
+
+  test("an ACCEPTED metadata-heavy configuration may exceed the nominal reserve and is refused per provider_config", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const probe = inspectWorkflowInput(ref, { ...prepared, diffText: "" }, WORKFLOW_INPUT_MAX_BYTES);
+    if (probe.kind !== "ok") throw new Error(`the probe artifact did not measure: ${probe.kind}`);
+    const nearCeiling = {
+      ...prepared,
+      diffText: "x".repeat(WORKFLOW_INPUT_MAX_BYTES - probe.bytes - 1_024),
+    };
+
+    // A VALID declaration whose per-model metadata makes the assembled
+    // configuration larger than the nominal reserve the ceiling subtracts.
+    const providers = Array.from({ length: 8 }, (_unused, index) => {
+      const modelIds = Array.from({ length: 128 }, (_id, model) =>
+        `model-${index}-${model}`.padEnd(128, "m"),
+      );
+      const modelsMeta = Object.fromEntries(
+        modelIds.map((id) => [id, { name: "n".repeat(96), contextWindow: 200_000 }]),
+      );
+      return {
+        provider_id: `provider-${index}`,
+        base_url: `https://${"h".repeat(2_048 - "https://".length - ".io/v1".length)}.io/v1`,
+        api: "openai-completions" as const,
+        model_ids: modelIds,
+        models_meta: modelsMeta,
+        api_keys: [],
+      };
+    });
+    for (const provider of providers) {
+      expect(() => assertCustomProviderModelIds(provider.model_ids)).not.toThrow();
+      expect(() => assertCustomProviderModelsMeta(provider.models_meta, provider.model_ids)).not.toThrow();
+    }
+    const providerConfigBytes = runnerProviderConfigDocumentBytes(undefined, providers as never);
+    expect(providerConfigBytes).toBeGreaterThan(PROVIDER_CONFIG_RESERVE_BYTES);
+
+    const admitted = await admitAttemptInput(deps, ref, nearCeiling, {
+      bytes: providerConfigBytes,
+      digest: "2".repeat(64),
+    });
+
+    // Refused pre-charge, attributed to the provider configuration — not to the
+    // artifact's heaviest fields, which fit on their own.
+    expect(admitted.kind).toBe("refused");
+    if (admitted.kind !== "refused") throw new Error("the oversized document was admitted");
+    expect(failureCodeOf(admitted.failure)).toBe("review.input.oversized");
+    const carrier = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputRefusal') AS refusal FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { refusal: string | null };
+    expect(JSON.parse(carrier.refusal!)).toMatchObject({ sections: ["provider_config"] });
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+      )
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    const eventData = JSON.parse(classified.at(-1)!.data_json) as {
+      class: string;
+      overflow_sections: string[];
+      max_bytes: number;
+      required_bytes: number;
+    };
+    expect(eventData).toMatchObject({
+      class: "adoption_input_overflow",
+      overflow_sections: ["provider_config"],
+    });
+    expect(eventData.max_bytes).toBeGreaterThan(0);
+    expect(eventData.required_bytes).toBeGreaterThan(0);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+
+    // Settle the ACTUAL refusal through the production settlement, then route
+    // EVERY captured value through the production decision under lifecycle
+    // semantics: the captured outcome; a captured inherited head as
+    // `inherited.reviewedHeadSha` (never as the attempt head); a captured detail
+    // as `failureDetail`; and the lifecycle's own null proof/gate/review,
+    // attempt head and null executor.
+    const concluded: Array<{
+      outcome: string;
+      head: string | undefined;
+      detail: string | undefined;
+    }> = [];
+    deps.checkSettlements.set(ATTEMPT_ID, {
+      terminalize: async (
+        _publicationId: string | null,
+        outcome: string,
+        head?: string,
+        _budget?: unknown,
+        detail?: string,
+      ) => {
+        concluded.push({ outcome, head, detail });
+      },
+    } as never);
+    await settleAttemptFailureResult(deps, ref, admitted.failure, null);
+
+    expect(concluded).toHaveLength(1);
+    expect(concluded[0]!.outcome).toBe("input-refused");
+    expect(concluded[0]!.head).toBeUndefined();
+    expect(concluded[0]!.detail).toBeUndefined();
+    const conclusion = decideConclusion({
+      proof: null,
+      outcome: concluded[0]!.outcome as never,
+      gate: null,
+      review: null,
+      headSha: SHA,
+      executor: null,
+      ...(concluded[0]!.head === undefined
+        ? {}
+        : { inherited: { headSha: SHA, reviewedHeadSha: concluded[0]!.head } }),
+      ...(concluded[0]!.detail === undefined ? {} : { failureDetail: concluded[0]!.detail }),
+    });
+    expect(conclusion).toEqual({
+      desired: "failure",
+      title: CHECK_NAME,
+      summary: TERMINAL_FAILURE_TEXT["input-refused"],
+      failureStatus: "input-refused",
+    });
+    const publicSummary = conclusion.summary;
+    expect(publicSummary).toContain("exceeded its input bound");
+    expect(publicSummary).toContain("together with its provider configuration");
+    expect(publicSummary).toContain("review input transport limit");
+    expect(publicSummary).not.toMatch(/\d/);
+    expect(publicSummary).not.toMatch(/max_bytes|required_bytes|provider_config|diff|models_meta/i);
+  });
+
+  test("the SAME near-ceiling input is admitted when its provider configuration fits", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const probe = inspectWorkflowInput(ref, { ...prepared, diffText: "" }, WORKFLOW_INPUT_MAX_BYTES);
+    if (probe.kind !== "ok") throw new Error(`the probe artifact did not measure: ${probe.kind}`);
+    const nearCeiling = {
+      ...prepared,
+      diffText: "x".repeat(WORKFLOW_INPUT_MAX_BYTES - probe.bytes - 1_024),
+    };
+
+    // A maximal SUPPORTED provider configuration stays inside the reserve.
+    const admitted = await admitAttemptInput(deps, ref, nearCeiling, {
+      bytes: CUSTOM_PROVIDER_MAX_BYTES,
+      digest: "1".repeat(64),
+    });
+    expect(admitted.kind).toBe("admitted");
+    if (admitted.kind !== "admitted") throw new Error("the near-ceiling document was refused");
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(stored.json).not.toBeNull();
+  });
+
+  test("a large recheck input is admitted WHOLE under the artifact ceiling", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const { prepared } = await preparedAttempt();
+    const body = "a".repeat(520 * 1024);
+    const target = (rowId: string, title: string, text: string, filePath: string) => ({
+      rowId,
+      findingId: `finding-${rowId}`,
+      original: {
+        title,
+        body: text,
+        filePath,
+        lineStart: 1,
+        lineEnd: 1,
+        mergeClass: "must-fix" as const,
+        category: null,
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: null,
+      associationIds: [],
+    });
+    const full = {
+      ...prepared,
+      targets: [
+        target("row-big", "Oversized neighbour", body, "src/b01.ts"),
+        target("row-affordable", "Affordable row", "b".repeat(515_000), "src/other.ts"),
+      ],
+    } as unknown as PreparedAttempt;
+    const fullBytes = new TextEncoder().encode(
+      JSON.stringify({ version: WORKFLOW_INPUT_VERSION, ref, prepared: full }),
+    ).byteLength;
+    // The exact CI fixture size, above the OLD step-result-derived ceiling and
+    // under the artifact transport ceiling.
+    expect(fullBytes).toBeGreaterThan(STEP_RESULT_MAX_BYTES);
+    expect(fullBytes).toBeLessThan(WORKFLOW_INPUT_MAX_BYTES);
+
+    const admitted = await admitAttemptInput(deps, ref, full);
+    expect(admitted.kind).toBe("admitted");
+    if (admitted.kind !== "admitted") throw new Error("the large recheck was refused");
+    expect(admitted.prepared.targets[0]?.original.body).toBe(body);
+
+    // The durable artifact is the whole input: no truncation, no projection.
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(fullBytes);
+    expect(stored.json).toContain(body);
+  });
+
+  test("a LARGER rebuild never replaces the admitted artifact", async () => {
+    const { deps, db, ref, prepared, artifact } = await admittedFixture();
+    const larger = largerSnapshot(prepared);
+    const measured = inspectWorkflowInput(ref, larger, WORKFLOW_INPUT_MAX_BYTES);
+    if (measured.kind !== "ok") throw new Error("the larger fixture must stay below the platform cap");
+    expect(measured.bytes).toBeGreaterThan(new TextEncoder().encode(artifact).byteLength);
+
+    const admission = await admitAttemptInput(deps, ref, larger);
+    expect(admission.kind).toBe("admitted");
+    if (admission.kind !== "admitted") throw new Error("the larger rebuild was refused");
+    // The paid step runs on the ADMITTED artifact, never on the larger rebuild.
+    expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
+    const after = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(after.json).toBe(artifact);
+  });
+
+  test("a changed but SMALLER rebuild never inherits the admission", async () => {
+    const { deps, db, ref, prepared, artifact } = await admittedFixture();
+    const smaller: PreparedAttempt = { ...prepared, diffText: "tiny", targets: [] };
+    const measured = inspectWorkflowInput(ref, smaller, WORKFLOW_INPUT_MAX_BYTES);
+    if (measured.kind !== "ok") throw new Error("the smaller fixture does not fit");
+    expect(measured.bytes).toBeLessThan(new TextEncoder().encode(artifact).byteLength);
+
+    const admission = await admitAttemptInput(deps, ref, smaller);
+    expect(admission.kind).toBe("admitted");
+    if (admission.kind !== "admitted") throw new Error("the smaller rebuild was refused");
+    // The stored artifact still wins; the smaller rebuild is discarded.
+    expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
+    const after = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(after.json).toBe(artifact);
+    // And no refusal was recorded for the changed rebuild.
+    const refusal = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(refusal.leaf).toBeNull();
+  });
+
+  test("a replayed admission keeps the FIRST refusal after the bound is raised", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const ref = makeRef(payload);
+    // Production always owns the attempt's handoff before prepare; the carrier
+    // is written onto it.
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+
+    const first = await prepareAttempt(deps, ref);
+    expect(first.kind).toBe("failed");
+    const frozen = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(frozen.leaf).not.toBeNull();
+    const frozenMeasures = JSON.parse(frozen.leaf!) as { bytes: number; limit: number };
+
+    // The workspace widens the bound; the SAME attempt must not re-measure.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 100000 WHERE id = 'default'").run();
+    const replay = await prepareAttempt(deps, ref);
+    expect(replay.kind).toBe("failed");
+    if (replay.kind !== "failed") throw new Error(`the replay did not refuse: ${replay.kind}`);
+    expect(failureCodeOf(replay.failure)).toBe("review.input.oversized");
+    expect(replay.failure.message).toContain(`${frozenMeasures.bytes} bytes`);
+    expect(replay.failure.message).toContain(`${frozenMeasures.limit}-byte`);
+
+    // The carrier still names the FIRST decision.
+    const after = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null };
+    expect(JSON.parse(after.leaf!)).toMatchObject(frozenMeasures);
+  });
+
+  test("an unrelated head-bearing failure never adopts a Check", async () => {
+    const { deps, db } = await makeDeps();
+    const begins: string[] = [];
+    const terminalized: string[] = [];
+    deps.checks = {
+      begin: async () => {
+        begins.push("begin");
+        return HANDLE;
+      },
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async (input: { outcome: string }) => {
+        terminalized.push(input.outcome);
+      },
+    } as never;
+    const ref = makeRef(makePayload());
+
+    expect(
+      await settleAttemptFailure(
+        deps,
+        ref,
+        {
+          class: "failure",
+          phase: "prepare",
+          stage: "pipeline",
+          headSha: SHA,
+          runnerReturned: false,
+          message: "an ordinary prepare fault after the head was known",
+          sendAttemptPublicationId: null,
+        },
+        null,
+      ),
+    ).toEqual({ kind: "ok" });
+
+    // Only the deterministic refusal may re-adopt a frozen Check identity.
+    expect(begins).toHaveLength(0);
+    expect(terminalized).toHaveLength(0);
+    expect(failureRows(db)).toHaveLength(1);
+  });
+
+  test("settlement writes one failure row and one distinct Check conclusion for the refusal", async () => {
+    const { deps, db } = await makeDeps();
+    const terminalized: Array<{ publicationId: string | null; outcome: string }> = [];
+    deps.checks = {
+      begin: async () => HANDLE,
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async (input: { publicationId: string | null; outcome: string }) => {
+        terminalized.push({ publicationId: input.publicationId, outcome: input.outcome });
+      },
+    } as never;
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    // The settlement object only exists once this attempt's prepare began its
+    // Check: the refusal's conclusion rides that same settlement.
+    const prepared = await prepareAttempt(deps, ref);
+    if (prepared.kind !== "prepared") throw new Error(`prepare did not hand off: ${prepared.kind}`);
+    const failure = phaseFailureRecord(
+      {
+        phase: "prepare",
+        stage: "pipeline",
+        headSha: SHA,
+        runnerReturned: false,
+        tier: "default",
+        budgetMs: 0,
+        changedLines: null,
+        sendAttemptPublicationId: null,
+      },
+      new WorkflowInputOverflowError(2_048, 1_024, ["diffText"], SHA),
+    );
+    if (failure === null) throw new Error("the typed refusal produced no record");
+
+    expect(await settleAttemptFailure(deps, ref, failure, null)).toEqual({ kind: "ok" });
+
+    const rows = failureRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ error_code: "review.input.oversized" });
+    expect(String(rows[0]!.error)).toContain("2048 bytes");
+    expect(terminalized).toEqual([{ publicationId: null, outcome: "input-refused" }]);
   });
 });

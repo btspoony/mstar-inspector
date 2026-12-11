@@ -23,15 +23,12 @@ export type SandboxBinding = unknown;
 export const DEFAULT_EXEC_TIMEOUT_MS = 600_000;
 
 /**
- * Upper bound on a `runCommand` `stdin` payload. The pipe carries two payload
- * classes: the credential transport — at most MAX_KEYS_PER_PROVIDER keys of
- * MAX_PROVIDER_KEY_LENGTH per provider, over the BYOK allowlist plus
- * MAX_CUSTOM_PROVIDER_COUNT custom declarations (~1 MB worst case) — and the
- * runner-input document (the recheck input is capped at 512 KiB, ~683 KiB once
- * base64-encoded). This cap sits above both and fails closed BEFORE a process
- * starts, so a runaway payload can never reach the pipe.
+ * Upper bound on a `runCommand` `stdin` payload, re-exported from the neutral
+ * contracts module so limit arithmetic never imports this binding module.
  */
-export const MAX_EXEC_STDIN_BYTES = 2 * 1024 * 1024;
+import { MAX_EXEC_STDIN_BYTES } from "../contracts/exec-bounds";
+
+export { MAX_EXEC_STDIN_BYTES };
 
 /**
  * Upper bound on the ONE `exec` argument that carries the shell command.

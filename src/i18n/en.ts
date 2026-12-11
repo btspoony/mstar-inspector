@@ -974,6 +974,16 @@ export const en = {
       "The stored default could not be read, so new Apps use the platform default. Saving a value from {min} to {max} sets this workspace's default, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
     concurrencyUnreadable:
       "The stored review concurrency could not be read, so reviews may be running one at a time. The numbers shown are a fallback. Saving a value from {min} to {max} sets this workspace's value, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
+    reviewInputMaxBytesHeading: "Adoption input limit",
+    reviewInputMaxBytesDescription:
+      "Largest pull request input (in bytes) handed to a review step. When unset, the effective default is the platform hard cap of {max} bytes; larger inputs are refused before paid review work starts.",
+    reviewInputMaxBytesLabel: "Maximum input size (bytes)",
+    reviewInputMaxBytesSave: "Save input limit",
+    reviewInputMaxBytesSaved: "Adoption input limit updated.",
+    reviewInputMaxBytesFailed: "Could not change the adoption input limit — try again.",
+    reviewInputMaxBytesRange: "Accepts {min}–{max} bytes. Platform hard cap: {max} bytes.",
+    reviewInputMaxBytesUnreadable:
+      "The stored adoption input limit could not be read, so reviews fall back to the platform hard cap of {max} bytes. Saving a value from {min} to {max} sets this workspace's limit, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
     deleteHeading: "Delete workspace",
     deleteDescription: "Permanently removes this workspace and all its data (owner only).",
     deleteButton: "Delete workspace",
@@ -1156,6 +1166,8 @@ export const en = {
       githubMetadataRefreshFailed:
         "GitHub did not return the App's metadata — nothing was refreshed. Check the App still exists, then retry.",
       concurrencyInvalid: "Concurrency must be a whole number from {min} to {max}. Nothing was stored.",
+      reviewInputMaxBytesInvalid:
+        "Adoption input limit must be a whole number from {min} to {max} bytes (the platform hard cap). Nothing was stored.",
       usageProbeOffVendorHost:
         "The usage probe for {provider} only calls the vendor's own quota host; this declaration points at {host}.",
       usageProbeUnreadableEndpoint:

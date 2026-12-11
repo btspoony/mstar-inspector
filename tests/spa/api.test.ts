@@ -108,10 +108,12 @@ test("a settings write drops the settings prefix only", async () => {
   ok();
   await warm("/dashboard/acme/api/settings/concurrency");
   await warm("/dashboard/acme/api/settings/check-min-score");
+  await warm("/dashboard/acme/api/settings/review-input-max-bytes");
   await warm("/dashboard/acme/api/apps");
   await putJson("/dashboard/acme/api/settings/name", { name: "Acme" });
   expect(cachedApiJson("/dashboard/acme/api/settings/concurrency").snapshot).toBeNull();
   expect(cachedApiJson("/dashboard/acme/api/settings/check-min-score").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/settings/review-input-max-bytes").snapshot).toBeNull();
   expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).not.toBeNull();
 });
 

@@ -62,6 +62,17 @@ not a review). A resolved rerun enters the same business-pause /
 operational-pause / review-flag / entitlement gates as any other job —
 rerequested is a trigger, never a bypass.
 
+A deterministic prepare refusal is terminal for the attempt it names, never a
+platform retry: when the adoption input exceeds the workspace's effective
+review-input bound, that attempt settles once with `review.input.oversized` and
+a Check in the `input-refused` category. This is a statement about the FAILED
+attempt only. Which triggers start a new attempt is unchanged: a pushed commit,
+a bot mention and a `check_run.rerequested` each enter the ordinary trigger
+gates, and a new attempt re-reads the then-effective bound (lowering the
+workspace bound never rewrites or re-decides the refused attempt). Transient
+prepare faults are unaffected: they remain retryable, and so does every other
+classification.
+
 ### 2.2 Check-run rerequested semantics
 
 - **Re-run is an ordinary review of the PR's current head.** The `review_checks`

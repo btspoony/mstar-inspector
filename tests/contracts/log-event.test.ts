@@ -580,3 +580,28 @@ describe("runner result digest redaction", () => {
     expect(resultEvent({ detail: DIGEST }).data.detail).toBe("[REDACTED]");
   });
 });
+
+describe("the classified-review catalog", () => {
+  test("the oversized adoption input is a catalog class; an unknown class is refused", () => {
+    const accepted = built({
+      source: "workflow",
+      event: "workflow_review_classified",
+      phase: "prepare",
+      outcome: "refused",
+      error_code: "review.input.oversized",
+      data: {
+        class: "adoption_input_overflow",
+        max_bytes: 1,
+        required_bytes: 2_048,
+        overflow_sections: ["diffText"],
+      },
+    });
+    expect(accepted.data).toMatchObject({ class: "adoption_input_overflow", max_bytes: 1, required_bytes: 2_048 });
+    expect(
+      buildAttemptEvent(
+        { source: "workflow", event: "workflow_review_classified", data: { class: "not_a_catalog_class" } },
+        NOW,
+      ),
+    ).toBeNull();
+  });
+});

@@ -195,6 +195,57 @@ describe("review route — the workflow is the only paid route", () => {
   });
 });
 
+describe("review route — a deterministic input refusal is never retried", () => {
+  test("the oversized adoption input settles once: ack, no queue retry, one failure row", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const db = await createSeededTestD1();
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
+        },
+      },
+    );
+
+    // No throw: the step's deterministic refusal is a recorded outcome, so the
+    // platform has nothing to retry and the message is acknowledged.
+    await consumer(h.makeBatch(makePayload() as ReviewJobPayload));
+
+    expect(h.messageRetryCalls).toHaveLength(0);
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(steps.filter((step) => step.name === "prepare")).toHaveLength(1);
+    expect(steps.map((step) => step.name)).not.toContain("review");
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    expect(failureRows(db)).toHaveLength(1);
+    expect(failureRows(db)[0]!.error_code).toBe("review.input.oversized");
+
+    // The refusal's no-paid-work proof, on the durable records: the container
+    // existed, was torn down, capacity was released, and the launch row never
+    // reached a paid state.
+    expect(h.sandbox.provisionCalls).toBe(1);
+    expect(h.sandbox.destroyCalls).toBe(1);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_inflight").get()).toEqual({ n: 0 });
+    const launch = db.raw
+      .prepare(
+        "SELECT state, launched_at_ms, persisted_at_ms, result_json FROM review_launches WHERE attempt_id = ?",
+      )
+      .get(started[0]!.attemptId) as {
+        state: string;
+        launched_at_ms: number | null;
+        persisted_at_ms: number | null;
+        result_json: string | null;
+      };
+    expect(launch).toEqual({ state: "abandoned", launched_at_ms: null, persisted_at_ms: null, result_json: null });
+  });
+});
+
 describe("review route — every handoff is a durable record", () => {
   test("the handoff row is written before the instance is created", async () => {
     const db = await createSeededTestD1();
@@ -457,7 +508,7 @@ describe("review route — workflow step results stay bound and survive throws",
     return steps.filter((step) => step.name === "attempt-log").map((step) => step.result);
   }
 
-  test("a large prepare result drops diagnostic batches explicitly and warns", async () => {
+  test("a large prepare input hands over a small reference while D1 keeps the whole input", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const hunk = `+${"z".repeat(100)}\n`.repeat(8840);
     h.sandbox.diffStdout = `diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +1,9000 @@\n${hunk}`;
@@ -478,27 +529,24 @@ describe("review route — workflow step results stay bound and survive throws",
 
     await consumer(h.makeBatch(makePayload()));
 
-    const prepare = steps.find((step) => step.name === "prepare")!.result as {
-      diagnostics: { diagnostics: unknown[]; dropped_batches: number; dropped_events: number; dropped_bytes: number };
-      outcome: { kind: string };
-    };
-    // The complete recorded result is under the platform limit…
-    expect(new TextEncoder().encode(JSON.stringify(prepare)).byteLength).toBeLessThanOrEqual(1_048_576);
-    // …by dropping whole batches, explicitly.
-    expect(prepare.diagnostics.dropped_batches).toBeGreaterThan(0);
-    expect(prepare.diagnostics.dropped_events).toBeGreaterThan(0);
-    expect(prepare.diagnostics.dropped_bytes).toBeGreaterThan(0);
-    const [log] = stepResults(steps) as Array<{
-      persisted: number;
-      dropped_batches: number;
-      dropped_events: number;
-      dropped_bytes: number;
-    }>;
-    expect(log!.dropped_batches).toBe(prepare.diagnostics.dropped_batches);
-    expect(log!.dropped_events).toBe(prepare.diagnostics.dropped_events);
-    expect(log!.dropped_bytes).toBe(prepare.diagnostics.dropped_bytes);
-    expect(h.logLines.some((line) => line.msg.includes("diagnostic batches dropped"))).toBe(true);
     const attemptId = started[0]!.attemptId;
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      diagnostics: { dropped_batches: number };
+      outcome: { kind: string; artifact?: { attemptId: string; bytes: number }; prepared?: unknown };
+    };
+    // The step result is a REFERENCE: no inline input, nothing dropped, far
+    // below the step-result bound however large the input was.
+    expect(prepare.diagnostics.dropped_batches).toBe(0);
+    expect(new TextEncoder().encode(JSON.stringify(prepare)).byteLength).toBeLessThan(64 * 1024);
+    expect(prepare.outcome.kind).toBe("prepared");
+    expect("prepared" in prepare.outcome).toBe(false);
+    expect(prepare.outcome.artifact?.attemptId).toBe(attemptId);
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(attemptId) as { json: string | null };
+    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(prepare.outcome.artifact!.bytes);
+    // The paid step would have refused without the artifact; it ran on it.
+    expect(h.sandbox.writtenInputJson).toBeDefined();
     const marker = db.raw
       .prepare(
         `SELECT data_json FROM review_attempt_events
@@ -506,14 +554,8 @@ describe("review route — workflow step results stay bound and survive throws",
             AND json_extract(data_json, '$.cut') = 'handoff'`,
       )
       .get(attemptId) as { data_json: string } | null;
-    expect(marker).not.toBeNull();
-    expect(JSON.parse(marker!.data_json)).toMatchObject({
-      cut: "handoff",
-      limit: 262_144,
-      events: prepare.diagnostics.dropped_events,
-      dropped_batches: prepare.diagnostics.dropped_batches,
-      dropped_bytes: prepare.diagnostics.dropped_bytes,
-    });
+    expect(marker).toBeNull();
+    expect(h.logLines.some((line) => line.msg.includes("diagnostic batches dropped"))).toBe(false);
   });
 
   test("the actual serialized step result is bounded and a near-limit outcome is unchanged", async () => {
@@ -968,9 +1010,10 @@ describe("review route — workflow step results stay bound and survive throws",
     expect((thrown as Error).cause).toBe("upstream closed");
   });
 
-  test("a truncated prepare keeps its cut counts when the review step is rejected at the platform boundary", async () => {
+  test("a reference prepare survives a platform-rejected review step with no cuts", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const hunk = `+${"z".repeat(100)}\n`.repeat(8840);
+    // Multibyte on purpose: a character count must not stand in for the bytes.
+    const hunk = `+${"z".repeat(100)}界\n`.repeat(8840);
     h.sandbox.diffStdout = `diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +1,9000 @@\n${hunk}`;
     const db = await createSeededTestD1();
     const steps: Array<{ name: string; result?: unknown }> = [];
@@ -1002,20 +1045,30 @@ describe("review route — workflow step results stay bound and survive throws",
       },
     );
 
-    await consumer(h.makeBatch(makePayload())).catch(() => undefined);
+    let thrown: unknown;
+    try {
+      await consumer(h.makeBatch(makePayload()));
+    } catch (err) {
+      thrown = err;
+    }
 
     const prepare = steps.find((step) => step.name === "prepare")!.result as {
       diagnostics: { dropped_batches: number; dropped_events: number; dropped_bytes: number };
+      outcome: { kind: string; artifact?: { attemptId: string; bytes: number } };
     };
-    expect(prepare.diagnostics.dropped_batches).toBeGreaterThan(0);
-    const log = steps.find((step) => step.name === "attempt-log")!.result as {
-      dropped_batches: number;
-      dropped_events: number;
-      dropped_bytes: number;
-    };
-    expect(log.dropped_batches).toBe(prepare.diagnostics.dropped_batches);
-    expect(log.dropped_events).toBe(prepare.diagnostics.dropped_events);
-    expect(log.dropped_bytes).toBe(prepare.diagnostics.dropped_bytes);
+    // Nothing was cut: the prepare result is a reference, not the input.
+    expect(prepare.diagnostics).toMatchObject({ dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 });
+    expect(prepare.outcome.kind).toBe("prepared");
+    expect(prepare.outcome.artifact?.attemptId).toBe(attemptId);
+    // The platform rejection is surfaced, and the durable artifact is untouched.
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toContain("review platform rejected");
+    // SQLite LENGTH() counts CHARACTERS; the admission counts UTF-8 BYTES. The
+    // fixture's diff is multibyte, so the two only agree when measured in bytes.
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(attemptId) as { json: string | null };
+    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(prepare.outcome.artifact?.bytes ?? -1);
     const marker = db.raw
       .prepare(
         `SELECT data_json FROM review_attempt_events
@@ -1023,12 +1076,7 @@ describe("review route — workflow step results stay bound and survive throws",
             AND json_extract(data_json, '$.cut') = 'handoff'`,
       )
       .get(attemptId) as { data_json: string } | null;
-    expect(marker).not.toBeNull();
-    expect(JSON.parse(marker!.data_json)).toMatchObject({
-      events: prepare.diagnostics.dropped_events,
-      dropped_batches: prepare.diagnostics.dropped_batches,
-      dropped_bytes: prepare.diagnostics.dropped_bytes,
-    });
+    expect(marker).toBeNull();
   });
 
   test("an unknown settlement states an owed, correlated disposition instead of claiming settled", async () => {

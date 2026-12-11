@@ -609,6 +609,72 @@ export async function appendAttemptEvents(
 }
 
 /**
+ * The ONE classified fact an attempt cannot lose to the ordinary event budget:
+ * the input refusal's measurement. The attempt's handoff row is the AUTHORITATIVE
+ * carrier of the refusal; this row is the required catalog diagnostic, so it must
+ * exist too.
+ *
+ * It is inserted WITHOUT the ordinary count guard (that budget may already be
+ * spent when the refusal is decided) and depends instead on a partial UNIQUE
+ * index over `(attempt_id, event, data.class) = adoption_input_overflow`
+ * (migration 0161). `ON CONFLICT DO NOTHING` makes the write atomically
+ * once-per-attempt even when a first attempt's insert is still pending when the
+ * retry starts, so no read-then-insert window exists and a lost reply cannot
+ * double the row — and a CONFLICT is a successful no-op, because the attempt
+ * already holds exactly this fact.
+ *
+ * Every other outcome is a fault, never a quiet false: an invalid envelope and a
+ * failed write both THROW, so the caller retries the step instead of settling
+ * without the diagnostic.
+ */
+export function requiredClassifiedEventStatement(
+  db: D1Like,
+  input: AttemptEventInput,
+  /**
+   * Insert only while NO usage row exists for this execution token. Paired with a
+   * carrier guarded the same way, a refusal that races a charge leaves neither
+   * half behind.
+   */
+  options?: { onlyIfUnchargedToken?: string },
+): D1StatementLike {
+  const envelope = buildAttemptEvent(input, Date.now());
+  if (envelope === null) {
+    throw new Error("the required classified event was refused by the envelope validator");
+  }
+  const guard =
+    options?.onlyIfUnchargedToken === undefined
+      ? ""
+      : ` WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)
+               AND NOT EXISTS (SELECT 1 FROM review_launches l
+                                WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed'))`;
+  return db
+    .prepare(
+      `INSERT INTO review_attempt_events ${COLUMNS}
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${guard}
+       ON CONFLICT DO NOTHING
+       RETURNING id`,
+    )
+    .bind(
+      envelope.attempt_id,
+      Date.parse(envelope.ts),
+      envelope.source,
+      envelope.event,
+      envelope.delivery_key,
+      envelope.workflow_instance,
+      envelope.phase,
+      envelope.stage,
+      envelope.outcome,
+      envelope.error_code,
+      envelope.duration_ms,
+      JSON.stringify(envelope.data),
+      envelope.content ?? null,
+      ...(options?.onlyIfUnchargedToken === undefined
+        ? []
+        : [options.onlyIfUnchargedToken, envelope.attempt_id]),
+    );
+}
+
+/**
  * Record one settlement fact with an atomic self-guard, so overlapping resumed
  * invocations cannot insert the same fact twice and a lost real settlement can
  * still be recovered later. The matrix:
@@ -746,11 +812,77 @@ function toEnvelope(row: EventRow): AttemptEventEnvelope {
   return envelope;
 }
 
+const EVENT_COLUMNS = `id, attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase,
+              stage, outcome, error_code, duration_ms, data_json, content`;
+
+/**
+ * The ONE required fact outside the ordinary event budget: the input refusal's
+ * classified event. It is written after the budget may already be spent, so the
+ * bounded readers must never hide it behind the cap.
+ */
+const REQUIRED_EVENT_SQL = `(event = 'workflow_review_classified'
+    AND json_extract(data_json, '$.class') = 'adoption_input_overflow')`;
+
+/**
+ * At most `ATTEMPT_MAX_EVENTS` rows for one owner. With no required event the
+ * read is the ORIGINAL oldest-first cap, unchanged. When a required event
+ * exists, EVERY required event is reserved a slot and the remaining slots take
+ * the NEWEST ordinary rows — so a late required fact is never the one dropped —
+ * and the answer is still returned in time order under the same total bound.
+ */
+async function readBoundedEvents(
+  db: D1Like,
+  where: string,
+  binds: readonly unknown[],
+): Promise<AttemptEventEnvelope[]> {
+  const required = await db
+    .prepare(
+      `SELECT ${EVENT_COLUMNS} FROM review_attempt_events
+        WHERE ${where} AND ${REQUIRED_EVENT_SQL}
+        ORDER BY ts_ms, id`,
+    )
+    .bind(...binds)
+    .all<EventRow>();
+  if (required.results.length === 0) {
+    // No required fact to protect: the reader keeps its original shape exactly —
+    // the OLDEST rows up to the cap, in time order.
+    const rows = await db
+      .prepare(
+        `SELECT ${EVENT_COLUMNS} FROM review_attempt_events
+          WHERE ${where}
+          ORDER BY ts_ms, id
+          LIMIT ?`,
+      )
+      .bind(...binds, ATTEMPT_MAX_EVENTS)
+      .all<EventRow>();
+    return rows.results.map(toEnvelope);
+  }
+  const remaining = ATTEMPT_MAX_EVENTS - required.results.length;
+  const ordinary =
+    remaining <= 0
+      ? []
+      : (
+          await db
+            .prepare(
+              `SELECT ${EVENT_COLUMNS} FROM review_attempt_events
+                WHERE ${where} AND NOT ${REQUIRED_EVENT_SQL}
+                ORDER BY ts_ms DESC, id DESC
+                LIMIT ?`,
+            )
+            .bind(...binds, remaining)
+            .all<EventRow>()
+        ).results;
+  return [...required.results, ...ordinary]
+    .sort((a, b) => a.ts_ms - b.ts_ms || a.id - b.id)
+    .map(toEnvelope);
+}
+
 /**
  * Every event of one attempt: its `attempt_id` rows plus the rows a later
  * delivery-key write left unbound, which the handoff row's key still resolves
  * (I1). Never another attempt's rows; bounded by `ATTEMPT_MAX_EVENTS`, which
- * the write path never exceeds, so a cut marker is always in the answer.
+ * the write path never exceeds for ordinary events — and the required refusal
+ * fact is always included, at the cost of the oldest ordinary rows.
  */
 export async function readAttemptEvents(
   db: D1Like,
@@ -758,41 +890,24 @@ export async function readAttemptEvents(
 ): Promise<AttemptEventEnvelope[]> {
   const handoff = await readAttemptHandoffByAttempt(db, attemptId);
   const deliveryKey = handoff?.deliveryKey ?? null;
-  const rows = await db
-    .prepare(
-      `SELECT id, attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase,
-              stage, outcome, error_code, duration_ms, data_json, content
-         FROM review_attempt_events
-        WHERE attempt_id = ? OR (attempt_id IS NULL AND delivery_key = ?)
-        ORDER BY ts_ms, id
-        LIMIT ?`,
-    )
-    .bind(attemptId, deliveryKey, ATTEMPT_MAX_EVENTS)
-    .all<EventRow>();
-  return rows.results.map(toEnvelope);
+  return readBoundedEvents(
+    db,
+    "(attempt_id = ? OR (attempt_id IS NULL AND delivery_key = ?))",
+    [attemptId, deliveryKey],
+  );
 }
 
 /**
  * Every event a delivery key holds, whether or not an attempt id is bound yet
  * (I1). The guard-held second delivery has no attempt, so its
- * `consumer_admission_decided` row is readable only here.
+ * `consumer_admission_decided` row is readable only here. The same
+ * required-event rule applies.
  */
 export async function readDeliveryEvents(
   db: D1Like,
   deliveryKey: string,
 ): Promise<AttemptEventEnvelope[]> {
-  const rows = await db
-    .prepare(
-      `SELECT id, attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase,
-              stage, outcome, error_code, duration_ms, data_json, content
-         FROM review_attempt_events
-        WHERE delivery_key = ?
-        ORDER BY ts_ms, id
-        LIMIT ?`,
-    )
-    .bind(deliveryKey, ATTEMPT_MAX_EVENTS)
-    .all<EventRow>();
-  return rows.results.map(toEnvelope);
+  return readBoundedEvents(db, "delivery_key = ?", [deliveryKey]);
 }
 
 /** The cron lane's only bound on table growth: one batch of expired rows per pass. */

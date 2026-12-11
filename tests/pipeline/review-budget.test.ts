@@ -1,3 +1,13 @@
+import {
+  MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+  MAX_CUSTOM_PROVIDER_COUNT,
+  MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+  MAX_KEYS_PER_PROVIDER,
+  MAX_PROVIDER_KEY_LENGTH,
+} from "../../src/dashboard/app-config-store";
+import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
+import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
+import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -9,12 +19,22 @@ import {
   ROUND_BUDGET_MS,
   postRunnerReserveMs,
   reviewGuardTtlSeconds,
+  CUSTOM_PROVIDER_MAX_BYTES,
+  PROVIDER_CONFIG_RESERVE_BYTES,
+  RUNNER_DOCUMENT_MAX_BYTES,
+  WORKFLOW_INPUT_MAX_BYTES,
+  documentFitsTransport,
+  WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
+  getWorkspaceAdoptionInputMaxBytes,
+  setWorkspaceAdoptionInputMaxBytes,
 } from "../../src/review-budget";
 import {
   CHECK_TERMINALIZE_MAX,
   CHECK_TERMINALIZE_MIN,
   REVIEW_ATTEMPT_CAP_DEFAULT_MS,
 } from "../../src/dashboard/runtime-config-store";
+import type { DashboardD1, DashboardD1Statement } from "../../src/dashboard/users";
+import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../../packages/shared/src/runtime";
 
 const LEVELS: readonly ReviewLevel[] = ["quick", "default", "deep"];
@@ -462,5 +482,253 @@ describe("numstat size parse: complete vs truncated vs unknown", () => {
     if (request.kind !== "requested") return;
     expect(request.requestedBudgetMs).toBe(RUNNER_MAX_BUDGET_MS.default);
     expect(request.workUnits).toBeNull();
+  });
+});
+
+describe("workspace adoption-input bound", () => {
+  const WS = "ws_1";
+  const ACTOR = "operator";
+  const ACTION = "workspace.adoption_input_max_bytes.set";
+  const CEILING = {
+    maxBytes: WORKFLOW_INPUT_MAX_BYTES,
+    min: WORKSPACE_ADOPTION_INPUT_MIN_BYTES,
+    max: WORKFLOW_INPUT_MAX_BYTES,
+  };
+
+  function fixture(): TestD1 {
+    const db = createMigratedTestD1();
+    db.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_at) VALUES (?1, ?1, 'ws one', '2026-11-03T00:00:00.000Z')`,
+      )
+      .run(WS);
+    return db;
+  }
+
+  function stored(db: TestD1): number | null {
+    const row = db.raw
+      .prepare("SELECT adoption_input_max_bytes AS value FROM workspaces WHERE id = ?")
+      .get(WS) as { value: number | null } | null;
+    return row?.value ?? null;
+  }
+
+  function audits(db: TestD1): Array<{ action: string; target_id: string }> {
+    return db.raw
+      .prepare("SELECT action, target_id FROM platform_audit_events ORDER BY rowid")
+      .all() as Array<{ action: string; target_id: string }>;
+  }
+
+  function auditDetails(db: TestD1): Array<{ before: unknown; after: unknown }> {
+    return db.raw
+      .prepare(
+        `SELECT json_extract(detail_json, '$.before') AS before,
+                json_extract(detail_json, '$.after') AS after
+           FROM platform_audit_events WHERE action = ? ORDER BY rowid`,
+      )
+      .all(ACTION) as Array<{ before: unknown; after: unknown }>;
+  }
+
+  const failingDb: DashboardD1 = {
+    prepare() {
+      throw new Error("D1 unavailable");
+    },
+    batch() {
+      throw new Error("D1 unavailable");
+    },
+  };
+
+  /** A read that answered a row without the selected column. */
+  const rowWithoutColumn = (): DashboardD1 => ({
+    prepare() {
+      const statement: DashboardD1Statement = {
+        bind: () => statement,
+        first: async () => ({}) as never,
+        all: async () => ({ results: [] }),
+        run: async () => ({ results: [], meta: { changes: 0, last_row_id: 0 } }),
+      };
+      return statement;
+    },
+    batch: async () => [],
+  });
+
+  test("the absent choice resolves the platform ceiling without a degraded flag", async () => {
+    const read = await getWorkspaceAdoptionInputMaxBytes(fixture(), WS);
+    expect(read).toEqual({ ...CEILING, degraded: false });
+    expect(Object.hasOwn(read, "reason")).toBe(false);
+  });
+
+  test("a missing or retired workspace answers the ceiling, flagged malformed", async () => {
+    const db = fixture();
+    expect(await getWorkspaceAdoptionInputMaxBytes(db, "ws_missing")).toEqual({
+      ...CEILING,
+      degraded: true,
+      reason: "malformed",
+    });
+    db.raw.prepare("UPDATE workspaces SET deleted_at = ? WHERE id = ?").run("2026-02-01T00:00:00.000Z", WS);
+    expect(await getWorkspaceAdoptionInputMaxBytes(db, WS)).toEqual({
+      ...CEILING,
+      degraded: true,
+      reason: "malformed",
+    });
+  });
+
+  test("an accepted write is the effective bound, at both boundaries", async () => {
+    const db = fixture();
+    for (const accepted of [WORKSPACE_ADOPTION_INPUT_MIN_BYTES, WORKFLOW_INPUT_MAX_BYTES]) {
+      expect(await setWorkspaceAdoptionInputMaxBytes(db, WS, accepted, ACTOR)).toBe(accepted);
+      expect(await getWorkspaceAdoptionInputMaxBytes(db, WS)).toEqual({ ...CEILING, maxBytes: accepted, degraded: false });
+      expect(stored(db)).toBe(accepted);
+    }
+  });
+
+  test("a corrupt stored value degrades to the ceiling instead of inventing a bound", async () => {
+    const db = fixture();
+    db.raw.run("PRAGMA ignore_check_constraints = ON");
+    try {
+      for (const bad of ["maybe", 0, WORKFLOW_INPUT_MAX_BYTES + 1, 1.5]) {
+        db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = ? WHERE id = ?").run(bad, WS);
+        expect(await getWorkspaceAdoptionInputMaxBytes(db, WS)).toEqual({
+          ...CEILING,
+          degraded: true,
+          reason: "untrusted",
+        });
+      }
+    } finally {
+      db.raw.run("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+
+  test("a read failure and a row without the column both answer the ceiling, flagged", async () => {
+    expect(await getWorkspaceAdoptionInputMaxBytes(failingDb, WS)).toEqual({
+      ...CEILING,
+      degraded: true,
+      reason: "read-failed",
+    });
+    expect(await getWorkspaceAdoptionInputMaxBytes(rowWithoutColumn(), WS)).toEqual({
+      ...CEILING,
+      degraded: true,
+      reason: "malformed",
+    });
+  });
+
+  test("below minimum, above ceiling, fractional, non-number and NaN refuse with zero writes", async () => {
+    const db = fixture();
+    for (const bad of [
+      0,
+      -1,
+      WORKFLOW_INPUT_MAX_BYTES + 1,
+      60.5,
+      "8" as unknown as number,
+      Number.NaN,
+    ]) {
+      await expect(setWorkspaceAdoptionInputMaxBytes(db, WS, bad, ACTOR)).rejects.toMatchObject({
+        reason: "invalid_value",
+      });
+    }
+    expect(stored(db)).toBeNull();
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("an unknown workspace refuses and appends no audit row", async () => {
+    const db = fixture();
+    await expect(setWorkspaceAdoptionInputMaxBytes(db, "ws_missing", 1024, ACTOR)).rejects.toMatchObject({
+      reason: "unknown_workspace",
+    });
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("the value update and its audit row land together", async () => {
+    const db = fixture();
+    expect(await setWorkspaceAdoptionInputMaxBytes(db, WS, 4096, ACTOR)).toBe(4096);
+    expect(await setWorkspaceAdoptionInputMaxBytes(db, WS, 1024, ACTOR)).toBe(1024);
+
+    expect(stored(db)).toBe(1024);
+    expect(audits(db)).toEqual([
+      { action: ACTION, target_id: WS },
+      { action: ACTION, target_id: WS },
+    ]);
+    expect(auditDetails(db)).toEqual([
+      { before: null, after: 4096 },
+      { before: 4096, after: 1024 },
+    ]);
+  });
+
+  test("a failing batch statement rolls back both the audit row and the value", async () => {
+    const db = fixture();
+    // The audit insert runs first; the trigger aborts the update after it, so a
+    // non-atomic write would leave an audit row for a value nobody stored.
+    db.raw.run(
+      `CREATE TRIGGER refuse_adoption_bound_write
+         BEFORE UPDATE OF adoption_input_max_bytes ON workspaces
+       BEGIN SELECT RAISE(ABORT, 'forced batch failure'); END`,
+    );
+    try {
+      await expect(setWorkspaceAdoptionInputMaxBytes(db, WS, 1024, ACTOR)).rejects.toThrow(
+        /forced batch failure/,
+      );
+    } finally {
+      db.raw.run("DROP TRIGGER refuse_adoption_bound_write");
+    }
+    expect(stored(db)).toBeNull();
+    expect(audits(db)).toEqual([]);
+  });
+});
+
+
+describe("the artifact ceiling derivation", () => {
+  test("the ceiling follows the exec stdin transport with named credential, provider and framing reserves", () => {
+    const reserve = 2 * MAX_KEYS_PER_PROVIDER * MAX_PROVIDER_KEY_LENGTH;
+    expect(RUNNER_DOCUMENT_MAX_BYTES).toBe(Math.floor((MAX_EXEC_STDIN_BYTES - reserve) / 4) * 3);
+    // base64 of the whole DOCUMENT exactly fits the transport less the reserve.
+    expect(Math.ceil(RUNNER_DOCUMENT_MAX_BYTES / 3) * 4).toBe(MAX_EXEC_STDIN_BYTES - reserve);
+    // The provider reserve is the SUPPORTED declaration bound plus framing, not a
+    // key-length guess: 8 providers x (2048-byte URL + 128 ids x (128 + JSON
+    // overhead) + entry overhead) + 4 KiB of fixed document members.
+    expect(CUSTOM_PROVIDER_MAX_BYTES).toBe(
+      MAX_CUSTOM_PROVIDER_COUNT *
+        (MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH +
+          MAX_CUSTOM_PROVIDER_MODEL_IDS * (MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH + 64) +
+          512),
+    );
+    expect(PROVIDER_CONFIG_RESERVE_BYTES).toBe(CUSTOM_PROVIDER_MAX_BYTES + 4 * 1024);
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBe(RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES);
+    expect(documentFitsTransport(WORKFLOW_INPUT_MAX_BYTES, CUSTOM_PROVIDER_MAX_BYTES)).toBe(true);
+    expect(Math.ceil(WORKFLOW_INPUT_MAX_BYTES / 3) * 4).toBeLessThan(MAX_EXEC_STDIN_BYTES - reserve);
+    // The CI recheck fixture (1,050,634 bytes) is admitted.
+    expect(WORKFLOW_INPUT_MAX_BYTES).toBeGreaterThan(1_050_634);
+  });
+
+  test("an ACTUAL maximal provider configuration fits the reserve it is charged", () => {
+    // Every supported declaration at its stored bound: 8 providers, a 2048-byte
+    // base URL and 128 model ids of 128 characters each.
+    const providers = Array.from({ length: MAX_CUSTOM_PROVIDER_COUNT }, (_, index) => ({
+      provider_id: `provider-${index}`,
+      base_url: `${"https://"}${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - ".io/v1".length)}.io/v1`,
+      model_ids: Array.from({ length: MAX_CUSTOM_PROVIDER_MODEL_IDS }, (_unused, model) =>
+        `${model}`.padStart(MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH, "m"),
+      ),
+      label: "x".repeat(64),
+      api: "openai-completions" as const,
+    }));
+    for (const provider of providers) {
+      expect(provider.base_url.length).toBe(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH);
+    }
+    const measured = runnerProviderConfigDocumentBytes(
+      { primary: "anthropic/claude-sonnet-4-5", secondary: "anthropic/claude-haiku-4-5" },
+      providers as never,
+    );
+    // The measured bytes of the maximal SUPPORTED configuration never exceed the
+    // reserve the admission arithmetic subtracts.
+    expect(measured).toBeLessThanOrEqual(CUSTOM_PROVIDER_MAX_BYTES);
+    expect(measured).toBeGreaterThan(128 * 1024);
+    expect(documentFitsTransport(WORKFLOW_INPUT_MAX_BYTES, measured)).toBe(true);
+    // A configuration the static reserve cannot cover is refused BEFORE any
+    // charge: model overrides have no fixed bound, so the exact measurement is
+    // what keeps a near-ceiling input from failing the document guard later.
+    const wild = runnerProviderConfigDocumentBytes(
+      { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) },
+      undefined,
+    );
+    expect(documentFitsTransport(WORKFLOW_INPUT_MAX_BYTES, wild)).toBe(false);
   });
 });

@@ -34,7 +34,13 @@ const T0 = 1_700_000_000_000;
 const DEADLINE = T0 + CHECK_LEASE_MS;
 const GATE: ReviewGate = { minScore: 80, passVerdicts: ["ship it"] };
 
-const APPROVED: readonly CheckFailureStatus[] = ["paused", "unknown-failure", "budget-stop", "cap-stop"];
+const APPROVED: readonly CheckFailureStatus[] = [
+  "paused",
+  "unknown-failure",
+  "budget-stop",
+  "cap-stop",
+  "input-refused",
+];
 
 const BUDGET_RECORD = {
   kind: "budget-exhausted" as const,
@@ -98,9 +104,14 @@ async function claimed(db: TestD1, deliveryId?: string): Promise<{ attemptId: st
 }
 
 describe("the approved wording set (compass D9)", () => {
-  test("exactly four categories, each with its fixed approved text", () => {
-    expect(Object.keys(TERMINAL_FAILURE_TEXT).sort()).toEqual(["cap-stop", "paused", "unknown-failure"]);
-    expect(APPROVED).toHaveLength(4);
+  test("exactly five categories, each with its fixed approved text", () => {
+    expect(Object.keys(TERMINAL_FAILURE_TEXT).sort()).toEqual([
+      "cap-stop",
+      "input-refused",
+      "paused",
+      "unknown-failure",
+    ]);
+    expect(APPROVED).toHaveLength(5);
     for (const status of APPROVED) {
       const text = terminalFailureSummary(status, BUDGET_RECORD);
       expect(terminalFailureSummary(status, BUDGET_RECORD)).toBe(text);
@@ -111,13 +122,35 @@ describe("the approved wording set (compass D9)", () => {
     expect(TERMINAL_FAILURE_TEXT["unknown-failure"]).toContain("mentioning the review bot in a PR comment");
     expect(TERMINAL_FAILURE_TEXT["cap-stop"]).toContain("maximum review duration");
     expect(TERMINAL_FAILURE_TEXT["cap-stop"]).toContain("mentioning the review bot in a PR comment");
+    // The Check text covers BOTH causes (workspace input bound and the combined
+    // material-plus-provider-configuration transport) without measurements and
+    // never advises raising a workspace bound as the fix for a transport limit.
+    const inputRefused = TERMINAL_FAILURE_TEXT["input-refused"];
+    expect(inputRefused).toContain("exceeded its input bound");
+    expect(inputRefused).toContain("together with its provider configuration");
+    expect(inputRefused).toContain("review input transport limit");
+    expect(inputRefused).not.toMatch(/\d/);
+    expect(inputRefused).not.toMatch(/is larger than the review input limit/);
+    expect(terminalFailureSummary("input-refused")).toBe(inputRefused);
+  });
+
+  test("the combined transport refusal uses the fixed input-refused summary, never measurements", () => {
+    // The metadata-heavy path (material + provider configuration above the
+    // transport) lands on this ONE fixed sentence: measurements stay in the
+    // operator diagnostics, and the text never asserts a workspace change fixes
+    // a transport limit.
+    const text = terminalFailureSummary("input-refused");
+    expect(text).toBe(TERMINAL_FAILURE_TEXT["input-refused"]);
+    expect(text).not.toMatch(/\d/);
+    expect(text).not.toMatch(/max_bytes|required_bytes|provider_config|sections|bytes/i);
+    expect(text).toContain("only within the platform's maximum");
   });
 
   test("no approved text carries an error, a stack, a provider or an HTTP status", () => {
     const texts = [...Object.values(TERMINAL_FAILURE_TEXT), terminalFailureSummary("budget-stop", BUDGET_RECORD)];
     for (const text of texts) {
       expect(text).not.toMatch(/error|exception|stack|traceback/i);
-      expect(text).not.toMatch(/anthropic|openai|bedrock|ollama|provider/i);
+      expect(text).not.toMatch(/anthropic|openai|bedrock|ollama/i);
       expect(text).not.toMatch(/\b(?:HTTP|40[0-9]|50[0-9])\b/);
       expect(text).not.toMatch(/ghp_|sk-|bearer/i);
     }
@@ -134,6 +167,7 @@ describe("every terminal path persists a category (or deliberately none)", () =>
 
   const paths: ReadonlyArray<{ path: string; decided: CheckConclusion; status: CheckFailureStatus | null }> = [
     { path: "pre-publication-failure", decided: decideConclusion({ executor: null, proof: null, outcome: "pre-publication-failure", gate: GATE, review: null }), status: "unknown-failure" },
+    { path: "input-refused", decided: decideConclusion({ executor: null, proof: null, outcome: "input-refused", gate: GATE, review: null }), status: "input-refused" },
     { path: "degraded-not-posted", decided: decideConclusion({ executor: null, proof: null, outcome: "degraded-not-posted", gate: GATE, review: null }), status: "unknown-failure" },
     { path: "publication-unknown", decided: decideConclusion({ executor: null, proof: null, outcome: "publication-unknown", gate: GATE, review: null }), status: "unknown-failure" },
     { path: "expired-without-proof", decided: decideConclusion({ executor: null, proof: null, outcome: "expired", gate: GATE, review: null }), status: "unknown-failure" },
@@ -397,7 +431,53 @@ describe("the category is frozen with the intent (migration 0087)", () => {
     }
   });
 
-  test("the schema refuses a category outside the approved four", async () => {
+  test("a give-up before the intent freezes the inherited baselines verdict, never a generic fault", async () => {
+    const db = seededDb();
+    const { attemptId, lease } = await claimed(db);
+    const baseline = "fedcba9876543210fedcba9876543210fedcba98";
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, app_id, installation_id, owner, repo, pr_number, head_sha, verdict, envelope)
+         VALUES ('review-baseline', ?, ?, ?, ?, ?, ?, 'needs fixes', ?)`,
+      )
+      .run(
+        APP_ID,
+        SCOPE.installationId,
+        SCOPE.owner,
+        SCOPE.repo,
+        SCOPE.prNumber,
+        baseline,
+        JSON.stringify({ verdict: "needs fixes", tally: { scorePct: 40 } }),
+      );
+
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => T0,
+      getAdapter: () => null,
+      getCheckGate: async () => GATE,
+    });
+    expect(
+      await lifecycle.abandonTerminalize({
+        handle: { attemptId, scope: SCOPE, githubAppId: GITHUB_APP_ID, headSha: SHA, lease },
+        outcome: "skipped",
+        inheritedHeadSha: baseline,
+        reason: "terminalize hook threw: adapter exploded",
+      }),
+    ).toBe(true);
+
+    const stored = (await db
+      .prepare("SELECT desired, desired_summary, terminal_failure_status FROM review_checks WHERE id = ?")
+      .bind(attemptId)
+      .first()) as { desired: string; desired_summary: string; terminal_failure_status: string | null };
+    // An inherited missed gate is a VERDICT: failure, the baseline's own text,
+    // and no failure category (which would claim a fault that never happened).
+    expect(stored.desired).toBe("failure");
+    expect(stored.desired_summary).toContain("was missed");
+    expect(stored.desired_summary).toContain(baseline.slice(0, 7));
+    expect(stored.terminal_failure_status).toBeNull();
+  });
+
+  test("the schema refuses a category outside the approved five", async () => {
     const db = seededDb();
     const { attemptId } = await claimed(db);
     expect(() =>

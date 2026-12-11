@@ -1,7 +1,7 @@
 ---
 module: review attempt lifecycle
 date: 2026-11-21
-last_updated: 2026-12-10
+last_updated: 2026-12-11
 problem_type: best_practice
 category: best-practices
 severity: high
@@ -106,6 +106,18 @@ The settlement replayer is a state machine over durable facts, not a retry loop 
 10. **A failed webhook has no automatic redelivery.** When a D1 admission fault rejects the request, document manual GitHub redelivery as the recovery owner or implement a durable retry path; never claim the platform will retry it.
 
 These rules make the recovery boundary explicit: the store proves ownership, the write enforces it, and admission honors the durable fact rather than a timing assumption.
+
+## Admission is a durable decision about an artifact
+
+A deterministic pre-execution refusal is a decision, not an error string. The review input bound exposed four requirements that generalize to other admission gates:
+
+1. **Decide before the side effect.** Measure and record admission before charging or starting the paid step. A terminal refusal must release its reservation and leave no usage row.
+2. **The decision names the artifact, not merely its size.** Store the admitted bytes and bind them with a digest and head. A retry that rebuilds a larger or simply different snapshot must run the stored artifact or stop; it cannot inherit admission from an earlier measurement.
+3. **Commit the decision and its required diagnostic together.** Carrier plus classified event belong in one batch. Recovery consumes the complete pair, never a half-written decision. A unique index makes repeated delivery idempotent without relying on callback ordering.
+4. **Keep paid input and recovery projection distinct.** The stored artifact preserves the full paid input. Collect/publish applies its compact projection at the boundary, so neither paid replay nor scheduled recovery silently receives the other's representation.
+5. **Classification and transport confirmation are separate facts.** A durable input refusal removes the need to wait for publication proof, but `conclusion_unproven` becomes false only after the remote Check identity, conclusion and text match. Missing or mismatched remote evidence stays unproven on every pass.
+
+The general test is interruption at each boundary: after the artifact write, after the decision, after the charge, and during Check recovery. Each test asserts the same decision and the same artifact, not merely that a retry eventually returns.
 
 ## Guarded claim and authorization writes
 

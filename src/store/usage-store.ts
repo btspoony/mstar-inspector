@@ -64,7 +64,76 @@ export type ChargeUsageInput = {
    * where the existing three-statement RP-only path is unchanged.
    */
   creditAuthorization?: AuthorizedCredit;
+  /**
+   * The attempt decision this charge must still be the CURRENT one for. The
+   * usage row is written only while the handoff is unsettled, carries no
+   * no-charge refusal, and (when stated) still binds exactly this provider
+   * configuration — so the binding, the settlement, the refusal and the charge
+   * are ONE authority. A lost guard means the decision changed under the caller:
+   * it reads no usage row and must re-read the durable facts.
+   */
+  decision?: { attemptId: string; providerConfigDigest?: string };
 };
+
+/** The decision predicates every usage INSERT carries when a decision is given. */
+function decisionGuardSql(input: ChargeUsageInput): string {
+  if (input.decision === undefined) return "";
+  return ` AND EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                       WHERE h.attempt_id = ?
+                         AND h.settled_ms IS NULL
+                         AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${
+                           input.decision.providerConfigDigest === undefined
+                             ? ""
+                             : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`
+                         })
+               AND NOT EXISTS (SELECT 1 FROM review_launches l
+                                WHERE l.attempt_id = ?
+                                  AND l.state IN ('launched', 'persisted', 'failed'))`;
+}
+
+/**
+ * TRUE when the attempt no longer carries the decision this charge was composed
+ * under. Used by the abort statement so a lost decision rolls the WHOLE batch
+ * back (binding pin, hold consume, debit) instead of leaving dependent effects.
+ */
+function decisionLostSql(input: ChargeUsageInput): string {
+  if (input.decision === undefined) return "0";
+  const digest =
+    input.decision.providerConfigDigest === undefined
+      ? ""
+      : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`;
+  return `(NOT EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                        WHERE h.attempt_id = ?
+                          AND h.settled_ms IS NULL
+                          AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${digest})
+            OR EXISTS (SELECT 1 FROM review_launches l
+                        WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed')))`;
+}
+
+/**
+ * An explicit abort for a lost decision: the NOT NULL `review_id` violation
+ * throws inside the batch, so nothing composed for this charge commits. Placed
+ * AFTER the usage read-back, so `interpretCharge` still reads its own indices.
+ */
+function decisionAbortStatement(db: D1Like, input: ChargeUsageInput): D1StatementLike | null {
+  if (input.decision === undefined) return null;
+  return db
+    .prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+       SELECT NULL, 0, ?1, ?2, ?3
+        WHERE ${decisionLostSql(input)}`,
+    )
+    .bind(input.executionToken, input.workspaceId, input.occurredAt, ...decisionGuardBinds(input));
+}
+
+function decisionGuardBinds(input: ChargeUsageInput): unknown[] {
+  if (input.decision === undefined) return [];
+  return [
+    input.decision.attemptId,
+    ...(input.decision.providerConfigDigest === undefined ? [] : [input.decision.providerConfigDigest]),
+    input.decision.attemptId,
+  ];
+}
 
 /**
  * This workspace's started executions at or after `sinceIso` — the
@@ -331,9 +400,30 @@ function rpOnlyStatements(
           -- bind) whose price this review's multiplier can represent.
           WHERE chosen.base > 0
             AND chosen.base = CAST(chosen.base AS INTEGER)
-            AND ${priceOf("chosen.base", "?5")} <= ${RP_CEILING_MAX}`,
+            AND ${priceOf("chosen.base", "?5")} <= ${RP_CEILING_MAX}${
+              input.decision === undefined
+                ? ""
+                : ` AND EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                                WHERE h.attempt_id = ?
+                                  AND h.settled_ms IS NULL
+                                  AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${
+                                    input.decision.providerConfigDigest === undefined
+                                      ? ""
+                                      : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`
+                                  })
+                       AND NOT EXISTS (SELECT 1 FROM review_launches l
+                                        WHERE l.attempt_id = ?
+                                          AND l.state IN ('launched', 'persisted', 'failed'))`
+            }`,
       )
-      .bind(input.workspaceId, input.month, input.occurredAt, input.executionToken, input.multiplier),
+      .bind(
+        input.workspaceId,
+        input.month,
+        input.occurredAt,
+        input.executionToken,
+        input.multiplier,
+        ...decisionGuardBinds(input),
+      ),
     db
       .prepare(
         `INSERT INTO usage_events
@@ -350,7 +440,7 @@ function rpOnlyStatements(
             AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)
             AND ${priceOf(`p.${baseColumn}`, "?7")} <= ${RP_CEILING_MAX}
             AND p.${baseColumn} > 0
-            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)`,
+            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)${decisionGuardSql(input)}`,
       )
       .bind(
         input.workspaceId,
@@ -362,6 +452,7 @@ function rpOnlyStatements(
         input.multiplier,
         input.source,
         input.botId,
+        ...decisionGuardBinds(input),
       ),
     db
       .prepare(
@@ -378,6 +469,7 @@ function rpOnlyStatements(
             AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?4)`,
       )
       .bind(input.workspaceId, input.month, input.multiplier, input.executionToken, input.occurredAt),
+    ...(decisionAbortStatement(db, input) === null ? [] : [decisionAbortStatement(db, input)!]),
   ];
 }
 
@@ -410,7 +502,7 @@ function creditedStatements(
             AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?3)
             AND ${priceOf(`p.${baseColumn}`, "?5")} <= ${RP_CEILING_MAX}
             AND p.${baseColumn} > 0
-            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)`,
+            AND p.${baseColumn} = CAST(p.${baseColumn} AS INTEGER)${decisionGuardSql(input)}`,
       )
       .bind(
         input.workspaceId,
@@ -422,6 +514,7 @@ function creditedStatements(
         input.botId,
         seq,
         profileId,
+        ...decisionGuardBinds(input),
       ),
     db
       .prepare(
@@ -607,6 +700,10 @@ async function prepareCreditSettlement(
       // usage, consumption or consumed-hold effect can be observed.
       entitlementFenceStatement(db, input, credit),
       ...creditedStatements(db, input, baseColumn, seq, credit.quotaProfileId),
+      // A lost decision aborts the batch BEFORE any consume, hold finalization
+      // or debit: the usage row is the only evidence, and its absence must not
+      // let dependent effects ride another token's (review_id, seq).
+      ...(decisionAbortStatement(db, input) === null ? [] : [decisionAbortStatement(db, input)!]),
       // Finalize the reservation in this batch: the projection the ledger
       // trigger refreshes then counts the Credits as spent, not reserved.
       db

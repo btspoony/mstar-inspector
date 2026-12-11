@@ -503,6 +503,286 @@ export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string):
 }
 
 /**
+ * The typed input refusal a Check must conclude when the attempt that decided it
+ * never settled: the deterministic size refusal has no publication and no paid
+ * step, so recovery cannot derive its category from execution state. The
+ * measurements are the operator's fixed facts; the head binds the refusal to the
+ * commit the prepare phase resolved.
+ */
+export type KnownInputRefusal = {
+  code: "review.input.oversized";
+  headSha: string;
+  bytes: number;
+  limit: number;
+  sections: string[];
+};
+
+const KNOWN_REFUSAL_KEY = "knownInputRefusal";
+
+/**
+ * The carrier's statement, exposed so the refusal decision commits it and its
+ * classified event in ONE batch: same fixed-point write, `AND ... IS NULL`
+ * making it apply-once, and a redelivery never rewrites it.
+ */
+export function inputRefusalStatement(
+  db: D1Like,
+  input: {
+    attemptId: string;
+    refusal: KnownInputRefusal;
+    nowMs: number;
+    /**
+     * Only write while this attempt has NO usage row. The pre-charge refusal must
+     * never land beside a charge that raced its lookup; a lost write means the
+     * caller re-reads the durable facts.
+     */
+    onlyIfUncharged?: boolean;
+  },
+): D1StatementLike {
+  const guard = input.onlyIfUncharged
+    ? ` AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)
+          AND NOT EXISTS (SELECT 1 FROM review_launches l
+                           WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed'))`
+    : "";
+  return db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET payload_json = json_set(payload_json, '$.${KNOWN_REFUSAL_KEY}', json(?)),
+              updated_ms = ?
+        WHERE attempt_id = ?
+          AND json_extract(payload_json, '$.${KNOWN_REFUSAL_KEY}') IS NULL${guard}`,
+    )
+    .bind(
+      JSON.stringify(input.refusal),
+      input.nowMs,
+      input.attemptId,
+      ...(input.onlyIfUncharged
+        ? [`usage-attempt:${input.attemptId}`, input.attemptId]
+        : []),
+    );
+}
+
+/** The refusal a stored leaf names, or null when the leaf is not one. */
+function toKnownInputRefusal(raw: unknown): KnownInputRefusal | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Partial<KnownInputRefusal>;
+  if (value.code !== "review.input.oversized") return null;
+  if (typeof value.headSha !== "string" || value.headSha === "") return null;
+  if (!Number.isInteger(value.bytes) || !Number.isInteger(value.limit)) return null;
+  if (!Array.isArray(value.sections) || value.sections.some((section) => typeof section !== "string")) return null;
+  return {
+    code: value.code,
+    headSha: value.headSha,
+    bytes: value.bytes as number,
+    limit: value.limit as number,
+    sections: value.sections as string[],
+  };
+}
+
+/**
+ * The ADMITTED decision, on the same carrier: the workspace bound this attempt's
+ * snapshot was measured against. Written BEFORE the charge, so a retry consumes
+ * the decision instead of re-reading a bound that may since have changed.
+ */
+export type KnownInputAdmission = {
+  code: "review.input.admitted";
+  headSha: string;
+  bytes: number;
+  limit: number;
+  /** SHA-256 of the admitted artifact: a rebuilt snapshot never inherits it. */
+  digest: string;
+  /**
+   * The provider configuration the decision was charged with: the exact bytes
+   * the runner document adds outside the artifact, and their digest. A replay
+   * that resolves a different configuration is refused before any paid step.
+   * Absent on admissions written before this binding existed.
+   */
+  providerConfigBytes?: number;
+  providerConfigDigest?: string;
+};
+
+const KNOWN_ADMISSION_KEY = "knownInputAdmission";
+
+/** The admission's apply-once statement (exposed for batch composition). */
+export function inputAdmissionStatement(
+  db: D1Like,
+  input: { attemptId: string; admission: KnownInputAdmission; nowMs: number },
+): D1StatementLike {
+  return db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET payload_json = json_set(payload_json, '$.${KNOWN_ADMISSION_KEY}', json(?)),
+              updated_ms = ?
+        WHERE attempt_id = ?
+          AND json_extract(payload_json, '$.${KNOWN_ADMISSION_KEY}') IS NULL`,
+    )
+    .bind(JSON.stringify(input.admission), input.nowMs, input.attemptId);
+}
+
+/**
+ * Rebind an UNCHARGED admission to the configuration the next charge will use.
+ * Guarded inside the write: a usage row for this attempt's execution token (or a
+ * settled attempt) means the decision already priced other settings, so the
+ * rebind loses and the caller must re-read. A CLAIMED paid step is equally
+ * final: once the launch is `launched` (or beyond), no later callback may move
+ * the decision under the runner that already started.
+ */
+export async function rebindInputAdmission(
+  db: D1Like,
+  input: {
+    attemptId: string;
+    /** The binding THIS caller read: a competing rebind must lose the CAS. */
+    priorProviderConfigDigest: string | null;
+    admission: KnownInputAdmission;
+    nowMs: number;
+  },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET payload_json = json_set(payload_json, '$.${KNOWN_ADMISSION_KEY}', json(?)),
+              updated_ms = ?
+        WHERE attempt_id = ?
+          AND json_extract(payload_json, '$.${KNOWN_ADMISSION_KEY}.providerConfigDigest') IS ?
+          AND settled_ms IS NULL
+          AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.execution_token = ?)
+          AND NOT EXISTS (SELECT 1 FROM review_launches l
+                           WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed'))`,
+    )
+    .bind(
+      JSON.stringify(input.admission),
+      input.nowMs,
+      input.attemptId,
+      input.priorProviderConfigDigest,
+      `usage-attempt:${input.attemptId}`,
+      input.attemptId,
+    )
+    .run();
+  return written.meta.changes === 1;
+}
+
+export async function recordInputAdmission(
+  db: D1Like,
+  input: { attemptId: string; admission: KnownInputAdmission; nowMs: number },
+): Promise<boolean> {
+  const written = await inputAdmissionStatement(db, input).run();
+  return written.meta.changes === 1;
+}
+
+function toKnownInputAdmission(raw: unknown): KnownInputAdmission | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Partial<KnownInputAdmission>;
+  if (value.code !== "review.input.admitted") return null;
+  if (typeof value.headSha !== "string" || value.headSha === "") return null;
+  if (!Number.isInteger(value.bytes) || !Number.isInteger(value.limit)) return null;
+  if (typeof value.digest !== "string" || value.digest === "") return null;
+  const providerConfigBytes = value.providerConfigBytes;
+  const providerConfigDigest = value.providerConfigDigest;
+  const bound =
+    Number.isInteger(providerConfigBytes) &&
+    (providerConfigBytes as number) >= 0 &&
+    typeof providerConfigDigest === "string" &&
+    providerConfigDigest !== "";
+  return {
+    code: value.code,
+    headSha: value.headSha,
+    bytes: value.bytes as number,
+    limit: value.limit as number,
+    digest: value.digest,
+    ...(bound
+      ? { providerConfigBytes: providerConfigBytes as number, providerConfigDigest: providerConfigDigest as string }
+      : {}),
+  };
+}
+
+/** The attempt's own admitted decision, or null. */
+export async function readInputAdmission(db: D1Like, attemptId: string): Promise<KnownInputAdmission | null> {
+  const row = await db
+    .prepare(
+      `SELECT payload_json -> '$.${KNOWN_ADMISSION_KEY}' AS leaf,
+              json_type(payload_json, '$.${KNOWN_ADMISSION_KEY}') AS leaf_type
+         FROM review_attempt_handoffs WHERE attempt_id = ?`,
+    )
+    .bind(attemptId)
+    .first<{ leaf: string | null; leaf_type: string | null }>();
+  if (row === null || row.leaf === null || row.leaf_type !== "object") return null;
+  return toKnownInputAdmission(parseStoredJson(row.leaf));
+}
+
+/** The attempt's own refusal fact, unassociated. */
+export async function readInputRefusal(db: D1Like, attemptId: string): Promise<KnownInputRefusal | null> {
+  const row = await db
+    .prepare(
+      `SELECT payload_json -> '$.${KNOWN_REFUSAL_KEY}' AS leaf,
+              json_type(payload_json, '$.${KNOWN_REFUSAL_KEY}') AS leaf_type
+         FROM review_attempt_handoffs WHERE attempt_id = ?`,
+    )
+    .bind(attemptId)
+    .first<{ leaf: string | null; leaf_type: string | null }>();
+  if (row === null || row.leaf === null || row.leaf_type !== "object") return null;
+  return toKnownInputRefusal(parseStoredJson(row.leaf));
+}
+
+/**
+ * The refusal read through a Check attempt id: the pair the Check froze at
+ * creation resolves exactly one launch, and the launch names the attempt whose
+ * handoff carries the fact — the same association rule as the known stop. A
+ * missing hop, a rival launch or a non-object leaf answers `null`, so nothing is
+ * inferred from a head or from "the latest attempt".
+ */
+export async function readInputRefusalForCheck(
+  db: D1Like,
+  checkAttemptId: string,
+): Promise<KnownInputRefusal | null> {
+  const row = await db
+    .prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM review_launches l
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS launches,
+         (SELECT h.payload_json -> '$.${KNOWN_REFUSAL_KEY}'
+            FROM review_launches l
+            JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS leaf,
+         (SELECT json_type(h.payload_json, '$.${KNOWN_REFUSAL_KEY}')
+            FROM review_launches l
+            JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS leaf_type
+         FROM review_checks c
+        WHERE c.id = ?`,
+    )
+    .bind(checkAttemptId)
+    .first<{ launches: number; leaf: string | null; leaf_type: string | null }>();
+  if (row === null || (row.launches ?? 0) !== 1 || row.leaf_type !== "object" || row.leaf === null) return null;
+  // The carrier and its required classified event commit together, so a carrier
+  // WITHOUT that event is not a completed refusal (a pre-fix row or a torn
+  // write): recovery must not conclude from half the pair.
+  if (!(await requiredEventPresent(db, checkAttemptId))) return null;
+  return toKnownInputRefusal(parseStoredJson(row.leaf));
+}
+
+/** Whether the Check's attempt owns the required classified event of the refusal. */
+async function requiredEventPresent(db: D1Like, checkAttemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present
+         FROM review_checks c
+         JOIN review_launches l
+           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
+         JOIN review_attempt_events e
+           ON e.attempt_id = l.attempt_id
+        WHERE c.id = ?
+          AND e.event = 'workflow_review_classified'
+          AND json_extract(e.data_json, '$.class') = 'adoption_input_overflow'
+        LIMIT 1`,
+    )
+    .bind(checkAttemptId)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
+/**
  * The review attempt a Check row belongs to: `review_checks.id` → its frozen
  * `(attempt_key, generation)` → `review_launches.attempt_id`. The Check row id
  * is never an attempt id; only exactly one matching launch identifies it, so
@@ -2980,6 +3260,10 @@ export async function releaseAdoptionFence(
  * inside the INSERT. Losing it means another host now owns the row (a journal
  * appeared, a settlement effect landed, the fence moved), so the failure row
  * must not be written.
+ *
+ * A FAILED own journal does not block: it published no body, so this attempt's
+ * terminal failure and cleanup are still its own to land. Any non-failed journal
+ * (prepared/sending/unknown/confirmed/applied) keeps owning the outcome.
  */
 function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: string): string {
   return `${h}.attempt_id = ${attemptBind}
@@ -2998,7 +3282,8 @@ function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: strin
     AND ${foreignJournalBlocksSql(h, frozenHeadSql(h))}
     AND NOT EXISTS (SELECT 1 FROM review_publications ep
                      WHERE COALESCE(json_extract(ep.payload_json, '$.admittedAttemptId'),
-                                    json_extract(ep.payload_json, '$.attemptId')) = ${h}.attempt_id)
+                                    json_extract(ep.payload_json, '$.attemptId')) = ${h}.attempt_id
+                       AND ep.phase <> 'failed')
     AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${h}.settled_effects, '[]'))
                      WHERE value IN ('skip', 'publication'))`;
 }

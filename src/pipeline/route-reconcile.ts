@@ -7,6 +7,7 @@ import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
 import {
   adoptStoredResult,
+  artifactMatchesAdmission,
   cleanupAttempt,
   createDiagnosticQueue,
   decodeWorkflowInput,
@@ -19,7 +20,7 @@ import {
   type ProcessDeps,
 } from "./review-attempt-execution";
 import { readAttemptEventClock } from "./sandbox-observer";
-import type { ConsumerLogFields, DiagnosticQueue } from "./review-attempt-execution";
+import type { ConsumerLogFields, DiagnosticQueue, WorkflowInputSnapshot } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
 
 import {
@@ -61,6 +62,7 @@ import {
   settleForeignPublicationLoser,
   claimAdoption,
   advanceAdoption,
+  readInputAdmission,
   listUnpublishedLaunchSettlements,
   markSuccessorDelivered,
   recordSettlementAttempt,
@@ -878,6 +880,87 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
         continue;
       }
       const journalPhase = await attemptPublicationPhase(env, handoff.attemptId);
+      // Both adoption branches below MUST collect the artifact the admission
+      // approved: a valid-JSON, same-attempt, same-head replacement is a store
+      // fault, never a licence to publish different content. A mismatch still
+      // reaches a TERMINAL resolution, and never from the replaced bytes: a
+      // rejected journal parks operator-owned, an expired attempt settles its
+      // failure on the admission's head, and only an attempt inside its window
+      // re-arms.
+      const admission = await readInputAdmission(env.DB, handoff.attemptId);
+      // A handoff written before the admission contract records no decision, so
+      // there is nothing to verify: it keeps the pre-change adoption path. A
+      // RECORDED admission must match the stored bytes exactly.
+      if (admission !== null && !(await artifactMatchesAdmission(snapshotJson, admission, snapshot.prepared.headSha))) {
+        const expired = handoff.deadlineMs !== null && nowMs >= handoff.deadlineMs;
+        // A rejected journal is settlement-only at ANY point in the window: it
+        // published no body, so this attempt's terminal failure is its own to
+        // land (the expiry write guard admits it) — never fabricated from bytes
+        // the admission did not approve, and never left ownerless.
+        if (journalPhase === "failed" || expired) {
+          if (handoff.foreignPublicationId !== null) {
+            const winner = await readPublicationPhase(env, handoff.foreignPublicationId);
+            if (winner === null || winner === "prepared" || winner === "sending" || winner === "unknown" || winner === "confirmed") {
+              emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+                lane: "adoption",
+                landed: [],
+                reason: "foreign-publication-owns-outcome",
+              });
+              continue;
+            }
+          }
+          // Any non-failed journal that appeared after the CAS owns the outcome;
+          // a FAILED journal published no body, so this attempt's expiry stands.
+          if (journalPhase !== null && journalPhase !== "failed") {
+            emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+              lane: "adoption",
+              landed: [],
+              reason: "publication-appeared",
+            });
+            continue;
+          }
+          // The frozen clock has run out and the artifact cannot be trusted, so
+          // the failure carries the ADMISSION's identity and NO prepared bytes.
+          const failure = {
+            class: "failure" as const,
+            phase: "publish" as const,
+            stage: "pipeline" as const,
+            headSha: admission?.headSha ?? handoff.reviewedHeadSha ?? snapshot.prepared.headSha,
+            runnerReturned: true,
+            message: "the adoption input no longer matches its admitted artifact",
+            code: "review.publish.deadline_spent" as const,
+            sendAttemptPublicationId: null,
+          };
+          const settlement = await settleAttemptFailureResult(deps, ref, failure, null, {
+            adoptPersisted: false,
+            expiry: { expectedNextAttemptMs: claimToken },
+          });
+          const settledHandoff = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+          if (settlement.failureRowInserted === true && settlement.outcome.kind === "ok" && settledHandoff?.settledMs != null) {
+            await cleanupAttempt(deps, ref);
+          }
+          const mismatchedReason =
+            journalPhase === "failed" && !expired ? "artifact-mismatch-failed-journal" : "artifact-mismatch-expired";
+          emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+            lane: "adoption",
+            landed: settlement.failureRowInserted === true ? ["failure-row"] : [],
+            reason: settlement.failureRowInserted === true ? mismatchedReason : "artifact-mismatch-lost",
+          });
+          continue;
+        }
+        await advanceAdoption(env.DB, {
+          attemptId: handoff.attemptId,
+          dueMs: nowMs + ADOPTION_RETRY_MS,
+          expectedNextAttemptMs: claimToken,
+          nowMs,
+        });
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "artifact-mismatch",
+        });
+        continue;
+      }
       if (journalPhase === "failed") {
         // A selected rejected journal is settlement-only BEFORE and AFTER the
         // deadline. Never recollect, stage a degraded body or claim a new Check.

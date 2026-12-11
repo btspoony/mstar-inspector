@@ -38,8 +38,10 @@ import {
   modelChainTabs,
   parseCheckMinScoreSettings,
   parseConcurrencySettings,
+  parseReviewInputMaxBytesSettings,
   parseStoredCheckMinScore,
   parseStoredConcurrency,
+  parseStoredReviewInputMaxBytes,
   REVIEW_LEVELS,
   seatRoleValues,
   seatSelectValue,
@@ -916,6 +918,8 @@ export function WorkspaceNameCard({ locale, storedName }: { locale: SpaBoot["loc
 type NumberSettingCopy = {
   heading: DictionaryKey;
   description: DictionaryKey;
+  /** True when the description interpolates the loaded range and must wait for GET. */
+  descriptionUsesRange?: boolean;
   label: DictionaryKey;
   save: DictionaryKey;
   saved: DictionaryKey;
@@ -1002,7 +1006,16 @@ function NumberSettingCard({
     }
   }
   return (
-    <FlowSection title={t(locale, copy.heading)} subtitle={t(locale, copy.description)}>
+    <FlowSection
+      title={t(locale, copy.heading)}
+      subtitle={
+        copy.descriptionUsesRange
+          ? loaded
+            ? t(locale, copy.description, { min: loaded.min, max: loaded.max })
+            : undefined
+          : t(locale, copy.description)
+      }
+    >
       {failed ? (
         <LoadFailedNotice locale={locale} />
       ) : loaded === null ? (
@@ -1090,6 +1103,36 @@ export function WorkspaceConcurrencyCard({ locale }: { locale: SpaBoot["locale"]
           : { value: parsed.concurrency, min: parsed.min, max: parsed.max, degraded: parsed.degraded };
       }}
       parseStored={parseStoredConcurrency}
+    />
+  );
+}
+/** The workspace adoption-input byte bound. Owner/admin only, same gate as concurrency. */
+export function WorkspaceReviewInputMaxBytesCard({ locale }: { locale: SpaBoot["locale"] }) {
+  return (
+    <NumberSettingCard
+      locale={locale}
+      getPath="/api/settings/review-input-max-bytes"
+      putPath="/api/settings/review-input-max-bytes"
+      payloadKey="max_bytes"
+      inputId="workspace-review-input-max-bytes"
+      copy={{
+        heading: "workspace.reviewInputMaxBytesHeading",
+        description: "workspace.reviewInputMaxBytesDescription",
+        descriptionUsesRange: true,
+        label: "workspace.reviewInputMaxBytesLabel",
+        save: "workspace.reviewInputMaxBytesSave",
+        saved: "workspace.reviewInputMaxBytesSaved",
+        failed: "workspace.reviewInputMaxBytesFailed",
+        range: "workspace.reviewInputMaxBytesRange",
+        unreadable: "workspace.reviewInputMaxBytesUnreadable",
+      }}
+      parse={(data) => {
+        const parsed = parseReviewInputMaxBytesSettings(data);
+        return parsed === null
+          ? null
+          : { value: parsed.maxBytes, min: parsed.min, max: parsed.max, degraded: parsed.degraded };
+      }}
+      parseStored={parseStoredReviewInputMaxBytes}
     />
   );
 }

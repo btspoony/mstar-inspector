@@ -4,15 +4,72 @@ import type { WorkflowStep } from "cloudflare:workers";
 import "../helpers/cloudflare-workers-mock";
 
 import { createConsumerHarness, makePayload } from "../helpers/consumer-harness";
-import { registerGitOpsCommands, SHA, VALID_OUTPUT } from "../helpers/consumer-fixtures";
+import {
+  createSeededTestD1,
+  registerGitOpsCommands,
+  seedOpenTarget,
+  seedPriorPublication,
+  SHA,
+  TEST_APP_ID,
+  TEST_OWNER,
+  TEST_PR_NUMBER,
+  TEST_REPO,
+  VALID_OUTPUT,
+} from "../helpers/consumer-fixtures";
 import { attemptPostRunnerReserveMs, runnerTimeoutMs } from "../../src/review-budget";
 import type { TestD1 } from "../store/helpers";
 import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
+import { claimAttempt } from "../../src/store/review-checks";
+import { RUNNER_PATH } from "../../src/pipeline/gitops";
+import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import {
+  readInputAdmission,
+  readInputRefusal,
+  rebindInputAdmission,
+} from "../../src/store/review-route-store";
+import { acquireInflight } from "../../src/store/inflight-store";
+import { chargeUsage } from "../../src/store/usage-store";
+import { inlineWorkflowStep } from "../helpers/workflow-route";
+import {
+  deliveryKeyOf,
+  inputRefusalStatement,
+  reserveAttemptHandoff,
+} from "../../src/store/review-route-store";
+import {
+  readAttemptEvents,
+  readDeliveryEvents,
+  requiredClassifiedEventStatement,
+} from "../../src/store/attempt-log-store";
+import { ATTEMPT_MAX_EVENTS } from "../../src/contracts/log-event";
+import { MAX_EXEC_STDIN_BYTES } from "../../src/contracts/exec-bounds";
+import {
+  MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+  MAX_CUSTOM_PROVIDER_COUNT,
+  MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+  assertCustomProviderModelIds,
+  isValidCustomProviderBaseUrl,
+} from "../../src/dashboard/app-config-store";
+import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
+import {
+  STEP_RESULT_MAX_BYTES,
+  WORKFLOW_INPUT_MAX_BYTES,
+  documentFitsTransport,
+} from "../../src/review-budget";
 
 // Dynamic on purpose: the workerd shim must be registered before the workflow
 // module (and its pipeline graph) is evaluated.
 const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
-const { settlementFenceOf } = await import("../../src/pipeline/review-attempt-execution");
+const {
+  settlementFenceOf,
+  settleAttemptFailureResult,
+  measureProviderConfig,
+  configBindingState,
+  resolveUnchargedDecision,
+  WorkflowInputConfigChangedError,
+  phaseFailureRecord,
+  failureCodeOf,
+} = await import("../../src/pipeline/review-attempt-execution");
+const { ConfigDecisionMovedError } = await import("../../src/pipeline/review-attempt");
 const { sealGateSecrets } = await import("../../src/pipeline/review-attempt");
 
 const ATTEMPT_ID = "attempt-step-proxy-0001";
@@ -383,4 +440,2331 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
       .get(ATTEMPT_ID);
     expect(boundary).toBeNull();
   });
+});
+
+describe("the adoption input's effective bound is a workspace choice", () => {
+  test("an oversized input refuses the prepare ONCE: no review step, no paid command, one classified fact", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    // The workspace's own choice, below the platform ceiling, proves the bound
+    // is resolved from the workspace AT PREPARE TIME rather than hard-coded.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const calls: StepCall[] = [];
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble(calls), async () => {});
+    await Promise.allSettled(pending);
+
+    const names = calls.map((call) => call.name).filter((name) => name !== "attempt-log");
+    expect(names.filter((name) => name === "prepare")).toHaveLength(1);
+    expect(names).not.toContain("review");
+    expect(names).not.toContain("collect");
+    expect(names).not.toContain("publish");
+    // No paid work: the runner's marked command was never issued.
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+
+    const failures = db.raw.prepare("SELECT error_code FROM review_failures").all() as Array<{ error_code: string }>;
+    expect(failures).toEqual([{ error_code: "review.input.oversized" }]);
+
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_review_classified'",
+      )
+      .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+    expect(classified).toHaveLength(1);
+    const data = JSON.parse(classified[0]!.data_json) as Record<string, unknown>;
+    expect(data.class).toBe("adoption_input_overflow");
+    expect(data.max_bytes).toBe(1);
+    expect(Number.isInteger(data.required_bytes)).toBe(true);
+    expect(data.required_bytes as number).toBeGreaterThan(1);
+    expect(Array.isArray(data.overflow_sections)).toBe(true);
+    expect(data.overflow_sections as string[]).toContain("diffText");
+    // Names and counts only: every string is a short name, never input content.
+    for (const value of Object.values(data)) {
+      if (typeof value === "string") expect(value.length).toBeLessThan(64);
+    }
+  });
+});
+
+describe("a committed refusal is consumed before config and preflight", () => {
+  test("a broken runner config cannot defeat the durable refusal", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    // The attempt already owns its handoff and a COMPLETE refusal pair from an
+    // earlier host.
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: Date.now() + 900_000,
+    });
+    await db.batch([
+      inputRefusalStatement(db as never, {
+        attemptId: ATTEMPT_ID,
+        refusal: {
+          code: "review.input.oversized",
+          headSha: SHA,
+          bytes: 2_048,
+          limit: 1_024,
+          sections: ["diffText"],
+        },
+        nowMs: Date.now(),
+      }),
+      requiredClassifiedEventStatement(db as never, {
+        source: "workflow",
+        event: "workflow_review_classified",
+        attempt_id: ATTEMPT_ID,
+        workflow_instance: ATTEMPT_ID,
+        phase: "prepare",
+        outcome: "refused",
+        error_code: "review.input.oversized",
+        data: { class: "adoption_input_overflow", max_bytes: 1_024, required_bytes: 2_048, overflow_sections: ["diffText"] },
+      }),
+    ] as never);
+    // The runner config is gone: resolving it now would fail.
+    deps.runnerConfigs.clear();
+    deps.background = { waitUntil: () => {} };
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble([]), async () => {});
+
+    // The typed refusal won: no config classification, no sandbox.
+    const rows = db.raw.prepare("SELECT error_code FROM review_failures").all() as Array<{ error_code: string }>;
+    expect(rows).toEqual([{ error_code: "review.input.oversized" }]);
+    expect(h.sandbox.provisionCalls).toBe(0);
+    expect(h.sandbox.markedCalls).toHaveLength(0);
+    expect(h.logLines.some((line) => line.fields.error_code === "review.config.unresolved")).toBe(false);
+  });
+});
+
+describe("a fresh Workflow instance replays the refusal and keeps its Check authority", () => {
+  /** A step double with a durable store: a completed step answers from the store. */
+  function checkpointedStep(store: Map<string, unknown>, failOn?: string): WorkflowStep {
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    return {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (store.has(name)) return store.get(name);
+        if (name === failOn) throw new Error(`the instance died before the ${name} step`);
+        const output = await inner(name, configOrCallback, maybeCallback);
+        store.set(name, output);
+        return output;
+      },
+    } as unknown as WorkflowStep;
+  }
+
+  test("the resumed settlement re-adopts the frozen Check and delivers input-refused", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    // A real Check row is what prepare freezes its attempt identity against; the
+    // lifecycle double below only answers the seam, so no second row is minted.
+    const claimed = await claimAttempt(db as never, {
+      scope: { appId: TEST_APP_ID, installationId: 123, owner: TEST_OWNER, repo: TEST_REPO, prNumber: TEST_PR_NUMBER },
+      githubAppId: 424242,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: "consumer:x",
+      nowMs: Date.now(),
+      executionDeadlineMs: Date.now() + 900_000,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`the test could not create a Check row: ${claimed.kind}`);
+    const handle = {
+      attemptId: claimed.attempt.identity.attemptId,
+      scope: claimed.attempt.identity.scope,
+      githubAppId: 424242,
+      headSha: SHA,
+      lease: claimed.lease,
+    };
+    const recorder = (terminalized: Array<{ publicationId: string | null; outcome: string }>) => ({
+      begin: async () => handle,
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async (input: { publicationId: string | null; outcome: string }) => {
+        terminalized.push({ publicationId: input.publicationId, outcome: input.outcome });
+      },
+    });
+
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    deps.background = { waitUntil: () => {} };
+    const before: Array<{ publicationId: string | null; outcome: string }> = [];
+    deps.checks = recorder(before) as never;
+
+    // Run 1: prepare checkpoints its result, then the instance dies before the
+    // settlement step can start.
+    const first = new Map<string, unknown>();
+    await expect(
+      runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), checkpointedStep(first, "settle-failure"), async () => {}),
+    ).rejects.toThrow(/died before the settle-failure step/);
+    expect(before).toHaveLength(0);
+    expect(first.has("prepare")).toBe(true);
+
+    // Run 2: a FRESH instance and fresh deps — no cached settlement object — with
+    // only the completed prepare result replayed.
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const after: Array<{ publicationId: string | null; outcome: string }> = [];
+    replayDeps.checks = recorder(after) as never;
+    const second = new Map<string, unknown>([["prepare", first.get("prepare")]]);
+
+    await runReviewAttemptWorkflow(replayDeps, makeAttemptRef(payload, ATTEMPT_ID), checkpointedStep(second), async () => {});
+
+    expect(after).toEqual([{ publicationId: null, outcome: "input-refused" }]);
+    const failures = db.raw.prepare("SELECT error_code, head_sha FROM review_failures").all() as Array<{
+      error_code: string;
+      head_sha: string;
+    }>;
+    expect(failures).toEqual([{ error_code: "review.input.oversized", head_sha: SHA }]);
+  });
+});
+
+describe("the refusal's measurement is durable before anything settles", () => {
+  const RECORDER_HANDLE = {
+    attemptId: "check-recorder-1",
+    scope: { appId: TEST_APP_ID, installationId: 123, owner: TEST_OWNER, repo: TEST_REPO, prNumber: TEST_PR_NUMBER },
+    githubAppId: 424242,
+    headSha: SHA,
+    lease: { holder: "recorder", epoch: 1, untilMs: Date.now() + 900_000 },
+  };
+
+  const recorder = (terminalized: string[]) => ({
+    begin: async () => RECORDER_HANDLE,
+    markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+    terminalize: async (input: { outcome: string }) => {
+      terminalized.push(input.outcome);
+    },
+  });
+
+  /**
+   * A DB seam that faults the FIRST batch carrying the refusal pair (tagged by
+   * the carrier statement's SQL). `reject` leaves the transaction untouched;
+   * `land-then-lose` commits the pair and then loses the reply — the window the
+   * atomic write and the replay consumption exist for.
+   */
+  function refusalBatchFault(
+    db: TestD1,
+    mode: "reject" | "land-then-lose",
+  ): { DB: unknown; faults: () => number } {
+    const base = db as never as {
+      prepare: (query: string) => Record<string, unknown>;
+      batch: (statements: unknown[]) => Promise<unknown>;
+    };
+    let faults = 0;
+    return {
+      DB: {
+        prepare: (query: string) => {
+          const statement = base.prepare(query);
+          statement.__refusalPair = query.includes("knownInputRefusal");
+          return statement;
+        },
+        batch: async (statements: unknown[]) => {
+          const carriesPair = statements.some(
+            (statement) => (statement as { __refusalPair?: unknown }).__refusalPair === true,
+          );
+          if (!carriesPair || faults > 0) return base.batch(statements);
+          faults += 1;
+          if (mode === "reject") throw new Error("the store refused the refusal pair");
+          // Commit, then lose the reply.
+          await base.batch(statements);
+          throw new Error("the store lost its reply for the refusal pair");
+        },
+      },
+      faults: () => faults,
+    };
+  }
+
+  function carrier(db: TestD1): Record<string, unknown> | null {
+    const row = db.raw
+      .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { leaf: string | null } | null;
+    return row?.leaf == null ? null : (JSON.parse(row.leaf) as Record<string, unknown>);
+  }
+
+  function classifiedRows(db: TestD1): number {
+    return (db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE event = 'workflow_review_classified'")
+      .get() as { n: number }).n;
+  }
+
+  async function refusalDeps(terminalized: string[]) {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1 WHERE id = 'default'").run();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    deps.background = { waitUntil: () => {} };
+    deps.checks = recorder(terminalized) as never;
+    return { h, deps, db, payload };
+  }
+
+  test("a refused carrier write propagates instead of settling the refusal", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    const fault = refusalBatchFault(db, "reject");
+    deps.env = { ...deps.env, DB: fault.DB as never };
+
+    // The step-level fault reaches the platform, which is what retries it: the
+    // refusal itself must never settle on a lost measurement.
+    await expect(
+      runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble([]), async () => {}),
+    ).rejects.toThrow(/refused the refusal pair/);
+    expect(fault.faults()).toBe(1);
+    expect(carrier(db)).toBeNull();
+    expect(terminalized).not.toContain("input-refused");
+    const classifiedFailures = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .get() as { n: number };
+    expect(classifiedFailures.n).toBe(0);
+  });
+
+  test("a lost batch reply is retried and the committed pair is consumed once", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    const fault = refusalBatchFault(db, "land-then-lose");
+    deps.env = { ...deps.env, DB: fault.DB as never };
+
+    let prepares = 0;
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    // Count CALLBACK invocations: the retry re-enters the same callback.
+    const counted = (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as
+        | ((ctx: unknown) => Promise<unknown>)
+        | undefined;
+      if (typeof callback !== "function") return [configOrCallback, maybeCallback] as const;
+      const wrapped = async (ctx: unknown) => {
+        if (name === "prepare") prepares += 1;
+        return callback(ctx);
+      };
+      return typeof configOrCallback === "function"
+        ? ([wrapped, maybeCallback] as const)
+        : ([configOrCallback, wrapped] as const);
+    };
+    const retrying = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const [first, second] = counted(name, configOrCallback, maybeCallback);
+        try {
+          return await inner(name, first, second);
+        } catch (err) {
+          if (name !== "prepare") throw err;
+          return inner(name, first, second);
+        }
+      },
+    } as unknown as typeof base;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), retrying, async () => {});
+
+    // The batch committed and only its reply was lost: the retry consumes the
+    // recorded refusal instead of writing a second one.
+    expect(prepares).toBe(2);
+    expect(fault.faults()).toBe(1);
+    // One carrier, one classified row, one terminal record.
+    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA, limit: 1 });
+    expect(classifiedRows(db)).toBe(1);
+    expect(terminalized).toEqual(["input-refused"]);
+    const failures = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .get() as { n: number };
+    expect(failures.n).toBe(1);
+  });
+
+  test("a spent ordinary event budget cannot drop the required measurement", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    // Spend the ordinary budget before the refusal exists.
+    const insert = db.raw.prepare(
+      `INSERT INTO review_attempt_events
+         (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase, stage, outcome,
+          error_code, duration_ms, data_json, content)
+       VALUES (?, ?, 'workflow', 'runner_fact', NULL, ?, NULL, NULL, NULL, NULL, NULL, '{}', NULL)`,
+    );
+    for (let index = 0; index < ATTEMPT_MAX_EVENTS; index += 1) {
+      insert.run(ATTEMPT_ID, index, ATTEMPT_ID);
+    }
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble([]), async () => {});
+
+    // The carrier is authoritative and the dedicated insert bypasses the cap.
+    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA });
+    expect(classifiedRows(db)).toBe(1);
+    expect(terminalized).toContain("input-refused");
+    // The SUPPORTED reader must show it even though the ordinary budget is spent
+    // and the row is the newest: the required fact displaces an ordinary row.
+    const events = await readAttemptEvents(db as never, ATTEMPT_ID);
+    expect(
+      events.filter(
+        (event) => event.event === "workflow_review_classified" && event.data.class === "adoption_input_overflow",
+      ),
+    ).toHaveLength(1);
+    expect(events.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+  });
+
+  /** Seed ordinary delivery-only rows (no attempt yet), one per ts. */
+  function seedDeliveryRows(db: TestD1, deliveryKey: string, count: number): void {
+    const insert = db.raw.prepare(
+      `INSERT INTO review_attempt_events
+         (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase, stage, outcome,
+          error_code, duration_ms, data_json, content)
+       VALUES (NULL, ?, 'webhook', 'webhook_enqueued', ?, NULL, NULL, NULL, NULL, NULL, NULL, '{}', NULL)`,
+    );
+    for (let index = 0; index < count; index += 1) insert.run(index, deliveryKey);
+  }
+
+  test("an over-cap delivery with no required fact still reads its oldest rows", async () => {
+    const terminalized: string[] = [];
+    const { db } = await refusalDeps(terminalized);
+    seedDeliveryRows(db, "delivery-no-required", ATTEMPT_MAX_EVENTS + 8);
+
+    const events = await readDeliveryEvents(db as never, "delivery-no-required");
+
+    // The original reader shape: the FIRST 512 by time, oldest first.
+    expect(events).toHaveLength(ATTEMPT_MAX_EVENTS);
+    expect(Date.parse(events[0]!.ts)).toBe(0);
+    expect(Date.parse(events[events.length - 1]!.ts)).toBe(ATTEMPT_MAX_EVENTS - 1);
+  });
+
+  test("a delivery read always includes the required fact and keeps the cap", async () => {
+    const terminalized: string[] = [];
+    const { db } = await refusalDeps(terminalized);
+    const deliveryKey = "delivery-required";
+    seedDeliveryRows(db, deliveryKey, ATTEMPT_MAX_EVENTS);
+    // The required fact is newest: without the reservation it would be dropped.
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_events
+           (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase, stage, outcome,
+            error_code, duration_ms, data_json, content)
+         VALUES (?, ?, 'workflow', 'workflow_review_classified', ?, NULL, 'prepare', NULL, 'refused',
+                 'review.input.oversized', NULL, ?, NULL)`,
+      )
+      .run(
+        ATTEMPT_ID,
+        ATTEMPT_MAX_EVENTS + 100,
+        deliveryKey,
+        JSON.stringify({ class: "adoption_input_overflow", max_bytes: 1 }),
+      );
+
+    const events = await readDeliveryEvents(db as never, deliveryKey);
+
+    expect(events.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+    expect(
+      events.filter(
+        (event) => event.event === "workflow_review_classified" && event.data.class === "adoption_input_overflow",
+      ),
+    ).toHaveLength(1);
+    // Time order is preserved: the newest required row is last.
+    expect(Date.parse(events[events.length - 1]!.ts)).toBe(ATTEMPT_MAX_EVENTS + 100);
+  });
+
+  test("a transient classified-insert failure does not conclude the refusal", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    const fault = refusalBatchFault(db, "reject");
+    deps.env = { ...deps.env, DB: fault.DB as never };
+
+    // No platform retry in this double: the invocation surfaces the fault. What
+    // matters is that the refusal itself was NOT concluded on the lost diagnostic.
+    await runReviewAttemptWorkflow(
+      deps,
+      makeAttemptRef(payload, ATTEMPT_ID),
+      rpcStepDouble([]),
+      async () => {},
+    ).catch(() => {});
+    expect(fault.faults()).toBe(1);
+    // The pair commits atomically: the failed batch left NEITHER fact.
+    expect(carrier(db)).toBeNull();
+    expect(classifiedRows(db)).toBe(0);
+    expect(terminalized).not.toContain("input-refused");
+    const classifiedFailures = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .get() as { n: number };
+    expect(classifiedFailures.n).toBe(0);
+  });
+
+  test("the retry writes exactly one classified event and one refusal", async () => {
+    const terminalized: string[] = [];
+    const { deps, db, payload } = await refusalDeps(terminalized);
+    const fault = refusalBatchFault(db, "reject");
+    deps.env = { ...deps.env, DB: fault.DB as never };
+
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    let prepares = 0;
+    const counted = (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as
+        | ((ctx: unknown) => Promise<unknown>)
+        | undefined;
+      if (typeof callback !== "function") return [configOrCallback, maybeCallback] as const;
+      const wrapped = async (ctx: unknown) => {
+        if (name === "prepare") prepares += 1;
+        return callback(ctx);
+      };
+      return typeof configOrCallback === "function"
+        ? ([wrapped, maybeCallback] as const)
+        : ([configOrCallback, wrapped] as const);
+    };
+    const retrying = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const [first, second] = counted(name, configOrCallback, maybeCallback);
+        try {
+          return await inner(name, first, second);
+        } catch (err) {
+          if (name !== "prepare") throw err;
+          return inner(name, first, second);
+        }
+      },
+    } as unknown as typeof base;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), retrying, async () => {});
+
+    expect(prepares).toBe(2);
+    expect(fault.faults()).toBe(1);
+    expect(classifiedRows(db)).toBe(1);
+    const events = await readAttemptEvents(db as never, ATTEMPT_ID);
+    expect(
+      events.filter(
+        (event) => event.event === "workflow_review_classified" && event.data.class === "adoption_input_overflow",
+      ),
+    ).toHaveLength(1);
+    expect(carrier(db)).toMatchObject({ code: "review.input.oversized", headSha: SHA });
+    expect(terminalized).toEqual(["input-refused"]);
+    const failures = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.input.oversized'")
+      .get() as { n: number };
+    expect(failures.n).toBe(1);
+  });
+
+  test("overlapping required inserts cannot double the classified fact", async () => {
+    const terminalized: string[] = [];
+    const { db } = await refusalDeps(terminalized);
+    const event = {
+      source: "workflow" as const,
+      event: "workflow_review_classified" as const,
+      attempt_id: ATTEMPT_ID,
+      workflow_instance: ATTEMPT_ID,
+      phase: "prepare" as const,
+      outcome: "refused" as const,
+      error_code: "review.input.oversized" as const,
+      data: { class: "adoption_input_overflow", max_bytes: 1, required_bytes: 2_048, overflow_sections: ["diffText"] },
+    };
+    // The second call starts while the first statement is still pending: only
+    // the partial UNIQUE index can decide this, not a read-then-insert.
+    const delayedDb = {
+      prepare: (query: string) => {
+        const statement = db.prepare(query) as never as Record<string, unknown> & {
+          run: (...args: unknown[]) => Promise<unknown>;
+        };
+        if (!query.includes("INSERT INTO review_attempt_events")) return statement;
+        const run = statement.run.bind(statement);
+        statement.run = async (...args: unknown[]) => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return run(...args);
+        };
+        return statement;
+      },
+      batch: (statements: unknown[]) => db.batch(statements as never),
+    };
+    const results = await Promise.all([
+      requiredClassifiedEventStatement(delayedDb as never, event).run<{ id: number }>(),
+      requiredClassifiedEventStatement(delayedDb as never, event).run<{ id: number }>(),
+    ]);
+    expect(results.filter((result) => result.results.length === 1)).toHaveLength(1);
+    expect(results.filter((result) => result.results.length === 0)).toHaveLength(1);
+    expect(classifiedRows(db)).toBe(1);
+  });
+});
+
+describe("the artifact-reference handoff", () => {
+  /** A step double with a durable store; `failOn` models an instance death. */
+  function checkpointedStep(store: Map<string, unknown>, failOn?: string): WorkflowStep {
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    return {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (store.has(name)) return store.get(name);
+        if (name === failOn) throw new Error(`the instance died before the ${name} step`);
+        const output = await inner(name, configOrCallback, maybeCallback);
+        store.set(name, output);
+        return output;
+      },
+    } as unknown as WorkflowStep;
+  }
+
+  function bigDiff(): string {
+    return [
+      "diff --git a/src/other.ts b/src/other.ts",
+      "index 3333333..4444444 100644",
+      "--- a/src/other.ts",
+      "+++ b/src/other.ts",
+      "@@ -1,2 +1,3 @@",
+      " export const a = 1;",
+      "+export const b = 2;",
+      " export const c = 3;",
+      "",
+    ].join("\n");
+  }
+
+  async function largeRecheckH() {
+    const h = createConsumerHarness();
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    h.sandbox.recheckFileContent = "";
+    h.sandbox.diffStdout = bigDiff();
+    const db = await createSeededTestD1();
+    await seedPriorPublication(db);
+    await seedOpenTarget(db, {
+      rowId: "eeeeeeee-0000-4000-8000-00000000000a",
+      findingId: "finding-oversized-neighbour",
+      original: {
+        title: "Oversized neighbour",
+        filePath: "src/b01.ts",
+        lineStart: 1,
+        lineEnd: 1,
+        body: "a".repeat(520 * 1024),
+      },
+      nowMs: 2_000,
+    });
+    await seedOpenTarget(db, {
+      rowId: "eeeeeeee-0000-4000-8000-00000000000b",
+      findingId: "finding-affordable",
+      original: {
+        title: "Affordable row",
+        filePath: "src/other.ts",
+        lineStart: 1,
+        lineEnd: 1,
+        body: "b".repeat(515_000),
+      },
+      nowMs: 2_100,
+    });
+    return { h, db };
+  }
+
+  /** Run until the prepare REFERENCE is recorded, then model the instance dying. */
+  async function interruptedAtReview() {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const store = new Map<string, unknown>();
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    // The in-process run cannot crash between steps: it stops before the review
+    // and its catch settles, so the death is modeled by losing the settlement
+    // mark and the in-process failure record — the state a real restart leaves.
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
+      () => undefined,
+    );
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+    db.raw.prepare("DELETE FROM review_failures WHERE head_sha = ?").run(SHA);
+    // The in-process catch also abandons the launch; a dead instance would not
+    // have run it, so the row returns to what prepare left: provisioned, unpaid.
+    db.raw
+      .prepare(
+        "UPDATE review_launches SET state = 'provisioned', abandoned_at_ms = NULL, launched_at_ms = NULL, result_outcome = NULL WHERE attempt_id = ?",
+      )
+      .run(ATTEMPT_ID);
+    expect(
+      (db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { settled_ms: number | null }).settled_ms,
+    ).toBeNull();
+    const cached = store.get("prepare") as {
+      outcome: { kind: string; artifact?: { attemptId: string; headSha: string; bytes: number; digest: string } };
+    };
+    // The SAME ref object: its frozen deadline is part of the attempt identity.
+    return { h, db, payload, cached, ref };
+  }
+
+  async function replayWith(
+    h: ReturnType<typeof createConsumerHarness>,
+    db: TestD1,
+    ref: ReturnType<typeof makeAttemptRef>,
+    prepareResult: unknown,
+    mutateDeps?: (deps: Awaited<ReturnType<typeof makeWorkflowDeps>>["deps"]) => void,
+  ): Promise<{ ran: string[]; error: string | null }> {
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    const cache = new Map<string, unknown>([["prepare", prepareResult]]);
+    const ran: string[] = [];
+    const replaying = {
+      ...base,
+      do: async (name: string, a: unknown, b?: unknown) => {
+        ran.push(name);
+        if (cache.has(name)) return cache.get(name);
+        return inner(name, a, b);
+      },
+    } as unknown as WorkflowStep;
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    mutateDeps?.(deps);
+    let error: string | null = null;
+    await runReviewAttemptWorkflow(deps, ref, replaying, async () => {}).catch((err: unknown) => {
+      error = err instanceof Error ? err.message : String(err);
+    });
+    return { ran, error };
+  }
+
+  type Artifact = { attemptId: string; headSha: string; bytes: number; digest: string };
+
+  test("the cached prepare result is a reference, and every artifact mismatch refuses before paid work", async () => {
+    // Each mismatch gets its OWN fixture: one case's refusal must not depend on
+    // (or disturb) another case's handoff row.
+    const cases: Array<{ name: string; artifact: (artifact: Artifact) => Artifact }> = [
+      { name: "wrong attempt", artifact: (artifact) => ({ ...artifact, attemptId: "another-attempt" }) },
+      { name: "wrong head", artifact: (artifact) => ({ ...artifact, headSha: "f".repeat(40) }) },
+      { name: "wrong size", artifact: (artifact) => ({ ...artifact, bytes: artifact.bytes + 1 }) },
+      { name: "wrong digest", artifact: (artifact) => ({ ...artifact, digest: "0".repeat(64) }) },
+    ];
+    for (const mismatch of cases) {
+      const { h, db, cached, ref } = await interruptedAtReview();
+      expect(cached.outcome.kind).toBe("prepared");
+      expect("prepared" in cached.outcome).toBe(false);
+      const markedBefore = h.sandbox.markedCalls.length;
+      const { ran, error } = await replayWith(h, db, ref, {
+        kind: "prepared",
+        artifact: mismatch.artifact(cached.outcome.artifact as Artifact),
+      });
+      expect(ran, mismatch.name).not.toContain("review");
+      expect(h.sandbox.markedCalls.length, mismatch.name).toBe(markedBefore);
+      // The refusal is a real, surfaced outcome — not a swallowed throw.
+      expect(error, mismatch.name).not.toBeNull();
+      // The artifact itself is untouched by the refusal.
+      expect(
+        (db.raw
+          .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+          .get(ATTEMPT_ID) as { json: string | null }).json,
+      ).not.toBeNull();
+    }
+
+    // The artifact itself missing: same refusal, still nothing paid.
+    const { h, db, payload, cached, ref } = await interruptedAtReview();
+    void payload;
+    db.raw.prepare("UPDATE review_attempt_handoffs SET workflow_input_json = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
+    const markedBefore = h.sandbox.markedCalls.length;
+    const { ran, error } = await replayWith(h, db, ref, cached);
+    expect(ran).not.toContain("review");
+    expect(h.sandbox.markedCalls.length).toBe(markedBefore);
+    expect(error).not.toBeNull();
+  });
+
+  test("a cached reference with its artifact replays into the review on the full input", async () => {
+    const { h, db, cached, ref } = await interruptedAtReview();
+    const paidBefore = h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH)).length;
+
+    const { ran, error } = await replayWith(h, db, ref, cached);
+
+    // The replay loads the referenced artifact and runs the PAID runner command
+    // (the marked calls also carry the pre-paid input write, so the command
+    // itself is what proves payment), and no failure settlement ran.
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(ran).not.toContain("settle-failure");
+    const paidCommands = h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH));
+    expect(paidCommands.length).toBe(paidBefore + 1);
+    // The paid outcome is durable: the launch row persisted a successful result.
+    const launch = db.raw
+      .prepare("SELECT state, result_outcome, persisted_at_ms FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; result_outcome: string | null; persisted_at_ms: number | null };
+    expect(launch).toMatchObject({ state: "persisted", result_outcome: "persisted" });
+    expect(launch.persisted_at_ms).toEqual(expect.any(Number));
+    // No settlement of THIS attempt (a separate recheck-unaccounted row is the
+    // fixture's own lane, not the review settlement).
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(ATTEMPT_ID),
+    ).toEqual({ n: 0 });
+    // The ADMITTED ARTIFACT (the input the replay runs) holds both open targets
+    // with their complete bodies, as the prepare step recorded them.
+    const artifactJson = (db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string }).json;
+    const prepared = (JSON.parse(artifactJson) as {
+      prepared: {
+        targets: Array<{ findingId: string; original: { body: string } }>;
+        recheckInput: unknown;
+      };
+    }).prepared;
+    const bodies = new Map(prepared.targets.map((target) => [target.findingId, target.original.body]));
+    expect(bodies.get("finding-oversized-neighbour")).toBe("a".repeat(520 * 1024));
+    expect(bodies.get("finding-affordable")).toBe("b".repeat(515_000));
+    // The runner receives exactly the recheck the prepare step decided — the
+    // 512 KiB runner recheck bound is pre-existing, so the full bodies stay in
+    // the artifact while the replay carries the same bounded recheck.
+    const written = JSON.parse(h.sandbox.writtenInputJson ?? "{}") as { recheck?: unknown };
+    expect(JSON.stringify(written.recheck)).toBe(JSON.stringify(prepared.recheckInput));
+  });
+
+  /** One supported custom provider declaration at its maximal stored bounds. */
+  function maximalProviders(count: number) {
+    return Array.from({ length: count }, (_unused, index) => ({
+      provider_id: `provider-${index}`,
+      base_url: `${"https://"}${"h".repeat(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH - "https://".length - ".io/v1".length)}.io/v1`,
+      api: "openai-completions" as const,
+      model_ids: Array.from({ length: MAX_CUSTOM_PROVIDER_MODEL_IDS }, (_id, model) =>
+        `${model}`.padStart(MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH, "m"),
+      ),
+      api_keys: [],
+    }));
+  }
+
+  function paidCommandCount(h: ReturnType<typeof createConsumerHarness>): number {
+    return h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH)).length;
+  }
+
+  function usageCount(db: TestD1): number {
+    return (db.raw.prepare("SELECT COUNT(*) AS n FROM usage_events").get() as { n: number }).n;
+  }
+
+  test("a replay whose provider configuration changed is refused before any paid step", async () => {
+    const { h, db, cached, ref } = await interruptedAtReview();
+    const paidBefore = paidCommandCount(h);
+    const usageBefore = usageCount(db);
+
+    const { ran, error } = await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+    });
+
+    // The changed configuration is refused BEFORE any paid step: no runner
+    // command and no NEW usage. The ORIGINAL charge stands, so the classification
+    // and its public text say exactly that.
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(ran).toContain("settle-failure");
+    expect(paidCommandCount(h)).toBe(paidBefore);
+    const usageAfter = usageCount(db);
+    expect(usageAfter).toEqual(usageBefore);
+    expect(usageAfter).toBeGreaterThan(0);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    const persisted = db.raw
+      .prepare("SELECT error FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error: string } | null;
+    expect(persisted?.error).toContain("could not be verified as the one this input was admitted with");
+    const publicText = FAILURE_SUMMARIES["review.input.config_changed"];
+    expect(publicText).toContain("already charged");
+    expect(publicText).not.toContain("Nothing was charged");
+    // The refusal never launched the paid command; the settlement then abandons
+    // the provisioning claim.
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string };
+    expect(["provisioned", "abandoned"]).toContain(launch.state);
+  });
+
+  test("the crash window measures the ACTUAL configuration before recording a decision", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    // Model the crash BETWEEN the artifact write and the decision: the admission
+    // write fails, so no decision and no charge exist, while the artifact does.
+    deps.env = {
+      ...deps.env,
+      DB: {
+        prepare: (sql: string) => {
+          if (sql.includes("json_set") && sql.includes("knownInputAdmission")) {
+            throw new Error("the instance died before the decision");
+          }
+          return db.prepare(sql);
+        },
+        batch: (statements: unknown[]) => db.batch(statements as never),
+      } as never,
+    };
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {}).catch(() => undefined);
+    const crashed = db.raw
+      .prepare(
+        "SELECT workflow_input_json AS json, json_extract(payload_json, '$.knownInputAdmission') AS admission FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { json: string | null; admission: string | null };
+    expect(crashed.json).not.toBeNull();
+    expect(crashed.admission).toBeNull();
+    // The in-process crash wrote a failure row; a real death before the catch
+    // would not have, so the retry starts with none.
+    db.raw.prepare("DELETE FROM review_failures WHERE id = ?").run(ATTEMPT_ID);
+    expect(usageCount(db)).toBe(0);
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+
+    // The retry resolves a configuration far beyond the stored artifact's
+    // headroom, through the real conversion path.
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const [key, config] = [...replayDeps.runnerConfigs][0]!;
+    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    const paidBefore = paidCommandCount(h);
+    const steps: Array<{ name: string; result: unknown }> = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    const recording = { ...base, do: async (name: string, a: unknown, b?: unknown) => { const out = await inner(name, a, b); steps.push({ name, result: out }); return out; } } as unknown as WorkflowStep;
+    await runReviewAttemptWorkflow(replayDeps, ref, recording, async () => {});
+
+    // Refused BEFORE the decision is recorded, so it is also before any charge
+    // or paid command. The prepare step's typed outcome and its classified event
+    // are the durable refusal.
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      outcome: { kind: string; failure?: { code?: string } };
+    };
+    expect(prepare.outcome.kind).toBe("failed");
+    expect(prepare.outcome.failure?.code).toBe("review.input.oversized");
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+      )
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({
+      class: "adoption_input_overflow",
+    });
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(paidBefore);
+    expect(
+      db.raw
+        .prepare(
+          "SELECT json_extract(payload_json, '$.knownInputAdmission') AS admission FROM review_attempt_handoffs WHERE attempt_id = ?",
+        )
+        .get(ATTEMPT_ID),
+    ).toEqual({ admission: null });
+  });
+
+  /** A DB double whose usage-event INSERT fails: the admission lands, the charge does not. */
+  function chargeFailingDb(db: TestD1) {
+    return {
+      prepare: (sql: string) => {
+        if (sql.includes("INSERT INTO usage_events")) throw new Error("the charge write failed");
+        return db.prepare(sql);
+      },
+      batch: (statements: unknown[]) => db.batch(statements as never),
+    } as never;
+  }
+
+  /** Reset the in-process failure of a crashed run to what a real death leaves. */
+  function resetAfterCrash(db: TestD1): void {
+    db.raw.prepare("DELETE FROM review_failures WHERE id = ? OR head_sha = ?").run(ATTEMPT_ID, SHA);
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settled_ms = NULL, settle_attempt_ms = NULL, settling_ms = NULL,
+                settled_effects = NULL, adoption_fence = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+  }
+
+  test("a lowered workspace limit refuses the artifact-only window instead of faulting", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    // Crash between the artifact write and the decision.
+    deps.env = {
+      ...deps.env,
+      DB: {
+        prepare: (sql: string) => {
+          if (sql.includes("json_set") && sql.includes("knownInputAdmission")) {
+            throw new Error("the instance died before the decision");
+          }
+          return db.prepare(sql);
+        },
+        batch: (statements: unknown[]) => db.batch(statements as never),
+      } as never,
+    };
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {}).catch(() => undefined);
+    db.raw.prepare("DELETE FROM review_failures WHERE id = ? OR head_sha = ?").run(ATTEMPT_ID, SHA);
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+
+    // The operator lowers the workspace bound below the stored artifact.
+    db.raw.prepare("UPDATE workspaces SET adoption_input_max_bytes = 1000 WHERE id = 'default'").run();
+
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const steps: Array<{ name: string; result: unknown }> = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    const recording = {
+      ...base,
+      do: async (name: string, a: unknown, b?: unknown) => {
+        const out = await inner(name, a, b);
+        steps.push({ name, result: out });
+        return out;
+      },
+    } as unknown as WorkflowStep;
+    await runReviewAttemptWorkflow(replayDeps, ref, recording, async () => {});
+
+    // The stored bytes above the CURRENT bound are a durable, atomic refusal —
+    // not a retryable fault — with the workspace's own limit.
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      outcome: { kind: string; failure?: { code?: string; message?: string } };
+    };
+    expect(prepare.outcome.kind).toBe("failed");
+    expect(prepare.outcome.failure?.code).toBe("review.input.oversized");
+    expect(prepare.outcome.failure?.message).toContain("1000-byte bound");
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+      )
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({ max_bytes: 1000, class: "adoption_input_overflow" });
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
+  /** An admission recorded while the charge write failed, then the instance died. */
+  async function unchargedAdmission() {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    deps.env = { ...deps.env, DB: chargeFailingDb(db) };
+    const store = new Map<string, unknown>();
+    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
+      () => undefined,
+    );
+    // The window is real: the admission exists, no usage row does, and the paid
+    // step never started.
+    expect(
+      db.raw
+        .prepare(
+          "SELECT json_extract(payload_json, '$.knownInputAdmission') AS admission FROM review_attempt_handoffs WHERE attempt_id = ?",
+        )
+        .get(ATTEMPT_ID),
+    ).not.toEqual({ admission: null });
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    resetAfterCrash(db);
+    return { h, db, ref };
+  }
+
+  /** Prepare COMPLETED (its result is cached) while the RP usage write failed. */
+  async function cachedPrepareAfterUsageFailure(overrides: Record<string, unknown> = {}) {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload(overrides as never);
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    deps.env = { ...deps.env, DB: chargeFailingDb(db) };
+    const store = new Map<string, unknown>();
+    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
+      () => undefined,
+    );
+    // The prepare result IS a durable checkpoint that a replay reuses.
+    const cached = store.get("prepare") as { outcome: { kind: string; artifact?: unknown } };
+    expect(cached.outcome.kind).toBe("prepared");
+    expect(cached.outcome.artifact).toBeDefined();
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const original = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    resetAfterCrash(db);
+    return { h, db, ref, cached, originalDigest: original.digest, payload };
+  }
+
+  /** The elected state: the metering-fault row SURVIVES (the prepare's election). */
+  function resetKeepingMetering(db: TestD1): void {
+    db.raw
+      .prepare("DELETE FROM review_failures WHERE id = ? OR (head_sha = ? AND error_code <> 'review.metering.unrecorded')")
+      .run(ATTEMPT_ID, SHA);
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settled_ms = NULL, settle_attempt_ms = NULL, settling_ms = NULL,
+                settled_effects = NULL, adoption_fence = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'provisioned', launched_at_ms = NULL, persisted_at_ms = NULL,
+                result_json = NULL, result_outcome = NULL, abandoned_at_ms = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+  }
+
+  /** Apply a competing decision change at the launch-claim statement. */
+  function beforeLaunchClaim(db: TestD1, apply: () => void) {
+    return (deps: { env: { DB: unknown } }): void => {
+      let fired = false;
+      const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            if (!fired && sql.includes("SET state = 'launched'")) {
+              fired = true;
+              apply();
+            }
+            return real.prepare(sql);
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      };
+    };
+  }
+
+  async function electedAfterMeteringFault() {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    deps.env = { ...deps.env, DB: chargeFailingDb(db) };
+    const store = new Map<string, unknown>();
+    await runReviewAttemptWorkflow(deps, ref, checkpointedStep(store, "review"), async () => {}).catch(
+      () => undefined,
+    );
+    const cached = store.get("prepare") as { outcome: { kind: string; artifact?: unknown } };
+    expect(cached.outcome.kind).toBe("prepared");
+    expect(usageCount(db)).toBe(0);
+    expect(
+      db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = 'review.metering.unrecorded'")
+        .get(),
+    ).toEqual({ n: 1 });
+    resetKeepingMetering(db);
+    return { h, db, ref, cached };
+  }
+
+  test("the elected continuation launches once when its configuration still holds", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    const { error } = await replayWith(h, db, ref, cached);
+
+    // Intentional RP-only election: the review runs once, uncharged.
+    expect(error).toBeNull();
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(ATTEMPT_ID),
+    ).toEqual({ n: 0 });
+  });
+
+  /** Run a competing write AFTER the real launch claim succeeded. */
+  function afterLaunchClaim(
+    deps: { env: { DB: unknown } },
+    apply: () => Promise<void> | void,
+  ): void {
+    let fired = false;
+    const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+    deps.env = {
+      ...deps.env,
+      DB: {
+        prepare: (sql: string) => {
+          const statement = real.prepare(sql) as {
+            bind: (...values: unknown[]) => {
+              run: () => Promise<unknown>;
+              first: () => Promise<unknown>;
+              all: () => Promise<unknown>;
+            };
+          };
+          if (sql.includes("SET state = 'launched'")) {
+            return {
+              bind: (...values: unknown[]) => {
+                const bound = statement.bind(...values);
+                return {
+                  run: async () => {
+                    const result = await bound.run();
+                    if (!fired) {
+                      fired = true;
+                      await apply();
+                    }
+                    return result;
+                  },
+                  first: () => bound.first(),
+                  all: () => bound.all(),
+                };
+              },
+            };
+          }
+          return statement;
+        },
+        batch: (statements: unknown[]) => real.batch(statements),
+      },
+    };
+  }
+
+  test("a competing rebind AFTER the claim cannot move the launched decision", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+    const admission = await readInputAdmission(db as never, ATTEMPT_ID);
+    const outcome: { rebound?: boolean; chargedAfterClaim?: boolean; error?: string } = {};
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      afterLaunchClaim(deps as never, async () => {
+        outcome.rebound = await rebindInputAdmission(db as never, {
+          attemptId: ATTEMPT_ID,
+          priorProviderConfigDigest: admission?.providerConfigDigest ?? null,
+          admission: { ...admission!, providerConfigBytes: 1, providerConfigDigest: "b".repeat(64) },
+          nowMs: Date.now(),
+        });
+        // A charge attempt under the ALREADY LAUNCHED decision must refuse too.
+        try {
+          await chargeUsage(db as never, {
+            reviewId: "review-post-claim",
+            executionToken: `usage-attempt:${ATTEMPT_ID}`,
+            workspaceId: "default",
+            occurredAt: new Date().toISOString(),
+            month: new Date().toISOString().slice(0, 7),
+            level: "default",
+            multiplier: 1,
+            source: "byok",
+            botId: TEST_APP_ID,
+            decision: {
+              attemptId: ATTEMPT_ID,
+              providerConfigDigest: admission?.providerConfigDigest ?? "",
+            },
+          });
+          outcome.chargedAfterClaim = true;
+          outcome.error = "none";
+        } catch (err) {
+          // The decision guard aborts the whole charge batch.
+          outcome.chargedAfterClaim = false;
+          outcome.error = err instanceof Error ? err.message : String(err);
+        }
+      });
+    });
+
+    // Both stale writes were refused; the elected A ran once, uncharged, on A.
+    expect(outcome.rebound).toBe(false);
+    expect(outcome.chargedAfterClaim).toBe(false);
+    // The ACTUAL decision abort, not an arbitrary exception.
+    expect(outcome.error).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest ?? null).toBe(admission?.providerConfigDigest ?? null);
+    expect(
+      db.raw.prepare("SELECT id FROM review_failures WHERE id = ?").all(ATTEMPT_ID),
+    ).toHaveLength(0);
+  });
+
+  test("a competing rebind+charge AFTER the claim cannot move the launched decision", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+    const admission = await readInputAdmission(db as never, ATTEMPT_ID);
+    const outcome: { rebound?: boolean; charged?: boolean; error?: string } = {};
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      afterLaunchClaim(deps as never, async () => {
+        const competitor = { ...admission!, providerConfigBytes: 1, providerConfigDigest: "b".repeat(64) };
+        outcome.rebound = await rebindInputAdmission(db as never, {
+          attemptId: ATTEMPT_ID,
+          priorProviderConfigDigest: admission?.providerConfigDigest ?? null,
+          admission: competitor,
+          nowMs: Date.now(),
+        });
+        try {
+          await chargeUsage(db as never, {
+            reviewId: "review-post-claim-competitor",
+            executionToken: `usage-attempt:${ATTEMPT_ID}`,
+            workspaceId: "default",
+            occurredAt: new Date().toISOString(),
+            month: new Date().toISOString().slice(0, 7),
+            level: "default",
+            multiplier: 1,
+            source: "byok",
+            botId: TEST_APP_ID,
+            decision: { attemptId: ATTEMPT_ID, providerConfigDigest: "b".repeat(64) },
+          });
+          outcome.charged = true;
+          outcome.error = "none";
+        } catch (err) {
+          outcome.charged = false;
+          outcome.error = err instanceof Error ? err.message : String(err);
+        }
+      });
+    });
+
+    expect(outcome.rebound).toBe(false);
+    expect(outcome.charged).toBe(false);
+    expect(outcome.error).toMatch(/NOT NULL constraint failed: usage_events\.review_id/);
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest ?? null).toBe(admission?.providerConfigDigest ?? null);
+  });
+
+  test("a real overflowing competitor never releases the winner's live launch", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+    const admission = await readInputAdmission(db as never, ATTEMPT_ID);
+    const outcome: { settlement?: string; runnerReturned?: boolean; code?: string } = {};
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      afterLaunchClaim(deps as never, async () => {
+        // A slot the winner's cleanup WOULD release if the competitor settled.
+        expect(
+          await acquireInflight(
+            db as never,
+            {
+              installation_id: 123,
+              owner: "acme",
+              repo: "widgets",
+              pr_number: 42,
+              workspace_id: "default",
+            },
+            {
+              systemCap: 32,
+              workspaceCap: 16,
+              attemptId: ATTEMPT_ID,
+              ttlSeconds: 900,
+              headSha: SHA,
+              now: new Date().toISOString(),
+            },
+          ),
+        ).toEqual({ ok: true });
+
+        // The competitor's REAL overflow classification path.
+        const current = (await readInputAdmission(db as never, ATTEMPT_ID)) ?? admission!;
+        const providerConfig = await measureProviderConfig(
+          { primary: "p".repeat(600_000) },
+          undefined,
+        );
+        expect(documentFitsTransport(current.bytes, providerConfig.bytes)).toBe(false);
+        const binding = configBindingState(current, providerConfig);
+        expect(binding).toBe("overflow");
+        const err = await resolveUnchargedDecision(
+          deps as never,
+          ref,
+          current,
+          providerConfig,
+          binding,
+          "default",
+          SHA,
+          "default",
+        ).then(
+          () => null,
+          (thrown: unknown) => thrown,
+        );
+        expect(err).toBeInstanceOf(ConfigDecisionMovedError);
+
+        // The WORKFLOW's own context (prepared non-null ⇒ runnerReturned true)
+        // is overridden by production: this error can only precede the runner.
+        const record = phaseFailureRecord(
+          {
+            phase: "review",
+            stage: "pipeline",
+            headSha: SHA,
+            runnerReturned: true,
+            tier: "default",
+            budgetMs: 0,
+            changedLines: null,
+            sendAttemptPublicationId: null,
+          },
+          err,
+        );
+        expect(record).not.toBeNull();
+        outcome.runnerReturned = record!.runnerReturned;
+        outcome.code = failureCodeOf(record!);
+        expect(record!.runnerReturned).toBe(false);
+        expect(failureCodeOf(record!)).toBe("review.input.decision_moved");
+
+        // Production settlement on the SAME attempt while A is still in flight.
+        const settlement = await settleAttemptFailureResult(deps as never, ref, record!, null);
+        outcome.settlement = settlement.outcome.kind;
+        expect(settlement.outcome.kind).toBe("unknown");
+
+        // The winner's live launch is NOT released, terminalized or cleaned: the
+        // paid-unknown guard holds it for the still-running child.
+        const held = db.raw
+          .prepare(
+            "SELECT settled_ms, json_extract(payload_json, '$.attemptObservation') AS observation FROM review_attempt_handoffs WHERE attempt_id = ?",
+          )
+          .get(ATTEMPT_ID) as { settled_ms: number | null; observation: string | null };
+        expect(held.settled_ms).toBeNull();
+        expect(held.observation).not.toBeNull();
+        expect(JSON.parse(held.observation!)).toMatchObject({ code: "review.input.decision_moved" });
+        expect(
+          (db.raw.prepare("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+            state: string;
+          }).state,
+        ).toBe("launched");
+        expect(
+          db.raw.prepare("SELECT attempt_id FROM review_inflight WHERE attempt_id = ?").all(ATTEMPT_ID),
+        ).toHaveLength(1);
+        // The competitor's diagnostic never masquerades as the winner's failure row.
+        expect(db.raw.prepare("SELECT id FROM review_failures WHERE id = ?").all(ATTEMPT_ID)).toHaveLength(0);
+      });
+    });
+
+    expect(outcome).toMatchObject({
+      settlement: "unknown",
+      runnerReturned: false,
+      code: "review.input.decision_moved",
+    });
+    // A completed its one paid run and persisted; the competitor's diagnostic
+    // stayed durable beside it.
+    expect(
+      JSON.parse(
+        (db.raw
+          .prepare(
+            "SELECT json_extract(payload_json, '$.attemptObservation') AS observation FROM review_attempt_handoffs WHERE attempt_id = ?",
+          )
+          .get(ATTEMPT_ID) as { observation: string }).observation,
+      ),
+    ).toMatchObject({ code: "review.input.decision_moved" });
+    expect(db.raw.prepare("SELECT id FROM review_failures WHERE id = ?").all(ATTEMPT_ID)).toHaveLength(0);
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string };
+    expect(launch.state).toBe("persisted");
+    // And nothing was published from a refusal pair.
+    expect(await readInputRefusal(db as never, ATTEMPT_ID)).toBeNull();
+  });
+
+  test("a post-claim overflow refusal cannot land beside the launched runner", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+    const landed = { carrier: false, event: false };
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      afterLaunchClaim(deps as never, async () => {
+        const nowMs = Date.now();
+        const deliveryKey = deliveryKeyOf(ref.payload);
+        // The EXACT composition `recordInputRefusalAtomic` uses.
+        await db.batch([
+          inputRefusalStatement(db as never, {
+            attemptId: ATTEMPT_ID,
+            refusal: {
+              code: "review.input.oversized",
+              headSha: SHA,
+              bytes: 2_000_000,
+              limit: 1_302_528,
+              sections: ["provider_config"],
+            },
+            nowMs,
+            onlyIfUncharged: true,
+          }),
+          requiredClassifiedEventStatement(
+            db as never,
+            {
+              source: "workflow",
+              event: "workflow_review_classified",
+              attempt_id: ATTEMPT_ID,
+              delivery_key: deliveryKey,
+              workflow_instance: ATTEMPT_ID,
+              phase: "prepare",
+              outcome: "refused",
+              error_code: "review.input.oversized",
+              data: {
+                class: "adoption_input_overflow",
+                max_bytes: 1_302_528,
+                required_bytes: 2_000_000,
+                overflow_sections: ["provider_config"],
+              },
+            },
+            { onlyIfUnchargedToken: `usage-attempt:${ATTEMPT_ID}` },
+          ),
+        ]);
+        landed.carrier = (await readInputRefusal(db as never, ATTEMPT_ID)) !== null;
+        landed.event =
+          (
+            db.raw
+              .prepare(
+                "SELECT id FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+              )
+              .all() as unknown[]
+          ).length > 0;
+      });
+    });
+
+    // The launched decision owns the attempt: neither half of the false
+    // no-charge refusal may land, and A's paid run stays valid.
+    expect(landed).toEqual({ carrier: false, event: false });
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(0);
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string };
+    expect(launch.state).toBe("persisted");
+  });
+
+  test("an elected continuation loses the launch when a competing rebind lands first", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      beforeLaunchClaim(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+      })(deps as never);
+    });
+
+    // The stale runner never launches; the durable decision is the competitor's.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(0);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe("c".repeat(64));
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    // NO durable charge exists, so the neutral wording is used — never
+    // "already charged".
+    expect(failure?.error_code).toBe("review.input.decision_moved");
+    const publicText = FAILURE_SUMMARIES["review.input.decision_moved"];
+    // Neutral: a missing OR unverifiable charge, never a zero-charge claim and
+    // never the already-charged wording.
+    expect(publicText).toContain("No charge for it was recorded");
+    expect(publicText).toContain("could not be verified");
+    expect(publicText).not.toContain("already charged");
+  });
+
+  test("an unreadable charge lookup is classified neutrally, never as a zero charge", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      // The ledger cannot be read: payment is UNVERIFIED, not absent.
+      const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            if (sql.includes("SELECT 1 AS present FROM usage_events WHERE execution_token")) {
+              throw new Error("ledger unreadable");
+            }
+            return real.prepare(sql);
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      } as never;
+      beforeLaunchClaim(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+      })(deps as never);
+    });
+
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.decision_moved");
+    // The wording covers "could not be verified"; it never asserts zero charge.
+    expect(FAILURE_SUMMARIES["review.input.decision_moved"]).toContain("could not be verified");
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(0);
+  });
+
+  test("a CHARGED decision that moves before the claim keeps the charged wording", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      beforeLaunchClaim(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+        db.raw
+          .prepare(
+            `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+             VALUES ('review-competitor', 1, ?, 'default', ?)`,
+          )
+          .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+      })(deps as never);
+    });
+
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    expect(FAILURE_SUMMARIES["review.input.config_changed"]).toContain("already charged");
+  });
+
+  test("an elected continuation loses the launch when a competing charge lands first", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      beforeLaunchClaim(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+        db.raw
+          .prepare(
+            `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+             VALUES ('review-competitor', 1, ?, 'default', ?)`,
+          )
+          .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+      })(deps as never);
+    });
+
+    // The competitor's binding + charge win; the stale runner never executes.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
+  test("a cached prepare replay with the ORIGINAL fitting configuration bills once", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+
+    const { ran, error } = await replayWith(h, db, ref, cached);
+
+    // Binding `ok` is not proof of payment: the cached replay must still bill.
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(usageCount(db)).toBe(1);
+    expect(paidCommandCount(h)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure).toBeNull();
+  });
+
+  test("a settled handoff blocks the cached replay's charge even with the same binding", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+
+    await replayWith(h, db, ref, cached);
+
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
+  test("the cached overflow refusal carries the RESOLVED head when the event has none", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure({
+      head_sha: null,
+      triggered_by: "issue_comment",
+      comment_id: 99,
+    });
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    });
+
+    // The refusal is durable and READABLE (a non-empty resolved head), so a
+    // later prepare consumes exactly it instead of re-measuring.
+    const refusal = await readInputRefusal(db as never, ATTEMPT_ID);
+    expect(refusal).not.toBeNull();
+    expect(refusal?.headSha).toBe(SHA);
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
+  test("a cached prepare replay bills an uncharged fitting configuration once and rebinds", async () => {
+    const { h, db, ref, cached, originalDigest } = await cachedPrepareAfterUsageFailure();
+
+    const { ran, error } = await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+    });
+
+    // The cached prepare never re-charged; the review resolves the uncharged
+    // decision itself: rebind, bill once through the production path, then run.
+    expect(error).toBeNull();
+    expect(ran).toContain("review");
+    expect(ran).not.toContain("settle-failure");
+    expect(usageCount(db)).toBe(1);
+    expect(paidCommandCount(h)).toBe(1);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).not.toBeNull();
+    expect(binding.digest).not.toBe(originalDigest);
+    const launch = db.raw
+      .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
+    expect(launch).toMatchObject({ state: "persisted", result_outcome: "persisted" });
+  });
+
+  test("a cached prepare replay records the atomic refusal for an uncharged overflow", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+
+    const { ran } = await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    });
+
+    expect(ran).toContain("review");
+    // The existing atomic refusal (carrier + classified event) is written, and
+    // nothing is charged or paid.
+    const carrier = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputRefusal') AS refusal FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { refusal: string | null };
+    expect(carrier.refusal).not.toBeNull();
+    const classified = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'",
+      )
+      .all() as Array<{ data_json: string }>;
+    expect(classified.length).toBeGreaterThan(0);
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.oversized");
+    expect(FAILURE_SUMMARIES["review.input.oversized"]).toContain("Nothing was charged");
+  });
+
+  test("a settled uncharged decision is never reported as already charged", async () => {
+    const { h, db, ref, cached, originalDigest } = await cachedPrepareAfterUsageFailure();
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+
+    const { ran } = await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+    });
+
+    // The rebind lost to the SETTLEMENT, not to a charge: the review step
+    // refuses without running, and the attempt's own (already durable)
+    // settlement owns the public record — no "already charged" claim is made
+    // for a decision that was never billed.
+    expect(ran).toContain("review");
+    expect(ran).toContain("settle-failure");
+    const failures = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .all() as Array<{ error_code: string }>;
+    expect(failures.some((row) => row.error_code === "review.input.config_changed")).toBe(false);
+    expect(failures.some((row) => row.error_code === "review.input.oversized")).toBe(false);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe(originalDigest);
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
+  test("a charge that races the refusal lookup wins over the no-charge record", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    // The concurrent writer's charge is already durable; the double lies ONCE to
+    // the lookup, so the refusal's guarded write is what loses.
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES (?, 1, ?, 'default', ?)`,
+      )
+      .run("review-race", `usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      const [key, config] = [...deps.runnerConfigs][0]!;
+      deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+      let lied = false;
+      const real = deps.env.DB;
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            const statement = real.prepare(sql);
+            if (sql.includes("SELECT 1 AS present FROM usage_events WHERE execution_token")) {
+              return {
+                bind: (...values: unknown[]) => {
+                  const bound = statement.bind(...values);
+                  return {
+                    first: async () => {
+                      if (!lied) {
+                        lied = true;
+                        return null;
+                      }
+                      return bound.first();
+                    },
+                    all: () => bound.all(),
+                    run: () => bound.run(),
+                  };
+                },
+              };
+            }
+            return statement;
+          },
+          batch: (statements: unknown[]) => real.batch(statements as never),
+        } as never,
+      };
+    });
+
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    const carrier = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputRefusal') AS refusal FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { refusal: string | null };
+    expect(carrier.refusal).toBeNull();
+    expect(usageCount(db)).toBe(1);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
+  test("an admission without a charge is never reported as already charged", async () => {
+    const { h, db, ref } = await unchargedAdmission();
+
+    // A DIFFERENT configuration that still fits may now run and be charged: the
+    // admission is not evidence of payment, so nothing claims it was.
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const [key, config] = [...replayDeps.runnerConfigs][0]!;
+    replayDeps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+    await runReviewAttemptWorkflow(replayDeps, ref, inlineWorkflowStep(), async () => {});
+
+    expect(paidCommandCount(h)).toBe(1);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure).toBeNull();
+  });
+
+  test("an uncharged admission whose new configuration cannot fit keeps the no-charge refusal", async () => {
+    const { h, db, ref } = await unchargedAdmission();
+
+    const { deps: replayDeps } = await makeWorkflowDeps(h, { db });
+    replayDeps.background = { waitUntil: () => {} };
+    const [key, config] = [...replayDeps.runnerConfigs][0]!;
+    replayDeps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    await runReviewAttemptWorkflow(replayDeps, ref, inlineWorkflowStep(), async () => {});
+
+    // Never charged, so the classification and text are the pre-charge ones.
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.oversized");
+    expect(FAILURE_SUMMARIES["review.input.oversized"]).toContain("Nothing was charged");
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+  });
+
+  /** Apply a competing durable write right AFTER our rebind lands. */
+  function afterOurRebind(db: TestD1, apply: () => void) {
+    return (deps: { env: { DB: unknown } }): void => {
+      let fired = false;
+      const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            const statement = real.prepare(sql) as {
+              bind: (...values: unknown[]) => {
+                run: () => Promise<unknown>;
+                first: () => Promise<unknown>;
+                all: () => Promise<unknown>;
+              };
+            };
+            if (sql.includes("json_set(payload_json, '$.knownInputAdmission'")) {
+              return {
+                bind: (...values: unknown[]) => {
+                  const bound = statement.bind(...values);
+                  return {
+                    run: async () => {
+                      const result = await bound.run();
+                      if (!fired) {
+                        fired = true;
+                        apply();
+                      }
+                      return result;
+                    },
+                    first: () => bound.first(),
+                    all: () => bound.all(),
+                  };
+                },
+              };
+            }
+            return statement;
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      };
+    };
+  }
+
+  function changedConfigDeps(deps: { runnerConfigs: Map<string, unknown> }): void {
+    const entries = [...deps.runnerConfigs.entries()] as Array<[string, { customProviders?: unknown }]>;
+    const [key, config] = entries[0]!;
+    deps.runnerConfigs.set(key, { ...config, customProviders: maximalProviders(1) });
+  }
+
+  /** Apply a competing write before OUR usage INSERT is composed into the batch. */
+  function beforeOurCharge(db: TestD1, apply: () => void) {
+    return (deps: { env: { DB: unknown } }): void => {
+      let fired = false;
+      const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            if (!fired && sql.includes("INSERT INTO usage_events")) {
+              fired = true;
+              apply();
+            }
+            return real.prepare(sql);
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      };
+    };
+  }
+
+  function competitorWins(db: TestD1): void {
+    db.raw
+      .prepare(
+        "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+      )
+      .run("c".repeat(64), ATTEMPT_ID);
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES ('review-competitor', 1, ?, 'default', ?)`,
+      )
+      .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+  }
+
+  /** Strip the provider-config binding, as an admission written before it existed. */
+  function stripBinding(db: TestD1): void {
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET payload_json = json_remove(payload_json,
+                  '$.knownInputAdmission.providerConfigDigest',
+                  '$.knownInputAdmission.providerConfigBytes')
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT_ID);
+  }
+
+  test("an uncharged legacy admission is rebound to the MEASURED configuration before it bills", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+
+    const { error } = await replayWith(h, db, ref, cached);
+
+    expect(error).toBeNull();
+    expect(usageCount(db)).toBe(1);
+    expect(paidCommandCount(h)).toBe(1);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest, json_extract(payload_json, '$.knownInputAdmission.providerConfigBytes') AS bytes FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null; bytes: number | null };
+    expect(binding.digest).not.toBeNull();
+    expect(binding.bytes).toEqual(expect.any(Number));
+  });
+
+  test("a CHARGED legacy admission cannot prove its configuration and refuses", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+    // The attempt WAS charged, but the decision carries no digest to prove the
+    // configuration that was billed.
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES ('review-charged-legacy', 1, ?, 'default', ?)`,
+      )
+      .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+    });
+
+    // Never execute a paid step on an unprovable binding, and never rebind after
+    // payment.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBeNull();
+  });
+
+  test("a charged legacy admission refuses unchanged settings with unverifiability wording", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES ('review-charged-unchanged', 1, ?, 'default', ?)`,
+      )
+      .run(`usage-attempt:${ATTEMPT_ID}`, new Date().toISOString());
+
+    // UNCHANGED settings: the failure is unverifiability, not a change.
+    await replayWith(h, db, ref, cached);
+
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+    // The persisted operator detail is proof-neutral too: it must not assert a
+    // change when the only fact is that the binding cannot be verified.
+    const persisted = db.raw
+      .prepare("SELECT error, message FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error: string; message: string } | null;
+    expect(persisted?.error).toContain("could not be verified as the one this input was admitted with");
+    expect(persisted?.error).not.toContain("changed since this input was admitted");
+    expect(persisted?.message).toBe(FAILURE_SUMMARIES["review.input.config_changed"]);
+    const publicText = FAILURE_SUMMARIES["review.input.config_changed"];
+    expect(publicText).toContain("could not be verified as the ones it was charged with");
+    expect(publicText).toContain("Nothing further was charged");
+    expect(publicText).not.toContain("Nothing was charged");
+    // No rebind after payment: the binding stays exactly as it was.
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBeNull();
+  });
+
+  test("a stored UNCHARGED legacy admission checks the transport fit before any rebind", async () => {
+    const { h, db, ref } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    const [key, config] = [...deps.runnerConfigs][0]!;
+    deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(600_000) } });
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+
+    // The huge configuration is refused PRE-charge with the existing atomic
+    // record: no usage row, no paid command, durable carrier.
+    const carrier = await readInputRefusal(db as never, ATTEMPT_ID);
+    expect(carrier).not.toBeNull();
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.oversized");
+  });
+
+  test("a legacy admission loses to a competitor that binds and charges first", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    stripBinding(db);
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      beforeOurCharge(db, () => competitorWins(db))(deps as never);
+    });
+
+    // The competitor's binding and charge win: our runner never executes.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe("c".repeat(64));
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
+  test("a competitor rebind before the guarded charge is neutral and runs nothing", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      beforeOurCharge(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+      })(deps as never);
+    });
+
+    // The guarded charge lost to a rebind and NO usage row exists: the neutral
+    // wording is persisted and nothing runs.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(0);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.decision_moved");
+    expect(FAILURE_SUMMARIES["review.input.decision_moved"]).toContain("No charge for it was recorded");
+  });
+
+  test("a competitor that rebinds AND charges before our guarded insert prevents OUR run", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      beforeOurCharge(db, () => competitorWins(db))(deps as never);
+    });
+
+    // The durable decision is C and the charge belongs to it: our B never runs.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe("c".repeat(64));
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
+  test("the original binding is equally refused when a competitor charges first", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    await replayWith(h, db, ref, cached, (deps) => {
+      beforeOurCharge(db, () => competitorWins(db))(deps as never);
+    });
+
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(1);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
+  test("a competing rebind after ours blocks the charge", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      afterOurRebind(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+      })(deps as never);
+    });
+
+    // The competing binding wins: the guarded charge writes no usage row and
+    // NOTHING executes against a decision that is no longer ours.
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const binding = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputAdmission.providerConfigDigest') AS digest FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { digest: string | null };
+    expect(binding.digest).toBe("c".repeat(64));
+  });
+
+  test("a settlement after our rebind blocks the charge", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      afterOurRebind(db, () => {
+        db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+      })(deps as never);
+    });
+
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const handoff = db.raw
+      .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { settled_ms: number | null };
+    expect(handoff.settled_ms).toEqual(expect.any(Number));
+  });
+
+  test("a no-charge refusal that lands after our rebind blocks the charge", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      afterOurRebind(db, () => {
+        db.raw
+          .prepare(
+            `UPDATE review_attempt_handoffs
+                SET payload_json = json_set(payload_json, '$.knownInputRefusal', json(?))
+              WHERE attempt_id = ?`,
+          )
+          .run(
+            JSON.stringify({
+              code: "review.input.oversized",
+              headSha: SHA,
+              bytes: 2_000_000,
+              limit: 1_302_528,
+              sections: ["provider_config"],
+            }),
+            ATTEMPT_ID,
+          );
+      })(deps as never);
+    });
+
+    expect(usageCount(db)).toBe(0);
+    expect(paidCommandCount(h)).toBe(0);
+    const carrier = db.raw
+      .prepare(
+        "SELECT json_extract(payload_json, '$.knownInputRefusal') AS refusal FROM review_attempt_handoffs WHERE attempt_id = ?",
+      )
+      .get(ATTEMPT_ID) as { refusal: string | null };
+    expect(carrier.refusal).not.toBeNull();
+  });
+
+  test("a maximal supported configuration is admitted and the paid step runs", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+    const [key, config] = [...deps.runnerConfigs][0]!;
+    const providers = maximalProviders(MAX_CUSTOM_PROVIDER_COUNT);
+    // The fixture is a VALID maximal declaration: exactly the supported URL
+    // length (no overflow that production validation would have refused) and
+    // model ids at their documented bound.
+    for (const provider of providers) {
+      expect(provider.base_url.length).toBe(MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH);
+      expect(isValidCustomProviderBaseUrl(provider.base_url)).toBe(true);
+      expect(() => assertCustomProviderModelIds(provider.model_ids)).not.toThrow();
+    }
+    deps.runnerConfigs.set(key, { ...config, customProviders: providers });
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), inlineWorkflowStep(), async () => {});
+
+    // A configuration at every SUPPORTED bound fits its reserve, is admitted and
+    // paid once, and reaches the runner through the actual conversion.
+    expect(paidCommandCount(h)).toBe(1);
+    const failure = db.raw.prepare("SELECT error_code FROM review_failures WHERE id = ?").get(ATTEMPT_ID);
+    expect(failure).toBeNull();
+    const document = JSON.parse(h.sandbox.writtenInputJson ?? "{}") as {
+      customProviders?: Array<{ provider_id: string; model_ids: string[] }>;
+    };
+    expect(document.customProviders).toHaveLength(MAX_CUSTOM_PROVIDER_COUNT);
+    for (const provider of document.customProviders ?? []) {
+      expect(provider.model_ids).toHaveLength(MAX_CUSTOM_PROVIDER_MODEL_IDS);
+    }
+    expect(
+      Math.ceil(new TextEncoder().encode(h.sandbox.writtenInputJson ?? "").byteLength / 3) * 4,
+    ).toBeLessThan(MAX_EXEC_STDIN_BYTES);
+    const launch = db.raw
+      .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
+    expect(launch).toMatchObject({ state: "persisted", result_outcome: "persisted" });
+  });
+
+  test("the 1,050,634-byte recheck runs from D1 with full bodies and a small step result", async () => {
+    const { h, db } = await largeRecheckH();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const steps: Array<{ name: string; result: unknown }> = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (name: string, a: unknown, b?: unknown) => Promise<unknown>;
+    const recording = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const output = await inner(name, configOrCallback, maybeCallback);
+        steps.push({ name, result: output });
+        return output;
+      },
+    } as unknown as WorkflowStep;
+    const { deps } = await makeWorkflowDeps(h, { db });
+    deps.background = { waitUntil: () => {} };
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), recording, async () => {});
+
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      outcome: { kind: string; artifact?: { attemptId: string; bytes: number; digest: string } };
+    };
+    expect(prepare.outcome.kind).toBe("prepared");
+    const artifact = prepare.outcome.artifact!;
+    // The step result is the REFERENCE, far below the step-result bound, while
+    // the artifact it names is a full input larger than that bound.
+    expect(new TextEncoder().encode(JSON.stringify(prepare)).byteLength).toBeLessThan(64 * 1024);
+    expect(new TextEncoder().encode(JSON.stringify(prepare)).byteLength).toBeLessThan(STEP_RESULT_MAX_BYTES);
+    expect(artifact.bytes).toBeGreaterThan(STEP_RESULT_MAX_BYTES);
+    expect(artifact.bytes).toBeLessThanOrEqual(WORKFLOW_INPUT_MAX_BYTES);
+    expect((await readAttemptEvents(db as never, ATTEMPT_ID)).length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+
+    const stored = db.raw
+      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { json: string | null };
+    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(artifact.bytes);
+    // FULL bodies stay in D1; the runner input the sandbox received is base64 and
+    // still below the exec stdin cap.
+    expect(stored.json).toContain("a".repeat(1024));
+    expect(h.sandbox.writtenInputJson).toBeDefined();
+    const document = h.sandbox.writtenInputJson!;
+    expect(Math.ceil(new TextEncoder().encode(document).byteLength / 3) * 4).toBeLessThan(MAX_EXEC_STDIN_BYTES);
+    const recheck = (JSON.parse(document) as { recheck?: { targets?: unknown[] } }).recheck;
+    expect(recheck?.targets?.length).toBeGreaterThan(0);
+  });
+
 });
