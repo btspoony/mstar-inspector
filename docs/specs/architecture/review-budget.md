@@ -698,9 +698,11 @@ step. Keys are never content addresses and are never reused, so an object the or
 never be one a later publication depends on. A key is published only through a durable CLAIM
 (`review_input_claims`), inserted BEFORE the object exists: the orphan sweep excludes every claimed key as
 well as every key a row points at, so no delete can already be in flight when the pointer lands — however
-long that delay is. The pointer CAS deletes the claim (the pointer is the stronger fence), a claim whose
-publication never finished ages out with the same retention window, and a pointer whose bytes are gone is
-repaired by MOVING it to a fresh claimed key — the old key is never rewritten. Timestamps alone are not a
+long that delay is. The pointer CAS is followed by a separate claim-release statement (the pointer is the
+stronger fence), a claim whose publication never finished ages out with the same retention window, and a
+claim whose pointer did land is skipped by the retirement lane while the row still names that key (it is
+dropped on a later pass, after the pointer is cleared). A pointer whose bytes are gone is repaired by
+MOVING it to a fresh claimed key — the old key is never rewritten. Timestamps alone are not a
 fence; the claim is. D1 stays the authority: the key makes an object readable, and only the row's admission decision
 (head, size, digest, configuration) makes it runnable. A row written while the input still lived inline
 in `workflow_input_json` keeps its exact bytes until the reconciler's backfill promotes it (object put,
@@ -821,16 +823,22 @@ reads, writes or deletes an object, and a handoff row's `workflow_input_key` is 
 has. A key is FRESH at every publication (`review-input/<attempt_id>/<uuid>`) — never a content
 address, never rewritten, so a sweep can never have selected one a later pointer depends on. An object
 alone proves neither admission nor payment: D1's admission decision and usage rows stay the authority.
-Settlement and cleanup release the bytes before any teardown work, so a faulted or impossible teardown
-cannot retain private input.
+Settlement and cleanup ATTEMPT the release before any teardown work: the pointed object is deleted,
+then both columns are cleared. A delete fault is never recorded as discharged — the object and its
+pointer stay durable, teardown proceeds independently, and the cursor-paged release duty retries that
+final row on every pass, so private bytes are retained only until R2 accepts the delete (the row keeps
+proving the duty, and no teardown path can lose or leak them).
 
 **Retention.** `platform.reconcile.artifacts.orphan_retention_ms` (24 h default, 1 h–30 d) is ONE
 window for three duties: a publication claim must age that far before the claim-retirement lane may drop
 it; an object no row points at and no claim fences is deleted only once it is that old; and a key at
 least that old is never published into (the store abandons it and mints another). A reconciled pass runs
-the bounded release, backfill, claim-retirement and orphan-sweep lanes behind their own cursors, so a
-page full of retained objects cannot hide the pages behind it. An unreadable policy read runs neither
-the sweep nor the backfill rather than inventing a window.
+four bounded lanes. Release, claim retirement and the orphan sweep each keep a persisted cursor, so a
+row or page that keeps failing cannot starve the ones behind it. The backfill has NO cursor: it selects
+the OLDEST batch (`created_ms, delivery_key`) on every pass and a fault aborts that pass, so a
+persistent fault on an early legacy row can keep later rows un-promoted — they stay readable inline
+until it clears. An unreadable policy read runs neither the sweep nor the backfill rather than
+inventing a window.
 
 **Privacy.** The bytes never enter a Workflow step result, a log line, an error, a diagnostic or an exec
 argument: the step result carries only the reference (attempt, head, bytes, digest), and transport is
@@ -838,13 +846,17 @@ one streaming `Files.writeFile` into the attempt's own private container, whose 
 the container teardown removes. Credentials keep their separate stdin channel and are never part of the
 input document.
 
-**Crash windows.** Publication is claim → object → pointer CAS (which deletes the claim) → admission
-record, all before the paid step. A death after the claim leaves a claimed key no sweep may take until
-the window passes; a death after the object leaves unpointed bytes under a live claim, reachable as an
-orphan only after that claim retires; a death after the pointer but before the admission record is the
-documented stored-artifact window the next prepare pass adopts and records; a pointer whose object is
-gone is repaired by MOVING it to a fresh claimed key, never by rewriting the old one. The launch fence
-and the attempt's own usage row stay the paid step's authority, so no window pays twice.
+**Crash windows.** Publication is claim → object → pointer CAS → claim release → admission record, all
+before the paid step; the CAS itself refuses a key whose claim was retired while the writer was paused.
+A death after the claim leaves a key no sweep may take until the window passes; a death after the object
+leaves unpointed bytes under a live claim, reachable as an orphan only after that claim retires; a death
+after the pointer but BEFORE the claim release leaves both durable — the pointer is the stronger fence,
+the orphan sweep still excludes the claimed key, and the retirement lane skips (never deletes) a claim
+any row points at, so it is harmless and goes on a later pass once the pointer is cleared; a death after
+the pointer but before the admission record is the documented stored-artifact window the next prepare
+pass adopts and records; a pointer whose object is gone is repaired by MOVING it to a fresh claimed key,
+never by rewriting the old one. The launch fence and the attempt's own usage row stay the paid step's
+authority, so no window pays twice.
 
 **Rollback.** The migration is additive: `workflow_input_json` is retained, still readable, and the
 reconciler's backfill is the cutover; no release may drop it until a guarded migration refuses while any

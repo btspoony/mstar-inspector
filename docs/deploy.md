@@ -55,8 +55,9 @@ fails at runtime rather than at deploy time.
   public access. Objects are reachable only through the Worker's own binding,
   and an object alone proves neither admission nor payment.
 - **Retention and rollback.** The bucket keeps an attempt's bytes until the Worker releases them:
-  settlement and cleanup delete that object, and the scheduled reconciler sweeps only objects no row
-  points at and no claim fences, once they pass
+  settlement and cleanup attempt that deletion before any teardown work, and a final row whose delete
+  faults keeps its object and pointer durable for the cursor-paged release duty to retry on every pass.
+  The scheduled reconciler also sweeps only objects no row points at and no claim fences, once they pass
   `platform.reconcile.artifacts.orphan_retention_ms` (`docs/runtime-configuration.md`). A rollback to a
   version that predates this storage reads only the legacy inline column, so an in-flight result
   already promoted to an object stalls there instead of publishing; its objects stay private and

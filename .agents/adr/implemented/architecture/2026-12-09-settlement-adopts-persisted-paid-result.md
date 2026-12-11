@@ -105,8 +105,9 @@ fences that key with a durable claim inserted BEFORE the object exists, and reco
 step. The step result still carries only a reference; the paid step and the scheduled host resolve the
 object, verify it against the recorded admission, and refuse a missing, unreadable or unverified body.
 D1 stays the authority: the key makes an object readable, and only the admission decision makes it
-runnable. Settlement and cleanup delete the object independently of teardown, and a retention-guarded
-sweep deletes only objects no row points at and no claim fences. Keys are never content addresses and
+runnable. Settlement and cleanup ATTEMPT that deletion independently of teardown — a fault leaves the
+object and its pointer durable for the release duty to retry — and a retention-guarded sweep deletes
+only objects no row points at and no claim fences. Keys are never content addresses and
 never rewritten: an object whose bytes are gone is repaired by moving the pointer to a fresh claimed key.
 
 `workflow_input_json` is retained for rows written before the store existed: those bytes stay readable,
