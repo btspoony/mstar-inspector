@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Menu, Moon, Sun } from "lucide-react";
-import { Button, SidebarInset, SidebarProvider } from "@design-system";
+import { Button, Sheet, SheetTrigger, SidebarInset, SidebarProvider } from "@design-system";
 import { t } from "../i18n";
 import type { SpaBoot } from "./boot";
 import { AppSidebar, AppSidebarSheet } from "./components/AppSidebar";
@@ -65,6 +65,19 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     setNavOpen(false);
   }, [pathname]);
 
+  // Keep the Sheet modal in sync with the md: visibility boundary: crossing
+  // into desktop must never leave an invisible Sheet locking focus/scroll.
+  useEffect(() => {
+    if (!navOpen) return;
+    const mql = window.matchMedia("(min-width: 768px)");
+    const closeOnDesktop = () => {
+      if (mql.matches) setNavOpen(false);
+    };
+    closeOnDesktop();
+    mql.addEventListener("change", closeOnDesktop);
+    return () => mql.removeEventListener("change", closeOnDesktop);
+  }, [navOpen]);
+
   function toggleTheme() {
     const next: Theme = theme === "dark" ? "light" : "dark";
     setTheme(next);
@@ -76,73 +89,74 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   }
 
   return (
-    <SidebarProvider defaultOpen className="h-svh overflow-hidden print:h-auto print:overflow-visible">
-      <a
-        href="#content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-(--radius-control) focus:bg-(--surface-raised) focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-(--text-primary) focus:no-underline"
-      >
-        {t(boot.locale, "nav.skipToContent")}
-      </a>
-      <AppSidebar model={sidebar} />
-      <AppSidebarSheet model={sidebar} open={navOpen} onOpenChange={setNavOpen} />
-      <SidebarInset
-        id="main"
-        tabIndex={-1}
-        className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
-      >
-        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-(--surface-raised) px-4">
-          <div className="flex min-w-0 items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="md:hidden"
-              aria-label={t(boot.locale, "nav.menuTrigger")}
-              aria-expanded={navOpen}
-              aria-controls="mobile-navigation"
-              onClick={() => setNavOpen(true)}
+    <Sheet open={navOpen} onOpenChange={setNavOpen}>
+      <SidebarProvider defaultOpen className="h-svh overflow-hidden print:h-auto print:overflow-visible">
+        <a
+          href="#content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-(--radius-control) focus:bg-(--surface-raised) focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-(--text-primary) focus:no-underline"
+        >
+          {t(boot.locale, "nav.skipToContent")}
+        </a>
+        <AppSidebar model={sidebar} />
+        <AppSidebarSheet model={sidebar} onNavigate={() => setNavOpen(false)} />
+        <SidebarInset
+          id="main"
+          tabIndex={-1}
+          className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
+        >
+          <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-(--surface-raised) px-4">
+            <div className="flex min-w-0 items-center gap-2">
+              <SheetTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="md:hidden"
+                  aria-label={t(boot.locale, "nav.menuTrigger")}
+                >
+                  <Menu aria-hidden="true" />
+                </Button>
+              </SheetTrigger>
+              <WorkspaceSwitcher model={switcher} boot={boot} />
+            </div>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="ghost" size="sm" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
+                {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
+              </Button>
+              <form className="m-0" method="post" action="/dashboard/locale">
+                <input type="hidden" name="locale" value={navbar.languageTarget} />
+                <Button type="submit" variant="ghost" size="sm">
+                  {navbar.languageLabel}
+                </Button>
+              </form>
+              {navbar.accountLabel ? (
+                <span className="hidden max-w-48 truncate text-sm text-muted-foreground sm:inline">{navbar.accountLabel}</span>
+              ) : null}
+              {boot.login ? (
+                <Button asChild variant="ghost" size="sm">
+                  <a href="/dashboard/logout" onClick={() => clearQueryCache()}>
+                    {navbar.logoutLabel}
+                  </a>
+                </Button>
+              ) : null}
+            </div>
+          </header>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 md:p-6 print:overflow-visible">
+            <div
+              id="content"
+              tabIndex={-1}
+              className={`mx-auto w-full outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset ${!proseFace && (page === "repos" || page === "apps" || page === "members" || page === "bots") ? "max-w-[1200px]" : "max-w-[960px]"}`}
             >
-              <Menu aria-hidden="true" />
-            </Button>
-            <WorkspaceSwitcher model={switcher} boot={boot} />
+              <SupportNotice boot={boot} pathname={pathname} />
+              {flashNotice ? (
+                <PageNotice kind={flashNotice.kind} message={t(boot.locale, flashNotice.key)} />
+              ) : null}
+              {children}
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <Button type="button" variant="ghost" size="sm" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
-              {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
-            </Button>
-            <form className="m-0" method="post" action="/dashboard/locale">
-              <input type="hidden" name="locale" value={navbar.languageTarget} />
-              <Button type="submit" variant="ghost" size="sm">
-                {navbar.languageLabel}
-              </Button>
-            </form>
-            {navbar.accountLabel ? (
-              <span className="hidden max-w-48 truncate text-sm text-muted-foreground sm:inline">{navbar.accountLabel}</span>
-            ) : null}
-            {boot.login ? (
-              <Button asChild variant="ghost" size="sm">
-                <a href="/dashboard/logout" onClick={() => clearQueryCache()}>
-                  {navbar.logoutLabel}
-                </a>
-              </Button>
-            ) : null}
-          </div>
-        </header>
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 md:p-6 print:overflow-visible">
-          <div
-            id="content"
-            tabIndex={-1}
-            className={`mx-auto w-full outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset ${!proseFace && (page === "repos" || page === "apps" || page === "members" || page === "bots") ? "max-w-[1200px]" : "max-w-[960px]"}`}
-          >
-            <SupportNotice boot={boot} pathname={pathname} />
-            {flashNotice ? (
-              <PageNotice kind={flashNotice.kind} message={t(boot.locale, flashNotice.key)} />
-            ) : null}
-            {children}
-          </div>
-        </div>
-      </SidebarInset>
-    </SidebarProvider>
+        </SidebarInset>
+      </SidebarProvider>
+    </Sheet>
   );
 }
 

@@ -137,17 +137,36 @@ describe("dashboard shell accessibility", () => {
     }
   });
 
-  test("the mobile navigation sheet opens from the header trigger, closes on nav selection, and closes on Escape", async () => {
+  test("the mobile navigation sheet closes on nav selection, Escape, and the close button, and tears down across the md breakpoint", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
     const scope = globalThis as unknown as Record<string, unknown>;
     const prevPopState = scope.PopStateEvent;
     scope.PopStateEvent = win.PopStateEvent;
+    let desktopMatches = false;
+    const mqlListeners = new Set<(event: { matches: boolean }) => void>();
+    const prevMatchMedia = win.matchMedia;
+    win.matchMedia = ((query: string) => ({
+      get matches() {
+        return query === "(min-width: 768px)" ? desktopMatches : false;
+      },
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, listener: (event: { matches: boolean }) => void) => mqlListeners.add(listener),
+      removeEventListener: (_type: string, listener: (event: { matches: boolean }) => void) => mqlListeners.delete(listener),
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof win.matchMedia;
     const container = win.document.createElement("div");
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
     const trigger = () =>
       container.querySelector(`button[aria-label="${t("en", "nav.menuTrigger")}"]`) as unknown as Element | null;
     const dialog = () => win.document.querySelector('[role="dialog"]') as unknown as Element | null;
+    const overlay = () => win.document.querySelector('[data-slot="sheet-overlay"]');
+    const settle = async () => {
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    };
     try {
       await act(async () => root.render(shell("/dashboard/acme/apps")));
       expect(dialog()).toBeNull();
@@ -164,9 +183,10 @@ describe("dashboard shell accessibility", () => {
         (node) => node.getAttribute("href") === "/dashboard/acme/repos",
       ) as unknown as Element | undefined;
       await press(win, reposLink);
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      await settle();
       expect(win.location.pathname).toBe("/dashboard/acme/repos");
       expect(dialog()).toBeNull();
+      expect(overlay()).toBeNull();
       expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
 
       await press(win, trigger());
@@ -174,9 +194,40 @@ describe("dashboard shell accessibility", () => {
       await act(async () => {
         win.document.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       });
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      await settle();
       expect(dialog()).toBeNull();
+      expect(overlay()).toBeNull();
+
+      await press(win, trigger());
+      const closeButton = win.document.querySelector('[data-slot="sheet-content"] > button') as unknown as Element | undefined;
+      await press(win, closeButton);
+      await settle();
+      expect(dialog()).toBeNull();
+      expect(overlay()).toBeNull();
+
+      // Crossing into the desktop breakpoint closes the Sheet rather than leaving a hidden modal.
+      await press(win, trigger());
+      expect(dialog()).not.toBeNull();
+      expect(overlay()).not.toBeNull();
+      await act(async () => {
+        desktopMatches = true;
+        for (const listener of mqlListeners) listener({ matches: true });
+      });
+      await settle();
+      expect(dialog()).toBeNull();
+      expect(overlay()).toBeNull();
+      expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
+
+      // Returning to a narrow viewport can open and use the drawer again.
+      await act(async () => {
+        desktopMatches = false;
+        for (const listener of mqlListeners) listener({ matches: false });
+      });
+      await press(win, trigger());
+      expect(dialog()).not.toBeNull();
+      expect(trigger()?.getAttribute("aria-expanded")).toBe("true");
     } finally {
+      win.matchMedia = prevMatchMedia;
       if (prevPopState === undefined) delete scope.PopStateEvent;
       else scope.PopStateEvent = prevPopState;
       await act(async () => root.unmount());

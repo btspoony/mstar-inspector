@@ -1,7 +1,6 @@
 import type { MouseEvent } from "react";
 import { Bot, FolderGit2, LayoutGrid, Settings, ShieldCheck, Users } from "lucide-react";
 import {
-  Sheet,
   SheetContent,
   SheetDescription,
   SheetHeader,
@@ -151,34 +150,28 @@ export function AppSidebar({ model }: { model: SidebarModel }) {
 }
 
 /**
- * Narrow-screen (< md) navigation drawer. Reuses the house Sheet primitive
- * and the exact sidebar body so the fixed column never crowds a phone
- * viewport; plain-click navigation closes the drawer.
+ * Narrow-screen (< md) navigation drawer content. Rendered inside the shell's
+ * Sheet root so the header's SheetTrigger owns open/close focus return.
  */
 export function AppSidebarSheet({
   model,
-  open,
-  onOpenChange,
+  onNavigate,
 }: {
   model: SidebarModel;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  onNavigate: () => void;
 }) {
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        id="mobile-navigation"
-        side="left"
-        className="w-72 max-w-[85vw] gap-0 bg-sidebar p-0 text-sidebar-foreground md:hidden"
-      >
-        <SheetHeader className="sr-only">
-          <SheetTitle>{model.brand}</SheetTitle>
-          <SheetDescription>{model.navLabel}</SheetDescription>
-        </SheetHeader>
-        <nav className="flex h-full min-h-0 flex-col" aria-label={model.navLabel}>
-          <SidebarNavBody model={model} onNavigate={() => onOpenChange(false)} />
-        </nav>
-      </SheetContent>
-    </Sheet>
+    <SheetContent
+      side="left"
+      className="w-72 max-w-[85vw] gap-0 bg-sidebar p-0 text-sidebar-foreground md:hidden"
+    >
+      <SheetHeader className="sr-only">
+        <SheetTitle>{model.brand}</SheetTitle>
+        <SheetDescription>{model.navLabel}</SheetDescription>
+      </SheetHeader>
+      <nav className="flex h-full min-h-0 flex-col" aria-label={model.navLabel}>
+        <SidebarNavBody model={model} onNavigate={onNavigate} />
+      </nav>
+    </SheetContent>
   );
 }
