@@ -7839,7 +7839,10 @@ async function chargeUnchargedAttempt(
     const bindingNow = (await readInputAdmission(deps.env.DB as unknown as D1Like, ref.attemptId))
       ?.providerConfigDigest;
     const bindingMoved = decisionDigest !== undefined && bindingNow !== decisionDigest;
-    if (chargedNow || bindingMoved) throw new WorkflowInputConfigChangedError(headSha);
+    // Payment is the ONLY basis for the charged wording. A competitor rebind
+    // that aborted the batch proves nothing about a charge.
+    if (chargedNow) throw new WorkflowInputConfigChangedError(headSha);
+    if (bindingMoved) throw new ConfigDecisionMovedError(ref.attemptId, false);
     throw new Error(
       `the uncharged admission could not be billed: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -8002,12 +8005,10 @@ export async function resolveUnchargedDecision(
   // An UNBOUND decision never counts as a match: the charge must have been
   // written under a digest that still equals the durable binding.
   const bindingMatches = decisionDigest !== undefined && bindingNow === decisionDigest;
+  // ownCharge first: without a durable usage row there is no charge to word,
+  // whatever the binding says.
+  if (!ownCharge) throw new ConfigDecisionMovedError(ref.attemptId, false);
   if (!bindingMatches) throw new WorkflowInputConfigChangedError(headSha);
-  if (!ownCharge) {
-    // No durable usage row: the decision moved without a charge this callback
-    // can prove — the neutral wording, never "already charged".
-    throw new ConfigDecisionMovedError(ref.attemptId, false);
-  }
   return providerConfig.digest;
 }
 

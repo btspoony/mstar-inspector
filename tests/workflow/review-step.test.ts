@@ -64,6 +64,8 @@ const {
   configBindingState,
   resolveUnchargedDecision,
   WorkflowInputConfigChangedError,
+  phaseFailureRecord,
+  failureCodeOf,
 } = await import("../../src/pipeline/review-attempt-execution");
 const { ConfigDecisionMovedError } = await import("../../src/pipeline/review-attempt");
 const { sealGateSecrets } = await import("../../src/pipeline/review-attempt");
@@ -1747,9 +1749,11 @@ describe("the artifact-reference handoff", () => {
   test("a real overflowing competitor after the claim is refused without a refusal record", async () => {
     const { h, db, ref, cached } = await electedAfterMeteringFault();
     const admission = await readInputAdmission(db as never, ATTEMPT_ID);
-    const outcome: { kind?: string; code?: string } = {};
+    const outcome: { kind?: string; code?: string; err?: unknown } = {};
+    let competitorDeps: Awaited<ReturnType<typeof makeWorkflowDeps>>["deps"] | undefined;
 
     await replayWith(h, db, ref, cached, (deps) => {
+      competitorDeps = deps;
       afterLaunchClaim(deps as never, async () => {
         // The competitor's ACTUAL overflow: read the CURRENT admission, measure
         // the real configuration, and let PRODUCTION classify the binding before
@@ -1783,6 +1787,7 @@ describe("the artifact-reference handoff", () => {
                 ? "config-changed"
                 : "other";
           outcome.code = err instanceof Error ? err.message : String(err);
+          outcome.err = err;
         }
       });
     });
@@ -1790,6 +1795,42 @@ describe("the artifact-reference handoff", () => {
     // The launched decision owns the attempt: the competitor is classified as a
     // decision change, and no refusal pair lands; A completes its paid run.
     expect(outcome.kind).toBe("decision-moved");
+    // The captured competitor error goes through PRODUCTION classification and is
+    // persisted as the consumer-visible code.
+    const record = phaseFailureRecord(
+      {
+        phase: "review",
+        stage: "pipeline",
+        headSha: SHA,
+        runnerReturned: false,
+        tier: "default",
+        budgetMs: 0,
+        changedLines: null,
+        sendAttemptPublicationId: null,
+      },
+      outcome.err,
+    );
+    expect(record).not.toBeNull();
+    expect(failureCodeOf(record!)).toBe("review.input.decision_moved");
+    await competitorDeps!.failureStore.record({
+      target_id: ref.payload.targetId,
+      installation_id: 123,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 42,
+      head_sha: SHA,
+      stage: "pipeline",
+      code: "review.input.decision_moved",
+      id: "attempt-competitor",
+      trackId: "attempt-competitor",
+      message: FAILURE_SUMMARIES["review.input.decision_moved"],
+      error: outcome.code ?? "",
+    });
+    expect(
+      (db.raw
+        .prepare("SELECT error_code FROM review_failures WHERE id = 'attempt-competitor'")
+        .get() as { error_code: string }).error_code,
+    ).toBe("review.input.decision_moved");
     expect((await readInputRefusal(db as never, ATTEMPT_ID))).toBeNull();
     expect(
       (
@@ -1899,8 +1940,48 @@ describe("the artifact-reference handoff", () => {
     // "already charged".
     expect(failure?.error_code).toBe("review.input.decision_moved");
     const publicText = FAILURE_SUMMARIES["review.input.decision_moved"];
-    expect(publicText).toContain("Nothing was charged");
+    // Neutral: a missing OR unverifiable charge, never a zero-charge claim and
+    // never the already-charged wording.
+    expect(publicText).toContain("No charge for it was recorded");
+    expect(publicText).toContain("could not be verified");
     expect(publicText).not.toContain("already charged");
+  });
+
+  test("an unreadable charge lookup is classified neutrally, never as a zero charge", async () => {
+    const { h, db, ref, cached } = await electedAfterMeteringFault();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      // The ledger cannot be read: payment is UNVERIFIED, not absent.
+      const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
+      deps.env = {
+        ...deps.env,
+        DB: {
+          prepare: (sql: string) => {
+            if (sql.includes("SELECT 1 AS present FROM usage_events WHERE execution_token")) {
+              throw new Error("ledger unreadable");
+            }
+            return real.prepare(sql);
+          },
+          batch: (statements: unknown[]) => real.batch(statements),
+        },
+      } as never;
+      beforeLaunchClaim(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+      })(deps as never);
+    });
+
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.decision_moved");
+    // The wording covers "could not be verified"; it never asserts zero charge.
+    expect(FAILURE_SUMMARIES["review.input.decision_moved"]).toContain("could not be verified");
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(0);
   });
 
   test("a CHARGED decision that moves before the claim keeps the charged wording", async () => {
@@ -2425,6 +2506,31 @@ describe("the artifact-reference handoff", () => {
       .prepare("SELECT error_code FROM review_failures WHERE id = ?")
       .get(ATTEMPT_ID) as { error_code: string } | null;
     expect(failure?.error_code).toBe("review.input.config_changed");
+  });
+
+  test("a competitor rebind before the guarded charge is neutral and runs nothing", async () => {
+    const { h, db, ref, cached } = await cachedPrepareAfterUsageFailure();
+
+    await replayWith(h, db, ref, cached, (deps) => {
+      changedConfigDeps(deps as never);
+      beforeOurCharge(db, () => {
+        db.raw
+          .prepare(
+            "UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownInputAdmission.providerConfigDigest', ?) WHERE attempt_id = ?",
+          )
+          .run("c".repeat(64), ATTEMPT_ID);
+      })(deps as never);
+    });
+
+    // The guarded charge lost to a rebind and NO usage row exists: the neutral
+    // wording is persisted and nothing runs.
+    expect(paidCommandCount(h)).toBe(0);
+    expect(usageCount(db)).toBe(0);
+    const failure = db.raw
+      .prepare("SELECT error_code FROM review_failures WHERE id = ?")
+      .get(ATTEMPT_ID) as { error_code: string } | null;
+    expect(failure?.error_code).toBe("review.input.decision_moved");
+    expect(FAILURE_SUMMARIES["review.input.decision_moved"]).toContain("No charge for it was recorded");
   });
 
   test("a competitor that rebinds AND charges before our guarded insert prevents OUR run", async () => {
