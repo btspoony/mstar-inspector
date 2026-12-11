@@ -22,6 +22,7 @@ import {
 } from "../../src/dashboard/app-config-store";
 import { PROVIDER_CONFIG_RESERVE_BYTES } from "../../src/review-budget";
 import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
+import { terminalFailureSummary } from "../../src/pipeline/checks";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
@@ -1006,10 +1007,21 @@ describe("prepareAttempt — the input admission happens before any charge", () 
       .query("SELECT data_json FROM review_attempt_events WHERE event = 'workflow_review_classified' AND error_code = 'review.input.oversized'")
       .all() as Array<{ data_json: string }>;
     expect(classified.length).toBeGreaterThan(0);
-    expect(JSON.parse(classified.at(-1)!.data_json)).toMatchObject({
+    const eventData = JSON.parse(classified.at(-1)!.data_json) as {
+      class: string;
+      overflow_sections: string[];
+      max_bytes: number;
+      required_bytes: number;
+    };
+    expect(eventData).toMatchObject({
       class: "adoption_input_overflow",
       overflow_sections: ["provider_config"],
     });
+    // Measurements stay in the operator diagnostic; the public Check uses the
+    // fixed, measurement-free input-refused sentence.
+    expect(eventData.max_bytes).toBeGreaterThan(0);
+    expect(eventData.required_bytes).toBeGreaterThan(0);
+    expect(terminalFailureSummary("input-refused")).not.toMatch(/\d/);
     db.raw.close();
   });
 

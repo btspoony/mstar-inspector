@@ -122,14 +122,35 @@ describe("the approved wording set (compass D9)", () => {
     expect(TERMINAL_FAILURE_TEXT["unknown-failure"]).toContain("mentioning the review bot in a PR comment");
     expect(TERMINAL_FAILURE_TEXT["cap-stop"]).toContain("maximum review duration");
     expect(TERMINAL_FAILURE_TEXT["cap-stop"]).toContain("mentioning the review bot in a PR comment");
-    expect(TERMINAL_FAILURE_TEXT["input-refused"]).toContain("review input limit");
+    // The Check text covers BOTH causes (workspace input bound and the combined
+    // material-plus-provider-configuration transport) without measurements and
+    // never advises raising a workspace bound as the fix for a transport limit.
+    const inputRefused = TERMINAL_FAILURE_TEXT["input-refused"];
+    expect(inputRefused).toContain("exceeded its input bound");
+    expect(inputRefused).toContain("together with its provider configuration");
+    expect(inputRefused).toContain("review input transport limit");
+    expect(inputRefused).not.toMatch(/\d/);
+    expect(inputRefused).not.toMatch(/is larger than the review input limit/);
+    expect(terminalFailureSummary("input-refused")).toBe(inputRefused);
+  });
+
+  test("the combined transport refusal uses the fixed input-refused summary, never measurements", () => {
+    // The metadata-heavy path (material + provider configuration above the
+    // transport) lands on this ONE fixed sentence: measurements stay in the
+    // operator diagnostics, and the text never asserts a workspace change fixes
+    // a transport limit.
+    const text = terminalFailureSummary("input-refused");
+    expect(text).toBe(TERMINAL_FAILURE_TEXT["input-refused"]);
+    expect(text).not.toMatch(/\d/);
+    expect(text).not.toMatch(/max_bytes|required_bytes|provider_config|sections|bytes/i);
+    expect(text).toContain("only within the platform's maximum");
   });
 
   test("no approved text carries an error, a stack, a provider or an HTTP status", () => {
     const texts = [...Object.values(TERMINAL_FAILURE_TEXT), terminalFailureSummary("budget-stop", BUDGET_RECORD)];
     for (const text of texts) {
       expect(text).not.toMatch(/error|exception|stack|traceback/i);
-      expect(text).not.toMatch(/anthropic|openai|bedrock|ollama|provider/i);
+      expect(text).not.toMatch(/anthropic|openai|bedrock|ollama/i);
       expect(text).not.toMatch(/\b(?:HTTP|40[0-9]|50[0-9])\b/);
       expect(text).not.toMatch(/ghp_|sk-|bearer/i);
     }
