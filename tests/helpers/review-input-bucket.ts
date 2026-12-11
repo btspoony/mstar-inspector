@@ -17,6 +17,10 @@ export type FakeReviewInputBucket = {
   failDelete: boolean;
   /** Fail every put, as an R2 fault that makes promotion unavailable. */
   failPut: boolean;
+  /** Fail this many upcoming gets: a transient R2 fault the retrying reader must survive. */
+  failGetTimes: number;
+  /** Every get this bucket answered or rejected, counted. */
+  getCalls: number;
   /** Fail deletes for exactly these keys: a per-object fault that must not stall the lane. */
   failDeleteKeys: Set<string>;
   /** Fail HEAD for exactly these keys: one unreadable candidate must not stall the page. */
@@ -77,6 +81,8 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
     keys: () => [...objects.keys()].sort(),
     failDelete: false,
     failPut: false,
+    failGetTimes: 0,
+    getCalls: 0,
     failDeleteKeys: new Set(),
     failHeadKeys: new Set(),
     onDelete: undefined,
@@ -93,6 +99,11 @@ export function createFakeReviewInputBucket(): FakeReviewInputBucket {
       return objectOf(key, bytes, uploaded);
     },
     async get(key: string) {
+      state.getCalls += 1;
+      if (state.failGetTimes > 0) {
+        state.failGetTimes -= 1;
+        throw new Error(`R2 get failed for ${key}`);
+      }
       const held = objects.get(key);
       return held === undefined ? null : bodyOf(key, held.bytes, held.uploaded);
     },

@@ -173,13 +173,33 @@ async function movePointerToFreshKey(
   return false;
 }
 
+/** Bounded re-reads of one object: a rejected get/body is transient, not an answer. */
+const OBJECT_READ_ATTEMPTS = 3;
+
+/**
+ * One object's bytes. A rejected get or body read is a TRANSIENT store fault, so
+ * it is re-read a bounded number of times before the caller refuses; an absent
+ * object is an ANSWER and is returned at once, never retried as transport.
+ */
+async function readObjectBytes(bucket: R2Bucket, key: string): Promise<Uint8Array | null> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const object = await bucket.get(key);
+      return object === null ? null : new Uint8Array(await object.arrayBuffer());
+    } catch (err) {
+      if (attempt >= OBJECT_READ_ATTEMPTS) throw err;
+    }
+  }
+}
+
 /**
  * Read one attempt's stored input.
  *
  * A pointer's bytes are verified against the digest D1's admission recorded, so a
  * replaced object is never confused with input. A row written before the object
  * store existed still holds its exact bytes inline; those are returned as-is
- * until the backfill promotes them, never reinterpreted.
+ * until the backfill promotes them, never reinterpreted — and when the row also
+ * recorded a digest, those bytes must hash to it before anything may decode them.
  */
 export async function readWorkflowInput(
   bucket: R2Bucket,
@@ -189,13 +209,21 @@ export async function readWorkflowInput(
   const row = await db.prepare(INPUT_ROW_SQL).bind(attemptId).first<HandoffInputRow>();
   if (row === null) return { kind: "absent" };
   if (row.pointer === null) {
-    return row.legacy === null ? { kind: "absent" } : { kind: "ok", json: row.legacy, verified: true };
+    if (row.legacy === null) return { kind: "absent" };
+    // A row written before admission recorded no digest and has nothing to
+    // contradict; one that did is held to it exactly like a pointer's bytes.
+    return {
+      kind: "ok",
+      json: row.legacy,
+      verified:
+        row.digest === null ||
+        (await digestOf(new TextEncoder().encode(row.legacy))) === row.digest,
+    };
   }
   const pointer = parseReviewInputPointer(row.pointer);
   if (pointer === null || pointer.attemptId !== attemptId) return { kind: "fault", fault: "pointer-unreadable" };
-  const object = await bucket.get(pointer.key);
-  if (object === null) return { kind: "fault", fault: "object-missing" };
-  const bytes = new Uint8Array(await object.arrayBuffer());
+  const bytes = await readObjectBytes(bucket, pointer.key);
+  if (bytes === null) return { kind: "fault", fault: "object-missing" };
   return {
     kind: "ok",
     json: new TextDecoder().decode(bytes),
@@ -203,7 +231,13 @@ export async function readWorkflowInput(
   };
 }
 
-export type ReviewInputWriteOutcome = "stored" | "unchanged" | "conflict" | "missing";
+/**
+ * What a write against an attempt that already owns bytes concluded. `"missing"`
+ * is a row that owns nothing yet; `"object-missing"` is a row that POINTS at
+ * bytes the store cannot produce — a store fault, never a different-bytes
+ * conflict, so no caller may adopt either as input.
+ */
+export type ReviewInputWriteOutcome = "stored" | "unchanged" | "conflict" | "missing" | "object-missing";
 
 /**
  * Persist the immutable input for one attempt, ONCE, under a FRESH key. Same
@@ -245,10 +279,11 @@ export async function storeWorkflowInput(
   const existingOutcome = async (row: HandoffInputRow | null): Promise<ReviewInputWriteOutcome> => {
     if (row === null) return "missing";
     if (row.pointer !== null) {
-      const existing = await bucket.get(row.pointer);
-      // Bytes nobody can produce cannot be proved equal: the reader classifies it.
-      if (existing === null) return "conflict";
-      const stored = await digestOf(new Uint8Array(await existing.arrayBuffer()));
+      const existing = await readObjectBytes(bucket, row.pointer);
+      // Bytes nobody can produce cannot be proved equal: a fault the reader
+      // classifies, never a different-bytes conflict to adopt.
+      if (existing === null) return "object-missing";
+      const stored = await digestOf(existing);
       return stored === submitted ? "unchanged" : "conflict";
     }
     if (row.legacy !== null) return row.legacy === input.json ? "unchanged" : "conflict";

@@ -7579,30 +7579,6 @@ export async function artifactMatchesAdmission(
   return admission.digest === (await sha256Hex(json));
 }
 
-/** Bounded reads of the admitted artifact after a store fault (transient only). */
-const ARTIFACT_READ_ATTEMPTS = 3;
-
-/**
- * The post-prepare read of the admitted input. A rejected bucket get or body
- * read is a TRANSIENT store fault, so the same bytes get a bounded number of
- * re-reads before a charged attempt may settle without its runner. Every
- * classification (absent, a pointer/object fault, a digest contradiction) is an
- * ANSWER and is returned at once — retrying it could only delay the refusal.
- */
-async function readAdmittedInput(deps: ProcessDeps, attemptId: string): Promise<ReviewInputRead> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await readWorkflowInput(
-        deps.env.REVIEW_INPUT_BUCKET,
-        deps.env.DB as unknown as D1Like,
-        attemptId,
-      );
-    } catch (err) {
-      if (attempt >= ARTIFACT_READ_ATTEMPTS) throw err;
-    }
-  }
-}
-
 /**
  * Resolve an artifact reference to the FULL prepared input. Throws (never
  * returns a projection) when the artifact is absent, its digest or size does not
@@ -7618,7 +7594,10 @@ export async function loadAdmittedArtifact(
     throw new Error("the artifact reference names another attempt — refusing the paid step");
   }
   const db = deps.env.DB as unknown as D1Like;
-  const stored = await readAdmittedInput(deps, ref.attemptId);
+  // The store re-reads a TRANSIENT get/body fault a bounded number of times.
+  // A persistent rejection still throws; definite absence, pointer faults and
+  // digest contradictions return immediately and are never retried as transport.
+  const stored = await readWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, ref.attemptId);
   if (stored.kind !== "ok") {
     throw new Error(
       stored.kind === "absent"
@@ -8155,9 +8134,12 @@ export async function admitAttemptInput(
     }
     return { kind: "admitted", prepared };
   }
-  if (written === "conflict") {
-    // Another writer stored different bytes first: adopt THEM, never ours.
+  if (written === "conflict" || written === "object-missing") {
+    // Another writer stored different bytes first (adopt THEM, never ours), or
+    // the row points at bytes nobody can produce (a store fault, never a
+    // different-bytes conflict). The reader classifies both.
     const adopted = await readStoredAdmission(deps, ref, providerConfig);
+    if (adopted.kind === "fault") throw new Error(adopted.detail);
     if (adopted.kind !== "artifact") throw new Error("the stored adoption input could not be adopted");
     return { kind: "admitted", prepared: adopted.prepared };
   }
