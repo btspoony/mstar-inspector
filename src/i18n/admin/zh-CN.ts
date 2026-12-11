@@ -120,6 +120,7 @@ export const zhCNAdmin: AdminDictionary = {
         checkRowMaxRequests: "Check 每行请求数",
         checkSelectLimit: "Check 每次选择行数",
         checkMaxAttempts: "Check 最大尝试次数",
+        artifactsOrphanRetentionMs: "已存评审输入的孤儿保留时长（毫秒）",
       },
       reconcileSave: "保存协调器设置",
       reconcileSaved: "已保存协调器设置。",

@@ -15,6 +15,7 @@ import { withFrozenClock } from "../helpers/clock";
 import { inlineWorkflowStarter } from "../helpers/workflow-route";
 import type { CommenterEnv, InstallationTokenGrant, ReviewCommenter, TokenInput } from "../../src/pipeline/comment";
 import type { ConsumerLog, ConsumerLogFields, PipelineEnv } from "../../src/pipeline/consumer";
+import { createFakeReviewInputBucket } from "../helpers/review-input-bucket";
 import { runnerTimeoutMs } from "../../src/review-budget";
 import { runtimeModelChain } from "../../src/pipeline/review-attempt";
 
@@ -237,6 +238,7 @@ function makeEnv(overrides: Partial<PipelineEnv> = {}): PipelineEnv {
     DB: createMigratedTestD1() as never,
     IDEMPOTENCY_KV: kv as never,
     SANDBOX: {} as never,
+    REVIEW_INPUT_BUCKET: createFakeReviewInputBucket().bucket,
     DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
     ...overrides,
   };

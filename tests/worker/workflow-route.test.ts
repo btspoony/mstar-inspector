@@ -18,6 +18,7 @@ import {
   type AttemptHandoff,
 } from "../../src/store/review-route-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
+import { storedInputText } from "../helpers/review-input-bucket";
 import type { AttemptRef } from "../../src/pipeline/review-attempt-execution";
 import { PhaseTransientError } from "../../src/pipeline/review-attempt-execution";
 import { CHUNK_MAX_BYTES, EVENT_DATA_MAX_BYTES } from "../../src/contracts/log-event";
@@ -541,12 +542,11 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(prepare.outcome.kind).toBe("prepared");
     expect("prepared" in prepare.outcome).toBe(false);
     expect(prepare.outcome.artifact?.attemptId).toBe(attemptId);
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(attemptId) as { json: string | null };
-    expect(new TextEncoder().encode(stored.json!).byteLength).toBe(prepare.outcome.artifact!.bytes);
-    // The paid step would have refused without the artifact; it ran on it.
+    // The reference names the whole input, the paid step ran on it, and the
+    // settled attempt released it: the private input does not outlive the review.
+    expect(prepare.outcome.artifact!.bytes).toBeGreaterThan(64 * 1024);
     expect(h.sandbox.writtenInputJson).toBeDefined();
+    expect(await storedInputText(h.reviewInputBucket, db as never, attemptId)).toBeNull();
     const marker = db.raw
       .prepare(
         `SELECT data_json FROM review_attempt_events
@@ -1059,13 +1059,11 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(prepare.diagnostics).toMatchObject({ dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 });
     expect(prepare.outcome.kind).toBe("prepared");
     expect(prepare.outcome.artifact?.attemptId).toBe(attemptId);
-    // The platform rejection is surfaced, and the durable artifact is untouched.
+    // The platform rejection is surfaced, and the reference still names the
+    // whole admitted input the step was handed.
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).message).toContain("review platform rejected");
-    const stored = db.raw
-      .prepare("SELECT LENGTH(workflow_input_json) AS n FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(attemptId) as { n: number | null };
-    expect(stored.n).toBe((prepare.outcome.artifact as { bytes?: number } | undefined)?.bytes ?? -1);
+    expect((prepare.outcome.artifact as { bytes?: number } | undefined)?.bytes).toBeGreaterThan(64 * 1024);
     const marker = db.raw
       .prepare(
         `SELECT data_json FROM review_attempt_events

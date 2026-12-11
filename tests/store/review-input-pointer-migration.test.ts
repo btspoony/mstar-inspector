@@ -1,0 +1,61 @@
+import { describe, expect, test } from "bun:test";
+
+import { applyMigration, createTestD1, type TestD1 } from "./helpers";
+
+const PREREQUISITES = ["0083_review_route_handoffs.sql", "0155_review_adoption_snapshot.sql"];
+const MIGRATION = "0163_review_input_object_pointer.sql";
+
+function columns(db: TestD1): string[] {
+  return (db.raw.query("PRAGMA table_info(review_attempt_handoffs)").all() as Array<{ name: string }>).map(
+    (column) => column.name,
+  );
+}
+
+function handoff(db: TestD1, workflowInputJson: string | null): void {
+  db.raw
+    .prepare(
+      `INSERT INTO review_attempt_handoffs
+         (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, workflow_input_json)
+       VALUES ('delivery:1', 'attempt-1', '{}', 'owed', 1, 1, ?)`,
+    )
+    .run(workflowInputJson);
+}
+
+function inline(db: TestD1): { json: string | null; pointer: string | null } {
+  return db.raw
+    .prepare("SELECT workflow_input_json AS json, workflow_input_key AS pointer FROM review_attempt_handoffs")
+    .get() as { json: string | null; pointer: string | null };
+}
+
+describe("0163 review input object pointer", () => {
+  test("adds the pointer beside the column it coexists with", () => {
+    const db = createTestD1();
+    applyMigration(db.raw, PREREQUISITES);
+    expect(columns(db)).toEqual(expect.arrayContaining(["workflow_input_json"]));
+    expect(columns(db)).not.toContain("workflow_input_key");
+
+    applyMigration(db.raw, [MIGRATION]);
+
+    expect(columns(db)).toEqual(expect.arrayContaining(["workflow_input_key", "workflow_input_json"]));
+  });
+
+  test("deployed legacy rows keep their exact bytes: nothing is dropped or reinterpreted", () => {
+    const db = createTestD1();
+    applyMigration(db.raw, PREREQUISITES);
+    handoff(db, '{"version":1,"prepared":{}}');
+
+    applyMigration(db.raw, [MIGRATION]);
+
+    expect(inline(db)).toEqual({ json: '{"version":1,"prepared":{}}', pointer: null });
+  });
+
+  test("an empty table migrates to a null pointer with no inline bytes", () => {
+    const db = createTestD1();
+    applyMigration(db.raw, PREREQUISITES);
+    handoff(db, null);
+
+    applyMigration(db.raw, [MIGRATION]);
+
+    expect(inline(db)).toEqual({ json: null, pointer: null });
+  });
+});

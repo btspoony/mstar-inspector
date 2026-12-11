@@ -2,7 +2,7 @@ import type { D1Database, D1PreparedStatement, D1Result, KVNamespace, Queue } fr
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { createProcessDeps } from "./consumer";
-import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
+import { getLostReplySettleMs, getReconcileSettings } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
 import {
@@ -22,6 +22,7 @@ import {
 import { readAttemptEventClock } from "./sandbox-observer";
 import type { ConsumerLogFields, DiagnosticQueue, WorkflowInputSnapshot } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
+import { backfillReviewInputs, readWorkflowInput, reapReviewInputOrphans } from "../store/review-input-store";
 
 import {
   beginAttemptSettlementStatement,
@@ -84,6 +85,8 @@ import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
 export const HANDOFF_RECOVERY_AFTER_MS = 5 * 60_000;
 /** Rows per pass per family — the reconciler's own bound. */
 export const ROUTE_RECOVERY_LIMIT = 25;
+/** Objects per pass in the input-orphan sweep: one full R2 list page. */
+const REVIEW_INPUT_REAP_LIMIT = 1_000;
 
 /**
  * The observation the attempt holds RIGHT NOW — never the selector's copy: the
@@ -802,8 +805,7 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
   }
   for (const handoff of candidates) {
     const dueMs = handoff.adoptionNextAttemptMs;
-    const snapshotJson = handoff.adoption?.json ?? null;
-    if (dueMs === null || snapshotJson === null) continue;
+    if (dueMs === null || handoff.adoption === null) continue;
     // The claim's own due instant IS this host's identity for the whole pass:
     // staging, re-arming and the terminal write all carry it.
     const claimToken = nowMs + ADOPTION_RETRY_MS;
@@ -817,6 +819,19 @@ async function adoptPersistedSettlements(env: ReviewRouteEnv, nowMs: number): Pr
       });
       // A CAS loser does no adoption work: the winner owns this due instant.
       if (!claimed) continue;
+      // The row names the object; only the object holds the bytes. A pointer
+      // whose bytes cannot be produced is a fault, never an absence.
+      const stored = await readWorkflowInput(env.pipeline.REVIEW_INPUT_BUCKET, env.DB, handoff.attemptId);
+      if (stored.kind !== "ok") {
+        emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+          lane: "adoption",
+          landed: [],
+          reason: "snapshot-invalid",
+          fault: stored.kind === "fault" ? stored.fault : "absent",
+        });
+        continue;
+      }
+      const snapshotJson = stored.json;
       const snapshot = decodeWorkflowInput(snapshotJson, {
         attemptId: handoff.attemptId,
         payload: handoff.payload,
@@ -1170,19 +1185,25 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
       if (finalizeRecheck !== null) await finalizeRecheck();
       // A snapshot-less row still has an authoritative teardown identity; a row
       // whose stored snapshot does not decode is never guessed.
-      let ref: CleanupRef | null;
+      let ref: CleanupRef | null = null;
       if (handoff.adoption === null) {
         ref = cleanupIdentityOf(handoff);
       } else {
-        const decoded = decodeWorkflowInput(handoff.adoption.json, {
-          attemptId: handoff.attemptId,
-          payload: handoff.payload,
-          deadlineMs: handoff.deadlineMs,
-          reviewedHeadSha: handoff.reviewedHeadSha,
-        });
+        const stored = await readWorkflowInput(env.pipeline.REVIEW_INPUT_BUCKET, env.DB, handoff.attemptId);
+        const decoded = stored.kind === "ok" && stored.verified
+          ? decodeWorkflowInput(stored.json, {
+              attemptId: handoff.attemptId,
+              payload: handoff.payload,
+              deadlineMs: handoff.deadlineMs,
+              reviewedHeadSha: handoff.reviewedHeadSha,
+            })
+          : null;
+        // Released between the selection and this read: the payload's own
+        // identity still tears the attempt down. Bytes that exist but do not
+        // decode are never guessed.
         ref =
           decoded === null
-            ? null
+            ? (stored.kind === "absent" ? cleanupIdentityOf(handoff) : null)
             : {
                 ...decoded.ref,
                 attemptId: handoff.attemptId,
@@ -1223,6 +1244,39 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
   }
 }
 
+/**
+ * Keep the input byte store honest, in two bounded steps.
+ *
+ * 1. BACKFILL: a row written before the object store existed still holds its
+ *    exact bytes inline. Promoting it (object put, then a pointer CAS that
+ *    clears the inline value) is the cutover that lets a later release drop the
+ *    column; until then, reads fall back to those bytes. A row whose settlement
+ *    is already final has its inline bytes reclaimed instead — nobody may read
+ *    them again, and an object nothing can read is worse than none.
+ * 2. REAP: an object no row points at is an orphan — a writer that died before
+ *    recording its pointer, or a conflict's losing bytes — and is deleted only
+ *    once it is past the platform's retention window, which is what keeps a
+ *    live writer's object from being collected between its put and its CAS.
+ */
+async function maintainStoredReviewInputs(env: ReviewRouteEnv, nowMs: number): Promise<void> {
+  const bucket = env.pipeline?.REVIEW_INPUT_BUCKET;
+  if (bucket === undefined) return;
+  try {
+    await backfillReviewInputs(bucket, env.DB, { limit: REVIEW_INPUT_REAP_LIMIT });
+  } catch {
+    // A fault leaves every legacy row readable from its own bytes.
+  }
+  try {
+    const { values } = await getReconcileSettings(env.DB as never);
+    await reapReviewInputOrphans(bucket, env.DB, {
+      uploadedBeforeMs: nowMs - values.artifactsOrphanRetentionMs,
+      limit: REVIEW_INPUT_REAP_LIMIT,
+    });
+  } catch {
+    // A fault leaves the objects for the next pass; no other lane moves.
+  }
+}
+
 export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now()): Promise<void> {
   env.eventQueue = createDiagnosticQueue();
   const queue = env.REVIEW_QUEUE;
@@ -1246,6 +1300,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
   }
   await settleAppliedForeignLosers(env, nowMs);
   await cleanupSettledAttempts(env, nowMs);
+  await maintainStoredReviewInputs(env, nowMs);
   await adoptPersistedSettlements(env, nowMs);
   for (const handoff of await listIncompleteSettlements(env.DB, {
     settlingBeforeMs: nowMs - HANDOFF_RECOVERY_AFTER_MS,
@@ -1301,13 +1356,15 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
           );
           if (env.checks !== undefined) deps.checks = env.checks;
           const headSha = await settledHeadSha(env, completedHandoff);
-          const snapshot = completedHandoff.adoption.json;
-          const decoded = decodeWorkflowInput(snapshot, {
-            attemptId: completedHandoff.attemptId,
-            payload: completedHandoff.payload,
-            deadlineMs: completedHandoff.deadlineMs,
-            reviewedHeadSha: completedHandoff.reviewedHeadSha,
-          });
+          const stored = await readWorkflowInput(env.pipeline.REVIEW_INPUT_BUCKET, env.DB, completedHandoff.attemptId);
+          const decoded = stored.kind === "ok" && stored.verified
+            ? decodeWorkflowInput(stored.json, {
+                attemptId: completedHandoff.attemptId,
+                payload: completedHandoff.payload,
+                deadlineMs: completedHandoff.deadlineMs,
+                reviewedHeadSha: completedHandoff.reviewedHeadSha,
+              })
+            : null;
           if (decoded !== null) {
             await cleanupAttempt(deps, {
               ...decoded.ref,

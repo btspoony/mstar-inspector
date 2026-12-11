@@ -1,0 +1,121 @@
+import type { R2Bucket, R2Object, R2ObjectBody } from "@cloudflare/workers-types";
+import type { D1Like } from "../../src/store/types";
+
+/**
+ * The private review-input bucket, in memory. Only the surface the store uses
+ * exists (`put` with create-only, `get`, `delete`, `list`), so a test cannot
+ * pass by exercising an operation production never performs.
+ */
+export type FakeReviewInputBucket = {
+  bucket: R2Bucket;
+  /** Every object this bucket holds, by key. */
+  objects: Map<string, { bytes: Uint8Array; uploaded: Date }>;
+  /** Write/replace an object directly, as a previous writer (or a corrupt one) left it. */
+  seed(key: string, text: string, uploaded?: Date): void;
+  keys(): string[];
+};
+
+function objectOf(key: string, bytes: Uint8Array, uploaded: Date): R2Object {
+  return {
+    key,
+    version: "1",
+    size: bytes.byteLength,
+    etag: key,
+    httpEtag: key,
+    uploaded,
+    storageClass: "Standard",
+  } as unknown as R2Object;
+}
+
+function bodyOf(key: string, bytes: Uint8Array, uploaded: Date): R2ObjectBody {
+  return {
+    ...objectOf(key, bytes, uploaded),
+    bodyUsed: false,
+    arrayBuffer: async () => bytes.slice().buffer,
+    bytes: async () => bytes.slice(),
+    text: async () => new TextDecoder().decode(bytes),
+  } as unknown as R2ObjectBody;
+}
+
+function bytesOf(value: unknown): Uint8Array {
+  if (typeof value === "string") return new TextEncoder().encode(value);
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  throw new Error("fake review-input bucket: unsupported value");
+}
+
+export function createFakeReviewInputBucket(): FakeReviewInputBucket {
+  const objects: FakeReviewInputBucket["objects"] = new Map();
+
+  function seed(key: string, text: string, uploaded = new Date()): void {
+    objects.set(key, { bytes: new TextEncoder().encode(text), uploaded });
+  }
+
+  const bucket = {
+    async put(key: string, value: unknown, options?: { onlyIf?: { etagDoesNotMatch?: string } }) {
+      if (options?.onlyIf?.etagDoesNotMatch === "*" && objects.has(key)) return null;
+      const bytes = bytesOf(value);
+      const uploaded = new Date();
+      objects.set(key, { bytes, uploaded });
+      return objectOf(key, bytes, uploaded);
+    },
+    async get(key: string) {
+      const held = objects.get(key);
+      return held === undefined ? null : bodyOf(key, held.bytes, held.uploaded);
+    },
+    async head(key: string) {
+      const held = objects.get(key);
+      return held === undefined ? null : objectOf(key, held.bytes, held.uploaded);
+    },
+    async delete(keys: string | string[]) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key);
+    },
+    async list(options?: { prefix?: string; limit?: number }) {
+      const prefix = options?.prefix ?? "";
+      const limit = options?.limit ?? 1_000;
+      const matched = [...objects.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return {
+        objects: matched.slice(0, limit).map(([key, held]) => objectOf(key, held.bytes, held.uploaded)),
+        delimitedPrefixes: [],
+        truncated: false as const,
+      };
+    },
+  } as unknown as R2Bucket;
+
+  return {
+    bucket,
+    objects,
+    seed,
+    keys: () => [...objects.keys()].sort(),
+  };
+}
+
+/** The exact input text the attempt's row points at, or null when it names none. */
+export async function storedInputText(
+  bucket: FakeReviewInputBucket,
+  db: D1Like,
+  attemptId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+    .bind(attemptId)
+    .first<{ pointer: string | null }>();
+  const held = row?.pointer == null ? undefined : bucket.objects.get(row.pointer);
+  return held === undefined ? null : new TextDecoder().decode(held.bytes);
+}
+
+/** Remove the object the row still points at — bytes lost, pointer intact. */
+export async function deleteStoredInput(
+  bucket: FakeReviewInputBucket,
+  db: D1Like,
+  attemptId: string,
+): Promise<void> {
+  const row = await db
+    .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+    .bind(attemptId)
+    .first<{ pointer: string | null }>();
+  if (row?.pointer != null) bucket.objects.delete(row.pointer);
+}

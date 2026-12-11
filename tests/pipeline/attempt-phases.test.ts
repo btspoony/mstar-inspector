@@ -68,7 +68,6 @@ import {
   listIncompleteSettlements,
   recordSettlementAttempt,
   listAdoptionSettlements,
-  storeWorkflowInput,
   recordInputAdmission,
   readInputAdmission,
   rebindInputAdmission,
@@ -78,6 +77,7 @@ import {
   recordRecheckDuty,
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
+import { storeWorkflowInput } from "../../src/store/review-input-store";
 import { CHECK_NAME, attachCheckRunId, attemptKey, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
 import { acquireInflight } from "../../src/store/inflight-store";
 import type { WorkflowStep } from "cloudflare:workers";
@@ -235,6 +235,38 @@ async function makeDeps(
     customProviders: undefined,
   });
   return { deps, db };
+}
+
+/**
+ * The stored input's exact text: the object the attempt's own pointer names.
+ * A row that stores nothing answers `null`.
+ */
+function storedInputOrNull(db: TestD1, attemptId = ATTEMPT_ID): string | null {
+  const row = db.raw
+    .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+    .get(attemptId) as { pointer: string | null } | null;
+  const held = row?.pointer == null ? undefined : h.reviewInputBucket.objects.get(row.pointer);
+  return held === undefined ? null : new TextDecoder().decode(held.bytes);
+}
+
+/** The stored input's exact text, refusing when the attempt stores none. */
+function storedInput(db: TestD1, attemptId = ATTEMPT_ID): string {
+  const json = storedInputOrNull(db, attemptId);
+  if (json === null) throw new Error("the attempt's input is not stored as an object");
+  return json;
+}
+
+/**
+ * Rewrite the stored OBJECT's bytes at its own pointer. That is a store fault —
+ * the bytes no longer hash to the address the row names — which is the only way
+ * a different body can sit behind an admitted attempt.
+ */
+function replaceStoredInput(db: TestD1, text: string, attemptId = ATTEMPT_ID): void {
+  const row = db.raw
+    .prepare("SELECT workflow_input_key AS pointer FROM review_attempt_handoffs WHERE attempt_id = ?")
+    .get(attemptId) as { pointer: string | null } | null;
+  if (row?.pointer == null) throw new Error("the attempt's input is not stored as an object");
+  h.reviewInputBucket.seed(row.pointer, text);
 }
 
 function makeRef(payload: ReviewJobPayload): AttemptRef {
@@ -4270,7 +4302,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
       const reviewed = await reviewAttempt(deps, ref, prepared);
       if (!("state" in reviewed)) throw new Error(`review did not persist: ${reviewed.failure.message}`);
-      return { db, ref, prepared };
+      return { db, ref, prepared, env: deps.env };
     }
 
     function platformFailure(prepared: PreparedAttempt) {
@@ -4667,7 +4699,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         deadlineMs: base.ref.deadlineMs,
       });
       const json = snapshotJson(base.ref, base.prepared);
-      await storeWorkflowInput(base.db as never, {
+      await storeWorkflowInput(base.env.REVIEW_INPUT_BUCKET, base.db as never, {
         attemptId: ATTEMPT_ID,
         deliveryKey: deliveryKeyOf(payload),
         json,
@@ -4685,15 +4717,11 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     test("a stored artifact replaced after admission is never collected", async () => {
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
-      // Same attempt, same head, VALID JSON — different content.
-      const stored = db.raw
-        .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-        .get(ATTEMPT_ID) as { json: string };
-      const parsed = JSON.parse(stored.json) as { prepared: { diffText: string } };
+      // Same attempt, same head, VALID JSON — different content behind the
+      // pointer, so the object no longer hashes to its own address.
+      const parsed = JSON.parse(storedInput(db)) as { prepared: { diffText: string } };
       parsed.prepared.diffText = `${parsed.prepared.diffText}\n+replaced`;
-      db.raw
-        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
-        .run(JSON.stringify(parsed), ATTEMPT_ID);
+      replaceStoredInput(db, JSON.stringify(parsed));
       const runs = paidRuns();
       const { deps } = await makeDeps({ db });
       const env = {
@@ -4726,14 +4754,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
 
     /** Replace the stored artifact with VALID JSON the admission never approved. */
     function replaceStoredArtifact(db: TestD1): void {
-      const stored = db.raw
-        .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-        .get(ATTEMPT_ID) as { json: string };
-      const parsed = JSON.parse(stored.json) as { prepared: { diffText: string } };
+      const parsed = JSON.parse(storedInput(db)) as { prepared: { diffText: string } };
       parsed.prepared.diffText = `${parsed.prepared.diffText}\n+replaced`;
-      db.raw
-        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
-        .run(JSON.stringify(parsed), ATTEMPT_ID);
+      replaceStoredInput(db, JSON.stringify(parsed));
     }
 
     test("an expired mismatched artifact settles its failure without trusting the bytes", async () => {
@@ -5432,7 +5455,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // The snapshot is BUILT with the same expired instant: the frozen deadline
       // is part of the attempt's identity, not something to rewrite later.
       const json = snapshotJson({ ...base.ref, deadlineMs: expiredDeadline }, base.prepared);
-      await storeWorkflowInput(base.db as never, {
+      await storeWorkflowInput(base.env.REVIEW_INPUT_BUCKET, base.db as never, {
         attemptId: ATTEMPT_ID,
         deliveryKey: deliveryKeyOf(payload),
         json,
@@ -5727,7 +5750,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           const wrap = (inner: D1StatementLike): D1StatementLike => ({
             bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
             first: () => {
-              if (sql.includes("workflow_input_json FROM review_attempt_handoffs")) {
+              if (sql.includes("workflow_input_key AS pointer, workflow_input_json AS legacy")) {
                 return Promise.reject(new Error("store unavailable"));
               }
               return inner.first();
@@ -5751,7 +5774,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           const wrap = (inner: D1StatementLike): D1StatementLike => ({
             bind: (...values: unknown[]): D1StatementLike => wrap(inner.bind(...values)),
             first: () => {
-              if (sql.includes("workflow_input_json FROM review_attempt_handoffs")) {
+              if (sql.includes("workflow_input_key AS pointer, workflow_input_json AS legacy")) {
                 return new Promise<never>(() => {});
               }
               return inner.first();
@@ -5805,7 +5828,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     test("a snapshot that does not round-trip is fail-closed and publishes nothing", async () => {
       const recorder = checkRecorder();
       const { db } = await adoptableAttempt(recorder, Date.now() - 1_000);
-      db.raw.prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?").run("{not json", ATTEMPT_ID);
+      replaceStoredInput(db, "{not json");
       const { deps } = await makeDeps({ db });
       const env = {
         ...routeEnv(db),
@@ -5911,10 +5934,10 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       // attempt actually reviewed.
       expect(paidRuns()).toBe(runs + 1);
       const row = db.raw
-        .prepare("SELECT workflow_input_json, reviewedHeadSha FROM (SELECT workflow_input_json, json_extract(payload_json, '$.reviewedHeadSha') AS reviewedHeadSha FROM review_attempt_handoffs WHERE attempt_id = ?)")
-        .get(ATTEMPT_ID) as { workflow_input_json: string | null; reviewedHeadSha: string | null };
+        .prepare("SELECT json_extract(payload_json, '$.reviewedHeadSha') AS reviewedHeadSha FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { reviewedHeadSha: string | null };
       expect(row.reviewedHeadSha).toBe(SHA);
-      expect(row.workflow_input_json).not.toBeNull();
+      expect(storedInputOrNull(db)).not.toBeNull();
     });
 
     test("a snapshot whose head disagrees with the reviewed head is refused", async () => {
@@ -5983,10 +6006,10 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
             ctx: unknown,
           ) => Promise<unknown>;
           const before = db.raw
-            .prepare("SELECT workflow_input_json FROM review_attempt_handoffs WHERE attempt_id = ?")
-            .get(ATTEMPT_ID) as { workflow_input_json: string | null } | null;
+            .prepare("SELECT workflow_input_key FROM review_attempt_handoffs WHERE attempt_id = ?")
+            .get(ATTEMPT_ID) as { workflow_input_key: string | null } | null;
           const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
-          if (name === "review" && before?.workflow_input_json != null) snapshotAtPaid += 1;
+          if (name === "review" && before?.workflow_input_key != null) snapshotAtPaid += 1;
           store.set(name, output);
           return output;
         },
@@ -6000,9 +6023,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       await runReviewAttemptWorkflow(deps, ref, step, async () => {});
 
       const row = db.raw
-        .prepare("SELECT workflow_input_json, adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
-        .get(ATTEMPT_ID) as { workflow_input_json: string | null; adoption_next_attempt_ms: number | null };
-      expect(row.workflow_input_json).not.toBeNull();
+        .prepare("SELECT workflow_input_key, adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { workflow_input_key: string | null; adoption_next_attempt_ms: number | null };
+      expect(row.workflow_input_key).not.toBeNull();
       expect(row.adoption_next_attempt_ms).toEqual(expect.any(Number));
       // The snapshot was already durable when the paid step started.
       expect(snapshotAtPaid).toBe(1);
@@ -6041,12 +6064,12 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
       const row = db.raw
         .prepare(
-          `SELECT workflow_input_json, json_extract(payload_json, '$.reviewedHeadSha') AS reviewed
+          `SELECT workflow_input_key, json_extract(payload_json, '$.reviewedHeadSha') AS reviewed
              FROM review_attempt_handoffs WHERE attempt_id = ?`,
         )
-        .get(ATTEMPT_ID) as { workflow_input_json: string | null; reviewed: string | null };
+        .get(ATTEMPT_ID) as { workflow_input_key: string | null; reviewed: string | null };
       expect(row.reviewed).toBe(SHA);
-      expect(row.workflow_input_json).not.toBeNull();
+      expect(row.workflow_input_key).not.toBeNull();
     });
 
     test("a snapshot naming another attempt is fail-closed", async () => {
@@ -6054,9 +6077,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       const { db, payload, json } = await adoptableAttempt(recorder, Date.now() - 1_000);
       const foreign = JSON.parse(json) as { ref: { attemptId: string } };
       foreign.ref.attemptId = "attempt-somebody-else";
-      db.raw
-        .prepare("UPDATE review_attempt_handoffs SET workflow_input_json = ? WHERE attempt_id = ?")
-        .run(JSON.stringify(foreign), ATTEMPT_ID);
+      replaceStoredInput(db, JSON.stringify(foreign));
       const { deps } = await makeDeps({ db });
       const env = {
         ...routeEnv(db),
@@ -11554,9 +11575,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
     });
     const step = await prepareAttempt(deps, ref);
     if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string | null };
+    const stored = { json: storedInputOrNull(db) };
     if (stored.json === null) throw new Error("the admitted artifact was not stored");
     return { deps, db, ref, prepared: step.prepared, artifact: stored.json };
   }
@@ -11665,9 +11684,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(paid.recheckInput?.targets[0]?.original.body).toBe("the original finding body");
     expect(paid.diffText).toBe(prepared.diffText);
     // The durable artifact itself keeps those bytes.
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string | null };
+    const stored = { json: storedInputOrNull(db) };
     expect(stored.json).toContain("The PR body the report needs");
     expect(stored.json).toContain("the original finding body");
   });
@@ -11709,9 +11726,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
     if (admitted.kind !== "refused") throw new Error("the oversized document was admitted");
     expect(failureCodeOf(admitted.failure)).toBe("review.input.oversized");
     // Nothing was stored for a paid run and the refusal is the recorded fact.
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string | null };
+    const stored = { json: storedInputOrNull(db) };
     expect(stored.json).toBeNull();
   });
 
@@ -11884,9 +11899,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
     });
     expect(admitted.kind).toBe("admitted");
     if (admitted.kind !== "admitted") throw new Error("the near-ceiling document was refused");
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string | null };
+    const stored = { json: storedInputOrNull(db) };
     expect(stored.json).not.toBeNull();
   });
 
@@ -11945,9 +11958,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(admitted.prepared.targets[0]?.original.body).toBe(body);
 
     // The durable artifact is the whole input: no truncation, no projection.
-    const stored = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string | null };
+    const stored = { json: storedInputOrNull(db) };
     expect(new TextEncoder().encode(stored.json!).byteLength).toBe(fullBytes);
     expect(stored.json).toContain(body);
   });
@@ -11964,9 +11975,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
     if (admission.kind !== "admitted") throw new Error("the larger rebuild was refused");
     // The paid step runs on the ADMITTED artifact, never on the larger rebuild.
     expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
-    const after = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string | null };
+    const after = { json: storedInputOrNull(db) };
     expect(after.json).toBe(artifact);
   });
 
@@ -11982,9 +11991,7 @@ describe("the adoption-input inspection and its typed refusal", () => {
     if (admission.kind !== "admitted") throw new Error("the smaller rebuild was refused");
     // The stored artifact still wins; the smaller rebuild is discarded.
     expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
-    const after = db.raw
-      .prepare("SELECT workflow_input_json AS json FROM review_attempt_handoffs WHERE attempt_id = ?")
-      .get(ATTEMPT_ID) as { json: string | null };
+    const after = { json: storedInputOrNull(db) };
     expect(after.json).toBe(artifact);
     // And no refusal was recorded for the changed rebuild.
     const refusal = db.raw

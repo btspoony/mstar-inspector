@@ -1,5 +1,5 @@
 
-import type { D1Database, KVNamespace } from "@cloudflare/workers-types";
+import type { D1Database, KVNamespace, R2Bucket } from "@cloudflare/workers-types";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import {
   classifyGithubRateLimit,
@@ -33,6 +33,12 @@ import {
   redactSecrets,
 } from "./redact";
 import { type D1ArtifactStore } from "../store/artifact-store";
+import {
+  readWorkflowInput,
+  releaseReviewInput,
+  storeWorkflowInput,
+  type ReviewInputRead,
+} from "../store/review-input-store";
 import {
   type FailureStage,
   type FailureStore,
@@ -86,9 +92,7 @@ import {
   acquireAdoptionFence,
   readAdoptionFence,
   landAdoptionExpiryFailure,
-  readWorkflowInput,
   recordForeignPublication,
-  storeWorkflowInput,
   readAttemptSettledMs,
   readAttemptCheckProof,
   recordSuccessorIntent,
@@ -306,6 +310,11 @@ export type PipelineEnv = {
   DB: D1Database;
   IDEMPOTENCY_KV: KVNamespace;
   SANDBOX: unknown;
+  /**
+   * The private bucket holding the full prepared review input. D1 keeps the
+   * pointer; the object alone proves neither admission nor payment.
+   */
+  REVIEW_INPUT_BUCKET: R2Bucket;
   DASHBOARD_ENCRYPTION_KEY?: string;
   /**
    * The deployment shape the delivery runs in. Absent reads as self-hosted, the
@@ -7543,9 +7552,10 @@ export function inspectWorkflowInput(
 
 /**
  * The durable review input a Workflow step hands over: identity, never bodies.
- * The full artifact stays in D1 (`review_attempt_handoffs.workflow_input_json`);
- * the step-loading side resolves this reference and refuses before any paid work
- * when it is missing, corrupt or names another attempt.
+ * The full artifact lives in the private review-input bucket, and the row's
+ * `review_attempt_handoffs.workflow_input_key` is what makes it readable; the
+ * step-loading side resolves this reference and refuses before any paid work
+ * when the object is missing, corrupt or names another attempt.
  */
 export type ArtifactRef = {
   attemptId: string;
@@ -7584,10 +7594,18 @@ export async function loadAdmittedArtifact(
     throw new Error("the artifact reference names another attempt — refusing the paid step");
   }
   const db = deps.env.DB as unknown as D1Like;
-  const json = await readWorkflowInput(db, ref.attemptId);
-  if (json === null) {
-    throw new Error("the admitted adoption input is missing from the attempt — refusing the paid step");
+  const stored = await readWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, ref.attemptId);
+  if (stored.kind !== "ok") {
+    throw new Error(
+      stored.kind === "absent"
+        ? "the admitted adoption input is missing from the attempt — refusing the paid step"
+        : `the admitted adoption input could not be read (${stored.fault}) — refusing the paid step`,
+    );
   }
+  if (!stored.verified) {
+    throw new Error("the admitted adoption input does not match its stored address — refusing the paid step");
+  }
+  const json = stored.json;
   const admission = await readInputAdmission(db, ref.attemptId);
   // The REFERENCE and the recorded DECISION must name the same artifact, and the
   // stored bytes must be exactly it: a reference with a wrong size or digest is
@@ -8092,7 +8110,7 @@ export async function admitAttemptInput(
   }
   // Artifact FIRST, then the decision: a crash between them leaves an artifact
   // the next pass adopts (and records), never a decision with no bytes to run.
-  const written = await storeWorkflowInput(db, {
+  const written = await storeWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, {
     attemptId: ref.attemptId,
     deliveryKey: deliveryKeyOf(ref.payload),
     json: inspection.json,
@@ -8134,9 +8152,15 @@ async function readStoredAdmission(
   | { kind: "fault"; detail: string }
 > {
   const db = deps.env.DB as unknown as D1Like;
-  const json = await readWorkflowInput(db, ref.attemptId);
+  const stored = await readWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, ref.attemptId);
   const admission = await readInputAdmission(db, ref.attemptId);
-  if (json === null) {
+  if (stored.kind !== "ok") {
+    if (stored.kind === "fault") {
+      return {
+        kind: "fault",
+        detail: `the admitted adoption input could not be read (${stored.fault}) — refusing the paid step`,
+      };
+    }
     if (admission !== null) {
       return {
         kind: "fault",
@@ -8144,6 +8168,13 @@ async function readStoredAdmission(
       };
     }
     return { kind: "none" };
+  }
+  const json = stored.json;
+  if (!stored.verified) {
+    return {
+      kind: "fault",
+      detail: "the stored adoption input does not match its stored address — refusing the paid step",
+    };
   }
   const handoff = await readAttemptHandoff(db, deliveryKeyOf(ref.payload));
   const decoded = decodeWorkflowInput(json, {
@@ -8544,12 +8575,15 @@ export async function settleAttemptFailureResult(
   const { launch, unreadable } = await readLaunchFence(deps, ref.attemptId);
   let fence = settlementFenceOf(unreadable ? "unreadable" : launch);
   if (fence.launch === "persisted") {
-    // A result that owns an adoption snapshot is the scheduled adoption lane's,
-    // not the generic incomplete lane's. Legacy rows (no snapshot) keep the
+    // A result that owns a stored input is the scheduled adoption lane's, not
+    // the generic incomplete lane's. Legacy rows (no pointer) keep the
     // incomplete-settlement owner.
-    let read: { value: string | null } | null = null;
+    let read: { value: ReviewInputRead } | null = null;
     try {
-      read = await boundedBestEffort(readWorkflowInput(deps.env.DB, ref.attemptId), 500);
+      read = await boundedBestEffort(
+        readWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, deps.env.DB, ref.attemptId),
+        500,
+      );
     } catch {
       // A rejected lookup is UNAVAILABLE: it must not escape the owed path and
       // must never be reported as the generic lane's.
@@ -8558,7 +8592,10 @@ export async function settleAttemptFailureResult(
     if (read === null) {
       // UNAVAILABLE is not "absent": nobody observed which lane owns it.
       fence = { ...fence, owner: "unobserved" };
-    } else if (read.value !== null) {
+    } else if (read.value.kind !== "absent") {
+      // A pointer whose bytes cannot be read is still the adoption lane's row:
+      // ownership is the durable pointer, and that lane is the one that must
+      // conclude the artifact.
       fence = { ...fence, owner: "adoption-lane" };
     }
   }
@@ -9248,6 +9285,19 @@ export async function cleanupAttempt(
 ): Promise<CleanupOutcome> {
   const { payload, attemptId, inflight } = ref;
   const sandboxId = attemptSandboxId(attemptId);
+  // The stored input (the attempt's full private bytes) is released HERE, before
+  // any teardown work and guarded only by the row's own finality: a teardown
+  // that faults or is retried must never keep private input alive. A row whose
+  // settlement is still open keeps its input for the lane that may collect it.
+  try {
+    await releaseReviewInput(deps.env.REVIEW_INPUT_BUCKET, deps.env.DB, attemptId);
+  } catch (err) {
+    // The retention-guarded orphan sweep is the backstop; teardown still runs.
+    deps.log.warn(
+      { ...payloadIdentityFields(payload), attempt_id: attemptId },
+      `review input release failed (the orphan sweep reclaims it after the retention window): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   // A snapshot-less settled row has no recorded level; its log fields then
   // carry the payload identity alone.
   const fields = ref.level === undefined ? undefined : attemptFields(payload, ref.level, attemptId, input.headSha ?? null);

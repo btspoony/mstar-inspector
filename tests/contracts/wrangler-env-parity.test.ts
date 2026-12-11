@@ -51,6 +51,7 @@ function bindingNames(block: Json): Record<string, string[]> {
   return {
     "kv_namespaces[].binding": asArray(block.kv_namespaces).map((entry) => String(entry.binding)),
     "d1_databases[].binding": asArray(block.d1_databases).map((entry) => String(entry.binding)),
+    "r2_buckets[].binding": asArray(block.r2_buckets).map((entry) => String(entry.binding)),
     "queues.producers[].binding": asArray(asObject(block.queues).producers).map((entry) =>
       String(entry.binding),
     ),
@@ -70,6 +71,9 @@ function resourceIdentities(block: Json): Record<string, string[]> {
     ),
     "d1_databases[].database_id": asArray(block.d1_databases).map((entry) =>
       String(entry.database_id),
+    ),
+    "r2_buckets[].bucket_name": asArray(block.r2_buckets).map((entry) =>
+      String(entry.bucket_name),
     ),
     "queues.producers[].queue": asArray(asObject(block.queues).producers).map((entry) =>
       String(entry.queue),
@@ -172,6 +176,28 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
         `wrangler.jsonc: env.production shares ${kind} with the staging block (a copy-paste ` +
           `left a staging resource behind)`,
       ).toEqual([]);
+    }
+  });
+
+  test("the review input bucket is bound privately in both blocks", () => {
+    // R2 exposes an object publicly only through an extra surface (a custom
+    // domain, an r2.dev endpoint, or a preview URL). The binding is the ONLY
+    // key an entry may carry: a public one would put the private prepared input
+    // behind a URL.
+    for (const [label, block] of [
+      ["top level (staging)", staging],
+      ["env.production", production],
+    ] as const) {
+      const entries = asArray(block.r2_buckets);
+      expect(entries.map((entry) => String(entry.binding)), `wrangler.jsonc: ${label} r2 binding`).toEqual([
+        "REVIEW_INPUT_BUCKET",
+      ]);
+      for (const entry of entries) {
+        expect(
+          Object.keys(entry).filter((key) => key !== "binding" && key !== "bucket_name"),
+          `wrangler.jsonc: ${label} r2 entry declares a public surface; the review-input bucket stays private`,
+        ).toEqual([]);
+      }
     }
   });
 

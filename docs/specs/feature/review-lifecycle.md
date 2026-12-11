@@ -1006,14 +1006,16 @@ An unreadable launch fence (store fault or a decode refusal, after one bounded r
 
 ### Scheduled adoption of a persisted result
 
-Before the paid step, the prepare step stores the immutable FULL adoption input
-(`workflow_input_json`) and arms `adoption_next_attempt_ms`; the step result itself carries only a
-reference (attempt, head, bytes, digest), so the Workflow step-result limit never bounds the review
-input. The snapshot is measured ONCE against the workspace's effective adoption-input bound (absent or
+Before the paid step, the prepare step stores the immutable FULL adoption input in the private
+review-input R2 bucket and records its content-addressed key (`workflow_input_key`) beside
+`adoption_next_attempt_ms`; the step result itself carries only a reference (attempt, head, bytes,
+digest), so the Workflow step-result limit never bounds the review input. An inline legacy
+`workflow_input_json` value is still readable and is promoted to an object by the reconciler's backfill. The snapshot is measured ONCE against the workspace's effective adoption-input bound (absent or
 unreadable answers the artifact-transport ceiling; see
 [review budget](../architecture/review-budget.md)), clamped to that ceiling. The `review` step resolves
-the reference from D1 before any paid launch — an absent, corrupt or mismatched artifact throws with no
-paid work — and scheduled collect reads the same full artifact, never a projection. An input above the bound is
+the reference from D1 and the object's own address before any paid launch — an absent, corrupt or
+mismatched artifact throws with no paid work — and scheduled collect reads the same full artifact,
+never a projection. An input above the bound is
 a DETERMINISTIC refusal: one classified `workflow_review_classified` fact names the measured bytes, the
 limit and the heaviest retained field names, and the prepare step returns its terminal
 `review.input.oversized` record instead of throwing, so the platform never retries the attempt and

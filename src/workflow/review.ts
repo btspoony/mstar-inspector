@@ -76,12 +76,12 @@ import {
   deliveryKeyOf,
   releaseAdoptionFence,
   reserveAttemptHandoff,
-  readWorkflowInput,
   markSuccessorDelivered,
   readAttemptHandoff,
   recordSuccessorIntent,
   successorIntentOf,
 } from "../store/review-route-store";
+import { readWorkflowInput } from "../store/review-input-store";
 import type { Env } from "../worker/env";
 import type { PipelineEnv } from "../pipeline/review-attempt-execution";
 
@@ -1104,10 +1104,18 @@ async function persistAdoptionInput(
   // step ran on exactly that artifact. This step only proves the durable bytes
   // still round-trip to this attempt and takes the adoption fence; it never
   // re-serializes, re-reads the bound or stores a second value.
-  const json = await readWorkflowInput(deps.env.DB, ref.attemptId);
-  if (json === null) {
-    throw new Error("the admitted adoption input is missing from the attempt — refusing the paid step");
+  const stored = await readWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, deps.env.DB, ref.attemptId);
+  if (stored.kind !== "ok") {
+    throw new Error(
+      stored.kind === "absent"
+        ? "the admitted adoption input is missing from the attempt — refusing the paid step"
+        : `the admitted adoption input could not be read (${stored.fault}) — refusing the paid step`,
+    );
   }
+  if (!stored.verified) {
+    throw new Error("the admitted adoption input does not match its stored address — refusing the paid step");
+  }
+  const json = stored.json;
   const handoff = await readAttemptHandoff(deps.env.DB, deliveryKeyOf(ref.payload));
   if (
     decodeWorkflowInput(json, {
