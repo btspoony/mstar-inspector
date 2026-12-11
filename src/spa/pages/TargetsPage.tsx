@@ -1483,17 +1483,17 @@ function cachedTargetDetail(base: string, targetId: string, all: boolean): Targe
 const ALL_TARGETS = "all";
 /**
  * The repository detail page, one component for BOTH variants:
- * - `/dashboard/<ref>/repos/<uuid>` — one target's policy (its own plus the
- *   inheritance toggle), read from `GET /api/targets/<uuid>`;
+ * - `/dashboard/<ref>/repos/<uuid>` — one target's per-setting policy
+ *   overrides and effective values, read from `GET /api/targets/<uuid>`;
  * - `/dashboard/<ref>/repos/all` — the fixed 所有仓库 row: the workspace
  *   defaults (which every inheriting target runs with) and the live count,
  *   read from `GET /api/targets/all`, with no inheritance switch or pause.
  *
- * The individual variant carries one tab the 所有仓库 row does not: 仓库管理
+ * The individual variant carries one tab the 所有仓库 row does not: 仓库配置
  * (`?tab=connection`) — the bound App identity and the destructive detach,
  * which need a target of their own. The other tabs are the same on both,
- * and the active one lives in the address bar (`?tab=insights|pull-requests|
- * connection`; the bare path is 评审配置), so a reload keeps the operator
+ * and the active one lives in the address bar (`?tab=insights|settings|
+ * connection`; the bare path is 拉取请求), so a reload keeps the operator
  * where they were.
  *
  * Data plane: the page owns the read and the background reload. A background
@@ -1648,13 +1648,25 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
           variant="line"
           className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"
         >
-          <TabsTrigger value="settings">{t(locale, "targets.settings.heading")}</TabsTrigger>
-          <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>
           <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
+          <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>
+          <TabsTrigger value="settings">{t(locale, "targets.settings.heading")}</TabsTrigger>
           {all ? null : (
             <TabsTrigger value="connection">{t(locale, "targets.connection.heading")}</TabsTrigger>
           )}
         </TabsList>
+        <TabsContent value="pull-requests" forceMount>
+          {isActivated("pull-requests") ? (
+            <AppPullRequestsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+          ) : null}
+        </TabsContent>
+        <TabsContent value="insights" forceMount>
+          {isActivated("insights") ? (
+            <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
+              <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+            </Suspense>
+          ) : null}
+        </TabsContent>
         <TabsContent value="settings" forceMount>
           {warmData.kind === "all" ? (
             <WorkspaceDefaultsTab
@@ -1665,7 +1677,13 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
               onNotice={setNotice}
             />
           ) : (
-            <TargetSettingsTab locale={locale} payload={warmData.payload} onReload={load} onNotice={setNotice} />
+            <TargetSettingsTab
+              locale={locale}
+              payload={warmData.payload}
+              canManage={canManage}
+              onReload={load}
+              onNotice={setNotice}
+            />
           )}
         </TabsContent>
         {warmData.kind === "target" ? (
@@ -1681,18 +1699,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
             ) : null}
           </TabsContent>
         ) : null}
-        <TabsContent value="insights" forceMount>
-          {isActivated("insights") ? (
-            <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
-              <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
-            </Suspense>
-          ) : null}
-        </TabsContent>
-        <TabsContent value="pull-requests" forceMount>
-          {isActivated("pull-requests") ? (
-            <AppPullRequestsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
-          ) : null}
-        </TabsContent>
       </Tabs>
     </div>
   );
