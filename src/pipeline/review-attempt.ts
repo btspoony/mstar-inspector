@@ -2998,7 +2998,6 @@ export async function runReviewAttempt(input: {
   const { headSha, reconFacts, runnerDeadlineMs: deadlineMs } = summary;
   const observedChangedLines = summary.observedChangedLines;
   const recheckInput = legacyInput?.recheckInput;
-  const prContext = legacyInput?.prContext;
   let entry: LaunchVerdict;
   try {
     entry = launchVerdict(await readReviewLaunch(deps.env.DB, attemptId));
