@@ -1037,7 +1037,6 @@ export function InstalledAppFace({
       {payload.can_manage && !payload.blocked ? (
         <AppInstallSection
           locale={locale}
-          appId={appId}
           app={payload.app}
           installation={payload.installation}
           blocked={payload.blocked}
@@ -1338,7 +1337,6 @@ export function AppDetailView({
             <div className="flex flex-col">
               <AppInstallSection
                 locale={locale}
-                appId={appId}
                 app={payload.app}
                 installation={payload.installation}
                 blocked={payload.blocked}
