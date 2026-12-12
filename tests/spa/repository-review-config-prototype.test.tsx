@@ -9,9 +9,7 @@ import type { SpaBoot } from "../../src/spa/boot";
 import { TargetDetailPage } from "../../src/spa/pages/TargetsPage";
 import { parseTargetDetailTab, targetDetailTabQuery } from "../../src/spa/pages/data";
 import {
-  ReviewAdmissionFields,
-  ReviewGateField,
-  ReviewTriggerField,
+  ReviewSettingsCards,
   type TargetPolicySettings,
 } from "../../src/spa/pages/TargetSettingsTab";
 import { reviewDepthOptions } from "../../src/spa/pages/SettingsPage";
@@ -582,137 +580,76 @@ describe("repository-review-config fixture contract", () => {
   });
 });
 
-describe("existing review field components against fixture scenarios", () => {
-  test("ReviewGateField accepts 0 and 100 and saves score plus verdicts together", async () => {
-    for (const score of [0, 100]) {
-      const saved: Array<Record<string, unknown>> = [];
-      const settings = wireSettingsFrom(FIXTURE.sharedDefaults, false);
-      const view = await mountComponent(ReviewGateField, {
-        settings,
+describe("review configuration card contracts against fixture scenarios", () => {
+  test("shared card list renders five rows without inheritance presentation, saves edits, and locks an unreadable gate", async () => {
+    const settings = wireSettingsFrom(FIXTURE.sharedDefaults, false);
+    const saved: Array<Record<string, unknown>> = [];
+    const reloads: Array<{ background?: boolean } | undefined> = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      saved.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return wireJson({ defaults: settings });
+    }) as unknown as typeof fetch;
+    const view = await mountComponent(ReviewSettingsCards, {
+      presentation: "shared",
+      settings,
+      path: "/dashboard/acme/api/targets/defaults",
+      readOnly: false,
+      onReload: async (options) => {
+        reloads.push(options);
+        return true;
+      },
+    });
+    const editorButton = (label: string): DomElement | undefined =>
+      [...(view.container.querySelector('[data-slot="repo-config-editor"]')?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent?.trim() === label,
+      ) as unknown as DomElement | undefined;
+    try {
+      const rows = [...view.container.querySelectorAll('[data-slot="repo-config-row"]')];
+      expect(rows.map((row) => row.getAttribute("data-setting"))).toEqual([...SETTING_KEYS]);
+      expect(rows.every((row) => row.getAttribute("data-state") === "shared")).toBe(true);
+      expect(rows.every((row) => !row.className.includes("tone-warn-solid"))).toBe(true);
+      expect(view.container.textContent).not.toContain(t("en", "targets.settings.inheritedBadge"));
+      expect(view.container.textContent).not.toContain(t("en", "targets.settings.overriddenBadge"));
+      expect(view.container.textContent).not.toContain(t("en", "targets.settings.restore"));
+
+      for (const key of SETTING_KEYS) {
+        const edit = rows
+          .find((row) => row.getAttribute("data-setting") === key)
+          ?.querySelector('button[aria-label^="Edit:"]');
+        await click(view.win, edit);
+        expect(view.container.querySelector('[data-slot="repo-config-editor"]')).not.toBeNull();
+        expect(view.container.textContent).not.toContain(t("en", "targets.settings.editHintInherited"));
+        expect(view.container.textContent).not.toContain(t("en", "targets.settings.editHintOverridden"));
+        await click(view.win, editorButton(t("en", "common.cancel")));
+      }
+
+      const draftsRow = rows.find((row) => row.getAttribute("data-setting") === "drafts");
+      await click(view.win, draftsRow?.querySelector('button[aria-label^="Edit:"]'));
+      const draftSwitch = view.container.querySelector(
+        '[data-slot="repo-config-editor"] input[type="checkbox"]',
+      );
+      expect((draftSwitch as unknown as HTMLInputElement).checked).toBe(true);
+      await click(view.win, draftSwitch);
+      await click(view.win, editorButton(t("en", "common.save")));
+      expect(saved).toEqual([{ review_drafts: false }]);
+      expect(reloads).toEqual([{ background: true }]);
+
+      await view.rerender({
+        presentation: "shared",
+        settings: { ...settings, check_pass_verdicts_readable: false, check_pass_verdicts: [] },
+        path: "/dashboard/acme/api/targets/defaults",
         readOnly: false,
-        onSave: async (fields) => {
-          saved.push(fields);
-        },
+        onReload: async () => true,
       });
-      try {
-        const input = view.container.querySelector('input[type="number"]');
-        await setInputValue(view.win, input, String(score));
-        const save = [...view.container.querySelectorAll("button")].find(
-          (button) => button.textContent === t("en", "settings.reviewGateSave"),
-        );
-        expect(save?.hasAttribute("disabled")).toBe(false);
-        await click(view.win, save);
-        expect(saved).toEqual([
-          { check_min_score: score, check_pass_verdicts: ["ship it", "needs fixes"] },
-        ]);
-      } finally {
-        await view.unmount();
-      }
-    }
-  });
-
-  test("ReviewGateField blocks empty or non-numeric score before saving", async () => {
-    const saved: Array<Record<string, unknown>> = [];
-    const view = await mountComponent(ReviewGateField, {
-      settings: wireSettingsFrom(FIXTURE.sharedDefaults, false),
-      readOnly: false,
-      onSave: async (fields) => {
-        saved.push(fields);
-      },
-    });
-    try {
-      const input = view.container.querySelector('input[type="number"]');
-      const save = [...view.container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "settings.reviewGateSave"),
-      );
-      for (const raw of ["", "abc"]) {
-        await setInputValue(view.win, input, raw);
-        expect(save?.hasAttribute("disabled")).toBe(true);
-        await click(view.win, save);
-      }
-      expect(saved).toEqual([]);
-    } finally {
-      await view.unmount();
-    }
-  });
-
-  test("ReviewGateField warns on empty verdicts and still saves fail-closed []", async () => {
-    const saved: Array<Record<string, unknown>> = [];
-    const scenario = scenarioById("partial");
-    const view = await mountComponent(ReviewGateField, {
-      settings: wireSettingsFrom(effectiveValues(scenario), false),
-      readOnly: false,
-      onSave: async (fields) => {
-        saved.push(fields);
-      },
-    });
-    try {
-      expect(view.container.textContent).not.toContain(t("en", "settings.reviewGateFailClosed"));
-      const boxes = [...view.container.querySelectorAll('input[type="checkbox"]')];
-      expect(boxes).toHaveLength(4);
-      for (const box of boxes) {
-        if ((box as unknown as HTMLInputElement).checked) await click(view.win, box);
-      }
-      expect(view.container.textContent).toContain(t("en", "settings.reviewGateFailClosed"));
-      const save = [...view.container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "settings.reviewGateSave"),
-      );
-      await click(view.win, save);
-      expect(saved).toEqual([{ check_min_score: 80, check_pass_verdicts: [] }]);
-    } finally {
-      await view.unmount();
-    }
-  });
-
-  test("ReviewGateField renders the unreadable gate recovery notice without a score editor", async () => {
-    const saved: Array<Record<string, unknown>> = [];
-    const scenario = scenarioById("unreadable");
-    const view = await mountComponent(ReviewGateField, {
-      settings: wireSettingsFrom(effectiveValues(scenario), true),
-      readOnly: false,
-      onSave: async (fields) => {
-        saved.push(fields);
-      },
-    });
-    try {
-      expect(view.container.querySelector('[role="status"]')?.textContent).toBe(
-        t("en", "settings.reviewGateUnreadable"),
-      );
+      const gateRow = view.container.querySelector('[data-slot="repo-config-row"][data-setting="gate"]');
+      expect(gateRow?.getAttribute("data-state")).toBe("unreadable");
+      expect((gateRow?.querySelector('button[aria-label^="Edit:"]') as unknown as HTMLButtonElement).disabled).toBe(true);
+      expect(gateRow?.querySelector('button[aria-label^="Restore"]')).toBeNull();
       expect(view.container.querySelector('input[type="number"]')).toBeNull();
-      expect(saved).toEqual([]);
     } finally {
+      globalThis.fetch = realFetch;
       await view.unmount();
-    }
-  });
-
-  test("ReviewTriggerField and ReviewAdmissionFields emit single-field patches", async () => {
-    const scenario = scenarioById("all-overridden");
-    const settings = wireSettingsFrom(effectiveValues(scenario), false);
-    const saved: Array<Record<string, unknown>> = [];
-    const onSave = async (fields: Record<string, unknown>) => {
-      saved.push(fields);
-    };
-    const trigger = await mountComponent(ReviewTriggerField, { settings, readOnly: false, onSave });
-    try {
-      const openButton = [...trigger.container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "settings.triggerModeOpen"),
-      );
-      await click(trigger.win, openButton);
-      expect(saved).toEqual([{ trigger_mode: "open" }]);
-    } finally {
-      await trigger.unmount();
-    }
-
-    const admission = await mountComponent(ReviewAdmissionFields, { settings, readOnly: false, onSave });
-    try {
-      const boxes = [...admission.container.querySelectorAll('input[type="checkbox"]')];
-      expect(boxes).toHaveLength(2);
-      // The second switch is paused (checked when review_enabled is false).
-      expect((boxes[1] as unknown as HTMLInputElement).checked).toBe(true);
-      await click(admission.win, boxes[1]);
-      expect(saved).toEqual([{ trigger_mode: "open" }, { review_enabled: true }]);
-    } finally {
-      await admission.unmount();
     }
   });
 

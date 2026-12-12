@@ -1,15 +1,8 @@
-import { useState } from "react";
-import { t, type Locale } from "../../i18n";
-import { postJson } from "../api";
+import type { Locale } from "../../i18n";
 import { apiBase } from "../workspace-base";
 import { isReviewLevel, isReviewTriggerMode, type ReviewLevel } from "./data";
-import { settingsOpOutcome } from "./settings-helpers";
 import type { OpNotice } from "./PageNotice";
-import {
-  ReviewAdmissionFields,
-  ReviewPolicySections,
-  type TargetPolicySettings,
-} from "./TargetSettingsTab";
+import { ReviewSettingsCards, type TargetPolicySettings } from "./TargetSettingsTab";
 
 /** `GET /api/targets/all` — the workspace defaults the fixed list row opens. */
 export type WorkspaceDefaultsPayload = {
@@ -63,41 +56,16 @@ export function WorkspaceDefaultsTab({
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   onNotice: (notice: OpNotice) => void;
 }) {
-  const { defaults } = payload;
-  const [busy, setBusy] = useState(false);
-
-  async function save(fields: Record<string, unknown>): Promise<void> {
-    setBusy(true);
-    try {
-      const { status, body } = await postJson(`${apiBase()}/api/targets/defaults`, fields);
-      const outcome = settingsOpOutcome(locale, status, body);
-      if (outcome.kind === "error") {
-        onNotice(outcome);
-        return;
-      }
-      await onReload({ background: true });
-    } catch {
-      onNotice({ kind: "error", message: t(locale, "common.saveFailed") });
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <div className="flex flex-col">
-      <ReviewPolicySections
+      <ReviewSettingsCards
         locale={locale}
-        settings={defaults}
-        readOnly={busy || !canManage}
-        afterTrigger={
-          <ReviewAdmissionFields
-            locale={locale}
-            settings={defaults}
-            readOnly={busy || !canManage}
-            onSave={save}
-          />
-        }
-        onSave={save}
+        presentation="shared"
+        settings={payload.defaults}
+        path={`${apiBase()}/api/targets/defaults`}
+        readOnly={!canManage}
+        onReload={onReload}
+        onNotice={onNotice}
       />
     </div>
   );

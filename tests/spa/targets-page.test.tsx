@@ -2982,7 +2982,7 @@ const workspaceDefaults = (overrides: Record<string, unknown> = {}) => ({
 });
 
 describe("all-repositories detail (mounted)", () => {
-  test("renders the defaults form, the workspace tabs and the live count", async () => {
+  test("renders the shared five-card settings without inheritance presentation, plus the workspace tabs and live count", async () => {
     const view = await mountDetail(
       (wire) => (wire.url.endsWith("/api/targets/all") ? wireJson(workspaceDefaults()) : wireJson({}, 500)),
       { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
@@ -2996,14 +2996,36 @@ describe("all-repositories detail (mounted)", () => {
         t("en", "targets.settings.heading"),
       ]);
       expect(view.tabs()).not.toContain(t("en", "targets.connection.heading"));
+      const rows = [...view.win.document.querySelectorAll('[data-slot="repo-config-row"]')];
+      expect(rows.map((row) => row.getAttribute("data-setting"))).toEqual([
+        "trigger",
+        "depth",
+        "gate",
+        "drafts",
+        "paused",
+      ]);
       expect(view.text()).toContain(t("en", "settings.triggerModeOpen"));
       expect(view.text()).toContain(t("en", "settings.pauseReviews"));
-      expect(view.text()).not.toContain("Follow workspace defaults");
       expect(view.text()).toContain(t("en", "settings.reviewDrafts"));
       expect(view.text()).toContain("Standard — balanced depth (recommended)");
-      const score = view.win.document.querySelector('input[type="number"]');
-      expect((score as unknown as { value: string } | null)?.value).toBe("60");
-      expect((score as unknown as { disabled: boolean } | null)?.disabled).toBe(false);
+      expect(view.text()).toContain(t("en", "targets.settings.gateScoreValue", { score: 60 }));
+      expect(view.text()).not.toContain("Follow workspace defaults");
+      expect(view.text()).not.toContain(t("en", "targets.settings.inheritedBadge"));
+      expect(view.text()).not.toContain(t("en", "targets.settings.overriddenBadge"));
+      expect(view.text()).not.toContain(t("en", "targets.settings.restore"));
+      expect(view.win.document.querySelector('[data-state="inherited"]')).toBeNull();
+      expect(view.win.document.querySelector('[data-state="overridden"]')).toBeNull();
+      expect(rows.every((row) => !row.className.includes("tone-warn-solid"))).toBe(true);
+
+      expect(view.win.document.querySelector('input[type="number"]')).toBeNull();
+      await press(view.win, rows[2]?.querySelector('button[aria-label^="Edit:"]') as unknown as Element);
+      const score = view.win.document.querySelector(
+        '[data-slot="repo-config-editor"] input[type="number"]',
+      ) as unknown as HTMLInputElement | null;
+      expect(score?.value).toBe("60");
+      expect(score?.disabled).toBe(false);
+      expect(view.text()).not.toContain(t("en", "targets.settings.editHintInherited"));
+      expect(view.text()).not.toContain(t("en", "targets.settings.editHintOverridden"));
     } finally {
       await view.unmount();
     }
@@ -3036,7 +3058,11 @@ describe("all-repositories detail (mounted)", () => {
       await press(view.win, link);
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
       expect(view.activeTab()).toBe(t("en", "targets.settings.heading"));
-      expect(view.win.document.querySelector('input[type="number"]')?.getAttribute("disabled")).not.toBeNull();
+      const editButtons = [
+        ...view.win.document.querySelectorAll('[data-slot="repo-config-row"] button[aria-label^="Edit:"]'),
+      ] as unknown as HTMLButtonElement[];
+      expect(editButtons).toHaveLength(5);
+      expect(editButtons.every((button) => button.disabled)).toBe(true);
     } finally {
       if (prevPopState === undefined) delete scope.PopStateEvent;
       else scope.PopStateEvent = prevPopState;
@@ -3063,8 +3089,16 @@ describe("all-repositories detail (mounted)", () => {
     );
     await settle();
     try {
-      const score = win.document.querySelector('input[type="number"]');
-      expect((score as unknown as { disabled: boolean } | null)?.disabled).toBe(true);
+      const editButtons = [
+        ...win.document.querySelectorAll('[data-slot="repo-config-row"] button[aria-label^="Edit:"]'),
+      ] as unknown as HTMLButtonElement[];
+      expect(editButtons).toHaveLength(5);
+      expect(editButtons.every((button) => button.disabled)).toBe(true);
+      for (const button of editButtons) await press(win, button as unknown as Element);
+      expect(win.document.querySelector('[data-slot="repo-config-editor"]')).toBeNull();
+      expect(win.document.querySelector('[data-state="inherited"]')).toBeNull();
+      expect(win.document.querySelector('[data-state="overridden"]')).toBeNull();
+      expect(container.textContent).not.toContain(t("en", "targets.settings.restore"));
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
@@ -3072,29 +3106,120 @@ describe("all-repositories detail (mounted)", () => {
     }
   });
 
-  test("a policy pick posts exactly that one field to the defaults route", async () => {
+  test("a card edit posts the picked field to the defaults route, reloads, and closes the editor", async () => {
+    let mode = "open";
+    const view = await mountDetail(
+      (wire) => {
+        if (wire.method === "POST") {
+          expect(wire.url).toBe("/dashboard/acme/api/targets/defaults");
+          expect(JSON.parse(wire.body ?? "null")).toEqual({ trigger_mode: "manual" });
+          mode = "manual";
+          return wireJson({ defaults: workspaceDefaults().defaults });
+        }
+        return wire.url.endsWith("/api/targets/all")
+          ? wireJson(workspaceDefaults({ trigger_mode: mode }))
+          : wireJson({}, 500);
+      },
+      { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
+    );
+    try {
+      const row = () =>
+        view.win.document.querySelector('[data-slot="repo-config-row"][data-setting="trigger"]');
+      const edit = () => row()?.querySelector('button[aria-label^="Edit:"]') as unknown as Element | undefined;
+      const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"]');
+      await press(view.win, edit());
+      const manual = [...(editor()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === t("en", "settings.triggerModeManual"),
+      );
+      await press(view.win, manual as unknown as Element);
+      const save = [...(editor()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === t("en", "common.save"),
+      );
+      await press(view.win, save as unknown as Element);
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      expect(view.sent.filter((wire) => wire.method === "POST")).toHaveLength(1);
+      expect(view.sent.filter((wire) => wire.url.endsWith("/api/targets/all"))).toHaveLength(2);
+      expect(editor()).toBeNull();
+      expect(row()?.textContent).toContain(t("en", "settings.triggerModeManual"));
+      expect(row()?.getAttribute("data-state")).toBe("shared");
+      expect(view.win.document.activeElement as unknown).toBe(edit());
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("shared gate edit validates inline, keeps a refused draft open, and cancel restores focus without a second write", async () => {
     const view = await mountDetail(
       (wire) =>
         wire.method === "POST"
-          ? wireJson({ defaults: workspaceDefaults().defaults })
+          ? wireJson({ error: "review_gate_unreadable" }, 400)
           : wire.url.endsWith("/api/targets/all")
             ? wireJson(workspaceDefaults())
             : wireJson({}, 500),
       { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
     );
-    try {
-      const manual = [...view.win.document.querySelectorAll("button")].find(
-        (node) => node.textContent === t("en", "settings.triggerModeManual"),
-      );
+    const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"]');
+    const editorButton = (label: string) =>
+      [...(editor()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === label,
+      ) as unknown as Element | undefined;
+    const fillScore = async (value: string) => {
+      const input = editor()?.querySelector('input[type="number"]') as unknown as HTMLInputElement;
+      const setValue = Object.getOwnPropertyDescriptor(view.win.HTMLInputElement.prototype, "value")?.set;
       await act(async () => {
-        manual?.dispatchEvent(
-          new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
-        );
+        setValue?.call(input, value);
+        input.dispatchEvent(new view.win.Event("input", { bubbles: true }) as unknown as Event);
       });
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
-      const post = view.sent.find((wire) => wire.method === "POST");
-      expect(post?.url).toBe("/dashboard/acme/api/targets/defaults");
-      expect(JSON.parse(post?.body ?? "null")).toEqual({ trigger_mode: "manual" });
+    };
+    try {
+      const edit = view.win.document.querySelector(
+        '[data-slot="repo-config-row"][data-setting="gate"] button[aria-label^="Edit:"]',
+      ) as unknown as Element;
+      await press(view.win, edit);
+      expect(editor()?.textContent).not.toContain(t("en", "targets.settings.editHintInherited"));
+
+      await fillScore("120");
+      await press(view.win, editorButton(t("en", "common.save")));
+      expect(view.sent.filter((wire) => wire.method === "POST")).toHaveLength(0);
+      expect(editor()?.querySelector('[role="alert"]')?.textContent).toBe(t("en", "targets.settings.scoreError"));
+
+      await fillScore("75");
+      await press(view.win, editorButton(t("en", "common.save")));
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(view.sent.filter((wire) => wire.method === "POST")).toHaveLength(1);
+      expect(JSON.parse(view.sent.find((wire) => wire.method === "POST")?.body ?? "null")).toEqual({
+        check_min_score: 75,
+        check_pass_verdicts: ["ship it", "blocked"],
+      });
+      expect(editor()).not.toBeNull();
+      expect((editor()?.querySelector('input[type="number"]') as unknown as HTMLInputElement).value).toBe("75");
+      expect(editor()?.querySelector('[role="alert"]')?.textContent).toBe(t("en", "common.saveFailed"));
+
+      await press(view.win, editorButton(t("en", "common.cancel")));
+      expect(editor()).toBeNull();
+      expect(view.win.document.activeElement as unknown).toBe(edit);
+      expect(view.sent.filter((wire) => wire.method === "POST")).toHaveLength(1);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("an unreadable shared gate locks its row edit without rendering a score editor or restore action", async () => {
+    const view = await mountDetail(
+      (wire) =>
+        wire.url.endsWith("/api/targets/all")
+          ? wireJson(workspaceDefaults({ check_pass_verdicts_readable: false, check_pass_verdicts: [] }))
+          : wireJson({}, 500),
+      { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
+    );
+    try {
+      const gate = view.win.document.querySelector('[data-slot="repo-config-row"][data-setting="gate"]');
+      expect(gate?.getAttribute("data-state")).toBe("unreadable");
+      const edit = gate?.querySelector('button[aria-label^="Edit:"]') as unknown as HTMLButtonElement;
+      expect(edit.disabled).toBe(true);
+      expect(view.win.document.querySelector('input[type="number"]')).toBeNull();
+      expect(gate?.querySelector('button[aria-label^="Restore"]')).toBeNull();
     } finally {
       await view.unmount();
     }
