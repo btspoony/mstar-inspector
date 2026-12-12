@@ -88,7 +88,6 @@ export function WorkspaceDefaultsTab({
       <ReviewPolicySections
         locale={locale}
         settings={defaults}
-        levelDefault={null}
         readOnly={busy || !canManage}
         afterTrigger={
           <ReviewAdmissionFields

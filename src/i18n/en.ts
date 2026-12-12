@@ -1181,8 +1181,6 @@ export const en = {
     reviewDepthStandardHint: "balanced depth (recommended)",
     reviewDepthDeep: "Deep",
     reviewDepthDeepHint: "most thorough, slower",
-    reviewDepthInherit: "Follow operator default (currently {level})",
-    reviewDepthInheritUnknown: "Follow operator default (current level unknown)",
     confirmPauseTitle: "Pause reviews for {slug}?",
     confirmPauseBody: "Webhooks stay connected — deliveries are answered and ignored until you resume.",
     confirmResumeTitle: "Resume reviews for {slug}?",

@@ -580,8 +580,8 @@ export async function createWorkspace(
     results = await db.batch([
       db
         .prepare(
-          `INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at)
-           SELECT ?1, ?1, ?2, ?3, ?4, NULL${slotGuard}`,
+          `INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at, default_review_level)
+           SELECT ?1, ?1, ?2, ?3, ?4, NULL, 'default'${slotGuard}`,
         )
         .bind(...slotBinds),
       db

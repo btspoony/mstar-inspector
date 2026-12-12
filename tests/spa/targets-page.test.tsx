@@ -2824,7 +2824,7 @@ describe("repository review configuration rows (mounted)", () => {
     }
   });
 
-  test("an overridden NULL depth never labels the workspace Deep as the operator default, and keeps the NULL save distinct from restore", async () => {
+  test("an overridden NULL depth displays Standard with only three choices, and restore still follows the workspace", async () => {
     const base = {
       ...targetPayload(1, { overrideFlags: { review_level: true } }),
       defaults: { ...targetPayload(1).defaults, review_level: "deep" as const },
@@ -2857,26 +2857,28 @@ describe("repository review configuration rows (mounted)", () => {
     try {
       const row = () => rowBy(view.win, "depth");
       expect(row()?.getAttribute("data-state")).toBe("overridden");
-      expect(row()?.textContent).toContain(t("en", "settings.reviewDepthInheritUnknown"));
-      expect(row()?.textContent).not.toContain("currently Deep");
+      expect(row()?.textContent).toContain("Standard — balanced depth (recommended)");
+      expect(row()?.textContent).not.toContain("Follow operator default");
 
       await press(view.win, editButton(view.win, "depth"));
       const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"][data-setting="depth"]');
       const trigger = editor()?.querySelector('[role="combobox"]') as unknown as Element | null;
-      expect(trigger?.textContent).toContain(t("en", "settings.reviewDepthInheritUnknown"));
+      expect(trigger?.textContent).toContain("Standard — balanced depth (recommended)");
       await press(view.win, trigger);
       const options = [...view.win.document.querySelectorAll('[role="option"]')];
-      expect(options.map((node) => node.textContent)).toContain(t("en", "settings.reviewDepthInheritUnknown"));
-      expect(options.map((node) => node.textContent)).toContain("Deep — most thorough, slower");
+      expect(options.map((node) => node.textContent)).toEqual([
+        "Quick — fast, single-pass review",
+        "Standard — balanced depth (recommended)",
+        "Deep — most thorough, slower",
+      ]);
       await press(
         view.win,
-        options.find((node) => node.textContent === t("en", "settings.reviewDepthInheritUnknown")) as unknown as Element | undefined,
+        options.find((node) => node.textContent?.startsWith("Quick")) as unknown as Element | undefined,
       );
 
       await press(view.win, editorButton(view.win, t("en", "common.save")));
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-      expect(JSON.parse(posts(view)[0]?.body ?? "null")).toEqual({ review_level: null });
-      expect(row()?.textContent).toContain(t("en", "settings.reviewDepthInheritUnknown"));
+      expect(JSON.parse(posts(view)[0]?.body ?? "null")).toEqual({ review_level: "quick" });
 
       await press(view.win, restoreButton(view.win, "depth"));
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
@@ -2998,6 +3000,7 @@ describe("all-repositories detail (mounted)", () => {
       expect(view.text()).toContain(t("en", "settings.pauseReviews"));
       expect(view.text()).not.toContain("Follow workspace defaults");
       expect(view.text()).toContain(t("en", "settings.reviewDrafts"));
+      expect(view.text()).toContain("Standard — balanced depth (recommended)");
       const score = view.win.document.querySelector('input[type="number"]');
       expect((score as unknown as { value: string } | null)?.value).toBe("60");
       expect((score as unknown as { disabled: boolean } | null)?.disabled).toBe(false);

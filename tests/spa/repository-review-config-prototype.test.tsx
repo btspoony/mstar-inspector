@@ -112,7 +112,7 @@ function expectedRowValueText(key: SettingKey, scenario: FixtureScenario, locale
   }
   if (key === "depth") {
     const level = value === "standard" ? "default" : value;
-    const option = reviewDepthOptions(locale, "default").find((entry) => entry.value === level);
+    const option = reviewDepthOptions(locale).find((entry) => entry.value === level);
     if (!option) throw new Error(`unknown fixture depth: ${String(value)}`);
     return option.label;
   }
@@ -540,7 +540,7 @@ describe("repository-review-config fixture contract", () => {
           if (key === "depth") {
             // Prototype renders the depth hint in its own span, without the SPA's " — " joiner.
             const level = scenario.expected.values.depth === "standard" ? "default" : scenario.expected.values.depth;
-            const option = reviewDepthOptions("zh_CN", "default").find((entry) => entry.value === level);
+            const option = reviewDepthOptions("zh_CN").find((entry) => entry.value === level);
             const [depthLabel, depthHint] = option?.label.split(" — ") ?? [];
             expect(valueCell.querySelector(".value-text")?.textContent).toBe(depthLabel);
             expect(valueCell.querySelector(".value-hint")?.textContent).toBe(depthHint);

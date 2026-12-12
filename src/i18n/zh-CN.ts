@@ -1104,8 +1104,6 @@ export const zhCN: WorkspaceDictionary = {
     reviewDepthStandardHint: "均衡深度（推荐）",
     reviewDepthDeep: "深入",
     reviewDepthDeepHint: "最彻底，耗时更长",
-    reviewDepthInherit: "跟随平台默认（当前：{level}）",
-    reviewDepthInheritUnknown: "跟随平台默认（当前级别未知）",
     confirmPauseTitle: "暂停 {slug} 的审查？",
     confirmPauseBody: "Webhook 保持连接 — 投递会被应答并忽略，直到你恢复。",
     confirmResumeTitle: "恢复 {slug} 的审查？",

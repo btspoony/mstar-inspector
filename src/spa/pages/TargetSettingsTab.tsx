@@ -24,11 +24,7 @@ import {
   type ReviewLevel,
   type ReviewTriggerMode,
 } from "./data";
-import {
-  REVIEW_DEPTH_INHERIT,
-  reviewDepthOptions,
-  type ReviewDepthChoice,
-} from "./SettingsPage";
+import { reviewDepthOptions } from "./SettingsPage";
 import { settingsOpOutcome } from "./settings-helpers";
 import type { OpNotice } from "./PageNotice";
 /**
@@ -187,7 +183,6 @@ const SWITCH_CLASS = "size-4 accent-(--tone-accent-solid)";
 type ReviewPolicyProps = {
   locale: Locale;
   settings: TargetPolicySettings;
-  levelDefault: ReviewLevel | null;
   readOnly: boolean;
   onSave: (fields: Record<string, unknown>) => Promise<void>;
 };
@@ -258,12 +253,11 @@ export function ReviewAdmissionFields({
 export function ReviewDepthField({
   locale,
   settings,
-  levelDefault,
   readOnly,
   onSave,
-}: Pick<ReviewPolicyProps, "locale" | "settings" | "levelDefault" | "readOnly" | "onSave">) {
-  const level: ReviewDepthChoice = settings.review_level ?? REVIEW_DEPTH_INHERIT;
-  const levelOptions = reviewDepthOptions(locale, levelDefault);
+}: Pick<ReviewPolicyProps, "locale" | "settings" | "readOnly" | "onSave">) {
+  const level = settings.review_level ?? "default";
+  const levelOptions = reviewDepthOptions(locale);
   const levelLabel = t(locale, "settings.reviewDepth");
   return (
     <div className="w-fit max-w-xs">
@@ -271,7 +265,7 @@ export function ReviewDepthField({
         value={level}
         disabled={readOnly}
         onValueChange={(value) => {
-          void onSave({ review_level: value === REVIEW_DEPTH_INHERIT ? null : value });
+          void onSave({ review_level: value });
         }}
       >
         <SelectTrigger aria-label={levelLabel}>
@@ -382,7 +376,6 @@ export function ReviewGateField({
 export function ReviewPolicySections({
   locale,
   settings,
-  levelDefault,
   readOnly,
   afterTrigger,
   onSave,
@@ -402,7 +395,6 @@ export function ReviewPolicySections({
         <ReviewDepthField
           locale={locale}
           settings={settings}
-          levelDefault={levelDefault}
           readOnly={readOnly}
           onSave={onSave}
         />
@@ -555,7 +547,7 @@ function RepositorySettingEditor({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [trigger, setTrigger] = useState(settings.trigger_mode);
-  const [depth, setDepth] = useState<ReviewDepthChoice>(settings.review_level ?? REVIEW_DEPTH_INHERIT);
+  const [depth, setDepth] = useState<ReviewLevel>(settings.review_level ?? "default");
   const [score, setScore] = useState(String(settings.check_min_score));
   const [verdicts, setVerdicts] = useState<string[]>([...settings.check_pass_verdicts]);
   const [switchOn, setSwitchOn] = useState(
@@ -575,7 +567,7 @@ function RepositorySettingEditor({
     if (settingKey === "trigger") {
       await onSave({ trigger_mode: trigger });
     } else if (settingKey === "depth") {
-      await onSave({ review_level: depth === REVIEW_DEPTH_INHERIT ? null : depth });
+      await onSave({ review_level: depth });
     } else if (settingKey === "gate") {
       const raw = score.trim();
       const parsed = Number(raw);
@@ -596,8 +588,7 @@ function RepositorySettingEditor({
     }
   }
 
-  // The target payload carries workspace defaults, not the operator default.
-  const levelOptions = reviewDepthOptions(locale, null);
+  const levelOptions = reviewDepthOptions(locale);
   return (
     <div
       ref={containerRef}
@@ -632,7 +623,7 @@ function RepositorySettingEditor({
           <Select
             value={depth}
             disabled={busy}
-            onValueChange={(value) => setDepth(value as ReviewDepthChoice)}
+            onValueChange={(value) => setDepth(value as ReviewLevel)}
           >
             <SelectTrigger aria-label={t(locale, "settings.reviewDepth")} className="max-w-full">
               <SelectValue>
@@ -815,8 +806,8 @@ export function TargetSettingsTab({
       );
     }
     if (key === "depth") {
-      const level: ReviewDepthChoice = effective.review_level ?? REVIEW_DEPTH_INHERIT;
-      const option = reviewDepthOptions(locale, null).find((entry) => entry.value === level);
+      const level = effective.review_level ?? "default";
+      const option = reviewDepthOptions(locale).find((entry) => entry.value === level);
       return <div className="text-sm font-medium text-(--text-primary)">{option?.label}</div>;
     }
     if (key === "gate") {
