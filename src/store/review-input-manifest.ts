@@ -97,16 +97,6 @@ export function parseReviewInputManifestKey(key: string): { key: string; attempt
   return { key, attemptId };
 }
 
-/** Convert a hex digest back to bytes for storage-level verification. */
-export function digestBytes(digest: string): Uint8Array {
-  if (!DIGEST_RE.test(digest)) throw new Error("a review input digest is not canonical");
-  const bytes = new Uint8Array(32);
-  for (let index = 0; index < 32; index += 1) {
-    bytes[index] = Number.parseInt(digest.slice(index * 2, index * 2 + 2), 16);
-  }
-  return bytes;
-}
-
 export function bytesToDigest(bytes: Uint8Array): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
