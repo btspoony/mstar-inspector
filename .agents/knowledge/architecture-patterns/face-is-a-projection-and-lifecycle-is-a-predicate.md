@@ -1,7 +1,7 @@
 ---
 module: dashboard Apps/Bots surfaces (SPA and Worker)
 date: 2026-11-28
-last_updated: 2026-12-10
+last_updated: 2026-12-12
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
@@ -97,6 +97,14 @@ A design system is not only its token and component layers. Its pattern faces al
 
 Dialog accessibility is part of that contract. Return focus to the invoking control on an unwritten dismissal when it remains usable, use a stable fallback after the target is removed or disabled, and include consequential warnings in the dialog's accessible description. Native button activation owns Enter/Space behavior; a hand-written key handler that toggles on every `keydown` makes a held Space perform repeated actions.
 
+### A capability is not a step; a return preserves the reader's work; shared reuse drops only the inheritance face
+
+`connect_available` and `legacy_bind_available` name a credential the App holds, not work the reader still owes (`src/dashboard/index.ts:2641-2652`, `:2660`). The step facts decide what the panel offers — `installationStepFacts` reads the served installation into `current`/`proven`/`upcoming` (`src/spa/pages/data.ts:335-346`) — so a proven GitHub step offers no recovery entry even when both flags are true, and its heading and summary state completion instead of the next action (`src/spa/pages/AppInstallationFlow.tsx:252-258`, `:1078-1086`). A proven step is informational; only a current step offers the action its capability names.
+
+A return to a parked document is authoritative for lifecycle transitions and for nothing else. A bfcache restore, a tab switch or a window focus re-reads the list and the setup, while the document's own initial `pageshow` is its load and a return with no continuation panel in the address refreshes nothing (`src/spa/pages/AppsPage.tsx:424-446`). The panel answers a return with a read; while the step it was showing is still `pending`, that read keeps the draft the reader arranged and the unresolved notice it answered, appending only what became ready, and only a state transition hands the draft and notice back to the server (`src/spa/pages/AppInstallationFlow.tsx:866-906`). A return during this panel's own unanswered write re-reads nothing.
+
+Shared defaults reuse the repository settings card interaction — one row per setting, inline edit, save and cancel, focus returned to the row action — and omit the presentation only a repository has: no inherited/overridden badge, no restore action, no inheritance hint, and the shared paused copy (`src/spa/pages/TargetSettingsTab.tsx:216`, `:547-550`, `:675-679`, `:731-735`; `src/spa/pages/WorkspaceDefaultsTab.tsx:58-66`). Reuse is the card contract, not its label set; the repository face keeps every inheritance affordance by presenting itself as one with its overrides (`:830`).
+
 ## Why
 
 Each mechanism fails in a different direction when expressed by the wrong one. Permission-derived faces flip identity mid-session. URL-derived faces open a page the viewer cannot use. Hidden-but-served data leaks through the response. A retirement predicate enforced in one reader produces half-retired resources that are more confusing than either state. A write bound reused on read converts correct data into a load error. Two units with per-surface conversion disagree on the same month. An authorization rule expressed by rendering disappears the moment a client crafts the request. Stating each as its own fact, with one owner and one home, keeps a rendering change from silently editing a contract.
@@ -110,3 +118,5 @@ Each mechanism fails in a different direction when expressed by the wrong one. P
 - Installer capability/write alignment and removal-after-repair revocation: `tests/worker/app-detail-relation.test.ts`, `tests/worker/app-chain-route.test.ts`, `tests/store/install-chain.test.ts`.
 - Dialog decision-shape reuse, confirmation-only removal and keyboard/focus behavior: `tests/spa/app-detail-installed-face.test.tsx`; approved reference `src/design-system/prototypes/app-chain-dialogs.html`.
 - Credits rendering and the no-`RP` scanner: `tests/spa/app-bot-ux-contract.test.tsx`, `tests/i18n/i18n.test.ts`.
+- The panel stating the served installation fact, a proven GitHub step offering no recovery, and a return re-reading without discarding a draft: `tests/spa/app-installation-flow.test.tsx`.
+- Shared defaults rendering the repository cards without inheritance presentation, while the repository face keeps it: `tests/spa/repository-review-config-prototype.test.tsx`, `tests/spa/targets-page.test.tsx`.
