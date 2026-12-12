@@ -1668,7 +1668,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
               payload={warmData.payload}
               canManage={canManage}
               onReload={load}
-              onNotice={setNotice}
             />
           ) : (
             <TargetSettingsTab
@@ -1676,7 +1675,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
               payload={warmData.payload}
               canManage={canManage}
               onReload={load}
-              onNotice={setNotice}
             />
           )}
         </TabsContent>

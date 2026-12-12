@@ -2416,7 +2416,6 @@ function renderSettingsTab(
           verdictsReadable,
         }),
         onReload: async () => true,
-        onNotice: () => {},
       }),
     ),
   );
@@ -2451,6 +2450,8 @@ describe("target settings tab (static SSR)", () => {
     expect(paused).toContain(t("en", "targets.settings.pausedHintOn"));
     const running = renderSettingsTab(0, 1);
     expect(running).toContain(t("en", "targets.settings.pausedHintOff"));
+    // Repository scope keeps the repository wording; the shared surface does not.
+    expect(running).toContain(t("en", "targets.settings.pausedDesc"));
   });
 
   test("an unreadable stored gate fails closed, locks gate edit/restore, and keeps admission writable", () => {

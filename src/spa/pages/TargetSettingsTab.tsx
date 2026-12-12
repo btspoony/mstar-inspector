@@ -25,11 +25,11 @@ import {
 } from "./data";
 import { reviewDepthOptions } from "./SettingsPage";
 import { settingsOpOutcome } from "./settings-helpers";
-import type { OpNotice } from "./PageNotice";
 /**
- * The four policy answers as the server states them — `effective` and
- * `defaults` share this shape. `review_level: null` means "follow the operator
- * default", never "unset".
+ * The policy answers as the server states them — `effective` and `defaults`
+ * share this shape. `effective.review_level: null` means "follow the workspace
+ * default", never "unset"; `defaults.review_level` is always concrete (the
+ * store normalizes a legacy null to `'default'`).
  */
 export type TargetPolicySettings = {
   trigger_mode: ReviewTriggerMode;
@@ -216,6 +216,10 @@ function RepositorySettingRow({
   const isRepository = presentation === "repository";
   const unreadable = settingKey === "gate" && gateUnreadable;
   const title = t(locale, SETTING_TITLE_KEYS[settingKey]);
+  const descKey =
+    !isRepository && settingKey === "paused"
+      ? "targets.settings.pausedDescShared"
+      : SETTING_DESC_KEYS[settingKey];
   const editLabel = t(locale, "common.edit");
   const collapseLabel = t(locale, "targets.settings.collapse");
   const restoreLabel = t(locale, "targets.settings.restore");
@@ -256,7 +260,7 @@ function RepositorySettingRow({
           ) : null}
         </div>
         <p className="mt-1 text-xs text-(--text-muted)">
-          {description ?? t(locale, SETTING_DESC_KEYS[settingKey])}
+          {description ?? t(locale, descKey)}
         </p>
       </div>
       <div className="min-w-0 md:border-l md:border-(--border-subtle) md:pl-4">
@@ -516,7 +520,6 @@ export function ReviewSettingsCards({
   path,
   readOnly,
   onReload,
-  onNotice,
 }: {
   locale: Locale;
   presentation: ReviewSettingsPresentation;
@@ -525,7 +528,6 @@ export function ReviewSettingsCards({
   path: string;
   readOnly: boolean;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
-  onNotice?: (notice: OpNotice) => void;
 }) {
   const gateUnreadable = !settings.check_pass_verdicts_readable;
   const [busy, setBusy] = useState(false);
@@ -558,7 +560,6 @@ export function ReviewSettingsCards({
       const outcome = settingsOpOutcome(locale, status, body);
       if (outcome.kind === "error") {
         setRowError({ key, message: outcome.message });
-        onNotice?.(outcome);
         return false;
       }
       pendingFocus.current = key;
@@ -566,9 +567,7 @@ export function ReviewSettingsCards({
       await onReload({ background: true });
       return true;
     } catch {
-      const message = t(locale, "common.saveFailed");
-      setRowError({ key, message });
-      onNotice?.({ kind: "error", message });
+      setRowError({ key, message: t(locale, "common.saveFailed") });
       return false;
     } finally {
       setBusy(false);
@@ -764,7 +763,6 @@ export function TargetSettingsTab({
   payload: TargetPolicyPayload;
   canManage?: boolean;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
-  onNotice: (notice: OpNotice) => void;
 }) {
   const { effective, overrides } = payload;
   const gateUnreadable = !effective.check_pass_verdicts_readable;

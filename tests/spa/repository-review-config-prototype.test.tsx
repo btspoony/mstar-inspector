@@ -612,6 +612,9 @@ describe("review configuration card contracts against fixture scenarios", () => 
       expect(view.container.textContent).not.toContain(t("en", "targets.settings.inheritedBadge"));
       expect(view.container.textContent).not.toContain(t("en", "targets.settings.overriddenBadge"));
       expect(view.container.textContent).not.toContain(t("en", "targets.settings.restore"));
+      const pausedRow = rows.find((row) => row.getAttribute("data-setting") === "paused");
+      expect(pausedRow?.textContent).toContain(t("en", "targets.settings.pausedDescShared"));
+      expect(pausedRow?.textContent).not.toContain(t("en", "targets.settings.pausedDesc"));
 
       for (const key of SETTING_KEYS) {
         const edit = rows
@@ -647,6 +650,39 @@ describe("review configuration card contracts against fixture scenarios", () => 
       expect((gateRow?.querySelector('button[aria-label^="Edit:"]') as unknown as HTMLButtonElement).disabled).toBe(true);
       expect(gateRow?.querySelector('button[aria-label^="Restore"]')).toBeNull();
       expect(view.container.querySelector('input[type="number"]')).toBeNull();
+    } finally {
+      globalThis.fetch = realFetch;
+      await view.unmount();
+    }
+  });
+
+  test("a failed shared save reports once in the row editor and Cancel clears it", async () => {
+    const settings = wireSettingsFrom(FIXTURE.sharedDefaults, false);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => wireJson({}, 500)) as unknown as typeof fetch;
+    const view = await mountComponent(ReviewSettingsCards, {
+      presentation: "shared",
+      settings,
+      path: "/dashboard/acme/api/targets/defaults",
+      readOnly: false,
+      onReload: async () => true,
+    });
+    const editorButton = (label: string): DomElement | undefined =>
+      [...(view.container.querySelector('[data-slot="repo-config-editor"]')?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent?.trim() === label,
+      ) as unknown as DomElement | undefined;
+    try {
+      const draftsRow = view.container.querySelector(
+        '[data-slot="repo-config-row"][data-setting="drafts"]',
+      );
+      await click(view.win, draftsRow?.querySelector('button[aria-label^="Edit:"]'));
+      await click(view.win, editorButton(t("en", "common.save")));
+      const alerts = [...view.container.querySelectorAll('[role="alert"]')];
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.textContent?.trim()).toBe(t("en", "common.saveFailed"));
+
+      await click(view.win, editorButton(t("en", "common.cancel")));
+      expect(view.container.querySelectorAll('[role="alert"]')).toHaveLength(0);
     } finally {
       globalThis.fetch = realFetch;
       await view.unmount();

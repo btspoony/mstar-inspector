@@ -113,7 +113,7 @@ export type LiveTargetListRow = ReviewTargetRow & {
  */
 export type WorkspaceReviewDefaults = {
   triggerMode: ReviewTriggerMode;
-  level: ReviewLevel | null;
+  level: ReviewLevel;
   checkMinScore: number;
   checkPassVerdicts: readonly PrVerdict[];
   checkPassVerdictsReadable: boolean;

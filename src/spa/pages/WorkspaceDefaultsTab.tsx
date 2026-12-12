@@ -1,7 +1,6 @@
 import type { Locale } from "../../i18n";
 import { apiBase } from "../workspace-base";
 import { isReviewLevel, isReviewTriggerMode, type ReviewLevel } from "./data";
-import type { OpNotice } from "./PageNotice";
 import { ReviewSettingsCards, type TargetPolicySettings } from "./TargetSettingsTab";
 
 /** `GET /api/targets/all` — the workspace defaults the fixed list row opens. */
@@ -48,13 +47,11 @@ export function WorkspaceDefaultsTab({
   payload,
   canManage,
   onReload,
-  onNotice,
 }: {
   locale: Locale;
   payload: WorkspaceDefaultsPayload;
   canManage: boolean;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
-  onNotice: (notice: OpNotice) => void;
 }) {
   return (
     <div className="flex flex-col">
@@ -65,7 +62,6 @@ export function WorkspaceDefaultsTab({
         path={`${apiBase()}/api/targets/defaults`}
         readOnly={!canManage}
         onReload={onReload}
-        onNotice={onNotice}
       />
     </div>
   );
