@@ -754,7 +754,7 @@ describe("POST /dashboard/:workspaceRef/api/targets/defaults", () => {
     const body = (await res.json()) as { defaults: Record<string, unknown> };
     expect(body.defaults).toEqual({
       trigger_mode: "manual",
-      review_level: null,
+      review_level: "default",
       check_min_score: 75,
       check_pass_verdicts: ["ship it"],
       check_pass_verdicts_readable: true,

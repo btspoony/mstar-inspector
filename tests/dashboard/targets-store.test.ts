@@ -766,6 +766,24 @@ describe("effective settings and inheritance", () => {
     });
   });
 
+  test("a legacy NULL account depth reads as standard and an inheriting target runs standard", async () => {
+    const db = createMigratedTestD1();
+    db.raw.prepare("UPDATE workspaces SET default_review_level = NULL WHERE id = ?").run(WS);
+    seedBot(db, "bot-null-default");
+    seedTarget(db, {
+      id: "t-null-default",
+      botId: "bot-null-default",
+      repoId: 10005,
+      repoOwner: "acme",
+      repoName: "null-default",
+      follow: 1,
+    });
+    const defaults = await getWorkspaceReviewDefaults(db, WS);
+    expect(defaults.level).toBe("default");
+    const following = (await createTargetsStore(db).getInWorkspace(WS, "t-null-default"))!;
+    expect(effectiveTargetSettings(following, defaults).level).toBe("default");
+  });
+
   test("the two admission answers come from the defaults while inheriting, from the row otherwise", async () => {
     const db = createMigratedTestD1();
     db.raw
@@ -1077,13 +1095,21 @@ describe("setWorkspaceReviewDefaults (defaults + floor, one writer)", () => {
 
     expect(workspaceRow(db)).toEqual({
       default_review_trigger_mode: "every_push",
-      default_review_level: null,
+      default_review_level: "default",
       default_check_pass_verdicts: '["ship it"]',
       check_min_score: null,
       default_review_drafts: 1,
       default_review_enabled: 1,
     });
     expect(floorAudits(db)).toEqual([]);
+  });
+
+  test("a legacy null level write normalizes to the concrete standard default", async () => {
+    const db = createMigratedTestD1();
+    await setWorkspaceReviewDefaults(db, WS, { level: "deep" }, "operator");
+    expect(await setWorkspaceReviewDefaults(db, WS, { level: null }, "operator")).toBe(true);
+    expect(workspaceRow(db).default_review_level).toBe("default");
+    expect((await getWorkspaceReviewDefaults(db, WS)).level).toBe("default");
   });
 
   test("a patch that names nothing writes nothing", async () => {

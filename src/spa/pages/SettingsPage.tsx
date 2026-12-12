@@ -692,44 +692,23 @@ export function RuntimeHarnessEditor({
   );
 }
 /**
- * Review depth (migration 0047): the select's four faces. Three are the wire
- * levels; the fourth is the inherit face — it stores NULL and follows the
- * operator default, whose resolved level its label names, so a manager never
- * needs the operator console to know what NULL runs. Copy follows the plan's
- * product vocabulary table: `default` reads "Standard" so the three degrees
- * (Quick / Standard / Deep) sit side by side.
+ * Review depth (migration 0047): the three wire levels. Copy follows the
+ * plan's product vocabulary table: `default` reads "Standard" so the three
+ * degrees (Quick / Standard / Deep) sit side by side.
  */
-export const REVIEW_DEPTH_INHERIT = "inherit";
-export type ReviewDepthChoice = ReviewLevel | typeof REVIEW_DEPTH_INHERIT;
 const REVIEW_LEVEL_COPY: Record<ReviewLevel, { name: DictionaryKey; hint: DictionaryKey }> = {
   quick: { name: "settings.reviewDepthQuick", hint: "settings.reviewDepthQuickHint" },
   default: { name: "settings.reviewDepthStandard", hint: "settings.reviewDepthStandardHint" },
   deep: { name: "settings.reviewDepthDeep", hint: "settings.reviewDepthDeepHint" },
 };
-/**
- * The depth select's faces, in order: the three levels, then the inherit face.
- * `defaultLevel` is the operator default; when the caller's payload does not
- * carry it (`null`), the inherit face says so instead of guessing a level.
- */
+/** The depth select's three faces, in order. */
 export function reviewDepthOptions(
   locale: SpaBoot["locale"],
-  defaultLevel: ReviewLevel | null,
-): Array<{ value: ReviewDepthChoice; label: string }> {
-  return [
-    ...REVIEW_LEVELS.map((level) => ({
-      value: level,
-      label: `${t(locale, REVIEW_LEVEL_COPY[level].name)} — ${t(locale, REVIEW_LEVEL_COPY[level].hint)}`,
-    })),
-    {
-      value: REVIEW_DEPTH_INHERIT,
-      label:
-        defaultLevel === null
-          ? t(locale, "settings.reviewDepthInheritUnknown")
-          : t(locale, "settings.reviewDepthInherit", {
-              level: t(locale, REVIEW_LEVEL_COPY[defaultLevel].name),
-            }),
-    },
-  ];
+): Array<{ value: ReviewLevel; label: string }> {
+  return REVIEW_LEVELS.map((level) => ({
+    value: level,
+    label: `${t(locale, REVIEW_LEVEL_COPY[level].name)} — ${t(locale, REVIEW_LEVEL_COPY[level].hint)}`,
+  }));
 }
 function OpsRow({ title, copy, children }: { title: string; copy: string; children: ReactNode }) {
   return (

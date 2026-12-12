@@ -337,8 +337,11 @@ export const zhCN: WorkspaceDictionary = {
       pausedHintOff: "正常接收新评审",
       draftsDesc: "开启后，草稿状态的 PR 也会触发自动评审。",
       pausedDesc: "暂停此仓库的新评审准入，历史评审与洞察仍然保留。",
+      pausedDescShared: "暂停所有仓库的新评审准入，历史评审与洞察仍然保留。",
       triggerDesc: "决定何时自动启动代码评审（打开 PR 或新提交推送）。",
       depthDesc: "控制评审的分析轮次与彻底程度，深度越高耗时越长。",
+      depthOperatorDefault: "平台默认",
+      depthOperatorDefaultHint: "在你选择之前，评审使用平台配置的默认评审深度。",
       gateDesc: "设定 PR Check 通过的最低分数与结论；不选结论则默认失败。",
     },
     connection: {
@@ -680,6 +683,11 @@ export const zhCN: WorkspaceDictionary = {
     },
     installFlow: {
       title: "完成安装",
+      titleNotInstalled: "安装此应用",
+      titleInstalled: "安装已完成",
+      summaryNotInstalled: "请先在 GitHub 上安装 {app}，然后按下方步骤继续。",
+      summaryPending: "{app} 的 GitHub 安装已连接，请选择此应用使用的 Bot。",
+      summaryInstalled: "{app} 使用你选择的 Bot 进行审查，无需其他操作。",
       stepGithub: "在 GitHub 上安装",
       stepBots: "选择 Bot",
       statusProven: "已完成",
@@ -1104,8 +1112,6 @@ export const zhCN: WorkspaceDictionary = {
     reviewDepthStandardHint: "均衡深度（推荐）",
     reviewDepthDeep: "深入",
     reviewDepthDeepHint: "最彻底，耗时更长",
-    reviewDepthInherit: "跟随平台默认（当前：{level}）",
-    reviewDepthInheritUnknown: "跟随平台默认（当前级别未知）",
     confirmPauseTitle: "暂停 {slug} 的审查？",
     confirmPauseBody: "Webhook 保持连接 — 投递会被应答并忽略，直到你恢复。",
     confirmResumeTitle: "恢复 {slug} 的审查？",
@@ -1338,9 +1344,6 @@ export const zhCN: WorkspaceDictionary = {
     reviewGateScore: "最低分数（0–100）",
     reviewGateVerdicts: "可通过的结论",
     reviewGateFailClosed: "未选中任何结论：任何审查都无法通过 — 在你选中之前，每个 Check 都会失败。",
-    reviewGateSave: "保存审查门禁",
-    reviewGateUnreadable:
-      "无法读取此 App 已存储的审查门禁，因此无法在此编辑。在存储的配置被修复之前，Check 会持续按失败处理。",
   },
   manifest: {
     title: "创建 GitHub App",

@@ -113,7 +113,7 @@ export type LiveTargetListRow = ReviewTargetRow & {
  */
 export type WorkspaceReviewDefaults = {
   triggerMode: ReviewTriggerMode;
-  level: ReviewLevel | null;
+  level: ReviewLevel;
   checkMinScore: number;
   checkPassVerdicts: readonly PrVerdict[];
   checkPassVerdictsReadable: boolean;
@@ -709,7 +709,7 @@ export function parseWorkspaceDefaults(
   if (row === null || row.default_review_trigger_mode === null) {
     return {
       triggerMode: "every_push",
-      level: null,
+      level: "default",
       checkMinScore: DEFAULT_CHECK_MIN_SCORE,
       checkPassVerdicts: ["ship it"],
       checkPassVerdictsReadable: true,
@@ -722,7 +722,7 @@ export function parseWorkspaceDefaults(
     triggerMode: (REVIEW_TRIGGER_MODES as readonly string[]).includes(row.default_review_trigger_mode)
       ? (row.default_review_trigger_mode as ReviewTriggerMode)
       : "every_push",
-    level: parseTargetReviewLevel(row.default_review_level),
+    level: parseTargetReviewLevel(row.default_review_level) ?? "default",
     checkMinScore: isCheckMinScoreValue(row.check_min_score)
       ? row.check_min_score
       : DEFAULT_CHECK_MIN_SCORE,
@@ -757,7 +757,7 @@ export function workspaceDefaultsOfListRow(
  * `setWorkspaceReviewDefaults`'s input: the `workspaces` columns a caller
  * names — the `default_*` review and admission answers plus the gate floor
  * (`check_min_score`, 0049). An absent key is left untouched, like
- * `setReviewConfig`; `level: null` is a real value.
+ * `setReviewConfig`; a legacy `level: null` normalizes to `'default'`.
  */
 export type WorkspaceReviewDefaultPatch = {
   triggerMode?: ReviewTriggerMode;
@@ -818,7 +818,7 @@ export async function setWorkspaceReviewDefaults(
       );
     }
     assignments.push("default_review_level = ?");
-    values.push(patch.level);
+    values.push(patch.level ?? "default");
   }
   if (patch.checkPassVerdicts !== undefined) {
     for (const verdict of patch.checkPassVerdicts) {

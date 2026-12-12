@@ -369,8 +369,12 @@ export const en = {
       pausedHintOff: "Accepting new reviews",
       draftsDesc: "When on, draft pull requests also trigger automatic reviews.",
       pausedDesc: "Pause new reviews for this repository; past reviews and insights are kept.",
+      pausedDescShared: "Pause new reviews for every repository; past reviews and insights are kept.",
       triggerDesc: "Choose when automatic code reviews start (PR opened or new commit pushed).",
       depthDesc: "Control review depth; deeper reviews take longer.",
+      depthOperatorDefault: "Operator default",
+      depthOperatorDefaultHint:
+        "Reviews run the platform's configured default depth until you choose one.",
       gateDesc: "Set the minimum score and passing verdicts for PR Checks; no verdict fails closed.",
     },
     connection: {
@@ -724,6 +728,11 @@ export const en = {
     },
     installFlow: {
       title: "Finish installation",
+      titleNotInstalled: "Install this App",
+      titleInstalled: "Installation complete",
+      summaryNotInstalled: "Install {app} on GitHub first; the steps below continue from there.",
+      summaryPending: "{app} is connected on GitHub. Choose the Bots it reviews with.",
+      summaryInstalled: "{app} reviews with the Bots you chose. Nothing else is needed.",
       stepGithub: "Install on GitHub",
       stepBots: "Choose the Bots",
       statusProven: "Done",
@@ -1181,8 +1190,6 @@ export const en = {
     reviewDepthStandardHint: "balanced depth (recommended)",
     reviewDepthDeep: "Deep",
     reviewDepthDeepHint: "most thorough, slower",
-    reviewDepthInherit: "Follow operator default (currently {level})",
-    reviewDepthInheritUnknown: "Follow operator default (current level unknown)",
     confirmPauseTitle: "Pause reviews for {slug}?",
     confirmPauseBody: "Webhooks stay connected — deliveries are answered and ignored until you resume.",
     confirmResumeTitle: "Resume reviews for {slug}?",
@@ -1442,9 +1449,6 @@ export const en = {
     reviewGateVerdicts: "Verdicts that pass",
     reviewGateFailClosed:
       "No verdict is selected: no review can ever pass, so every Check fails until you pick one.",
-    reviewGateSave: "Save review gate",
-    reviewGateUnreadable:
-      "This App's stored review gate could not be read, so it cannot be edited here. The Check keeps failing closed until the stored configuration is repaired.",
   },
   manifest: {
     title: "Create GitHub App",

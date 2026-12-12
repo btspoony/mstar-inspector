@@ -20,7 +20,6 @@ import {
   AppInfoSection,
   DraftChainPanel,
   OpsSection,
-  REVIEW_DEPTH_INHERIT,
   RuntimeHarnessEditor,
   SeatsSection,
   SettingsView,
@@ -1556,18 +1555,16 @@ describe("the tenant support notice renders nothing until the client read", () =
 });
 
 describe("review depth control", () => {
-  test("the four faces carry the plan's vocabulary in both locales", () => {
-    expect(reviewDepthOptions("en", "default").map((option) => [option.value, option.label])).toEqual([
+  test("the three depth choices carry the plan's vocabulary in both locales", () => {
+    expect(reviewDepthOptions("en").map((option) => [option.value, option.label])).toEqual([
       ["quick", "Quick — fast, single-pass review"],
       ["default", "Standard — balanced depth (recommended)"],
       ["deep", "Deep — most thorough, slower"],
-      [REVIEW_DEPTH_INHERIT, "Follow operator default (currently Standard)"],
     ]);
-    expect(reviewDepthOptions("zh_CN", "deep").map((option) => option.label)).toEqual([
+    expect(reviewDepthOptions("zh_CN").map((option) => option.label)).toEqual([
       "快速 — 单轮快速评审",
       "标准 — 均衡深度（推荐）",
       "深入 — 最彻底，耗时更长",
-      "跟随平台默认（当前：深入）",
     ]);
   });
 
