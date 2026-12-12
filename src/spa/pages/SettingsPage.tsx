@@ -12,7 +12,6 @@ import {
   SelectLabel,
   SelectTrigger,
   SelectValue,
-  StatusBadge,
   Tabs,
   TabsContent,
   TabsList,
@@ -25,7 +24,6 @@ import { SectionCardTitle } from "../components/SectionCard";
 import { fetchJson, postForm, postJson, putJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
 import { workspaceRefOf } from "../routes";
-import { requestOwnership } from "../request-ownership";
 import { apiBase, currentOrigin } from "../workspace-base";
 import { formatRelativeTime } from "../relative-time";
 import { useRenameMembership } from "../workspace-memberships";
@@ -459,14 +457,12 @@ export function AppCredentialsTable({
  */
 export function AppInstallSection({
   locale,
-  appId,
   app,
   installation,
   blocked,
   showIdentity = true,
 }: {
   locale: SpaBoot["locale"];
-  appId: string;
   app: AppInstallApp;
   installation: SettingsManagePayload["installation"];
   blocked: boolean;
