@@ -372,6 +372,9 @@ export const en = {
       pausedDescShared: "Pause new reviews for every repository; past reviews and insights are kept.",
       triggerDesc: "Choose when automatic code reviews start (PR opened or new commit pushed).",
       depthDesc: "Control review depth; deeper reviews take longer.",
+      depthOperatorDefault: "Operator default",
+      depthOperatorDefaultHint:
+        "Reviews run the platform's configured default depth until you choose one.",
       gateDesc: "Set the minimum score and passing verdicts for PR Checks; no verdict fails closed.",
     },
     connection: {

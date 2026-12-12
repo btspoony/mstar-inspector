@@ -340,6 +340,8 @@ export const zhCN: WorkspaceDictionary = {
       pausedDescShared: "暂停所有仓库的新评审准入，历史评审与洞察仍然保留。",
       triggerDesc: "决定何时自动启动代码评审（打开 PR 或新提交推送）。",
       depthDesc: "控制评审的分析轮次与彻底程度，深度越高耗时越长。",
+      depthOperatorDefault: "平台默认",
+      depthOperatorDefaultHint: "在你选择之前，评审使用平台配置的默认评审深度。",
       gateDesc: "设定 PR Check 通过的最低分数与结论；不选结论则默认失败。",
     },
     connection: {

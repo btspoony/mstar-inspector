@@ -2825,7 +2825,7 @@ describe("repository review configuration rows (mounted)", () => {
     }
   });
 
-  test("an untouched save of a legacy NULL depth posts nothing, and a touched one writes the concrete level", async () => {
+  test("a legacy NULL depth shows the operator default, disables Save until touched, and saves touched Quick and Deep", async () => {
     const base = {
       ...targetPayload(1, { overrideFlags: { review_level: true } }),
       defaults: { ...targetPayload(1).defaults, review_level: "deep" as const },
@@ -2858,36 +2858,55 @@ describe("repository review configuration rows (mounted)", () => {
     try {
       const row = () => rowBy(view.win, "depth");
       const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"][data-setting="depth"]');
+      const saveButton = () =>
+        editorButton(view.win, t("en", "common.save")) as unknown as HTMLButtonElement;
+      const depthOptions = () => [...view.win.document.querySelectorAll('[role="option"]')];
+
       expect(row()?.getAttribute("data-state")).toBe("overridden");
+      expect(row()?.textContent).toContain(t("en", "targets.settings.depthOperatorDefault"));
+      expect(row()?.textContent).toContain(t("en", "targets.settings.depthOperatorDefaultHint"));
+      expect(row()?.textContent).not.toContain("Standard — balanced depth (recommended)");
 
       await press(view.win, editButton(view.win, "depth"));
-      await press(view.win, editorButton(view.win, t("en", "common.save")));
+      expect(editor()?.textContent).toContain(t("en", "targets.settings.depthOperatorDefaultHint"));
+      expect(saveButton().disabled).toBe(true);
+      await press(view.win, saveButton());
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
       expect(posts(view)).toHaveLength(0);
-      expect(editor()).toBeNull();
-      expect(row()?.getAttribute("data-state")).toBe("overridden");
+      expect(editor()).not.toBeNull();
 
-      await press(view.win, editButton(view.win, "depth"));
       const trigger = editor()?.querySelector('[role="combobox"]') as unknown as Element | null;
+      expect(trigger?.textContent).toContain(t("en", "targets.settings.depthOperatorDefault"));
+      expect(trigger?.textContent).not.toContain("Standard — balanced depth (recommended)");
       await press(view.win, trigger);
-      const options = [...view.win.document.querySelectorAll('[role="option"]')];
-      expect(options.map((node) => node.textContent)).toEqual([
+      expect(depthOptions().map((node) => node.textContent)).toEqual([
         "Quick — fast, single-pass review",
         "Standard — balanced depth (recommended)",
         "Deep — most thorough, slower",
       ]);
       await press(
         view.win,
-        options.find((node) => node.textContent?.startsWith("Quick")) as unknown as Element | undefined,
+        depthOptions().find((node) => node.textContent?.startsWith("Quick")) as unknown as Element | undefined,
       );
+      expect(saveButton().disabled).toBe(false);
 
-      await press(view.win, editorButton(view.win, t("en", "common.save")));
+      await press(view.win, saveButton());
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
       expect(JSON.parse(posts(view)[0]?.body ?? "null")).toEqual({ review_level: "quick" });
 
+      await press(view.win, editButton(view.win, "depth"));
+      await press(view.win, editor()?.querySelector('[role="combobox"]') as unknown as Element);
+      await press(
+        view.win,
+        depthOptions().find((node) => node.textContent?.startsWith("Deep")) as unknown as Element | undefined,
+      );
+      await press(view.win, saveButton());
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(JSON.parse(posts(view)[1]?.body ?? "null")).toEqual({ review_level: "deep" });
+
       await press(view.win, restoreButton(view.win, "depth"));
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-      expect(JSON.parse(posts(view)[1]?.body ?? "null")).toEqual({ restore: ["review_level"] });
+      expect(JSON.parse(posts(view)[2]?.body ?? "null")).toEqual({ restore: ["review_level"] });
       expect(row()?.getAttribute("data-state")).toBe("inherited");
       expect(row()?.textContent).toContain("Deep — most thorough, slower");
     } finally {
@@ -2909,11 +2928,17 @@ describe("repository review configuration rows (mounted)", () => {
     try {
       await press(view.win, editButton(view.win, "depth"));
       const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"][data-setting="depth"]');
+      const saveButton = () =>
+        editorButton(view.win, t("en", "common.save")) as unknown as HTMLButtonElement;
       const direct = editor()?.querySelector('[data-slot="depth-use-standard"]') as unknown as Element | null;
       expect(direct?.textContent).toBe("Standard — balanced depth (recommended)");
+      expect(saveButton().disabled).toBe(true);
 
       await press(view.win, direct);
-      await press(view.win, editorButton(view.win, t("en", "common.save")));
+      expect(saveButton().disabled).toBe(false);
+      expect(editor()?.querySelector('[data-slot="depth-use-standard"]')).toBeNull();
+
+      await press(view.win, saveButton());
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
       expect(JSON.parse(posts(view)[0]?.body ?? "null")).toEqual({ review_level: "default" });
     } finally {

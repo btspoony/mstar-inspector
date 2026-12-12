@@ -343,6 +343,7 @@ function RepositorySettingEditor({
     settingKey === "drafts" ? settings.review_drafts : !settings.review_enabled,
   );
   const [scoreError, setScoreError] = useState(false);
+  const depthPending = settingKey === "depth" && settings.review_level === null && !depthTouched;
 
   useEffect(() => {
     containerRef.current
@@ -356,11 +357,6 @@ function RepositorySettingEditor({
     if (settingKey === "trigger") {
       await onSave({ trigger_mode: trigger });
     } else if (settingKey === "depth") {
-      // A legacy NULL keeps running the operator default; only an explicit pick rewrites it.
-      if (settings.review_level === null && !depthTouched) {
-        onCancel();
-        return;
-      }
       await onSave({ review_level: depth });
     } else if (settingKey === "gate") {
       const raw = score.trim();
@@ -417,7 +413,7 @@ function RepositorySettingEditor({
         ) : null}
         {settingKey === "depth" ? (
           <Select
-            value={depth}
+            value={depthPending ? "" : depth}
             disabled={busy}
             onValueChange={(value) => {
               setDepth(value as ReviewLevel);
@@ -425,7 +421,7 @@ function RepositorySettingEditor({
             }}
           >
             <SelectTrigger aria-label={t(locale, "settings.reviewDepth")} className="max-w-full">
-              <SelectValue>
+              <SelectValue placeholder={t(locale, "targets.settings.depthOperatorDefault")}>
                 {levelOptions.find((option) => option.value === depth)?.label}
               </SelectValue>
             </SelectTrigger>
@@ -499,6 +495,11 @@ function RepositorySettingEditor({
           </label>
         ) : null}
       </div>
+      {depthPending ? (
+        <p className="text-xs text-(--text-muted)">
+          {t(locale, "targets.settings.depthOperatorDefaultHint")}
+        </p>
+      ) : null}
       {scoreError ? (
         <p id="gate-score-error" role="alert" className="text-xs text-destructive">
           {t(locale, "targets.settings.scoreError")}
@@ -510,14 +511,14 @@ function RepositorySettingEditor({
         </p>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
-        <Button type="button" size="sm" disabled={busy} onClick={() => void submit()}>
+        <Button type="button" size="sm" disabled={busy || depthPending} onClick={() => void submit()}>
           {t(locale, busy ? "common.saving" : "common.save")}
         </Button>
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onCancel}>
           {t(locale, "common.cancel")}
         </Button>
-        {settingKey === "depth" && settings.review_level === null && !depthTouched ? (
-          // The picker emits nothing for its own seeded value, so Standard needs its own control.
+        {depthPending ? (
+          // The picker starts with no selected item, so Standard needs its own explicit control.
           <Button
             type="button"
             size="sm"
@@ -619,8 +620,19 @@ export function ReviewSettingsCards({
       );
     }
     if (key === "depth") {
-      const level = settings.review_level ?? "default";
-      const option = reviewDepthOptions(locale).find((entry) => entry.value === level);
+      if (settings.review_level === null) {
+        return (
+          <>
+            <div className="text-sm font-medium text-(--text-primary)">
+              {t(locale, "targets.settings.depthOperatorDefault")}
+            </div>
+            <span className="mt-0.5 block text-xs text-(--text-muted)">
+              {t(locale, "targets.settings.depthOperatorDefaultHint")}
+            </span>
+          </>
+        );
+      }
+      const option = reviewDepthOptions(locale).find((entry) => entry.value === settings.review_level);
       return <div className="text-sm font-medium text-(--text-primary)">{option?.label}</div>;
     }
     if (key === "gate") {
