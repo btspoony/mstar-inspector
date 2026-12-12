@@ -17,11 +17,6 @@ export function isShimWrite(cmd: readonly string[]): boolean {
   return cmd[0] === SHIM_PATH && cmd[1] === "write";
 }
 
-/** True when `cmd` is the shim's `rename` operation. */
-export function isShimRename(cmd: readonly string[]): boolean {
-  return cmd[0] === SHIM_PATH && cmd[1] === "rename";
-}
-
 /** The one path a shim write targets (`cmd[2]`). */
 export function shimWritePath(cmd: readonly string[]): string {
   return cmd[2] ?? "";

@@ -20,32 +20,10 @@ export type ReviewRow = {
 };
 
 /**
- * A row of the `findings` table (D1 column names, snake_case). For v1 rows
- * `severity` carries the harness merge class — the shared vocabulary
- * `FINDING_SEVERITIES` in `src/contracts/finding-severity.ts`, never
- * restated here — and the single vocab-switch mapping point lives in the
- * ArtifactStore adapter; M1 rows keep critical | warning | suggestion | info.
- * Era is disambiguated by the parent review row's `envelope IS NOT NULL`.
- */
-export type FindingRow = {
-  id: string;
-  review_id: string;
-  severity: string;
-  category: string | null;
-  file_path: string | null;
-  line_start: number | null;
-  line_end: number | null;
-  title: string;
-  body: string | null;
-  fingerprint: string | null;
-  status: string | null;
-};
-
-/**
  * note: Raw rows of the finding-lifecycle tables (migration
  * `0020_finding_lifecycle.sql` — DDL single source; spec review-lifecycle
  * §7.1 owns the normative shapes). Snake_case D1 column names, same
- * convention as `ReviewRow` / `FindingRow`. The typed journal domain
+ * convention as `ReviewRow`. The typed journal domain
  * shapes (`PublicationPayload`, `PublicationRow`, `Lease`, …) live in
  * `src/store/finding-lifecycle.ts` / `packages/shared/src/recheck-wire.ts`; these
  * are the storage-layer rows they map from. Timestamps are integer Unix
