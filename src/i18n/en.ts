@@ -724,6 +724,11 @@ export const en = {
     },
     installFlow: {
       title: "Finish installation",
+      titleNotInstalled: "Install this App",
+      titleInstalled: "Installation complete",
+      summaryNotInstalled: "Install {app} on GitHub first; the steps below continue from there.",
+      summaryPending: "{app} is connected on GitHub. Choose the Bots it reviews with.",
+      summaryInstalled: "{app} reviews with the Bots you chose. Nothing else is needed.",
       stepGithub: "Install on GitHub",
       stepBots: "Choose the Bots",
       statusProven: "Done",

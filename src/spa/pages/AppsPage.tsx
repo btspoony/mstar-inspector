@@ -302,6 +302,8 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     parseInstallIntent(window.location.search),
   );
   const [installNotice, setInstallNotice] = useState<OpNotice | null>(null);
+  // A new value on a return to the page tells the panel to re-read the setup.
+  const [installReturnTick, setInstallReturnTick] = useState(0);
   const base = apiBase();
   const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
   const createBlock = appCreateBlockFor(boot, addressedRef);
@@ -419,6 +421,29 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     return () => window.removeEventListener("popstate", reconcile);
   }, []);
   /**
+   * A return to the page: a bfcache restore, a tab switch or a window focus.
+   * GitHub's install page and the OAuth hand-off leave this document behind,
+   * so the list and the continuation panel read the server again instead of
+   * repainting the action they showed before the reader left. A return with no
+   * panel open has nothing to refresh.
+   */
+  useEffect(() => {
+    const onReturn = (): void => {
+      if (document.visibilityState === "hidden") return;
+      if (parseInstallIntent(window.location.search) === null) return;
+      setInstallReturnTick((tick) => tick + 1);
+      void load({ background: true, force: true });
+    };
+    window.addEventListener("pageshow", onReturn);
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      window.removeEventListener("pageshow", onReturn);
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
+  }, [load]);
+  /**
    * Closing the panel drops the intent and nothing else — the reader keeps the
    * rest of the address, and no confirmation is left behind: the write only
    * happens on an explicit confirm.
@@ -478,6 +503,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
                 locale={locale}
                 base={base}
                 githubAppId={installIntent}
+                returnTick={installReturnTick}
                 onClose={closeInstallFlow}
                 onInstalled={installedInstallFlow}
               />

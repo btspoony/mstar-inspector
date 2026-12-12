@@ -680,6 +680,11 @@ export const zhCN: WorkspaceDictionary = {
     },
     installFlow: {
       title: "完成安装",
+      titleNotInstalled: "安装此应用",
+      titleInstalled: "安装已完成",
+      summaryNotInstalled: "请先在 GitHub 上安装 {app}，然后按下方步骤继续。",
+      summaryPending: "{app} 的 GitHub 安装已连接，请选择此应用使用的 Bot。",
+      summaryInstalled: "{app} 使用你选择的 Bot 进行审查，无需其他操作。",
       stepGithub: "在 GitHub 上安装",
       stepBots: "选择 Bot",
       statusProven: "已完成",

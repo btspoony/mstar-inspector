@@ -1843,3 +1843,188 @@ describe("the unconnected installation recovery", () => {
     }
   });
 });
+// ------------------------------------------ explicit installation state
+
+/** The panel's own section heading — the state the server states. */
+const flowHeading = (page: Awaited<ReturnType<typeof mountFlow>>): string =>
+  page
+    .node('[data-slot="installation-flow"]')
+    ?.closest('[data-slot="flow-section"]')
+    ?.querySelector("h2")?.textContent ?? "";
+
+const flowSummary = (page: Awaited<ReturnType<typeof mountFlow>>): string =>
+  page
+    .node('[data-slot="installation-flow"]')
+    ?.closest('[data-slot="flow-section"]')
+    ?.querySelector("p")?.textContent ?? "";
+
+describe("the panel states the server's installation fact", () => {
+  test("not_installed names the GitHub install as the next work", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(NOT_INSTALLED),
+    });
+    try {
+      expect(flowHeading(page)).toBe(t("en", "apps.installFlow.titleNotInstalled"));
+      expect(flowSummary(page)).toBe(
+        t("en", "apps.installFlow.summaryNotInstalled", { app: "Demo App" }),
+      );
+      expect(page.node('[data-slot="install-github"]')).not.toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("pending keeps the finish heading and names the Bots choice", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CONNECTED_READY.app.installation)),
+      setup: () => json(CONNECTED_READY),
+    });
+    try {
+      expect(flowHeading(page)).toBe(t("en", "apps.installFlow.title"));
+      expect(flowSummary(page)).toBe(
+        t("en", "apps.installFlow.summaryPending", { app: "Demo App" }),
+      );
+      expect(stepStatus(page, "bots")).toBe("current");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("installed states completion instead of offering the finish step", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(INSTALLED)),
+      setup: () => json(INSTALLED_SETUP),
+    });
+    try {
+      expect(flowHeading(page)).toBe(t("en", "apps.installFlow.titleInstalled"));
+      expect(flowSummary(page)).toBe(
+        t("en", "apps.installFlow.summaryInstalled", { app: "Demo App" }),
+      );
+      expect(confirmButton(page)).toBeUndefined();
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+describe("a proven GitHub step offers no recovery", () => {
+  const withRecovery = (base: AppInstallationSetupPayload): AppInstallationSetupPayload =>
+    servedSetup({ ...base, connect_available: true, legacy_bind_available: true });
+
+  test("a connected installation keeps the connect and bind entries out", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CONNECTED_READY.app.installation)),
+      setup: () => json(withRecovery(CONNECTED_READY)),
+    });
+    try {
+      // The server offers both entries because the App's credentials exist;
+      // the step fact, not the credential, decides whether they are shown.
+      expect(stepStatus(page, "github")).toBe("proven");
+      expect(page.node('[data-slot="install-recovery"]')).toBeNull();
+      expect(page.button(t("en", "settings.installConnect"))).toBeUndefined();
+      expect(page.node('input[aria-label="Installation ID"]')).toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an installed installation keeps them out too", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(INSTALLED)),
+      setup: () => json(withRecovery(INSTALLED_SETUP)),
+    });
+    try {
+      expect(stepStatus(page, "github")).toBe("proven");
+      expect(page.node('[data-slot="install-recovery"]')).toBeNull();
+      expect(page.text()).not.toContain(t("en", "settings.installConnectBody"));
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+describe("returning to the page", () => {
+  /** First read pending, later reads installed: GitHub finished while away. */
+  const awayRoutes = (counts: { list: number; setup: number }): Routes => ({
+    list: () => {
+      counts.list += 1;
+      return json(listPayload(counts.list === 1 ? CONNECTED_READY.app.installation : INSTALLED));
+    },
+    setup: () => {
+      counts.setup += 1;
+      return json(counts.setup === 1 ? CONNECTED_READY : INSTALLED_SETUP);
+    },
+  });
+
+  test("a bfcache restore re-reads the list and the setup", async () => {
+    const counts = { list: 0, setup: 0 };
+    const page = await mountFlow(
+      `/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`,
+      awayRoutes(counts),
+    );
+    try {
+      expect(counts).toEqual({ list: 1, setup: 1 });
+      expect(stepStatus(page, "bots")).toBe("current");
+
+      await act(async () => {
+        page.win.dispatchEvent(new page.win.Event("pageshow"));
+      });
+      await page.settle();
+
+      expect(counts).toEqual({ list: 2, setup: 2 });
+      expect(page.node('[data-slot="available-app-card"]')?.getAttribute("data-state")).toBe(
+        "installed",
+      );
+      expect(stepStatus(page, "bots")).toBe("proven");
+      expect(flowHeading(page)).toBe(t("en", "apps.installFlow.titleInstalled"));
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a tab or window return is the same re-read", async () => {
+    const counts = { list: 0, setup: 0 };
+    const page = await mountFlow(
+      `/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`,
+      awayRoutes(counts),
+    );
+    try {
+      await act(async () => {
+        page.win.document.dispatchEvent(new page.win.Event("visibilitychange"));
+      });
+      await page.settle();
+      expect(counts.setup).toBe(2);
+      expect(stepStatus(page, "bots")).toBe("proven");
+
+      await act(async () => {
+        page.win.dispatchEvent(new page.win.Event("focus"));
+      });
+      await page.settle();
+      expect(counts).toEqual({ list: 3, setup: 3 });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a return with no continuation panel re-reads nothing", async () => {
+    let listReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps`, {
+      list: () => {
+        listReads += 1;
+        return json(listPayload());
+      },
+    });
+    try {
+      expect(listReads).toBe(1);
+      await act(async () => {
+        page.win.dispatchEvent(new page.win.Event("pageshow"));
+        page.win.dispatchEvent(new page.win.Event("focus"));
+      });
+      await page.settle();
+      expect(listReads).toBe(1);
+    } finally {
+      await page.cleanup();
+    }
+  });
+});

@@ -58,6 +58,19 @@ const STEP_STATUS_KEYS = {
   upcoming: "apps.installFlow.statusUpcoming",
 } as const;
 
+/** The panel's heading states the server's installation fact, never a guess. */
+const INSTALLATION_TITLE_KEYS = {
+  not_installed: "apps.installFlow.titleNotInstalled",
+  pending: "apps.installFlow.title",
+  installed: "apps.installFlow.titleInstalled",
+} as const;
+
+const INSTALLATION_SUMMARY_KEYS = {
+  not_installed: "apps.installFlow.summaryNotInstalled",
+  pending: "apps.installFlow.summaryPending",
+  installed: "apps.installFlow.summaryInstalled",
+} as const;
+
 /**
  * What a Bot's own readiness fact names, and therefore what the reader can do
  * about it. `unavailable`/`archived` are the owner's to fix; the rest are
@@ -237,6 +250,12 @@ export function InstallationFlowView({
     }
   }
   const steps = installationStepFacts(installation);
+  // The credential-derived recovery entries belong to the step that is still
+  // current; a proven GitHub step is informational.
+  const githubRecovery =
+    steps.github === "current" &&
+    canManage &&
+    (payload.connect_available || payload.legacy_bind_available);
   const installHref = appInstallHref(app.slug);
   const readyBots = payload.bots.filter((bot) => bot.readiness.ready);
   const addable = readyBots.filter((bot) => !draft.includes(bot.id));
@@ -308,7 +327,7 @@ export function InstallationFlowView({
               </span>
             </span>
           )}
-          {canManage && (payload.connect_available || payload.legacy_bind_available) ? (
+          {githubRecovery ? (
             <div data-slot="install-recovery" className="mt-2 flex flex-col gap-2">
               {payload.connect_available ? (
                 <div className="flex flex-wrap items-center gap-2">
@@ -760,12 +779,15 @@ export function AppInstallationFlow({
   locale,
   base,
   githubAppId,
+  returnTick = 0,
   onClose,
   onInstalled,
 }: {
   locale: Locale;
   base: string;
   githubAppId: number;
+  /** Bumped by the page when the reader returns to it; a new value re-reads the setup. */
+  returnTick?: number;
   onClose: () => void;
   onInstalled: () => void;
 }) {
@@ -835,6 +857,35 @@ export function AppInstallationFlow({
     setRead({ kind: "ok", payload });
     setDraft((current) => [...current, ...arrived.filter((id) => !current.includes(id))]);
   }, [base, githubAppId, readOwnership]);
+  /**
+   * The return to a parked document — a bfcache restore, a tab switch or a
+   * window focus. GitHub's install page and the OAuth hand-off leave this page
+   * behind, so the panel re-reads the setup instead of painting the action it
+   * showed before the reader left. A failed re-read keeps the last panel; the
+   * retry control owns that face.
+   */
+  const reloadOnReturn = useCallback(async (): Promise<void> => {
+    // A return while this panel's own write is unanswered says nothing new:
+    // the write's answer paints.
+    if (busy) return;
+    const request = readOwnership.begin();
+    const payload = await loadInstallationSetup(base, githubAppId);
+    if (!readOwnership.owns(request) || apiBase() !== base) return;
+    if (payload === null) return;
+    servedReady.current = new Set(readyIdsOf(payload));
+    setRead({ kind: "ok", payload });
+    setDraft(payload.selected_bot_ids);
+    setNotice(null);
+  }, [base, busy, githubAppId, readOwnership]);
+  const seenReturnTick = useRef(returnTick);
+  const returnReload = useRef<() => Promise<void>>(async () => {});
+  returnReload.current = reloadOnReturn;
+  useEffect(() => {
+    // The open read owns the mount; only a page that came back re-reads.
+    if (returnTick === seenReturnTick.current) return;
+    seenReturnTick.current = returnTick;
+    void returnReload.current();
+  }, [returnTick]);
   /**
    * One retry for every read-failure control in the panel. A read that last
    * succeeded keeps the draft the reader arranged — `refreshReadiness` is the
@@ -1006,8 +1057,14 @@ export function AppInstallationFlow({
       </FlowSection>
     );
   }
+  const installation = read.payload.app.installation;
   return (
-    <FlowSection title={t(locale, "apps.installFlow.title")} subtitle={read.payload.app.name}>
+    <FlowSection
+      title={t(locale, INSTALLATION_TITLE_KEYS[installation.state])}
+      subtitle={t(locale, INSTALLATION_SUMMARY_KEYS[installation.state], {
+        app: read.payload.app.name,
+      })}
+    >
       <InstallationFlowView
         locale={locale}
         payload={read.payload}
