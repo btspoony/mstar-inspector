@@ -7,8 +7,6 @@ export const D1_BOOKMARK_COOKIE = "X-D1-Bookmark";
 const D1_BOOKMARK_MAX_AGE_SEC = 60;
 const UNSAFE_BOOKMARK_CHARS = /[\r\n\0;]/;
 
-export type D1SessionConstraint = "first-primary" | "first-unconstrained";
-
 export type D1SessionHandle = {
   getBookmark?: () => string | null;
 };

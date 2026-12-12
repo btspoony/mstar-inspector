@@ -564,11 +564,6 @@ export function initialFakeSandboxState(): FakeSandboxState {
   };
 }
 
-/** Reset the state IN PLACE, so the double keeps reading the same object. */
-export function resetFakeSandboxState(state: FakeSandboxState): void {
-  Object.assign(state, initialFakeSandboxState());
-}
-
 type ExecResult = { stdout: string; stderr: string; exitCode: number };
 
 function answerCommand(cmd: string, opts: unknown, state: FakeSandboxState): ExecResult {
@@ -721,29 +716,6 @@ export const UNAVAILABLE_OBSERVATION: SandboxObservation = {
  * the fake consumes); every other double answers the closed "no evidence" case.
  */
 export const OBSERVE_UNAVAILABLE: ReviewSandbox["observeProcess"] = async () => UNAVAILABLE_OBSERVATION;
-
-/**
- * The marker RPCs over a sandbox's own `runCommand`/`destroy` — the shape an
- * attempt-owned sandbox must answer. A case that needs a refusal sets the
- * state knobs instead of replacing these.
- */
-export function markerGate(sandbox: {
-  runCommand: (cmd: string, opts?: unknown) => Promise<ExecResult>;
-  destroy: () => Promise<void>;
-}) {
-  return {
-    provision: async () => ({ kind: "provisioned" as const }),
-    runMarked: async (_marker: string, cmd: string, opts?: unknown) => ({
-      kind: "ran" as const,
-      ...(await sandbox.runCommand(cmd, opts)),
-    }),
-    destroyMarked: async () => {
-      await sandbox.destroy();
-      return "destroyed" as const;
-    },
-    observeProcess: OBSERVE_UNAVAILABLE,
-  };
-}
 
 /** The injected sandbox double: `state` carries every per-test knob. */
 export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxState()) {
