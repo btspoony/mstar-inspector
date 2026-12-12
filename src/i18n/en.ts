@@ -1445,7 +1445,6 @@ export const en = {
     reviewGateVerdicts: "Verdicts that pass",
     reviewGateFailClosed:
       "No verdict is selected: no review can ever pass, so every Check fails until you pick one.",
-    reviewGateSave: "Save review gate",
     reviewGateUnreadable:
       "This App's stored review gate could not be read, so it cannot be edited here. The Check keeps failing closed until the stored configuration is repaired.",
   },

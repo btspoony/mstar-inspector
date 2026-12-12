@@ -1341,7 +1341,6 @@ export const zhCN: WorkspaceDictionary = {
     reviewGateScore: "最低分数（0–100）",
     reviewGateVerdicts: "可通过的结论",
     reviewGateFailClosed: "未选中任何结论：任何审查都无法通过 — 在你选中之前，每个 Check 都会失败。",
-    reviewGateSave: "保存审查门禁",
     reviewGateUnreadable:
       "无法读取此 App 已存储的审查门禁，因此无法在此编辑。在存储的配置被修复之前，Check 会持续按失败处理。",
   },
