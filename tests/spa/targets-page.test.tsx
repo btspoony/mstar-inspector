@@ -2895,6 +2895,32 @@ describe("repository review configuration rows (mounted)", () => {
     }
   });
 
+  test("a legacy NULL depth offers Standard directly, and that save writes the concrete level", async () => {
+    const base = targetPayload(1, { overrideFlags: { review_level: true } });
+    const view = await mountDetail(
+      (wire) => {
+        if (wire.method === "POST") return wireJson(base);
+        return wire.url.endsWith("/api/targets/t-1")
+          ? wireJson({ ...base, effective: { ...base.effective, review_level: null } })
+          : wireJson({}, 500);
+      },
+      { path: "/dashboard/acme/repos/t-1?tab=settings" },
+    );
+    try {
+      await press(view.win, editButton(view.win, "depth"));
+      const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"][data-setting="depth"]');
+      const direct = editor()?.querySelector('[data-slot="depth-use-standard"]') as unknown as Element | null;
+      expect(direct?.textContent).toBe("Standard — balanced depth (recommended)");
+
+      await press(view.win, direct);
+      await press(view.win, editorButton(view.win, t("en", "common.save")));
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(JSON.parse(posts(view)[0]?.body ?? "null")).toEqual({ review_level: "default" });
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("depth inline editor saves the picked review_level through the house Select", async () => {
     const view = await mountDetail(
       (wire) => (wire.url.endsWith("/api/targets/t-1") ? wireJson(targetPayload(1)) : wireJson({}, 500)),

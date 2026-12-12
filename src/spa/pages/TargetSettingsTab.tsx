@@ -516,6 +516,22 @@ function RepositorySettingEditor({
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onCancel}>
           {t(locale, "common.cancel")}
         </Button>
+        {settingKey === "depth" && settings.review_level === null && !depthTouched ? (
+          // The picker emits nothing for its own seeded value, so Standard needs its own control.
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            data-slot="depth-use-standard"
+            onClick={() => {
+              setDepth("default");
+              setDepthTouched(true);
+            }}
+          >
+            {levelOptions.find((option) => option.value === "default")?.label}
+          </Button>
+        ) : null}
       </div>
     </div>
   );
