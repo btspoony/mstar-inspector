@@ -428,7 +428,9 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
    * panel open has nothing to refresh.
    */
   useEffect(() => {
-    const onReturn = (): void => {
+    const onReturn = (event: Event): void => {
+      // The initial pageshow is this document's own load, not a return to it.
+      if (event.type === "pageshow" && !(event as PageTransitionEvent).persisted) return;
       if (document.visibilityState === "hidden") return;
       if (parseInstallIntent(window.location.search) === null) return;
       setInstallReturnTick((tick) => tick + 1);

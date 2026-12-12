@@ -837,18 +837,11 @@ export function AppInstallationFlow({
     return () => readOwnership.retire();
   }, [load, readOwnership]);
   /**
-   * The background re-read a configuration step asks for: it never blanks the
-   * panel, and it keeps the draft the reader arranged — appending only what
-   * became ready since the last served payload, never dropping a row and never
-   * restoring one the reader removed. Readiness and the chain are the server's
-   * answers, so this is a read, never an auto-confirm: a Bot that is still not
-   * ready stays in the draft, blocks the confirm and shows its reason.
+   * Paint a re-read without disturbing the arrangement the reader made: only
+   * what became ready since the last served payload joins the draft, never
+   * dropping a row and never restoring one the reader removed.
    */
-  const refreshReadiness = useCallback(async (): Promise<void> => {
-    const request = readOwnership.begin();
-    const payload = await loadInstallationSetup(base, githubAppId);
-    if (!readOwnership.owns(request) || apiBase() !== base) return;
-    if (payload === null) return;
+  const applyReadiness = useCallback((payload: AppInstallationSetupPayload): void => {
     const ready = readyIdsOf(payload);
     // Only what BECAME ready joins the draft: an id the server already offered
     // and the reader left out is the reader's decision, not a new arrival.
@@ -856,7 +849,20 @@ export function AppInstallationFlow({
     servedReady.current = new Set(ready);
     setRead({ kind: "ok", payload });
     setDraft((current) => [...current, ...arrived.filter((id) => !current.includes(id))]);
-  }, [base, githubAppId, readOwnership]);
+  }, []);
+  /**
+   * The background re-read a configuration step asks for: it never blanks the
+   * panel. Readiness and the chain are the server's answers, so this is a read,
+   * never an auto-confirm: a Bot that is still not ready stays in the draft,
+   * blocks the confirm and shows its reason.
+   */
+  const refreshReadiness = useCallback(async (): Promise<void> => {
+    const request = readOwnership.begin();
+    const payload = await loadInstallationSetup(base, githubAppId);
+    if (!readOwnership.owns(request) || apiBase() !== base) return;
+    if (payload === null) return;
+    applyReadiness(payload);
+  }, [applyReadiness, base, githubAppId, readOwnership]);
   /**
    * The return to a parked document — a bfcache restore, a tab switch or a
    * window focus. GitHub's install page and the OAuth hand-off leave this page
@@ -872,11 +878,23 @@ export function AppInstallationFlow({
     const payload = await loadInstallationSetup(base, githubAppId);
     if (!readOwnership.owns(request) || apiBase() !== base) return;
     if (payload === null) return;
+    // A return that leaves the panel on the same open Bots step is not a new
+    // visit: the draft the reader is assembling and the notice it is answering
+    // stay theirs. Only a state transition (GitHub's install landing, an
+    // external completion, a reset) hands the draft back to the server.
+    if (
+      read.kind === "ok" &&
+      read.payload.app.installation.state === "pending" &&
+      payload.app.installation.state === "pending"
+    ) {
+      applyReadiness(payload);
+      return;
+    }
     servedReady.current = new Set(readyIdsOf(payload));
     setRead({ kind: "ok", payload });
     setDraft(payload.selected_bot_ids);
     setNotice(null);
-  }, [base, busy, githubAppId, readOwnership]);
+  }, [applyReadiness, base, busy, githubAppId, read, readOwnership]);
   const seenReturnTick = useRef(returnTick);
   const returnReload = useRef<() => Promise<void>>(async () => {});
   returnReload.current = reloadOnReturn;

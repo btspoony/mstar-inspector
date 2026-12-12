@@ -1968,7 +1968,8 @@ describe("returning to the page", () => {
       expect(stepStatus(page, "bots")).toBe("current");
 
       await act(async () => {
-        page.win.dispatchEvent(new page.win.Event("pageshow"));
+        // A bfcache restore is the only pageshow that is a return.
+        page.win.dispatchEvent(Object.assign(new page.win.Event("pageshow"), { persisted: true }));
       });
       await page.settle();
 
@@ -2002,6 +2003,112 @@ describe("returning to the page", () => {
       });
       await page.settle();
       expect(counts).toEqual({ list: 3, setup: 3 });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("the document's own pageshow is not a return", async () => {
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return json(CONNECTED_READY);
+      },
+    });
+    try {
+      expect(setupReads).toBe(1);
+      await act(async () => {
+        page.win.dispatchEvent(new page.win.Event("pageshow"));
+      });
+      await page.settle();
+      // The document's first pageshow is its load, already read once.
+      expect(setupReads).toBe(1);
+
+      await act(async () => {
+        page.win.dispatchEvent(Object.assign(new page.win.Event("pageshow"), { persisted: true }));
+      });
+      await page.settle();
+      expect(setupReads).toBe(2);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a return to the open Bots step keeps the draft and notice being answered", async () => {
+    let setupReads = 0;
+    const returned = servedSetup({
+      ...CONNECTED_READY,
+      bots: [...CONNECTED_READY.bots, readyChoice("new-bot")],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return json(setupReads === 1 ? CONNECTED_READY : returned);
+      },
+      patch: () =>
+        json(
+          parseAppChainSave({
+            saved: true,
+            refresh_needed: true,
+            key: "apps.installation.savedRefreshNeeded",
+            message: "Bot selection was saved.",
+          }),
+        ),
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      await page.click(confirmButton(page));
+      expect(page.text()).toContain(t("en", "apps.installation.savedRefreshNeeded"));
+
+      await act(async () => {
+        page.win.dispatchEvent(new page.win.Event("focus"));
+      });
+      await page.settle();
+
+      // The read happened, but it painted nothing over the reader's work: the
+      // unsaved draft and the unresolved notice stand, and only the Bot that
+      // became ready while away joined the end.
+      expect(setupReads).toBe(2);
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot", "new-bot"]);
+      expect(page.text()).toContain(t("en", "apps.installation.savedRefreshNeeded"));
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a return that finishes the installation drops the stale draft and notice", async () => {
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return json(setupReads === 1 ? CONNECTED_READY : INSTALLED_SETUP);
+      },
+      patch: () =>
+        json(
+          parseAppChainSave({
+            saved: true,
+            refresh_needed: true,
+            key: "apps.installation.savedRefreshNeeded",
+            message: "Bot selection was saved.",
+          }),
+        ),
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      await page.click(confirmButton(page));
+      expect(page.text()).toContain(t("en", "apps.installation.savedRefreshNeeded"));
+
+      await act(async () => {
+        page.win.dispatchEvent(new page.win.Event("focus"));
+      });
+      await page.settle();
+
+      expect(stepStatus(page, "bots")).toBe("proven");
+      expect(page.text()).not.toContain(t("en", "apps.installation.savedRefreshNeeded"));
     } finally {
       await page.cleanup();
     }
