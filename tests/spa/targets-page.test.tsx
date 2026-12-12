@@ -2825,7 +2825,7 @@ describe("repository review configuration rows (mounted)", () => {
     }
   });
 
-  test("an overridden NULL depth displays Standard with only three choices, and restore still follows the workspace", async () => {
+  test("an untouched save of a legacy NULL depth posts nothing, and a touched one writes the concrete level", async () => {
     const base = {
       ...targetPayload(1, { overrideFlags: { review_level: true } }),
       defaults: { ...targetPayload(1).defaults, review_level: "deep" as const },
@@ -2857,14 +2857,18 @@ describe("repository review configuration rows (mounted)", () => {
     );
     try {
       const row = () => rowBy(view.win, "depth");
+      const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"][data-setting="depth"]');
       expect(row()?.getAttribute("data-state")).toBe("overridden");
-      expect(row()?.textContent).toContain("Standard — balanced depth (recommended)");
-      expect(row()?.textContent).not.toContain("Follow operator default");
 
       await press(view.win, editButton(view.win, "depth"));
-      const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"][data-setting="depth"]');
+      await press(view.win, editorButton(view.win, t("en", "common.save")));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(posts(view)).toHaveLength(0);
+      expect(editor()).toBeNull();
+      expect(row()?.getAttribute("data-state")).toBe("overridden");
+
+      await press(view.win, editButton(view.win, "depth"));
       const trigger = editor()?.querySelector('[role="combobox"]') as unknown as Element | null;
-      expect(trigger?.textContent).toContain("Standard — balanced depth (recommended)");
       await press(view.win, trigger);
       const options = [...view.win.document.querySelectorAll('[role="option"]')];
       expect(options.map((node) => node.textContent)).toEqual([

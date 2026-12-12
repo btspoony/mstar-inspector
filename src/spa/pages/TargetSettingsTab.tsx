@@ -27,9 +27,9 @@ import { reviewDepthOptions } from "./SettingsPage";
 import { settingsOpOutcome } from "./settings-helpers";
 /**
  * The policy answers as the server states them — `effective` and `defaults`
- * share this shape. `effective.review_level: null` means "follow the workspace
- * default", never "unset"; `defaults.review_level` is always concrete (the
- * store normalizes a legacy null to `'default'`).
+ * share this shape. `effective.review_level: null` is a stored legacy override
+ * on a repository row that runs the operator default; `defaults.review_level`
+ * is always concrete (the store normalizes a legacy null to `'default'`).
  */
 export type TargetPolicySettings = {
   trigger_mode: ReviewTriggerMode;
@@ -336,6 +336,7 @@ function RepositorySettingEditor({
   const containerRef = useRef<HTMLDivElement>(null);
   const [trigger, setTrigger] = useState(settings.trigger_mode);
   const [depth, setDepth] = useState<ReviewLevel>(settings.review_level ?? "default");
+  const [depthTouched, setDepthTouched] = useState(false);
   const [score, setScore] = useState(String(settings.check_min_score));
   const [verdicts, setVerdicts] = useState<string[]>([...settings.check_pass_verdicts]);
   const [switchOn, setSwitchOn] = useState(
@@ -355,6 +356,11 @@ function RepositorySettingEditor({
     if (settingKey === "trigger") {
       await onSave({ trigger_mode: trigger });
     } else if (settingKey === "depth") {
+      // A legacy NULL keeps running the operator default; only an explicit pick rewrites it.
+      if (settings.review_level === null && !depthTouched) {
+        onCancel();
+        return;
+      }
       await onSave({ review_level: depth });
     } else if (settingKey === "gate") {
       const raw = score.trim();
@@ -413,7 +419,10 @@ function RepositorySettingEditor({
           <Select
             value={depth}
             disabled={busy}
-            onValueChange={(value) => setDepth(value as ReviewLevel)}
+            onValueChange={(value) => {
+              setDepth(value as ReviewLevel);
+              setDepthTouched(true);
+            }}
           >
             <SelectTrigger aria-label={t(locale, "settings.reviewDepth")} className="max-w-full">
               <SelectValue>
