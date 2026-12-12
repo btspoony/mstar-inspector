@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.4.11",
-    "extracted": "2026-12-10",
+    "version": "19.5.1",
+    "extracted": "2026-12-11",
     "upstream": [
       "src/compat/rules/auth/*.kdl — every `login \"api-key\"` block carrying a `validate \"models-endpoint\"` entry",
       "src/compat/rules.json — the compiled auth rules (login kind + validate entry)"
@@ -53,6 +53,10 @@
     },
     {
       "id": "coralbricks",
+      "url": "https://inference.coralbricks.ai/v1/models"
+    },
+    {
+      "id": "coralbricks-subscription",
       "url": "https://inference.coralbricks.ai/v1/models"
     },
     {
