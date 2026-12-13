@@ -1,4 +1,5 @@
 import { isReviewLevel, REVIEW_LEVELS, REVIEW_SEATS, type ReviewLevel } from "../../packages/shared/src/runtime";
+import { normalizeRfc3339 } from "../contracts/rfc3339";
 import {
   DEFAULT_CHECK_MIN_SCORE,
   isCheckMinScoreValue,
@@ -67,6 +68,33 @@ export const COMMENT_CLAIM_ATTEMPTS_MAX = 10;
 export const COMMENT_CLAIM_OUTBOX_MIN = 1;
 export const COMMENT_CLAIM_OUTBOX_MAX = 100;
 const COMMENT_CLAIM_TARGET = "review.comment_claim.budgets";
+
+/** PK of the review-result signal sender's retry base (architecture §4.5). */
+export const REVIEW_SIGNAL_RETRY_KEY = "review.signal.retry_ms";
+/** PK of the sender-attempt cap before a signal row is filed failed. */
+export const REVIEW_SIGNAL_ATTEMPTS_KEY = "review.signal.max_attempts";
+/** PK of the rows one sweep posts (also the per-statement backfill cap). */
+export const REVIEW_SIGNAL_OUTBOX_KEY = "review.signal.outbox_cap";
+/** PK of the authorized backfill window's start; absent = backfill off. */
+export const REVIEW_SIGNAL_BACKFILL_FROM_KEY = "review.signal.backfill_from";
+/** PK of the authorized backfill window's end; absent = backfill off. */
+export const REVIEW_SIGNAL_BACKFILL_TO_KEY = "review.signal.backfill_to";
+/** Absent retry row: the §4.5 one-minute backoff base. */
+export const REVIEW_SIGNAL_RETRY_DEFAULT = 60_000;
+/** Absent attempts row: eight attempts before a signal is filed exhausted. */
+export const REVIEW_SIGNAL_ATTEMPTS_DEFAULT = 8;
+/** Absent outbox row: fifty signals posted per sweep. */
+export const REVIEW_SIGNAL_OUTBOX_DEFAULT = 50;
+/** Range of a stored retry base: under 30 s would race an in-flight POST. */
+export const REVIEW_SIGNAL_RETRY_MIN = 30_000;
+export const REVIEW_SIGNAL_RETRY_MAX = 3_600_000;
+/** Range of a stored attempt cap. */
+export const REVIEW_SIGNAL_ATTEMPTS_MIN = 1;
+export const REVIEW_SIGNAL_ATTEMPTS_MAX = 20;
+/** Range of a stored outbox batch size. */
+export const REVIEW_SIGNAL_OUTBOX_MIN = 1;
+export const REVIEW_SIGNAL_OUTBOX_MAX = 500;
+const REVIEW_SIGNAL_TARGET = "review.signal.outbox";
 
 /** PK of the operator default review-depth row. */
 export const REVIEW_LEVEL_KEY = "review.level.default";
@@ -1301,6 +1329,256 @@ export async function setCommentClaimSettings(
     db.prepare(SYSTEM_UPSERT_SQL).bind(COMMENT_CLAIM_OUTBOX_KEY, String(value.outboxCap), now, actor),
   ]);
   return value;
+}
+
+/**
+ * The review-result signal sender settings (architecture §4.5) and whether the
+ * stored rows could be trusted. Global like the comment-claim trio — one outbox
+ * per deployment. `degraded: true` means at least one stored value was untrusted
+ * or the read failed, so ALL answers are the documented defaults and the backfill
+ * window is OFF: a broken read must never widen a retry bound or authorize a
+ * backfill.
+ */
+export type ReviewSignalSettings = {
+  retryMs: number;
+  maxAttempts: number;
+  outboxCap: number;
+  /** Normalized RFC 3339 UTC instant, or `null` (window off). */
+  backfillFrom: string | null;
+  backfillTo: string | null;
+  degraded: boolean;
+};
+
+/** The group an accepted write carries; `null` on either instant means off. */
+export type ReviewSignalValues = Omit<ReviewSignalSettings, "degraded">;
+
+const REVIEW_SIGNAL_KEYS = [
+  REVIEW_SIGNAL_RETRY_KEY,
+  REVIEW_SIGNAL_ATTEMPTS_KEY,
+  REVIEW_SIGNAL_OUTBOX_KEY,
+  REVIEW_SIGNAL_BACKFILL_FROM_KEY,
+  REVIEW_SIGNAL_BACKFILL_TO_KEY,
+] as const;
+
+function degradedReviewSignalSettings(): ReviewSignalSettings {
+  return {
+    retryMs: REVIEW_SIGNAL_RETRY_DEFAULT,
+    maxAttempts: REVIEW_SIGNAL_ATTEMPTS_DEFAULT,
+    outboxCap: REVIEW_SIGNAL_OUTBOX_DEFAULT,
+    backfillFrom: null,
+    backfillTo: null,
+    degraded: true,
+  };
+}
+
+/**
+ * One stored instant. `present: false` is an absent row (the documented "off");
+ * `instant: null` with `present: true` is a stored value the parse cannot trust.
+ */
+function parseStoredInstant(value: unknown): { present: boolean; instant: string | null } {
+  if (value === undefined || value === null) return { present: false, instant: null };
+  if (typeof value !== "string") return { present: true, instant: null };
+  return { present: true, instant: normalizeRfc3339(value) ?? null };
+}
+
+/**
+ * All five signal settings parsed from one settings read. Only absent rows are
+ * the defaults; a field the read could not supply, a present value the parse
+ * cannot trust, a half-configured backfill window or a window whose start is
+ * after its end answers the documented defaults with `degraded: true` and the
+ * backfill OFF — the sweep must still send live signals, and nothing may
+ * authorize a backfill the operator did not state.
+ */
+export function parseReviewSignalSettings(
+  settings: RuntimeSettings | null,
+): ReviewSignalSettings {
+  if (settings === null) return degradedReviewSignalSettings();
+  if (REVIEW_SIGNAL_KEYS.some((key) => settings.has(key) && settings.get(key) === undefined)) {
+    return degradedReviewSignalSettings();
+  }
+  const retryMs = parseInRange(
+    settings.get(REVIEW_SIGNAL_RETRY_KEY),
+    REVIEW_SIGNAL_RETRY_MIN,
+    REVIEW_SIGNAL_RETRY_MAX,
+  );
+  const maxAttempts = parseInRange(
+    settings.get(REVIEW_SIGNAL_ATTEMPTS_KEY),
+    REVIEW_SIGNAL_ATTEMPTS_MIN,
+    REVIEW_SIGNAL_ATTEMPTS_MAX,
+  );
+  const outboxCap = parseInRange(
+    settings.get(REVIEW_SIGNAL_OUTBOX_KEY),
+    REVIEW_SIGNAL_OUTBOX_MIN,
+    REVIEW_SIGNAL_OUTBOX_MAX,
+  );
+  if (Number.isNaN(retryMs) || Number.isNaN(maxAttempts) || Number.isNaN(outboxCap)) {
+    return degradedReviewSignalSettings();
+  }
+
+  const from = parseStoredInstant(settings.get(REVIEW_SIGNAL_BACKFILL_FROM_KEY));
+  const to = parseStoredInstant(settings.get(REVIEW_SIGNAL_BACKFILL_TO_KEY));
+  // A window is both ends or neither; a lone end and an unreadable stored value
+  // are degradations, and an inverted window authorizes nothing.
+  if (from.present !== to.present) return degradedReviewSignalSettings();
+  if ((from.present && from.instant === null) || (to.present && to.instant === null)) {
+    return degradedReviewSignalSettings();
+  }
+  if (from.instant !== null && to.instant !== null && from.instant > to.instant) {
+    return degradedReviewSignalSettings();
+  }
+
+  return {
+    retryMs: retryMs ?? REVIEW_SIGNAL_RETRY_DEFAULT,
+    maxAttempts: maxAttempts ?? REVIEW_SIGNAL_ATTEMPTS_DEFAULT,
+    outboxCap: outboxCap ?? REVIEW_SIGNAL_OUTBOX_DEFAULT,
+    backfillFrom: from.instant,
+    backfillTo: to.instant,
+    degraded: false,
+  };
+}
+
+/** All five signal settings in ONE statement (one read per sweep). */
+export async function getReviewSignalSettings(db: DashboardD1): Promise<ReviewSignalSettings> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT (SELECT value FROM review_runtime_settings WHERE key = ?1) AS retry_value,
+                (SELECT value FROM review_runtime_settings WHERE key = ?2) AS attempts_value,
+                (SELECT value FROM review_runtime_settings WHERE key = ?3) AS outbox_value,
+                (SELECT value FROM review_runtime_settings WHERE key = ?4) AS backfill_from_value,
+                (SELECT value FROM review_runtime_settings WHERE key = ?5) AS backfill_to_value`,
+      )
+      .bind(
+        REVIEW_SIGNAL_RETRY_KEY,
+        REVIEW_SIGNAL_ATTEMPTS_KEY,
+        REVIEW_SIGNAL_OUTBOX_KEY,
+        REVIEW_SIGNAL_BACKFILL_FROM_KEY,
+        REVIEW_SIGNAL_BACKFILL_TO_KEY,
+      )
+      .first<{
+        retry_value?: unknown;
+        attempts_value?: unknown;
+        outbox_value?: unknown;
+        backfill_from_value?: unknown;
+        backfill_to_value?: unknown;
+      }>();
+    return parseReviewSignalSettings(
+      row === null
+        ? missingSettingRow([...REVIEW_SIGNAL_KEYS])
+        : new Map([
+            [REVIEW_SIGNAL_RETRY_KEY, row.retry_value],
+            [REVIEW_SIGNAL_ATTEMPTS_KEY, row.attempts_value],
+            [REVIEW_SIGNAL_OUTBOX_KEY, row.outbox_value],
+            [REVIEW_SIGNAL_BACKFILL_FROM_KEY, row.backfill_from_value],
+            [REVIEW_SIGNAL_BACKFILL_TO_KEY, row.backfill_to_value],
+          ]),
+    );
+  } catch {
+    return parseReviewSignalSettings(null);
+  }
+}
+
+const REVIEW_SIGNAL_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.review_signal.set', 'runtime', '${REVIEW_SIGNAL_TARGET}',
+          json_object('before', json_object(
+                      'retryMs', ${storedBudgetSql("?9", "NULL", REVIEW_SIGNAL_RETRY_MIN, REVIEW_SIGNAL_RETRY_MAX)},
+                      'maxAttempts', ${storedBudgetSql("?10", "NULL", REVIEW_SIGNAL_ATTEMPTS_MIN, REVIEW_SIGNAL_ATTEMPTS_MAX)},
+                      'outboxCap', ${storedBudgetSql("?11", "NULL", REVIEW_SIGNAL_OUTBOX_MIN, REVIEW_SIGNAL_OUTBOX_MAX)},
+                      'backfillFrom', (SELECT value FROM review_runtime_settings WHERE key = ?12),
+                      'backfillTo', (SELECT value FROM review_runtime_settings WHERE key = ?13)),
+                      'after', json_object('retryMs', ?3, 'maxAttempts', ?4, 'outboxCap', ?5,
+                                           'backfillFrom', ?6, 'backfillTo', ?7)),
+          ?8)`;
+
+/**
+ * Write all five signal settings. An out-of-range number, an unreadable instant,
+ * a lone window end or a window whose start is after its end refuses the whole
+ * write (`invalid_value`) with no row and no audit entry. An accepted group is
+ * audited with the actor in ONE batch; a `null` instant DELETES its row, which
+ * is how the operator turns the backfill off.
+ */
+export async function setReviewSignalSettings(
+  db: DashboardD1,
+  value: ReviewSignalValues,
+  actor: string,
+): Promise<ReviewSignalValues> {
+  if (!isIntegerIn(value.retryMs, REVIEW_SIGNAL_RETRY_MIN, REVIEW_SIGNAL_RETRY_MAX)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `signal retry window must be an integer in ${REVIEW_SIGNAL_RETRY_MIN}..${REVIEW_SIGNAL_RETRY_MAX}`,
+    );
+  }
+  if (!isIntegerIn(value.maxAttempts, REVIEW_SIGNAL_ATTEMPTS_MIN, REVIEW_SIGNAL_ATTEMPTS_MAX)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `signal attempts must be an integer in ${REVIEW_SIGNAL_ATTEMPTS_MIN}..${REVIEW_SIGNAL_ATTEMPTS_MAX}`,
+    );
+  }
+  if (!isIntegerIn(value.outboxCap, REVIEW_SIGNAL_OUTBOX_MIN, REVIEW_SIGNAL_OUTBOX_MAX)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `signal outbox cap must be an integer in ${REVIEW_SIGNAL_OUTBOX_MIN}..${REVIEW_SIGNAL_OUTBOX_MAX}`,
+    );
+  }
+  const instants = [value.backfillFrom, value.backfillTo];
+  for (const instant of instants) {
+    if (instant !== null && normalizeRfc3339(instant) === undefined) {
+      throw new RuntimeConfigError(
+        "invalid_value",
+        "a backfill bound must be an RFC 3339 instant, or empty to turn the backfill off",
+      );
+    }
+  }
+  const backfillFrom = value.backfillFrom === null ? null : normalizeRfc3339(value.backfillFrom) ?? null;
+  const backfillTo = value.backfillTo === null ? null : normalizeRfc3339(value.backfillTo) ?? null;
+  if ((backfillFrom === null) !== (backfillTo === null)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      "the backfill window needs both bounds, or neither to turn it off",
+    );
+  }
+  if (backfillFrom !== null && backfillTo !== null && backfillFrom > backfillTo) {
+    throw new RuntimeConfigError("invalid_value", "the backfill window start must not be after its end");
+  }
+  const now = new Date().toISOString();
+  // A null instant turns its row off; keeping the row would leave a window half
+  // stated after the operator cleared it.
+  const instantStatement = (key: string, instant: string | null): DashboardD1Statement =>
+    instant === null
+      ? db.prepare(`DELETE FROM review_runtime_settings WHERE key = ?`).bind(key)
+      : db.prepare(SYSTEM_UPSERT_SQL).bind(key, instant, now, actor);
+  const statements = [
+    db.prepare(REVIEW_SIGNAL_AUDIT_SQL).bind(
+      crypto.randomUUID(),
+      actor,
+      value.retryMs,
+      value.maxAttempts,
+      value.outboxCap,
+      backfillFrom,
+      backfillTo,
+      now,
+      REVIEW_SIGNAL_RETRY_KEY,
+      REVIEW_SIGNAL_ATTEMPTS_KEY,
+      REVIEW_SIGNAL_OUTBOX_KEY,
+      REVIEW_SIGNAL_BACKFILL_FROM_KEY,
+      REVIEW_SIGNAL_BACKFILL_TO_KEY,
+    ),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(REVIEW_SIGNAL_RETRY_KEY, String(value.retryMs), now, actor),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(REVIEW_SIGNAL_ATTEMPTS_KEY, String(value.maxAttempts), now, actor),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(REVIEW_SIGNAL_OUTBOX_KEY, String(value.outboxCap), now, actor),
+    instantStatement(REVIEW_SIGNAL_BACKFILL_FROM_KEY, backfillFrom),
+    instantStatement(REVIEW_SIGNAL_BACKFILL_TO_KEY, backfillTo),
+  ];
+  await db.batch(statements);
+  return {
+    retryMs: value.retryMs,
+    maxAttempts: value.maxAttempts,
+    outboxCap: value.outboxCap,
+    backfillFrom,
+    backfillTo,
+  };
 }
 
 const RECHECK_ASSIGNMENT_AUDIT_SQL = `

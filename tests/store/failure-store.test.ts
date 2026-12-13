@@ -10,6 +10,7 @@ import {
   type AdmissionDropReason,
   type ReviewFailureInput,
 } from "../../src/store/failure-store";
+import { APP_VERSION } from "../../src/version";
 import { createMigratedTestD1, seedBot, seedTarget } from "./helpers";
 
 const TARGET_ID = "target-failures";
@@ -60,6 +61,8 @@ describe("createFailureStore", () => {
       message: "the review did not complete",
       track_id: expect.any(String),
       error: "not valid ReviewOutput JSON",
+      // The build that WROTE the row, captured at event creation (0167 §7).
+      app_version: APP_VERSION,
     });
     expect(typeof rows[0]!.id).toBe("string");
     expect(rows[0]!.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
@@ -283,8 +286,12 @@ describe("review_failures error_code / track_id (0106)", () => {
       },
       "attempt-settled",
     ).run();
-    const row = db.raw.query("SELECT error_code, track_id FROM review_failures").get();
-    expect(row).toEqual({ error_code: "review.internal.unclassified", track_id: "attempt-settled" });
+    const row = db.raw.query("SELECT error_code, track_id, app_version FROM review_failures").get();
+    expect(row).toEqual({
+      error_code: "review.internal.unclassified",
+      track_id: "attempt-settled",
+      app_version: APP_VERSION,
+    });
   });
 
   test("0106 indexes (error_code, created_at) and both columns are nullable", async () => {

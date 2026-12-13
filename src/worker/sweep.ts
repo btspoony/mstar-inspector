@@ -8,9 +8,21 @@ import {
 import type { ConsumerLog } from "../pipeline/consumer";
 import { writeWorkerLog } from "../observability/workers-log";
 import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
+import {
+  backfillReviewSignals,
+  flushReviewSignalOutbox,
+  type ReviewSignalDeps,
+  type ReviewSignalLogFields,
+} from "./review-signals";
 import { createReviewBotsStore } from "../dashboard/apps-store";
 import { expireLapsedInvites } from "../dashboard/invite-store";
-import { getMaintenanceMode, getSweepSettings, maintenanceClosed, reviewRunState } from "../dashboard/runtime-config-store";
+import {
+  getMaintenanceMode,
+  getReviewSignalSettings,
+  getSweepSettings,
+  maintenanceClosed,
+  reviewRunState,
+} from "../dashboard/runtime-config-store";
 import { retryMaintenanceReplay } from "../admin/maintenance-replay";
 import { pruneExpiredInflight } from "../store/inflight-store";
 import { expireCreditLots, releaseExpiredCreditHolds } from "../store/billing-credits";
@@ -205,6 +217,7 @@ export type SweepLog = {
       | SweepMaintenanceReplayFields
       | SweepInflightFields
       | SweepCreditFields
+      | ReviewSignalLogFields
       | CommentClaimSettingsLogFields,
     msg?: Parameters<ConsumerLog["warn"]>[1],
   ) => void;
@@ -263,6 +276,12 @@ export type SweepDeps = {
    * behaviour; the scheduled handler always passes the resolved mode.
    */
   mode?: DeploymentMode;
+  /**
+   * The Console signal endpoint and its `mos_` source credential, both Worker
+   * secrets. Absent means the review-result signal lane is off: no sender, no
+   * POST, and the outbox rows accumulate harmlessly until it is configured.
+   */
+  signal?: ReviewSignalDeps;
 };
 
 export type SweepResult = {
@@ -561,6 +580,40 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
         );
       }
     }
+  }
+  // The review-result signal lane, right after the comment-claim outbox and only
+  // when both secrets are configured. It is warn-only and owns nothing but its
+  // own rows, so a Console outage never touches a review or this sweep's result.
+  // Its three tunables come from the operator group (defaults on a degraded read),
+  // so a broken settings read can neither widen a retry bound nor stop a send.
+  if (deps.signal !== undefined) {
+    const signal = await getReviewSignalSettings(db);
+    // Backfill runs before the send so rows it writes are due in this pass. A
+    // degraded read has no window (the parser turns it off), and the operator
+    // turns it off by clearing both bounds.
+    if (!signal.degraded && signal.backfillFrom !== null && signal.backfillTo !== null) {
+      await backfillReviewSignals(
+        db,
+        deps.signal,
+        {
+          fromMs: Date.parse(signal.backfillFrom),
+          toMs: Date.parse(signal.backfillTo),
+          cap: signal.outboxCap,
+        },
+        log,
+      );
+    }
+    await flushReviewSignalOutbox(
+      db,
+      deps.signal,
+      {
+        retryMs: signal.retryMs,
+        maxAttempts: signal.maxAttempts,
+        outboxCap: signal.outboxCap,
+        webhookTimeoutMs: settings.webhookTimeoutMs,
+      },
+      log,
+    );
   }
   const windowModifier = `-${settings.windowHours} hours`;
   const { results: stageRows } = await db

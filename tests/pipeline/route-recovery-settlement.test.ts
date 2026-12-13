@@ -25,6 +25,7 @@ import {
   settlementRecordInsertStatement,
 } from "../../src/store/review-route-store";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import { APP_VERSION } from "../../src/version";
 import { idemKey } from "../../src/contracts/idem";
 import {
   HANDOFF_RECOVERY_AFTER_MS,
@@ -55,6 +56,13 @@ let h = createConsumerHarness();
 beforeEach(() => {
   h = createConsumerHarness();
 });
+
+/** Every row of the review signal outbox (0167) this pass wrote. */
+function signalRows(db: TestD1): Array<Record<string, unknown>> {
+  return db.raw.query("SELECT * FROM review_signal_outbox ORDER BY event_id").all() as Array<
+    Record<string, unknown>
+  >;
+}
 
 /** The delivery-scoped abandonment rows one delivery holds (0 or 1). */
 function abandonmentCount(db: TestD1, deliveryKey: string): number {
@@ -2159,10 +2167,30 @@ describe("a persisted launch that never staged a publication", () => {
     expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
     expect(unpublishedSettlement(db).settled_ms).toEqual(expect.any(Number));
     expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
+    // The settle-once statement is also the outbox's write point: one row, the
+    // cause and stage snapshotted from the record this pass just made durable,
+    // and the version the attempt was RESERVED under.
+    expect(signalRows(db)).toHaveLength(1);
+    expect(signalRows(db)[0]).toMatchObject({
+      event_id: UNPUBLISHED_ATTEMPT,
+      kind: "failure",
+      cause: failureRows(db)[0]!.error_code,
+      stage: failureRows(db)[0]!.stage,
+      app_version: APP_VERSION,
+      owner: TEST_OWNER,
+      repo: TEST_REPO,
+      pr_number: TEST_PR_NUMBER,
+      head_sha: payload.head_sha,
+      occurred_ms: WINDOW_CLOSED_AT - 900_000,
+      settlement: "settled",
+      origin: "live",
+      state: "pending",
+    });
 
     // note: Completed: a second pass writes nothing more.
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 60_000);
     expect(failureRows(db)).toHaveLength(1);
+    expect(signalRows(db)).toHaveLength(1);
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const unpublishedReplays = routeFactsOf(db, "reconcile_settlement_replayed");
     expect(unpublishedReplays).toHaveLength(1);

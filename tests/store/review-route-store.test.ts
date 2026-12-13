@@ -27,6 +27,7 @@ import {
   recordForeignPublication,
 } from "../../src/store/review-route-store";
 import { createFailureStore, type ReviewFailureInput } from "../../src/store/failure-store";
+import { APP_VERSION } from "../../src/version";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 
@@ -133,6 +134,42 @@ describe("settlement cleanup ownership", () => {
     await recordForeignPublication(db, { attemptId, publicationId: "publication-winner", nowMs: 2_000 });
     const handoff = await readAttemptHandoff(db, deliveryKeyOf(payloadFor()));
     expect(handoff?.foreignPublicationId).toBe("publication-winner");
+  });
+});
+
+describe("the reserving build's version (0167)", () => {
+  test("the one handoff insert binds APP_VERSION; a redelivery never rewrites it", async () => {
+    const db = createMigratedTestD1();
+    seedTargetOnce(db);
+    await seedHandoff(db, "attempt-version");
+
+    const reserved = db.raw
+      .prepare("SELECT app_version FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get("attempt-version") as { app_version: string | null };
+    expect(reserved.app_version).toBe(APP_VERSION);
+
+    // A pre-0167 row keeps its NULL: the redelivery's INSERT conflicts and the
+    // anchor UPDATE touches the deadline only, so a later build's version never
+    // claims an attempt it did not reserve.
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('legacy-key', 'legacy-attempt', '{}', 'owed', 1, 1)`,
+      )
+      .run();
+    await reserveAttemptHandoff(db, {
+      deliveryKey: "legacy-key",
+      attemptId: "another-attempt",
+      payload: payloadFor(),
+      nowMs: 2,
+      createdMs: 2,
+      deadlineMs: 3,
+      enqueuedMs: null,
+    });
+    const legacy = db.raw
+      .prepare("SELECT attempt_id, deadline_ms, app_version FROM review_attempt_handoffs WHERE delivery_key = 'legacy-key'")
+      .get() as { attempt_id: string; deadline_ms: number; app_version: string | null };
+    expect(legacy).toEqual({ attempt_id: "legacy-attempt", deadline_ms: 3, app_version: null });
   });
 });
 

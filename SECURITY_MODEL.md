@@ -47,6 +47,20 @@ Deployment shape that matters: **SaaS multi-tenant (`DEPLOYMENT_MODE=saas`)** **
 - Workspace gate classifies principal (member / invitee / outsider / operator-granted / operator-denied) before dispatch; support grants are time-boxed and read-only; the workspace gate records audit events for operator access (`support.read`, `support.forbidden`, `support.denied`), not for ordinary member requests. SPA shell loads (`serveSpaIndex`, `src/worker/spa-dispatch.ts`) check support access without recording an audit event.
 - Fail-closed when bindings or secrets are missing; safe same-origin Referer redirects.
 - One-shot sandbox per attempt, no secrets baked into the image.
+- Review-result signals leave Inspector through a closed envelope: every field is
+  a closed enum or a shape-checked identifier (`review-result/v1`), so no error
+  text, stack trace, runner output, path, branch name, login, workspace/target/bot
+  id, token or URL can enter it, and the Console owns every human-readable
+  sentence. The outbox row is a snapshot of identifiers only; the triggers that
+  write it cannot throw on a valid row, so a malformed source is refused by the
+  sender (`failed` / `invalid-row`) rather than at the write point.
+- The Console endpoint and its `mos_` source credential are two optional Worker
+  secrets: absent = the lane is off, neither is ever logged, both are
+  exact-redacted from every warn detail, and only a `mos_` source token can post to
+  `/signals` (the deployment token never admits a signal; Console-side). The
+  seven-day backfill selects only facts already durable in D1 and reports every
+  historical signal as `app_version: "unknown"` — no version is inferred from a
+  deploy date.
 
 ## Out of scope / accepted risk
 - **Users listed in `PLATFORM_OPERATORS` are fully trusted** **(owner)**: issues that require operator status are accepted. Non-operators reaching operator functions, or a support grant exceeding read-only scope, remain in scope.

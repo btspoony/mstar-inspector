@@ -176,8 +176,10 @@ production path itself, both ahead of its first mutating command:
   re-capture), `OAUTH_CLIENT_SECRET` / `DASHBOARD_SESSION_SECRET` /
   `DASHBOARD_ENCRYPTION_KEY` on the required-secret preflight and the
   required-secrets write, `DASHBOARD_ENCRYPTION_KEY` alone on the
-  encryption-key gate that proves it usable, and `ALERT_WEBHOOK_URL` on its single
-  bind-or-null-delete step — never on the job. No step that runs third-party
+  encryption-key gate that proves it usable, `ALERT_WEBHOOK_URL` on its single
+  bind-or-null-delete step, and `OPS_CONSOLE_SIGNAL_URL` /
+  `OPS_CONSOLE_SIGNAL_TOKEN` on their own bind-or-null-delete step — never on the
+  job. No step that runs third-party
   action code (`actions/checkout`, `oven-sh/setup-bun`,
   `actions/upload-artifact`) therefore has a secret in its environment, and
   those three actions are pinned to commit SHAs — the release tag kept in a
@@ -366,6 +368,8 @@ plan, and both rejected for now in favour of the applied approval gate.
    | `DASHBOARD_SESSION_SECRET` | secret | **new** random (`openssl rand -base64 32`) |
    | `DASHBOARD_ENCRYPTION_KEY` | secret | **new** random (`openssl rand -base64 32`) — production D1 starts empty (step 1) |
    | `ALERT_WEBHOOK_URL` | secret | optional; unset = log-only alerting (§ Ops config) |
+   | `OPS_CONSOLE_SIGNAL_URL` | secret | optional; the Console `/signals` endpoint. Unset = the review-result signal lane is off (§ Ops config) |
+   | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | optional; the Console `mos_` source credential for `review-result`. Unset = the lane is off |
 
    **Resolution order — environment, then repository, then organization.**
    GitHub resolves `secrets.X` for a job under `environment: production` as
@@ -576,7 +580,8 @@ restores by hand.
   then
   re-injects the **current `production` environment secrets** (all four
   required ones, plus
-  `ALERT_WEBHOOK_URL` written when that secret is set and **deleted** when it is
+  `ALERT_WEBHOOK_URL`, `OPS_CONSOLE_SIGNAL_URL` and `OPS_CONSOLE_SIGNAL_TOKEN`
+  written when each secret is set and **deleted** when it is
   not). Before dispatching, review the `production` environment's secrets
   and `env.production.vars` **at that tag**; rotate anything the older values
   would silently restore.
@@ -1257,6 +1262,8 @@ bulk` writes, and what `src/worker/env.ts` reads) stay unchanged:
 | `DASHBOARD_SESSION_SECRET` | `DASHBOARD_SESSION_SECRET` | secret | dashboard | session-cookie HMAC key |
 | `DASHBOARD_ENCRYPTION_KEY` | `DASHBOARD_ENCRYPTION_KEY` | secret | multi-App | AES-256-GCM master key for D1-stored App credentials |
 | `ALERT_WEBHOOK_URL` | `ALERT_WEBHOOK_URL` | secret | no — **NEW** | ops sweep alert webhook; unset = log-only alerting (§ Ops config) |
+| `OPS_CONSOLE_SIGNAL_URL` | `OPS_CONSOLE_SIGNAL_URL` | secret | no — **NEW** | Console `/signals` endpoint for review-result signals; unset = lane off (§ Ops config) |
+| `OPS_CONSOLE_SIGNAL_TOKEN` | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | no — **NEW** | Console `mos_` source credential (`review-result`); unset = lane off |
 
 The Deploy workflow maps `vars.OAUTH_CLIENT_ID` →
 `env.OAUTH_CLIENT_ID` → `GITHUB_OAUTH_CLIENT_ID` in the bulk payload (same
@@ -1290,7 +1297,9 @@ secret **deletion**, so empty values must never reach it. `ALERT_WEBHOOK_URL`
 is optional: when the GitHub Secret is set the workflow writes it to the
 Worker; when it is absent the workflow **deletes** it from the Worker (a
 previously set webhook does not linger) and the Worker falls back to log-only
-alerting (§ Ops config).
+alerting (§ Ops config). `OPS_CONSOLE_SIGNAL_URL` / `OPS_CONSOLE_SIGNAL_TOKEN`
+follow the same rule in one step of their own: set = written, absent = deleted,
+and the signal lane runs only while BOTH are present on the Worker.
 
 **Recorded Worker version = the one live after the secret uploads.** Every
 `wrangler secret bulk` call creates **and immediately deploys** a new Worker
@@ -3322,6 +3331,43 @@ behave.
   lifecycle-recovery stage below does write its own D1 journal rows and may
   call GitHub, strictly within its own bounds.)
 
+### Review-result signals (Inspector → Console)
+
+Every terminal review fact is written to `review_signal_outbox` by migration
+`0167`'s triggers (a settlement, a settlement dead letter, or a failure row that
+belongs to no attempt; architecture note `review-result-monitoring-architecture`
+§4.2–§4.4 owns the shapes). The
+`*/15 * * * *` sweep then runs ONE bounded sender lane after the comment-claim
+outbox, and only while both `OPS_CONSOLE_SIGNAL_URL` and
+`OPS_CONSOLE_SIGNAL_TOKEN` are set on the Worker:
+
+- The lane posts each due row (at most `outbox_cap`, default 50) to
+  `<OPS_CONSOLE_SIGNAL_URL>` (`POST /signals`) as the exact
+  `review-result/v1` envelope, with `Authorization: Bearer <token>`. No field is
+  free text: the body carries the closed enums and shape-checked identifiers
+  only, and a row whose values fail those shapes is filed `failed` /
+  `invalid-row` instead of posted.
+- **A 2xx is a delivery only with the Console's exact
+  `{"accepted":true,"event_id":"<uuid>"}` body.** A rolled-back Console answers
+  an unknown path with the SPA `index.html` at `200`; that is a retry, so no
+  signal can vanish while looking delivered.
+- A permanent rejection (`400`/`413`/`422`) files the row `failed` with
+  `last_error = "http <status> <category>"` (never the response body). `401`,
+  `429`, `5xx`, timeouts and network errors retry with a bounded exponential
+  backoff (`review.signal.retry_ms · 2^(attempts−1)`, capped at six hours) until
+  `review.signal.max_attempts`, then the row is filed `failed` / `exhausted`.
+  `sent` and `failed` rows are kept: they are the replay source and the audit
+  trail.
+- The lane is warn-only. A Console outage logs one redacted
+  `review_signal_outbox_failed` line and leaves the rows pending; it never
+  changes `runSweep`'s result, a review outcome, or a settlement. Neither the
+  token nor the endpoint is ever logged, and both are exact-redacted from every
+  warn detail.
+- Absent or half-configured secrets = the lane is off and the outbox rows
+  accumulate harmlessly. The seven-day backfill uses the same outbox and the
+  same lane; it is activated by the `review.signal.backfill_from` /
+  `review.signal.backfill_to` runtime settings (Admin → Runtime), not by code.
+
 ### Lifecycle recovery (§7.11.1)
 
 The same `*/15 * * * *` trigger runs a second, independent stage after the
@@ -3410,6 +3456,12 @@ never created while paused. The same-name duplicate-run possibility above
 
 ### Secrets inventory delta
 
+- `OPS_CONSOLE_SIGNAL_URL` and `OPS_CONSOLE_SIGNAL_TOKEN` (NEW, optional, secret
+  class): the ops Console's `/signals` endpoint and its `mos_` source credential
+  (`review-result`). Both as GitHub Secrets; the Deploy workflows write each to
+  the Worker when set and delete it when unset, and the review-result signal lane
+  runs only while both are present. Unset = the lane is off and the outbox rows
+  accumulate harmlessly.
 - `ALERT_WEBHOOK_URL` (NEW, optional, secret class): generic alert webhook
   for the sweep — set as a GitHub Secret (the Deploy workflow writes it to
   the Worker when set and deletes it when unset, so removing the GitHub

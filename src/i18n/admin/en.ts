@@ -107,6 +107,25 @@ export const enAdmin = {
         "Effective on the next sweep: retry after {retry} ms, {attempts} attempts, {outbox} claims per sweep.",
       claimUnreadable:
         "The stored comment-trigger recovery settings could not be read, so the documented defaults are in use. Entering values in range saves new ones, and retrying the read re-checks the rows.",
+      signalTitle: "Review-result signals",
+      signalDescription:
+        "How the sweep sends each terminal review fact to the ops Console: the retry backoff base, how many attempts before a signal is filed failed, how many signals one sweep posts, and the authorized backfill window (both instants, or empty to turn it off). Save applies on the next sweep.",
+      signalRetryLabel: "Retry base (ms)",
+      signalAttemptsLabel: "Max attempts",
+      signalOutboxLabel: "Signals per sweep",
+      signalBackfillFromLabel: "Backfill from",
+      signalBackfillToLabel: "Backfill to",
+      signalBackfillHint:
+        "Backfill bounds are RFC 3339 instants (UTC). Leave both empty to keep the backfill off; one bound alone is refused.",
+      signalSave: "Save",
+      signalSaved: "Saved.",
+      signalFailed: "Could not change the review-result signal settings.",
+      signalCurrent:
+        "Effective on the next sweep: retry base {retry} ms, {attempts} attempts, {outbox} signals per sweep.",
+      signalBackfillOff: "Backfill off.",
+      signalBackfillWindow: "Backfill window {from} – {to}.",
+      signalUnreadable:
+        "The stored review-result signal settings could not be read, so the documented defaults are in use and the backfill is off. Entering values in range saves new ones, and retrying the read re-checks the rows.",
       reconcileTitle: "Recovery reconcilers",
       reconcileDescription: "Applies on the next recovery run, with one settings snapshot per run. Request timeouts must be at least 500 ms and fit the run budget; minimum run budgets cover the minimum request count at that timeout floor. Publication-lane plus thread-operation requests (including cold credentials for a different App pair) must fit the lifecycle total, and row requests must fit the Check total.",
       reconcileFields: {

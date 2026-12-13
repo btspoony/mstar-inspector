@@ -40,6 +40,11 @@ writes one parameter, and every accepted write lands with its
 | `review.comment_claim.retry_ms` | `300000` | integer `30000..3600000` | `getCommentClaimSettings` | How long a queued comment-claim waits before the sweep resends it |
 | `review.comment_claim.max_attempts` | `3` | integer `1..10` | `getCommentClaimSettings` | Outbox attempts before a comment claim expires |
 | `review.comment_claim.outbox_cap` | `20` | integer `1..100` | `getCommentClaimSettings` | Claims resent per sweep |
+| `review.signal.retry_ms` | `60000` | integer `30000..3600000` | `getReviewSignalSettings` (`src/worker/sweep.ts`, once per pass, only while both Console signal secrets are set) | Base of the signal sender's backoff (`retry_ms · 2^(attempts−1)`, one step capped at six hours) |
+| `review.signal.max_attempts` | `8` | integer `1..20` | `getReviewSignalSettings` | Attempts before a signal row is filed `failed` / `exhausted` (replayable) |
+| `review.signal.outbox_cap` | `50` | integer `1..500` | `getReviewSignalSettings` | Signal rows posted per sweep; also the per-statement backfill cap |
+| `review.signal.backfill_from` | absent = off | RFC 3339 instant | `getReviewSignalSettings` | Start of the authorized backfill window. Both ends or neither; a lone end reads as a degradation with the backfill off |
+| `review.signal.backfill_to` | absent = off | RFC 3339 instant | `getReviewSignalSettings` | End of the authorized backfill window; must not precede `backfill_from` |
 | `review.seats.smallDiffMaxLines` | `120` | integer `1..20000` | `getReviewSeatSettings` | Changed-line threshold at or under which a diff takes the small-diff seat count |
 | `review.seats.smallDiffSeats` | `1` | integer `1..2` (at most the largest `REVIEW_SEATS` fan-out) | `getReviewSeatSettings` | Seat count a small diff gets; selection still clamps it to the level's own count |
 | `platform.sweep.failure_threshold` | `7` (`QUEUE_MAX_ATTEMPTS + 1`) | integer `1..10000` | `getSweepSettings` | `review_failures` in the window that raise the ops sweep alert |
@@ -70,7 +75,7 @@ writes one parameter, and every accepted write lands with its
 | `platform.maintenance.reason` | absent | text, kept only while the window is on | `getMaintenanceMode` | The reason the operator typed. Disabling deletes the row |
 | `platform.maintenance.since` | absent | ISO-8601 UTC, kept only while the window is on | `getMaintenanceMode` | When the window opened. Disabling deletes the row |
 
-The comment-claim trio is one save (`commentClaim`), the two seat keys are one save (`seatSettings`), the sweep keys are one save (`sweep`), and the reconcile keys are one save (`reconcile`). Reconcile floors are the request estimates in `src/contracts/reconcile-settings.ts` (`RECONCILE_RULES`): a value inside its own range still refuses the save when per-request exceeds the run budget, the publication lane plus the thread operation exceeds the lifecycle request total, or the Check row budget exceeds the Check request total. Maintenance is `{ enabled, reason? }`. `proAppLimit` is the integer itself.
+The comment-claim trio is one save (`commentClaim`), the two seat keys are one save (`seatSettings`), the five signal keys are one save (`reviewSignal`), the sweep keys are one save (`sweep`), and the reconcile keys are one save (`reconcile`). Reconcile floors are the request estimates in `src/contracts/reconcile-settings.ts` (`RECONCILE_RULES`): a value inside its own range still refuses the save when per-request exceeds the run budget, the publication lane plus the thread operation exceeds the lifecycle request total, or the Check row budget exceeds the Check request total. Maintenance is `{ enabled, reason? }`. `proAppLimit` is the integer itself. A `reviewSignal` save with an empty instant clears that row (that is how the backfill is turned off); an unreadable instant, a lone window end or a start after its end refuses the whole save.
 
 Degraded reads: an untrusted concurrency value answers `1` (serial) with
 `degraded: true`; an untrusted level answers `default` with `degraded: true`; an
@@ -78,8 +83,10 @@ untrusted Check budget answers its default with `degraded: true`; an untrusted
 recheck assignment budget answers the seat's documented default (`65536`) with
 `degraded: true`; an untrusted route switch (`ON`, `on `, `1`, …) answers `off`
 with `degraded: true` and names the raw value in `rejected`. An untrusted
-comment-claim, seat, sweep, reconcile, or Pro App cap row answers that group's
-documented defaults. A maintenance read that throws answers `unreadable`, and
+comment-claim, signal, seat, sweep, reconcile, or Pro App cap row answers that
+group's documented defaults. A degraded signal read also turns the backfill OFF,
+so an unreadable row can never authorize a window or widen a retry bound. A
+maintenance read that throws answers `unreadable`, and
 every gate treats the window as closed. The Check
 budgets are saved as a pair (`checkBudgets: {terminalizeMs, updateMs}`) because
 one operator action defines both.
@@ -257,6 +264,8 @@ inventory; per-key notes in `.env.example`):
 | `DASHBOARD_SESSION_SECRET` | dashboard session/state cookie HMAC key | yes, for sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | user OAuth login App secret | yes, for sign-in |
 | `ALERT_WEBHOOK_URL` | ops sweep alert webhook; unset = log-only alerting | no (deleted from the Worker when unset) |
+| `OPS_CONSOLE_SIGNAL_URL` | ops Console `/signals` endpoint the sweep posts review-result signals to | no (deleted from the Worker when unset) |
+| `OPS_CONSOLE_SIGNAL_TOKEN` | Console `mos_` source credential for `review-result`; the signal lane runs only while BOTH are set | no (deleted from the Worker when unset) |
 
 `GITHUB_OAUTH_CLIENT_ID` is a **variable**, not a secret (a client id is public),
 and `PLATFORM_OPERATORS` is a plain var — neither belongs on the secret store.

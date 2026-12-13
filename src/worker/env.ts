@@ -17,6 +17,14 @@ export type Env = {
   BILLING_GATEWAY_URL?: string;
   /** Shared HMAC secret for gateway requests and inbound canonical events. */
   BILLING_GATEWAY_SECRET?: string;
+  /**
+   * Console `/signals` endpoint and its `mos_` source credential (Worker
+   * secrets, never vars). Both are optional: absent means the review-result
+   * signal lane is off and the deployment still works. They are never logged,
+   * and the sweep redacts both from every warn detail.
+   */
+  OPS_CONSOLE_SIGNAL_URL?: string;
+  OPS_CONSOLE_SIGNAL_TOKEN?: string;
 };
 
 /**
@@ -37,7 +45,12 @@ export type Env = {
  */
 export type ScheduledEnv = Pick<
   Env,
-  "DB" | "ALERT_WEBHOOK_URL" | "DASHBOARD_ENCRYPTION_KEY" | "REVIEW_QUEUE"
+  | "DB"
+  | "ALERT_WEBHOOK_URL"
+  | "DASHBOARD_ENCRYPTION_KEY"
+  | "REVIEW_QUEUE"
+  | "OPS_CONSOLE_SIGNAL_URL"
+  | "OPS_CONSOLE_SIGNAL_TOKEN"
 >;
 
 /** The two deployment shapes `DEPLOYMENT_MODE` accepts. */

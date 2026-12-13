@@ -24,6 +24,7 @@ import {
   type SweepLedgerRetentionFields,
   type SweepWarnFields,
 } from "../../src/worker/sweep";
+import type { ReviewSignalLogFields } from "../../src/worker/review-signals";
 import {
   COMMENT_CLAIM_ATTEMPTS_DEFAULT,
   COMMENT_CLAIM_OUTBOX_DEFAULT,
@@ -99,6 +100,7 @@ type WarnCall = {
     | SweepMaintenanceReplayFields
     | SweepInflightFields
     | SweepCreditFields
+    | ReviewSignalLogFields
     | CommentClaimSettingsLogFields;
   msg?: string;
 };
@@ -1999,5 +2001,215 @@ describe("runSweep — review_inflight purge", () => {
       deleted: 2,
     });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_inflight").get()).toEqual({ n: 1 });
+  });
+});
+
+/**
+ * The review-result signal lane inside `runSweep` (I-2). It runs only when both
+ * Console secrets are configured, owns nothing but `review_signal_outbox`, and
+ * is warn-only — a Console outage can never change the sweep's own result or a
+ * review outcome.
+ */
+describe("runSweep — review signal outbox lane", () => {
+  const SIGNAL_URL = "https://console.example.com/signals";
+  const SIGNAL_TOKEN = "mos_sweep_signal_token_000000000000";
+
+  function seedSignals(db: TestD1, eventId: string, dueMs: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_signal_outbox
+           (event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
+            occurred_ms, recorded_ms, settlement, next_attempt_ms, created_ms)
+         VALUES (?, 'failure', 'review.output.invalid', 'pipeline', '1.5.1', 'acme', 'widgets', 42, ?,
+                 1000, 2000, 'settled', ?, 2000)`,
+      )
+      .run(eventId, BASE.head_sha, dueMs);
+  }
+
+  function signalRow(db: TestD1, eventId: string): { state: string; attempts: number; sent_ms: number | null } {
+    return db.raw
+      .prepare("SELECT state, attempts, sent_ms FROM review_signal_outbox WHERE event_id = ?")
+      .get(eventId) as { state: string; attempts: number; sent_ms: number | null };
+  }
+
+  test("sends the due row without changing the sweep's own result", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-1", 1);
+    const accepted = (async () =>
+      new Response(JSON.stringify({ accepted: true, event_id: "uuid" }), { status: 202 })) as unknown as typeof fetch;
+    const { log, calls } = captureLog();
+
+    const result = await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: accepted },
+    });
+
+    expect(result).toEqual({
+      failures24h: 0,
+      thresholdBreached: false,
+      invitesExpired: 0,
+      webhook: "not_attempted",
+    });
+    expect(signalRow(db, "attempt-sweep-1")).toMatchObject({ state: "sent", attempts: 0 });
+    expect(calls.find((call) => call.fields.event === "review_signal_outbox")?.fields).toEqual({
+      event: "review_signal_outbox",
+      sent: 1,
+      failed: 0,
+      exhausted: 0,
+    });
+    expect(calls.some((call) => call.fields.event === "ops_sweep_failed")).toBe(false);
+  });
+
+  test("a Console outage is warn-only: the sweep completes and its later lanes still run", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-2", 1);
+    await seedInWindow(db, 1);
+    const down = (async () => {
+      throw new Error(`console unreachable at ${SIGNAL_URL} with ${SIGNAL_TOKEN}`);
+    }) as unknown as typeof fetch;
+    const { log, calls } = captureLog();
+
+    const result = await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: down },
+    });
+
+    // The failure count lane ran after the signal lane: the outage took nothing.
+    expect(result.failures24h).toBe(1);
+    expect(signalRow(db, "attempt-sweep-2")).toMatchObject({ state: "pending", attempts: 1 });
+    expect(calls.some((call) => call.fields.event === "ops_sweep_failed")).toBe(false);
+  });
+
+  test("without both secrets the lane is off: no fetch, no row touched", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-3", 1);
+    const unexpectedFetch = (async () => {
+      throw new Error("Unexpected fetch call");
+    }) as unknown as typeof fetch;
+    const { log } = captureLog();
+
+    await runSweep(db, { log, fetchImpl: unexpectedFetch });
+
+    expect(signalRow(db, "attempt-sweep-3")).toMatchObject({ state: "pending", attempts: 0, sent_ms: null });
+  });
+
+  function recordingAccepted(count: { value: number }): typeof fetch {
+    return (async () => {
+      count.value += 1;
+      return new Response(JSON.stringify({ accepted: true, event_id: "uuid" }), { status: 202 });
+    }) as unknown as typeof fetch;
+  }
+
+  function storeSignal(db: TestD1, key: string, value: string): void {
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      )
+      .run(key, value, new Date().toISOString());
+  }
+
+  test("the operator's stored outbox cap is what the lane applies", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-4", 1);
+    seedSignals(db, "attempt-sweep-5", 2);
+    storeSignal(db, "review.signal.outbox_cap", "1");
+    const calls = { value: 0 };
+    const { log } = captureLog();
+
+    await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
+    });
+
+    expect(calls.value).toBe(1);
+    expect(signalRow(db, "attempt-sweep-4").state).toBe("sent");
+    expect(signalRow(db, "attempt-sweep-5")).toMatchObject({ state: "pending", attempts: 0 });
+  });
+
+  test("a stored retry base is the backoff the lane applies", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-6", 1);
+    storeSignal(db, "review.signal.retry_ms", "30000");
+    const down = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
+    const before = Date.now();
+    const { log } = captureLog();
+
+    await runSweep(db, { log, signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: down } });
+    const after = Date.now();
+
+    const row = db.raw
+      .prepare("SELECT next_attempt_ms FROM review_signal_outbox WHERE event_id = ?")
+      .get("attempt-sweep-6") as { next_attempt_ms: number };
+    expect(row.next_attempt_ms).toBeGreaterThanOrEqual(before + 30_000);
+    expect(row.next_attempt_ms).toBeLessThanOrEqual(after + 30_000);
+  });
+
+  test("a degraded settings read falls back to the defaults and still sends", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-7", 1);
+    storeSignal(db, "review.signal.max_attempts", "never");
+    const calls = { value: 0 };
+    const { log } = captureLog();
+
+    await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
+    });
+
+    expect(calls.value).toBe(1);
+    expect(signalRow(db, "attempt-sweep-7").state).toBe("sent");
+  });
+
+  function seedSettledFailure(db: TestD1, attemptId: string, settledMs: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, settled_ms, settled_effects)
+         VALUES (?, ?, '{"installation_id":123,"owner":"Acme","repo":"Widgets","pr_number":42,"head_sha":null,"botRef":{"appId":"app","botId":"bot"},"targetId":"target","action":"created","triggered_by":"pull_request"}', 'created', ?, ?, ?, '["failure-row"]')`,
+      )
+      .run(`delivery-${attemptId}`, attemptId, settledMs - 60_000, settledMs, settledMs);
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures
+           (id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id)
+         VALUES (?, 123, 'Acme', 'Widgets', 42, ?, 'pipeline', 'detail', 'review.output.invalid', ?)`,
+      )
+      .run(attemptId, BASE.head_sha, attemptId);
+  }
+
+  test("a configured backfill window populates the outbox and the same pass sends it", async () => {
+    const db = failureDb();
+    seedSettledFailure(db, "attempt-backfill", Date.parse("2026-12-02T00:00:00.000Z"));
+    storeSignal(db, "review.signal.backfill_from", "2026-12-01T00:00:00.000Z");
+    storeSignal(db, "review.signal.backfill_to", "2026-12-08T00:00:00.000Z");
+    const calls = { value: 0 };
+    const { log, calls: warnings } = captureLog();
+
+    await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
+    });
+
+    expect(calls.value).toBe(1);
+    const row = db.raw
+      .prepare("SELECT origin, app_version, state, attempts FROM review_signal_outbox WHERE event_id = ?")
+      .get("attempt-backfill");
+    expect(row).toEqual({ origin: "backfill", app_version: "unknown", state: "sent", attempts: 0 });
+    expect(warnings.some((call) => call.fields.event === "review_signal_backfill")).toBe(true);
+  });
+
+  test("no window means no backfill: historical facts stay out of the outbox", async () => {
+    const db = failureDb();
+    seedSettledFailure(db, "attempt-history", Date.parse("2026-12-02T00:00:00.000Z"));
+    const calls = { value: 0 };
+    const { log } = captureLog();
+
+    await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
+    });
+
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM review_signal_outbox").get()).toEqual({ n: 0 });
+    expect(calls.value).toBe(0);
   });
 });
