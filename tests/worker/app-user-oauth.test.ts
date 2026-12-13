@@ -159,11 +159,6 @@ const installStateRows = (db: TestD1, workspaceId: string): number =>
       .get(APP_ROW, workspaceId) as { n: number }
   ).n;
 
-const chainRows = (db: TestD1, workspaceId: string): Array<{ position: number; bot_id: string }> =>
-  db.raw
-    .query("SELECT position, bot_id FROM app_install_bots WHERE github_app_id = ? AND workspace_id = ? ORDER BY position")
-    .all(APP_ROW, workspaceId) as Array<{ position: number; bot_id: string }>;
-
 const boundTo = (db: TestD1): string | null =>
   (
     db.raw

@@ -260,7 +260,7 @@ describe("review route — every handoff is a durable record", () => {
       h.testLog,
       {
         ...h.overrides,
-        startAttempt: async (_deps, ref) => {
+        startAttempt: async (_deps) => {
           observedKey = deliveryKeyOf(payload);
           seen.handoff = await readAttemptHandoff(db as never, observedKey);
           return "created";
@@ -507,10 +507,6 @@ describe("review route — a confirmed stop releases what it held", () => {
 });
 
 describe("review route — workflow step results stay bound and survive throws", () => {
-  function stepResults(steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }>) {
-    return steps.filter((step) => step.name === "attempt-log").map((step) => step.result);
-  }
-
   test("a large prepare input hands over a small reference while D1 keeps the whole input", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const hunk = `+${"z".repeat(100)}\n`.repeat(8840);

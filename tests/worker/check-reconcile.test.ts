@@ -419,7 +419,7 @@ describe("due selection (spec §7.11.2 predicate)", () => {
 
   test("a not-yet-due row and a row at the attempt cap are both left alone", async () => {
     const db = seededDb();
-    const due = await claim(db, { action: "due" });
+    await claim(db, { action: "due" });
     const early = await claim(db, { action: "early", triggeredBy: "other" });
     db.raw
       .prepare(`UPDATE review_checks SET holder = NULL, lease_until_ms = NULL, next_attempt_ms = ?, attempts = 1 WHERE id = ?`)
@@ -633,7 +633,7 @@ describe("a launch whose paid result is durable but whose Check is still open (I
           adopt: async () => ({ kind: "absent" }),
           begin: async (identity) => ({ kind: "ready", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
           fetch: async (identity) => ({ kind: "found", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
-          complete: async (identity, _id, conclusion) => ({
+          complete: async (identity, _id) => ({
             kind: "completed",
             remote: remoteFor(identity, {
               id: 4242,
@@ -3158,7 +3158,7 @@ describe("scheduled composition (spec §7.11)", () => {
 
   test("a throwing sweep and a throwing lifecycle lane never escape the handler", async () => {
     const db = seededDb();
-    const { attempt } = await claim(db);
+    await claim(db);
     db.raw.prepare(`DELETE FROM github_app_installations WHERE app_id = ?`).run(APP);
     const broken = {
       prepare(sql: string): never | { bind: () => { all: () => Promise<{ results: never[] }> } } {
@@ -4651,7 +4651,7 @@ describe("the re-enable probe is admission-gated and never invents a verdict (F-
       const summary = await run(db, {
         now: () => T0,
         log: { warn: (fields) => void warned.push(fields), info: () => {} },
-        credentials: async ({ scope, transport }) => {
+        credentials: async ({ scope }) => {
           if (scope.appId !== APP) return { kind: "unavailable", reason: "missing" };
           throw new CheckRequestNotDispatched("test: probe refused before dispatch");
         },
@@ -6809,7 +6809,6 @@ describe("owed Check reconciliation (§7.2)", () => {
     // Replay: the same linked terminal row is resumed and the correction is
     // actually sent from the proof. The faulted pass moved the due time, so
     // the replay runs later with the debt due again.
-    const replayAt = clock + 120_000;
     db.raw
       .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = 'comment:9001'")
       .run(clock);
@@ -7903,14 +7902,6 @@ describe("a dead instance's input refusal is concluded from its own durable fact
       }),
     ] as never);
   }
-
-  const REFUSAL = {
-    code: "review.input.oversized" as const,
-    headSha: SHA,
-    bytes: 2_048,
-    limit: 1_024,
-    sections: ["diffText"],
-  };
 
   test("a live consumer lease is never stolen; recovery delivers input-refused on the SAME Check", async () => {
     const db = seededDb();

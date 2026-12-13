@@ -696,7 +696,7 @@ describe("App delete and unshare guards (route mapping)", () => {
   });
 
   test("a delete whose App disappears between the route's lookup and the store's update is the unknown-App 404", async () => {
-    const { db, env } = await guardWorld([
+    const { db } = await guardWorld([
       { rowId: "app-raced", githubAppId: 7306 },
       { rowId: "app-raced-keeper", githubAppId: 7307 },
     ]);

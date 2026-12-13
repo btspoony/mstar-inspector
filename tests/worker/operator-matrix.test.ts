@@ -13,7 +13,6 @@ const OPERATOR_KEY = OPERATOR.toLowerCase();
 const DAY = 24 * 60 * 60 * 1000;
 const WORKSPACE = "ws-acme";
 const REF = "acme";
-const APP_ID = 7001;
 // The seeded App's ROW id — bot-config surfaces bind this.
 const BOT_ID = "app-acme";
 

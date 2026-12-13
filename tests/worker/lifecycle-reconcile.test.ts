@@ -68,10 +68,8 @@ import { RecoveryBudgetRefused } from "../../src/contracts/recovery-budget";
 
 const APP = "11111111-2222-3333-4444-555555555555";
 const APP_B = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-const APP_C = "cccccccc-1111-2222-3333-444444444444";
 const SCOPE: Scope = { appId: APP, installationId: 123, owner: "acme", repo: "widgets", prNumber: 42 };
 const SCOPE_B: Scope = { appId: APP_B, installationId: 456, owner: "other", repo: "gadgets", prNumber: 7 };
-const SCOPE_C: Scope = { appId: APP_C, installationId: 789, owner: "acme", repo: "widgets", prNumber: 42 };
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const T0 = 1_000_000;
 

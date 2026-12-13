@@ -847,7 +847,7 @@ describe("per-App webhook face — best-effort delivery recording", () => {
 
   test("best-effort: a store failure logs a structured warn and the webhook response is unchanged", async () => {
     const db = createMigratedD1(false);
-    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    await seedApp(db, { slug: "app-x", secret: "secret-x" });
     const { queue, sent } = makeQueue();
     const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
     const body = JSON.stringify(PR_PAYLOAD);
@@ -1174,7 +1174,7 @@ describe("per-App webhook face — best-effort delivery recording", () => {
   test("route gate off after a successful delivery: the refused row wins the dashboard's ordered read", async () => {
     const db = createMigratedD1();
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
-    const { queue, sent } = makeQueue();
+    const { queue } = makeQueue();
     const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
     const body = JSON.stringify(PR_PAYLOAD);
 
