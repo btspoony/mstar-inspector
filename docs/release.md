@@ -84,11 +84,13 @@ their repo.
    typecheck + build steps are the PR's verification face, and the Release
    workflow re-verifies everything on the merge commit before tagging).
 4. **Merge.** The Release workflow triggers on the closed+merged
-   `release v…` PR: it re-validates, typechecks, tests, and builds on the
-   merge commit, pushes the annotated `vX.Y.Z` tag (skipping idempotently if
+   `release v…` PR: it typechecks and builds the merge commit, runs the full
+   suite in [eight parallel shards](../.github/workflows/test-shards.yml),
+   then validates the version against the full checkout before pushing
+   the annotated `vX.Y.Z` tag (skipping idempotently if
    the tag already exists), and creates the GitHub Release with bilingual
    notes (EN section, `---`, CN section; a `-` in the version marks it as a
-   prerelease). A final step then appends the [Deploy evidence
+   prerelease). A separate job then appends the [Deploy evidence
    section](#deploy-evidence-release--deploy-reconciliation) — it never
    postpones the tag and never fails the workflow.
 5. **Staging deploys automatically; production is dispatched automatically but
@@ -100,9 +102,10 @@ their repo.
    ([`deploy-prod.yml`](../.github/workflows/deploy-prod.yml)) on the tag — no
    `release: published` run is created by the bot's own Release (GITHUB_TOKEN
    event suppression), so the dispatch is what starts the production run for
-   it — and that run then **pauses at job start for the owner's approval** on
-   the `production` environment before a single step runs or any secret is
-   injected ([production environment](deploy.md#production-environment)).
+   it. The production run checks the tag ref and runs its own eight shards
+   on the dispatch-time SHA. After they pass, the `deploy` job **waits for
+   the owner's approval** before it can access the
+   [production environment](deploy.md#production-environment).
    **A rerun of the Release workflow reuses an in-flight or successful
    production run for the tag's commit instead of queueing a second deploy**
    (the dispatch step looks the run up first and emits a `::notice::` naming
@@ -249,20 +252,13 @@ de-scope it into a "known issue".**
   `gh workflow run deploy-prod.yml --ref vX.Y.Z` (the run's own ref is the
   deploy tag, so its head SHA and its deployed checkout are both the tag's
   commit).
-- **Deploy-evidence append failed** (the evidence **step** goes red —
-  `::error::` annotation plus non-zero exit — while the job stays green via
-  step-level `continue-on-error`, so evidence can never fail the release): a
-  transient `gh release edit` failure left the Release without the evidence
-  section. Re-run the Release workflow (it converges idempotently), or append
-  the section by hand per [manual reconciliation](#manual-reconciliation).
-- **Job timeout preempted the evidence step** (extreme case only: slow
-  pre-steps plus a full-length bounded wait — the evidence step carries its
-  own `timeout-minutes: 18` budget, 15-min wait default + margin, bounded
-  below the job's 30-minute cap so the wait can never starve the pre-steps;
-  the job cap can still fire mid-wait in a pathologically slow run): the run
-  goes red **without losing the tag or the Release** — both are created
-  before the evidence step. Re-run the Release workflow; it converges and
-  re-appends the evidence section idempotently.
+- **Deploy evidence missing or out of date** — check the separate `evidence`
+  job. Its 25-minute budget starts after publication, independent of the test
+  and release jobs. The append step has 18 minutes for the 15-minute wait,
+  download and edit. A failure is visible in the job but does not fail the
+  workflow or undo the tag, Release or dispatch. Re-run just `evidence` to
+  refresh the notes without dispatching another deploy, or use
+  [manual reconciliation](#manual-reconciliation).
 
 ## Deploy evidence (release ↔ deploy reconciliation)
 
@@ -292,17 +288,17 @@ commit and **says so** with a
 newest run for the commit is reported instead, which is not that ref's deploy`
 bullet: identity is then unproven, the cited run may not be this release's own
 deploy, and the section should be confirmed per
-[manual reconciliation](#manual-reconciliation). Notes are assembled in the
-Release workflow's `$RUNNER_TEMP` as: EN changelog section, blank line, `---`,
-blank line, CN changelog section — and after Release creation, the evidence
-section is appended behind the same `---` separator. The step then rewrites
+[manual reconciliation](#manual-reconciliation). Both jobs build the notes
+from the same merge commit in their own `$RUNNER_TEMP`: EN changelog section,
+blank line, `---`, blank line, CN changelog section. The `evidence` job
+appends its section behind the same `---` separator and rewrites
 the Release **once** with a single idempotent `gh release edit --notes-file`
 (AD-3: the body is recomposed from workspace artifacts, never read-modify-written from
 the live body). Data comes entirely from the production run's
 `deploy-evidence` artifact — no new credentials beyond the workflow's
-`GITHUB_TOKEN`, declared with `actions: write` (the dispatch of
-`deploy-prod.yml` requires it, and it covers the collector's `gh run list` /
-`gh run download` reads).
+`GITHUB_TOKEN`. Only the publishing job needs `actions: write` to dispatch
+`deploy-prod.yml`; the collector uses `actions: read` for `gh run list` and
+`gh run download`, and `contents: write` for the notes edit.
 
 What the production run itself publishes: its own run summary carries the
 heading **`## Production deploy evidence`** with the Worker, the Worker

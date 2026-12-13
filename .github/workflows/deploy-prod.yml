@@ -97,15 +97,18 @@ jobs:
             exit 1
           fi
 
+  # Verify the dispatch-time commit without access to the production environment.
+  test-shards:
+    needs: guard-tag-ref
+    if: &eligible github.event_name == 'workflow_dispatch' || (github.event.release.prerelease == false && !contains(github.event.release.tag_name, '-'))
+    permissions: { contents: read }
+    uses: ./.github/workflows/test-shards.yml
+    with:
+      sha: ${{ github.sha }}
+
   deploy:
-    needs: guard-tag-ref   # the tag gate above holds no secrets; this job does — so it must depend on it
-    # A dispatch always deploys; a release deploys only when the Release is not
-    # flagged prerelease AND its tag carries no `-`. The two are INDEPENDENT
-    # release properties — a Release flagged prerelease under a dashless tag
-    # (human/UI publish) has the tag shape without the status — so the tag alone
-    # does not prove non-prerelease. `github.event.release` is absent on dispatch,
-    # so it is read only behind the `||` short-circuit.
-    if: github.event_name == 'workflow_dispatch' || (github.event.release.prerelease == false && !contains(github.event.release.tag_name, '-'))
+    needs: [guard-tag-ref, test-shards]
+    if: *eligible
     permissions: { contents: read }   # no git push / API writes — evidence lands in the run summary + artifacts
     runs-on: ubuntu-latest
     environment: production
@@ -129,9 +132,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0   # full history — the tag is the deploy identity, never a shallow tip
 
-      # Runs BEFORE any repository code (no install/test/build yet): the tree on
-      # disk must be the run's SHA. `git rev-parse HEAD` in the just-checked-out
-      # worktree — nothing from the ref executes here.
+      # Recheck the approved checkout before running repository code in this job.
       - name: Assert checkout matches the run SHA
         env:
           RUN_SHA: ${{ github.sha }}
@@ -211,9 +212,6 @@ jobs:
 
       - name: Typecheck
         run: bun run typecheck
-
-      - name: Test
-        run: bun test --isolate
 
       - name: Build SPA
         run: bun run build:spa

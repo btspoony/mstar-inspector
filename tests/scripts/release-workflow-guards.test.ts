@@ -87,34 +87,41 @@ describe("release-prep.yml guards", () => {
 
 describe("release.yml guards", () => {
   const wf = parseWorkflow("release.yml");
+  const allSteps = Object.values(wf.jobs as Record<string, { steps?: { uses?: string; run?: string }[] }>)
+    .flatMap((job) => job.steps ?? []);
 
   test("trigger: pull_request closed on main", () => {
     expect(triggers(wf).pull_request).toEqual({ types: ["closed"], branches: ["main"] });
   });
 
   test("job guard: merged == true AND title prefix `release v`", () => {
-    const cond = String(wf.jobs.release.if).replace(/\s+/g, " ");
+    const cond = String(wf.jobs.checks.if).replace(/\s+/g, " ");
     expect(cond).toContain("github.event.pull_request.merged == true");
     expect(cond).toContain("startsWith(github.event.pull_request.title, 'release v')");
   });
 
-  test("permissions (AD-4): contents write + actions write (dispatch + evidence face), nothing else", () => {
-    expect(wf.permissions).toEqual({ contents: "write", actions: "write" });
+  test("only publication can dispatch; evidence can read runs and edit notes", () => {
+    expect(wf.permissions).toEqual({ contents: "read" });
+    expect(wf.jobs.release.permissions).toEqual({ contents: "write", actions: "write" });
+    expect(wf.jobs.evidence.permissions).toEqual({ contents: "write", actions: "read" });
   });
 
-  test("job: timeout-minutes 30", () => {
-    expect(wf.jobs.release["timeout-minutes"]).toBe(30);
-  });
-
-  test("checkout pins merge_commit_sha", () => {
-    const checkout = (wf.jobs.release.steps as { uses?: string; with?: { ref?: string } }[]).find(
-      (s) => s.uses?.startsWith("actions/checkout"),
-    );
-    expect(checkout?.with?.ref).toBe("${{ github.event.pull_request.merge_commit_sha }}");
+  test("checks, publication and evidence use the merge commit; tag validation sees existing tags", () => {
+    for (const job of [wf.jobs.checks, wf.jobs.release, wf.jobs.evidence]) {
+      const checkout = (job.steps as { uses?: string; with?: Record<string, unknown> }[]).find(
+        (s) => s.uses?.startsWith("actions/checkout"),
+      );
+      expect(checkout?.with?.ref).toBe("${{ github.event.pull_request.merge_commit_sha }}");
+      if (job === wf.jobs.release) expect(checkout?.with?.["fetch-depth"]).toBe(0);
+    }
+    const steps = wf.jobs.release.steps as { run?: string }[];
+    const validate = steps.findIndex((s) => s.run?.includes("release:validate"));
+    expect(validate).toBeGreaterThanOrEqual(0);
+    expect(steps.findIndex((s) => s.run?.includes("git push"))).toBeGreaterThan(validate);
   });
 
   test("softprops/action-gh-release is the sole third-party action, SHA-pinned", () => {
-    const uses = (wf.jobs.release.steps as { uses?: string }[])
+    const uses = allSteps
       .map((s) => s.uses)
       .filter((u): u is string => typeof u === "string");
     const third = uses.filter((u) => !u.startsWith("actions/") && !u.startsWith("oven-sh/"));
@@ -146,9 +153,11 @@ describe("release.yml guards", () => {
     }[];
     const createIdx = steps.findIndex((s) => s.uses?.startsWith("softprops/action-gh-release"));
     const dispatchIdx = steps.findIndex((s) => s.run?.includes("gh workflow run"));
-    const evidIdx = steps.findIndex((s) => s.run?.includes("collect-deploy-evidence"));
+    expect(createIdx).toBeGreaterThanOrEqual(0);
     expect(dispatchIdx).toBeGreaterThan(createIdx);
-    expect(dispatchIdx).toBeLessThan(evidIdx);
+    expect(wf.jobs.evidence.needs).toEqual(expect.arrayContaining(["checks", "release"]));
+    expect(wf.jobs.release.outputs.since_run).toBe("${{ steps.dispatch.outputs.since_run }}");
+    expect(wf.jobs.checks.outputs.version).toBe("${{ steps.ver.outputs.version }}");
 
     const dispatch = steps[dispatchIdx]!;
     expect(dispatch.id).toBe("dispatch");
@@ -156,11 +165,11 @@ describe("release.yml guards", () => {
     expect(dispatch.run).not.toContain("-f ref=");
     expect(dispatch.env).toEqual({
       GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}",
-      VERSION: "${{ steps.ver.outputs.version }}",
+      VERSION: "${{ needs.checks.outputs.version }}",
     });
     expect(dispatch.run).not.toContain("${{");
     expect(dispatch["continue-on-error"]).toBeUndefined();
-    expect(dispatch.if).toBe("${{ !contains(steps.ver.outputs.version, '-') }}");
+    expect(dispatch.if).toBe("${{ !contains(needs.checks.outputs.version, '-') }}");
     const lookupIdx = dispatch.run!.indexOf("gh run list --workflow deploy-prod.yml --commit");
     expect(lookupIdx).toBeGreaterThanOrEqual(0);
     expect(lookupIdx).toBeLessThan(dispatch.run!.indexOf("gh workflow run"));
@@ -643,24 +652,25 @@ exit 7
     }
   });
 
-  test("deploy-evidence append step: after release creation, never fails the release, env-indirected", () => {
-    const steps = wf.jobs.release.steps as {
+  test("evidence rebuilds its own notes and has an independent, non-blocking wait budget", () => {
+    const job = wf.jobs.evidence;
+    const steps = job.steps as {
       id?: string;
-      uses?: string;
       run?: string;
       env?: Record<string, string>;
-      "continue-on-error"?: boolean;
       "timeout-minutes"?: number;
     }[];
-    const createIdx = steps.findIndex((s) => s.uses?.startsWith("softprops/action-gh-release"));
     const evidIdx = steps.findIndex((s) => s.run?.includes("collect-deploy-evidence"));
-    expect(createIdx).toBeGreaterThanOrEqual(0);
-    expect(evidIdx).toBeGreaterThan(createIdx);
+    const extractIdx = steps.findIndex((s) => s.id === "changelog");
+    expect(extractIdx).toBeGreaterThanOrEqual(0);
+    expect(evidIdx).toBeGreaterThan(extractIdx);
+    expect(steps[extractIdx]).toEqual(wf.jobs.release.steps.find((s: { id?: string }) => s.id === "changelog"));
 
     const evid = steps[evidIdx]!;
     const evidRun = evid.run!;
-    expect(evid["timeout-minutes"]).toBe(18);
-    expect(evid["continue-on-error"]).toBe(true);
+    expect(evid["timeout-minutes"]).toBeGreaterThan(15);
+    expect(job["timeout-minutes"]).toBeGreaterThan(evid["timeout-minutes"]!);
+    expect(job["continue-on-error"]).toBe(true);
     expect(evidRun).toContain("::error::");
     expect(evidRun).toContain("exit 1");
     expect(evidRun).toContain("printf '\\n\\n---\\n\\n' >> \"$NOTES_FILE\"");
@@ -669,10 +679,10 @@ exit 7
     expect(evidRun).not.toContain("${{");
     expect(evid.env).toEqual({
       GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}",
-      VERSION: "${{ steps.ver.outputs.version }}",
+      VERSION: "${{ needs.checks.outputs.version }}",
       MERGE_SHA: "${{ github.event.pull_request.merge_commit_sha }}",
       NOTES_FILE: "${{ steps.changelog.outputs.notes_file }}",
-      SINCE_RUN: "${{ steps.dispatch.outputs.since_run }}",
+      SINCE_RUN: "${{ needs.release.outputs.since_run }}",
       DEPLOY_WORKFLOW: "deploy-prod.yml",
     });
     expect(evidRun).toContain('[ -n "$SINCE_RUN" ]');
@@ -743,7 +753,7 @@ exit 0
   }
 
   test("evidence step body EXECUTES: prerelease zeroes the wait, a boundary is forwarded, a clean release passes neither", () => {
-    const steps = wf.jobs.release.steps as { run?: string }[];
+    const steps = wf.jobs.evidence.steps as { run?: string }[];
     const body = steps.find((s) => s.run?.includes("collect-deploy-evidence.ts"))!.run!;
     const base = {
       MERGE_SHA: "a".repeat(40),
@@ -782,14 +792,14 @@ exit 0
   });
 
   test("workflow-wide single-edit guard (QC A2, AD-3): exactly one `gh release edit` across ALL step runs", () => {
-    const allRuns = (wf.jobs.release.steps as { run?: string }[])
+    const allRuns = allSteps
       .map((s) => s.run ?? "")
       .join("\n---step---\n");
     expect(allRuns.match(/gh release edit/g)).toHaveLength(1);
   });
 
   test("no direct `${{ }}` interpolation inside run: scripts (env indirection)", () => {
-    const runs = (wf.jobs.release.steps as { run?: string }[])
+    const runs = allSteps
       .map((s) => s.run)
       .filter((r): r is string => typeof r === "string");
     expect(runs.length).toBeGreaterThan(0);

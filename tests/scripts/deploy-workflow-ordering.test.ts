@@ -11,6 +11,7 @@ type Step = {
   id?: string;
   name?: string;
   uses?: string;
+  with?: { ref?: string };
   run?: string;
   if?: string;
   env?: Record<string, string>;
@@ -475,10 +476,12 @@ for (const { file, migrations, refIdentity, refNeedles, redNeedles, serving, dis
 type Job = {
   name?: string;
   if?: string;
+  uses?: string;
   needs?: string | string[];
   "timeout-minutes"?: number;
+  "continue-on-error"?: boolean;
   strategy?: { "fail-fast"?: boolean; matrix?: { shard?: number[] } };
-  steps: Step[];
+  steps?: Step[];
 };
 
 const CI = parseWorkflow("ci.yml");
@@ -486,12 +489,13 @@ const CI_JOBS = CI.jobs as Record<string, Job>;
 // The gate moved out of the job that reports `test`, so locate it by content
 // rather than by job id.
 const CI_GATE_JOB = Object.keys(CI_JOBS).find((name) =>
-  CI_JOBS[name]!.steps.some((s) => s.name === "Image rebuild gate"),
+  CI_JOBS[name]!.steps?.some((s) => s.name === "Image rebuild gate"),
 )!;
-const CI_SHARD_JOB = Object.keys(CI_JOBS).find((name) => CI_JOBS[name]!.strategy?.matrix?.shard !== undefined)!;
+const SHARD_WORKFLOW = "test-shards.yml";
+const CI_SHARD_JOB = Object.keys(CI_JOBS).find((name) => CI_JOBS[name]!.uses === `./.github/workflows/${SHARD_WORKFLOW}`)!;
 
 describe("ci.yml image rebuild gate", () => {
-  const steps = CI_JOBS[CI_GATE_JOB]!.steps;
+  const steps = CI_JOBS[CI_GATE_JOB]!.steps!;
   const index = steps.findIndex((s) => s.name === "Image rebuild gate");
 
   test("the gate exists, runs after Setup Bun and before install", () => {
@@ -530,35 +534,67 @@ describe("ci.yml image rebuild gate", () => {
   });
 });
 
-describe("ci.yml test sharding", () => {
-  const shardJob = CI_JOBS[CI_SHARD_JOB]!;
-  const suiteSteps = shardJob.steps.filter((s) => /\bbun test\b/.test(s.run ?? ""));
+describe("shared test sharding", () => {
+  const shared = parseWorkflow(SHARD_WORKFLOW);
+  const shardJob = shared.jobs.shard as Job;
+  const steps = shardJob.steps!;
+  const suiteSteps = steps.filter((s) => /\bbun test\b/.test(s.run ?? ""));
 
   test("eight shards split discovery, and each one runs the suite in isolation", () => {
-    expect(shardJob.strategy?.matrix?.shard, "ci.yml: the test job has no shard matrix").toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8,
-    ]);
-    expect(suiteSteps.length, "ci.yml: each shard must run the suite exactly once").toBe(1);
-    const run = suiteSteps[0]!.run!;
-    expect(run).toContain("bun test --shard=${{ matrix.shard }}/8");
-    expect(run, "ci.yml: shards must stay isolated").toContain("--isolate");
-    expect(run, "ci.yml: shards must not pool files into one global").not.toContain("--no-isolate");
-    expect(run, "ci.yml: shards must charge recorded durations").toContain("--timings=.bun-test-timings.json");
+    expect(shardJob.strategy?.matrix?.shard).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(suiteSteps).toHaveLength(1);
+    const suite = suiteSteps[0]!;
+    expect(suite.env?.SHARD).toBe("${{ matrix.shard }}/8");
+    expect(suite.run).toContain('bun test --shard="$SHARD"');
+    expect(suite.run).toContain("--isolate");
+    expect(suite.run).not.toContain("--no-isolate");
+    expect(suite.run).toContain("--timings=.bun-test-timings.json");
   });
+
+  test("a mismatched checkout stops the shard before any install or test", () => {
+    expect(steps.find((s) => s.uses?.startsWith("actions/checkout"))?.with?.ref).toBe("${{ inputs.sha }}");
+    const gate = steps.find((s) => s.env?.RUN_SHA === "${{ inputs.sha }}")!;
+    expect(steps.indexOf(gate)).toBeGreaterThan(-1);
+    expect(steps.indexOf(gate)).toBeLessThan(steps.findIndex((s) => s.run?.includes("bun install")));
+    expect(steps.indexOf(gate)).toBeLessThan(steps.indexOf(suiteSteps[0]!));
+    expect(runStep(gate, { RUN_SHA: "@head" }, {}, { withGit: true }).code).toBe(0);
+    const mismatch = runStep(gate, { RUN_SHA: "0".repeat(40) }, {}, { withGit: true });
+    expect(mismatch.code).not.toBe(0);
+    expect(mismatch.out).toContain("::error::");
+  });
+
+  for (const [file, gate, consumer, sha] of [
+    ["ci.yml", CI_GATE_JOB, "test", "${{ github.sha }}"],
+    ["release.yml", "checks", "release", "${{ github.event.pull_request.merge_commit_sha }}"],
+    ["deploy.yml", "test", "deploy", "${{ github.sha }}"],
+    ["deploy-prod.yml", "guard-tag-ref", "deploy", "${{ github.sha }}"],
+  ] as const) {
+    test(`${file}: the full suite gates ${consumer} on the intended commit`, () => {
+      const jobs = file === "ci.yml" ? CI.jobs : parseWorkflow(file).jobs;
+      const call = jobs[CI_SHARD_JOB];
+      expect(call.uses).toBe(`./.github/workflows/${SHARD_WORKFLOW}`);
+      expect(call.with.sha).toBe(sha);
+      expect(call.secrets).toBeUndefined();
+      expect([call.needs].flat()).toContain(gate);
+      expect([jobs[consumer].needs].flat()).toContain(CI_SHARD_JOB);
+      if (file !== "ci.yml") expect(jobs[consumer].if ?? "").not.toMatch(/always\(|failure\(|cancelled\(/);
+      for (const job of Object.values(jobs) as Job[]) {
+        for (const step of job.steps ?? []) expect(step.run ?? "").not.toMatch(/\bbun test\b/);
+      }
+    });
+  }
 
   test("a failed shard is never masked and never cancels the others", () => {
-    expect(shardJob.strategy?.["fail-fast"], "ci.yml: a failed shard must not cancel the rest").toBe(false);
-    expect(shardJob["timeout-minutes"], "ci.yml: the shard job needs a bounded timeout").toBeGreaterThan(0);
+    expect(shardJob.strategy?.["fail-fast"]).toBe(false);
+    expect(shardJob["timeout-minutes"]).toBeGreaterThan(0);
     expect(shardJob["timeout-minutes"]).toBeLessThan(60);
-    for (const [name, job] of Object.entries(CI_JOBS)) {
-      for (const step of job.steps) {
-        expect(step["continue-on-error"] ?? false, `ci.yml: ${name}/${step.name} masks its failure`).toBe(false);
+    expect(shardJob.if).toBeUndefined();
+    for (const job of [...Object.values(CI_JOBS), shardJob]) {
+      expect(job["continue-on-error"] ?? false).toBe(false);
+      for (const step of job.steps ?? []) {
+        expect(step["continue-on-error"] ?? false, `${step.name} masks its failure`).toBe(false);
       }
     }
-  });
-
-  test("the shards wait for the job that holds the image gate", () => {
-    expect([shardJob.needs].flat(), "ci.yml: shards must not start before the gate job").toContain(CI_GATE_JOB);
   });
 
   test("the timing table holds a positive duration per recorded file", () => {
@@ -596,7 +632,7 @@ describe("ci.yml check context", () => {
   });
 
   test("the aggregate fails whenever an upstream job did not succeed", () => {
-    const step = aggregate!.steps.find((s) => s.name === "Assert the gate and every shard succeeded")!;
+    const step = aggregate!.steps!.find((s) => s.name === "Assert the gate and every shard succeeded")!;
     expect(step, "ci.yml: the aggregate has no result assertion").toBeDefined();
     // Drive the step from its own bindings: injecting the values directly would
     // pass even if SHARDS_RESULT were wired to the gate's result.

@@ -1,0 +1,60 @@
+name: Test shards
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: Exact commit the caller will publish or deploy
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Assert checkout matches the requested SHA
+        env:
+          RUN_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [ "$HEAD_SHA" != "$RUN_SHA" ]; then
+            echo "::error::checked-out HEAD $HEAD_SHA != requested SHA $RUN_SHA"
+            exit 1
+          fi
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Let Bun partition discovery, including files absent from the timing table.
+      - name: Test
+        env:
+          SHARD: ${{ matrix.shard }}/8
+        run: bun test --shard="$SHARD" --timings=.bun-test-timings.json --isolate

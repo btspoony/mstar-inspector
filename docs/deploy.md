@@ -21,8 +21,9 @@ Merging to `main` triggers the **Deploy** workflow
   `LICENSE` — doc-only pushes need no redeploy) and manual `workflow_dispatch`
   (emergency channel, not subject to the path filter). Deploys are serialized
   (`concurrency` group, no cancel-in-progress).
-- **Sequence** — `test` job (typecheck + `build:spa` + unit tests, mirrors `ci.yml`) →
-  `deploy` job: account verification → D1 migrations (`--remote`) → orphan-App
+- **Sequence** — `test` job (frozen installs and typecheck) →
+  [eight parallel test shards](../.github/workflows/test-shards.yml) on the same commit →
+  `deploy` job: image gate → account verification → D1 migrations (`--remote`) → orphan-App
   and encryption-key gates → **review-input bucket provisioning** (§ R2
   review-input bucket) → secrets injection (`wrangler secret
   bulk`, required + optional alert) →
@@ -111,7 +112,7 @@ Two Workers, two deploy paths, nothing shared — both in Cloudflare account
 |---|---|---|
 | Worker | `mstar-inspector` | `mstar-inspector-production` |
 | URL | `https://mstar-inspector.42ch.dev` (Workers Custom Domain) | `https://inspector.mstar.page` (Workers Custom Domain) |
-| Deploy trigger | every push to `main` — [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) | the Release workflow **dispatches** [`.github/workflows/deploy-prod.yml`](../.github/workflows/deploy-prod.yml) on a **non-prerelease** tag; a human-published non-prerelease Release triggers it directly, and `workflow_dispatch` on a **tag** ref serves bring-up / rollback — every run then **pauses for the owner's approval** before the first step (§ Production approval gate and the tag gate) |
+| Deploy trigger | every push to `main` — [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) | the Release workflow **dispatches** [`.github/workflows/deploy-prod.yml`](../.github/workflows/deploy-prod.yml) on a **non-prerelease** tag; a human-published non-prerelease Release triggers it directly, and `workflow_dispatch` on a **tag** ref serves bring-up / rollback — approval follows the test shards (§ Production approval gate and the tag gate) |
 | GitHub environment | `staging` | `production` |
 | Config block | top level of `wrangler.jsonc` | `env.production` (`wrangler deploy --env production`) |
 | D1 (`DB`) | `mstar-inspector-db` (`7a737173-e202-430f-8b47-e087d5e885c4`) | `mstar-inspector-prod-db` (`7c06fce1-6126-49e9-aeac-e92d527ff1c4`) |
@@ -144,9 +145,10 @@ release-event path — the Release is not flagged prerelease **and** its tag
 carries no `-` — so a prerelease published that way starts a run whose deploy
 job is skipped — never a production deploy.
 
-Whatever the trigger, an admitted run then **pauses at job start for the
-owner's approval** on the `production` environment: no step runs and no
-`production` secret is injected until it is granted
+Whatever the trigger, after the tag guard passes, eight read-only test shards
+verify the dispatch-time SHA. Only a passing suite requests the owner's
+approval on the `production` environment. No deployment step runs and no
+`production` secret is injected until approval is granted
 (§ Production approval gate and the tag gate). The release→production path is
 therefore release-gated **and** human-approved — it never proceeds unattended.
 
@@ -231,8 +233,8 @@ the approval gate decides **who authorizes** a run, the tag gate decides
 reviewer (`prevent_self_review: false`), alongside its `v*` **tag**
 deployment policy (both applied through the environments API). Every
 production run — including the one the release chain dispatches
-automatically — **pauses at job start for the owner's approval** before any
-step runs and before any `production` secret is injected. No production
+automatically — **pauses for the owner's approval** before the `deploy`
+job starts and before any `production` secret is injected. No production
 deploy proceeds unattended.
 
 **The tag gate.** The secrets-free `guard-tag-ref` job runs first (no
@@ -339,7 +341,7 @@ plan, and both rejected for now in favour of the applied approval gate.
    example) rejects a tag-ref deployment, while an unrestricted environment
    would let a branch dispatch start the secret-bearing job before the
    workflow's own tag gate. The required reviewer makes every admitted run
-   pause for the owner's approval before any step runs (§ Production approval
+   pause for the owner's approval before the `deploy` job runs (§ Production approval
    gate and the tag gate). When mirroring this chain on a fork, create the
    environment with that same `v*` **tag** policy and the reviewer rule. Keep
    that policy: it
@@ -432,7 +434,7 @@ plan, and both rejected for now in favour of the applied approval gate.
    ```
 
    The dispatch only queues the run: it **pauses for the owner's approval** on
-   the `production` environment before any step runs or any `production` secret
+   the `production` environment before the `deploy` job runs or any `production` secret
    is injected, so bring-up needs the owner to approve it in the run's UI
    (§ Production approval gate and the tag gate). Every later re-dispatch
    pauses the same way.
