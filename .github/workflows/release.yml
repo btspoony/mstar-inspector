@@ -1,11 +1,7 @@
 name: Release
 
-# PR-driven release. Merging a `release vX.Y.Z` PR (opened by the Release prep
-# workflow) runs the whole release inline on the pull_request closed event:
-# validate → typecheck + test + build → annotated tag on the merge commit →
-# bilingual GitHub Release. Deploying stays fully decoupled — the same merge
-# triggers the Deploy workflow through the ordinary (human-attributed) main
-# push; this workflow never deploys.
+# Merging a release PR verifies the merge commit before tagging it. Staging
+# deploys on the main push; a stable Release dispatches production on its tag.
 #
 # AD-5 (GITHUB_TOKEN event suppression): release PRs opened by the bot do not
 # run ci.yml, so the Release prep workflow's validate/typecheck/build steps
@@ -21,7 +17,7 @@ name: Release
 # Deploy-evidence reconciliation: after the Release is created, one
 # step dispatches the production Deploy workflow on the release tag
 # (GITHUB_TOKEN-created Releases cannot trigger `release: published`), then a
-# second step rebuilds the body from the workspace notes file plus a
+# separate job rebuilds the body from the same merge commit plus a
 # deploy-evidence section and rewrites the Release with a single idempotent
 # `gh release edit --notes-file` (AD-3 — no live read-modify-write). The
 # section records the Worker Version ID + image digest + run link of the
@@ -40,24 +36,27 @@ on:
     branches: [main]
 
 permissions:
-  contents: write   # push the tag + create the GitHub Release (no id-token:write — no npm publish, AD-4)
-  actions: write    # dispatch deploy-prod.yml (`gh workflow run`) + `gh run list`/`gh run download` for the deploy-evidence artifact
+  contents: read
 
 jobs:
-  release:
+  checks:
     if: >
       github.event.pull_request.merged == true
       && startsWith(github.event.pull_request.title, 'release v')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
-      - name: Checkout merge commit
+      - &checkout
+        name: Checkout merge commit
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0   # tag idempotence check needs existing tags
+          persist-credentials: false
 
-      - name: Setup Bun
+      - &setup-bun
+        name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -91,16 +90,41 @@ jobs:
           VERSION="$(jq -er .version package.json)"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Build SPA
+        run: bun run build:spa
+
+  test-shards:
+    needs: checks
+    uses: ./.github/workflows/test-shards.yml
+    with:
+      sha: ${{ github.event.pull_request.merge_commit_sha }}
+
+  release:
+    needs: [checks, test-shards]
+    permissions:
+      contents: write
+      actions: write   # Dispatch deploy-prod.yml on the published tag.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      since_run: ${{ steps.dispatch.outputs.since_run }}
+    steps:
+      - name: Checkout merge commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0   # The idempotence check needs existing tags.
+
+      - *setup-bun
+
+      # Check existing tags against the full checkout that will push the tag.
       - name: Validate release version
         env:
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ needs.checks.outputs.version }}
         run: bun run release:validate -- "v${VERSION}"
-
-      - name: Typecheck + test + build
-        run: |
-          bun run typecheck
-          bun test --isolate
-          bun run build:spa
 
       - name: Configure git identity
         run: |
@@ -109,7 +133,7 @@ jobs:
 
       - name: Create + push tag (idempotent)
         env:
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ needs.checks.outputs.version }}
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
@@ -120,16 +144,12 @@ jobs:
           git tag -a -m "Release ${TAG}" "$TAG"
           git push origin "$TAG"
 
-      # Notes composition contract: EN section, blank
-      # line, `---`, blank line, CN section. The deploy-evidence step appends its
-      # section after this step with the same separator, rebuilding
-      # the body from this $RUNNER_TEMP file and rewriting the Release with a
-      # single `gh release edit --notes-file` — tag/Release creation never
-      # waits for evidence.
-      - name: Extract bilingual release notes
+      # Both jobs compose the same notes locally; runner paths cannot cross jobs.
+      - &changelog
+        name: Extract bilingual release notes
         id: changelog
         env:
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ needs.checks.outputs.version }}
         run: |
           NOTES_FILE="${RUNNER_TEMP}/release-notes-${VERSION}.md"
           # extract emits the trimmed body with no trailing newline, so the
@@ -146,11 +166,11 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
-          tag_name: v${{ steps.ver.outputs.version }}
-          name: v${{ steps.ver.outputs.version }}
+          tag_name: v${{ needs.checks.outputs.version }}
+          name: v${{ needs.checks.outputs.version }}
           body_path: ${{ steps.changelog.outputs.notes_file }}
           draft: false
-          prerelease: ${{ contains(steps.ver.outputs.version, '-') }}
+          prerelease: ${{ contains(needs.checks.outputs.version, '-') }}
 
       # A Release created with the workflow `GITHUB_TOKEN` does NOT trigger a
       # `release: published` workflow (documented token-event suppression), so
@@ -201,10 +221,10 @@ jobs:
       # production" contract with deploy-prod.yml untouched.
       - name: Dispatch production deploy on the release tag
         id: dispatch
-        if: ${{ !contains(steps.ver.outputs.version, '-') }}
+        if: ${{ !contains(needs.checks.outputs.version, '-') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ needs.checks.outputs.version }}
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
@@ -360,33 +380,26 @@ jobs:
           echo "since_run=${BOUNDARY}" >> "$GITHUB_OUTPUT"
           gh workflow run deploy-prod.yml --ref "$TAG"
 
-      # Evidence append (AD-3): rebuild the complete body in the workspace — the
-      # bilingual notes file above, this `---` separator (same form as the
-      # EN/CN one), then the collector's section — and rewrite the Release
-      # once. Never read-modify-write the live body.
-      #
-      # This step must not be able to fail the release (evidence is a
-      # recording surface, never a gate): the collector exits 0 for every
-      # outcome by design, and continue-on-error absorbs everything else —
-      # a `gh release edit` failure echoes ::error and exits 1, so the STEP
-      # goes visibly red while the JOB stays green. Re-running the workflow
-      # converges by itself: the extract step rebuilds the notes file from
-      # scratch and the same-body rewrite is idempotent.
-      #
-      # Timeout budget (QC W-F001): the step's own `timeout-minutes` bounds
-      # the wait so it can never starve the pre-steps of the job's 30-min
-      # budget — 15 min (collector's bounded-wait default) + margin for the
-      # artifact download + the single `gh release edit` + bun startup
-      # = 18 min, leaving ≥12 min for everything above. A prerelease version
-      # never pays that wait (see the zero-wait arm below). In the extreme case
-      # where slow pre-steps + this budget still hit the job cap, the run
-      # goes red without losing the tag/Release; a rerun converges (runbook).
+  # Rebuild the same bilingual notes on this runner. Never read-modify-write
+  # the live Release or share the publishing job's clock with the deploy wait.
+  evidence:
+    needs: [checks, release]
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - *checkout
+      - *setup-bun
+      - *changelog
+
       - name: Append deploy evidence to release notes
-        timeout-minutes: 18
-        continue-on-error: true
+        timeout-minutes: 18   # 15-minute collector wait plus download and edit.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ needs.checks.outputs.version }}
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           NOTES_FILE: ${{ steps.changelog.outputs.notes_file }}
           # The highest run id the dispatch step observed for the COMMIT, any
@@ -394,7 +407,7 @@ jobs:
           # nothing, or the commit had no run): every id at or below it predates
           # this release's deploy, so the collector must not backfill one of
           # them as evidence — including a foreign tag's completed run.
-          SINCE_RUN: ${{ steps.dispatch.outputs.since_run }}
+          SINCE_RUN: ${{ needs.release.outputs.since_run }}
           # The section must cite the PRODUCTION deploy (release-triggered);
           # staging deploys on the same main push, so deploy.yml would be ambiguous here.
           DEPLOY_WORKFLOW: deploy-prod.yml
@@ -423,5 +436,5 @@ jobs:
           bun run scripts/collect-deploy-evidence.ts --workflow "$DEPLOY_WORKFLOW" --ref "$TAG" "${EXTRA_ARGS[@]}" >> "$NOTES_FILE"
           if ! gh release edit "v${VERSION}" --notes-file "$NOTES_FILE"; then
             echo "::error::deploy-evidence append failed — Release notes left without the evidence section; re-run the Release workflow to converge (idempotent)"
-            exit 1   # step visibly red; continue-on-error keeps the job green
+            exit 1
           fi

@@ -41,14 +41,22 @@ type Step = {
 
 const WORKFLOW = "deploy-prod.yml";
 const wf = parseWorkflow(WORKFLOW);
+const shared = parseWorkflow("test-shards.yml");
 const steps = wf.jobs.deploy.steps as Step[];
 const stepRuns = steps.map((s) => s.run).filter((r): r is string => typeof r === "string");
 const runsText = stepRuns.join("\n---step---\n");
 
 describe("deploy-prod.yml guards", () => {
-  test("workflow name + exactly two jobs: the secrets-free guard, then deploy", () => {
+  test("only the deploy job can access production; shards get no secrets", () => {
     expect(wf.name).toBe("Deploy prod");
-    expect(Object.keys(wf.jobs)).toEqual(["guard-tag-ref", "deploy"]);
+    const shards = wf.jobs["test-shards"];
+    expect(shards.permissions).toEqual({ contents: "read" });
+    expect(shards.secrets).toBeUndefined();
+    expect(shards.if).toBe(wf.jobs.deploy.if);
+    expect(Object.keys(wf.jobs).filter((id) => wf.jobs[id].environment)).toEqual(["deploy"]);
+    expect(shared.permissions).toEqual({ contents: "read" });
+    expect(shared.jobs.shard.environment).toBeUndefined();
+    expect(JSON.stringify(shared.jobs.shard)).not.toContain("secrets.");
   });
 
   test("guard-tag-ref: secrets-free (no environment/env), checkout-free, asserts the run is on a tag", () => {
@@ -111,27 +119,9 @@ describe("deploy-prod.yml guards", () => {
     }
   });
 
-  test("deploy job is gated on the guard (`needs`) and keeps environment: production", () => {
-    expect(wf.jobs.deploy.needs).toEqual("guard-tag-ref");
+  test("production approval requires the tag guard and successful shards", () => {
+    expect(wf.jobs.deploy.needs).toEqual(expect.arrayContaining(["guard-tag-ref", "test-shards"]));
     expect(wf.jobs.deploy.environment).toBe("production");
-  });
-
-  test("mutation: removing `needs` from deploy must fail the suite (the gate is load-bearing)", () => {
-    const src = readFileSync(join(REPO_ROOT, ".github", "workflows", WORKFLOW), "utf8");
-    const mutated = src.replace(/^\s*needs: guard-tag-ref.*$/m, "");
-    expect(mutated).not.toBe(src);
-    const dir = mkdtempSync(join(tmpdir(), "wf-"));
-    try {
-      const path = join(dir, "deploy-prod.yml");
-      writeFileSync(path, mutated);
-      const proc = Bun.spawnSync(["python3", "-c", PY_DUMP, path], { stdout: "pipe", stderr: "pipe" });
-      expect(proc.exitCode).toBe(0);
-      const mwf = JSON.parse(proc.stdout.toString());
-      expect(mwf.jobs.deploy.needs).toBeUndefined();
-      expect(mwf.jobs.deploy.needs).not.toEqual("guard-tag-ref");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   test("triggers: release published + workflow_dispatch whose only input is the digest audit", () => {
@@ -296,12 +286,16 @@ describe("deploy-prod.yml guards", () => {
   });
 
   test("third-party actions are pinned to commit SHAs with the mutable tag only in a trailing comment", () => {
-    const uses = steps.map((s) => s.uses).filter((u): u is string => !!u);
-    for (const u of uses) expect(u).toMatch(/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/);
-    const text = readFileSync(join(REPO_ROOT, ".github", "workflows", WORKFLOW), "utf8");
-    for (const line of text.split("\n").filter((l) => l.trimStart().startsWith("uses:"))) {
-      expect(line).toMatch(/# v\d/);
-      expect(line).not.toMatch(/@v\d/);
+    const shardSteps = shared.jobs.shard.steps as Step[];
+    for (const step of [...steps, ...shardSteps]) {
+      if (step.uses) expect(step.uses).toMatch(/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/);
+    }
+    for (const file of [WORKFLOW, "test-shards.yml"]) {
+      const text = readFileSync(join(REPO_ROOT, ".github", "workflows", file), "utf8");
+      for (const line of text.split("\n").filter((l) => /^\s*(?:- )?uses: [^.]/.test(l))) {
+        expect(line).toMatch(/# v\d/);
+        expect(line).not.toMatch(/@v\d/);
+      }
     }
   });
 
@@ -326,7 +320,6 @@ describe("deploy-prod.yml guards", () => {
     for (const later of [
       "Install dependencies",
       "Typecheck",
-      "Test",
       "Build SPA",
       "Verify Cloudflare account",
       "Deploy Worker",
@@ -378,8 +371,7 @@ describe("deploy-prod.yml guards", () => {
     expect(idx("Setup Bun")).toBeGreaterThan(idx("production environment marker"));
     expect(idx("Install dependencies")).toBeGreaterThan(idx("Setup Bun"));
     expect(idx("Typecheck")).toBeGreaterThan(idx("Install dependencies"));
-    expect(idx("Test")).toBeGreaterThan(idx("Typecheck"));
-    expect(idx("Build SPA")).toBeGreaterThan(idx("Test"));
+    expect(idx("Build SPA")).toBeGreaterThan(idx("Typecheck"));
     expect(idx("Verify Cloudflare account")).toBeGreaterThan(idx("Build SPA"));
     expect(idx("Resolve deploy tag")).toBeGreaterThan(idx("Verify Cloudflare account"));
     expect(idx("Apply prod D1 migrations")).toBeGreaterThan(idx("Resolve deploy tag"));
@@ -510,9 +502,8 @@ describe("deploy-prod.yml guards", () => {
     }
   });
 
-  test("typecheck + test + build:spa run before deploy (self-verification)", () => {
+  test("the approved checkout is typechecked and built before deploy", () => {
     expect(runsText).toContain("bun run typecheck");
-    expect(runsText).toContain("bun test");
     expect(runsText).toContain("bun run build:spa");
   });
 

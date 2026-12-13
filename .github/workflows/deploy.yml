@@ -57,11 +57,15 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Test
-        run: bun test --isolate
+  test-shards:
+    needs: test
+    permissions: { contents: read }
+    uses: ./.github/workflows/test-shards.yml
+    with:
+      sha: ${{ github.sha }}
 
   deploy:
-    needs: test
+    needs: [test, test-shards]
     if: github.ref == 'refs/heads/main'
     permissions: { contents: read }   # no git push / API writes — digest recorded in run summary + artifacts
     runs-on: ubuntu-latest

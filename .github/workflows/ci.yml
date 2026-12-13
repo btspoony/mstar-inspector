@@ -123,42 +123,11 @@ jobs:
       - name: Build SPA
         run: bun run build:spa
 
-  # Eight shards, one serial `--isolate` run each: no test file runs twice and
-  # none is skipped, and `--shard` partitions Bun's discovery exactly once.
-  # `--timings` balances that partition by the per-file durations recorded from
-  # run #2092 (`.bun-test-timings.json`), so the slow files spread across
-  # shards instead of landing together. `fail-fast: false` keeps every shard's
-  # failure visible in one run.
   test-shards:
     needs: checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Test
-        run: bun test --shard=${{ matrix.shard }}/8 --timings=.bun-test-timings.json --isolate
+    uses: ./.github/workflows/test-shards.yml
+    with:
+      sha: ${{ github.sha }}
 
   # The matrix produces one check per shard; required-check consumers keep the
   # single `test` context this job reports. `if: always()` is what makes that
