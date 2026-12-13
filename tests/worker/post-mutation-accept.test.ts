@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
@@ -9,7 +8,6 @@ import type { Env } from "../../src/worker/env";
 import { createTestD1, applyMigration as applyMigrationShared, migrationsAfter } from "../store/helpers";
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
-const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
 const DEMO_APP_ID = 42;
 const DEMO_BOT_ID = "demo-app-bot";

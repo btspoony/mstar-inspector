@@ -225,7 +225,7 @@ describe("PROVIDER_VERIFY_ENDPOINTS parity lock", () => {
   });
 
   test("every entry is a recognized spec kind (models | probe | unsupported)", () => {
-    for (const [provider, spec] of Object.entries(PROVIDER_VERIFY_ENDPOINTS)) {
+    for (const spec of Object.values(PROVIDER_VERIFY_ENDPOINTS)) {
       if (spec.kind === "models") {
         expect(spec.url.startsWith("https://")).toBe(true);
         expect(["bearer", "x-api-key", "x-goog-api-key"]).toContain(spec.auth);

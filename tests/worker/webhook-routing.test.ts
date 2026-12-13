@@ -6,7 +6,6 @@ import type { Env } from "../../src/worker/env";
 import { WEBHOOK_BODY_LIMIT } from "../../src/worker/webhooks";
 import {
   ENTITLEMENT_UNREADABLE_SKIP_REASON,
-  QUOTA_BOT_SKIP_REASON,
   QUOTA_PLAN_SKIP_REASON,
   QUOTA_STAGE,
   SHARED_BOT_ENTITLEMENT_SKIP_REASON,
@@ -347,7 +346,7 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
 
   test("an abandonment read fault answers 503 and sends nothing", async () => {
     const db = createMigratedTestD1();
-    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    await seedApp(db, { slug: "app-x", secret: "secret-x" });
     const { queue, sent } = makeQueue();
     const env = makeEnv(failingDb(db, (query) => query.includes("FROM review_settlement_abandonments")), {
       REVIEW_QUEUE: queue as never,

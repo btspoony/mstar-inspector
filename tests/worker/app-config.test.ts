@@ -2838,7 +2838,7 @@ describe("Role models editor (save-roles op, chain references)", () => {
   });
 
   test("a tampered role_<unknown> field → 400, zero rows written", async () => {
-    const { db, app } = await seededWorld();
+    const { db } = await seededWorld();
     const res = await postForm(
       SETTINGS,
       `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,

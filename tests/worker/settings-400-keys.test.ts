@@ -15,7 +15,6 @@ const APP_ID = 1001;
 const BOT_ID = "bot-settings-400";
 const SETTINGS = `/dashboard/default/review-bots/${BOT_ID}/settings`;
 const VERIFY = `/dashboard/default/api/review-bots/${BOT_ID}/keys/verify`;
-const ACCOUNT_ID = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d";
 
 async function seededWorld(malloryRole: "owner" | "member" = "owner") {
   const db = createMigratedTestD1();

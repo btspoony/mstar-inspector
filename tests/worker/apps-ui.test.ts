@@ -9,7 +9,7 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import { createUser, type DashboardD1 } from "../../src/dashboard/users";
 import { syncSplitPair, createTestD1 } from "../store/helpers";
 import { APPS_UI_MIGRATIONS, applyMigrations } from "../helpers/migration-shapes";
-import { SPA_BOOT_MARKER, htmlGet, withSpaAssets } from "../helpers/spa";
+import { htmlGet, withSpaAssets } from "../helpers/spa";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
@@ -1434,8 +1434,6 @@ describe("the install state's read faces (D43, D35)", () => {
 });
 
 describe("F1/F3/F4 — the list reads the install state, the chain reaches every face", () => {
-  const DETAIL = (githubAppId: number) => `/dashboard/default/api/apps/${githubAppId}`;
-
   test("an owned App with no installation is installed and listed", async () => {
     const db = await seededWorld();
     const cookie = `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;

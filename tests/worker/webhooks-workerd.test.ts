@@ -1,23 +1,11 @@
 import { describe, expect, mock, test } from "bun:test";
 import { classifyWebhook, getWebhooks, verifySignature } from "../../src/worker/webhooks";
-import type { Env } from "../../src/worker/env";
 
 const SECRET = ["s3cret", "webhook", "secret"].join("-");
 
 const workerdVerify = async (): Promise<boolean> => {
   throw new TypeError("Cannot read properties of null (reading 'map')");
 };
-
-function makeEnv(overrides: Partial<Env> = {}): Env {
-  return {
-    REVIEW_QUEUE: { send: async () => {} } as unknown as Env["REVIEW_QUEUE"],
-    IDEMPOTENCY_KV: {
-      get: async () => null,
-      put: async () => {},
-    } as unknown as Env["IDEMPOTENCY_KV"],
-    ...overrides,
-  };
-}
 
 describe("verifySignature — workerd hex-decode throw path (F-001)", () => {
   test("a throwing verifier yields false (401), not an uncaught 500", async () => {

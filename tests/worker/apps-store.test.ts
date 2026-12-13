@@ -1094,7 +1094,6 @@ describe("apps-store sandbox image selection (migration 0018)", () => {
       /not an enabled registry entry/,
     );
     await expect(store(db).setSandboxImage(app.id, "")).rejects.toThrow(/not an enabled registry entry/);
-    const row = (await store(db).getAppById(app.id))!;
     const botRow = db.raw.query("SELECT sandbox_image_id FROM review_bots WHERE id = ?").get(app.id) as {
       sandbox_image_id: string;
     };
