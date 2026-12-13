@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { applyMigration, createTestD1, execMigrationScript, splitSqlStatements } from "./helpers";
+import { applyMigration, createTestD1, splitSqlStatements } from "./helpers";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import type { TestD1 } from "./helpers";
 

@@ -861,7 +861,6 @@ describe("effective settings and inheritance", () => {
       level: "deep",
       minScore: 90,
     });
-    const store = createTargetsStore(db);
 
     db.raw.prepare("UPDATE workspaces SET default_review_trigger_mode = 'manual' WHERE id = ?").run(WS);
     expect((await getWorkspaceReviewDefaults(db, WS)).triggerMode).toBe("manual");

@@ -810,7 +810,6 @@ describe("ompAgentRuntime.runReview — the seat receives the pinned diff", () =
 });
 
 describe("ompAgentRuntime.runReview — hard seat cap (collected vs uncollected)", () => {
-  const softCapMs = PR_REVIEW_TIER_BUDGETS.default.wallClockMinutes * 60_000;
   const TAIL_MS = 60_000;
 
   test("the SDK wall-clock timer is disabled: the watchdog owns the cap, anchored at the first model turn", async () => {

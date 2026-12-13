@@ -218,7 +218,7 @@ describe("fetchAppMetadata (AD-531)", () => {
   });
 
   test("accepts a PKCS#1 PEM (the manifest-conversion format) and signs with the same key", async () => {
-    const { pem, publicKey } = await pkcs1Fixture();
+    const { pem } = await pkcs1Fixture();
     stubApp(() => jsonResponse(GITHUB_PROFILE));
 
     const result = await fetchAppMetadata(1001, pem);

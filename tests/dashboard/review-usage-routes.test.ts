@@ -153,7 +153,6 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
 
   test("the credit block reads the month's RP, its source split and the judging profile", async () => {
     const db = fixture();
-    const month = quotaMonth(new Date());
     for (const [reviewId, rp, source] of [
       ["usage-shared", 60, "shared"],
       ["usage-byok", 2, "byok"],

@@ -2976,7 +2976,7 @@ describe("publication evidence and recovery action fences (recovery architecture
 
   test("a proven exhausted cycle is never parked; trigger and recovery claim still apply", async () => {
     const db = createSeededTestD1();
-    const published = await stageClaimProve(db, "pub-1", payload(), 1000);
+    await stageClaimProve(db, "pub-1", payload(), 1000);
     db.raw
       .prepare(
         `UPDATE review_publications
