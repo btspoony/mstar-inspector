@@ -165,27 +165,6 @@ function seedInstallation(
 }
 
 /**
- * One claim row, as the callback's batch wrote it: `(app_id, repo_id)` is the
- * identity, `installation_id` an attribute.
- */
-function seedClaim(
-  db: TestD1,
-  repoId: number,
-  name: string,
-  workspaceId: string,
-  installationId = INSTALLATION,
-): void {
-  db.raw
-    .prepare(
-      `INSERT INTO installation_repo_claims
-         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-       VALUES (?, ?, ?, ?, 'acme', ?, (SELECT id FROM users WHERE github_login = 'alice'),
-               '2026-01-01T00:00:00.000Z')`,
-    )
-    .run(APP, installationId, repoId, workspaceId, name);
-}
-
-/**
  * `alice` manages OWNER and, when asked, SECOND. The App is OWNER's, shared or
  * owned: a shared App makes every managed workspace of the installer a
  * candidate, an owned App names only its own workspace.

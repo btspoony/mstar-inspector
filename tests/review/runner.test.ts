@@ -1199,7 +1199,6 @@ describe("runner entry — transported credential pool", () => {
     );
 
     expect(code).toBe(0);
-    const input = runInputs[0]!;
     expect(storedPool("my-provider")).toEqual([
       { type: "api_key", key: sk("custom-one"), source: "login" },
       { type: "api_key", key: sk("custom-two"), source: "login" },
@@ -1330,7 +1329,6 @@ describe("runner entry — transported credential pool", () => {
 
     expect(code).toBe(0);
     expect(stderr).toBe("");
-    const input = runInputs[0]!;
     expect(existsSync(join(preservedAgentDir(), "agent.db"))).toBe(false);
   });
 
@@ -1343,7 +1341,6 @@ describe("runner entry — transported credential pool", () => {
 
     expect(code).toBe(0);
     expect(JSON.parse(stdout)).toEqual(ENVELOPE);
-    const input = runInputs[0]!;
     expect(storedPool("openai")).toEqual([
       { type: "api_key", key: sk("builtin-one"), source: "login" },
     ]);
@@ -1383,7 +1380,6 @@ describe("runner entry — transported credential pool", () => {
 
     expect(code).toBe(0);
     expect(JSON.parse(stdout)).toEqual(ENVELOPE);
-    const input = runInputs[0]!;
     expect(existsSync(join(preservedAgentDir(), "agent.db"))).toBe(false);
     expect(stderr).not.toContain(sk("retired-env-key"));
   });

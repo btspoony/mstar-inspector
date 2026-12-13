@@ -409,7 +409,7 @@ describe("createInsightsStore", () => {
     seedFixture(db);
 
     const dayQueries: string[] = [];
-    const dayInsights = await createInsightsStore(
+    await createInsightsStore(
       {
         prepare: (query: string) => {
           dayQueries.push(query);
