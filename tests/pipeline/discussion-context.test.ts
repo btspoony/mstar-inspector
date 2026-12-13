@@ -1,5 +1,5 @@
 
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { Discussion, ThreadSnapshot } from "../../packages/shared/src/recheck-wire";
 import { issueDigestOf, threadDigestOf, type GraphqlOctokit } from "../../src/pipeline/review-threads";
 import {

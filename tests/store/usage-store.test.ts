@@ -9,7 +9,6 @@ import { REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import {
   chargeUsage,
-  hasUsageEventForExecutionToken,
   readMonthlyRp,
   readMonthlyRpByWorkspace,
   sumMonthlyRp,

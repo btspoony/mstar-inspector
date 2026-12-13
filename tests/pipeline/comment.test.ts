@@ -19,7 +19,6 @@ import {
   parseDegradedRound,
   parseReviewRound,
   planDegradedUpsert,
-  planDegradedUpsertWithOctokit,
   planUpsert,
   planReviewUpsertWithOctokit,
   postPreparedDegradedWithOctokit,

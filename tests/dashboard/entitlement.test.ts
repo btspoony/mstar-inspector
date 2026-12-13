@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { checkEntitlement } from "../../src/dashboard/entitlement";
 import { t } from "../../src/i18n";
-import type { DeploymentMode } from "../../src/worker/env";
 import type { WorkspaceStoreD1 } from "../../src/dashboard/workspace-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 

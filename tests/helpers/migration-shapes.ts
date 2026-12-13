@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyMigration, execMigrationScript, migrationsAfter, type TestD1 } from "../store/helpers";
+import { applyMigration, migrationsAfter, type TestD1 } from "../store/helpers";
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
 

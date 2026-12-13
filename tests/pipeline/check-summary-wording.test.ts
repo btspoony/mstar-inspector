@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  CHECK_ATTACH_WINDOW_MS,
   CHECK_NAME,
   attachCheckRunId,
   releaseCheckClaim,

@@ -4,7 +4,6 @@ import { zhCN } from "../../src/i18n/zh-CN";
 import { LOCALE_COOKIE, LOCALES, resolveLocale, serializeLocaleCookie, type Locale } from "../../src/i18n/resolve";
 import { dictionaries, isDictionaryKey, t, type DictionaryKey } from "../../src/i18n/t";
 import { NAV_ITEMS } from "../../src/i18n/nav";
-import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 
 function collectKeys(node: Record<string, unknown>, prefix = ""): string[] {
   const out: string[] = [];

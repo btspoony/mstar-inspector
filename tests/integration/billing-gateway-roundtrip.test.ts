@@ -15,7 +15,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
-import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import {
@@ -35,7 +34,6 @@ import {
   openBillingDb,
   seedBillingAuthority,
   startBillingPeer,
-  type BillingPeer,
 } from "./peer-server";
 import fixture from "../fixtures/billing-wire/request-response.json";
 
@@ -48,7 +46,6 @@ const SUBSCRIPTION_REF = "sub-1";
 const PLAN_ID = "pro";
 // Pro's 20 000 RP at 20 RP per Credit, the same arithmetic the catalogue freezes.
 const INCLUDED_MICROS = 1_000_000_000;
-const FREE_MICROS = 100_000_000;
 const DAY_MS = 24 * 3_600_000;
 
 const NOW = Date.now();

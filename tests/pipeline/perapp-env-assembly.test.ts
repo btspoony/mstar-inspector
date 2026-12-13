@@ -6,7 +6,6 @@ import type { ReviewOutput } from "../../src/review/schema";
 import { syncSplitPair, createMigratedTestD1, mapAppToDefaultWorkspace } from "../store/helpers";
 import { createAppConfigStore } from "../../src/dashboard/app-config-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
-import { getSandboxImage } from "../../src/contracts/sandbox-images";
 import { MODEL_LIMITS } from "../../src/contracts/provider-model-limits.generated";
 import { PROVIDER_CATALOG } from "../../src/contracts/provider-catalog.generated";
 import { sk, fakePem } from "../helpers/fake-secrets";

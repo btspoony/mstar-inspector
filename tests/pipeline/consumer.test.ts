@@ -32,7 +32,7 @@ import {
 } from "../../src/dashboard/runtime-config-store";
 import { REDACTED } from "../../src/pipeline/redact";
 import type { PipelineEnv } from "../../src/pipeline/consumer";
-import type { DiscoveryResult, InstallationTokenGrant, ReviewCommenter, UpsertPlan } from "../../src/pipeline/comment";
+import type { DiscoveryResult, ReviewCommenter, UpsertPlan } from "../../src/pipeline/comment";
 import type { CommenterCall } from "../helpers/review-commenter";
 import { PreparedSendRejected } from "../../src/pipeline/comment";
 import {
@@ -65,12 +65,11 @@ import { reconcileReviewChecks } from "../../src/worker/check-reconcile";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { checkGateOf, readEffectiveTargetSettings, type ReviewTargetRow } from "../../src/dashboard/targets-store";
 import { createAppConfigStore } from "../../src/dashboard/app-config-store";
-import { getSandboxImage } from "../../src/contracts/sandbox-images";
 import { GITHUB_PRIMARY_RATE_LIMIT_PREFIX, GITHUB_RATE_LIMIT_PREFIX } from "../../src/contracts/failure-stages";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { encodeCredentialPayload } from "../../packages/shared/src/credential-payload";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
-import type { Assessment, RecheckDoc, RecheckTarget } from "../../packages/shared/src/recheck-wire";
+import type { RecheckTarget } from "../../packages/shared/src/recheck-wire";
 import { RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
 import {
   CLONE_DIR,
@@ -142,7 +141,7 @@ import {
 } from "../helpers/consumer-harness";
 import { withFrozenClock } from "../helpers/clock";
 import { resolvedRunnerInput } from "../helpers/review-input-bucket";
-import { AttemptUnknownError, ContainerUnavailableError } from "../../src/pipeline/review-attempt";
+import { ContainerUnavailableError } from "../../src/pipeline/review-attempt";
 import { findIncrementBase } from "../../src/pipeline/review-attempt-execution";
 import { PR_CONTEXT_MAX_ISSUES, REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
 import { APPLIED_MODEL_PATH } from "../../packages/shared/src/runtime";

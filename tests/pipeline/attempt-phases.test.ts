@@ -51,7 +51,6 @@ import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
 import {
-  MovedHeadError,
   abandonReviewLaunch,
   claimReviewAttempt,
   claimReviewLaunch,
@@ -88,7 +87,7 @@ import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import type { Lease } from "../../src/store/finding-lifecycle";
-import type { PostOctokit, PostPreparedLineCommentsInput, PostPreparedReviewInput } from "../../src/pipeline/comment";
+import type { PostOctokit, PostPreparedReviewInput } from "../../src/pipeline/comment";
 import type {
   AttemptRef,
   CheckHandle,
@@ -126,7 +125,7 @@ const { hydrateAttemptHost, ensureRunnerConfig } = await import("../../src/pipel
 const { PublicationAuthorityUnavailable, PublicationDeadlineSpent, postLineCommentsWithOctokit, postPreparedReviewWithOctokit, publicationSendGuard, PreparedSendRejected } = await import(
   "../../src/pipeline/comment"
 );
-const { RoundBudgetSpent, openGateSecrets, sealGateSecrets, lastRunnerStage } = await import(
+const { openGateSecrets, sealGateSecrets, lastRunnerStage } = await import(
   "../../src/pipeline/review-attempt"
 );
 const { reconcileReviewLifecycle } = await import("../../src/worker/lifecycle-reconcile");
@@ -9921,7 +9920,6 @@ describe("the review-attempt execution log", () => {
 });
 
 describe("the review-attempt log · branch matrix", () => {
-  type EventRow = { event: string; data: Record<string, unknown> };
   type LogDeps = Awaited<ReturnType<typeof createSeededTestD1>>;
 
   function rowsOf(db: LogDeps, attemptId: string | null = ATTEMPT_ID): Array<Record<string, unknown>> {
