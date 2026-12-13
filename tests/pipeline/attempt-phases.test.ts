@@ -7565,7 +7565,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     // and a cause but no `lastStage` own property — and the runner has already
     // returned. Without the wrapper's progress the record could not say where it
     // stopped, which is exactly what the reconciler's row would then lack.
-    const { deps, db } = await makeDeps();
+    const { db } = await makeDeps();
     const payload = makePayload();
     const ref = makeRef(payload);
     await reserveAttemptHandoff(db as never, {
@@ -7788,8 +7788,6 @@ describe("the runner's last traced stage", () => {
 });
 
 describe("the runner's last traced stage — settlement text", () => {
-  const stage = (name: string): string => `${JSON.stringify({ event: "review_stage", stage: name })}\n`;
-
   test("the LAST of two stage lines lands in `error` and in the log field", async () => {
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());
@@ -8627,7 +8625,7 @@ describe("the observation carries sanitized, then bounded text", () => {
   test("an abandoned terminalize hands the detail to the fallback freeze", async () => {
     // The promotion-abandoned lane: the terminalize that never starts must not
     // freeze the bare sentence when the settlement already knows where and what.
-    const { deps, db } = await makeDeps();
+    const { deps } = await makeDeps();
     const ref = makeRef(makePayload());
     const abandonedInputs: Array<{ outcome?: string; failureDetail?: string }> = [];
     deps.checks = {
