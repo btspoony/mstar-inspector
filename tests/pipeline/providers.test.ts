@@ -349,8 +349,6 @@ describe("PROVIDER_IDS_COMMON display tier (AD-547)", () => {
 });
 
 describe("provider catalog breadth enumeration (spec § Providers contract 2)", () => {
-  const repoRoot = join(import.meta.dir, "../..");
-  const generatorPath = join(repoRoot, "scripts/generate-provider-catalog.ts");
   const snapshot = SNAPSHOT;
   const generatorSource = GENERATOR_SOURCE;
   const builtinSourceKeys = BUILTIN_SOURCE_KEYS;
@@ -449,7 +447,6 @@ describe("provider catalog provenance + determinism (post-breadth re-target)", (
 });
 
 describe("generator breadth-collision guard (audit DEBT-46-05)", () => {
-  const repoRoot = join(import.meta.dir, "../..");
   const snapshot = JSON.parse(readFileSync(SNAPSHOT_PATH, "utf8")) as Record<
     string,
     { id: string; name: string; env: string[]; api: string | null; doc: string | null; model_ids: string[] }

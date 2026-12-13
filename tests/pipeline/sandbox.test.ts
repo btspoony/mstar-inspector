@@ -38,7 +38,6 @@ let execResult: { stdout: ArrayBuffer; stderr: ArrayBuffer; exitCode: number } =
   stderr: new ArrayBuffer(0),
   exitCode: 0,
 };
-let running = false;
 let containerRunning = false;
 /** The fake incarnation disk: gone whenever the container stops. */
 let markerBytes: string | null = null;
@@ -249,7 +248,6 @@ function reset() {
   execCalls.length = 0;
   destroyCalls.length = 0;
   execResult = { stdout: new ArrayBuffer(0), stderr: new ArrayBuffer(0), exitCode: 0 };
-  running = false;
   markerBytes = null;
   execError = undefined;
   destroyError = undefined;
@@ -436,7 +434,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("a throwing exec carries a bounded cause and the reply-lost classification is unchanged", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
@@ -467,7 +464,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("an exception echoing the command or an unprefixed credential never reaches the cause", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       const command = "bun run 'x' --token argv-secret";
@@ -502,7 +498,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("a message longer than the bound keeps the elapsed measurement", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
@@ -530,7 +525,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("an error with nothing safe to say degrades to its class and elapsed time", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
@@ -556,7 +550,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("an argument that was quoted in the command is removed even when the error reports it unquoted", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
@@ -585,7 +578,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("a payload that outgrows the stdin walk degrades the whole message instead of partially cleaning it", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       const deep = (depth: number): unknown =>
@@ -617,7 +609,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("a multi-line message keeps its first line and drops the stack frames", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
@@ -645,7 +636,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("an error name outside the fixed vocabulary degrades to Error instead of being echoed", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
@@ -674,7 +664,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("an error name that IS a collected credential degrades to Error", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       const credential = "providerkey9a1fbc";
@@ -706,7 +695,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("an unparsed stdin payload degrades BOTH the message and the error name", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox, container } = makeDo(true);
       const credential = "providerkey9a1fbc";
@@ -766,7 +754,6 @@ describe("SandboxV1 Durable Object", () => {
 
   test("runCommand wraps the command string into the single /bin/sh sink under the default 600s bound", async () => {
     reset();
-    running = true;
     const { sandbox } = makeDo();
 
     const result = await sandbox.runCommand(shellCommand("gh pr diff 1 --repo acme/widgets"), {
@@ -1366,7 +1353,6 @@ describe("SandboxV1 absolute exec deadline", () => {
 
   test("a proof that consumed the window starts nothing", async () => {
     reset();
-    running = true;
     await withFrozenClock(async (clock) => {
       const { sandbox } = proofSpendingContainer(10_000, clock);
       const result = await sandbox.runMarked(MARKER, shellCommand("bun run x"), {
@@ -1380,7 +1366,6 @@ describe("SandboxV1 absolute exec deadline", () => {
 
   test("the argv carries the container-side computation, not a frozen duration", async () => {
     reset();
-    running = true;
     let deadline = 0;
     await withFrozenClock(async (clock) => {
       const { sandbox } = proofSpendingContainer(4_000, clock);
@@ -3501,7 +3486,7 @@ describe("SandboxV1 process observation", () => {
   test("a live process on the recorded boot is running and never starts a container", async () => {
     reset();
     markerBytes = ATTEMPT_MARKER;
-    const { sandbox, container, observe: run } = await observe();
+    const { container, observe: run } = await observe();
     installProbe(container, () => ({
       stdout: `boot=boot-a\npid=4242\nstarted=1700000000000\nstate=running\nout=${b64("seat 1 done\n")}\nerr=${b64("")}\n`,
       exitCode: 0,
