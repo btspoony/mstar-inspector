@@ -149,6 +149,21 @@ const DEFAULT_COMMENT_CLAIM = {
   degraded: false,
 };
 
+const DEFAULT_REVIEW_SIGNAL = {
+  retryMs: 60_000,
+  maxAttempts: 8,
+  outboxCap: 50,
+  backfillFrom: null,
+  backfillTo: null,
+  retryMin: 30_000,
+  retryMax: 3_600_000,
+  attemptsMin: 1,
+  attemptsMax: 20,
+  outboxMin: 1,
+  outboxMax: 500,
+  degraded: false,
+};
+
 const DEFAULT_SWEEP = {
   values: {
     failureThreshold: QUEUE_MAX_ATTEMPTS + 1,
@@ -471,6 +486,7 @@ describe("PUT /dashboard/<ref>/api/settings/concurrency", () => {
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
+      reviewSignal: DEFAULT_REVIEW_SIGNAL,
       sweep: DEFAULT_SWEEP,
       reconcile: { values: RECONCILE_DEFAULTS, limits: RECONCILE_LIMITS, degraded: false },
       reviewLevel: DEFAULT_REVIEW_LEVEL,
@@ -575,6 +591,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
+      reviewSignal: DEFAULT_REVIEW_SIGNAL,
       sweep: DEFAULT_SWEEP,
       reconcile: { values: RECONCILE_DEFAULTS, limits: RECONCILE_LIMITS, degraded: false },
       reviewLevel: DEFAULT_REVIEW_LEVEL,
@@ -600,6 +617,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
+      reviewSignal: DEFAULT_REVIEW_SIGNAL,
       sweep: DEFAULT_SWEEP,
       reconcile: { values: RECONCILE_DEFAULTS, limits: RECONCILE_LIMITS, degraded: false },
       reviewLevel: DEFAULT_REVIEW_LEVEL,
