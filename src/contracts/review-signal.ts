@@ -8,14 +8,33 @@
  * row into that envelope and REFUSES a row whose values fail the shapes; the
  * sender files a refused row as `failed` / `invalid-row` and posts nothing.
  *
- * Pure: no D1 handle, no fetch, no log sink. Timestamps are epoch milliseconds on
- * the row (§4.2) and RFC 3339 UTC strings on the wire.
+ * No D1 handle, no fetch, no log sink. Timestamps are epoch milliseconds on the
+ * row (§4.2) and RFC 3339 UTC strings on the wire.
  */
+import { createHash } from "node:crypto";
 
 export const REVIEW_SIGNAL_CONTRACT = "review-result/v1";
 
 /** Producer idempotency key: `attempt_id`, or `'rf:' || review_failures.id`. */
 const EVENT_ID = /^[A-Za-z0-9:._@#/-]{1,200}$/;
+
+/**
+ * The namespace a derived event id lives in. A halt row written without a
+ * comment id names itself with a JSON delivery key
+ * (`rf:["123","acme","widgets",7,…]`), whose quotes, brackets and commas the
+ * wire charset forbids — the row would be refused and its signal lost. Hashing
+ * the original id keeps the producer idempotency key: the same row always
+ * derives the same id, distinct keys derive distinct ids (collision resistance
+ * of SHA-256), and the Console still treats it as an opaque key.
+ */
+export const DERIVED_EVENT_ID_PREFIX = "rf-sha256:";
+
+/** The wire event id: unchanged when postable, otherwise `rf-sha256:<64 hex>`. */
+export function postableEventId(eventId: string): string {
+  if (EVENT_ID.test(eventId)) return eventId;
+  return `${DERIVED_EVENT_ID_PREFIX}${createHash("sha256").update(eventId).digest("hex")}`;
+}
+
 /** A cause is the Console's closed `review.<group>.<name>` vocabulary. */
 const CAUSE = /^review\.[a-z]+(?:\.[a-z_]+)+$/;
 const STAGE = /^[a-z][a-z_-]{0,31}$/;
@@ -72,7 +91,6 @@ export type ReviewSignalBody = {
  * files the row as `invalid-row` and logs nothing about the row's content.
  */
 export type ReviewSignalRefusal =
-  | "event-id"
   | "kind"
   | "cause"
   | "stage"
@@ -101,7 +119,6 @@ function instantOf(ms: number): string | null {
  * permitted absence — a checkout that never resolved a sha sends `null`.
  */
 export function buildReviewSignalBody(row: ReviewSignalRow): ReviewSignalBuild {
-  if (!EVENT_ID.test(row.event_id)) return { refusal: "event-id" };
   if (row.kind !== "failure" && row.kind !== "success") return { refusal: "kind" };
 
   // A cause is required for a failure and forbidden for a success.
@@ -137,7 +154,7 @@ export function buildReviewSignalBody(row: ReviewSignalRow): ReviewSignalBuild {
   return {
     body: {
       contract: REVIEW_SIGNAL_CONTRACT,
-      event_id: row.event_id,
+      event_id: postableEventId(row.event_id),
       kind: row.kind,
       cause: row.cause,
       stage: row.stage,

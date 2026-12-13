@@ -8,9 +8,12 @@
  * never throw, and neither the source token nor the endpoint may reach a log.
  */
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { REDACTED } from "../../src/pipeline/redact";
 import {
+  DERIVED_EVENT_ID_PREFIX,
   buildReviewSignalBody,
+  postableEventId,
   type ReviewSignalBody,
   type ReviewSignalRefusal,
   type ReviewSignalRow,
@@ -180,11 +183,28 @@ describe("buildReviewSignalBody", () => {
     }
   });
 
+  test("an event id the wire charset forbids is derived, never dropped", () => {
+    // The real halt shape: no comment id, so `haltRowIdentity` is the JSON
+    // delivery key and the id carries quotes, brackets and commas.
+    const haltId = 'rf:paused:["123","acme","widgets",7,null,null,null,null,null,"app"]';
+    const derived = `${DERIVED_EVENT_ID_PREFIX}${createHash("sha256").update(haltId).digest("hex")}`;
+    expect(derived).toMatch(/^rf-sha256:[0-9a-f]{64}$/);
+    expect(postableEventId(haltId)).toBe(derived);
+    // Stable across passes: the producer idempotency key is the row's identity.
+    expect(postableEventId(haltId)).toBe(derived);
+    // Distinct delivery keys derive distinct ids.
+    expect(postableEventId(haltId.replace('"123"', '"124"'))).not.toBe(derived);
+    // A postable id is untouched.
+    expect(postableEventId("attempt-1")).toBe("attempt-1");
+    expect(postableEventId("rf:halt:comment:target:41")).toBe("rf:halt:comment:target:41");
+    // The builder carries the derived id; every other field is unchanged.
+    expect(buildReviewSignalBody({ ...ROW, event_id: haltId })).toMatchObject({
+      body: { event_id: derived, pr: { repository: "acme/widgets", number: 7 }, head_sha: HEAD },
+    });
+  });
+
   test("every malformed row is refused with its closed token, never posted", () => {
     const cases: Array<[Partial<ReviewSignalRow>, ReviewSignalRefusal]> = [
-      [{ event_id: "" }, "event-id"],
-      [{ event_id: "attempt 1" }, "event-id"],
-      [{ event_id: "a".repeat(201) }, "event-id"],
       [{ kind: "other" }, "kind"],
       [{ cause: null }, "cause"],
       [{ cause: "review.invalid" }, "cause"],
@@ -387,6 +407,21 @@ describe("flushReviewSignalOutbox", () => {
     const row = outboxRow(db, "attempt-1");
     expect(row.next_attempt_ms - before).toBeLessThanOrEqual(REVIEW_SIGNAL_RETRY_CEILING_MS + 1_000);
     expect(row.next_attempt_ms - before).toBeGreaterThan(REVIEW_SIGNAL_RETRY_CEILING_MS - 1_000);
+  });
+
+  test("a halt row whose id is a JSON delivery key is posted under its derived id", async () => {
+    const db = createMigratedTestD1();
+    const haltId = 'rf:paused:["123","acme","widgets",7,null,null,null,null,null,"app"]';
+    insertRow(db, { event_id: haltId });
+    const { fetchImpl, calls } = stubFetch(() => accepted());
+
+    expect(await flush(db, fetchImpl)).toEqual({ sent: 1, failed: 0, exhausted: 0 });
+    const posted = JSON.parse(String(calls[0]!.init.body)) as { event_id: string };
+    // The derived id is computed here independently of the module under test.
+    expect(posted.event_id).toBe(
+      `${DERIVED_EVENT_ID_PREFIX}${createHash("sha256").update(haltId).digest("hex")}`,
+    );
+    expect(outboxRow(db, haltId)).toMatchObject({ state: "sent", last_error: null });
   });
 
   test("a malformed row is failed as invalid-row without a POST", async () => {
