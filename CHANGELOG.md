@@ -8,6 +8,19 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-13
+
+### Removed
+
+- Removed **six declarations nothing reads**: the `FindingRow` row type in `src/store/types.ts`, `D1SessionConstraint` in `src/store/d1-session.ts`, `WebhookPrepareStep` in `src/contracts/log-event.ts`, and the unused test helpers `resetFakeSandboxState` / `markerGate` in `tests/helpers/consumer-fixtures.ts` and `isShimRename` in `tests/helpers/sandbox-shim.ts`; the `WEBHOOK_PREPARE_STEPS` constant stays. Types are erased at compile time and the helpers had no importer, so behaviour is unchanged.
+- Verified by a repo-wide grep for every name (no hits), `bun run typecheck`, the ADR-anchor and investigate-skill gates, and the full `bun test --isolate` suite; its only failure is a pre-existing `/bin/sh: source: not found` environment issue reproduced on the untouched baseline.
+- Removed three unused era-seeding declarations from `tests/store/migration.test.ts`: the shape-aware `familyTable` lookup and the `seedOwnershipRow` / `seedInstallationRow` helpers. No test called them; the shape logic they duplicated still lives in `appTable` and the migration file lists.
+- Removed **three zero-reader declarations** left behind in the test surface: `VIEWS` in `tests/spa/tokens.test.ts`, `postMutation` in `tests/worker/post-mutation-accept.test.ts`, and `APP_AVATAR_URL` (plus the `appAvatarUrl` import only it used) in `tests/worker/settings-github-metadata.test.ts`. A whole-repo symbol scan finds only each definition; all three are plain values/helpers with no compile-time assertion role, so this is a pure test-side deletion with no behaviour change.
+
+### Changed
+
+- **Standard account review depth**: workspaces now store Standard (`default`) as their concrete review-depth default — existing NULL workspace defaults are backfilled, new workspaces and legacy NULL saves store Standard, and the depth selectors offer only Quick, Standard, and Deep. Repository inheritance and restore behavior are unchanged.
+
 ## [1.5.0] - 2026-12-10
 
 ### Added

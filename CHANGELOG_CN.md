@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-13
+
+### Removed
+
+- 删除 **六个零引用声明**：`src/store/types.ts` 的 `FindingRow` 行类型、`src/store/d1-session.ts` 的 `D1SessionConstraint`、`src/contracts/log-event.ts` 的 `WebhookPrepareStep`，以及测试助手 `resetFakeSandboxState`、`markerGate`（`tests/helpers/consumer-fixtures.ts`）与 `isShimRename`（`tests/helpers/sandbox-shim.ts`）；`WEBHOOK_PREPARE_STEPS` 常量保留。类型在编译期擦除，助手无任何导入方，行为不变。
+- 验证：全仓 grep 六个符号 0 处、`bun run typecheck`、`check-adr-anchors`、`check-investigate-live-review-skill` 及全量 `bun test --isolate`（唯一失败为基线同样复现的 `/bin/sh: source: not found` 环境问题）。
+- 删除 `tests/store/migration.test.ts` 中三处无调用的历史时期播种声明：按表结构查找的 `familyTable`，以及 `seedOwnershipRow` / `seedInstallationRow` 两个播种辅助函数。没有测试调用它们，其重复的表结构判断仍由 `appTable` 与迁移文件列表承担。
+- 删除测试面遗留的**三处零读取声明**：`tests/spa/tokens.test.ts` 的 `VIEWS`、`tests/worker/post-mutation-accept.test.ts` 的 `postMutation`，以及 `tests/worker/settings-github-metadata.test.ts` 的 `APP_AVATAR_URL`（连同仅它使用的 `appAvatarUrl` 导入）。全仓符号扫描仅剩各自定义；三者均为普通值/helper，不承担编译期断言，属纯测试侧删除，行为不变。
+
+### Changed
+
+- **账户默认评审深度**：工作区现在将标准（Standard）存为具体评审深度默认值——既有 NULL 工作区默认值已回填，新建工作区及旧的 NULL 写入均存为标准档，深度选择器仅提供快速、标准、深入三项。仓库继承与恢复行为保持不变。
+
 ## [1.5.0] - 2026-12-10
 
 ### Added
