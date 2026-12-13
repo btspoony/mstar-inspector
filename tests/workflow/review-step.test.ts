@@ -1238,7 +1238,7 @@ function deathStep(
     if (beforeReplay.kind !== "ok") throw new Error(`the stored artifact is not readable: ${beforeReplay.kind}`);
     const artifactJson = beforeReplay.json;
 
-    const { ran, error, input } = await replayWith(h, db, ref, cached);
+    const { ran, error } = await replayWith(h, db, ref, cached);
 
     // The replay loads the referenced artifact and runs the PAID runner command
     // (the marked calls also carry the pre-paid input write, so the command
@@ -1647,7 +1647,7 @@ function deathStep(
   }
 
   /** Apply a competing decision change at the launch-claim statement. */
-  function beforeLaunchClaim(db: TestD1, apply: () => void) {
+  function beforeLaunchClaim(_db: TestD1, apply: () => void) {
     return (deps: { env: { DB: unknown } }): void => {
       let fired = false;
       const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
@@ -2417,7 +2417,7 @@ function deathStep(
   });
 
   /** Apply a competing durable write right AFTER our rebind lands. */
-  function afterOurRebind(db: TestD1, apply: () => void) {
+  function afterOurRebind(_db: TestD1, apply: () => void) {
     return (deps: { env: { DB: unknown } }): void => {
       let fired = false;
       const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };
@@ -2466,7 +2466,7 @@ function deathStep(
   }
 
   /** Apply a competing write before OUR usage INSERT is composed into the batch. */
-  function beforeOurCharge(db: TestD1, apply: () => void) {
+  function beforeOurCharge(_db: TestD1, apply: () => void) {
     return (deps: { env: { DB: unknown } }): void => {
       let fired = false;
       const real = deps.env.DB as { prepare: (sql: string) => unknown; batch: (s: unknown[]) => unknown };

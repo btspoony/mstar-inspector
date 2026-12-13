@@ -1366,7 +1366,7 @@ describe("chargeUsage — concurrent valid settlements both land", () => {
     }
 
     const outcomes = await Promise.all(
-      authorizations.map((creditAuthorization, index) =>
+      authorizations.map((creditAuthorization, _index) =>
         chargeUsage(db, {
           ...USAGE,
           reviewId: `review-${creditAuthorization.executionToken}`,

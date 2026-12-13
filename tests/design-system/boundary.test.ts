@@ -164,7 +164,7 @@ describe("theme mechanism boundary", () => {
         .split("\n")
         .flatMap((line, index) =>
           [...line.matchAll(DARK_VARIANT)].map(
-            (match) => `${file}:${index + 1}: [dark-variant] ${line.trim()}`,
+            () => `${file}:${index + 1}: [dark-variant] ${line.trim()}`,
           ),
         ),
     );

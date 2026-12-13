@@ -64,7 +64,7 @@ function sandboxDouble(usageDoc: string | null): SandboxDouble {
       nonce = input.tokenUsageNonce ?? "";
       return { kind: "written" as const };
     },
-    async runMarked(_marker: string, command: string, opts?: { stdin?: string }) {
+    async runMarked(_marker: string, command: string, _opts?: { stdin?: string }) {
       events.push(`marked:${command}`);
       if (command.includes(TOKEN_USAGE_PATH)) {
         const doc = usageDoc?.replace("__NONCE__", nonce) ?? null;

@@ -10118,7 +10118,7 @@ describe("the review-attempt log · branch matrix", () => {
 
     test("a launched row with no durable outcome is unproven and holds the slot", async () => {
       expect(
-        await teardown(async (deps, db) => {
+        await teardown(async (_deps, db) => {
           await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
           await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now());
         }),
@@ -10445,7 +10445,7 @@ describe("the review-attempt log · branch matrix", () => {
   });
 
   test("an execution fact sorts after the observer fact that preceded it", async () => {
-    await withFrozenClock(async (clock) => {
+    await withFrozenClock(async (_clock) => {
       const attempt = "attempt-cross-sink";
       const { deps, db, pending } = await sinkDeps();
       deps.checks = { begin: async () => HANDLE, terminalize: async () => {}, settleSkipped: async () => true };

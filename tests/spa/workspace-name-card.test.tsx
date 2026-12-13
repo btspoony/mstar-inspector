@@ -133,7 +133,7 @@ describe("workspace name card", () => {
     // The route has no "name taken" refusal — a slug is the unique column, and the
     // name is free to repeat. Its real refusals are the keyed 400s it validates
     // with; a body the SPA cannot map would render the write fallback instead.
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
       if ((init?.method ?? "GET") === "PUT") {
         return new Response(
           JSON.stringify({

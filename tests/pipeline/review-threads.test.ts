@@ -768,7 +768,7 @@ const ISSUE_A: ThreadCommentSpec = {
   updatedAt: "2026-09-01T09:00:00Z",
 };
 
-async function resolvedFixture(db: TestD1, intent: LineIntent): Promise<VerifiedResolution> {
+async function resolvedFixture(_db: TestD1, intent: LineIntent): Promise<VerifiedResolution> {
   const root = { ...ROOT, body: buildLineCommentBody(intent) };
   return makeVerified([root, REPLY], [ISSUE_A]);
 }

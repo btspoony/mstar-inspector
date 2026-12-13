@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { act, createElement, useState } from "react";
+import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
 import { ChainsSection } from "../../src/spa/pages/SettingsPage";
