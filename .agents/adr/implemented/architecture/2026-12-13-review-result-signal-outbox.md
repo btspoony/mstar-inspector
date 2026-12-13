@@ -130,3 +130,11 @@ documented defaults with `degraded: true` and the backfill OFF.
 - **Rollback is code, never schema.** The migration is forward-only; a rollback is
   the pre-0167 binary over the kept schema, which leaves the outbox untouched and
   stops adding rows.
+- **Pre-0167 dead letters stay unbackfilled.** `review_attempt_handoffs` carries
+  no immutable dead-letter timestamp, so on 2026-12-13 the owner accepted and
+  disclosed the one-time transition gap rather than adding a fourth backfill
+  statement, a new timestamp column or an inferred historical instant: dead
+  letters that landed before `0167` inside the initial seven-day window remain
+  unbackfilled, while post-`0167` dead letters are captured live by
+  `review_signal_on_settlement_dead_letter`
+  ([review-result-signals.md § Seven-day backfill](../../../../docs/specs/architecture/review-result-signals.md#seven-day-backfill)).

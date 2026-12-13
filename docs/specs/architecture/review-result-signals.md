@@ -125,8 +125,15 @@ run by the same sweep lane before the send. Three bounded statements
    `maintenance_deferred`.
 
 Dead-letter terminal facts (`settlement = 'dead-lettered'`) are captured live by
-migration `0167` only and are not selected by these three statements; a dead
-letter that landed before `0167` inside the window stays unbackfilled.
+migration `0167` (`review_signal_on_settlement_dead_letter`) only and are not
+selected by these three statements, because `review_attempt_handoffs` stores no
+immutable dead-letter timestamp. On 2026-12-13 the owner explicitly accepted and
+disclosed this one-time transition gap rather than adding a fourth backfill
+statement, a dead-letter timestamp column, or an inferred historical instant: a
+dead letter that landed before `0167` inside the initial seven-day window stays
+unbackfilled, and once `0167` has been live for seven days every dead letter in
+any subsequent seven-day window is already captured live in
+`review_signal_outbox`.
 
 Every statement is bounded (`LIMIT :cap`), idempotent (`INSERT OR IGNORE` on the
 outbox primary key, plus a `NOT EXISTS` on the same event id so the `LIMIT`
