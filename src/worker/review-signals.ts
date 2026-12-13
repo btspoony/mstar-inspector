@@ -79,7 +79,13 @@ export type ReviewSignalDeps = {
  */
 export type ReviewSignalLogFields =
   | { event: "review_signal_outbox"; sent: number; failed: number; exhausted: number }
-  | { event: "review_signal_outbox_failed"; detail: string };
+  | { event: "review_signal_outbox_failed"; detail: string }
+  | {
+      event: "review_signal_backfill";
+      settled_failures: number;
+      successes: number;
+      unowned_failures: number;
+    };
 
 export type ReviewSignalLog = {
   warn: (fields: ReviewSignalLogFields, msg?: string) => void;
@@ -166,6 +172,161 @@ function signalDetail(error: unknown, deps: ReviewSignalDeps): string {
   return detail.length <= REVIEW_SIGNAL_DETAIL_MAX
     ? detail
     : `${detail.slice(0, REVIEW_SIGNAL_DETAIL_MAX - 1)}…`;
+}
+
+/**
+ * The three bounded backfill passes (architecture §4.6). Each selects only
+ * facts that are ALREADY durable in D1 and writes at most `cap` rows with
+ * `INSERT OR IGNORE` on the outbox primary key, so a repeated or overlapping
+ * pass cannot duplicate a signal. The version is `unknown` everywhere: nothing
+ * is inferred from a deploy date.
+ *
+ * The column list is the §4.6 fifteen-value shape, `origin` after `settlement`.
+ * `next_attempt_ms`/`created_ms` are the pass instant, so a backfilled row is
+ * immediately due.
+ */
+const BACKFILL_COLUMNS = `(event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
+            occurred_ms, recorded_ms, settlement, origin, next_attempt_ms, created_ms)`;
+
+/**
+ * The settlement-record subquery, restated for a handoff alias (`h`): the
+ * attempt-keyed row first, else the earliest row carrying the attempt's
+ * `track_id` that is not a `<attemptId>:…` sub-row. Binds nothing; the attempt
+ * id is the correlated `h.attempt_id`.
+ */
+const settlementRecordOf = (column: "error_code" | "stage") => `CASE
+         WHEN EXISTS (SELECT 1 FROM review_failures f WHERE f.id = h.attempt_id)
+         THEN (SELECT f.${column} FROM review_failures f WHERE f.id = h.attempt_id)
+         ELSE (SELECT f.${column} FROM review_failures f
+                WHERE f.track_id = h.attempt_id
+                  AND substr(f.id, 1, length(h.attempt_id) + 1) <> h.attempt_id || ':'
+                ORDER BY f.created_at ASC LIMIT 1)
+       END`;
+
+/** Binds: `fromMs`, `toMs`, `nowMs`, `cap`. */
+export const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
+  SELECT h.attempt_id, 'failure', ${settlementRecordOf("error_code")}, ${settlementRecordOf("stage")}, 'unknown',
+         COALESCE(lower(json_extract(h.payload_json, '$.owner')), ''),
+         COALESCE(lower(json_extract(h.payload_json, '$.repo')), ''),
+         COALESCE(json_extract(h.payload_json, '$.pr_number'), 0),
+         COALESCE((SELECT f.head_sha FROM review_failures f WHERE f.id = h.attempt_id), ''),
+         h.created_ms, h.settled_ms, 'settled', 'backfill', ?3, ?3
+    FROM review_attempt_handoffs h
+   WHERE h.settled_ms BETWEEN ?1 AND ?2
+     AND instr(h.settled_effects, '"failure-row"') > 0
+     AND NOT EXISTS (SELECT 1 FROM review_signal_outbox o WHERE o.event_id = h.attempt_id)
+   ORDER BY h.settled_ms
+   LIMIT ?4`;
+
+/**
+ * Only the successful reviews of pull requests that carry a BACKFILLED failure,
+ * so a seven-day window does not emit one signal per successful review. Binds:
+ * `fromMs`, `toMs`, `nowMs`, `cap` — and runs after the failure pass, whose rows
+ * it matches.
+ */
+export const REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
+  SELECT h.attempt_id, 'success', NULL, NULL, 'unknown',
+         COALESCE(lower(json_extract(h.payload_json, '$.owner')), ''),
+         COALESCE(lower(json_extract(h.payload_json, '$.repo')), ''),
+         COALESCE(json_extract(h.payload_json, '$.pr_number'), 0),
+         '', h.created_ms, h.settled_ms, 'settled', 'backfill', ?3, ?3
+    FROM review_attempt_handoffs h
+   WHERE h.settled_ms BETWEEN ?1 AND ?2
+     AND instr(h.settled_effects, '"publication"') > 0
+     AND EXISTS (SELECT 1 FROM review_signal_outbox o
+                  WHERE o.origin = 'backfill' AND o.kind = 'failure'
+                    AND o.owner = COALESCE(lower(json_extract(h.payload_json, '$.owner')), '')
+                    AND o.repo = COALESCE(lower(json_extract(h.payload_json, '$.repo')), '')
+                    AND o.pr_number = COALESCE(json_extract(h.payload_json, '$.pr_number'), 0))
+     AND NOT EXISTS (SELECT 1 FROM review_signal_outbox o WHERE o.event_id = h.attempt_id)
+   ORDER BY h.settled_ms
+   LIMIT ?4`;
+
+/**
+ * Pre-attempt failures inside the window: a `review_failures` row no handoff
+ * owns. `created_at` is the `YYYY-MM-DD HH:MM:SS` UTC contract (0010), so the
+ * window bounds are rendered to that shape and the created_at index serves the
+ * scan. `maintenance_deferred` is excluded — it has its own lane. Binds:
+ * `fromIso`, `toIso`, `nowMs`, `cap`.
+ */
+export const REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
+  SELECT 'rf:' || f.id, 'failure', f.error_code, f.stage, 'unknown', lower(f.owner), lower(f.repo),
+         f.pr_number, f.head_sha,
+         CAST(ROUND((julianday(f.created_at) - 2440587.5) * 86400000) AS INTEGER),
+         CAST(ROUND((julianday(f.created_at) - 2440587.5) * 86400000) AS INTEGER),
+         'unowned', 'backfill', ?3, ?3
+    FROM review_failures f
+   WHERE f.created_at BETWEEN strftime('%Y-%m-%d %H:%M:%S', ?1)
+                          AND strftime('%Y-%m-%d %H:%M:%S', ?2)
+     AND f.stage <> 'maintenance_deferred'
+     AND NOT EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                      WHERE h.attempt_id = f.id OR h.attempt_id = f.track_id)
+     AND NOT EXISTS (SELECT 1 FROM review_signal_outbox o WHERE o.event_id = 'rf:' || f.id)
+   LIMIT ?4`;
+
+export type ReviewSignalBackfillCounts = {
+  settled_failures: number;
+  successes: number;
+  unowned_failures: number;
+};
+
+/**
+ * Populate the outbox from facts that are already durable inside the authorized
+ * window (architecture §4.6): settled failures, the successes of pull requests
+ * that carry a backfilled failure, then pre-attempt failures.
+ *
+ * Bounded (`cap` rows per statement), idempotent (`INSERT OR IGNORE` on the
+ * outbox primary key, and the live triggers share that key), honest
+ * (`app_version: 'unknown'`, `origin: 'backfill'`), and warn-only: a D1 fault
+ * degrades to one redacted warn and leaves the pass for the next tick. The
+ * run order matters — the success pass matches the failure rows this pass (or an
+ * earlier one) wrote.
+ */
+export async function backfillReviewSignals(
+  db: D1Like,
+  deps: ReviewSignalDeps,
+  input: { fromMs: number; toMs: number; cap: number },
+  log: ReviewSignalLog,
+): Promise<ReviewSignalBackfillCounts> {
+  const counts: ReviewSignalBackfillCounts = { settled_failures: 0, successes: 0, unowned_failures: 0 };
+  const nowMs = Date.now();
+  const fromIso = new Date(input.fromMs).toISOString();
+  const toIso = new Date(input.toMs).toISOString();
+  try {
+    const settled = await db
+      .prepare(REVIEW_SIGNAL_BACKFILL_FAILURES_SQL)
+      .bind(input.fromMs, input.toMs, nowMs, input.cap)
+      .run();
+    counts.settled_failures = settled.meta.changes;
+    const successes = await db
+      .prepare(REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL)
+      .bind(input.fromMs, input.toMs, nowMs, input.cap)
+      .run();
+    counts.successes = successes.meta.changes;
+    const unowned = await db
+      .prepare(REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL)
+      .bind(fromIso, toIso, nowMs, input.cap)
+      .run();
+    counts.unowned_failures = unowned.meta.changes;
+  } catch (error) {
+    log.warn(
+      { event: "review_signal_outbox_failed", detail: signalDetail(error, deps) },
+      "review signal backfill failed — the window stays configured for the next tick",
+    );
+  }
+  const written = counts.settled_failures + counts.successes + counts.unowned_failures;
+  if (written > 0) {
+    log.warn(
+      {
+        event: "review_signal_backfill",
+        settled_failures: counts.settled_failures,
+        successes: counts.successes,
+        unowned_failures: counts.unowned_failures,
+      },
+      "review signal backfill",
+    );
+  }
+  return counts;
 }
 
 /**

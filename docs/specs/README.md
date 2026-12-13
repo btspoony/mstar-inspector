@@ -10,6 +10,7 @@ These specifications describe current contracts; decision history lives in the A
 | Architecture | [GitHub review comment mapping](architecture/github-review-comment-mapping.md) |
 | Architecture | [Insights window bucketing](architecture/insights-window-bucketing.md) |
 | Architecture | [Review budget](architecture/review-budget.md) |
+| Architecture | [Review-result signals](architecture/review-result-signals.md) |
 | Architecture | [AI-dense review logging](architecture/ai-dense-review-logging.md) |
 | Architecture | [AI-dense review logging emit points](architecture/ai-dense-review-logging-emit-points.md) |
 | Feature | [Review lifecycle](feature/review-lifecycle.md) |

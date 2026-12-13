@@ -21,6 +21,7 @@ import {
 import {
   REVIEW_SIGNAL_DEFAULT_SETTINGS,
   REVIEW_SIGNAL_RETRY_CEILING_MS,
+  backfillReviewSignals,
   flushReviewSignalOutbox,
   type ReviewSignalLogFields,
   type ReviewSignalSettings,
@@ -469,5 +470,302 @@ describe("flushReviewSignalOutbox", () => {
     await flushReviewSignalOutbox(db, { url: URL, token: TOKEN, fetchImpl }, SETTINGS, log.log);
     expect(calls).toHaveLength(0);
     expect(log.calls).toEqual([]);
+  });
+});
+
+/**
+ * The seven-day backfill (architecture §4.6): the three bounded statements, the
+ * `unknown` version, the success restriction, the exclusions, and the
+ * idempotency/box-resume properties that keep a repeated pass safe.
+ */
+describe("backfillReviewSignals", () => {
+  const FROM_MS = Date.parse("2026-12-01T00:00:00.000Z");
+  const TO_MS = Date.parse("2026-12-08T00:00:00.000Z");
+
+  /** `review_failures.created_at` is the `YYYY-MM-DD HH:MM:SS` UTC contract. */
+  function sqlInstant(ms: number): string {
+    return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+  }
+
+  function payloadJson(input: { owner?: string; repo?: string; prNumber?: number } = {}): string {
+    return JSON.stringify({
+      installation_id: 123,
+      owner: input.owner ?? "Acme",
+      repo: input.repo ?? "Widgets",
+      pr_number: input.prNumber ?? 7,
+      head_sha: null,
+      action: "created",
+      triggered_by: "pull_request",
+      botRef: { appId: "app", botId: "bot" },
+      targetId: "target",
+    });
+  }
+
+  /** A handoff as a pre-0167 binary left it: settled at INSERT time, no trigger. */
+  function seedSettledHandoff(
+    db: TestD1,
+    input: {
+      attemptId: string;
+      settledMs: number;
+      effects: string[];
+      createdMs?: number;
+      owner?: string;
+      repo?: string;
+      prNumber?: number;
+    },
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, settled_ms, settled_effects)
+         VALUES (?, ?, ?, 'created', ?, ?, ?, ?)`,
+      )
+      .run(
+        `delivery-${input.attemptId}`,
+        input.attemptId,
+        payloadJson({ owner: input.owner, repo: input.repo, prNumber: input.prNumber }),
+        input.createdMs ?? input.settledMs - 60_000,
+        input.settledMs,
+        input.settledMs,
+        JSON.stringify(input.effects),
+      );
+  }
+
+  function seedFailureRecord(
+    db: TestD1,
+    input: { id: string; code?: string | null; stage?: string; headSha?: string; trackId?: string },
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures
+           (id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id)
+         VALUES (?, 123, 'Acme', 'Widgets', 7, ?, ?, 'detail', ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.headSha ?? HEAD,
+        input.stage ?? "pipeline",
+        input.code === undefined ? "review.output.invalid" : input.code,
+        input.trackId ?? input.id,
+      );
+  }
+
+  function seedUnownedFailure(
+    db: TestD1,
+    input: {
+      id: string;
+      createdMs: number;
+      stage?: string;
+      code?: string | null;
+      owner?: string;
+      repo?: string;
+      prNumber?: number;
+      headSha?: string;
+      trackId?: string;
+    },
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures
+           (id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, created_at)
+         VALUES (?, 123, ?, ?, ?, ?, ?, 'detail', ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.owner ?? "Acme",
+        input.repo ?? "Widgets",
+        input.prNumber ?? 9,
+        input.headSha ?? HEAD,
+        input.stage ?? "pipeline",
+        input.code === undefined ? "review.quota.exhausted" : input.code,
+        input.trackId ?? input.id,
+        sqlInstant(input.createdMs),
+      );
+  }
+
+  function outbox(db: TestD1): Array<Record<string, unknown>> {
+    return db.raw
+      .query("SELECT * FROM review_signal_outbox ORDER BY event_id")
+      .all() as Array<Record<string, unknown>>;
+  }
+
+  function backfill(db: TestD1, cap = 50, log = captureLog()): Promise<{
+    settled_failures: number;
+    successes: number;
+    unowned_failures: number;
+  }> {
+    return backfillReviewSignals(db, { url: URL, token: TOKEN }, { fromMs: FROM_MS, toMs: TO_MS, cap }, log.log);
+  }
+
+  test("backfills the settled failures inside the window with the unknown version", async () => {
+    const db = createMigratedTestD1();
+    seedSettledHandoff(db, { attemptId: "a-1", settledMs: FROM_MS + 1_000, effects: ["failure-row"] });
+    seedFailureRecord(db, { id: "a-1" });
+    seedSettledHandoff(db, { attemptId: "a-before", settledMs: FROM_MS - 1, effects: ["failure-row"] });
+    seedFailureRecord(db, { id: "a-before" });
+    seedSettledHandoff(db, { attemptId: "a-after", settledMs: TO_MS + 1, effects: ["failure-row"] });
+    seedFailureRecord(db, { id: "a-after" });
+    const before = Date.now();
+    const log = captureLog();
+
+    expect(await backfill(db, 50, log)).toEqual({ settled_failures: 1, successes: 0, unowned_failures: 0 });
+    const after = Date.now();
+
+    const rows = outbox(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      event_id: "a-1",
+      kind: "failure",
+      cause: "review.output.invalid",
+      stage: "pipeline",
+      app_version: "unknown",
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 7,
+      head_sha: HEAD,
+      occurred_ms: FROM_MS + 1_000 - 60_000,
+      recorded_ms: FROM_MS + 1_000,
+      settlement: "settled",
+      origin: "backfill",
+      state: "pending",
+      attempts: 0,
+    });
+    expect(rows[0]!.created_ms).toBeGreaterThanOrEqual(before);
+    expect(rows[0]!.created_ms).toBeLessThanOrEqual(after);
+    expect(rows[0]!.next_attempt_ms).toBe(rows[0]!.created_ms);
+    expect(log.calls.at(-1)!.fields).toEqual({
+      event: "review_signal_backfill",
+      settled_failures: 1,
+      successes: 0,
+      unowned_failures: 0,
+    });
+  });
+
+  test("records a success only for a pull request that carries a backfilled failure", async () => {
+    const db = createMigratedTestD1();
+    seedSettledHandoff(db, { attemptId: "f-1", settledMs: FROM_MS + 1_000, effects: ["failure-row"] });
+    seedFailureRecord(db, { id: "f-1" });
+    seedSettledHandoff(db, { attemptId: "s-1", settledMs: FROM_MS + 9_000, effects: ["publication"] });
+    // A successful review of another pull request must not become a signal.
+    seedSettledHandoff(db, {
+      attemptId: "s-other",
+      settledMs: FROM_MS + 9_000,
+      effects: ["publication"],
+      prNumber: 8,
+    });
+
+    expect(await backfill(db)).toEqual({ settled_failures: 1, successes: 1, unowned_failures: 0 });
+
+    const rows = outbox(db);
+    expect(rows.map((row) => [row.event_id, row.kind])).toEqual([
+      ["f-1", "failure"],
+      ["s-1", "success"],
+    ]);
+    expect(rows[1]).toMatchObject({
+      cause: null,
+      stage: null,
+      head_sha: "",
+      app_version: "unknown",
+      origin: "backfill",
+      occurred_ms: FROM_MS + 9_000 - 60_000,
+      recorded_ms: FROM_MS + 9_000,
+    });
+  });
+
+  test("pre-attempt failures are unowned; maintenance and attempt-owned rows are excluded", async () => {
+    const db = createMigratedTestD1();
+    seedUnownedFailure(db, { id: "u-1", createdMs: FROM_MS + 1_000 });
+    seedUnownedFailure(db, { id: "u-late", createdMs: TO_MS + 1_000 });
+    seedUnownedFailure(db, { id: "u-maint", createdMs: FROM_MS + 2_000, stage: "maintenance_deferred" });
+    // Attempt-owned shapes: the settlement record and a `track_id` match.
+    seedSettledHandoff(db, { attemptId: "owned-1", settledMs: FROM_MS + 3_000, effects: ["publication"] });
+    seedFailureRecord(db, { id: "owned-1" });
+    seedUnownedFailure(db, { id: "guard:42", createdMs: FROM_MS + 4_000, trackId: "owned-1" });
+    // This fixture is fully migrated, so trigger (3) captured the unowned row as a
+    // LIVE signal at insert time. The backfill models the pre-0167 history it
+    // exists for: the same facts with no outbox row yet.
+    db.raw.prepare("DELETE FROM review_signal_outbox").run();
+
+    expect(await backfill(db)).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 1 });
+
+    const rows = outbox(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      event_id: "rf:u-1",
+      kind: "failure",
+      cause: "review.quota.exhausted",
+      stage: "pipeline",
+      app_version: "unknown",
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 9,
+      head_sha: HEAD,
+      settlement: "unowned",
+      origin: "backfill",
+    });
+  });
+
+  test("a repeated pass writes nothing, and a live row blocks its backfill twin", async () => {
+    const db = createMigratedTestD1();
+    seedSettledHandoff(db, { attemptId: "a-1", settledMs: FROM_MS + 1_000, effects: ["failure-row"] });
+    seedFailureRecord(db, { id: "a-1" });
+    seedSettledHandoff(db, { attemptId: "a-2", settledMs: FROM_MS + 2_000, effects: ["failure-row"] });
+    seedFailureRecord(db, { id: "a-2" });
+    // The trigger already captured `a-2` as a live signal.
+    db.raw
+      .prepare(
+        `INSERT INTO review_signal_outbox
+           (event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
+            occurred_ms, recorded_ms, settlement, origin, next_attempt_ms, created_ms)
+         VALUES ('a-2', 'failure', 'review.output.invalid', 'pipeline', '1.5.1', 'acme', 'widgets', 7, ?,
+                 1, 2, 'settled', 'live', 1, 2)`,
+      )
+      .run(HEAD);
+
+    expect(await backfill(db)).toEqual({ settled_failures: 1, successes: 0, unowned_failures: 0 });
+    expect(await backfill(db)).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 0 });
+
+    const rows = outbox(db);
+    expect(rows.map((row) => [row.event_id, row.origin, row.app_version])).toEqual([
+      ["a-1", "backfill", "unknown"],
+      ["a-2", "live", "1.5.1"],
+    ]);
+  });
+
+  test("the cap bounds one pass and the next pass resumes the remaining backlog", async () => {
+    const db = createMigratedTestD1();
+    for (const [attemptId, offset] of [
+      ["a-1", 1_000],
+      ["a-2", 2_000],
+      ["a-3", 3_000],
+    ] as const) {
+      seedSettledHandoff(db, { attemptId, settledMs: FROM_MS + offset, effects: ["failure-row"] });
+      seedFailureRecord(db, { id: attemptId });
+    }
+
+    expect(await backfill(db, 2)).toEqual({ settled_failures: 2, successes: 0, unowned_failures: 0 });
+    expect(outbox(db).map((row) => row.event_id)).toEqual(["a-1", "a-2"]);
+    expect(await backfill(db, 2)).toEqual({ settled_failures: 1, successes: 0, unowned_failures: 0 });
+    expect(outbox(db).map((row) => row.event_id)).toEqual(["a-1", "a-2", "a-3"]);
+    expect(await backfill(db, 2)).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 0 });
+  });
+
+  test("a D1 fault degrades to one redacted warn and writes nothing", async () => {
+    const log = captureLog();
+    const broken = {
+      prepare() {
+        throw new Error(`D1 unavailable at ${URL} with ${TOKEN}`);
+      },
+      batch: async () => [],
+    };
+    expect(
+      await backfillReviewSignals(broken as never, { url: URL, token: TOKEN }, { fromMs: FROM_MS, toMs: TO_MS, cap: 50 }, log.log),
+    ).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 0 });
+    const failure = log.calls.at(-1)!;
+    expect(failure.fields).toMatchObject({ event: "review_signal_outbox_failed" });
+    const detail = (failure.fields as { detail: string }).detail;
+    expect(detail).toContain(REDACTED);
+    expect(detail).not.toContain(TOKEN);
+    expect(detail).not.toContain(URL);
   });
 });

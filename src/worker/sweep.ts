@@ -9,6 +9,7 @@ import type { ConsumerLog } from "../pipeline/consumer";
 import { writeWorkerLog } from "../observability/workers-log";
 import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import {
+  backfillReviewSignals,
   flushReviewSignalOutbox,
   type ReviewSignalDeps,
   type ReviewSignalLogFields,
@@ -587,6 +588,21 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
   // so a broken settings read can neither widen a retry bound nor stop a send.
   if (deps.signal !== undefined) {
     const signal = await getReviewSignalSettings(db);
+    // Backfill runs before the send so rows it writes are due in this pass. A
+    // degraded read has no window (the parser turns it off), and the operator
+    // turns it off by clearing both bounds.
+    if (!signal.degraded && signal.backfillFrom !== null && signal.backfillTo !== null) {
+      await backfillReviewSignals(
+        db,
+        deps.signal,
+        {
+          fromMs: Date.parse(signal.backfillFrom),
+          toMs: Date.parse(signal.backfillTo),
+          cap: signal.outboxCap,
+        },
+        log,
+      );
+    }
     await flushReviewSignalOutbox(
       db,
       deps.signal,

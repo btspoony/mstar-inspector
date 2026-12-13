@@ -2159,4 +2159,57 @@ describe("runSweep — review signal outbox lane", () => {
     expect(calls.value).toBe(1);
     expect(signalRow(db, "attempt-sweep-7").state).toBe("sent");
   });
+
+  function seedSettledFailure(db: TestD1, attemptId: string, settledMs: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, settled_ms, settled_effects)
+         VALUES (?, ?, '{"installation_id":123,"owner":"Acme","repo":"Widgets","pr_number":42,"head_sha":null,"botRef":{"appId":"app","botId":"bot"},"targetId":"target","action":"created","triggered_by":"pull_request"}', 'created', ?, ?, ?, '["failure-row"]')`,
+      )
+      .run(`delivery-${attemptId}`, attemptId, settledMs - 60_000, settledMs, settledMs);
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures
+           (id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id)
+         VALUES (?, 123, 'Acme', 'Widgets', 42, ?, 'pipeline', 'detail', 'review.output.invalid', ?)`,
+      )
+      .run(attemptId, BASE.head_sha, attemptId);
+  }
+
+  test("a configured backfill window populates the outbox and the same pass sends it", async () => {
+    const db = failureDb();
+    seedSettledFailure(db, "attempt-backfill", Date.parse("2026-12-02T00:00:00.000Z"));
+    storeSignal(db, "review.signal.backfill_from", "2026-12-01T00:00:00.000Z");
+    storeSignal(db, "review.signal.backfill_to", "2026-12-08T00:00:00.000Z");
+    const calls = { value: 0 };
+    const { log, calls: warnings } = captureLog();
+
+    await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
+    });
+
+    expect(calls.value).toBe(1);
+    const row = db.raw
+      .prepare("SELECT origin, app_version, state, attempts FROM review_signal_outbox WHERE event_id = ?")
+      .get("attempt-backfill");
+    expect(row).toEqual({ origin: "backfill", app_version: "unknown", state: "sent", attempts: 0 });
+    expect(warnings.some((call) => call.fields.event === "review_signal_backfill")).toBe(true);
+  });
+
+  test("no window means no backfill: historical facts stay out of the outbox", async () => {
+    const db = failureDb();
+    seedSettledFailure(db, "attempt-history", Date.parse("2026-12-02T00:00:00.000Z"));
+    const calls = { value: 0 };
+    const { log } = captureLog();
+
+    await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
+    });
+
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM review_signal_outbox").get()).toEqual({ n: 0 });
+    expect(calls.value).toBe(0);
+  });
 });
