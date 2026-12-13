@@ -124,6 +124,10 @@ run by the same sweep lane before the send. Three bounded statements
    handoff owns (`id` and `track_id` both checked), excluding
    `maintenance_deferred`.
 
+Dead-letter terminal facts (`settlement = 'dead-lettered'`) are captured live by
+migration `0167` only and are not selected by these three statements; a dead
+letter that landed before `0167` inside the window stays unbackfilled.
+
 Every statement is bounded (`LIMIT :cap`), idempotent (`INSERT OR IGNORE` on the
 outbox primary key, plus a `NOT EXISTS` on the same event id so the `LIMIT`
 applies to rows not yet written and the next pass resumes the backlog instead of

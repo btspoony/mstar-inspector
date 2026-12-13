@@ -1,6 +1,6 @@
 # ADR: Review results leave Inspector through a trigger-owned outbox and one bounded sender
 Status: implemented — migration `0167_review_signal_outbox.sql`, the three capture triggers, the version bindings, the `review-result/v1` sender lane and the settings-gated seven-day backfill are the standing review-result monitoring contract
-Spec: docs/specs/architecture/review-result-signals.md § Terminal facts and the outbox, docs/specs/architecture/review-result-signals.md § Version capture, docs/specs/architecture/review-signals.md § Sender acknowledgement and backoff, docs/specs/architecture/review-result-signals.md § Seven-day backfill, docs/specs/architecture/review-result-signals.md § Operator settings
+Spec: docs/specs/architecture/review-result-signals.md § Terminal facts and the outbox, docs/specs/architecture/review-result-signals.md § Version capture, docs/specs/architecture/review-result-signals.md § Sender acknowledgement and backoff, docs/specs/architecture/review-result-signals.md § Seven-day backfill, docs/specs/architecture/review-result-signals.md § Operator settings
 
 ## Problem
 

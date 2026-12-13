@@ -290,9 +290,9 @@ export async function backfillReviewSignals(
 ): Promise<ReviewSignalBackfillCounts> {
   const counts: ReviewSignalBackfillCounts = { settled_failures: 0, successes: 0, unowned_failures: 0 };
   const nowMs = Date.now();
-  const fromIso = new Date(input.fromMs).toISOString();
-  const toIso = new Date(input.toMs).toISOString();
   try {
+    const fromIso = new Date(input.fromMs).toISOString();
+    const toIso = new Date(input.toMs).toISOString();
     const settled = await db
       .prepare(REVIEW_SIGNAL_BACKFILL_FAILURES_SQL)
       .bind(input.fromMs, input.toMs, nowMs, input.cap)
