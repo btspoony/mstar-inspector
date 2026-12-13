@@ -242,6 +242,11 @@ describe("deploy-prod.yml guards", () => {
       TOKEN,
       "ALERT_WEBHOOK_URL",
     ]);
+    expectSecrets("Write OPS_CONSOLE_SIGNAL_* secrets (bind, or null-delete when unset)", [
+      TOKEN,
+      "OPS_CONSOLE_SIGNAL_URL",
+      "OPS_CONSOLE_SIGNAL_TOKEN",
+    ]);
     for (const n of [
       "Verify Cloudflare account",
       "Apply prod D1 migrations (remote)",
@@ -280,6 +285,7 @@ describe("deploy-prod.yml guards", () => {
         "Re-run App attribution repair (workspace-backfill.sql, idempotent)",
         "Verify Cloudflare account",
         "Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)",
+        "Write OPS_CONSOLE_SIGNAL_* secrets (bind, or null-delete when unset)",
         "Write required secrets",
       ].sort(),
     );
@@ -411,7 +417,7 @@ describe("deploy-prod.yml guards", () => {
     const mutatingIdx = steps
       .map((s, i) => (/bunx wrangler (secret bulk|d1 migrations apply|deploy)\b/.test(s.run ?? "") ? i : -1))
       .filter((i) => i >= 0);
-    expect(mutatingIdx.length).toBe(5);
+    expect(mutatingIdx.length).toBe(6);
     for (const i of mutatingIdx) expect(validateIdx).toBeLessThan(i);
   });
 
@@ -524,7 +530,7 @@ describe("deploy-prod.yml guards", () => {
     const mutatingIdx = steps
       .map((s, i) => (/bunx wrangler (secret bulk|d1 migrations apply|deploy)\b/.test(s.run ?? "") ? i : -1))
       .filter((i) => i >= 0);
-    expect(mutatingIdx.length).toBe(5);
+    expect(mutatingIdx.length).toBe(6);
     for (const i of mutatingIdx) expect(preflightIdx).toBeLessThan(i);
     const writer = steps.find((s) => s.name === "Write required secrets")!;
     expect(writer.run).not.toContain(":?required");
@@ -739,7 +745,7 @@ describe("deploy-prod.yml guards", () => {
     expect(alert.run).toContain("fi");
     expect(alert.run).not.toContain("${{");
     const mutating = stepRuns.filter((r) => /bunx wrangler (secret bulk|d1 migrations apply|deploy)\b/.test(r));
-    expect(mutating.length).toBe(5);
+    expect(mutating.length).toBe(6);
     for (const r of mutating) expect(r).toMatch(/--env production/);
   });
 
@@ -758,7 +764,7 @@ describe("deploy-prod.yml guards", () => {
     const mutatingIdx = steps
       .map((s, i) => (/bunx wrangler (secret bulk|d1 migrations apply|deploy)\b/.test(s.run ?? "") ? i : -1))
       .filter((i) => i >= 0);
-    expect(mutatingIdx.length).toBe(5);
+    expect(mutatingIdx.length).toBe(6);
     for (const i of mutatingIdx) expect(verIdx).toBeLessThan(i);
   });
 

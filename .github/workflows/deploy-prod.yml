@@ -424,6 +424,21 @@ jobs:
             jq -n '{ALERT_WEBHOOK_URL: null}' | bunx wrangler secret bulk --env production
           fi
 
+      # The review-result signal lane's two secrets, in ONE step and above the
+      # load-bearing deploy below. Both are optional and independent: a non-empty
+      # value binds, an explicit null deletes (a half-configured pair must not
+      # linger). The lane stays off unless BOTH end up on the Worker.
+      - name: Write OPS_CONSOLE_SIGNAL_* secrets (bind, or null-delete when unset)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          OPS_CONSOLE_SIGNAL_URL: ${{ secrets.OPS_CONSOLE_SIGNAL_URL }}
+          OPS_CONSOLE_SIGNAL_TOKEN: ${{ secrets.OPS_CONSOLE_SIGNAL_TOKEN }}
+        run: |
+          jq -n --arg url "$OPS_CONSOLE_SIGNAL_URL" --arg token "$OPS_CONSOLE_SIGNAL_TOKEN" \
+            '{OPS_CONSOLE_SIGNAL_URL: (if $url == "" then null else $url end),
+              OPS_CONSOLE_SIGNAL_TOKEN: (if $token == "" then null else $token end)}' \
+            | bunx wrangler secret bulk --env production
+
       # LOAD-BEARING: the LAST version-creating step, so the version that serves
       # carries the deployment shape. Every `secret bulk` above creates AND
       # deploys a version of its own from the config, and a named environment

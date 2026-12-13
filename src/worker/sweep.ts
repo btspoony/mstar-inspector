@@ -8,6 +8,12 @@ import {
 import type { ConsumerLog } from "../pipeline/consumer";
 import { writeWorkerLog } from "../observability/workers-log";
 import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
+import {
+  REVIEW_SIGNAL_DEFAULT_SETTINGS,
+  flushReviewSignalOutbox,
+  type ReviewSignalDeps,
+  type ReviewSignalLogFields,
+} from "./review-signals";
 import { createReviewBotsStore } from "../dashboard/apps-store";
 import { expireLapsedInvites } from "../dashboard/invite-store";
 import { getMaintenanceMode, getSweepSettings, maintenanceClosed, reviewRunState } from "../dashboard/runtime-config-store";
@@ -205,6 +211,7 @@ export type SweepLog = {
       | SweepMaintenanceReplayFields
       | SweepInflightFields
       | SweepCreditFields
+      | ReviewSignalLogFields
       | CommentClaimSettingsLogFields,
     msg?: Parameters<ConsumerLog["warn"]>[1],
   ) => void;
@@ -263,6 +270,12 @@ export type SweepDeps = {
    * behaviour; the scheduled handler always passes the resolved mode.
    */
   mode?: DeploymentMode;
+  /**
+   * The Console signal endpoint and its `mos_` source credential, both Worker
+   * secrets. Absent means the review-result signal lane is off: no sender, no
+   * POST, and the outbox rows accumulate harmlessly until it is configured.
+   */
+  signal?: ReviewSignalDeps;
 };
 
 export type SweepResult = {
@@ -561,6 +574,17 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
         );
       }
     }
+  }
+  // The review-result signal lane, right after the comment-claim outbox and only
+  // when both secrets are configured. It is warn-only and owns nothing but its
+  // own rows, so a Console outage never touches a review or this sweep's result.
+  if (deps.signal !== undefined) {
+    await flushReviewSignalOutbox(
+      db,
+      deps.signal,
+      { ...REVIEW_SIGNAL_DEFAULT_SETTINGS, webhookTimeoutMs: settings.webhookTimeoutMs },
+      log,
+    );
   }
   const windowModifier = `-${settings.windowHours} hours`;
   const { results: stageRows } = await db
