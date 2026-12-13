@@ -10,6 +10,7 @@ import { REVIEW_ATTEMPT_CAP_MAX_MS } from "../dashboard/runtime-config-store";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import { FAILURE_SUMMARIES, isFailureCode, type FailureCode } from "../contracts/failure-codes";
 import { ATTRIBUTION_EXCLUDED_STAGES, sqlStageList } from "../contracts/failure-stages";
+import { APP_VERSION } from "../version";
 import { assertFailureStage, settlementFailureRowStatement, type ReviewFailureInput } from "./failure-store";
 import type { BudgetExhaustedOutcome, LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { D1Like, D1StatementLike } from "./types";
@@ -1207,8 +1208,8 @@ export async function reserveAttemptHandoff(
   await db
     .prepare(
       `INSERT INTO review_attempt_handoffs
-         (delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, updated_ms)
-       VALUES (?, ?, ?, 'owed', ?, ?, ?, ?)
+         (delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, updated_ms, app_version)
+       VALUES (?, ?, ?, 'owed', ?, ?, ?, ?, ?)
        ON CONFLICT (delivery_key) DO NOTHING`,
     )
     .bind(
@@ -1219,6 +1220,7 @@ export async function reserveAttemptHandoff(
       input.enqueuedMs,
       input.createdMs,
       input.nowMs,
+      APP_VERSION,
     )
     .run();
   await db

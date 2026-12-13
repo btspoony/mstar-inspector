@@ -3938,3 +3938,153 @@ describe("migrations/0164_review_input_file_transport_ceiling.sql", () => {
     expect((db.raw.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
   });
 });
+
+/**
+ * 0167 — the review signal outbox (architecture §4.2–§4.4). The behavioural
+ * matrix lives in tests/store/review-signal-outbox.test.ts and on real D1 in
+ * tests/integration/review-signal-outbox-d1.test.ts; this file pins the schema
+ * the two of them rely on.
+ */
+describe("migrations/0167_review_signal_outbox.sql", () => {
+  const MIGRATION = "0167_review_signal_outbox.sql";
+  const PREREQUISITES = [
+    "0010_review_failures.sql",
+    "0083_review_route_handoffs.sql",
+    "0085_route_completion_records.sql",
+    "0106_review_failures_error_code.sql",
+    "0132_settlement_dead_letter.sql",
+  ];
+
+  function migrated(): TestD1 {
+    const db = createTestD1();
+    applyMigration(db.raw, PREREQUISITES);
+    applyMigration(db.raw, [MIGRATION]);
+    return db;
+  }
+
+  test("two nullable version columns, the self-contained outbox, its due index and the three triggers", () => {
+    const db = migrated();
+    for (const table of ["review_attempt_handoffs", "review_failures"]) {
+      const columns = db.raw.query(`PRAGMA table_info(${table})`).all() as Array<{
+        name: string;
+        notnull: number;
+        dflt_value: unknown;
+      }>;
+      expect(columns.find((column) => column.name === "app_version")).toMatchObject({
+        notnull: 0,
+        dflt_value: null,
+      });
+    }
+
+    const outbox = db.raw.query("PRAGMA table_info(review_signal_outbox)").all() as Array<{
+      name: string;
+      notnull: number;
+      dflt_value: unknown;
+    }>;
+    expect(outbox.map((column) => column.name)).toEqual([
+      "event_id",
+      "kind",
+      "cause",
+      "stage",
+      "app_version",
+      "owner",
+      "repo",
+      "pr_number",
+      "head_sha",
+      "occurred_ms",
+      "recorded_ms",
+      "settlement",
+      "origin",
+      "state",
+      "attempts",
+      "next_attempt_ms",
+      "created_ms",
+      "sent_ms",
+      "last_error",
+    ]);
+    // The defaults are what let a trigger omit a column it has no value for;
+    // the sender refuses the resulting malformed row, never the write point.
+    expect(outbox.find((column) => column.name === "owner")).toMatchObject({ notnull: 1, dflt_value: "''" });
+    expect(outbox.find((column) => column.name === "pr_number")).toMatchObject({ notnull: 1, dflt_value: "0" });
+    expect(outbox.find((column) => column.name === "origin")).toMatchObject({ notnull: 1, dflt_value: "'live'" });
+    expect(outbox.find((column) => column.name === "state")).toMatchObject({
+      notnull: 1,
+      dflt_value: "'pending'",
+    });
+
+    expect(db.raw.query("PRAGMA index_info(idx_review_signal_outbox_due)").all()).toEqual([
+      { seqno: 0, cid: 13, name: "state" },
+      { seqno: 1, cid: 15, name: "next_attempt_ms" },
+    ]);
+
+    const triggers = db.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'review_signal%' ORDER BY name")
+      .all() as Array<{ name: string }>;
+    expect(triggers.map((trigger) => trigger.name)).toEqual([
+      "review_signal_on_attempt_settled",
+      "review_signal_on_settlement_dead_letter",
+      "review_signal_on_unowned_failure",
+    ]);
+  });
+
+  test("every closed vocabulary and the primary key are enforced", () => {
+    const db = migrated();
+    const insert = db.raw.prepare(
+      `INSERT INTO review_signal_outbox
+         (event_id, kind, settlement, occurred_ms, recorded_ms, next_attempt_ms, created_ms, app_version)
+       VALUES (?, ?, ?, 1, 1, 1, 1, 'unknown')`,
+    );
+    insert.run("ok", "failure", "settled");
+    for (const bad of [
+      ["bad-kind", "other", "settled"],
+      ["bad-settlement", "failure", "other"],
+    ] as const) {
+      expect(() => insert.run(...bad)).toThrow(/CHECK constraint failed/);
+    }
+    expect(() => insert.run("ok", "success", "settled")).toThrow(/UNIQUE constraint failed/);
+    expect(() =>
+      db.raw
+        .prepare(
+          `INSERT INTO review_signal_outbox
+             (event_id, kind, settlement, origin, state, occurred_ms, recorded_ms, next_attempt_ms, created_ms, app_version)
+           VALUES ('bad-origin', 'failure', 'settled', 'later', 'pending', 1, 1, 1, 1, 'unknown')`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      db.raw
+        .prepare(
+          `INSERT INTO review_signal_outbox
+             (event_id, kind, settlement, origin, state, occurred_ms, recorded_ms, next_attempt_ms, created_ms, app_version)
+           VALUES ('bad-state', 'failure', 'settled', 'live', 'queued', 1, 1, 1, 1, 'unknown')`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+  });
+
+  test("a backfill row is a direct insert: the triggers own only the live write points", () => {
+    const db = migrated();
+    // The §4.6 shape: fifteen values, `origin` after `settlement`.
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO review_signal_outbox
+           (event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
+            occurred_ms, recorded_ms, settlement, origin, next_attempt_ms, created_ms)
+         VALUES ('rf:backfilled', 'failure', 'review.output.invalid', 'pipeline', 'unknown', 'acme', 'widgets', 7, '',
+                 100, 200, 'unowned', 'backfill', 300, 300)`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO review_signal_outbox
+           (event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
+            occurred_ms, recorded_ms, settlement, origin, next_attempt_ms, created_ms)
+         VALUES ('rf:backfilled', 'failure', 'review.output.invalid', 'pipeline', 'unknown', 'acme', 'widgets', 7, '',
+                 100, 200, 'unowned', 'backfill', 300, 300)`,
+      )
+      .run();
+    expect(db.raw.query("SELECT event_id, origin, state, attempts FROM review_signal_outbox").all()).toEqual([
+      { event_id: "rf:backfilled", origin: "backfill", state: "pending", attempts: 0 },
+    ]);
+  });
+});

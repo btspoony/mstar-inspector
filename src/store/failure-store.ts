@@ -51,6 +51,7 @@ import {
   SHARED_BOT_ENTITLEMENT_STAGE,
 } from "../contracts/failure-stages";
 import type { FailureCode } from "../contracts/failure-codes";
+import { APP_VERSION } from "../version";
 import type { D1Like, D1StatementLike } from "./types";
 
 export const QUEUE_MAX_ATTEMPTS = 6;
@@ -267,15 +268,15 @@ export function settlementFailureRowStatement(
 ): D1StatementLike {
   assertFailureStage(input.stage);
   const columns =
-    "INSERT INTO review_failures (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, message, quota_scope, quota_bot_id)";
+    "INSERT INTO review_failures (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, message, quota_scope, quota_bot_id, app_version)";
   return db
     .prepare(
       extra === undefined
         ? `${columns}
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO NOTHING`
         : `${columns}
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${extra.guard}
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${extra.guard}
        ON CONFLICT(id) DO NOTHING`,
     )
     .bind(
@@ -293,6 +294,7 @@ export function settlementFailureRowStatement(
       input.message ?? null,
       input.quotaScope ?? null,
       input.quotaBotId ?? null,
+      APP_VERSION,
       ...(extra?.binds ?? []),
     );
 }
@@ -319,8 +321,8 @@ export function createFailureStore(db: D1Like): FailureStoreWithCounts {
       const rowId = crypto.randomUUID();
       await db
         .prepare(
-          `INSERT INTO review_failures (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, message, quota_scope, quota_bot_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO review_failures (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, message, quota_scope, quota_bot_id, app_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           rowId,
@@ -337,6 +339,7 @@ export function createFailureStore(db: D1Like): FailureStoreWithCounts {
           input.message ?? null,
           input.quotaScope ?? null,
           input.quotaBotId ?? null,
+          APP_VERSION,
         )
         .run();
     },
