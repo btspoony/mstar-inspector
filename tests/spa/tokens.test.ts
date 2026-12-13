@@ -737,12 +737,6 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     const skeleton = await Bun.file(join(PRIMITIVES_DIR, "skeleton.tsx")).text();
     expect(skeleton).toContain("motion-reduce:animate-none");
   });
-
-  test("further locally revised copy-ins carry the supersede marker (banned-free pin)", async () => {
-    for (const name of ["toggle", "sheet"] as const) {
-      const source = await Bun.file(join(PRIMITIVES_DIR, `${name}.tsx`)).text();
-    }
-  });
 });
 
 describe("DESIGN.md self-hosted Geist Sans typeface (AD-572)", () => {
