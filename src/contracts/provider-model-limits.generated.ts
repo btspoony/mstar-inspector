@@ -3,13 +3,13 @@
  * provider catalog. DO NOT EDIT BY HAND — regenerate with
  * `bun run scripts/generate-provider-catalog.ts`.
  *
- * Source: `scripts/provider-catalog/inputs/models.dev-2026-12-11.json` (fetched
- * 2026-12-11 from https://models.dev/api.json; each model carries
+ * Source: `scripts/provider-catalog/inputs/models.dev-2026-12-13.json` (fetched
+ * 2026-12-13 from https://models.dev/api.json; each model carries
  * `limit: { context, output }`). Only providers and model ids that the
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 322 of 339 catalog providers, 8900 model entries.
+ * Coverage: 322 of 339 catalog providers, 8920 model entries.
  * A row is registered only when its vocabulary overlaps the models.dev key's
  * limits; the omitted 17 providers state no number here because either
  * their id dialect does not match the directory's model ids (an omp-owned row
@@ -26,7 +26,7 @@
 export type ModelLimit = { contextWindow: number; maxTokens: number };
 
 /** The snapshot date the table was generated from (shown as the value's source). */
-export const MODEL_LIMITS_SNAPSHOT = "2026-12-11";
+export const MODEL_LIMITS_SNAPSHOT = "2026-12-13";
 
 /** provider id → model id → sizes. */
 export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, ModelLimit>>>> = Object.freeze({
@@ -496,6 +496,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -2261,6 +2265,22 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     }
   },
   "aixy": {
+    "alibaba/qwen3.8-flash": {
+      "contextWindow": 1000000,
+      "maxTokens": 131072
+    },
+    "alibaba/qwen3.8-max": {
+      "contextWindow": 1000000,
+      "maxTokens": 131072
+    },
+    "alibaba/qwen4-35b-a3b": {
+      "contextWindow": 1000000,
+      "maxTokens": 262144
+    },
+    "alibaba/qwen4-max": {
+      "contextWindow": 1000000,
+      "maxTokens": 262144
+    },
     "anthropic/claude-fable-5-1": {
       "contextWindow": 1000000,
       "maxTokens": 128000
@@ -2276,6 +2296,14 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "anthropic/claude-sonnet-5-5": {
       "contextWindow": 1000000,
       "maxTokens": 128000
+    },
+    "deepseek/deepseek-flash": {
+      "contextWindow": 1048576,
+      "maxTokens": 393216
+    },
+    "deepseek/deepseek-v4-pro": {
+      "contextWindow": 1048576,
+      "maxTokens": 393216
     },
     "gemini/gemini-3.8-flash": {
       "contextWindow": 1048576,
@@ -3301,6 +3329,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "global.openai.gpt-6.3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "global.xai.grok-4.6": {
       "contextWindow": 500000,
       "maxTokens": 500000
@@ -3545,6 +3577,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "openai.gpt-6.3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "openai.gpt-oss-120b": {
       "contextWindow": 131072,
       "maxTokens": 131072
@@ -3773,6 +3809,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "us.openai.gpt-6.3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "us.writer.palmyra-x4-v1:0": {
       "contextWindow": 122880,
       "maxTokens": 8192
@@ -3888,6 +3928,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "Gemma-4-31B-IT": {
       "contextWindow": 262144,
       "maxTokens": 32768
+    },
+    "Hy4-flash": {
+      "contextWindow": 1048320,
+      "maxTokens": 65536
     },
     "MiMo-V2.6-Flash": {
       "contextWindow": 1048576,
@@ -5511,6 +5555,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "gpt-6.3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "gpt-oss-safeguard-20b": {
       "contextWindow": 131072,
       "maxTokens": 16384
@@ -6819,6 +6867,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 384000
     },
+    "databricks-deepseek-v4-1-flash-1017-fast": {
+      "contextWindow": 1000000,
+      "maxTokens": 384000
+    },
     "databricks-gemini-3-1-flash-lite": {
       "contextWindow": 1048576,
       "maxTokens": 65536
@@ -6867,9 +6919,9 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1048576,
       "maxTokens": 131072
     },
-    "databricks-gpt-5": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
+    "databricks-glm-5-4": {
+      "contextWindow": 1048576,
+      "maxTokens": 262144
     },
     "databricks-gpt-5-1": {
       "contextWindow": 400000,
@@ -6915,14 +6967,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
-    "databricks-gpt-5-mini": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
-    },
-    "databricks-gpt-5-nano": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
-    },
     "databricks-gpt-6-1-sol": {
       "contextWindow": 1050000,
       "maxTokens": 128000
@@ -6964,6 +7008,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 1048576
     },
     "databricks-kimi-k3-1-pro": {
+      "contextWindow": 1048576,
+      "maxTokens": 1048576
+    },
+    "databricks-kimi-k3-1-pro-fast": {
       "contextWindow": 1048576,
       "maxTokens": 1048576
     },
@@ -7282,6 +7330,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "openai-gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "openai-gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -7896,7 +7948,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "gpt-5-pro": {
-      "contextWindow": 400000,
+      "contextWindow": 272000,
       "maxTokens": 272000
     },
     "gpt-5-search-api": {
@@ -7983,6 +8035,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "gpt-6-luna-healthcare": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "gpt-6-sol": {
       "contextWindow": 1050000,
       "maxTokens": 128000
@@ -7996,6 +8052,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "gpt-6.1-terra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "gpt-6.1-terra-healthcare": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -8013,6 +8073,14 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "gpt-6.2-sol-healthcare": {
       "contextWindow": 922000,
+      "maxTokens": 128000
+    },
+    "gpt-6.3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "gpt-6.3-astra-healthcare": {
+      "contextWindow": 1050000,
       "maxTokens": 128000
     },
     "gpt-oss-120b": {
@@ -8181,7 +8249,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "magistral-medium-latest": {
       "contextWindow": 262144,
-      "maxTokens": 16384
+      "maxTokens": 262144
     },
     "minimax-m2": {
       "contextWindow": 1000000,
@@ -8334,14 +8402,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "nova-pro": {
       "contextWindow": 300000,
       "maxTokens": 10000
-    },
-    "o3": {
-      "contextWindow": 200000,
-      "maxTokens": 100000
-    },
-    "o3-pro": {
-      "contextWindow": 200000,
-      "maxTokens": 100000
     },
     "palmyra-vision-7b": {
       "contextWindow": 4096,
@@ -12345,6 +12405,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 920000,
       "maxTokens": 128000
     },
+    "gpt-6-3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "gpt-6-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
@@ -13370,6 +13434,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -15059,6 +15127,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1048576,
       "maxTokens": 131072
     },
+    "mistral/glm-5.4": {
+      "contextWindow": 1048576,
+      "maxTokens": 131072
+    },
     "mistral/ministral-14b-2512": {
       "contextWindow": 262144,
       "maxTokens": 262144
@@ -15372,6 +15444,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "openai/gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "openai/gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -16774,15 +16850,15 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 262144
     },
     "mistral/magistral-medium-latest": {
-      "contextWindow": 128000,
-      "maxTokens": 16384
+      "contextWindow": 262144,
+      "maxTokens": 262144
     },
     "mistral/mistral-large-2512": {
       "contextWindow": 256000,
       "maxTokens": 256000
     },
     "mistral/mistral-large-latest": {
-      "contextWindow": 262144,
+      "contextWindow": 1048576,
       "maxTokens": 262144
     },
     "mistral/mistral-medium-2505": {
@@ -16974,6 +17050,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "openai/gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "openai/gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -18542,8 +18622,8 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 384000
     },
     "doubao-seed-2-0-code-preview-260215": {
-      "contextWindow": 256000,
-      "maxTokens": 128000
+      "contextWindow": 128000,
+      "maxTokens": 32000
     },
     "doubao-seed-2-0-lite-260215": {
       "contextWindow": 256000,
@@ -18866,7 +18946,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 32768
     },
     "inclusionai/ling-3.2-flash": {
-      "contextWindow": 1048576,
+      "contextWindow": 262144,
       "maxTokens": 262144
     },
     "inclusionai/lingsante-3.1-air-vl": {
@@ -19033,10 +19113,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 512000,
       "maxTokens": 80000
     },
-    "minimax/minimax-m2": {
-      "contextWindow": 200000,
-      "maxTokens": 131072
-    },
     "minimax/minimax-m2.1": {
       "contextWindow": 200000,
       "maxTokens": 131072
@@ -19101,17 +19177,9 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 262144,
       "maxTokens": 32768
     },
-    "mistralai/mistral-large": {
-      "contextWindow": 128000,
-      "maxTokens": 102400
-    },
     "mistralai/mistral-large-4": {
       "contextWindow": 524288,
       "maxTokens": 262144
-    },
-    "mistralai/mistral-medium-3": {
-      "contextWindow": 131072,
-      "maxTokens": 32768
     },
     "mistralai/mistral-medium-3.5": {
       "contextWindow": 256000,
@@ -19124,10 +19192,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "mistralai/mistral-nemo-instruct-2407": {
       "contextWindow": 16384,
       "maxTokens": 8192
-    },
-    "mistralai/mistral-saba": {
-      "contextWindow": 32768,
-      "maxTokens": 26214
     },
     "mistralai/mistral-small-24b-instruct-2501": {
       "contextWindow": 32768,
@@ -19149,21 +19213,9 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 262144,
       "maxTokens": 16384
     },
-    "mistralai/mixtral-8x22b-instruct-v0.1": {
-      "contextWindow": 65536,
-      "maxTokens": 52428
-    },
     "mlabonne/NeuralDaredevil-8B-abliterated": {
       "contextWindow": 8192,
       "maxTokens": 8192
-    },
-    "moondream/moondream3-preview": {
-      "contextWindow": 32000,
-      "maxTokens": 4096
-    },
-    "moondream/moondream3.1-9b-a2b": {
-      "contextWindow": 32000,
-      "maxTokens": 4096
     },
     "moonshotai/Kimi-K2-Instruct-0905": {
       "contextWindow": 262144,
@@ -19232,10 +19284,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "nanogpt/coding-router:medium": {
       "contextWindow": 1000000,
       "maxTokens": 128000
-    },
-    "nex-agi/nex-n2.6": {
-      "contextWindow": 262144,
-      "maxTokens": 262144
     },
     "nodecode/cyber-v1": {
       "contextWindow": 1048576,
@@ -19309,19 +19357,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 128000,
       "maxTokens": 16384
     },
-    "openai/gpt-5": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
-    },
     "openai/gpt-5-mini": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
-    },
-    "openai/gpt-5-nano": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
-    },
-    "openai/gpt-5-pro": {
       "contextWindow": 400000,
       "maxTokens": 128000
     },
@@ -19453,6 +19489,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 922000,
       "maxTokens": 128000
     },
+    "openai/gpt-6.3-astra": {
+      "contextWindow": 922000,
+      "maxTokens": 128000
+    },
     "openai/gpt-astra-latest": {
       "contextWindow": 1050000,
       "maxTokens": 128000
@@ -19490,10 +19530,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "openai/o1": {
-      "contextWindow": 200000,
-      "maxTokens": 100000
-    },
-    "openai/o3": {
       "contextWindow": 200000,
       "maxTokens": 100000
     },
@@ -19656,10 +19692,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "qwen/qwen3-235b-a22b-instruct-2507": {
       "contextWindow": 262144,
       "maxTokens": 16384
-    },
-    "qwen/qwen3-235b-a22b-thinking-2507": {
-      "contextWindow": 131072,
-      "maxTokens": 81920
     },
     "qwen/qwen3-30b-a3b": {
       "contextWindow": 41000,
@@ -19882,7 +19914,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 131072
     },
     "qwen/qwen3.8-max": {
-      "contextWindow": 991000,
+      "contextWindow": 1000000,
       "maxTokens": 65536
     },
     "qwen/qwen3.8-max-0902": {
@@ -19894,7 +19926,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 131072
     },
     "qwen/qwen3.8-max:thinking": {
-      "contextWindow": 991000,
+      "contextWindow": 1000000,
       "maxTokens": 131072
     },
     "qwen/qwen3.8-omni-flash": {
@@ -20008,10 +20040,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "soob3123/Veiled-Calla-12B": {
       "contextWindow": 32768,
       "maxTokens": 8192
-    },
-    "speakleash/bielik-11b-v3.0-instruct": {
-      "contextWindow": 32768,
-      "maxTokens": 32768
     },
     "stepfun/step-3.7-flash:thinking": {
       "contextWindow": 262144,
@@ -20560,6 +20588,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "openai/gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "openai/gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -21368,6 +21400,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "oathbreaker-kimi-k3.1-pro": {
       "contextWindow": 524288,
       "maxTokens": 24576
+    },
+    "oathbreaker-qwen4-35b-a3b": {
+      "contextWindow": 65536,
+      "maxTokens": 24576
     }
   },
   "obscurify": {
@@ -21752,6 +21788,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "openai/gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "openai/gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -22502,6 +22542,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "openai/gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "openai/gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -24973,6 +25017,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "gpt-6.3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "grok-4.2-beta": {
       "contextWindow": 2000000,
       "maxTokens": 30000
@@ -25916,6 +25964,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "gpt-6.3-astra": {
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
@@ -26885,6 +26937,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 128000
     },
+    "claude-fable-5-2": {
+      "contextWindow": 1000000,
+      "maxTokens": 128000
+    },
     "claude-haiku-5-5": {
       "contextWindow": 1000000,
       "maxTokens": 128000
@@ -26905,6 +26961,18 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 384000
     },
+    "gemini-3-pro-image": {
+      "contextWindow": 65536,
+      "maxTokens": 32768
+    },
+    "gemini-3.1-flash-image": {
+      "contextWindow": 131072,
+      "maxTokens": 32768
+    },
+    "gemini-3.1-flash-lite-image": {
+      "contextWindow": 65536,
+      "maxTokens": 4096
+    },
     "gemini-3.8-flash": {
       "contextWindow": 1048576,
       "maxTokens": 65536
@@ -26913,7 +26981,23 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1048576,
       "maxTokens": 65536
     },
+    "gemini-4-carbon": {
+      "contextWindow": 1048576,
+      "maxTokens": 65536
+    },
+    "gemini-4-hydrogen": {
+      "contextWindow": 1048576,
+      "maxTokens": 65536
+    },
+    "glm-5.2": {
+      "contextWindow": 1000000,
+      "maxTokens": 131072
+    },
     "glm-5.3-flash": {
+      "contextWindow": 1000000,
+      "maxTokens": 131072
+    },
+    "glm-5.4": {
       "contextWindow": 1000000,
       "maxTokens": 131072
     },
@@ -26933,6 +27017,14 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "gpt-6.2-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "gpt-6.2-sol": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "grok-4.7": {
       "contextWindow": 500000,
       "maxTokens": 500000
@@ -26945,6 +27037,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1048576,
       "maxTokens": 1048576
     },
+    "kimi-k3.1-pro": {
+      "contextWindow": 1048576,
+      "maxTokens": 1048576
+    },
     "qwen3.8-flash": {
       "contextWindow": 1000000,
       "maxTokens": 131072
@@ -26952,6 +27048,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "qwen3.8-max": {
       "contextWindow": 1000000,
       "maxTokens": 131072
+    },
+    "qwen4-max": {
+      "contextWindow": 1000000,
+      "maxTokens": 262144
     }
   },
   "stepfun-ai": {
@@ -27287,10 +27387,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 384000
     },
-    "deepseek/deepseek-v4-pro": {
-      "contextWindow": 1000000,
-      "maxTokens": 384000
-    },
     "glm-5-2": {
       "contextWindow": 1000000,
       "maxTokens": 131072
@@ -27328,10 +27424,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 65536
     },
     "hy4-flash": {
-      "contextWindow": 1048576,
-      "maxTokens": 65536
-    },
-    "hy4-preview": {
       "contextWindow": 1048576,
       "maxTokens": 65536
     },
@@ -27496,10 +27588,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 65536
     },
     "hy4-flash": {
-      "contextWindow": 1048576,
-      "maxTokens": 65536
-    },
-    "hy4-preview": {
       "contextWindow": 1048576,
       "maxTokens": 65536
     },
@@ -27891,6 +27979,14 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "thinkingmachines/Inkling-2-Mini": {
       "contextWindow": 1048576,
+      "maxTokens": 65536
+    },
+    "thinkingmachines/Inkling-2-Mini-Base": {
+      "contextWindow": 524288,
+      "maxTokens": 65536
+    },
+    "thinkingmachines/Inkling-2-Mini-Base:peft:262144": {
+      "contextWindow": 524288,
       "maxTokens": 65536
     },
     "thinkingmachines/Inkling-2-Mini:peft:262144": {
@@ -28637,6 +28733,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1048576,
       "maxTokens": 393215
     },
+    "umans-ergo": {
+      "contextWindow": 1048576,
+      "maxTokens": 131071
+    },
     "umans-flash": {
       "contextWindow": 262144,
       "maxTokens": 32768
@@ -28674,6 +28774,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "umans-deepseek-v4.1-flash-1017": {
       "contextWindow": 1048576,
       "maxTokens": 393215
+    },
+    "umans-ergo": {
+      "contextWindow": 1048576,
+      "maxTokens": 131071
     },
     "umans-flash": {
       "contextWindow": 262144,
@@ -29795,6 +29899,14 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "openai/gpt-6.3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
+    "openai/gpt-6.3-astra-fast": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "openai/gpt-oss-120b": {
       "contextWindow": 131072,
       "maxTokens": 131072
@@ -30789,31 +30901,11 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     }
   },
   "zai-coding-plan": {
-    "glm-4.7": {
-      "contextWindow": 202752,
-      "maxTokens": 131072
-    },
-    "glm-5-turbo": {
-      "contextWindow": 202752,
-      "maxTokens": 131072
-    },
-    "glm-5.2": {
-      "contextWindow": 1000000,
-      "maxTokens": 131072
-    },
-    "glm-5.2-highspeed": {
-      "contextWindow": 1000000,
-      "maxTokens": 131072
-    },
     "glm-5.3": {
       "contextWindow": 1000000,
       "maxTokens": 131072
     },
     "glm-5.3-flash": {
-      "contextWindow": 1000000,
-      "maxTokens": 131072
-    },
-    "glm-5.3-highspeed": {
       "contextWindow": 1000000,
       "maxTokens": 131072
     },
@@ -31803,6 +31895,14 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 256000,
       "maxTokens": 128000
     },
+    "tencent/hy4": {
+      "contextWindow": 1024000,
+      "maxTokens": 65536
+    },
+    "tencent/hy4-flash": {
+      "contextWindow": 1024000,
+      "maxTokens": 65536
+    },
     "tencent/hy4-preview": {
       "contextWindow": 1048576,
       "maxTokens": 65536
@@ -32079,7 +32179,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "moonshotai/Kimi-K3": {
       "contextWindow": 1048576,
-      "maxTokens": 262144
+      "maxTokens": 131072
     },
     "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B": {
       "contextWindow": 202800,
@@ -32091,7 +32191,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "zai-org/GLM-5.2": {
       "contextWindow": 1048576,
-      "maxTokens": 262144
+      "maxTokens": 131072
     },
     "zai-org/GLM-5.2-Fast": {
       "contextWindow": 1048576,
@@ -32099,11 +32199,11 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "zai-org/GLM-5.3": {
       "contextWindow": 1048576,
-      "maxTokens": 262144
+      "maxTokens": 131072
     },
     "zai-org/GLM-5.3-Fast": {
       "contextWindow": 1048576,
-      "maxTokens": 262144
+      "maxTokens": 131072
     },
     "zai-org/GLM-5.3-Flash": {
       "contextWindow": 1048576,
@@ -32140,7 +32240,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 65536
     },
     "nvidia/nemotron-3.5-content-safety": {
-      "contextWindow": 128000,
+      "contextWindow": 131072,
       "maxTokens": 8192
     },
     "nvidia/nemotron-3.5-lightning-30b-a3b": {
@@ -33667,11 +33767,11 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "deepseek/deepseek-v4.1-flash": {
       "contextWindow": 1048576,
-      "maxTokens": 384000
+      "maxTokens": 393216
     },
     "deepseek/deepseek-v4.1-flash-1017": {
       "contextWindow": 1048576,
-      "maxTokens": 384000
+      "maxTokens": 393216
     },
     "deepseek/deepseek-v4.1-flash-1017-fast": {
       "contextWindow": 1048576,
@@ -34210,7 +34310,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 65536
     },
     "nvidia/nemotron-3.5-lightning": {
-      "contextWindow": 262144,
+      "contextWindow": 1048576,
       "maxTokens": 262144
     },
     "nvidia/nemotron-3.5-lightning:free": {
@@ -34670,8 +34770,8 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 16384
     },
     "qwen/qwen3-vl-235b-a22b-instruct": {
-      "contextWindow": 131072,
-      "maxTokens": 32768
+      "contextWindow": 262144,
+      "maxTokens": 16384
     },
     "qwen/qwen3-vl-30b-a3b-instruct": {
       "contextWindow": 262144,
@@ -34698,8 +34798,8 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 81920
     },
     "qwen/qwen3.5-397b-a17b": {
-      "contextWindow": 262144,
-      "maxTokens": 81920
+      "contextWindow": 256000,
+      "maxTokens": 64000
     },
     "qwen/qwen3.5-9b": {
       "contextWindow": 262144,
@@ -34763,7 +34863,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "qwen/qwen3.8-27b": {
       "contextWindow": 262144,
-      "maxTokens": 65536
+      "maxTokens": 131072
     },
     "qwen/qwen3.8-27b:tee": {
       "contextWindow": 262144,
@@ -34942,8 +35042,8 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 819200
     },
     "thinkingmachines/inkling": {
-      "contextWindow": 524288,
-      "maxTokens": 524288
+      "contextWindow": 1048576,
+      "maxTokens": 262144
     },
     "thinkingmachines/inkling-2-mini": {
       "contextWindow": 1048576,
@@ -35186,8 +35286,8 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 943718
     },
     "~moonshotai/kimi-pro-latest": {
-      "contextWindow": 1048576,
-      "maxTokens": 943718
+      "contextWindow": 770000,
+      "maxTokens": 693000
     },
     "~openai/gpt-astra-latest": {
       "contextWindow": 1050000,
@@ -36141,22 +36241,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 128000,
       "maxTokens": 16384
     },
-    "gpt-5": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
-    },
-    "gpt-5-mini": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
-    },
-    "gpt-5-nano": {
-      "contextWindow": 400000,
-      "maxTokens": 128000
-    },
-    "gpt-5-pro": {
-      "contextWindow": 400000,
-      "maxTokens": 272000
-    },
     "gpt-5.1": {
       "contextWindow": 400000,
       "maxTokens": 128000
@@ -36257,6 +36341,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1050000,
       "maxTokens": 128000
     },
+    "gpt-6.3-astra": {
+      "contextWindow": 1050000,
+      "maxTokens": 128000
+    },
     "gpt-daybreak-blue-latest": {
       "contextWindow": 1050000,
       "maxTokens": 128000
@@ -36264,14 +36352,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "gpt-daybreak-red-latest": {
       "contextWindow": 400000,
       "maxTokens": 128000
-    },
-    "o3": {
-      "contextWindow": 200000,
-      "maxTokens": 100000
-    },
-    "o3-pro": {
-      "contextWindow": 200000,
-      "maxTokens": 100000
     }
   }
 });
