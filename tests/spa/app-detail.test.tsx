@@ -23,7 +23,6 @@ import {
 } from "../../src/spa/pages/data";
 import { AppDetailPage, AppDetailView, loadAppDetail } from "../../src/spa/pages/AppDetailPage";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
-import { SettingsView } from "../../src/spa/pages/SettingsPage";
 import { apiBase } from "../../src/spa/workspace-base";
 import { APP_VERSION } from "../../src/version";
 import { installDom, withMarkup } from "./dom";
@@ -831,8 +830,6 @@ describe("workspace switch on the App detail page (SF-1)", () => {
 });
 
 describe("header metric band on the manage face (static SSR)", () => {
-  const keyRow = { provider: "openai", keyId: "0123456789abcdef", last4: "1234", updatedAt: null, verifiedAt: null, verifiedStatus: "ok" as const };
-  const chain = { name: "default", chain: "m", is_default: true, created_at: "2026-01-01 00:00:00", updated_at: "2026-01-01 00:00:00" };
   const installation = { installation_id: 1, account_login: "acme", seen_at: "2026-01-01 00:00:00" };
   const summary = (rejected24h: number) => ({
     latest: { event_name: "push", outcome: "ok", status_code: 200, created_at: "2026-01-01 00:00:00" },
@@ -944,12 +941,6 @@ describe("install entry (static SSR)", () => {
 });
 
 describe("Blocked and pending installations (static SSR)", () => {
-
-  const sharedPayload = (): SettingsManagePayload => ({
-    ...managePayload,
-    app: { ...managePayload.app, scope: "shared" },
-    installation: null,
-  });
 
   test("the Blocked banner names the reason on both faces", () => {
     const manager = renderDetail(blockedPayload());

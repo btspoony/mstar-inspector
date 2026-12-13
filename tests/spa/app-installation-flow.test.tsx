@@ -9,7 +9,7 @@
  * "installed" from a list row's `installed` flag or from a Bot existing, and a
  * URL intent is never a completed claim.
  */
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";

@@ -12,7 +12,6 @@ import {
   deleteWorkspace,
 } from "../../src/spa/pages/WorkspaceDeleteCard";
 import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
-import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
 
 const card = (role: WorkspaceRole | null): string =>

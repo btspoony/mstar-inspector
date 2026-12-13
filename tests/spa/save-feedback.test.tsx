@@ -511,7 +511,7 @@ describe("runtime page save face", () => {
     const { win, cleanup } = installDom("http://localhost/_internal_admin/runtime");
     let resolvePatch: ((response: Response) => void) | null = null;
     const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
       if ((init?.method ?? "GET") === "PATCH") {
         return new Promise<Response>((resolve) => {
           resolvePatch = resolve;
@@ -748,7 +748,7 @@ describe("in-flight save announcement", () => {
     const { win, cleanup } = installDom("http://localhost/_internal_admin/runtime");
     let resolvePatch: ((response: Response) => void) | null = null;
     const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
       if ((init?.method ?? "GET") === "PATCH") {
         return new Promise<Response>((resolve) => {
           resolvePatch = resolve;

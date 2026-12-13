@@ -10,7 +10,6 @@ import {
   formatCredits,
   parseApps,
   parseBotSettings,
-  parseInstallationRepositories,
   parseSettings,
   parseTargetCreate,
   parseUsableBots,

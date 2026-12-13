@@ -7,7 +7,7 @@ import { t } from "../../src/i18n";
 import { SectionCard } from "../../src/spa/components/SectionCard";
 import { PageNotice, type OpNotice } from "../../src/spa/pages/PageNotice";
 import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
-import type { BotConfigSections, BotSettingsPayload, SettingsManagePayload, ProviderManagementPayload } from "../../src/spa/pages/data";
+import type { BotSettingsPayload, SettingsManagePayload, ProviderManagementPayload } from "../../src/spa/pages/data";
 import { BotSettingsView } from "../../src/spa/pages/BotSettingsPage";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { LoadedProvidersSection as ProvidersSection } from "../../src/spa/pages/settings-providers";

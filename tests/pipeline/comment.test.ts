@@ -2509,7 +2509,7 @@ describe("deleteDegradedComment wiring (mock octokit, Bugbot lifecycle)", () => 
     const calls: DeleteCalls = { deleteParams: [] };
     const octokit: PostOctokit = {
       paginate: mock(
-        async (route: unknown, params: Record<string, unknown>): Promise<MockComment[]> => {
+        async (_route: unknown, params: Record<string, unknown>): Promise<MockComment[]> => {
           calls.listParams = params;
           return comments;
         },

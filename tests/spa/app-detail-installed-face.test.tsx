@@ -14,7 +14,6 @@ import {
 } from "../../src/spa/pages/data";
 import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
 import { AppInstallationsSection } from "../../src/spa/pages/SettingsPage";
-import { computeAccessibleName } from "dom-accessibility-api";
 import { installDom, withMarkup } from "./dom";
 
 const WORKSPACE_ID = "ws_0123456789abcdefghijkl";

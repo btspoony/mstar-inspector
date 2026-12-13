@@ -3654,7 +3654,7 @@ describe("/dashboard/oauth/callback sign-in", () => {
     }) as unknown as typeof fetch;
   }
 
-  async function oauthCallback(login: string, env: Env): Promise<Response> {
+  async function oauthCallback(_login: string, env: Env): Promise<Response> {
     const state = await createStateValue(SESSION_SECRET);
     return worker.fetch(
       dashboardRequest(

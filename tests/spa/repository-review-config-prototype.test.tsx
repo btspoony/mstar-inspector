@@ -811,7 +811,6 @@ describe("single-value review configuration UX (shared contract)", () => {
   });
 
   test("restoring one setting clears only its override and returns to the workspace default", async () => {
-    const spec = FIXTURE.interactions.find((entry) => entry.id === "restore-trigger-only");
     const view = await mountDetailScenario(scenarioById("partial"));
     try {
       await click(view.win, view.rowButton("trigger", t("en", "targets.settings.restore" as DictionaryKey)));

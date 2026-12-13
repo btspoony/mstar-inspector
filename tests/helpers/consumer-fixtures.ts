@@ -564,7 +564,7 @@ export function initialFakeSandboxState(): FakeSandboxState {
 
 type ExecResult = { stdout: string; stderr: string; exitCode: number };
 
-function answerCommand(cmd: string, opts: unknown, state: FakeSandboxState): ExecResult {
+function answerCommand(cmd: string, _opts: unknown, state: FakeSandboxState): ExecResult {
   if (state.processResult !== undefined && cmd.includes(`${PROCESS_DIR_ROOT}/`) && cmd.includes("/result")) {
     state.onResultRead?.();
     const { content, flag, exitCode } = state.processResult;
