@@ -750,6 +750,13 @@ describe("deploy.yml action and secret scope guards", () => {
       "OPS_CONSOLE_SIGNAL_URL",
       "OPS_CONSOLE_SIGNAL_TOKEN",
     ]);
+    // Secret-class values are read from the step environment by jq, never passed
+    // as argv (a process listing would expose them).
+    const signalWrite = byName("Write OPS_CONSOLE_SIGNAL_* secrets (bind, or null-delete when unset)").run ?? "";
+    expect(signalWrite).not.toContain("--arg");
+    expect(signalWrite).not.toContain("${{");
+    expect(signalWrite).toContain("env.OPS_CONSOLE_SIGNAL_URL");
+    expect(signalWrite).toContain("env.OPS_CONSOLE_SIGNAL_TOKEN");
     expectSecrets("Deploy Worker", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Assert zero orphan Apps (post-deploy)", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Open the review routing gate (idempotent)", ["CLOUDFLARE_API_TOKEN"]);

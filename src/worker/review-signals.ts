@@ -200,20 +200,42 @@ const settlementRecordOf = (column: "error_code" | "stage") => `CASE
          ELSE (SELECT f.${column} FROM review_failures f
                 WHERE f.track_id = h.attempt_id
                   AND substr(f.id, 1, length(h.attempt_id) + 1) <> h.attempt_id || ':'
+                  AND f.stage NOT IN ('recheck', 'usage', 'rate-limit')
                 ORDER BY f.created_at ASC LIMIT 1)
        END`;
 
+/** The parse-failure evidence a degraded publication leaves before settling. */
+const parseRowOf = (column: "error_code" | "stage" | "head_sha") =>
+  `(SELECT p.${column} FROM review_failures p WHERE p.id = h.attempt_id || ':parse')`;
+
+/**
+ * The row owns a terminal failure: a landed `failure-row`, or the durable
+ * `<attemptId>:parse` row a degraded publication wrote before settling. The
+ * second is failure evidence with no settlement effect of its own.
+ */
+const HANDOFF_FAILURE_EVIDENCE = `(instr(h.settled_effects, '"failure-row"') > 0
+       OR EXISTS (SELECT 1 FROM review_failures p WHERE p.id = h.attempt_id || ':parse'))`;
+
 /** Binds: `fromMs`, `toMs`, `nowMs`, `cap`. */
 export const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
-  SELECT h.attempt_id, 'failure', ${settlementRecordOf("error_code")}, ${settlementRecordOf("stage")}, 'unknown',
+  SELECT h.attempt_id, 'failure',
+         COALESCE(${settlementRecordOf("error_code")}, ${parseRowOf("error_code")}),
+         COALESCE(${settlementRecordOf("stage")}, ${parseRowOf("stage")}), 'unknown',
          COALESCE(lower(json_extract(h.payload_json, '$.owner')), ''),
          COALESCE(lower(json_extract(h.payload_json, '$.repo')), ''),
          COALESCE(json_extract(h.payload_json, '$.pr_number'), 0),
-         COALESCE((SELECT f.head_sha FROM review_failures f WHERE f.id = h.attempt_id), ''),
+         COALESCE(
+           (SELECT f.head_sha FROM review_failures f WHERE f.id = h.attempt_id),
+           (SELECT f.head_sha FROM review_failures f
+             WHERE f.track_id = h.attempt_id
+               AND substr(f.id, 1, length(h.attempt_id) + 1) <> h.attempt_id || ':'
+               AND f.stage NOT IN ('recheck', 'usage', 'rate-limit')
+             ORDER BY f.created_at ASC LIMIT 1),
+           ${parseRowOf("head_sha")}, ''),
          h.created_ms, h.settled_ms, 'settled', 'backfill', ?3, ?3
     FROM review_attempt_handoffs h
    WHERE h.settled_ms BETWEEN ?1 AND ?2
-     AND instr(h.settled_effects, '"failure-row"') > 0
+     AND ${HANDOFF_FAILURE_EVIDENCE}
      AND NOT EXISTS (SELECT 1 FROM review_signal_outbox o WHERE o.event_id = h.attempt_id)
    ORDER BY h.settled_ms
    LIMIT ?4`;
@@ -233,6 +255,11 @@ export const REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL = `INSERT OR IGNORE INTO revie
     FROM review_attempt_handoffs h
    WHERE h.settled_ms BETWEEN ?1 AND ?2
      AND instr(h.settled_effects, '"publication"') > 0
+     -- The SAME handoff must not carry failure evidence: a degraded publication
+     -- settles with a publication effect but is a failure, and a later failed
+     -- attempt on an already-backfilled pull request must not be stolen here.
+     AND instr(h.settled_effects, '"failure-row"') = 0
+     AND NOT EXISTS (SELECT 1 FROM review_failures p WHERE p.id = h.attempt_id || ':parse')
      AND EXISTS (SELECT 1 FROM review_signal_outbox o
                   WHERE o.origin = 'backfill' AND o.kind = 'failure'
                     AND o.owner = COALESCE(lower(json_extract(h.payload_json, '$.owner')), '')

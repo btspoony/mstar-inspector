@@ -434,9 +434,8 @@ jobs:
           OPS_CONSOLE_SIGNAL_URL: ${{ secrets.OPS_CONSOLE_SIGNAL_URL }}
           OPS_CONSOLE_SIGNAL_TOKEN: ${{ secrets.OPS_CONSOLE_SIGNAL_TOKEN }}
         run: |
-          jq -n --arg url "$OPS_CONSOLE_SIGNAL_URL" --arg token "$OPS_CONSOLE_SIGNAL_TOKEN" \
-            '{OPS_CONSOLE_SIGNAL_URL: (if $url == "" then null else $url end),
-              OPS_CONSOLE_SIGNAL_TOKEN: (if $token == "" then null else $token end)}' \
+          jq -n '{OPS_CONSOLE_SIGNAL_URL: (if env.OPS_CONSOLE_SIGNAL_URL == "" then null else env.OPS_CONSOLE_SIGNAL_URL end),
+                  OPS_CONSOLE_SIGNAL_TOKEN: (if env.OPS_CONSOLE_SIGNAL_TOKEN == "" then null else env.OPS_CONSOLE_SIGNAL_TOKEN end)}' \
             | bunx wrangler secret bulk --env production
 
       # LOAD-BEARING: the LAST version-creating step, so the version that serves

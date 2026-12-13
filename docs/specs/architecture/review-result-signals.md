@@ -33,6 +33,23 @@ nothing: their own lanes conclude them. The triggers are the only steady-state
 writers of `pending` rows, so every settlement path — live, recovery, adoption
 expiry, dead letter — is covered by the database instead of by each call site.
 
+The settlement-record selection mirrors `SETTLEMENT_RECORD_EXISTS`: the
+attempt-keyed row first, else the earliest row carrying the attempt's `track_id`
+that is neither a `<attemptId>:…` sub-row nor an attribution-excluded stage
+(`recheck`, `usage`, `rate-limit`). Cause, stage and head all read that same row,
+so a publication-only success emits `kind = 'success'` with `cause` and `stage`
+NULL even when non-fatal attribution rows exist for the attempt, and takes no head
+from them. A degraded publication is the opposite case: its `<attemptId>:parse`
+row is already durable when the attempt settles with `publication` only, so that
+row is FAILURE evidence and the attempt emits `kind = 'failure'` with the parse
+row's code and stage — snapshotted at settlement, because the later
+`review.output.degraded_published` reclassify runs after the statement and must
+not decide the signal. A dead letter with no attributable failure row falls back
+to the closed `review.internal.unclassified` cause so the sender can post it, and
+its stamps are clamped to the handoff's `created_ms` (`julianday('now')` is
+second-precision, so a same-second dead letter could otherwise record before the
+attempt it describes).
+
 Each row is self-contained: cause (`review_failures.error_code`), stage, owner,
 repository, PR number, head sha, the two instants (`occurred_ms` = the attempt's
 `created_ms` or the failure row's instant; `recorded_ms` = the settlement, the
@@ -114,12 +131,16 @@ run by the same sweep lane before the send. Three bounded statements
 (`backfillReviewSignals`):
 
 1. **Settled failures** — handoffs with `settled_ms` inside the window whose
-   `settled_effects` contain `failure-row`; cause/stage come from the settlement
-   record (the attempt-keyed row first, else the earliest row carrying the
-   attempt's `track_id` that is not a `<attemptId>:…` sub-row).
+   `settled_effects` contain `failure-row` OR whose `<attemptId>:parse` row
+   exists (a degraded publication is a failure); cause/stage come from the
+   settlement record (the attempt-keyed row first, else the earliest row carrying
+   the attempt's `track_id` that is not a `<attemptId>:…` sub-row and not an
+   attribution-excluded stage), else the parse row.
 2. **Successes** — handoffs with `publication` inside the window, restricted to
-   pull requests that already carry a BACKFILLED failure, so the window does not
-   emit one signal per successful review.
+   pull requests that already carry a BACKFILLED failure AND to handoffs that
+   carry no failure evidence of their own (`failure-row` or a parse row), so the
+   window neither emits one signal per successful review nor lets the success pass
+   steal a later failed attempt on an already-backfilled pull request.
 3. **Pre-attempt failures** — `review_failures` rows inside the window that no
    handoff owns (`id` and `track_id` both checked), excluding
    `maintenance_deferred`.

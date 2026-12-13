@@ -705,6 +705,62 @@ describe("backfillReviewSignals", () => {
     });
   });
 
+  test("a parse-failure degraded publication is backfilled as a failure with its snapshotted cause", async () => {
+    const db = createMigratedTestD1();
+    seedSettledHandoff(db, { attemptId: "pub-parse", settledMs: FROM_MS + 1_000, effects: ["publication"] });
+    seedFailureRecord(db, {
+      id: "pub-parse:parse",
+      stage: "parse",
+      code: "review.output.invalid",
+      trackId: "pub-parse",
+    });
+
+    expect(await backfill(db)).toEqual({ settled_failures: 1, successes: 0, unowned_failures: 0 });
+
+    const rows = outbox(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      event_id: "pub-parse",
+      kind: "failure",
+      cause: "review.output.invalid",
+      stage: "parse",
+      head_sha: HEAD,
+      settlement: "settled",
+      origin: "backfill",
+      app_version: "unknown",
+    });
+  });
+
+  test("a later failed attempt on an already-backfilled PR is not stolen by the success pass", async () => {
+    const db = createMigratedTestD1();
+    // An earlier terminally failed attempt on PR 7.
+    seedSettledHandoff(db, { attemptId: "old-failure", settledMs: FROM_MS + 1_000, effects: ["failure-row"] });
+    seedFailureRecord(db, { id: "old-failure" });
+    // A LATER attempt on the same PR: publication-only settlement, parse evidence.
+    seedSettledHandoff(db, { attemptId: "later-parse", settledMs: FROM_MS + 5_000, effects: ["publication"] });
+    seedFailureRecord(db, {
+      id: "later-parse:parse",
+      stage: "parse",
+      code: "review.output.invalid",
+      trackId: "later-parse",
+    });
+
+    // cap 1: pass 1 lands the older failure; the success statement must not take
+    // the later attempt (it carries parse evidence) even though the PR now has a
+    // backfilled failure.
+    expect(await backfill(db, 1)).toEqual({ settled_failures: 1, successes: 0, unowned_failures: 0 });
+    expect(outbox(db).map((row) => row.event_id)).toEqual(["old-failure"]);
+
+    // pass 2 resumes the backlog with that attempt as a FAILURE, not a success.
+    expect(await backfill(db, 1)).toEqual({ settled_failures: 1, successes: 0, unowned_failures: 0 });
+    expect(outbox(db).map((row) => [row.event_id, row.kind, row.cause])).toEqual([
+      ["later-parse", "failure", "review.output.invalid"],
+      ["old-failure", "failure", "review.output.invalid"],
+    ]);
+
+    expect(await backfill(db, 1)).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 0 });
+  });
+
   test("a repeated pass writes nothing, and a live row blocks its backfill twin", async () => {
     const db = createMigratedTestD1();
     seedSettledHandoff(db, { attemptId: "a-1", settledMs: FROM_MS + 1_000, effects: ["failure-row"] });

@@ -12,6 +12,8 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import type { D1Database } from "@cloudflare/workers-types";
+import { buildReviewSignalBody } from "../../src/contracts/review-signal";
+import { backfillReviewSignals } from "../../src/worker/review-signals";
 import {
   deadLetterSettlement,
   landAdoptionExpiryFailure,
@@ -54,6 +56,7 @@ type OutboxRow = {
   origin: string;
   state: string;
   created_ms: number;
+  attempts: number;
 };
 
 let disposeDb: (() => Promise<void>) | null = null;
@@ -440,5 +443,135 @@ describe("settlement write receipts on D1 (0167 regression)", () => {
         nowMs: Date.now(),
       }),
     ).toEqual({ inserted: false, marked: false });
+  });
+});
+
+
+/**
+ * The plan-QC fix wave's shapes on real D1: a parse-degraded publication is a
+ * failure, a publication-only dead letter carries the closed fallback cause, a
+ * publication-only success ignores non-fatal attribution rows, and the three
+ * backfill statements run against workerd's SQLite with the same exclusions.
+ */
+describe("plan-QC shapes on D1", () => {
+  function postable(row: OutboxRow): boolean {
+    return "body" in buildReviewSignalBody(row);
+  }
+
+  test("a parse-degraded publication settles as a FAILURE the sender can post", async () => {
+    const db = await migratedDb();
+    await reserve(db, "attempt-degraded");
+    await failureRecord(db, "attempt-degraded:parse", {
+      trackId: "attempt-degraded",
+      stage: "parse",
+      code: "review.output.invalid",
+    });
+
+    await settle(db, "attempt-degraded", ["publication"]);
+
+    const written = await outbox(db);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({
+      kind: "failure",
+      cause: "review.output.invalid",
+      stage: "parse",
+      settlement: "settled",
+    });
+    expect(postable(written[0]!)).toBe(true);
+  });
+
+  test("a publication-only dead letter falls back to the closed cause and posts", async () => {
+    const db = await migratedDb();
+    await reserve(db, "attempt-dead-orphan");
+
+    await db
+      .prepare(
+        `UPDATE review_attempt_handoffs SET settlement_dead_letter = 'claim-stamp-unowned', updated_ms = ?
+          WHERE attempt_id = 'attempt-dead-orphan'`,
+      )
+      .bind(CREATED_MS)
+      .run();
+
+    const written = await outbox(db);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({
+      kind: "failure",
+      cause: "review.internal.unclassified",
+      stage: null,
+      settlement: "dead-lettered",
+    });
+    expect(written[0]!.recorded_ms).toBeGreaterThanOrEqual(written[0]!.occurred_ms);
+    expect(postable(written[0]!)).toBe(true);
+  });
+
+  test("a publication-only success ignores a non-fatal attribution row", async () => {
+    const db = await migratedDb();
+    await reserve(db, "attempt-clean");
+    await failureRecord(db, "usage:1", {
+      trackId: "attempt-clean",
+      stage: "usage",
+      code: "review.metering.unrecorded",
+    });
+
+    await settle(db, "attempt-clean", ["publication"]);
+
+    const written = await outbox(db);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({ kind: "success", cause: null, stage: null, head_sha: "" });
+    expect(postable(written[0]!)).toBe(true);
+  });
+
+  test("the backfill runs on D1: unknown version, parse evidence as failure, success exclusion", async () => {
+    const db = await migratedDb();
+    const fromMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const toMs = Date.parse("2026-12-08T00:00:00.000Z");
+    const settledAt = fromMs + 60_000;
+
+    // Historical handoffs: settled at INSERT time, so no trigger captured them.
+    const insertSettled = async (attemptId: string, effects: string[], prNumber: number): Promise<void> => {
+      await db
+        .prepare(
+          `INSERT INTO review_attempt_handoffs
+             (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, settled_ms, settled_effects)
+           VALUES (?, ?, ?, 'created', ?, ?, ?, ?)`,
+        )
+        .bind(
+          `delivery-${attemptId}`,
+          attemptId,
+          JSON.stringify({ ...JSON.parse(PAYLOAD), pr_number: prNumber }),
+          settledAt - 60_000,
+          settledAt,
+          settledAt,
+          JSON.stringify(effects),
+        )
+        .run();
+    };
+    await insertSettled("hist-failure", ["failure-row"], 7);
+    await failureRecord(db, "hist-failure");
+    await insertSettled("hist-parse", ["publication"], 7);
+    await failureRecord(db, "hist-parse:parse", { trackId: "hist-parse", stage: "parse", code: "review.output.invalid" });
+    await insertSettled("hist-success", ["publication"], 8);
+    await insertSettled("hist-pr8-failure", ["failure-row"], 8);
+    await failureRecord(db, "hist-pr8-failure");
+
+    const counts = await backfillReviewSignals(
+      db as unknown as D1Like,
+      { url: "https://console.example.com/signals", token: "mos_d1_backfill_token_000" },
+      { fromMs, toMs, cap: 50 },
+      { warn: () => {} },
+    );
+
+    expect(counts).toEqual({ settled_failures: 3, successes: 1, unowned_failures: 0 });
+    const written = await outbox(db);
+    expect(written.map((row) => [row.event_id, row.kind, row.origin, row.app_version])).toEqual([
+      ["hist-failure", "failure", "backfill", "unknown"],
+      ["hist-parse", "failure", "backfill", "unknown"],
+      ["hist-pr8-failure", "failure", "backfill", "unknown"],
+      ["hist-success", "success", "backfill", "unknown"],
+    ]);
+    expect(written.find((row) => row.event_id === "hist-parse")).toMatchObject({
+      cause: "review.output.invalid",
+      stage: "parse",
+    });
   });
 });

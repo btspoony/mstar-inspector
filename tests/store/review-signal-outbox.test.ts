@@ -11,6 +11,7 @@
  * catch.
  */
 import { describe, expect, test } from "bun:test";
+import { buildReviewSignalBody } from "../../src/contracts/review-signal";
 import { APP_VERSION } from "../../src/version";
 import { createFailureStore, type ReviewFailureInput } from "../../src/store/failure-store";
 import {
@@ -367,6 +368,115 @@ describe("review_signal_outbox triggers", () => {
     expect(rows(db)[0]!.recorded_ms).toBe(SETTLED_MS);
   });
 
+  test("a publication-only success stays a success when non-fatal attribution rows exist", async () => {
+    const db = createSignalDb();
+    await reserve(db);
+    const store = createFailureStore(db);
+    // Visible on the dashboard, but not the attempt's terminal story (the same
+    // stages `SETTLEMENT_RECORD_EXISTS` excludes).
+    await store.record(failureRow({ id: "usage:1", stage: "usage", code: "review.metering.unrecorded", trackId: ATTEMPT_ID }));
+    await store.record(
+      failureRow({ id: "rate-limit:1", stage: "rate-limit", code: "review.github.rate_limited", trackId: ATTEMPT_ID }),
+    );
+    await store.record(
+      failureRow({ id: `${ATTEMPT_ID}:recheck`, stage: "recheck", code: "review.recheck.unaccounted", trackId: ATTEMPT_ID }),
+    );
+
+    expect(await markAttemptSettled(db, DELIVERY_KEY, ["publication"], ["publication"], SETTLED_MS)).toBe(true);
+
+    const written = rows(db);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({ kind: "success", cause: null, stage: null, head_sha: "" });
+    // Postable as-is: the sender would never file it invalid-row.
+    expect("body" in buildReviewSignalBody(written[0]!)).toBe(true);
+  });
+
+  test("a parse-failure degraded publication emits a failure snapshot, never a success", async () => {
+    const db = createSignalDb();
+    await reserve(db);
+    const store = createFailureStore(db);
+    // The row the degrade path writes BEFORE it publishes.
+    await store.record(
+      failureRow({ id: `${ATTEMPT_ID}:parse`, stage: "parse", code: "review.output.invalid", trackId: ATTEMPT_ID }),
+    );
+
+    expect(await markAttemptSettled(db, DELIVERY_KEY, ["publication"], ["publication"], SETTLED_MS)).toBe(true);
+
+    const written = rows(db);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({
+      kind: "failure",
+      cause: "review.output.invalid",
+      stage: "parse",
+      settlement: "settled",
+      head_sha: HEAD,
+    });
+    expect("body" in buildReviewSignalBody(written[0]!)).toBe(true);
+
+    // The later reclassify updates the failure row, never the snapshotted signal.
+    await store.reclassify({
+      id: `${ATTEMPT_ID}:parse`,
+      code: "review.output.degraded_published",
+      message: "the review was published in degraded form",
+    });
+    expect(rows(db)[0]).toMatchObject({ cause: "review.output.invalid" });
+  });
+
+  test("a failure settlement's cause comes from its own record, not a non-fatal row", async () => {
+    const db = createSignalDb();
+    await reserve(db);
+    await recordSettlementRecord(db);
+    await createFailureStore(db).record(
+      failureRow({ id: "usage:1", stage: "usage", code: "review.metering.unrecorded", trackId: ATTEMPT_ID }),
+    );
+
+    expect(await markAttemptSettled(db, DELIVERY_KEY, ["failure-row"], ["failure-row"], SETTLED_MS)).toBe(true);
+
+    expect(rows(db)[0]).toMatchObject({
+      kind: "failure",
+      cause: "review.container.lost_after_claim",
+      stage: "runner",
+    });
+  });
+
+  test("an unattributable dead letter falls back to the closed unclassified cause", async () => {
+    const db = createSignalDb();
+    await reserve(db);
+    const nowMs = Date.now();
+
+    // No failure row at all: a publication-only dead letter.
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT_ID, landed: ["failure-row"], owned: false }, nowMs)).toBe(
+      "claim-stamp-unowned",
+    );
+
+    const written = rows(db);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({
+      kind: "failure",
+      cause: "review.internal.unclassified",
+      stage: null,
+      settlement: "dead-lettered",
+      head_sha: "",
+    });
+    expect("body" in buildReviewSignalBody(written[0]!)).toBe(true);
+  });
+
+  test("a dead letter never records before the attempt it describes", async () => {
+    const db = createSignalDb();
+    const futureMs = Date.now() + 5_000;
+    insertLegacyHandoff(db, JSON.stringify(payload()), futureMs);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT_ID, landed: ["failure-row"], owned: false }, Date.now())).toBe(
+      "claim-stamp-unowned",
+    );
+
+    const written = rows(db)[0]!;
+    expect(written.occurred_ms).toBe(futureMs);
+    expect(written.recorded_ms).toBeGreaterThanOrEqual(written.occurred_ms);
+    expect(written.created_ms).toBeGreaterThanOrEqual(written.occurred_ms);
+    expect(written.next_attempt_ms).toBeGreaterThanOrEqual(written.occurred_ms);
+  });
+
   test("the delivery key and the attempt id stay the two independent identities they were", async () => {
     const db = createSignalDb();
     const body = payload();
@@ -385,12 +495,12 @@ async function createSignalDbRowWithTrack(db: TestD1, id: string, trackId: strin
 }
 
 /** A handoff row as a pre-0167 binary wrote it: no app_version. */
-function insertLegacyHandoff(db: TestD1, payloadJson: string): void {
+function insertLegacyHandoff(db: TestD1, payloadJson: string, createdMs = CREATED_MS): void {
   db.raw
     .prepare(
       `INSERT INTO review_attempt_handoffs
          (delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, updated_ms)
        VALUES (?, ?, ?, 'owed', ?, ?, ?, ?)`,
     )
-    .run(DELIVERY_KEY, ATTEMPT_ID, payloadJson, CREATED_MS + 3_600_000, CREATED_MS, CREATED_MS, CREATED_MS);
+    .run(DELIVERY_KEY, ATTEMPT_ID, payloadJson, createdMs + 3_600_000, createdMs, createdMs, createdMs);
 }

@@ -247,6 +247,11 @@ describe("deploy-prod.yml guards", () => {
       "OPS_CONSOLE_SIGNAL_URL",
       "OPS_CONSOLE_SIGNAL_TOKEN",
     ]);
+    const signalWrite = byName("Write OPS_CONSOLE_SIGNAL_* secrets (bind, or null-delete when unset)").run ?? "";
+    expect(signalWrite).not.toContain("--arg");
+    expect(signalWrite).not.toContain("${{");
+    expect(signalWrite).toContain("env.OPS_CONSOLE_SIGNAL_URL");
+    expect(signalWrite).toContain("env.OPS_CONSOLE_SIGNAL_TOKEN");
     for (const n of [
       "Verify Cloudflare account",
       "Apply prod D1 migrations (remote)",

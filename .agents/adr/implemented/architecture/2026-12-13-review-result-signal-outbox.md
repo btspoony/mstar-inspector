@@ -42,6 +42,21 @@ them through a join would silently lose the cause once a retention runbook
 deletes the failure rows, and would re-read `payload_json` on every retry. Rows
 are never deleted: `sent` and `failed` are the replay source and the audit trail.
 
+**The terminal outcome is read from the attempt's own record, never from a stray row.** The
+settlement-record selection mirrors `SETTLEMENT_RECORD_EXISTS`, including the
+attribution-excluded stages (`recheck`, `usage`, `rate-limit`), and cause, stage
+and head all read the same selected row. A publication-only success therefore
+emits `cause`/`stage` NULL rather than inheriting a non-fatal row; a degraded
+publication — whose `<attemptId>:parse` row is durable before it settles with
+`publication` — emits a FAILURE with that row's code and stage, snapshotted at
+settlement because the later `degraded_published` reclassify runs after the
+trigger. A dead letter with no attributable row carries the closed
+`review.internal.unclassified` cause so it stays postable, and its stamps are
+clamped to the handoff's `created_ms` so second-precision `julianday('now')` can
+never record before the attempt. The success pass excludes any handoff that
+carries its own failure evidence, so a later failed attempt on an
+already-backfilled pull request is never stolen.
+
 **The version is the build that ran the attempt.** `app_version` is bound by the
 statement that creates the fact (`reserveAttemptHandoff`, `createFailureStore`),
 not by the build that happens to settle it, and not from the deployment. A
