@@ -26,7 +26,6 @@ import {
 const DESIGN = new URL("../../DESIGN.md", import.meta.url);
 const TOKENS_CSS = new URL("../../src/spa/styles/tokens.css", import.meta.url);
 const FIXTURE_PATH = new URL("../../src/design-system/fixture.json", import.meta.url);
-const VIEWS = new URL("../../src/dashboard/views.ts", import.meta.url);
 
 const THEME_MECHANISM = "manual data-theme override (navbar toggle); unset = dark default";
 const SUPERSEDE_NOTE = "Supersedes the earlier theme lock (2026-09-04, user instruction)";

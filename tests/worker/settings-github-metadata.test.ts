@@ -25,7 +25,6 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import { createUser } from "../../src/dashboard/users";
 import { createMigratedTestD1, seedDefaultMemberships, seedTarget, type TestD1 } from "../store/helpers";
 import type { Env } from "../../src/worker/env";
-import { appAvatarUrl } from "../../src/contracts/app-avatar";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
@@ -68,8 +67,6 @@ const GITHUB_PROFILE = {
   slug: "acme-inspector",
   owner: { avatar_url: "https://avatars.githubusercontent.com/u/1?v=4" },
 };
-
-const APP_AVATAR_URL = appAvatarUrl(APP_ID);
 
 const GITHUB_APP_URL = "https://api.github.com/app";
 const GITHUB_PUBLIC_APPS_URL = "https://api.github.com/apps/";

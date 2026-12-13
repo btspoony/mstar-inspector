@@ -70,21 +70,6 @@ async function cookie(login: string): Promise<string> {
   return `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
 }
 
-async function postMutation(
-  path: string,
-  env: Env,
-  cookieHeader: string,
-  headers: Record<string, string> = {},
-): Promise<Response> {
-  return worker.fetch(
-    new Request(`https://worker.local${path}`, {
-      method: "POST",
-      headers: { Cookie: cookieHeader, ...headers },
-    }),
-    env,
-  );
-}
-
 describe("POST mutation Accept routing (QC W-2)", () => {
   test("settings POST with Accept: text/html redirects to the target URL", async () => {
     const db = createD1();
