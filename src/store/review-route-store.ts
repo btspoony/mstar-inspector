@@ -1647,8 +1647,19 @@ export async function markAttemptSettled(
   required: readonly SettlementEffect[],
   nowMs: number,
 ): Promise<boolean> {
-  const written = await settlementStatement(db, "delivery_key = ?", [deliveryKey], landed, required, nowMs).run();
-  return written.meta.changes === 1;
+  // The receipt is the RETURNING row, never `meta.changes`: D1 counts rows a
+  // trigger wrote into that number (0167), so an exact count would report a
+  // completed settlement as a miss.
+  const written = await settlementStatement(
+    db,
+    "delivery_key = ?",
+    [deliveryKey],
+    landed,
+    required,
+    nowMs,
+    { returningSettled: true },
+  ).run<{ settled_ms: number | null }>();
+  return written.results[0]?.settled_ms != null;
 }
 
 /** What one settlement execution actually made durable for its attempt. */
@@ -2310,11 +2321,14 @@ export async function settlementStatementIfDischarged(
  */
 function deadLetterStatement(db: D1Like, guardSql: string, replayEligible: boolean): D1StatementLike {
   const rowGuard = replayEligible ? REPLAY_ELIGIBLE_SQL : settlementOpenSql("review_attempt_handoffs");
+  // RETURNING is the receipt: D1's `meta.changes` also counts rows a trigger
+  // wrote (0167), so an exact count cannot say whether this guarded move landed.
   return db.prepare(
     `UPDATE review_attempt_handoffs
         SET settling_ms = NULL, settlement_dead_letter = ?, updated_ms = ?
       WHERE attempt_id = ? AND ${rowGuard}
-        AND ${guardSql}`,
+        AND ${guardSql}
+      RETURNING settlement_dead_letter`,
   );
 }
 
@@ -2434,8 +2448,8 @@ export async function deadLetterSettlement(
   }
   const written = await deadLetterStatement(db, guardSql, input.replayEligible === true)
     .bind(reason, nowMs, input.attemptId)
-    .run();
-  return written.meta.changes === 1 ? reason : null;
+    .run<{ settlement_dead_letter: string | null }>();
+  return written.results[0]?.settlement_dead_letter === reason ? reason : null;
 }
 
 /**
@@ -3442,6 +3456,7 @@ export async function landAdoptionExpiryFailure(
     plan.landed,
     plan.required,
     input.nowMs,
+    { returningSettled: true },
   );
   // The start fact is what lets the generic lane FINISH an interrupted expiry
   // (the documented recovery exception); it is guarded by the same token.
@@ -3458,9 +3473,12 @@ export async function landAdoptionExpiryFailure(
       input.expectedNextAttemptMs,
     );
   const results = await db.batch([insert, mark, started]);
+  // `marked` reads the mark's RETURNING row: D1's `meta.changes` also counts the
+  // outbox row a trigger wrote (0167), so it can be 2 for this one-row update.
+  const marked = results[1]?.results[0];
   return {
     inserted: (results[0]?.meta.changes ?? 0) === 1,
-    marked: (results[1]?.meta.changes ?? 0) === 1,
+    marked: typeof marked === "object" && marked !== null && "settled_ms" in marked && marked.settled_ms != null,
   };
 }
 

@@ -12,6 +12,12 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import type { D1Database } from "@cloudflare/workers-types";
+import {
+  deadLetterSettlement,
+  landAdoptionExpiryFailure,
+  markAttemptSettled,
+} from "../../src/store/review-route-store";
+import type { D1Like } from "../../src/store/types";
 import { openBillingDb } from "./peer-server";
 
 const OWNER = "Acme";
@@ -273,5 +279,166 @@ describe("review signal outbox on D1", () => {
     // mark, never 1 — the durable evidence is the row, not the count.
     expect(settled[1]?.meta.changes).toBeGreaterThanOrEqual(1);
     expect((await outbox(db))[0]).toMatchObject({ event_id: "attempt-batch", cause: "review.output.invalid" });
+  });
+});
+
+/**
+ * The receipts the settlement writers return.
+ *
+ * D1's `meta.changes` is "the number of changes made to the database", so a
+ * one-row `UPDATE` whose `AFTER UPDATE` trigger inserts one outbox row reports
+ * 2 — while bun:sqlite reports 1. A function that reads an exact count
+ * therefore reports a completed settlement as a miss on the engine it runs on.
+ * These regressions pin the RETURNING-based receipts the three writers now use:
+ * true when their guarded write landed, false when it did not.
+ */
+describe("settlement write receipts on D1 (0167 regression)", () => {
+  const CHANGED_MS = SETTLED_MS + 60_000;
+
+  test("markAttemptSettled answers the mark, not the trigger-inflated count", async () => {
+    const db = await migratedDb();
+    await reserve(db, "attempt-mark");
+
+    expect(
+      await markAttemptSettled(
+        db as unknown as D1Like,
+        "delivery-attempt-mark",
+        ["publication"],
+        ["publication"],
+        SETTLED_MS,
+      ),
+    ).toBe(true);
+    const marked = await db
+      .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = 'attempt-mark'")
+      .first<{ settled_ms: number | null }>();
+    expect(marked?.settled_ms).toBe(SETTLED_MS);
+    // The write point is real: the same statement fired the outbox trigger.
+    expect(await outbox(db)).toHaveLength(1);
+
+    // A replayed pass matches no open row, and an incomplete required set does
+    // not complete the mark — both are false, and neither writes a second row.
+    expect(
+      await markAttemptSettled(
+        db as unknown as D1Like,
+        "delivery-attempt-mark",
+        ["publication"],
+        ["publication"],
+        CHANGED_MS,
+      ),
+    ).toBe(false);
+    await reserve(db, "attempt-incomplete");
+    expect(
+      await markAttemptSettled(
+        db as unknown as D1Like,
+        "delivery-attempt-incomplete",
+        ["failure-row"],
+        ["failure-row", "claim-stamp"],
+        SETTLED_MS,
+      ),
+    ).toBe(false);
+    expect(await outbox(db)).toHaveLength(1);
+  });
+
+  test("deadLetterSettlement returns its arm only when the guarded move landed", async () => {
+    const db = await migratedDb();
+    await reserve(db, "attempt-dead");
+    await failureRecord(db, "attempt-dead");
+    const nowMs = Date.now();
+
+    expect(
+      await deadLetterSettlement(
+        db as unknown as D1Like,
+        { attemptId: "attempt-dead", landed: ["failure-row"], owned: false },
+        nowMs,
+      ),
+    ).toBe("claim-stamp-unowned");
+
+    // The row now names its disposition, so the same guarded UPDATE cannot land
+    // again: the receipt is the absent RETURNING row, not a count.
+    expect(
+      await deadLetterSettlement(
+        db as unknown as D1Like,
+        { attemptId: "attempt-dead", landed: ["failure-row"], owned: false },
+        nowMs,
+      ),
+    ).toBeNull();
+    expect(await outbox(db)).toHaveLength(1);
+  });
+
+  test("landAdoptionExpiryFailure reports its mark from the batch's RETURNING row", async () => {
+    const db = await migratedDb();
+    const token = CREATED_MS + 900_000;
+    await reserve(db, "attempt-adoption", {
+      payload: JSON.stringify({ ...JSON.parse(PAYLOAD), head_sha: null }),
+    });
+    await db
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET workflow_input_json = '{"prepared":{}}', adoption_next_attempt_ms = ?,
+                adoption_fence = ?, deadline_ms = ?
+          WHERE attempt_id = 'attempt-adoption'`,
+      )
+      .bind(token, JSON.stringify({ owner: "adoption", until: token }), CREATED_MS)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome)
+         VALUES ('attempt-adoption', 'persisted', 1, 2, 3, '{"run":{}}', 'persisted')`,
+      )
+      .run();
+
+    const failure = {
+      // No target row exists in this fixture; the column is nullable.
+      target_id: null as unknown as string,
+      installation_id: 123,
+      owner: OWNER,
+      repo: REPO,
+      pr_number: 7,
+      head_sha: "",
+      stage: "pipeline" as const,
+      code: "review.publish.deadline_spent" as const,
+      message: "the adoption window closed",
+      error: "the adoption window closed before a publication existed",
+      id: "attempt-adoption",
+      trackId: "attempt-adoption",
+    };
+
+    // A token that is not the row's claim writes nothing at all.
+    expect(
+      await landAdoptionExpiryFailure(db as unknown as D1Like, {
+        attemptId: "attempt-adoption",
+        failure,
+        expectedNextAttemptMs: token + 1,
+        nowMs: Date.now(),
+      }),
+    ).toEqual({ inserted: false, marked: false });
+
+    // The payload carries no head, so `failure-row` is the whole required set:
+    // the record lands and the settle-once mark completes — 2 changes on D1,
+    // one RETURNING row.
+    expect(
+      await landAdoptionExpiryFailure(db as unknown as D1Like, {
+        attemptId: "attempt-adoption",
+        failure,
+        expectedNextAttemptMs: token,
+        nowMs: Date.now(),
+      }),
+    ).toEqual({ inserted: true, marked: true });
+    const marked = await db
+      .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = 'attempt-adoption'")
+      .first<{ settled_ms: number | null }>();
+    expect(marked?.settled_ms).toEqual(expect.any(Number));
+
+    // A second pass has no receipt of its own: the record exists and the row is
+    // settled, so neither the insert nor the mark can land.
+    expect(
+      await landAdoptionExpiryFailure(db as unknown as D1Like, {
+        attemptId: "attempt-adoption",
+        failure,
+        expectedNextAttemptMs: token,
+        nowMs: Date.now(),
+      }),
+    ).toEqual({ inserted: false, marked: false });
   });
 });
