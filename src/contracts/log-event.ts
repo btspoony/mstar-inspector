@@ -161,7 +161,6 @@ export const WEBHOOK_PREPARE_STEPS = Object.freeze([
   "pre-enqueue hook failed — the refusal still holds",
   "pre-enqueue hook failed — enqueueing anyway",
 ] as const);
-export type WebhookPrepareStep = (typeof WEBHOOK_PREPARE_STEPS)[number];
 
 const WORKFLOW_STEPS = Object.freeze([
   "prepare",
