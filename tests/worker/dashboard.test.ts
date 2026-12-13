@@ -54,7 +54,7 @@ import {
   removedPage,
 } from "../../src/dashboard/views";
 import { createSecretbox } from "../../src/dashboard/secretbox";
-import { applyMigration as applyMigrationShared, migrationNumber, migrationsAfter, syncReviewBotColumn } from "../store/helpers";
+import { applyMigration as applyMigrationShared, migrationNumber, migrationsAfter } from "../store/helpers";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { normalizePrivateKey } from "../../packages/shared/src/private-key";
 import { LOCALE_COOKIE, t } from "../../src/i18n";

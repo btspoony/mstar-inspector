@@ -5,7 +5,6 @@ import type { MstarReviewFinding, MstarReviewV1 } from "@mstar-harness/engine/re
 import { idemKey } from "../../src/contracts/idem";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import {
-  applyPublishedLifecycle,
   authorizePublicationRepublish,
   claimPublication,
   claimPublicationRecovery,

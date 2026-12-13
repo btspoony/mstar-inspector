@@ -7,8 +7,6 @@ import { seedSupportGrant } from "../helpers/support-grants";
 import { createInvite } from "../../src/dashboard/invite-store";
 import { withSpaAssets } from "../helpers/spa";
 import type { SpaBoot } from "../../src/spa/boot";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
 const TEST_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");

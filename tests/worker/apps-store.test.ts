@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseAst } from "vite";
 import { describe, expect, test } from "bun:test";
-import { createMigratedTestD1, createTestD1, execMigrationScript, seedTarget, syncReviewBotColumn, applyMigration as applyMigrationShared } from "../store/helpers";
+import { createMigratedTestD1, createTestD1, seedTarget, syncReviewBotColumn, applyMigration as applyMigrationShared } from "../store/helpers";
 import { AppCountExceededError, createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import type { D1Like } from "../../src/store/types";
