@@ -24,58 +24,6 @@ import type { D1Like } from "../../src/store/types";
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
 
-/**
- * Shape-aware family-table lookup, keyed by what exists in the database UNDER
- * TEST — never by calendar migration number: a migration test must build the
- * schema named at the migration it tests (PM decision), and the family tables
- * rename twice across the eras. Returns null before the table exists at all.
- */
-function familyTable(db: TestD1, kind: "workspaces" | "installations"): { table: string; keyColumn: "app_id" | "bot_id" } | null {
-  const rows = db.raw
-    .query("SELECT name FROM sqlite_master WHERE type = 'table'")
-    .all() as Array<{ name: string }>;
-  const names = new Set(rows.map((r) => r.name));
-  if (kind === "workspaces") {
-    // 0115 renames the column to app_id in the same migration that creates
-    // app_workspaces, so the key is always app_id here.
-    if (names.has("app_workspaces")) return { table: "app_workspaces", keyColumn: "app_id" };
-    if (names.has("bot_workspaces")) return { table: "bot_workspaces", keyColumn: "bot_id" };
-    return null;
-  }
-  if (names.has("github_app_installations")) return { table: "github_app_installations", keyColumn: "app_id" };
-  if (names.has("bot_installations")) return { table: "bot_installations", keyColumn: "bot_id" };
-  if (names.has("app_installations")) return { table: "app_installations", keyColumn: "app_id" };
-  return null;
-}
-
-/** Era-aware ownership seed: one row binding the App/bot to its workspace. */
-function seedOwnershipRow(db: TestD1, appId: string, workspaceId: string): void {
-  const fam = familyTable(db, "workspaces");
-  if (!fam) throw new Error("no ownership table in this migration shape");
-  db.raw
-    .prepare(`INSERT OR REPLACE INTO ${fam.table} (${fam.keyColumn}, workspace_id) VALUES (?, ?)`)
-    .run(appId, workspaceId);
-}
-
-/** Era-aware installation seed, tolerating the column set drift across eras. */
-function seedInstallationRow(
-  db: TestD1,
-  id: string,
-  appId: string,
-  installationId: number,
-  accountLogin: string,
-): void {
-  const fam = familyTable(db, "installations");
-  if (!fam) throw new Error("no installations table in this migration shape");
-  const cols = new Set(
-    (db.raw.query(`PRAGMA table_info(${fam.table})`).all() as Array<{ name: string }>).map((c) => c.name),
-  );
-  const names = ["id", fam.keyColumn, "installation_id", ...(cols.has("account_login") ? ["account_login"] : []), "seen_at"];
-  const qs = names.map(() => "?").join(", ");
-  const args: Array<string | number> = [id, appId, installationId, ...(cols.has("account_login") ? [accountLogin] : []), "2026-01-01 00:00:00"];
-  db.raw.prepare(`INSERT INTO ${fam.table} (${names.join(", ")}) VALUES (${qs})`).run(...args);
-}
-
 function appTable(db: TestD1): "github_apps" | "review_bots" {
   // Shape-aware by migration era, per the PM decision: the App family table is
   // github_apps before 0056, review_bots 0056–0114, github_apps after 0115 —
