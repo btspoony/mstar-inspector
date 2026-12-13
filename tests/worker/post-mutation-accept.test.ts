@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
-import { createUser, type DashboardD1 } from "../../src/dashboard/users";
+import { createUser } from "../../src/dashboard/users";
 import type { Env } from "../../src/worker/env";
 import { createTestD1, applyMigration as applyMigrationShared, migrationsAfter } from "../store/helpers";
 

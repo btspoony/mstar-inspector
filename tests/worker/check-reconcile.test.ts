@@ -46,7 +46,7 @@ import {
   type CheckReconcileSummary,
   type CheckTransport,
 } from "../../src/worker/check-reconcile";
-import { CHECK_SUMMARIES, TERMINAL_FAILURE_TEXT, CheckRequestNotDispatched, isRequestNotDispatched, createCheckBeginLatch, createCheckLifecycle, createChecksAdapter, type ChecksAdapter, type ChecksOctokit } from "../../src/pipeline/checks";
+import { CHECK_SUMMARIES, TERMINAL_FAILURE_TEXT, CheckRequestNotDispatched, isRequestNotDispatched, createCheckBeginLatch, createCheckLifecycle, createChecksAdapter, type ChecksOctokit } from "../../src/pipeline/checks";
 import type { ScheduledEnv } from "../../src/worker/env";
 import { defaultReconcileLog } from "../../src/worker/lifecycle-reconcile";
 import { defaultSweepLog } from "../../src/worker/sweep";
@@ -57,7 +57,7 @@ import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
 import { inputRefusalStatement, recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
 import { requiredClassifiedEventStatement } from "../../src/store/attempt-log-store";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
-import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import type { TestD1 } from "../store/helpers";
 
 import {
   APP,
@@ -82,7 +82,6 @@ import {
   proofFor,
   rawRow,
   remoteFor,
-  reviewEnvelope,
   reviewPayload,
   run,
   scriptedAdapter,
@@ -98,7 +97,7 @@ import {
   withRivalCommittedOnEvidenceRead,
   withStopCommittedOnRead,
 } from "./helpers/check-reconcile";
-import type { AdapterScript, AdoptOutcome, BeginOutcome, CompleteOutcome, FetchOutcome } from "./helpers/check-reconcile";
+import type { AdapterScript } from "./helpers/check-reconcile";
 
 const SWEEP_FAILURE_THRESHOLD = QUEUE_MAX_ATTEMPTS + 1;
 

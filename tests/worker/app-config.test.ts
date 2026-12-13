@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import worker from "../../src/worker/index";
-import { syncSplitPair, createTestD1, seedTarget, type TestD1, syncReviewBotColumn } from "../store/helpers";
+import { syncSplitPair, createTestD1, seedTarget, type TestD1 } from "../store/helpers";
 import {
   APP_CONFIG_BASE_MIGRATIONS,
   APP_CONFIG_MIGRATIONS,
@@ -50,7 +50,7 @@ import { t } from "../../src/i18n";
 import { PROVIDERS } from "../../src/pipeline/provider-catalog";
 import { DEEP_SEAT_ROLES, parseModelSelectors } from "../../packages/runner/src/runtime-omp";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
-import { createUser, type DashboardD1 } from "../../src/dashboard/users";
+import { createUser } from "../../src/dashboard/users";
 import type { Env } from "../../src/worker/env";
 import type { D1StatementLike } from "../../src/store/types";
 import { htmlGet, withSpaAssets } from "../helpers/spa";
