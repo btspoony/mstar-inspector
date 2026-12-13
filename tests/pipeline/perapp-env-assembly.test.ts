@@ -588,7 +588,7 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
       ),
     );
 
-    const [xEnv, yEnv, xEnvAgain] = runnerEnvs() as [Record<string, string>, Record<string, string>, Record<string, string>];
+    const [xEnv, yEnv] = runnerEnvs() as [Record<string, string>, Record<string, string>, Record<string, string>];
     const [xPools, yPools, xPoolsAgain] = runnerPools();
     expect(xEnv).toEqual({
       HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
@@ -1028,7 +1028,6 @@ describe("runner input modelOverrides threading", () => {
       openai: sk("x-openai"),
       anthropic: sk("x-anthropic"),
     });
-    const store = createAppConfigStore(db, TEST_KEY);
     await mapRole(db, appX.id, "mstar-review-seat", "opencode/deepseek-v4-flash:high");
     await mapRole(db, appX.id, "code-reviewer", "opencode/gpt-5:thinking, opencode/claude-x");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
@@ -1090,7 +1089,6 @@ describe("runner input modelOverrides threading", () => {
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
     await configureApp(db, appX.id, "opencode/deepseek-v4-flash", { openai: sk("x-openai") });
-    const store = createAppConfigStore(db, TEST_KEY);
     await mapRole(db, appX.id, "code-reviewer", "opencode/v1");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
@@ -1142,7 +1140,6 @@ describe("per-role override provider key gate (Bugbot 7aaf18f4)", () => {
     await configureApp(db, healthy.id, "opencode/gpt-app", { openai: sk("healthy-openai") });
     const badOverride = await seedApp(db, "bad-override");
     await configureApp(db, badOverride.id, "opencode/gpt-app", { openai: sk("bo-openai") });
-    const store = createAppConfigStore(db, TEST_KEY);
     await mapRole(db, badOverride.id, "code-reviewer", "groq/claude-x");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
@@ -1177,7 +1174,6 @@ describe("per-role override provider key gate (Bugbot 7aaf18f4)", () => {
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
     await configureApp(db, appX.id, "opencode/gpt-app", { openai: sk("x-openai") });
-    const store = createAppConfigStore(db, TEST_KEY);
     await mapRole(db, appX.id, "code-reviewer", "opencode/gpt-5:thinking, opencode/gpt-5-mini");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 

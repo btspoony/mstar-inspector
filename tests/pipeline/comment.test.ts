@@ -2336,7 +2336,6 @@ describe("parseDegradedRound / findDegradedComment / planDegradedUpsert", () => 
 });
 
 describe("buildDegradedBody", () => {
-  const sha = "0123456789abcdef0123456789abcdef01234567";
   const input = { error: "not valid ReviewOutput JSON", rawOutput: "not json at all", round: 2 };
 
   test("marker line, headline, error line, and the raw excerpt behind a details collapse", () => {

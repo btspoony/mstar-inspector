@@ -2307,23 +2307,17 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
     let roundStart = 0;
-    let execStart = 0;
     await withFrozenClock(async (clock) => {
       roundStart = clock.now;
       const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
         ...h.overrides,
         attemptCapMs: ROUND_BUDGET_MS,
         getSandbox: async () => {
-          const observe = (cmd: string): void => {
-            if (cmd.includes("bun run")) execStart = clock.now;
-          };
           return {
             runCommand: async (cmd: string, opts?: unknown) => {
-              observe(cmd);
               return h.fakeSandbox.runCommand(cmd, opts);
             },
             runMarked: async (marker: string, cmd: string, opts?: unknown) => {
-              observe(cmd);
               return h.fakeSandbox.runMarked(marker, cmd, opts);
             },
             destroy: h.fakeSandbox.destroy,
@@ -3303,7 +3297,7 @@ describe("createReviewConsumer", () => {
     const db = await createSeededTestD1();
     await seedInflight(db);
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-    for (const [attempts, delaySeconds] of [
+    for (const [attempts] of [
       [1, 60],
       [2, 300],
       [3, 300],
@@ -3328,7 +3322,7 @@ describe("createReviewConsumer", () => {
     setAppReviewLevel(db, TEST_APP_ID, "deep");
     await seedInflight(db);
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-    for (const [attempts, delaySeconds] of [
+    for (const [attempts] of [
       [1, 90],
       [2, 480],
       [3, 300],
