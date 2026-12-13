@@ -19,7 +19,6 @@ import { createTargetsStore } from "../../src/dashboard/targets-store";
 import { claimAttempt } from "../../src/store/review-checks";
 import { MovedHeadError, claimReviewAttempt } from "../../src/pipeline/review-attempt";
 import {
-  deliveryKeyOf,
   listOwedSuccessors,
   recordSuccessorIntent,
   successorIntentOf,

@@ -365,7 +365,6 @@ const {
   reportFailedStage,
   reportEligibility,
   SUMMARY_MD_BUDGET,
-  SEAT_GAP_MAX_CHARS,
 } = (await import(RUNTIME_OMP_SPEC)) as {
   ompAgentRuntime: AgentRuntime;
   superviseSeats: (opts: {

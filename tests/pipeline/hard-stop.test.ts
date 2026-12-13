@@ -25,8 +25,7 @@ import {
   getReviewAttemptCap,
 } from "../../src/dashboard/runtime-config-store";
 import { postRunnerReserveMs, readReviewAttemptCapMs } from "../../src/review-budget";
-import { CHECK_LEASE_MS, CHECK_NAME } from "../../src/store/review-checks";
-import { BudgetExhaustedError, AttemptUnknownError } from "../../src/pipeline/review-attempt";
+import { CHECK_NAME } from "../../src/store/review-checks";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import type {

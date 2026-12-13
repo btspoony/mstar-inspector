@@ -46,7 +46,7 @@ const { createReviewConsumer, priorAttemptStopEvidence } = await import("../../s
 const { cleanupAttempt, settleAttemptFailure } = await import(
   "../../src/pipeline/review-attempt-execution"
 );
-const { BudgetExhaustedError, claimReviewAttempt, claimReviewLaunch } = await import(
+const { claimReviewAttempt, claimReviewLaunch } = await import(
   "../../src/pipeline/review-attempt"
 );
 

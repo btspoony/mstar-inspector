@@ -13,7 +13,7 @@ import {
 } from "../../src/store/quota-store";
 import type { D1Like } from "../../src/store/types";
 import { resolveWorkspacePlan } from "../../src/dashboard/entitlement";
-import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
+import { REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import { BYOK_RATE_MAX_BPS } from "../../src/contracts/billing";
 import { isByokRateBps } from "../../src/contracts/rp-limits";
 

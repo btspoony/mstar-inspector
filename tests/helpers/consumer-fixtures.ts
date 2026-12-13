@@ -24,7 +24,6 @@ import {
   PROCESS_DIR_ROOT,
   RUNNER_INPUT_PATH,
   RUNNER_PATH,
-  runnerCommand,
 } from "../../src/pipeline/gitops";
 import type { GitOpsCommands } from "../../src/pipeline/gitops";
 import type {
@@ -35,7 +34,6 @@ import type {
 } from "../../src/pipeline/sandbox";
 import { APPLIED_MODEL_PATH, REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import { RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
-import { REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
 import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
 import type { D1Like, D1StatementLike } from "../../src/store/types";

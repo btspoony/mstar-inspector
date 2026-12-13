@@ -13,7 +13,6 @@ import {
   rollbackCheckCreateDispatch,
   readPublishedReview,
   recordTerminalizeOutcome,
-  releaseAttachedCheck,
   releaseCheckClaim,
   setCheckCreateState,
   setCheckDesired,
