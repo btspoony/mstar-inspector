@@ -102,6 +102,24 @@ export const zhCNAdmin: AdminDictionary = {
       claimCurrent: "下一次扫描生效值：{retry} 毫秒后重试，最多 {attempts} 次，每次最多 {outbox} 条。",
       claimUnreadable:
         "无法读取已存储的评论触发恢复设置，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查这些行。",
+      signalTitle: "审查结果信号",
+      signalDescription:
+        "扫描如何把每个终态审查事实发送到运维 Console：重试退避的基数、信号被判为失败前的尝试次数、一次扫描最多发送多少条，以及授权的回填窗口（两个时间点都填才启用，留空即关闭）。保存后于下一次扫描生效。",
+      signalRetryLabel: "重试基数（毫秒）",
+      signalAttemptsLabel: "最大尝试次数",
+      signalOutboxLabel: "每次发送条数",
+      signalBackfillFromLabel: "回填起点",
+      signalBackfillToLabel: "回填终点",
+      signalBackfillHint:
+        "回填边界为 RFC 3339 时间点（UTC）。两端都留空表示保持关闭；只填一端会被拒绝。",
+      signalSave: "保存",
+      signalSaved: "已保存。",
+      signalFailed: "修改审查结果信号设置失败。",
+      signalCurrent: "下一次扫描生效值：重试基数 {retry} 毫秒，最多 {attempts} 次，每次最多 {outbox} 条。",
+      signalBackfillOff: "回填已关闭。",
+      signalBackfillWindow: "回填窗口 {from} – {to}。",
+      signalUnreadable:
+        "无法读取已存储的审查结果信号设置，因此正在使用文档默认值且回填处于关闭状态。输入范围内的值可保存为新值，重新读取会重新检查这些行。",
       reconcileTitle: "恢复协调器",
       reconcileDescription: "下一轮恢复生效；每轮仅读取一次设置。单请求超时至少为 500 毫秒且不得超过整轮预算；整轮预算下限按最少请求数乘以该超时下限计算。发布通道与线程操作请求数（含不同 App 配对的冷启动凭据探测）之和不得超过生命周期整轮请求数，每行请求数不得超过 Check 整轮请求数。",
       reconcileFields: {

@@ -594,3 +594,191 @@ describe("runtime past-due grace setting", () => {
     expect(((await res.json()) as { error: string }).error).toContain("exactly one");
   });
 });
+
+describe("GET/PATCH /_internal_admin/api/runtime reviewSignal", () => {
+  async function readPayload(db: TestD1): Promise<Record<string, unknown>> {
+    const res = await worker.fetch(
+      new Request("https://worker.local/_internal_admin/api/runtime", {
+        headers: { Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}` },
+      }),
+      envFor(db),
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  async function patch(db: TestD1, body: unknown): Promise<Response> {
+    return worker.fetch(
+      new Request("https://worker.local/_internal_admin/api/runtime", {
+        method: "PATCH",
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      envFor(db),
+    );
+  }
+
+  function storedKeys(db: TestD1): string[] {
+    return (
+      db.raw
+        .query("SELECT key FROM review_runtime_settings WHERE key LIKE 'review.signal.%' ORDER BY key")
+        .all() as Array<{ key: string }>
+    ).map((row) => row.key);
+  }
+
+  const GROUP = {
+    retryMs: 120_000,
+    maxAttempts: 5,
+    outboxCap: 25,
+    backfillFrom: "2026-12-01T00:00:00.000Z",
+    backfillTo: "2026-12-08T00:00:00.000Z",
+  };
+
+  test("absent rows report the documented defaults and their bounds", async () => {
+    const db = fixture();
+    const body = await readPayload(db);
+    expect(body.reviewSignal).toEqual({
+      retryMs: 60_000,
+      maxAttempts: 8,
+      outboxCap: 50,
+      backfillFrom: null,
+      backfillTo: null,
+      retryMin: 30_000,
+      retryMax: 3_600_000,
+      attemptsMin: 1,
+      attemptsMax: 20,
+      outboxMin: 1,
+      outboxMax: 500,
+      degraded: false,
+    });
+  });
+
+  test("stored rows report the effective values, with the window normalized to UTC", async () => {
+    const db = fixture();
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.signal.retry_ms', '90000', ?)",
+      new Date().toISOString(),
+    );
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.signal.backfill_from', '2026-12-01T10:00:00+02:00', ?)",
+      new Date().toISOString(),
+    );
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.signal.backfill_to', '2026-12-08T00:00:00Z', ?)",
+      new Date().toISOString(),
+    );
+    const body = await readPayload(db);
+    expect(body.reviewSignal).toMatchObject({
+      retryMs: 90_000,
+      backfillFrom: "2026-12-01T08:00:00.000Z",
+      backfillTo: "2026-12-08T00:00:00.000Z",
+      degraded: false,
+    });
+  });
+
+  test("an untrusted stored row degrades the whole group and turns the backfill off", async () => {
+    const db = fixture();
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.signal.max_attempts', 'never', ?)",
+      new Date().toISOString(),
+    );
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.signal.backfill_from', '2026-12-01T00:00:00.000Z', ?)",
+      new Date().toISOString(),
+    );
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.signal.backfill_to', '2026-12-08T00:00:00.000Z', ?)",
+      new Date().toISOString(),
+    );
+    expect((await readPayload(db)).reviewSignal).toMatchObject({
+      retryMs: 60_000,
+      maxAttempts: 8,
+      outboxCap: 50,
+      backfillFrom: null,
+      backfillTo: null,
+      degraded: true,
+    });
+  });
+
+  test("one accepted save stores the five rows, echoes the group and audits before/after", async () => {
+    const db = fixture();
+    const res = await patch(db, { reviewSignal: GROUP });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ reviewSignal: GROUP });
+    expect(storedKeys(db)).toEqual([
+      "review.signal.backfill_from",
+      "review.signal.backfill_to",
+      "review.signal.max_attempts",
+      "review.signal.outbox_cap",
+      "review.signal.retry_ms",
+    ]);
+
+    const audit = db.raw
+      .query("SELECT action, target_id, detail_json FROM platform_audit_events ORDER BY rowid DESC LIMIT 1")
+      .get() as { action: string; target_id: string; detail_json: string };
+    expect(audit.action).toBe("runtime.review_signal.set");
+    expect(audit.target_id).toBe("review.signal.outbox");
+    // The audit records the STORED rows, not the effective defaults: absent
+    // rows are `null` here, the same shape the comment-claim audit uses.
+    expect(JSON.parse(audit.detail_json)).toEqual({
+      before: { retryMs: null, maxAttempts: null, outboxCap: null, backfillFrom: null, backfillTo: null },
+      after: GROUP,
+    });
+  });
+
+  test("clearing both instants deletes the window rows", async () => {
+    const db = fixture();
+    const res = await patch(db, {
+      reviewSignal: { ...GROUP, backfillFrom: null, backfillTo: null },
+    });
+    expect(res.status).toBe(200);
+    expect(storedKeys(db)).toEqual([
+      "review.signal.max_attempts",
+      "review.signal.outbox_cap",
+      "review.signal.retry_ms",
+    ]);
+  });
+
+  test("an out-of-range value, a junk instant or an unsafe window writes nothing", async () => {
+    const db = fixture();
+    for (const body of [
+      { reviewSignal: { ...GROUP, retryMs: 29_999 } },
+      { reviewSignal: { ...GROUP, maxAttempts: 21 } },
+      { reviewSignal: { ...GROUP, outboxCap: 0 } },
+      { reviewSignal: { ...GROUP, outboxCap: 2.5 } },
+      { reviewSignal: { ...GROUP, backfillFrom: "tomorrow" } },
+      { reviewSignal: { ...GROUP, backfillTo: "2026-13-01T00:00:00Z" } },
+      { reviewSignal: { ...GROUP, backfillFrom: null } },
+      { reviewSignal: { ...GROUP, backfillTo: null } },
+      {
+        reviewSignal: {
+          ...GROUP,
+          backfillFrom: "2026-12-09T00:00:00.000Z",
+          backfillTo: "2026-12-08T00:00:00.000Z",
+        },
+      },
+      { reviewSignal: { retryMs: 120_000, maxAttempts: 5, outboxCap: 25, backfillFrom: null } },
+    ]) {
+      const res = await patch(db, body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(storedKeys(db)).toEqual([]);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
+  });
+
+  test("the route refuses a body carrying a second setting beside the signal group", async () => {
+    const db = fixture();
+    const res = await patch(db, { reviewSignal: GROUP, commentClaim: { retryMs: 30_000, maxAttempts: 1, outboxCap: 1 } });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain("exactly one");
+  });
+});

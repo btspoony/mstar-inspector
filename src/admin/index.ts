@@ -36,6 +36,12 @@ import {
   SEATS_SMALL_DIFF_SEATS_MAX,
   SEATS_SMALL_DIFF_SEATS_MIN,
   REVIEW_ATTEMPT_CAP_MIN_MS,
+  REVIEW_SIGNAL_ATTEMPTS_MAX,
+  REVIEW_SIGNAL_ATTEMPTS_MIN,
+  REVIEW_SIGNAL_OUTBOX_MAX,
+  REVIEW_SIGNAL_OUTBOX_MIN,
+  REVIEW_SIGNAL_RETRY_MAX,
+  REVIEW_SIGNAL_RETRY_MIN,
   RuntimeConfigError,
   OfficialWorkspaceRefusalError,
   SWEEP_LIMITS,
@@ -55,6 +61,7 @@ import {
   parseReviewAttemptCapSetting,
   parseReviewRouteWorkflowGate,
   parseReviewSeatSettings,
+  parseReviewSignalSettings,
   parseRuntimeSettingsRows,
   parseSweepSettings,
   parseSystemConcurrency,
@@ -72,11 +79,13 @@ import {
   setReconcileSettings,
   setReviewAttemptCap,
   setReviewSeatSettings,
+  setReviewSignalSettings,
   setSweepSettings,
   setSystemConcurrency,
   type CheckBudgetValues,
   type CommentClaimValues,
   type ReviewPlatformRead,
+  type ReviewSignalValues,
   type RuntimeSettings,
 } from "../dashboard/runtime-config-store";
 import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
@@ -341,6 +350,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const billingGrace = parseBillingPastDueGrace(settings);
   const budgets = parseCheckBudgets(settings);
   const claim = parseCommentClaimSettings(settings);
+  const signal = parseReviewSignalSettings(settings);
   const sweep = parseSweepSettings(settings);
   const reconcile = parseReconcileSettings(settings);
   const level = parseDefaultReviewLevel(settings);
@@ -392,6 +402,20 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       outboxMin: COMMENT_CLAIM_OUTBOX_MIN,
       outboxMax: COMMENT_CLAIM_OUTBOX_MAX,
       degraded: claim.degraded,
+    },
+    reviewSignal: {
+      retryMs: signal.retryMs,
+      maxAttempts: signal.maxAttempts,
+      outboxCap: signal.outboxCap,
+      backfillFrom: signal.backfillFrom,
+      backfillTo: signal.backfillTo,
+      retryMin: REVIEW_SIGNAL_RETRY_MIN,
+      retryMax: REVIEW_SIGNAL_RETRY_MAX,
+      attemptsMin: REVIEW_SIGNAL_ATTEMPTS_MIN,
+      attemptsMax: REVIEW_SIGNAL_ATTEMPTS_MAX,
+      outboxMin: REVIEW_SIGNAL_OUTBOX_MIN,
+      outboxMax: REVIEW_SIGNAL_OUTBOX_MAX,
+      degraded: signal.degraded,
     },
     reconcile: { values: reconcile.values, limits: RECONCILE_LIMITS, degraded: reconcile.issue !== null },
     sweep: {
@@ -479,6 +503,29 @@ function commentClaimBody(value: unknown): CommentClaimValues | null {
     : null;
 }
 
+function reviewSignalBody(value: unknown): ReviewSignalValues | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { retryMs, maxAttempts, outboxCap, backfillFrom, backfillTo } = value as {
+    retryMs?: unknown;
+    maxAttempts?: unknown;
+    outboxCap?: unknown;
+    backfillFrom?: unknown;
+    backfillTo?: unknown;
+  };
+  if (typeof retryMs !== "number" || typeof maxAttempts !== "number" || typeof outboxCap !== "number") {
+    return null;
+  }
+  if (backfillFrom !== null && typeof backfillFrom !== "string") return null;
+  if (backfillTo !== null && typeof backfillTo !== "string") return null;
+  return {
+    retryMs,
+    maxAttempts,
+    outboxCap,
+    backfillFrom: backfillFrom ?? null,
+    backfillTo: backfillTo ?? null,
+  };
+}
+
 function reviewLevelValue(value: unknown): string | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const { value: level } = value as { value?: unknown };
@@ -508,6 +555,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let concurrency: unknown;
   let rawBudgets: unknown;
   let rawClaim: unknown;
+  let rawSignal: unknown;
   let rawSweep: unknown;
   let rawReconcile: unknown;
   let rawLevel: unknown;
@@ -524,6 +572,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       concurrency?: unknown;
       checkBudgets?: unknown;
       commentClaim?: unknown;
+      reviewSignal?: unknown;
       sweep?: unknown;
       reconcile?: unknown;
       reviewLevel?: unknown;
@@ -539,6 +588,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     concurrency = body.concurrency;
     rawBudgets = body.checkBudgets;
     rawClaim = body.commentClaim;
+    rawSignal = body.reviewSignal;
     rawSweep = body.sweep;
     rawReconcile = body.reconcile;
     rawLevel = body.reviewLevel;
@@ -566,6 +616,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       concurrency,
       rawBudgets,
       rawClaim,
+      rawSignal,
       rawSweep,
       rawReconcile,
       rawLevel,
@@ -581,7 +632,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | checkBudgets | commentClaim | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
+          "body must carry exactly one of concurrency | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
       },
       400,
     );
@@ -605,6 +656,24 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     }
     try {
       return c.json({ commentClaim: await setCommentClaimSettings(db, trio, login) });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawSignal !== undefined) {
+    const group = reviewSignalBody(rawSignal);
+    if (group === null) {
+      return c.json(
+        {
+          error:
+            "body must be { reviewSignal: { retryMs, maxAttempts, outboxCap, backfillFrom, backfillTo } }",
+        },
+        400,
+      );
+    }
+    try {
+      return c.json({ reviewSignal: await setReviewSignalSettings(db, group, login) });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
       throw error;

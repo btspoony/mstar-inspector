@@ -31,6 +31,7 @@ import {
   setMaintenance,
   setProAppLimit,
   setRecheckAssignmentMaxBytes,
+  setReviewSignalSettings,
   setSeatSettings,
   setSystemConcurrency,
   useLoaded,
@@ -49,6 +50,7 @@ import {
   type RecheckAssignmentConfig,
   type ReviewsRunningAnswer,
   type ReviewsRunningConfig,
+  type ReviewSignalConfig,
   type RouteWorkflowConfig,
   type SeatSettingsConfig,
 } from "./api";
@@ -394,6 +396,11 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [retryDraft, setRetryDraft] = useState<string | null>(null);
   const [attemptsDraft, setAttemptsDraft] = useState<string | null>(null);
   const [outboxDraft, setOutboxDraft] = useState<string | null>(null);
+  const [signalRetryDraft, setSignalRetryDraft] = useState<string | null>(null);
+  const [signalAttemptsDraft, setSignalAttemptsDraft] = useState<string | null>(null);
+  const [signalOutboxDraft, setSignalOutboxDraft] = useState<string | null>(null);
+  const [signalFromDraft, setSignalFromDraft] = useState<string | null>(null);
+  const [signalToDraft, setSignalToDraft] = useState<string | null>(null);
   const [reconcileDraft, setReconcileDraft] = useState<Partial<Record<ReconcileField, string>>>({});
   const [sweepDraft, setSweepDraft] = useState<Partial<Record<SweepField, string>>>({});
   const [recheckDraft, setRecheckDraft] = useState<string | null>(null);
@@ -413,6 +420,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const concurrencySignal = useSaveSignal();
   const checkBudgetsSignal = useSaveSignal();
   const commentClaimSignal = useSaveSignal();
+  const reviewSignalSignal = useSaveSignal();
   const reconcileSignal = useSaveSignal();
   const sweepSignal = useSaveSignal();
   const recheckAssignmentSignal = useSaveSignal();
@@ -429,6 +437,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "concurrency"
       | "checkBudgets"
       | "commentClaim"
+      | "reviewSignal"
       | "sweep"
       | "reconcile"
       | "recheckAssignment"
@@ -561,6 +570,62 @@ export function RuntimePage({ locale }: { locale: Locale }) {
         source: "commentClaim",
       });
       commentClaimSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onSaveSignal(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: ReviewSignalConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (
+      concurrencySubmitBlocked(stored.degraded, signalRetryDraft) ||
+      concurrencySubmitBlocked(stored.degraded, signalAttemptsDraft) ||
+      concurrencySubmitBlocked(stored.degraded, signalOutboxDraft)
+    ) {
+      return;
+    }
+    const retryMs = Number((signalRetryDraft ?? String(stored.retryMs)).trim());
+    const maxAttempts = Number((signalAttemptsDraft ?? String(stored.maxAttempts)).trim());
+    const outboxCap = Number((signalOutboxDraft ?? String(stored.outboxCap)).trim());
+    // An empty instant is the operator's "off" — never a partial window.
+    const fromRaw = (signalFromDraft ?? stored.backfillFrom ?? "").trim();
+    const toRaw = (signalToDraft ?? stored.backfillTo ?? "").trim();
+    const backfillFrom = fromRaw === "" ? null : fromRaw;
+    const backfillTo = toRaw === "" ? null : toRaw;
+    setBusy(true);
+    setNotice(null);
+    reviewSignalSignal.start();
+    try {
+      const saved = await setReviewSignalSettings(
+        { retryMs, maxAttempts, outboxCap, backfillFrom, backfillTo },
+        stored,
+      );
+      update((data) => ({ ...data, reviewSignal: saved }));
+      setSignalRetryDraft(null);
+      setSignalAttemptsDraft(null);
+      setSignalOutboxDraft(null);
+      setSignalFromDraft(null);
+      setSignalToDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.signalSaved"),
+        source: "reviewSignal",
+      });
+      reviewSignalSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.signalFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "reviewSignal",
+      });
+      reviewSignalSignal.fail();
     } finally {
       setBusy(false);
     }
@@ -934,6 +999,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
         {(data) => {
           const budgets = data.checkBudgets;
           const claim = data.commentClaim;
+          const signal = data.reviewSignal;
           const sweep = data.sweep;
           const reconcile = data.reconcile;
           const recheck = data.recheckAssignment;
@@ -1617,6 +1683,138 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                       attempts: claim.maxAttempts,
                       outbox: claim.outboxCap,
                     })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {signal === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.signalTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.signalDescription")}
+                </p>
+                {notice?.source === "reviewSignal" ? (
+                  <CardOutcome notice={notice} status={reviewSignalSignal.status} />
+                ) : null}
+                {signal.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice kind="warn" message={t(locale, "admin.runtime.signalUnreadable")} />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveSignal(event, signal)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="signal-retry-budget">
+                      {t(locale, "admin.runtime.signalRetryLabel")}
+                    </label>
+                    <Input
+                      id="signal-retry-budget"
+                      type="number"
+                      min={signal.retryMin}
+                      max={signal.retryMax}
+                      className="w-36"
+                      autoComplete="off"
+                      required
+                      value={signalRetryDraft ?? (signal.degraded ? "" : String(signal.retryMs))}
+                      onChange={(event) => setSignalRetryDraft(event.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="signal-attempts-budget">
+                      {t(locale, "admin.runtime.signalAttemptsLabel")}
+                    </label>
+                    <Input
+                      id="signal-attempts-budget"
+                      type="number"
+                      min={signal.attemptsMin}
+                      max={signal.attemptsMax}
+                      className="w-24"
+                      autoComplete="off"
+                      required
+                      value={signalAttemptsDraft ?? (signal.degraded ? "" : String(signal.maxAttempts))}
+                      onChange={(event) => setSignalAttemptsDraft(event.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="signal-outbox-budget">
+                      {t(locale, "admin.runtime.signalOutboxLabel")}
+                    </label>
+                    <Input
+                      id="signal-outbox-budget"
+                      type="number"
+                      min={signal.outboxMin}
+                      max={signal.outboxMax}
+                      className="w-24"
+                      autoComplete="off"
+                      required
+                      value={signalOutboxDraft ?? (signal.degraded ? "" : String(signal.outboxCap))}
+                      onChange={(event) => setSignalOutboxDraft(event.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="signal-backfill-from">
+                      {t(locale, "admin.runtime.signalBackfillFromLabel")}
+                    </label>
+                    <Input
+                      id="signal-backfill-from"
+                      type="text"
+                      className="w-56"
+                      autoComplete="off"
+                      placeholder="2026-12-01T00:00:00Z"
+                      value={signalFromDraft ?? (signal.backfillFrom ?? "")}
+                      onChange={(event) => setSignalFromDraft(event.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="signal-backfill-to">
+                      {t(locale, "admin.runtime.signalBackfillToLabel")}
+                    </label>
+                    <Input
+                      id="signal-backfill-to"
+                      type="text"
+                      className="w-56"
+                      autoComplete="off"
+                      placeholder="2026-12-08T00:00:00Z"
+                      value={signalToDraft ?? (signal.backfillTo ?? "")}
+                      onChange={(event) => setSignalToDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={reviewSignalSignal.status === "idle" ? undefined : reviewSignalSignal.status}
+                  >
+                    {t(locale, "admin.runtime.signalSave")}
+                  </Button>
+                  <SaveInFlight show={reviewSignalSignal.status === "loading"} locale={locale} />
+                  {signal.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  {t(locale, "admin.runtime.signalBackfillHint")}
+                </p>
+                {signal.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    {t(locale, "admin.runtime.signalCurrent", {
+                      retry: signal.retryMs,
+                      attempts: signal.maxAttempts,
+                      outbox: signal.outboxCap,
+                    })}{" "}
+                    {signal.backfillFrom === null
+                      ? t(locale, "admin.runtime.signalBackfillOff")
+                      : t(locale, "admin.runtime.signalBackfillWindow", {
+                          from: signal.backfillFrom,
+                          to: signal.backfillTo ?? "",
+                        })}
                   </p>
                 )}
               </CardContent>

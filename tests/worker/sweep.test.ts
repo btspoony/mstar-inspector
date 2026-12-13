@@ -2092,4 +2092,71 @@ describe("runSweep — review signal outbox lane", () => {
 
     expect(signalRow(db, "attempt-sweep-3")).toMatchObject({ state: "pending", attempts: 0, sent_ms: null });
   });
+
+  function recordingAccepted(count: { value: number }): typeof fetch {
+    return (async () => {
+      count.value += 1;
+      return new Response(JSON.stringify({ accepted: true, event_id: "uuid" }), { status: 202 });
+    }) as unknown as typeof fetch;
+  }
+
+  function storeSignal(db: TestD1, key: string, value: string): void {
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      )
+      .run(key, value, new Date().toISOString());
+  }
+
+  test("the operator's stored outbox cap is what the lane applies", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-4", 1);
+    seedSignals(db, "attempt-sweep-5", 2);
+    storeSignal(db, "review.signal.outbox_cap", "1");
+    const calls = { value: 0 };
+    const { log } = captureLog();
+
+    await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
+    });
+
+    expect(calls.value).toBe(1);
+    expect(signalRow(db, "attempt-sweep-4").state).toBe("sent");
+    expect(signalRow(db, "attempt-sweep-5")).toMatchObject({ state: "pending", attempts: 0 });
+  });
+
+  test("a stored retry base is the backoff the lane applies", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-6", 1);
+    storeSignal(db, "review.signal.retry_ms", "30000");
+    const down = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
+    const before = Date.now();
+    const { log } = captureLog();
+
+    await runSweep(db, { log, signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: down } });
+    const after = Date.now();
+
+    const row = db.raw
+      .prepare("SELECT next_attempt_ms FROM review_signal_outbox WHERE event_id = ?")
+      .get("attempt-sweep-6") as { next_attempt_ms: number };
+    expect(row.next_attempt_ms).toBeGreaterThanOrEqual(before + 30_000);
+    expect(row.next_attempt_ms).toBeLessThanOrEqual(after + 30_000);
+  });
+
+  test("a degraded settings read falls back to the defaults and still sends", async () => {
+    const db = failureDb();
+    seedSignals(db, "attempt-sweep-7", 1);
+    storeSignal(db, "review.signal.max_attempts", "never");
+    const calls = { value: 0 };
+    const { log } = captureLog();
+
+    await runSweep(db, {
+      log,
+      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
+    });
+
+    expect(calls.value).toBe(1);
+    expect(signalRow(db, "attempt-sweep-7").state).toBe("sent");
+  });
 });

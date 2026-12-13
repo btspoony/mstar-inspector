@@ -120,6 +120,22 @@ export type CommentClaimConfig = {
   outboxMax: number;
   degraded: boolean;
 };
+/** The review-result signal sender settings as the operator API reports them. */
+export type ReviewSignalConfig = {
+  retryMs: number;
+  maxAttempts: number;
+  outboxCap: number;
+  /** Normalized RFC 3339 UTC instant, or `null` while the backfill is off. */
+  backfillFrom: string | null;
+  backfillTo: string | null;
+  retryMin: number;
+  retryMax: number;
+  attemptsMin: number;
+  attemptsMax: number;
+  outboxMin: number;
+  outboxMax: number;
+  degraded: boolean;
+};
 /** The recheck seat's ask budget as the operator API reports it. */
 export type RecheckAssignmentConfig = {
   maxBytes: number;
@@ -248,6 +264,7 @@ export type RuntimeConfig = {
   billingPastDueGraceHours: BillingPastDueGraceConfig | null;
   checkBudgets: CheckBudgetConfig | null;
   commentClaim: CommentClaimConfig | null;
+  reviewSignal: ReviewSignalConfig | null;
   sweep: SweepConfig | null;
   reconcile: ReconcileConfig | null;
   recheckAssignment: RecheckAssignmentConfig | null;
@@ -335,6 +352,25 @@ function parseCommentClaim(row: Json): CommentClaimConfig | null {
     outboxMin: num(claim, "outboxMin"),
     outboxMax: num(claim, "outboxMax"),
     degraded: bool(claim, "degraded"),
+  };
+}
+function parseReviewSignal(row: Json): ReviewSignalConfig | null {
+  const raw = row.reviewSignal;
+  if (raw === undefined) return null;
+  const signal = map(raw, "runtime reviewSignal");
+  return {
+    retryMs: num(signal, "retryMs"),
+    maxAttempts: num(signal, "maxAttempts"),
+    outboxCap: num(signal, "outboxCap"),
+    backfillFrom: maybeText(signal, "backfillFrom"),
+    backfillTo: maybeText(signal, "backfillTo"),
+    retryMin: num(signal, "retryMin"),
+    retryMax: num(signal, "retryMax"),
+    attemptsMin: num(signal, "attemptsMin"),
+    attemptsMax: num(signal, "attemptsMax"),
+    outboxMin: num(signal, "outboxMin"),
+    outboxMax: num(signal, "outboxMax"),
+    degraded: bool(signal, "degraded"),
   };
 }
 function parseRecheckAssignment(row: Json): RecheckAssignmentConfig | null {
@@ -501,6 +537,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     proAppLimit: parseProAppLimit(body),
     checkBudgets: parseCheckBudgets(body),
     commentClaim: parseCommentClaim(body),
+    reviewSignal: parseReviewSignal(body),
     sweep: parseSweep(body),
     reconcile: parseReconcile(body),
     recheckAssignment: parseRecheckAssignment(body),
@@ -697,6 +734,49 @@ export async function setCommentClaimSettings(
         typeof outboxCap === "number"
       ) {
         return { ...stored, retryMs, maxAttempts, outboxCap, degraded: false };
+      }
+    }
+  }
+  return { ...stored, ...value, degraded: false };
+}
+/**
+ * Save the five review-result signal settings, answering the group the server
+ * stored. A `null` backfill bound is the operator's "off": the server deletes
+ * that row. A 2xx whose body is unreadable still landed, so the request value
+ * stands in — the same rule as `setSystemConcurrency`.
+ */
+export async function setReviewSignalSettings(
+  value: {
+    retryMs: number;
+    maxAttempts: number;
+    outboxCap: number;
+    backfillFrom: string | null;
+    backfillTo: string | null;
+  },
+  stored: ReviewSignalConfig,
+): Promise<ReviewSignalConfig> {
+  const answer = await write("PATCH", "/runtime", { reviewSignal: value });
+  if (typeof answer === "object" && answer !== null && "reviewSignal" in answer) {
+    const saved = answer.reviewSignal;
+    if (
+      typeof saved === "object" &&
+      saved !== null &&
+      "retryMs" in saved &&
+      "maxAttempts" in saved &&
+      "outboxCap" in saved
+    ) {
+      const { retryMs, maxAttempts, outboxCap } = saved;
+      if (typeof retryMs === "number" && typeof maxAttempts === "number" && typeof outboxCap === "number") {
+        return {
+          ...stored,
+          retryMs,
+          maxAttempts,
+          outboxCap,
+          backfillFrom:
+            "backfillFrom" in saved && typeof saved.backfillFrom === "string" ? saved.backfillFrom : null,
+          backfillTo: "backfillTo" in saved && typeof saved.backfillTo === "string" ? saved.backfillTo : null,
+          degraded: false,
+        };
       }
     }
   }
