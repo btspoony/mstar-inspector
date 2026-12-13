@@ -8,6 +8,16 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-13
+
+### Removed
+
+- Removed unused imports, a dead type alias and a dead fixture constant from the non-worker test suites.
+- Removed unused locals from the pipeline test suites: dead destructured bindings, an unused stage helper, a stale store constructor, and two tuple elements that were never read.
+- Removed dead bindings from the pipeline test suites: a write-only fake-container flag, unused store/path locals and two unused helper parameters.
+- Removed sixteen unused imports across seven worker test files, found with `tsc --noEmit -p tsconfig.json --noUnusedLocals --noUnusedParameters`: `syncReviewBotColumn` and `DashboardD1` in `tests/worker/app-config.test.ts`, `execMigrationScript` in `apps-store.test.ts`, `syncReviewBotColumn` in `dashboard.test.ts`, `applyPublishedLifecycle` in `lifecycle-reconcile.test.ts`, `readFileSync`/`join` in `operator-access.test.ts`, `readFileSync`/`DashboardD1` in `post-mutation-accept.test.ts`, and `ChecksAdapter`, `createMigratedTestD1`, `reviewEnvelope` plus the `AdoptOutcome`/`BeginOutcome`/`CompleteOutcome`/`FetchOutcome` types in `check-reconcile.test.ts`. Pure test-side import deletion: no behaviour, expectation or fixture change.
+- Removed unused bindings from the worker test suites: dead destructured locals, unused constants and imports, an unused query helper and env factory, and trailing callback parameters nothing read. Side-effecting setup calls (claims, seeds) are kept as bare awaits.
+
 ## [1.5.1] - 2026-12-13
 
 ### Removed
