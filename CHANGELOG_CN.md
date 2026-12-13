@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-13
+
+### Removed
+
+- 移除非 worker 测试套件中未使用的导入、一个无用的类型别名和一个无用的 fixture 常量。
+- 移除 pipeline 测试套件中未使用的局部变量：无用的解构绑定、一个未被调用的 stage helper、过期的 store 构造，以及两个从未读取的元组元素。
+- 移除 pipeline 测试套件中的无用绑定：一个只写不读的 fake 容器标志、未使用的 store/路径局部变量，以及两个未使用的 helper 参数。
+- 删除七个 worker 测试文件中十六处未使用导入（由 `tsc --noEmit -p tsconfig.json --noUnusedLocals --noUnusedParameters` 发现）：`tests/worker/app-config.test.ts` 的 `syncReviewBotColumn` 与 `DashboardD1`、`apps-store.test.ts` 的 `execMigrationScript`、`dashboard.test.ts` 的 `syncReviewBotColumn`、`lifecycle-reconcile.test.ts` 的 `applyPublishedLifecycle`、`operator-access.test.ts` 的 `readFileSync`/`join`、`post-mutation-accept.test.ts` 的 `readFileSync`/`DashboardD1`，以及 `check-reconcile.test.ts` 的 `ChecksAdapter`、`createMigratedTestD1`、`reviewEnvelope` 和 `AdoptOutcome`/`BeginOutcome`/`CompleteOutcome`/`FetchOutcome` 类型。纯测试侧导入删除，行为、期望与 fixture 均不变。
+- 移除 worker 测试套件中未使用的绑定：无用的解构局部变量、未使用的常量与导入、一个未被调用的查询 helper 与 env 工厂，以及无人读取的尾部回调形参。有副作用的初始化调用（claim、seed）保留为不带绑定的 await。
+
 ## [1.5.1] - 2026-12-13
 
 ### Removed
