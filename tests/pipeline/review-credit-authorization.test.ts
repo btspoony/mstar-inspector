@@ -671,7 +671,7 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
   }
 
   /** Apply a competing durable write immediately before a usage INSERT runs. */
-  function beforeUsageInsert(db: TestD1, apply: () => void) {
+  function beforeUsageInsert(apply: () => void) {
     return (deps: ProcessDeps): void => {
       let fired = false;
       const real = deps.env.DB as unknown as {
@@ -1020,7 +1020,7 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
       enqueuedMs: 0,
       deadlineMs: ref.deadlineMs,
     });
-    beforeUsageInsert(db, () => {
+    beforeUsageInsert(() => {
       db.raw
         .prepare(
           `UPDATE review_attempt_handoffs

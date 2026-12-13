@@ -300,7 +300,7 @@ function makeDeps(db: TestD1, octokit: unknown, overrides: Partial<Deps> = {}): 
   };
 }
 
-function makeVerified(intent: LineIntent, comments: ThreadCommentSpec[], issue: ThreadCommentSpec[], headSha = SHA): Promise<VerifiedResolution> {
+function makeVerified(comments: ThreadCommentSpec[], issue: ThreadCommentSpec[], headSha = SHA): Promise<VerifiedResolution> {
   return (async () => {
     const entries = (specs: ThreadCommentSpec[], authorType: string, authorLogin: string) =>
       specs.map((c) => ({
@@ -770,7 +770,7 @@ const ISSUE_A: ThreadCommentSpec = {
 
 async function resolvedFixture(db: TestD1, intent: LineIntent): Promise<VerifiedResolution> {
   const root = { ...ROOT, body: buildLineCommentBody(intent) };
-  return makeVerified(intent, [root, REPLY], [ISSUE_A]);
+  return makeVerified([root, REPLY], [ISSUE_A]);
 }
 
 describe("resolveFindingThread — fences, adoption, mutation confirmation", () => {
