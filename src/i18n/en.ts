@@ -382,11 +382,11 @@ export const en = {
       boundApp: "Bound app",
       dangerTitle: "Danger zone",
       dangerBody:
-        "Detaching stops new reviews, releases this repository's claim, and lets any workspace add it again. The bound App, its installation and the complete review history are kept.",
+        "Detaching stops new reviews, removes this repository from the workspace, and lets any workspace add it again. The bound App, its installation and the complete review history are kept.",
       removeAction: "Remove repository",
       removeTitle: "Remove {repo}?",
       removeBody:
-        "New reviews stop immediately and the repository's claim is released. The App binding, the installation, and every past review, finding and failure stay — re-adding the repository later resumes with this history.",
+        "New reviews stop immediately and the repository is removed from the workspace. The App binding, the installation, and every past review, finding and failure stay — adding the repository again later resumes with this history.",
       removeConfirm: "Remove",
       removeFailed: "The repository could not be removed. Please try again.",
       memberReadOnly: "Only workspace owners and admins can detach a repository.",
@@ -454,7 +454,7 @@ export const en = {
       degraded: "Some installations could not be read — this list may be incomplete.",
       duplicates: "Already added: {names}",
       unclaimed:
-        "These repositories are not granted to this workspace yet: {names}. Submit again to start the GitHub authorization.",
+        "These repositories are not added to this workspace yet: {names}. Submit again to start the GitHub authorization.",
       notInstalled:
         "These repositories are not granted by any installation of this App yet: {names}. Re-check after GitHub grants them.",
       platformFixed: "Repositories in this workspace are reviewed through the platform App.",
