@@ -444,6 +444,59 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
   });
 });
 
+describe("a platform step failure never reclassifies a persisted result (I-000821)", () => {
+  /**
+   * The 2026-12-02 and 2026-12-09 production shape: the paid runner completed and
+   * persisted, then the platform rejected the completed `review` step with
+   * `WorkflowInternalError`. A persisted launch means the result is durable, so
+   * settlement must COLLECT it — never record a failure row and never conclude an
+   * `unknown-failure` check from the platform's own sentence.
+   */
+  test("a rejected completed review step adopts the persisted result instead of failing", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const platformError = Object.assign(new Error("Attempt failed due to internal workflows error"), {
+      name: "WorkflowInternalError",
+    });
+
+    await runReviewAttemptWorkflow(
+      deps,
+      makeAttemptRef(payload, ATTEMPT_ID),
+      rejectAfterCallback([], platformError, "review"),
+      async () => {},
+    );
+    await Promise.allSettled(pending);
+
+    const launch = db.raw
+      .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID);
+    expect(launch).toEqual({ state: "persisted", result_outcome: "persisted" });
+    // The durable result is adopted, so no failure row names this attempt.
+    expect(db.raw.prepare("SELECT id FROM review_failures WHERE track_id = ?").all(ATTEMPT_ID)).toEqual([]);
+    // The settlement concluded from the publication the adoption produced.
+    const handoff = db.raw
+      .prepare("SELECT settled_effects, settlement_dead_letter FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { settled_effects: string; settlement_dead_letter: string | null };
+    expect(JSON.parse(handoff.settled_effects)).toEqual(["publication"]);
+    expect(handoff.settlement_dead_letter).toBeNull();
+    // The boundary diagnostic still names the platform fault and the durable side.
+    const boundary = db.raw
+      .prepare("SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_platform_boundary_failed'")
+      .get(ATTEMPT_ID) as { data_json: string } | null;
+    expect(JSON.parse(boundary!.data_json)).toMatchObject({
+      last_operation: "review.persisted",
+      persisted: "persisted",
+      platform_error_class: "WorkflowInternalError",
+    });
+  });
+});
+
 describe("the adoption input is bounded by the platform ceiling", () => {
   test("an oversized input refuses the prepare ONCE: no review step, no paid command, one classified fact", async () => {
     const h = createConsumerHarness();

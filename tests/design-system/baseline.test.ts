@@ -31,3 +31,38 @@ describe("baseline reference", () => {
     expect(proc.exitCode, `git ls-files failed: ${proc.stderr.toString()}`).toBe(0);
   });
 });
+
+/**
+ * The design assets are PUBLIC (tracked, served as a static baseline and read as
+ * an acceptance fixture). They must therefore carry synthetic operators only:
+ * a real account login, installation id or App id here is reconnaissance value,
+ * not design content (I-000921).
+ */
+describe("design assets name synthetic operators only", () => {
+  const ASSETS = [
+    "src/design-system/baseline/reference.html",
+    "src/design-system/prototypes/add-repository.fixture.json",
+  ];
+  // The operator identities and the production App ids this repo actually uses;
+  // the assertion fails if any of them is reintroduced into a design asset.
+  const FORBIDDEN = [
+    "btspoony",
+    "btang-lab",
+    "42ch-dev",
+    "4482910",
+    "4482918",
+    "4482925",
+    "81504921",
+    "81504933",
+    "170871484",
+  ];
+
+  test("no tracked design asset names a real operator identity or App id", () => {
+    for (const rel of ASSETS) {
+      const text = readFileSync(join(REPO, rel), "utf8");
+      for (const token of FORBIDDEN) {
+        expect(text.includes(token), `${rel} names ${token}`).toBe(false);
+      }
+    }
+  });
+});

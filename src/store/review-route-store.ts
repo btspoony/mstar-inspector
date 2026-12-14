@@ -12,6 +12,7 @@ import { FAILURE_SUMMARIES, isFailureCode, type FailureCode } from "../contracts
 import { ATTRIBUTION_EXCLUDED_STAGES, sqlStageList } from "../contracts/failure-stages";
 import { APP_VERSION } from "../version";
 import { assertFailureStage, settlementFailureRowStatement, type ReviewFailureInput } from "./failure-store";
+import { REMOTE_OBSERVED_STATES_SQL, remoteObservedCheckPairSql } from "./check-pair-sql";
 import type { BudgetExhaustedOutcome, LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { D1Like, D1StatementLike } from "./types";
 
@@ -1137,15 +1138,12 @@ export type CheckProof = "remote-observed" | "local-abandoned" | "absent";
  * observation recorded it. Unioned into BOTH halves of `settlementStatement`,
  * so the proof is evaluated at write time against the row's own `attempt_id`
  * and no read-then-write window remains.
+ *
+ * The fragment itself is shared with the post-deadline succession proof
+ * (`priorHardStopSql`), so a proof-policy change cannot leave one reader on a
+ * stale rule (I-000888).
  */
-const CHECK_REMOTE_OBSERVED_SQL = `EXISTS (
-  SELECT 1 FROM review_launches l
-    JOIN review_checks c
-      ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
-   WHERE l.attempt_id = review_attempt_handoffs.attempt_id
-     AND c.terminal_ms IS NOT NULL
-     AND c.recovery_state IN ('done','remote-unconfirmed')
-)`;
+const CHECK_REMOTE_OBSERVED_SQL = remoteObservedCheckPairSql("review_attempt_handoffs");
 
 /**
  * Classify the attempt's Check from its frozen pair. A conclusion this process
@@ -1157,7 +1155,7 @@ export async function readAttemptCheckProof(db: D1Like, attemptId: string): Prom
     .prepare(
       `SELECT CASE
                 WHEN c.terminal_ms IS NULL THEN 'absent'
-                WHEN c.recovery_state IN ('done','remote-unconfirmed') THEN 'remote-observed'
+                WHEN c.recovery_state IN (${REMOTE_OBSERVED_STATES_SQL}) THEN 'remote-observed'
                 WHEN c.recovery_state = 'local-error' THEN 'local-abandoned'
                 ELSE 'absent'
               END AS proof

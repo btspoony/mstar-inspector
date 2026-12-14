@@ -98,9 +98,9 @@ function fixture(): TestD1 {
   const db = createMigratedTestD1();
   seedBot(db, BOT, 7001);
   seedBotWorkspace(db, BOT);
-  seedInstallation(db, BOT, 170871484, "btspoony");
-  seedTarget(db, BOT, { id: "target-harness", repoOwner: "btspoony", repoName: "mstar-harness" });
-  seedTarget(db, BOT, { id: "target-inspector", repoOwner: "btspoony", repoName: "mstar-inspector" });
+  seedInstallation(db, BOT, 170871484, "octo-owner");
+  seedTarget(db, BOT, { id: "target-harness", repoOwner: "octo-owner", repoName: "mstar-harness" });
+  seedTarget(db, BOT, { id: "target-inspector", repoOwner: "octo-owner", repoName: "mstar-inspector" });
   return db;
 }
 
@@ -116,8 +116,8 @@ describe("ledger-target-alignment item", () => {
 
   test("a mismatched row moves onto its own repository's target", async () => {
     const db = fixture();
-    seedPr(db, "pr-inspector", "btspoony", "mstar-inspector", "target-harness");
-    seedReview(db, "rv-inspector", "btspoony", "mstar-inspector", "target-harness");
+    seedPr(db, "pr-inspector", "octo-owner", "mstar-inspector", "target-harness");
+    seedReview(db, "rv-inspector", "octo-owner", "mstar-inspector", "target-harness");
 
     expect(await ledgerTargetAlignment.preflight(db)).toMatchObject({
       misaligned_rows: 2,
@@ -136,8 +136,8 @@ describe("ledger-target-alignment item", () => {
 
   test("a row already on its own target is not written", async () => {
     const db = fixture();
-    seedPr(db, "pr-own", "btspoony", "mstar-inspector", "target-inspector");
-    seedPr(db, "pr-other", "btspoony", "mstar-harness", "target-harness");
+    seedPr(db, "pr-own", "octo-owner", "mstar-inspector", "target-inspector");
+    seedPr(db, "pr-other", "octo-owner", "mstar-harness", "target-harness");
 
     expect(await ledgerTargetAlignment.preflight(db)).toMatchObject({ misaligned_rows: 0, groups: 0 });
     const batch = await ledgerTargetAlignment.runBatch(db, null, OPERATOR);
@@ -198,7 +198,7 @@ describe("ledger-target-alignment item", () => {
 
   test("running twice changes nothing the second time", async () => {
     const db = fixture();
-    seedPr(db, "pr-inspector", "btspoony", "mstar-inspector", "target-harness");
+    seedPr(db, "pr-inspector", "octo-owner", "mstar-inspector", "target-harness");
     seedPr(db, "pr-nexus", "42ch-dev", "nexus", "target-harness", 2);
 
     const first = await drain(db);
@@ -223,12 +223,12 @@ describe("ledger-target-alignment item", () => {
         `INSERT INTO review_targets
            (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
             check_min_score, created_by, created_at, updated_at)
-         VALUES ('target-inspector-2', 'default', ?, 'btspoony/mstar-inspector', NULL,
-                 'btspoony', 'mstar-inspector', 80, 'fixture',
+         VALUES ('target-inspector-2', 'default', ?, 'octo-owner/mstar-inspector', NULL,
+                 'octo-owner', 'mstar-inspector', 80, 'fixture',
                  '2030-01-01T00:00:00.000Z', '2030-01-01T00:00:00.000Z')`,
       )
       .run(BOT);
-    seedPr(db, "pr-inspector", "btspoony", "mstar-inspector", "target-harness");
+    seedPr(db, "pr-inspector", "octo-owner", "mstar-inspector", "target-harness");
 
     expect(await ledgerTargetAlignment.preflight(db)).toMatchObject({
       groups: 1,
@@ -247,14 +247,14 @@ describe("ledger-target-alignment item", () => {
   test("a live installation binds repo_id; a removed one leaves the group unbound", async () => {
     const db = fixture();
     seedInstallation(db, BOT, 177552922, "42ch-dev", "2026-09-01T00:00:00.000Z");
-    seedPr(db, "pr-todo", "btspoony", "todo-bots", "target-harness", 3);
+    seedPr(db, "pr-todo", "octo-owner", "todo-bots", "target-harness", 3);
     seedPr(db, "pr-nexus", "42ch-dev", "nexus", "target-harness", 4);
 
     const calls: number[] = [];
     const lookup: RepoLookup = async (_bot, installationId, owner, repo) => {
       calls.push(installationId);
       if (installationId !== 170871484) return { kind: "failed" };
-      return owner === "btspoony" && repo === "todo-bots"
+      return owner === "octo-owner" && repo === "todo-bots"
         ? { kind: "found", repoId: 901 }
         : { kind: "absent" };
     };
@@ -264,11 +264,11 @@ describe("ledger-target-alignment item", () => {
     expect(calls).toEqual([170871484]);
 
     const todo = targetRow(db, targetOf(db, "pull_requests", "pr-todo")!);
-    expect(todo).toMatchObject({ repo_owner: "btspoony", repo_name: "todo-bots", repo_id: 901 });
+    expect(todo).toMatchObject({ repo_owner: "octo-owner", repo_name: "todo-bots", repo_id: 901 });
     const nexus = targetRow(db, targetOf(db, "pull_requests", "pr-nexus")!);
     expect(nexus).toMatchObject({ repo_owner: "42ch-dev", repo_name: "nexus", repo_id: null });
 
-    seedPr(db, "pr-todo-2", "btspoony", "todo-bots", "target-harness", 8);
+    seedPr(db, "pr-todo-2", "octo-owner", "todo-bots", "target-harness", 8);
     const again: number[] = [];
     const second = await ledgerTargetAlignment.runBatch(db, null, OPERATOR, {
       repoLookup: async (...args) => {
@@ -284,7 +284,7 @@ describe("ledger-target-alignment item", () => {
 
   test("a GitHub failure leaves the target unbound without failing the batch", async () => {
     const db = fixture();
-    seedPr(db, "pr-todo", "btspoony", "todo-bots", "target-harness", 5);
+    seedPr(db, "pr-todo", "octo-owner", "todo-bots", "target-harness", 5);
 
     const batch = await ledgerTargetAlignment.runBatch(db, null, OPERATOR, {
       repoLookup: async () => ({ kind: "failed" }),
@@ -300,12 +300,12 @@ describe("ledger-target-alignment item", () => {
 
   test("a PR the destination already holds is left alone and reported, never a failed batch", async () => {
     const db = fixture();
-    seedPr(db, "pr-dupe", "btspoony", "mstar-inspector", "target-harness", 42);
+    seedPr(db, "pr-dupe", "octo-owner", "mstar-inspector", "target-harness", 42);
     db.raw
       .prepare(
         `INSERT INTO pull_requests
            (id, app_id, owner, repo, pr_number, state, last_seen_at, target_id)
-         VALUES ('pr-held', ?, 'btspoony', 'mstar-inspector', 42, 'open',
+         VALUES ('pr-held', ?, 'octo-owner', 'mstar-inspector', 42, 'open',
                  '2026-08-27T00:00:00.000Z', 'target-inspector')`,
       )
       .run(BOT);
@@ -322,7 +322,7 @@ describe("ledger-target-alignment item", () => {
 
   test("the runner completes the item and verify reads zero mismatches", async () => {
     const db = fixture();
-    seedPr(db, "pr-inspector", "btspoony", "mstar-inspector", "target-harness");
+    seedPr(db, "pr-inspector", "octo-owner", "mstar-inspector", "target-harness");
     seedPr(db, "pr-nexus", "42ch-dev", "nexus", "target-harness", 2);
     seedReview(db, "rv-nexus", "42ch-dev", "nexus", "target-harness");
 
@@ -355,7 +355,7 @@ describe("ledger-target-alignment item", () => {
     const db = createMigratedTestD1();
     seedBot(db, BOT, 7001);
     seedBotWorkspace(db, BOT);
-    seedTarget(db, BOT, { id: "target-harness", repoOwner: "btspoony", repoName: "mstar-harness" });
+    seedTarget(db, BOT, { id: "target-harness", repoOwner: "octo-owner", repoName: "mstar-harness" });
     for (let index = 0; index < 21; index += 1) {
       seedPr(db, `pr-${index}`, "acme", `repo-${String(index).padStart(2, "0")}`, "target-harness", index);
     }
@@ -393,7 +393,7 @@ describe("ledger-target-alignment item", () => {
 
   test("a completed item refuses a step and a reset re-walks the worklist", async () => {
     const db = fixture();
-    seedPr(db, "pr-inspector", "btspoony", "mstar-inspector", "target-harness");
+    seedPr(db, "pr-inspector", "octo-owner", "mstar-inspector", "target-harness");
     expect((await stepDataUpgrade(db, ledgerTargetAlignment, OPERATOR, RUN_START)).kind).toBe("ok");
     const done = await verifyDataUpgrade(db, ledgerTargetAlignment, OPERATOR, RUN_START);
     expect(done.kind === "ok" && done.state.status).toBe("completed");
@@ -403,7 +403,7 @@ describe("ledger-target-alignment item", () => {
     );
     expect((await resetDataUpgrade(db, ledgerTargetAlignment, OPERATOR, RUN_START)).kind).toBe("ok");
 
-    seedPr(db, "pr-late", "btspoony", "mstar-inspector", "target-harness", 9);
+    seedPr(db, "pr-late", "octo-owner", "mstar-inspector", "target-harness", 9);
     expect((await stepDataUpgrade(db, ledgerTargetAlignment, OPERATOR, RUN_START)).kind).toBe("ok");
     expect(targetOf(db, "pull_requests", "pr-late")).toBe("target-inspector");
   });
