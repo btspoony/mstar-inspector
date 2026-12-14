@@ -142,8 +142,24 @@ async function world(): Promise<TestD1> {
   db.raw
     .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = ? AND installation_id = ?")
     .run(OTHER_WS, APP, BOUND_ELSEWHERE);
+  // A pre-existing legacy claim row: retained for rollback only, preserved by
+  // every flow, and it grants no admission.
+  const alice = db.raw.query("SELECT id FROM users WHERE github_login = ?").get(LOGIN) as { id: string };
+  db.raw
+    .prepare(
+      `INSERT INTO installation_repo_claims
+         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+       VALUES (?, ?, 9010, 'default', 'acme', 'repo-9010', ?, datetime('now'))`,
+    )
+    .run(APP, INSTALLATION, alice.id);
   return db;
 }
+
+/** The legacy claim table: no flow may add to or delete from it. */
+const legacyClaimRows = (db: TestD1): Array<{ repo_id: number; workspace_id: string; installation_id: number }> =>
+  db.raw
+    .query("SELECT repo_id, workspace_id, installation_id FROM installation_repo_claims WHERE app_id = ? ORDER BY repo_id")
+    .all(APP) as Array<{ repo_id: number; workspace_id: string; installation_id: number }>;
 
 /** The live legacy installation-wide binding: admission without an App-user round trip. */
 const legacyBind = (db: TestD1, workspaceId: string, installationId = INSTALLATION): void => {
@@ -463,6 +479,29 @@ describe("the add-repository listing and handoff", () => {
     expect(targetRows(db)).toHaveLength(1);
   });
 
+  test("a pre-existing legacy claim is preserved and grants no admission", async () => {
+    const db = await world();
+    stubGithub({ walk: { [INSTALLATION]: [repo(9010)] } });
+
+    const listing = await get(db, listingPath());
+    expect(listing.status).toBe(200);
+    expect(await listing.json()).toEqual({
+      repositories: [{ repo_id: 9010, owner: ACCOUNT, name: "repo-9010", claimed: false, claim_state: "unclaimed" }],
+      degraded: false,
+    });
+
+    const res = await post(db, targetsPath(), {
+      bot_id: APP,
+      repositories: [{ repo_id: 9010, owner: ACCOUNT, name: "repo-9010" }],
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { authorization_required: boolean; repo_ids: number[] };
+    expect(body.authorization_required).toBe(true);
+    expect(body.repo_ids).toEqual([9010]);
+    expect(targetRows(db)).toEqual([]);
+    expect(legacyClaimRows(db)).toEqual([{ repo_id: 9010, workspace_id: "default", installation_id: INSTALLATION }]);
+  });
+
   test("more than the state's repository cap is refused before any GitHub call", async () => {
     const db = await world();
     const calls = stubGithub({ walk: { [INSTALLATION]: [] } });
@@ -669,7 +708,10 @@ describe("the add-repository callback", () => {
 describe("attach and connect", () => {
   test("attach only attaches: no target", async () => {
     const db = await world();
-    stubGithub({ userRepos: { [FRESH_INSTALLATION]: [repo(9101)] } });
+    stubGithub({
+      userInstallations: [{ id: FRESH_INSTALLATION, app_id: GITHUB_APP_ID }],
+      userRepos: { [FRESH_INSTALLATION]: [repo(9101)] },
+    });
     const minted = await mint({ intent: "attach", installationId: FRESH_INSTALLATION });
 
     const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-attach");
@@ -678,6 +720,7 @@ describe("attach and connect", () => {
     expect(res.headers.get("Location")).toBe(`/dashboard/default/apps?install=${GITHUB_APP_ID}`);
     expect(attached(db, "default")).toEqual([INSTALLATION, OTHER_INSTALLATION, FRESH_INSTALLATION]);
     expect(targetRows(db)).toEqual([]);
+    expect(legacyClaimRows(db)).toEqual([{ repo_id: 9010, workspace_id: "default", installation_id: INSTALLATION }]);
   });
 
   test("connect attaches every accessible installation of this App and skips another workspace's legacy binding", async () => {
@@ -949,39 +992,51 @@ describe("legacy name-only identity", () => {
   });
 });
 
-describe("the account-admin proof gates installation writes", () => {
-  test("a proven org member cannot attach, and writes nothing", async () => {
+describe("user visibility gates credentialed installation writes", () => {
+  test("a user who can see a live installation attaches it without an organization-admin role", async () => {
     const db = await world();
-    stubGithub({ userRepos: { [FRESH_INSTALLATION]: [repo(9101)] }, membership: "member" });
+    stubGithub({
+      userInstallations: [{ id: FRESH_INSTALLATION, app_id: GITHUB_APP_ID }],
+      userRepos: { [FRESH_INSTALLATION]: [repo(9101)] },
+      membership: "member",
+    });
     const minted = await mint({ intent: "attach", installationId: FRESH_INSTALLATION });
 
-    const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-member");
+    const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-visible");
 
-    expect(res.status).toBe(403);
-    expect(await res.text()).toContain("Sign in with an account that can manage");
-    expect(attached(db, "default")).not.toContain(FRESH_INSTALLATION);
+    expect(res.status).toBe(302);
+    expect(attached(db, "default")).toContain(FRESH_INSTALLATION);
+    expect(targetRows(db)).toEqual([]);
   });
 
-  test("connect attaches only the installations whose admin proof holds", async () => {
+  test("an installation the user cannot see fails closed and writes nothing", async () => {
     const db = await world();
-    // The stub's account login is org-<id>; the membership answer is shared,
-    // so use a User account for the admin one and an Organization member for
-    // the refusal by switching per installation is not possible here — prove
-    // the partial path with one User match and one Organization member.
+    stubGithub({
+      userInstallations: [{ id: OTHER_INSTALLATION, app_id: GITHUB_APP_ID }],
+      userRepos: { [FRESH_INSTALLATION]: [repo(9101)] },
+    });
+    const minted = await mint({ intent: "attach", installationId: FRESH_INSTALLATION });
+
+    const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-invisible");
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(attached(db, "default")).not.toContain(FRESH_INSTALLATION);
+    expect(targetRows(db)).toEqual([]);
+  });
+
+  test("connect attaches every installation GitHub lists for the caller", async () => {
+    const db = await world();
     stubGithub({
       userInstallations: [
         { id: FRESH_INSTALLATION, app_id: GITHUB_APP_ID },
         { id: 7010, app_id: GITHUB_APP_ID },
       ],
-      installationAccount: { login: LOGIN, type: "User" },
     });
     const minted = await mint({ intent: "connect" });
 
     const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-connect-proof");
 
     expect(res.status).toBe(302);
-    // 7010's account is the login itself (User) → both pass; the member path
-    // is covered by the attach regression above.
     expect(attached(db, "default")).toContain(FRESH_INSTALLATION);
     expect(attached(db, "default")).toContain(7010);
   });

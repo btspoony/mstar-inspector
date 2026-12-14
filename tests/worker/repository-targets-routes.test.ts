@@ -1077,13 +1077,22 @@ test("the list route never calls GitHub", async () => {
 /** A consumer workspace that attached installation 11 and holds a retained target. */
 async function consumerWorld(): Promise<World> {
   const { db, botId } = await seededWorld({ target: false, installations: [11] });
-  seedWorkspaceMember(db, OTHER_WS, "trudy", "owner");
+  const holder = seedWorkspaceMember(db, OTHER_WS, "trudy", "owner");
   db.raw
     .prepare(
       "INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at) VALUES (?, 11, ?, datetime('now'))",
     )
     .run(botId, OTHER_WS);
   seedTarget(db, botId, { workspaceId: OTHER_WS, repoId: 777001, repoOwner: "foreign", repoName: "repo" });
+  // A pre-existing legacy claim row: retained for rollback only, preserved by
+  // every flow, and it grants no admission.
+  db.raw
+    .prepare(
+      `INSERT INTO installation_repo_claims
+         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+       VALUES (?, 11, 888001, ?, 'acme', 'legacy', ?, datetime('now'))`,
+    )
+    .run(botId, OTHER_WS, holder);
   return { db, botId };
 }
 
@@ -1111,6 +1120,32 @@ describe("POST /dashboard/:workspaceRef/api/targets — admission", () => {
         .query("SELECT COUNT(*) AS n FROM review_targets WHERE workspace_id = ? AND app_id = ?")
         .get(OTHER_WS, botId) as { n: number }).n,
     ).toBe(1); // the retained row only
+  });
+
+  test("a pre-existing legacy claim is preserved and grants no admission", async () => {
+    const { db, botId } = await consumerWorld();
+    db.raw.prepare("UPDATE github_apps SET client_id = 'consumer-client-id' WHERE id = ?").run(botId);
+    grant([{ id: 888001, owner: "acme", name: "legacy" }]);
+
+    const res = await post(db, `/dashboard/${OTHER_WS}/api/targets`, "trudy", {
+      bot_id: botId,
+      repositories: [{ repo_id: 888001, owner: "acme", name: "legacy" }],
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { authorization_required: boolean; repo_ids: number[] };
+    expect(body.authorization_required).toBe(true);
+    expect(body.repo_ids).toEqual([888001]);
+    expect(
+      (db.raw
+        .query("SELECT COUNT(*) AS n FROM review_targets WHERE workspace_id = ? AND app_id = ?")
+        .get(OTHER_WS, botId) as { n: number }).n,
+    ).toBe(1); // the retained row only
+    expect(
+      db.raw
+        .query("SELECT repo_id, workspace_id FROM installation_repo_claims WHERE app_id = ?")
+        .all(botId),
+    ).toEqual([{ repo_id: 888001, workspace_id: OTHER_WS }]);
   });
 
   test("an unclaimed repository sends the whole batch through one authorization and writes nothing", async () => {
@@ -1501,7 +1536,16 @@ describe("POST /webhook/:workspaceId/:appId — admission enforcement", () => {
         .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES (?, ?, ?, 'fixture', datetime('now'))")
         .run(targetWs, targetWs, targetWs);
     }
-    seedWorkspaceMember(db, targetWs, "trudy", "owner");
+    const holder = seedWorkspaceMember(db, targetWs, "trudy", "owner");
+    // A pre-existing legacy claim row: retained for rollback only, preserved by
+    // every flow, and it grants no admission.
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, ?, 801, ?, 'acme', 'api', ?, datetime('now'))`,
+      )
+      .run(botId, INSTALL, targetWs, holder);
     // The delivery's relay walks the TARGET workspace's chain; the mounted bot
     // must be usable BY that workspace, so mirror the external-shared-bot
     // fixture shape (self-hosted selects it without quota reads). The FK
@@ -1595,6 +1639,10 @@ describe("POST /webhook/:workspaceId/:appId — admission enforcement", () => {
       (db.raw.query("SELECT COUNT(*) AS n FROM pull_requests").get() as { n: number }).n,
     ).toBe(0);
     expect(warnEvents(warn)).toEqual(["target_repo_unclaimed"]);
+    // The legacy claim row on the same repository does not admit it.
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims WHERE app_id = ?").get(botId) as { n: number },
+    ).toEqual({ n: 1 });
   });
 
   test("a retired workspace's legacy row no longer admits its delivery", async () => {
