@@ -19,7 +19,7 @@ import {
 import { RUNNER_MAX_BUDGET_MS, type AgentRuntime, type AgentRuntimeRunInput, type ReviewLevel, type ReviewRunResult } from "../../packages/shared/src/runtime";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../packages/shared/src/budget-exhausted-wire";
 import { createSeatProgressReporter, servedModel, type SupervisedSeat } from "../../packages/runner/src/runtime-omp";
-import { anchorRecheckDeadline, RECHECK_OUTPUT_SCHEMA, remainingOuterMs, remainingSoftMinutes, resetRecheckAnchor } from "../../packages/runner/src/recheck";
+import { anchorRecheckDeadline, RECHECK_OUTPUT_SCHEMA, resetRecheckAnchor } from "../../packages/runner/src/recheck";
 import { REPORT_OUTPUT_SCHEMA } from "../../packages/runner/src/report";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import { RECHECK_STATUS_ERROR_MAX_CHARS, type RecheckDoc, type RecheckInput } from "../../packages/shared/src/recheck-wire";

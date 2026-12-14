@@ -442,37 +442,6 @@ describe("formatCredits", () => {
 });
 
 /**
- * F2-5: a pending-bind row from an OLDER payload must stay visible.
- *
- * The list's pending block gained `can_bind` when the server started stating
- * bindability. A page served by an older deployment (or a cached payload) has
- * the row WITHOUT that flag. Filtering such a row out hides a real installation
- * silently — the user sees fewer pending installs than they have. The parser
- * therefore keeps the row and withholds the ACTION, because an unknown
- * permission must never read as a granted one.
- */
-describe("parseApps — a pending row without can_bind is shown, not dropped", () => {
-  const pending = {
-    installation_id: 8801,
-    account_login: "acme-org",
-    seen_at: "2026-11-20 09:00:00",
-    app_id: "app-shared",
-    app_github_app_id: 7601,
-    app_name: "Platform",
-  };
-  const payload = (rows: unknown[]) => ({
-    viewer: { login: "alice", role: "member" },
-    apps: [],
-    available_apps: [],
-    month_plan_rp: null,
-    default_app: null,
-  });
-
-
-
-});
-
-/**
  * QC F4-17: every new amount field is guarded to its WIRE domain, and a
  * missing REQUIRED ceiling is not "unlimited".
  *
