@@ -1,15 +1,22 @@
 /**
  * The App USER authorization's callback matrix (v130 Task 2).
  *
- * `GET /dashboard/oauth/app-callback` proves, in the plan's order, the signed
- * state, the session, the code, the App and its credential, the user GitHub
+ * `GET /dashboard/oauth/app-callback` proves, in this order, the signed state,
+ * the session, the code, the App and its stored credential, the user GitHub
  * attributes to that code, the caller's management of the state's workspace,
- * the installation's claimability, the user's per-repository admin bit, the
- * maintenance window — and only then writes one idempotent claim batch.
+ * the installation's visibility, and — per repository — the user's admin bit
+ * and the maintenance window. Only then does it write:
  *
- * Every refusal here asserts ZERO `installation_repo_claims` rows: a refusal
- * that answered an error page but wrote a claim would be the bug this matrix
- * exists for. GitHub is stubbed at the `fetch` boundary; no live call is made.
+ * - `add-repositories` creates (or revives) one live `review_targets` row per
+ *   repository the caller selected and GitHub still shows with admin;
+ * - `attach`/`connect` write the installation attachment alone, and never a
+ *   repository row. Attachment and install state are separate tables.
+ *
+ * The retired `installation_repo_claims` table is never read, written or
+ * deleted by this callback: the matrix pins it to zero rows (or to whatever
+ * the world seeded) so a regression that resurrects it fails here. Refusals
+ * write no live target and no attachment state, as their intent applies.
+ * GitHub is stubbed at the `fetch` boundary; no live call is made.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
