@@ -67,6 +67,7 @@ export const zhCN: WorkspaceDictionary = {
       profileFailed: "无法读取你的 GitHub 资料。",
       signupClosed: "平台当前已关闭注册。",
       bindDenied: "只有该安装所属 GitHub 账号的管理员才能将其绑定到这里。",
+      installationNotVisible: "当前 GitHub 账号无权连接此安装。请使用有权访问该安装的账号登录后重试。",
       bindConflict: "该安装已绑定到其他工作区。",
       bindUnavailable: "无法通过 GitHub 验证该安装。请重新加载应用页面后重试。",
       accountAdminRequired:

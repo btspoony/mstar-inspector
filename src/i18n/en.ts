@@ -90,6 +90,8 @@ export const en = {
       profileFailed: "Could not read your GitHub profile.",
       signupClosed: "Sign-up is closed on this platform right now.",
       bindDenied: "You must be an admin of the GitHub account this installation is on to bind it here.",
+      installationNotVisible:
+        "Your current GitHub account cannot connect this installation. Sign in with an account that can access it and try again.",
       bindConflict: "This installation is already bound to another workspace.",
       bindUnavailable: "The installation could not be verified with GitHub. Reload the App page and try again.",
       accountAdminRequired:

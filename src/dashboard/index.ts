@@ -7406,6 +7406,12 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   const actorUserId = access.user.id;
 
   if (state.intent === "attach") {
+    // A local removed tombstone is authoritative even when GitHub no longer
+    // lists the installation for this user.
+    const binding = await apps.getInstallationBinding(app.id, state.installationId);
+    if (binding !== null && binding.removed_at !== null) {
+      return fail("common.oauth.bindUnavailable", 404, "installation_removed");
+    }
     // A live App installation the signed-in user can see is enough to attach;
     // no organization-admin or repository listing is consulted.
     const proof = await proveInstallationVisible({
@@ -7416,13 +7422,9 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     });
     if (!proof.ok) {
       if (proof.reason === "not_visible") {
-        return fail("common.oauth.bindDenied", 403, "installation_not_visible");
+        return fail("common.oauth.installationNotVisible", 403, "installation_not_visible");
       }
       return fail("common.oauth.bindUnavailable", 502, "installation_listing");
-    }
-    const binding = await apps.getInstallationBinding(app.id, state.installationId);
-    if (binding !== null && binding.removed_at !== null) {
-      return fail("common.oauth.bindUnavailable", 404, "installation_removed");
     }
     if (binding !== null && binding.bound_workspace_id !== null && binding.bound_workspace_id !== state.workspaceId) {
       return fail("common.oauth.bindConflict", 409, "legacy_bound");
@@ -7486,7 +7488,7 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
         installation_id: firstRefusal.installationId,
       });
       if (firstRefusal.reason === "not_visible") {
-        return fail("common.oauth.bindDenied", 403, "installation_not_visible");
+        return fail("common.oauth.installationNotVisible", 403, "installation_not_visible");
       }
       return fail("common.oauth.bindUnavailable", 502, "installation_listing");
     }

@@ -971,7 +971,9 @@ describe("credentialed attach and connect use installation visibility", () => {
     const minted = await mint({ intent: "attach" });
     const res = await run(db, minted);
     expect(res.status).toBe(403);
-    expect(await res.text()).toContain(t("en", "common.oauth.bindDenied"));
+    const html = await res.text();
+    expect(html).toContain(t("en", "common.oauth.installationNotVisible"));
+    expect(html).not.toContain(t("en", "common.oauth.accountAdminRequired"));
     expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
     expect(installStateRows(db, CALLER_WS)).toBe(0);
     expect(claimCount(db)).toBe(0);
@@ -1016,9 +1018,10 @@ describe("credentialed attach and connect use installation visibility", () => {
     expect(targetRepoIds(db)).toEqual([]);
   });
 
-  test("attach fails closed for a removed installation", async () => {
+  test("attach fails closed for a removed installation before visibility proof", async () => {
     const db = await world({ removed: true });
-    stubGithub({ installations: [{ id: INSTALLATION }] });
+    // GitHub no longer lists a truly removed installation; the tombstone still wins.
+    stubGithub({ installations: [] });
     const minted = await mint({ intent: "attach" });
     const res = await run(db, minted);
     expect(res.status).toBe(404);
@@ -1083,7 +1086,7 @@ describe("credentialed attach and connect use installation visibility", () => {
     const minted = await mint({ intent: "connect" });
     const res = await run(db, minted);
     expect(res.status).toBe(403);
-    expect(await res.text()).toContain(t("en", "common.oauth.bindDenied"));
+    expect(await res.text()).toContain(t("en", "common.oauth.installationNotVisible"));
     expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
     expect(installStateRows(db, CALLER_WS)).toBe(0);
     expect(claimCount(db)).toBe(0);
