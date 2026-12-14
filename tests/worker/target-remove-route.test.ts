@@ -135,6 +135,8 @@ async function world(
       "UPDATE review_targets SET review_enabled = 1, review_drafts = 1, review_trigger_mode = 'every_push' WHERE id = ?",
     )
     .run(targetId);
+  // A pre-existing legacy claim row: kept for rollback only, preserved by every
+  // route, and it grants no admission.
   db.raw
     .prepare(
       `INSERT INTO installation_repo_claims
@@ -191,6 +193,7 @@ const targetRow = (db: TestD1, targetId: string) => {
   return row;
 };
 
+/** The legacy claim table stays runtime-unused: no route writes or deletes its rows. */
 const claimCount = (db: TestD1, appId: string) => {
   const row = db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims WHERE app_id = ?").get(appId) as {
     n: number;
@@ -230,7 +233,7 @@ async function signAndDeliver(env: Env, appId: string): Promise<Response> {
 }
 
 describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
-  test("a manager detaches the target: claim released, installation and history retained", async () => {
+  test("a manager detaches the target: installation fact and history retained", async () => {
     const w = await world();
 
     const res = await post(removePath(w.targetId), "mallory", w.env);
@@ -238,7 +241,8 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ removed: true });
     expect(targetRow(w.db, w.targetId).deleted_at).not.toBeNull();
-    expect(claimCount(w.db, w.appId)).toBe(0);
+    // The legacy claim row survives untouched; detach writes no claim row.
+    expect(claimCount(w.db, w.appId)).toBe(1);
     // The installation fact stays: detach is not an uninstall.
     expect(installationFactCount(w.db, w.appId)).toBe(1);
     // History keeps its target_id.
@@ -292,30 +296,33 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
     expect(delivery.outcome).toBe("ignored");
   });
 
-  test("a concurrent repeat after re-claiming cannot delete the newly acquired claim", async () => {
+  test("a stale detach cannot delete a target revived after its lookup", async () => {
     let interleaved = false;
     const w = await world({
-      beforeRemoveBatch: ({ db, appId, targetId, malloryUserId }) => {
+      beforeRemoveBatch: ({ db, targetId }) => {
         // This request already passed the route's live-target lookup. Now the
-        // first request's detach lands, and the same workspace claims the repo
-        // again before this repeat's batch runs.
+        // first request's detach lands and a re-add revives the SAME target id
+        // before this stale batch runs.
         interleaved = true;
-        db.raw.prepare("UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?").run(targetId);
+        db.raw
+          .prepare("UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
+          .run(targetId);
         db.raw
           .prepare(
-            `INSERT INTO installation_repo_claims
-               (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-             VALUES (?, ?, ?, 'default', 'acme', 'api', ?, datetime('now'))`,
+            "UPDATE review_targets SET deleted_at = NULL, updated_at = datetime('now', '+1 second') WHERE id = ?",
           )
-          .run(appId, INSTALLATION, REPO_ID, malloryUserId);
+          .run(targetId);
       },
     });
 
-    const repeat = await post(removePath(w.targetId), "mallory", w.env);
+    const stale = await post(removePath(w.targetId), "mallory", w.env);
 
     expect(interleaved).toBe(true);
-    expect(repeat.status).toBe(404);
+    expect(stale.status).toBe(404);
+    // The revived row stays live: a stale detach never deletes the new state.
+    expect(targetRow(w.db, w.targetId).deleted_at).toBeNull();
     expect(claimCount(w.db, w.appId)).toBe(1);
+    expect(installationFactCount(w.db, w.appId)).toBe(1);
   });
 
   test("a demotion landing between the route check and the batch refuses 403 with zero writes", async () => {
