@@ -37,12 +37,11 @@ function seedInstall(db: TestD1, appId: string, workspaceId: string): void {
     .run(appId, workspaceId, TS);
 }
 
-/** A repository claim for `workspaceId`; `removed` retires its installation. */
-function seedClaim(
+/** An installation attachment for `workspaceId`; `removed` retires its installation. */
+function seedInstallationFact(
   db: TestD1,
   appId: string,
   workspaceId: string,
-  claimer: string,
   opts: { removed?: boolean } = {},
 ): void {
   if (opts.removed === true) {
@@ -51,15 +50,13 @@ function seedClaim(
         `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
          VALUES (?, ?, 1, 'acme', ?, ?)`,
       )
-      .run(`${appId}-claim`, appId, TS, TS);
+      .run(`${appId}-install`, appId, TS, TS);
   }
   db.raw
     .prepare(
-      `INSERT INTO installation_repo_claims
-         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-       VALUES (?, 1, 1, ?, 'acme', 'one', ?, ?)`,
+      "INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at) VALUES (?, 1, ?, ?)",
     )
-    .run(appId, workspaceId, claimer, TS);
+    .run(appId, workspaceId, TS);
 }
 
 function chainOf(db: TestD1, appId: string, workspaceId: string): Array<{ position: number; bot_id: string }> {
@@ -144,13 +141,13 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     db.raw.close();
   });
 
-  test("a live repository claim mounts the chain without a legacy install row", async () => {
+  test("a live installation attachment mounts the chain without a legacy install row", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
     seedWorkspace(db, "claimant");
     seedApp(db, "app-1");
     seedBot(db, "bot-a", "provider", "shared");
-    seedClaim(db, "app-1", "claimant", seedWorkspaceMember(db, "claimant", "claimer", "owner"));
+    seedInstallationFact(db, "app-1", "claimant");
 
     expect(await createReviewBotsStore(db).replaceInstallChain({
       appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
@@ -163,13 +160,13 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     db.raw.close();
   });
 
-  test("a claim whose installation was removed is not an installer", async () => {
+  test("an installation attachment whose installation was removed is not an installer", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
     seedWorkspace(db, "claimant");
     seedApp(db, "app-1");
     seedBot(db, "bot-a", "provider", "shared");
-    seedClaim(db, "app-1", "claimant", seedWorkspaceMember(db, "claimant", "claimer", "owner"), { removed: true });
+    seedInstallationFact(db, "app-1", "claimant", { removed: true });
 
     expect(await createReviewBotsStore(db).replaceInstallChain({
       appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
@@ -178,7 +175,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     db.raw.close();
   });
 
-  test("a claim-only install is swept when its installation is removed", async () => {
+  test("an attachment-only install is swept when its installation is removed", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
     seedWorkspace(db, "claimant");
@@ -186,7 +183,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-a", "provider", "shared");
     db.raw.run("INSERT INTO app_workspaces (app_id, workspace_id) VALUES ('app-1', 'provider')");
     seedInstall(db, "app-1", "provider");
-    seedClaim(db, "app-1", "claimant", seedWorkspaceMember(db, "claimant", "claimer", "owner"));
+    seedInstallationFact(db, "app-1", "claimant");
     const store = createReviewBotsStore(db);
 
     // The ordinary save repairs the legacy row so the chain's foreign key holds.
