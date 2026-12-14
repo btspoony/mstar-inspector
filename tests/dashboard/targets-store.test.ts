@@ -561,6 +561,38 @@ describe("delivery resolution (select, then bind)", () => {
     expect((await resolveVia(store, "bot-claim", { id: 9800, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
   });
 
+  test("an all-null placeholder binds only under owner or legacy standing admission", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-placeholder", OTHER_WS);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('bot-placeholder', 97, ?, datetime('now'))`,
+      )
+      .run(WS);
+    const placeholderId = seedTarget(db, { id: "t-placeholder", botId: "bot-placeholder", workspaceId: WS });
+    const store = createTargetsStore(db);
+    const repo = { id: 9930 as number | null, owner: "acme", name: "widgets" };
+    const candidate = await store.selectByRepo("bot-placeholder", repo);
+    expect(candidate?.binding).toBe("claim");
+
+    // Attached, but no standing admission: the placeholder keeps its null identity.
+    expect(await store.bindRepoIdentity("bot-placeholder", candidate!, repo, 97)).toBeNull();
+    expect(targetRow(db, placeholderId)).toMatchObject({ repo_id: null, repo_owner: null, repo_name: null });
+
+    // A live legacy binding of the delivery installation admits the bind.
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-placeholder', 'bot-placeholder', 97, 'acme', datetime('now'), ?, NULL)`,
+      )
+      .run(WS);
+    const bound = await store.bindRepoIdentity("bot-placeholder", candidate!, repo, 97);
+    expect(bound?.repo_id).toBe(9930);
+    expect(targetRow(db, placeholderId)).toMatchObject({ repo_id: 9930, repo_owner: "acme", repo_name: "widgets" });
+  });
+
   test("a first delivery binds a name-only row through an attached installation", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);

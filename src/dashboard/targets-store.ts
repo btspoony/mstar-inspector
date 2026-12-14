@@ -291,9 +291,12 @@ const LIVE_TARGET = "id = ? AND workspace_id = ? AND deleted_at IS NULL";
  * THE DELIVERY-admission predicate, in the placeholders the caller binds: a
  * LIVE acting workspace, a KNOWN-REMOVED current installation refusing every
  * branch, then this workspace's attachment of that installation, a live
- * legacy full-claim binding of it, or App ownership. One text for
- * `canUseRepo`'s SELECT and for `bindRepoIdentity`'s guarded identity writes,
- * so the check that admits and the check that writes can never drift.
+ * legacy full-claim binding of it, or App ownership.
+ *
+ * This is the ADMISSION half only: `canUseRepo` also demands a live target for
+ * the delivery's repository, and the all-NULL placeholder row is stricter still
+ * (see `standingAdmissionSql`), so a caller must not read this text as the whole
+ * check.
  *
  * The repository has no branch of its own: this runs only on the target row
  * `selectByRepo` already picked for that repository, and a target is created
@@ -301,18 +304,34 @@ const LIVE_TARGET = "id = ? AND workspace_id = ? AND deleted_at IS NULL";
  * visible, never that a repository may be created under it.
  */
 export function repoAdmissionSql(app: string, inst: string, ws: string): string {
-  return `(EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ${ws} AND w.deleted_at IS NULL)
-   AND NOT (${inst} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations ri
-            WHERE ri.app_id = ${app} AND ri.installation_id = ${inst} AND ri.removed_at IS NOT NULL))
+  return `${liveWorkspaceAndLiveInstallationSql(app, inst, ws)}
    AND ((${inst} IS NOT NULL AND EXISTS (SELECT 1 FROM workspace_installations wi
             WHERE wi.app_id = ${app} AND wi.installation_id = ${inst} AND wi.workspace_id = ${ws}))
-     OR (${inst} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
-            JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
-           WHERE i.app_id = ${app} AND i.installation_id = ${inst}
-             AND i.removed_at IS NULL AND i.bound_workspace_id = ${ws}))
+     OR ${standingAdmissionSql(app, inst, ws)})`;
+}
+
+/**
+ * Standing admission: App ownership, or a live legacy binding of this
+ * installation. No attachment branch — attaching an installation proves it is
+ * visible, never that a repository was added — so this is the whole answer for
+ * the all-NULL placeholder row, whose first delivery may only be claimed by a
+ * workspace that already stood behind the installation.
+ */
+export function standingAdmissionSql(app: string, inst: string, ws: string): string {
+  return `((${inst} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
+             JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+            WHERE i.app_id = ${app} AND i.installation_id = ${inst}
+              AND i.removed_at IS NULL AND i.bound_workspace_id = ${ws}))
      OR EXISTS (SELECT 1 FROM app_workspaces aw
-            JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
-           WHERE aw.app_id = ${app} AND aw.workspace_id = ${ws})))`;
+             JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
+            WHERE aw.app_id = ${app} AND aw.workspace_id = ${ws}))`;
+}
+
+/** A LIVE acting workspace whose named installation is not a removal tombstone. */
+export function liveWorkspaceAndLiveInstallationSql(app: string, inst: string, ws: string): string {
+  return `(EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ${ws} AND w.deleted_at IS NULL)
+   AND NOT (${inst} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations ri
+            WHERE ri.app_id = ${app} AND ri.installation_id = ${inst} AND ri.removed_at IS NOT NULL)))`;
 }
 
 /**
@@ -1268,7 +1287,9 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
      * (or a detached installation) landing between the check and the write finds
      * the UPDATE already guarded and binds nothing. A lost race (zero
      * changes) answers null so the caller drops the delivery like a miss
-     * instead of attributing it.
+     * instead of attributing it. The all-NULL placeholder is stricter than the
+     * rest: it takes an identity only under standing admission (owner or live
+     * legacy binding), exactly like the read that admitted the delivery.
      */
     async bindRepoIdentity(
       botId: string,
@@ -1279,8 +1300,9 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       const { target, binding } = candidate;
       // The admission predicate's placeholders continue each statement's own
       // numbering: rename binds ?1-3, so it reads ?4-6; the placeholder claim
-      // already binds ?1-7 and reads ?8-10; the legacy claim binds ?1-5 and
-      // reads ?6-8. (app, installation, workspace) in that order.
+      // already binds ?1-7 and reads ?8-10 for its standing admission; the
+      // name-only claim binds ?1-5 and reads ?6-8. (app, installation,
+      // workspace) in that order.
       const admissionBind = [botId, installationId, target.workspace_id];
       if (binding === "none") return target;
       if (binding === "rename") {
@@ -1311,7 +1333,8 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
                     AND NOT EXISTS (SELECT 1 FROM review_targets y
                                      WHERE y.app_id = review_targets.app_id
                                        AND y.repo_id = ? AND y.deleted_at IS NULL)
-                    AND ${repoAdmissionSql("?8", "?9", "?10")}`,
+                    AND ${liveWorkspaceAndLiveInstallationSql("?8", "?9", "?10")}
+                    AND ${standingAdmissionSql("?8", "?9", "?10")}`,
               )
               .bind(
                 repo.id,
