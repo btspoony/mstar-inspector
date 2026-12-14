@@ -19,6 +19,7 @@ import { SESSION_COOKIE, createSessionValue, signValue } from "../../src/dashboa
 import { createUser } from "../../src/dashboard/users";
 import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { fetchUserInstallationRepositories } from "../../src/dashboard/github-app-metadata";
+import { installationVisibility } from "../../src/dashboard/oauth";
 import { mintAppUserState } from "../../src/dashboard/index";
 import { createMigratedTestD1, seedDefaultMemberships, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
@@ -1071,4 +1072,117 @@ describe("the GitHub helpers fail closed", () => {
     }
   });
 
+});
+
+/**
+ * Task 5: the installation-visibility proof. GitHub answers at `GET
+ * /user/installations`; the helper must never read org membership, and an
+ * installation nobody can prove visible fails closed.
+ */
+describe("the installation visibility proof", () => {
+  /** GitHub's user listing for THIS App; `rows: null` is an upstream failure. */
+  function stubListing(
+    options: { rows?: Array<{ id: number; app_id: number }> | null; page?: unknown; burnBudget?: boolean } = {},
+  ): { calls: string[] } {
+    const calls: string[] = [];
+    let clock = Date.now();
+    if (options.burnBudget === true) Date.now = () => clock;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (!url.startsWith("https://api.github.com/user/installations?")) {
+        throw new Error(`unexpected fetch: ${url}`);
+      }
+      if (options.burnBudget === true) clock += 6_000;
+      if (options.page !== undefined) {
+        return new Response(JSON.stringify(options.page), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (options.rows === null) {
+        return new Response(JSON.stringify({ message: "Bad credentials" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (options.burnBudget === true) {
+        headers.link = `<https://api.github.com/user/installations?per_page=100&page=2>; rel="next"`;
+      }
+      return new Response(JSON.stringify({ installations: options.rows ?? [] }), { status: 200, headers });
+    }) as unknown as typeof fetch;
+    // The budget fixture owns the clock; the file-level `afterEach` restores it.
+    return { calls };
+  }
+
+  test("an installation in the user's listing is visible", async () => {
+    const { calls } = stubListing({ rows: [{ id: INSTALLATION, app_id: GITHUB_APP_ID }] });
+    expect(await installationVisibility("user-token", GITHUB_APP_ID, INSTALLATION)).toEqual({
+      ok: true,
+      visible: true,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("an installation with no repositories is still a valid, visible installation", async () => {
+    // The repository listing is not part of the proof: only the user listing is read.
+    const { calls } = stubListing({ rows: [{ id: INSTALLATION, app_id: GITHUB_APP_ID }] });
+    expect(await installationVisibility("user-token", GITHUB_APP_ID, INSTALLATION)).toEqual({
+      ok: true,
+      visible: true,
+    });
+    expect(calls.every((url) => url.startsWith("https://api.github.com/user/installations?"))).toBe(true);
+  });
+
+  test("an id the listing answers without is not visible, and org membership is never read", async () => {
+    const { calls } = stubListing({ rows: [{ id: INSTALLATION + 1, app_id: GITHUB_APP_ID }] });
+    expect(await installationVisibility("user-token", GITHUB_APP_ID, INSTALLATION)).toEqual({
+      ok: true,
+      visible: false,
+    });
+    expect(calls.some((url) => /\/user\/memberships|\/orgs\//.test(url))).toBe(false);
+  });
+
+  test("an installation of another App is not visible", async () => {
+    stubListing({ rows: [{ id: INSTALLATION, app_id: GITHUB_APP_ID + 1 }] });
+    expect(await installationVisibility("user-token", GITHUB_APP_ID, INSTALLATION)).toEqual({
+      ok: true,
+      visible: false,
+    });
+  });
+
+  test("an empty listing is not visible", async () => {
+    stubListing({ rows: [] });
+    expect(await installationVisibility("user-token", GITHUB_APP_ID, INSTALLATION)).toEqual({
+      ok: true,
+      visible: false,
+    });
+  });
+
+  test("an upstream failure is unavailable, never a not-visible answer", async () => {
+    stubListing({ rows: null });
+    expect(await installationVisibility("user-token", GITHUB_APP_ID, INSTALLATION)).toEqual({
+      ok: false,
+      reason: "unusable",
+    });
+  });
+
+  test("a malformed listing is unavailable, never a not-visible answer", async () => {
+    for (const page of [{ installations: "nope" }, {}, { installations: [{ id: "x", app_id: GITHUB_APP_ID }] }]) {
+      stubListing({ page });
+      expect(await installationVisibility("user-token", GITHUB_APP_ID, INSTALLATION), JSON.stringify(page)).toEqual({
+        ok: false,
+        reason: "unusable",
+      });
+    }
+  });
+
+  test("a walk that outruns its budget is unavailable as too_many, never a partial answer", async () => {
+    stubListing({ rows: [{ id: INSTALLATION, app_id: GITHUB_APP_ID }], burnBudget: true });
+    expect(await installationVisibility("user-token", GITHUB_APP_ID, INSTALLATION)).toEqual({
+      ok: false,
+      reason: "too_many",
+    });
+  });
 });
