@@ -137,6 +137,7 @@ import { getSandbox, type ReviewSandbox } from "./sandbox";
 import {
   attemptSandboxId,
   claimUnactivatedAttempt,
+  discardReviewAttempt,
   markAttemptRevoked,
   readAttemptActivation,
   type RunnerAppConfig,
@@ -1169,7 +1170,27 @@ export async function priorAttemptStopEvidence(
   } catch {
     return "unavailable";
   }
-  if (activation === null || activation.sandboxId === null) return "unavailable";
+  if (activation === null) return "unavailable";
+  // A persisted result is the strongest stop proof: the outcome is already durable in D1, so
+  // whatever its container still reports it can no longer change what was reviewed. The canonical
+  // teardown destroys AND fences a marker-proved container; a refused or unknown destroy is
+  // best-effort, and the revocation below is what releases the PR either way.
+  if (activation.persisted) {
+    if (activation.sandboxId !== null) {
+      try {
+        const sandbox = await getSandbox(binding, activation.sandboxId);
+        await discardReviewAttempt(sandbox, attemptId, { kind: "retained" });
+      } catch {
+        // The result is durable; a container that refuses to be observed cannot retract it.
+      }
+    }
+    try {
+      return (await markAttemptRevoked(db, attemptId, Date.now())) ? "revoked" : "unavailable";
+    } catch {
+      return "unavailable";
+    }
+  }
+  if (activation.sandboxId === null) return "unavailable";
   let verdict: { revoked: boolean; running: boolean };
   try {
     const sandbox = await getSandbox(binding, activation.sandboxId);

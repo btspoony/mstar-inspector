@@ -188,6 +188,8 @@ export type AttemptActivation = {
   sandboxId: string | null;
   activated: boolean;
   revoked: boolean;
+  /** The attempt's result is durable in D1; no container state can change it. */
+  persisted: boolean;
 };
 
 /**
@@ -198,12 +200,17 @@ export type AttemptActivation = {
  * on evidence nobody observed.
  */
 export async function readAttemptActivation(db: D1Like, attemptId: string): Promise<AttemptActivation | null> {
-  let row: { sandbox_id: string | null; activated_ms: number | null; revoked_ms: number | null } | null;
+  let row: {
+    sandbox_id: string | null;
+    activated_ms: number | null;
+    revoked_ms: number | null;
+    state: string;
+  } | null;
   try {
     row = await db
-      .prepare(`SELECT sandbox_id, activated_ms, revoked_ms FROM review_launches WHERE attempt_id = ?`)
+      .prepare(`SELECT sandbox_id, activated_ms, revoked_ms, state FROM review_launches WHERE attempt_id = ?`)
       .bind(attemptId)
-      .first<{ sandbox_id: string | null; activated_ms: number | null; revoked_ms: number | null }>();
+      .first<{ sandbox_id: string | null; activated_ms: number | null; revoked_ms: number | null; state: string }>();
   } catch (err) {
     const detail = redactSecrets(err instanceof Error ? err.message : String(err));
     throw new AttemptUnknownError(
@@ -212,7 +219,12 @@ export async function readAttemptActivation(db: D1Like, attemptId: string): Prom
     );
   }
   if (row === null) return null;
-  return { sandboxId: row.sandbox_id, activated: row.activated_ms !== null, revoked: row.revoked_ms !== null };
+  return {
+    sandboxId: row.sandbox_id,
+    activated: row.activated_ms !== null,
+    revoked: row.revoked_ms !== null,
+    persisted: row.state === "persisted",
+  };
 }
 
 /**

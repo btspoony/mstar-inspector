@@ -472,6 +472,37 @@ describe("the guard still refuses unproven stops", () => {
     };
     expect(await priorAttemptStopEvidence(db as never, unavailable, undefined, ATTEMPT_ID)).toBe("unavailable");
   });
+
+  test("a persisted result is a stop proof and its container is torn down", async () => {
+    // The container double deliberately has no `revoke`: the canonical teardown is `destroyMarked`.
+    const h = createConsumerHarness();
+    const { db } = await makeWorkflowDeps(h);
+    const at = Date.now();
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, at, null)).toBe("claimed");
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'persisted', launched_at_ms = ?, persisted_at_ms = ?, activated_ms = ?,
+                result_outcome = 'persisted', result_json = '{}'
+          WHERE attempt_id = ?`,
+      )
+      .run(at, at, at, ATTEMPT_ID);
+
+    let destroyed = 0;
+    const sandboxDouble: (binding: unknown, id: string) => Promise<ReviewSandbox> = async () =>
+      ({
+        destroyMarked: async () => {
+          destroyed += 1;
+          return "destroyed" as const;
+        },
+      }) as unknown as ReviewSandbox;
+    expect(await priorAttemptStopEvidence(db as never, sandboxDouble, undefined, ATTEMPT_ID)).toBe("revoked");
+    expect(destroyed).toBe(1);
+    const row = db.raw
+      .prepare("SELECT revoked_ms FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { revoked_ms: number | null } | null;
+    expect(row?.revoked_ms).not.toBeNull();
+  });
 });
 
 /** Cloudflare Workflows' non-stream step-return ceiling and its reserved headroom. */
