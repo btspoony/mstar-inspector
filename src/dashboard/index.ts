@@ -17,6 +17,7 @@ import {
   buildAuthorizeUrl,
   exchangeCodeForToken,
   fetchGitHubUser,
+  installationVisibility,
   orgAdminStatus,
   logOAuthFailure,
 } from "./oauth";
@@ -6549,37 +6550,31 @@ async function installationAccountOf(
   }
 }
 
-/** Why an installation fact could not be proven to the acting login. */
-type InstallationAdminRefusal = "account_unreadable" | "not_admin";
+/** Why a credentialed attach/connect installation could not be proven. */
+type InstallationVisibilityRefusal = "not_visible" | "unavailable";
 
 /**
- * The account-admin proof attach/connect share with the legacy bind: the
- * installation's account is the login itself (User), or the login's org
- * membership is PROVEN `active` + `admin`. A proven `member` is a refusal and
- * an unreadable proof FAILS CLOSED here — this proof gates an installation
- * fact write, so neither association fallback nor a bare user-token listing may
- * substitute for it.
+ * The credentialed attach/connect proof: the App JWT confirms the installation
+ * is live and belongs to this App, and the user token sees it in
+ * `GET /user/installations`. An empty installation is valid; a not-visible or
+ * unreadable installation fails closed.
  */
-async function proveInstallationAdmin(input: {
+async function proveInstallationVisible(input: {
   app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "private_key_enc">;
   installationId: number;
   userToken: string;
-  userLogin: string;
   encryptionKey: string | undefined;
-}): Promise<
-  | { ok: true; accountLogin: string }
-  | { ok: false; reason: InstallationAdminRefusal; accountLogin: string | null }
-> {
+}): Promise<{ ok: true } | { ok: false; reason: InstallationVisibilityRefusal }> {
   const account = await installationAccountOf(input.app, input.installationId, input.encryptionKey);
-  if (account === null) return { ok: false, reason: "account_unreadable", accountLogin: null };
-  if (account.type === "User") {
-    return account.login.toLowerCase() === input.userLogin.toLowerCase()
-      ? { ok: true, accountLogin: account.login }
-      : { ok: false, reason: "not_admin", accountLogin: account.login };
-  }
-  const status = await orgAdminStatus(input.userToken, account.login);
-  if (status === "admin") return { ok: true, accountLogin: account.login };
-  return { ok: false, reason: "not_admin", accountLogin: account.login };
+  if (account === null) return { ok: false, reason: "unavailable" };
+  const visibility = await installationVisibility(
+    input.userToken,
+    input.app.github_app_id,
+    input.installationId,
+  );
+  if (!visibility.ok) return { ok: false, reason: "unavailable" };
+  if (!visibility.visible) return { ok: false, reason: "not_visible" };
+  return { ok: true };
 }
 
 async function mintSetupIntent(
@@ -7411,35 +7406,19 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   const actorUserId = access.user.id;
 
   if (state.intent === "attach") {
-    // A user-token listing proves reachability, not ADMINISTRATION: the same
-    // account-admin proof the legacy bind uses decides whether this write may
-    // happen. An unreadable proof fails closed; a proven member refuses.
-    const proof = await proveInstallationAdmin({
+    // A live App installation the signed-in user can see is enough to attach;
+    // no organization-admin or repository listing is consulted.
+    const proof = await proveInstallationVisible({
       app,
       installationId: state.installationId,
       userToken: token,
-      userLogin: user.login,
       encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
     });
     if (!proof.ok) {
-      if (proof.reason === "account_unreadable") {
-        return fail("common.oauth.bindUnavailable", 502, "installation_account_unreadable");
+      if (proof.reason === "not_visible") {
+        return fail("common.oauth.bindDenied", 403, "installation_not_visible");
       }
-      logOAuthFailure("app_user_attach", "not_account_admin", {
-        installation_id: state.installationId,
-        account_login: proof.accountLogin,
-      });
-      return c.html(
-        setupNoticePage({
-          titleKey: "common.error.forbiddenTitle",
-          messageKey: "common.oauth.accountAdminRequired",
-          params: {
-            account: proof.accountLogin ?? String(state.installationId),
-          },
-          locale,
-        }),
-        403,
-      );
+      return fail("common.oauth.bindUnavailable", 502, "installation_listing");
     }
     const binding = await apps.getInstallationBinding(app.id, state.installationId);
     if (binding !== null && binding.removed_at !== null) {
@@ -7484,41 +7463,32 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     const candidates = visible.installationIds.filter(
       (installationId) => !boundElsewhere.has(installationId),
     );
-    // Connect follows the same proof per installation: a readable listing is
-    // not administration. Only proven admins are attached; if none passes, the
-    // first refusal names the account that would have to manage it.
+    // Connect follows the same per-installation proof: live App installation
+    // and user visibility. A refused candidate is skipped for the rest; if
+    // none passes, the attempt fails closed with zero writes.
     const approved: number[] = [];
-    let firstRefusal: { accountLogin: string | null; installationId: number } | null = null;
+    let firstRefusal: { reason: InstallationVisibilityRefusal; installationId: number } | null = null;
     for (const installationId of candidates) {
-      const proof = await proveInstallationAdmin({
+      const proof = await proveInstallationVisible({
         app,
         installationId,
         userToken: token,
-        userLogin: user.login,
         encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
       });
       if (proof.ok) {
         approved.push(installationId);
         continue;
       }
-      firstRefusal ??= { accountLogin: proof.accountLogin, installationId };
+      firstRefusal ??= { reason: proof.reason, installationId };
     }
     if (approved.length === 0 && firstRefusal !== null) {
-      logOAuthFailure("app_user_connect", "not_account_admin", {
+      logOAuthFailure("app_user_connect", `installation_${firstRefusal.reason}`, {
         installation_id: firstRefusal.installationId,
-        account_login: firstRefusal.accountLogin,
       });
-      return c.html(
-        setupNoticePage({
-          titleKey: "common.error.forbiddenTitle",
-          messageKey: "common.oauth.accountAdminRequired",
-          params: {
-            account: firstRefusal.accountLogin ?? String(firstRefusal.installationId),
-          },
-          locale,
-        }),
-        403,
-      );
+      if (firstRefusal.reason === "not_visible") {
+        return fail("common.oauth.bindDenied", 403, "installation_not_visible");
+      }
+      return fail("common.oauth.bindUnavailable", 502, "installation_listing");
     }
     if (approved.length > 0) {
       const maintenance = await getMaintenanceMode(rawDb);
@@ -7533,8 +7503,12 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
       if (outcome.attached.length > 0) {
         invalidateInstallationReposCache(c, app.id);
         appendD1BookmarkCookie(c, db);
-      } else if (outcome.refused[0]?.reason === "not_manager") {
-        return fail("common.oauth.bindDenied", 403, "not_manager");
+      } else {
+        const refusal = outcome.refused[0]?.reason;
+        if (refusal === "not_manager") return fail("common.oauth.bindDenied", 403, "not_manager");
+        if (refusal === "removed") return fail("common.oauth.bindUnavailable", 404, "installation_removed");
+        if (refusal === "legacy_bound") return fail("common.oauth.bindConflict", 409, "legacy_bound");
+        if (refusal === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unavailable");
       }
     }
     return c.redirect(

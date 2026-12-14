@@ -506,21 +506,30 @@ describe("mutual exclusion — the manual bind is not a repo claim's sibling", (
       .run(APP_ROW, INSTALLATION, workspaceId, ALICE_ID(db));
   };
 
-  test("repo-claim-first: the manual bind is refused and writes no binding", async () => {
+  test("a legacy claim row is ignored by the manual bind start and writes no binding", async () => {
     const db = await orphanWorld();
     claimRow(db, CALLER_WS);
     const before = boundTo(db);
 
     const res = await postBind(db);
-    expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "repo_claimed" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { authorize_url?: string };
+    expect(body.authorize_url?.startsWith("https://github.com/login/oauth/authorize")).toBe(true);
     expect(boundTo(db)).toEqual(before);
-    // The consumer's install state was NOT created by the refused route.
+    // The consumer's install state was NOT created by the start route.
     expect(
       db.raw
         .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = ? AND workspace_id = ?")
         .get(APP_ROW, CALLER_WS),
     ).toBeNull();
+    // The retired claim table is preserved, never rewritten.
+    expect(
+      (
+        db.raw
+          .query("SELECT COUNT(*) AS n FROM installation_repo_claims WHERE app_id = ?")
+          .get(APP_ROW) as { n: number }
+      ).n,
+    ).toBe(1);
   });
 
   test("a credentialed App refuses the manual bind and points at the setup path", async () => {

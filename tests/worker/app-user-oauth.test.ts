@@ -71,6 +71,8 @@ async function world(
     secret?: "ok" | "missing" | "unreadable";
     boundLegacy?: boolean;
     removed?: boolean;
+    /** The calling workspace already attached the installation. */
+    attached?: boolean;
   } = {},
 ): Promise<TestD1> {
   const db = createMigratedTestD1();
@@ -135,6 +137,13 @@ async function world(
       .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE app_id = ? AND installation_id = ?")
       .run(APP_ROW, INSTALLATION);
   }
+  if (options.attached === true) {
+    db.raw
+      .prepare(
+        "INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at) VALUES (?, ?, ?, datetime('now'))",
+      )
+      .run(APP_ROW, INSTALLATION, CALLER_WS);
+  }
   return db;
 }
 
@@ -167,6 +176,15 @@ const boundTo = (db: TestD1): string | null =>
       .get(APP_ROW, INSTALLATION) as { bound_workspace_id: string | null }
   ).bound_workspace_id;
 
+const workspaceInstallations = (db: TestD1, workspaceId: string): number[] =>
+  (
+    db.raw
+      .query(
+        "SELECT installation_id FROM workspace_installations WHERE app_id = ? AND workspace_id = ? ORDER BY installation_id",
+      )
+      .all(APP_ROW, workspaceId) as Array<{ installation_id: number }>
+  ).map((row) => row.installation_id);
+
 type Minted = { state: string; cookie: string };
 
 type MintOverrides = Partial<{
@@ -174,6 +192,8 @@ type MintOverrides = Partial<{
   workspaceId: string;
   repos: Array<[number, number]>;
   clientId: string | null;
+  intent: "attach" | "connect";
+  installationId: number;
 }>;
 
 const mintContext = () => {
@@ -191,6 +211,12 @@ const mintContext = () => {
 
 async function mint(overrides: MintOverrides = {}): Promise<Minted> {
   const { c, headers } = mintContext();
+  const intent =
+    overrides.intent === "attach"
+      ? { intent: "attach" as const, installationId: overrides.installationId ?? INSTALLATION }
+      : overrides.intent === "connect"
+        ? { intent: "connect" as const }
+        : { intent: "add-repositories" as const, repos: overrides.repos ?? [[11, INSTALLATION]] };
   const minted = await mintAppUserState(c as never, secrets, {
     login: overrides.login ?? "alice",
     workspaceId: overrides.workspaceId ?? CALLER_WS,
@@ -199,8 +225,7 @@ async function mint(overrides: MintOverrides = {}): Promise<Minted> {
       github_app_id: GITHUB_APP_ID,
       client_id: overrides.clientId === undefined ? APP_CLIENT_ID : overrides.clientId,
     },
-    intent: "add-repositories",
-    repos: overrides.repos ?? [[11, INSTALLATION]],
+    ...intent,
   });
   if (minted === null) throw new Error("mint refused: no App client id");
   const state = new URL(minted.authorizeUrl).searchParams.get("state") ?? "";
@@ -244,12 +269,21 @@ function stubGithub(
     paged?: { pages: RepoRow[][]; burnBudgetOn?: number };
     onRepos?: () => void;
     onExchange?: (body: { client_id?: unknown; client_secret?: unknown; redirect_uri?: unknown }) => void;
+    /** `GET /user/installations`: default lists INSTALLATION for this App; null is an upstream failure. */
+    installations?: Array<{ id: number; app_id?: number }> | null;
+    /** The listing's answer after the first call (the per-installation visibility check). */
+    visibilityInstallations?: Array<{ id: number; app_id?: number }> | null;
+    /** A malformed `GET /user/installations` payload. */
+    malformedInstallations?: boolean;
+    /** Installation ids whose App-JWT account read answers 404. */
+    missingAccounts?: number[];
   } = {},
 ): { calls: string[] } {
   const calls: string[] = [];
   const realNow = Date.now;
   let clock = realNow();
   let pageIndex = 0;
+  let userInstallationsCalls = 0;
   const user = options.user ?? "alice";
   const usedCodes = new Set<string>();
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
@@ -306,8 +340,22 @@ function stubGithub(
       if (options.repos === null) return json({ message: "nope" }, 500);
       return json({ repositories: options.repos ?? [] });
     }
-    if (new RegExp(`^https://api\\.github\\.com/app/installations/${INSTALLATION}$`).test(url)) {
-      return json({ id: INSTALLATION, account: { login: ACCOUNT, type: "Organization" } });
+    if (/^https:\/\/api\.github\.com\/user\/installations(\?|$)/.test(url)) {
+      userInstallationsCalls += 1;
+      const selected =
+        userInstallationsCalls > 1 && options.visibilityInstallations !== undefined
+          ? options.visibilityInstallations
+          : options.installations;
+      if (selected === null) return json({ message: "nope" }, 500);
+      if (options.malformedInstallations === true) return json({ installations: "nope" });
+      const rows = selected ?? [{ id: INSTALLATION, app_id: GITHUB_APP_ID }];
+      return json({ installations: rows.map((row) => ({ id: row.id, app_id: row.app_id ?? GITHUB_APP_ID })) });
+    }
+    const appInstallation = /^https:\/\/api\.github\.com\/app\/installations\/(\d+)$/.exec(url);
+    if (appInstallation !== null) {
+      const id = Number(appInstallation[1]);
+      if (options.missingAccounts?.includes(id)) return json({ message: "Not Found" }, 404);
+      return json({ id, account: { login: ACCOUNT, type: "Organization" } });
     }
     throw new Error(`unexpected fetch: ${url}`);
   }) as unknown as typeof fetch;
@@ -745,8 +793,8 @@ describe("the app-callback workspace and installation checks", () => {
 });
 
 describe("the app-callback success path", () => {
-  test("claims and creates exactly the selected admin repositories, once, and never writes bound_workspace_id", async () => {
-    const db = await world();
+  test("creates exactly the selected admin repositories, once, and never writes a claim or bound_workspace_id", async () => {
+    const db = await world({ attached: true });
     const exchanged: Array<{ client_id?: unknown; client_secret?: unknown; redirect_uri?: unknown }> = [];
     stubGithub({
       repos: [repo(11, true), repo(12, false), repo(13, true)],
@@ -774,11 +822,9 @@ describe("the app-callback success path", () => {
     expect(exchanged[0]!.client_id).not.toBe(GLOBAL_OAUTH_CLIENT_ID);
     expect(exchanged[0]!.client_secret).toBe(secrets.clientSecret);
     expect(exchanged[0]!.redirect_uri).toBe("https://worker.local/dashboard/oauth/app-callback");
-    // Only the admin repositories were claimed and admitted; repo 12 is refused.
-    expect(claimRows(db)).toEqual([
-      { repo_id: 11, workspace_id: CALLER_WS },
-      { repo_id: 13, workspace_id: CALLER_WS },
-    ]);
+    // Only the admin repositories became live targets; repo 12 is refused, and
+    // no repository claim row is written.
+    expect(claimCount(db)).toBe(0);
     expect(targetRepoIds(db)).toEqual([11, 13]);
     // The legacy installation-wide claim surface is untouched.
     expect(boundTo(db)).toBeNull();
@@ -845,8 +891,8 @@ describe("a large installation is listed, not capped", () => {
       Array.from({ length: 100 }, (_, index) => repo(page * 100 + index + 1)),
     );
 
-  test("a 6-page installation is listed fully, and only the selected repository is claimed", async () => {
-    const db = await world();
+  test("a 6-page installation is listed fully, and only the selected repository becomes a target", async () => {
+    const db = await world({ attached: true });
     const pages = pagedRepos(6);
     const github = stubGithub({ paged: { pages } });
     // The state names one repository on the last page; the walk must read every
@@ -860,8 +906,8 @@ describe("a large installation is listed, not capped", () => {
     expect(res.status).toBe(200);
     // All six pages were read: the old 5-page ceiling would have refused here.
     expect(github.calls.filter((url) => url.includes("/user/installations/"))).toHaveLength(6);
-    const rows = claimRows(db);
-    expect(rows).toEqual([{ repo_id: 600, workspace_id: CALLER_WS }]);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([600]);
     expect(boundTo(db)).toBeNull();
   });
 
@@ -888,6 +934,161 @@ describe("a large installation is listed, not capped", () => {
     expect(installStateRows(db, CALLER_WS)).toBe(0);
     // One page was read; the budget refusal happens before the next fetch.
     expect(github.calls.filter((url) => url.includes("/user/installations/"))).toHaveLength(1);
+  });
+});
+
+describe("credentialed attach and connect use installation visibility", () => {
+  const run = async (
+    db: TestD1,
+    minted: Minted,
+    code = "code-1",
+  ): Promise<Response> =>
+    await callback(
+      db,
+      withState(minted, code).query,
+      `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
+    );
+
+  test("attach succeeds for a visible live installation with no repositories", async () => {
+    const db = await world();
+    const github = stubGithub({ installations: [{ id: INSTALLATION }] });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(`/dashboard/${CALLER_WS}/apps?install=${GITHUB_APP_ID}`);
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([INSTALLATION]);
+    expect(installStateRows(db, CALLER_WS)).toBe(1);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+    expect(boundTo(db)).toBeNull();
+    expect(github.calls.some((url) => /\/user\/memberships|\/orgs\//.test(url))).toBe(false);
+    expect(github.calls.some((url) => url.includes("/repositories"))).toBe(false);
+  });
+
+  test("attach fails closed when the installation is not visible", async () => {
+    const db = await world();
+    const github = stubGithub({ installations: [{ id: INSTALLATION + 1 }] });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toContain(t("en", "common.oauth.bindDenied"));
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+    expect(boundTo(db)).toBeNull();
+    expect(github.calls.some((url) => /\/user\/memberships|\/orgs\//.test(url))).toBe(false);
+  });
+
+  test("attach fails closed when the visibility listing is unavailable", async () => {
+    const db = await world();
+    stubGithub({ installations: null });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(502);
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+  });
+
+  test("attach fails closed on a malformed visibility listing", async () => {
+    const db = await world();
+    stubGithub({ malformedInstallations: true });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(502);
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+  });
+
+  test("attach fails closed when the App JWT cannot read the installation", async () => {
+    const db = await world();
+    stubGithub({ installations: [{ id: INSTALLATION }], missingAccounts: [INSTALLATION] });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(502);
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+  });
+
+  test("attach fails closed for a removed installation", async () => {
+    const db = await world({ removed: true });
+    stubGithub({ installations: [{ id: INSTALLATION }] });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(404);
+    expect(await res.text()).toContain(t("en", "common.oauth.bindUnavailable"));
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+  });
+
+  test("attach still refuses a live legacy binding held by another workspace", async () => {
+    const db = await world({ boundLegacy: true });
+    stubGithub({ installations: [{ id: INSTALLATION }] });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(409);
+    expect(await res.text()).toContain(t("en", "common.oauth.bindConflict"));
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+    expect(boundTo(db)).toBe(OWNER_WS);
+  });
+
+  test("connect attaches a visible live installation and skips an unreadable one", async () => {
+    const db = await world();
+    const other = INSTALLATION + 1;
+    const github = stubGithub({
+      installations: [{ id: INSTALLATION }, { id: other }],
+      missingAccounts: [other],
+    });
+    const minted = await mint({ intent: "connect" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(302);
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([INSTALLATION]);
+    expect(installStateRows(db, CALLER_WS)).toBe(1);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+    expect(boundTo(db)).toBeNull();
+    expect(github.calls.some((url) => /\/user\/installations(\?|$)/.test(url))).toBe(true);
+    expect(github.calls.some((url) => url.endsWith(`/app/installations/${other}`))).toBe(true);
+    expect(github.calls.some((url) => /\/user\/memberships|\/orgs\//.test(url))).toBe(false);
+  });
+
+  test("connect fails closed with zero writes when no candidate passes visibility", async () => {
+    const db = await world();
+    stubGithub({ installations: [{ id: INSTALLATION }], missingAccounts: [INSTALLATION] });
+    const minted = await mint({ intent: "connect" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(502);
+    expect(await res.text()).toContain(t("en", "common.oauth.bindUnavailable"));
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+    expect(boundTo(db)).toBeNull();
+  });
+
+  test("connect preserves the first refusal reason when no candidate is visible", async () => {
+    const db = await world();
+    stubGithub({ installations: [{ id: INSTALLATION }], visibilityInstallations: [] });
+    const minted = await mint({ intent: "connect" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toContain(t("en", "common.oauth.bindDenied"));
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    expect(claimCount(db)).toBe(0);
+    expect(targetRepoIds(db)).toEqual([]);
+    expect(boundTo(db)).toBeNull();
   });
 });
 
