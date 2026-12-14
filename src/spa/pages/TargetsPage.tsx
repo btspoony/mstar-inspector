@@ -1117,9 +1117,10 @@ export function AddRepositoryDialog({
         setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
         return;
       }
-      // An unclaimed batch answered with a GitHub authorization handoff and
-      // zero writes: this workspace's base and GitHub's own endpoint are the
-      // only navigations allowed, then the page leaves for GitHub.
+      // A batch of repositories this workspace has not added answered with a
+      // GitHub authorization handoff and zero writes: this workspace's base
+      // and GitHub's own endpoint are the only navigations allowed, then the
+      // page leaves for GitHub.
       if (parsed.authorization !== null) {
         if (submitRef.current !== run) return;
         const href = authorizationRedirectHref(base, parsed.authorization.authorizeUrl);
@@ -1178,10 +1179,10 @@ export function AddRepositoryDialog({
           setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
         }
         if (parsed.unclaimedRepoIds.length > 0 || parsed.refused.length > 0) {
-          // The claim gate's two refusal shapes: the unclaimed repositories
-          // and the not-installed ones render their names from the refused
-          // rows and the walked list (the ids alone are noise), and confirm
-          // stays usable for the claimed rest.
+          // The admission gate's two refusal shapes: the repositories this
+          // workspace has not added and the not-installed ones render their
+          // names from the refused rows and the walked list (the ids alone are
+          // noise), and confirm stays usable for the admitted rest.
           const refusal = targetCreateRefusal(parsed, (repoId) => {
             const row =
               repositories.state === "ok"

@@ -37,7 +37,8 @@ function isRowDisabled(
   selectedRepoIds: ReadonlySet<number>,
   limit: number,
 ): boolean {
-  // `claimed` is THIS workspace's live target: the repository is already added.
+  // `claimed` is the wire flag for an already-added repository: a live target
+  // of THIS workspace, so the dialog never offers it again.
   if (existingRepoIds.has(repo.repo_id) || repo.claimed) return true;
   // At the batch limit only selected rows stay tappable (to deselect); an
   // unselected row would make the submit the server must refuse.
