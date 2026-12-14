@@ -2,9 +2,9 @@
  * T5 — the Apps page's two stacked sections. These are behavioural pins on the
  * C1 payload: AVAILABLE APPS renders one card per server-served identity
  * (platform first, server order, never a second catalog), each card states one
- * of the three installation facts with its own action, the pending account
- * candidates ride on their card, and MY CREATED below keeps the owned-App list
- * with the ONE creation action. No tabs, no header metrics, no header create.
+ * of the three installation facts with its own action, and MY CREATED below
+ * keeps the owned-App list with the ONE creation action. No tabs, no header
+ * metrics, no header create.
  */
 import { describe, expect, jest, spyOn, test } from "bun:test";
 import { act, createElement } from "react";
@@ -66,7 +66,6 @@ type ViewOverrides = {
   canCreate?: boolean;
   canManage?: boolean;
   createBlock?: "plan" | "role" | "workspace" | null;
-  claimWorkspaceId?: string | null;
 };
 
 const render = (data: AppsPayload, overrides: ViewOverrides = {}): string =>
@@ -243,12 +242,8 @@ describe("the card action is the scoped continuation", () => {
 async function mountCards(data: AppsPayload, boot: SpaBoot = BOOT) {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
   const realFetch = globalThis.fetch;
-  const sent: Array<{ url: string; method: string }> = [];
-  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-    sent.push({ url: String(input), method: init?.method ?? "GET" });
-    if ((init?.method ?? "GET") === "POST") return new Response('{"error":"unknown app"}', { status: 404 });
-    return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
-  }) as unknown as typeof fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
@@ -256,15 +251,7 @@ async function mountCards(data: AppsPayload, boot: SpaBoot = BOOT) {
   await act(async () => {});
   return {
     win,
-    sent,
     link: (slot: string): DomElement | null => win.document.querySelector(`[data-slot="${slot}"]`),
-    text: (): string => win.document.body.textContent ?? "",
-    async click(node: DomElement | null | undefined) {
-      await act(async () => {
-        node?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      await act(async () => {});
-    },
     async cleanup() {
       globalThis.fetch = realFetch;
       await act(async () => root.unmount());
@@ -272,13 +259,6 @@ async function mountCards(data: AppsPayload, boot: SpaBoot = BOOT) {
     },
   };
 }
-
-describe("pending account candidates ride on their card", () => {
-
-
-
-
-});
 
 describe("the honest unavailable faces", () => {
   test("an unsynced App states the missing metadata instead of a dead install link", () => {
