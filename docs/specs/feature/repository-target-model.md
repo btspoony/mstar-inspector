@@ -104,10 +104,12 @@ repository the installation selects, and the listing grants no write authority.
 Legacy bind vs attachment: an installation legacy-bound to another live workspace is filtered out of
 this workspace's add walk entirely (`installationsVisibleTo` drops it before listing), while a
 `workspace_installations` row this workspace holds keeps its delivery admission for targets already
-added. `attachInstallations` refuses an installation bound to another live workspace (`legacy_bound`),
-and the bind path must not overlap an existing attachment or live target on the same installation; at
-delivery the attachment, legacy-binding and App-ownership branches are alternatives, so an existing
-target keeps working on either fact.
+added. `attachInstallations` refuses an installation bound to another live workspace (`legacy_bound`).
+The bind path is first-binder-wins on `bound_workspace_id` and does NOT refuse because an attachment
+or live target already exists on the same installation: an attachment is a visibility fact, not
+ownership, so a secret-less App's legacy bind may land beside it. At delivery the attachment,
+legacy-binding and App-ownership branches are alternatives, so an existing target keeps working on
+either fact.
 
 ### Installation binding
 
