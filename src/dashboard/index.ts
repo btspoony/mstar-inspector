@@ -8231,7 +8231,9 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
   );
   if (!app) return c.json({ error: "unknown app" }, 404);
   // Repository names/ids are member-readable; adding and reviewing keep their own gates.
-  const refresh = c.req.query("refresh") === "1";
+  // Forcing a walk mints installation tokens, so `refresh` is a manager switch
+  // only: a member's read always reuses the cached listing.
+  const refresh = canManageApp(member.scope) && c.req.query("refresh") === "1";
   const walked = await walkInstallationRepositories(
     member.db,
     app,

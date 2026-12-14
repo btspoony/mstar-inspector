@@ -621,6 +621,32 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
       degraded: false,
     });
   });
+
+  test("a member's refresh=1 reuses the cached listing; a manager's forces a new walk", async () => {
+    const { db } = await seededWorld({ installations: [91] });
+    const calls = stubRepositories({ 91: [{ id: 911, name: "api", owner: "acme" }] });
+    const path = `/dashboard/default/api/apps/${APP_ID}/installation-repositories`;
+
+    expect((await get(db, path, "trudy")).status).toBe(200);
+    expect(calls).toHaveLength(2);
+
+    // Warm listing: the member's cached read mints nothing and walks nothing.
+    calls.length = 0;
+    const member = await get(db, `${path}?refresh=1`, "trudy");
+    expect(member.status).toBe(200);
+    expect(await member.json()).toEqual({
+      repositories: [{ repo_id: 911, owner: "acme", name: "api", claimed: false, claim_state: "claimed" }],
+      degraded: false,
+    });
+    expect(calls).toEqual([]);
+
+    const manager = await get(db, `${path}?refresh=1`, "mallory");
+    expect(manager.status).toBe(200);
+    expect(calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.url)).toEqual([
+      "https://api.github.com/app/installations/91/access_tokens",
+    ]);
+    expect(calls.filter((call) => call.url.includes("/installation/repositories"))).toHaveLength(1);
+  });
 });
 
 
