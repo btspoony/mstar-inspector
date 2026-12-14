@@ -296,28 +296,41 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
     expect(delivery.outcome).toBe("ignored");
   });
 
-  test("a stale detach cannot delete a target revived after its lookup", async () => {
+  test("a stale detach cannot delete a target revived within the same second after its lookup", async () => {
     let interleaved = false;
+    let revivedUpdatedAt = "";
     const w = await world({
       beforeRemoveBatch: ({ db, targetId }) => {
         // This request already passed the route's live-target lookup. Now the
         // first request's detach lands and a re-add revives the SAME target id
-        // before this stale batch runs.
+        // inside the same wall-clock second, before this stale batch runs.
         interleaved = true;
         db.raw
           .prepare("UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
           .run(targetId);
         db.raw
           .prepare(
-            "UPDATE review_targets SET deleted_at = NULL, updated_at = datetime('now', '+1 second') WHERE id = ?",
+            "UPDATE review_targets SET deleted_at = NULL, updated_at = strftime('%Y-%m-%d %H:%M:%f','now') WHERE id = ?",
           )
           .run(targetId);
+        revivedUpdatedAt = (
+          db.raw.query("SELECT updated_at FROM review_targets WHERE id = ?").get(targetId) as { updated_at: string }
+        ).updated_at;
       },
     });
+    // The stale lookup stamp is the second-precision wall clock: the revival
+    // above lands inside that same second and must still supersede it.
+    w.db.raw.prepare("UPDATE review_targets SET updated_at = datetime('now') WHERE id = ?").run(w.targetId);
+    const staleStamp = (
+      w.db.raw.query("SELECT updated_at FROM review_targets WHERE id = ?").get(w.targetId) as { updated_at: string }
+    ).updated_at;
 
     const stale = await post(removePath(w.targetId), "mallory", w.env);
 
     expect(interleaved).toBe(true);
+    expect(staleStamp).not.toMatch(/\.\d{3}$/);
+    expect(revivedUpdatedAt).toMatch(/\.\d{3}$/);
+    expect(revivedUpdatedAt).not.toBe(staleStamp);
     expect(stale.status).toBe(404);
     // The revived row stays live: a stale detach never deletes the new state.
     expect(targetRow(w.db, w.targetId).deleted_at).toBeNull();
@@ -364,5 +377,11 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
     expect(outcome.target.id).toBe(w.targetId);
     expect(outcome.target.deleted_at).toBeNull();
     expect(reviewCount(w.db, w.targetId)).toBe(1);
+    // The revival write stamp carries milliseconds, so a detach+revival in the
+    // same second cannot collide with a stale lookup stamp.
+    const revived = w.db.raw.query("SELECT updated_at FROM review_targets WHERE id = ?").get(w.targetId) as {
+      updated_at: string;
+    };
+    expect(revived.updated_at).toMatch(/\.\d{3}$/);
   });
 });

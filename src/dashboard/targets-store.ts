@@ -460,7 +460,7 @@ function createTargetInsertSql(guard: string | null, proven: boolean): string {
   INSERT INTO review_targets
     (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
      follow_workspace_defaults, created_by, created_at, updated_at)
-  SELECT ?1, ?2, ?3, ?6, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now')
+  SELECT ?1, ?2, ?3, ?6, ?4, ?5, ?6, 1, ?7, datetime('now'), strftime('%Y-%m-%d %H:%M:%f','now')
    WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})
      AND NOT ${legacyAmbiguitySql("t", "?2", "?3", "?4", "?5", "?6")}
      AND ${TARGET_PLAN_OR_PLATFORM_GATE}
@@ -487,7 +487,7 @@ function createTargetReviveSql(selfHosted: boolean, guard: string | null, proven
   return `
   UPDATE review_targets
      SET repo_id = ?3, name = ?5, repo_owner = ?4, repo_name = ?5,
-         deleted_at = NULL, updated_at = datetime('now')
+         deleted_at = NULL, updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
    WHERE id = COALESCE(
            (SELECT rt.id FROM review_targets rt
              WHERE rt.workspace_id = ?1 AND rt.app_id = ?2 AND rt.repo_id = ?3
@@ -1286,7 +1286,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       if (binding === "rename") {
         const renamed = await db
           .prepare(
-            `UPDATE review_targets SET repo_owner = ?, repo_name = ?, updated_at = datetime('now')
+            `UPDATE review_targets SET repo_owner = ?, repo_name = ?, updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
              WHERE id = ? AND deleted_at IS NULL
                AND ${repoAdmissionSql("?4", "?5", "?6")}`,
           )
@@ -1300,7 +1300,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
           ? await db
               .prepare(
                 `UPDATE review_targets
-                    SET repo_id = ?, repo_owner = ?, repo_name = ?, updated_at = datetime('now')
+                    SET repo_id = ?, repo_owner = ?, repo_name = ?, updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
                   WHERE app_id = ?
                     AND id = ? AND repo_id IS NULL AND repo_owner IS NULL AND repo_name IS NULL
                     AND deleted_at IS NULL
@@ -1327,7 +1327,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
           : await db
               .prepare(
                 `UPDATE review_targets
-                    SET repo_id = ?, repo_owner = ?, repo_name = ?, updated_at = datetime('now')
+                    SET repo_id = ?, repo_owner = ?, repo_name = ?, updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
                   WHERE id = ? AND repo_id IS NULL AND deleted_at IS NULL
                     AND NOT EXISTS (SELECT 1 FROM review_targets x
                                      WHERE x.app_id = review_targets.app_id
@@ -1360,7 +1360,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
           `UPDATE review_targets
               SET review_enabled = ?,
                   review_config_override_mask = review_config_override_mask | ${REVIEW_CONFIG_OVERRIDE_BITS.review_enabled},
-                  updated_at = datetime('now')
+                  updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
             WHERE ${LIVE_TARGET}`,
         )
         .bind(enabled ? 1 : 0, targetId, workspaceId)
@@ -1451,7 +1451,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       if (assignments.length === 0) return false;
       const res = await db
         .prepare(
-          `UPDATE review_targets SET ${assignments.join(", ")}, updated_at = datetime('now')
+          `UPDATE review_targets SET ${assignments.join(", ")}, updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
            WHERE ${LIVE_TARGET}`,
         )
         .bind(...values, targetId, workspaceId)
@@ -1484,7 +1484,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       const results = await db.batch([
         db
           .prepare(
-            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
              WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL AND updated_at = ?
                AND EXISTS (SELECT 1 FROM workspace_members wm
                              JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL

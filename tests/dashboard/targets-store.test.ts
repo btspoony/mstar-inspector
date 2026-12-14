@@ -1043,20 +1043,34 @@ describe("setReviewConfig", () => {
     expect(await store.remove(WS, targetId, actorId, stamp)).toBe("not_found");
   });
 
-  test("a stale remove stamp cannot delete a row revived since its lookup", async () => {
+  test("a stale remove stamp cannot delete a row revived within the same second", async () => {
     const db = createMigratedTestD1();
     seedBot(db, "bot-stale-remove");
     const targetId = seedTarget(db, { id: "t-stale-remove", botId: "bot-stale-remove", repoId: 10601, repoOwner: "acme", repoName: "widgets" });
     const store = createTargetsStore(db);
     const actorId = seedWorkspaceMember(db, WS, "mallory", "owner");
+    // The stale lookup stamp is the second-precision wall clock; the detach and
+    // the production revival below land inside that same second.
+    db.raw.prepare("UPDATE review_targets SET updated_at = datetime('now') WHERE id = ?").run(targetId);
     const stamp = targetUpdatedAt(db, targetId);
+    expect(stamp).not.toMatch(/\.\d{3}$/);
 
     db.raw
       .prepare("UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
       .run(targetId);
-    db.raw
-      .prepare("UPDATE review_targets SET deleted_at = NULL, updated_at = datetime('now', '+1 second') WHERE id = ?")
-      .run(targetId);
+    const revived = await store.create({
+      workspaceId: WS,
+      botId: "bot-stale-remove",
+      repoId: 10601,
+      repoOwner: "acme",
+      repoName: "widgets",
+      createdBy: "octocat",
+      mode: "self-hosted",
+    });
+    expect(revived.outcome).toBe("created");
+    const revivedStamp = targetUpdatedAt(db, targetId);
+    expect(revivedStamp).toMatch(/\.\d{3}$/);
+    expect(revivedStamp).not.toBe(stamp);
 
     expect(await store.remove(WS, targetId, actorId, stamp)).toBe("not_found");
     expect(targetRow(db, targetId).deleted_at).toBeNull();

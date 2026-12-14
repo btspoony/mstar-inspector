@@ -2164,7 +2164,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .bind(id),
         db
           .prepare(
-            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
              WHERE app_id = ?1 AND deleted_at IS NULL AND ${deletable}`,
           )
           .bind(id),
