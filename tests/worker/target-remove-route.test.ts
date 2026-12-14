@@ -135,13 +135,6 @@ async function world(
       "UPDATE review_targets SET review_enabled = 1, review_drafts = 1, review_trigger_mode = 'every_push' WHERE id = ?",
     )
     .run(targetId);
-  db.raw
-    .prepare(
-      `INSERT INTO installation_repo_claims
-         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-       VALUES (?, ?, ?, 'default', 'acme', 'api', ?, datetime('now'))`,
-    )
-    .run(appId, INSTALLATION, REPO_ID, malloryUserId);
   // One historical review the detach must keep attached to the target.
   db.raw
     .prepare(
@@ -191,6 +184,7 @@ const targetRow = (db: TestD1, targetId: string) => {
   return row;
 };
 
+/** The legacy claim table stays runtime-unused: no route writes or deletes its rows. */
 const claimCount = (db: TestD1, appId: string) => {
   const row = db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims WHERE app_id = ?").get(appId) as {
     n: number;
@@ -230,7 +224,7 @@ async function signAndDeliver(env: Env, appId: string): Promise<Response> {
 }
 
 describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
-  test("a manager detaches the target: claim released, installation and history retained", async () => {
+  test("a manager detaches the target: installation fact and history retained", async () => {
     const w = await world();
 
     const res = await post(removePath(w.targetId), "mallory", w.env);
@@ -261,7 +255,7 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
 
     expect(res.status).toBe(403);
     expect(targetRow(w.db, w.targetId).deleted_at).toBeNull();
-    expect(claimCount(w.db, w.appId)).toBe(1);
+    expect(claimCount(w.db, w.appId)).toBe(0);
   });
 
   test("another workspace's target answers 404 with zero writes", async () => {
@@ -292,22 +286,14 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
     expect(delivery.outcome).toBe("ignored");
   });
 
-  test("a concurrent repeat after re-claiming cannot delete the newly acquired claim", async () => {
+  test("a concurrent repeat after the first detach answers 404 and writes nothing", async () => {
     let interleaved = false;
     const w = await world({
-      beforeRemoveBatch: ({ db, appId, targetId, malloryUserId }) => {
+      beforeRemoveBatch: ({ db, targetId }) => {
         // This request already passed the route's live-target lookup. Now the
-        // first request's detach lands, and the same workspace claims the repo
-        // again before this repeat's batch runs.
+        // first request's detach lands before this repeat's batch runs.
         interleaved = true;
         db.raw.prepare("UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?").run(targetId);
-        db.raw
-          .prepare(
-            `INSERT INTO installation_repo_claims
-               (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-             VALUES (?, ?, ?, 'default', 'acme', 'api', ?, datetime('now'))`,
-          )
-          .run(appId, INSTALLATION, REPO_ID, malloryUserId);
       },
     });
 
@@ -315,7 +301,8 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
 
     expect(interleaved).toBe(true);
     expect(repeat.status).toBe(404);
-    expect(claimCount(w.db, w.appId)).toBe(1);
+    expect(claimCount(w.db, w.appId)).toBe(0);
+    expect(installationFactCount(w.db, w.appId)).toBe(1);
   });
 
   test("a demotion landing between the route check and the batch refuses 403 with zero writes", async () => {
@@ -331,7 +318,7 @@ describe("POST /dashboard/:workspaceRef/api/targets/:targetId/remove", () => {
 
     expect(res.status).toBe(403);
     expect(targetRow(w.db, w.targetId).deleted_at).toBeNull();
-    expect(claimCount(w.db, w.appId)).toBe(1);
+    expect(claimCount(w.db, w.appId)).toBe(0);
   });
 
   test("re-adding after detach revives the same target id with its history", async () => {
