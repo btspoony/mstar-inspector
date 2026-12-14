@@ -2363,8 +2363,8 @@ export const ADD_REPOSITORY_LIMIT = 25;
 /**
  * One option of the installation-repositories walk: the repository, whether
  * THIS workspace already has a live target for it (the dialog's "added" lock),
- * and whether the workspace already holds the claim. `claim_state: "unclaimed"`
- * rows are selectable and start the GitHub authorization on submit; `claimed`
+ * and whether the workspace already added it. Rows this workspace has not added
+ * are selectable and start the GitHub authorization on submit; the already-added
  * ones are created directly.
  */
 export type InstallationRepository = InstallationRepositoryOption & {
@@ -2418,8 +2418,10 @@ export function parseTargets(data: unknown): TargetListRow[] | null {
 /**
  * The installation-repositories face. `degraded` says some installation failed
  * while the rest answered, so the dialog can offer what it has and say so.
- * `claimed` is the bot-wide duplicate predicate the insert will apply: a row
- * without it would be offered as selectable and could only fail.
+ * `claimed` is the bot-wide duplicate predicate the insert will apply: a
+ * repository this workspace already added, or one another workspace's live
+ * target holds. A row without it would be offered as selectable and could only
+ * fail.
  */
 export function parseInstallationRepositories(
   data: unknown,
@@ -2443,7 +2445,7 @@ export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: st
  * The add flow's authorization handoff: the GitHub App-user authorize URL and
  * the repository ids the whole batch will be authorized for. The server writes
  * nothing when it answers this; the dialog navigates and the App-user callback
- * claims and creates the repositories.
+ * creates the repositories.
  */
 export type RepositoryAuthorization = { authorizeUrl: string; repoIds: number[] };
 
@@ -2468,7 +2470,7 @@ export function authorizationRedirectHref(base: string, authorizeUrl: string): s
 /**
  * `POST /api/targets` body. `duplicates` is the partial outcome the dialog
  * reports: the rows in `created` are written, the listed repositories are not.
- * `authorization` is the unclaimed-batch handoff (zero writes): the dialog
+ * `authorization` is the not-yet-added-batch handoff (zero writes): the dialog
  * validates its URL and navigates to GitHub.
  *
  * A refusal arrives in one of two shapes and both must survive parsing, or the
@@ -2486,9 +2488,9 @@ export function parseTargetCreate(body: string): {
   created: CreatedTarget[];
   duplicates: InstallationRepositoryOption[];
   refused: InstallationRepositoryOption[];
-  /** Repo ids the claim gate named (`target_repo_unclaimed`'s `repo_ids`). */
+  /** Repo ids the admission gate named (`target_repo_unclaimed`'s `repo_ids`). */
   unclaimedRepoIds: number[];
-  /** The unclaimed-batch authorization handoff, or `null` for an ordinary answer. */
+  /** The not-yet-added-batch authorization handoff, or `null` for an ordinary answer. */
   authorization: RepositoryAuthorization | null;
   error: string | null;
   refusal: boolean;
@@ -2561,7 +2563,7 @@ export function parseTargetCreate(body: string): {
 }
 
 /**
- * The claim gate's two refusal shapes, resolved to the dialog copy they
+ * The admission gate's two refusal shapes, resolved to the dialog copy they
  * render: `target_repo_unclaimed` (a `404` carrying `repo_ids`, with or
  * without the partial `created` settlement) and `repository_not_installed` (a
  * `400` carrying the same `repo_ids` for repositories the App's installations

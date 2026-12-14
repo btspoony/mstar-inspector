@@ -552,7 +552,7 @@ describe("add-repository dialog (static SSR)", () => {
     expect(confirmDisabled(markup)).toBe(false);
   });
 
-  test("an unclaimed refusal parses the 404 shape and names the repositories", () => {
+  test("the not-yet-added refusal parses the 404 shape and names the repositories", () => {
     expect(
       parseTargetCreate(JSON.stringify({ error: "target_repo_unclaimed", repo_ids: [802] })),
     ).toEqual({
@@ -591,7 +591,7 @@ describe("add-repository dialog (static SSR)", () => {
     expect(confirmDisabled(markup)).toBe(false);
   });
 
-  test("the refusal copy distinguishes unclaimed from not-installed", () => {
+  test("the refusal copy distinguishes not-yet-added from not-installed", () => {
     const names = "acme/web";
     const nameOf = (repoId: number): string | null => (repoId === 802 ? names : null);
     expect(
@@ -1198,7 +1198,7 @@ describe("add-repository dialog (mounted)", () => {
     }
   });
 
-  test("a repository the server marks claimed renders Added and is never selectable", async () => {
+  test("a repository the server reports as already added renders Added and is never selectable", async () => {
     const view = await mountTargets(
       createElement(AddRepositoryDialog, {
         locale: "en",
@@ -1230,7 +1230,7 @@ describe("add-repository dialog (mounted)", () => {
     }
   });
 
-  test("an existing target and a server-claimed row are both tagged Added; an unclaimed row stays selectable", async () => {
+  test("an existing target and a server-reported added row are both tagged Added; a not-yet-added row stays selectable", async () => {
     const view = await mountTargets(
       createElement(AddRepositoryDialog, {
         locale: "en",
@@ -1566,7 +1566,7 @@ describe("the list failure face", () => {
 
       await view.click(addButton as unknown as DomElement | undefined);
       // The read starts with the dialog, so the App step states that it is
-      // loading instead of claiming the workspace has no App.
+      // loading instead of asserting the workspace has no App.
       expect(view.dialog()?.textContent ?? "").toContain(t("en", "common.loading"));
       expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.addDialog.noApps"));
 
