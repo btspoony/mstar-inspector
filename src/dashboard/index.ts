@@ -7254,7 +7254,7 @@ type AuthorizationResultRow = {
  * what it refused, both by name, plus the way back to the workspace's
  * repository list. It renders inside the callback instead of a redirect, so no
  * result cookie or extra endpoint is needed; the page carries no cross-workspace
- * claim state.
+ * admission state.
  */
 export function repositoryAuthorizationResultPage(input: {
   locale: Locale;
@@ -7303,9 +7303,8 @@ export function repositoryAuthorizationResultPage(input: {
  *   reach, skipping ones another live workspace owns;
  * - `add-repositories` re-lists each installation with the USER token, keeps
  *   only the selected repositories GitHub still shows with `permissions.admin`,
- *   and claims + creates each of them (an already-admitted repository is
- *   created directly). Per-repository refusals are reported; earlier successes
- *   stay written.
+ *   and creates each of them (an already-admitted repository needs no admin
+ *   bit). Per-repository refusals are reported; earlier successes stay written.
  *
  * Every refusal answers an error/notice page and writes nothing. The state
  * cookie is expired as the FIRST header of every answer, so one callback can
@@ -7551,7 +7550,7 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   const listings = new Map<number, Map<number, { owner: string; name: string; admin: boolean }>>();
   for (const installationId of installationIds) {
     // A removed row, or a live legacy binding of another workspace, refuses:
-    // this installation's repositories are not this workspace's to claim.
+    // this installation's repositories are not this workspace's to add.
     const binding = await apps.getInstallationBinding(app.id, installationId);
     if (binding !== null && binding.removed_at !== null) {
       return fail("common.oauth.bindUnavailable", 404, "installation_removed");
@@ -7988,13 +7987,13 @@ type WalkedInstallationRepos = {
   /** Every listed repository of the walked installations, by id. */
   byRepoId: Map<number, InstallationRepository>;
   installations: Array<{ installationId: number; legacy: boolean }>;
-  /** Listed and already admitted here (claim, legacy binding, or App ownership): creation needs no authorization. */
+  /** Listed and directly admissible here (live target, legacy binding, or App ownership): creation needs no authorization. */
   usableRepoIds: Set<number>;
   /** Listed but not admitted: selecting one starts the App-user authorization. */
   availableRepoIds: Set<number>;
   /** Listed but held by another workspace: hidden from the dialog and refused as unclaimed. */
   takenRepoIds: Set<number>;
-  /** The installation that admitted each usable repository — the write-time claim gate's legacy branch is bound to it. */
+  /** The installation that admitted each usable repository — the write-time admission gate's legacy branch is bound to it. */
   admittedBy: Map<number, number>;
   /** The installation that LISTED each repository — the authorization request pairs it with the repository. */
   installationByRepo: Map<number, number>;
@@ -8006,8 +8005,8 @@ type InstallationReposCacheBucket = {
   version: number;
   /**
    * Keys are `appId\0installationId`: ONLY GitHub's own listing is cached.
-   * Workspace facts (claims, live targets, legacy bindings) are re-read on
-   * every response, so another isolate's claim cannot leak through this cache.
+   * Workspace facts (live targets, legacy bindings) are re-read on every
+   * response, so another isolate's target cannot leak through this cache.
    */
   entries: Map<string, { expiresAt: number; value: InstallationRepository[] }>;
 };
@@ -8092,18 +8091,23 @@ async function walkInstallationRepositories(
   const owner = app.workspace_id === workspaceId;
   const targets = createTargetsStore(db);
   // Repositories this workspace already holds: the live target is the
-  // ownership fact, so a listed one needs no new authorization.
-  const ownRepoIds = owner
+  // ownership fact (numeric id, or a legacy name-only row matched by
+  // owner/name), so a listed one needs no new authorization.
+  const ownRepos = owner
     ? null
-    : new Set(
-        (await targets.listLiveByWorkspaceBot(app.id, workspaceId))
-          .map((target) => target.repo_id)
-          .filter((repoId): repoId is number => repoId !== null),
-      );
+    : { ids: new Set<number>(), names: new Set<string>() };
+  if (ownRepos !== null) {
+    for (const target of await targets.listLiveByWorkspaceBot(app.id, workspaceId)) {
+      if (target.repo_id !== null) ownRepos.ids.add(target.repo_id);
+      else if (target.repo_owner !== null && target.repo_name !== null) {
+        ownRepos.names.add(`${target.repo_owner}/${target.repo_name}`.toLowerCase());
+      }
+    }
+  }
   const [visibleInstallations, takenRepoIds, takenRepoNames, boundElsewhere] = await Promise.all([
     installationsVisibleTo(apps, app, workspaceId),
     // Repository-level ownership filtering applies to the App owner too: an
-    // installation's account does not make another workspace's claim this
+    // installation's account does not make another workspace's target this
     // workspace's option.
     apps.listTakenRepoIds(app.id, workspaceId),
     apps.listTakenRepoNames(app.id, workspaceId),
@@ -8196,10 +8200,10 @@ async function walkInstallationRepositories(
       continue;
     }
     for (const repository of repositories) {
-      // Another workspace's claim or live target is not this workspace's
-      // option — for the App owner as well: keep the id (so a submit answers
-      // 404) and nothing else. A legacy name-only target matches the walked
-      // canonical identity case-insensitively.
+      // Another workspace's live target is not this workspace's option —
+      // for the App owner as well: keep the id (so a submit answers 404) and
+      // nothing else. A legacy name-only target matches the walked canonical
+      // identity case-insensitively.
       if (
         takenRepoIds.has(repository.repo_id) ||
         takenRepoNames.has(`${repository.owner}/${repository.name}`.toLowerCase())
@@ -8211,7 +8215,13 @@ async function walkInstallationRepositories(
       if (!installationByRepo.has(repository.repo_id)) {
         installationByRepo.set(repository.repo_id, installation.installation_id);
       }
-      if (legacyInstallation.get(installation.installation_id) === true || owner || (ownRepoIds !== null && ownRepoIds.has(repository.repo_id))) {
+      if (
+        legacyInstallation.get(installation.installation_id) === true ||
+        owner ||
+        (ownRepos !== null &&
+          (ownRepos.ids.has(repository.repo_id) ||
+            ownRepos.names.has(`${repository.owner}/${repository.name}`.toLowerCase())))
+      ) {
         usableRepoIds.add(repository.repo_id);
         admittedBy.set(repository.repo_id, installation.installation_id);
       } else {
@@ -8269,9 +8279,9 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
     }
   }
   return c.json({
-    // Accessible repositories, claimed or not: an unclaimed one is offered and
-    // its submit starts the authorization. Repositories another workspace
-    // holds never reach this list.
+    // Accessible repositories, directly admissible or not: an unadmissible one
+    // is offered and its submit starts the authorization. Repositories another
+    // workspace holds never reach this list.
     repositories: [...walked.byRepoId.values()]
       .filter((repository) => !walked.takenRepoIds.has(repository.repo_id))
       .map((repository) => ({
@@ -8314,7 +8324,7 @@ type RepositoryAdmissionRef = {
   installation_id: number;
   /** GitHub's user-token listing proved this login administers it. */
   admin: boolean;
-  /** A claim, legacy binding or App ownership already admits it. */
+  /** A live target, legacy binding or App ownership already admits it. */
   admitted: boolean;
 };
 
@@ -8355,11 +8365,11 @@ type AddRepositoriesOutcome =
  * callback. The plan/platform and shared-bot gates are written once here, so a
  * repository added after authorization cannot skip a rule the route enforces.
  *
- * Per repository: an already-admitted repository is created directly (claim
- * row, legacy binding or App ownership); otherwise GitHub's admin bit is the
- * authority to claim and create in one guarded batch. A refusal is per
- * repository — earlier successes stay written, later repositories are still
- * attempted, and the caller reports the exact list.
+ * Per repository: an already-admitted repository is created directly (live
+ * target, legacy binding or App ownership); otherwise GitHub's admin bit is
+ * the authority to create in one guarded batch. A refusal is per repository —
+ * earlier successes stay written, later repositories are still attempted, and
+ * the caller reports the exact list.
  */
 async function addRepositories(input: {
   db: DashboardDb;
@@ -8370,8 +8380,9 @@ async function addRepositories(input: {
   app: Pick<GithubAppRow, "id">;
   /**
    * `true` for the App-user callback. The route holds the actor guard alone:
-   * its compatibility admissions (a claim or legacy binding on a since-unshared
-   * App) are the claim gate's, not the App-catalog's, to decide.
+   * its compatibility admissions (a live target or legacy binding on a
+   * since-unshared App) are the admission gate's, not the App-catalog's, to
+   * decide.
    */
   recheckAppClaimability: boolean;
   repositories: readonly RepositoryAdmissionRef[];
@@ -8579,8 +8590,8 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     app,
     recheckAppClaimability: false,
     repositories: canonical.map((repository) => {
-      // The admission's own installation (legacy binding or claim) wins over
-      // the listing's: the write gate's legacy branch is bound to it.
+      // The admission's own installation (legacy binding or live target) wins
+      // over the listing's: the write gate's legacy branch is bound to it.
       const installationId =
         walked.admittedBy.get(repository.repo_id) ?? walked.installationByRepo.get(repository.repo_id);
       if (installationId === undefined) {
@@ -8589,14 +8600,14 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       return {
         ...repository,
         installation_id: installationId,
-        // The walk admitted every remaining selection (claimed, legacy-bound
-        // or owned), so the loop's create path is the only one that runs here.
+        // The walk admitted every remaining selection (live target,
+        // legacy-bound or owned), so the loop's create path runs here.
         admin: true,
         admitted: true,
       };
     }),
   });
-  // The write loop may have changed the claim/target facts the walk caches;
+  // The write loop may have changed the target facts the walk caches;
   // invalidate even for partial refusals so the next dialog read is fresh.
   invalidateInstallationReposCache(c, app.id);
   if (!outcome.ok) {
@@ -8620,7 +8631,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       409,
     );
   }
-  // The write re-checked the plan/platform and claim rules inside its own
+  // The write re-checked the plan/platform and admission rules inside its own
   // batch: a downgrade during the walk refuses there, not as a duplicate.
   // Rows already created stay written and every refusal is named.
   const unclaimed = outcome.refused.filter((repository) => repository.reason === "repo_unclaimed");

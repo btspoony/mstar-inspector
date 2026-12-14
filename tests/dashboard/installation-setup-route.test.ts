@@ -33,7 +33,7 @@ const GITHUB_APP_ID = 9601;
 const INSTALLATION = 6101;
 const BIND_COOKIE = "__Host-mstar-bind-state";
 const APP_STATE_COOKIE = "__Host-mstar-app-user-state";
-/** The APP's stored OAuth client id — what the repo-claim start authorizes with. */
+/** The APP's stored OAuth client id — what the App-user authorization starts with. */
 const APP_CLIENT_ID = "app-setup-client-id";
 const TEST_KEY = Buffer.alloc(32, 13).toString("base64");
 
@@ -76,7 +76,7 @@ async function seedApp(
   options: {
     scope?: "owned" | "shared";
     deleted?: boolean;
-    /** A stored OAuth credential: the repo-claim face's precondition. */
+    /** A stored OAuth credential: the App-user authorization's precondition. */
     clientSecret?: boolean;
     /** `null` with a secret means an incomplete credential (409 on the POST). */
     clientId?: string | null;
@@ -176,7 +176,7 @@ async function world(
     removed?: boolean;
     deleted?: boolean;
     second?: boolean;
-    /** The App stores an OAuth credential (the repo-claim face). */
+    /** The App stores an OAuth credential (the App-user authorization's precondition). */
     clientSecret?: boolean;
     /** `null` with `clientSecret: true` is an incomplete credential. */
     clientId?: string | null;
@@ -217,8 +217,10 @@ const setupPath = (installationId: number | string = INSTALLATION, workspace?: s
 
 /**
  * Every table a refused setup visit must leave untouched. The route only
- * reads; the claim is `completeInstallationBind`'s write, so a refusal that
- * changed any of these is a regression the count alone would hide.
+ * reads; the bind is `completeInstallationBind`'s write, so a refusal that
+ * changed any of these is a regression the count alone would hide. The
+ * retired claim table is snapshotted with the rest: setup neither reads it nor
+ * deletes it.
  */
 const written = (db: TestD1): string =>
   JSON.stringify({
@@ -386,6 +388,25 @@ describe("GET /setup/{appId}", () => {
     expect(html).not.toContain('class="repo"');
     expect(html).not.toContain("data-slot=\"claim");
     expect(html).not.toContain("Claim");
+    expect(written(db)).toBe(before);
+  });
+
+  test("a pre-existing legacy claim row neither shapes the page nor is removed", async () => {
+    const db = await world();
+    const alice = db.raw.query("SELECT id FROM users WHERE github_login = 'alice'").get() as { id: string };
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, ?, 7001, ?, 'acme', 'legacy', ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(APP, INSTALLATION, OWNER, alice.id);
+    const before = written(db);
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expectTaskShell(html, t("en", "settings.setupConfirmHeading"));
+    expect(html).toContain(`name="workspace" value="${OWNER}"`);
     expect(written(db)).toBe(before);
   });
 
