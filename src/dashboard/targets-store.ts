@@ -1469,26 +1469,29 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
      *
      * The guard lives INSIDE the batch: the soft-delete re-checks that the
      * actor still holds a live owner/admin membership, so a demotion between
-     * the route's check and this write changes zero rows. The probe names a
-     * zero-change refusal as `forbidden` (lost authority) vs `not_found`
-     * (already gone).
+     * the route's check and this write changes zero rows, and it requires the
+     * row's `updated_at` to still equal the caller's lookup stamp, so a detach
+     * followed by a revival between lookup and batch also changes zero rows.
+     * The probe names a zero-change refusal as `forbidden` (lost authority)
+     * vs `not_found` (already gone or superseded).
      */
     async remove(
       workspaceId: string,
       targetId: string,
       actorUserId: string,
+      expectedUpdatedAt: string,
     ): Promise<"removed" | "not_found" | "forbidden"> {
       const results = await db.batch([
         db
           .prepare(
             `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL
+             WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL AND updated_at = ?
                AND EXISTS (SELECT 1 FROM workspace_members wm
                              JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
                             WHERE wm.workspace_id = review_targets.workspace_id
                               AND wm.user_id = ? AND wm.role IN ('owner','admin'))`,
           )
-          .bind(targetId, workspaceId, actorUserId),
+          .bind(targetId, workspaceId, expectedUpdatedAt, actorUserId),
         db
           .prepare(
             `SELECT EXISTS (SELECT 1 FROM workspace_members wm

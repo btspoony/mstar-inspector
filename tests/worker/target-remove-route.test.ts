@@ -39,13 +39,13 @@ function makeEnv(db: TestD1, options: { beforeRemoveBatch?: () => void } = {}): 
     ? db
     : {
         raw: db.raw,
-        prepare: db.prepare.bind(db),
-        batch: (statements: Parameters<TestD1["batch"]>[0]) => {
-          // The remove route's only batch is the detach pair; fire the
-          // concurrent writer right before it executes.
-          hook();
-          return db.batch(statements);
+        prepare: (query: string) => {
+          // The detach UPDATE is prepared only after the route's live-target
+          // lookup; fire the concurrent writer before the batch can run it.
+          if (query.includes("UPDATE review_targets SET deleted_at")) hook();
+          return db.prepare(query);
         },
+        batch: db.batch.bind(db),
       } as unknown as TestD1;
   const env = {
     REVIEW_QUEUE: { send } as unknown as Env["REVIEW_QUEUE"],

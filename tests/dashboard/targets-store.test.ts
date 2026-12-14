@@ -118,6 +118,12 @@ function targetRow(db: TestD1, targetId: string): TargetRowSnapshot {
   return row;
 }
 
+function targetUpdatedAt(db: TestD1, targetId: string): string {
+  return (db.raw.query("SELECT updated_at FROM review_targets WHERE id = ?").get(targetId) as {
+    updated_at: string;
+  }).updated_at;
+}
+
 function targetCount(db: TestD1): number {
   return (db.raw.query("SELECT COUNT(*) AS n FROM review_targets").get() as { n: number }).n;
 }
@@ -163,7 +169,7 @@ describe("tenant reads bind workspace_id", () => {
     const actorId = seedWorkspaceMember(db, WS, "mallory", "owner");
 
     expect(await store.setReviewEnabled(WS, targetId, false)).toBe(false);
-    expect(await store.remove(WS, targetId, actorId)).toBe("not_found");
+    expect(await store.remove(WS, targetId, actorId, targetUpdatedAt(db, targetId))).toBe("not_found");
     expect(await store.setReviewConfig(WS, targetId, { triggerMode: "manual" })).toBe(false);
     expect(await store.setReviewConfig(WS, targetId, { follow: 1 })).toBe(false);
     expect(await store.getInWorkspace(WS, targetId)).toBeNull();
@@ -1030,10 +1036,30 @@ describe("setReviewConfig", () => {
     const store = createTargetsStore(db);
     const actorId = seedWorkspaceMember(db, WS, "mallory", "owner");
 
-    expect(await store.remove(WS, targetId, actorId)).toBe("removed");
+    const stamp = targetUpdatedAt(db, targetId);
+    expect(await store.remove(WS, targetId, actorId, stamp)).toBe("removed");
     expect(targetRow(db, targetId).deleted_at).not.toBeNull();
     expect(await store.getInWorkspace(WS, targetId)).toBeNull();
-    expect(await store.remove(WS, targetId, actorId)).toBe("not_found");
+    expect(await store.remove(WS, targetId, actorId, stamp)).toBe("not_found");
+  });
+
+  test("a stale remove stamp cannot delete a row revived since its lookup", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-stale-remove");
+    const targetId = seedTarget(db, { id: "t-stale-remove", botId: "bot-stale-remove", repoId: 10601, repoOwner: "acme", repoName: "widgets" });
+    const store = createTargetsStore(db);
+    const actorId = seedWorkspaceMember(db, WS, "mallory", "owner");
+    const stamp = targetUpdatedAt(db, targetId);
+
+    db.raw
+      .prepare("UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
+      .run(targetId);
+    db.raw
+      .prepare("UPDATE review_targets SET deleted_at = NULL, updated_at = datetime('now', '+1 second') WHERE id = ?")
+      .run(targetId);
+
+    expect(await store.remove(WS, targetId, actorId, stamp)).toBe("not_found");
+    expect(targetRow(db, targetId).deleted_at).toBeNull();
   });
 
   test("detach keeps the legacy binding row and the target's history", async () => {
@@ -1063,7 +1089,7 @@ describe("setReviewConfig", () => {
     const store = createTargetsStore(db);
     const actorId = seedWorkspaceMember(db, WS, "mallory", "owner");
 
-    expect(await store.remove(WS, targetId, actorId)).toBe("removed");
+    expect(await store.remove(WS, targetId, actorId, targetUpdatedAt(db, targetId))).toBe("removed");
     expect(targetRow(db, targetId).deleted_at).not.toBeNull();
     // The installation binding is an installation fact: detach never touches it.
     expect(
