@@ -8230,7 +8230,7 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
     member.scope,
   );
   if (!app) return c.json({ error: "unknown app" }, 404);
-  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  // Repository names/ids are member-readable; adding and reviewing keep their own gates.
   const refresh = c.req.query("refresh") === "1";
   const walked = await walkInstallationRepositories(
     member.db,

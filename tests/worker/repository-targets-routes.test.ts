@@ -609,14 +609,17 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
     expect(await res.json()).toEqual({ error: "installation_repositories_unavailable" });
   });
 
-  test("a plain member is refused and no installation is walked", async () => {
+  test("a plain member reads repository names and ids", async () => {
     const { db } = await seededWorld({ installations: [51] });
-    const calls = stubRepositories({ 51: [{ id: 701, name: "api", owner: "acme" }] });
+    stubRepositories({ 51: [{ id: 701, name: "api", owner: "acme" }] });
 
     const res = await get(db, `/dashboard/default/api/apps/${APP_ID}/installation-repositories`, "trudy");
 
-    expect(res.status).toBe(403);
-    expect(calls).toHaveLength(0);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      repositories: [{ repo_id: 701, owner: "acme", name: "api", claimed: false, claim_state: "claimed" }],
+      degraded: false,
+    });
   });
 });
 
