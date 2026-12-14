@@ -635,9 +635,10 @@ function countOf(result: AppsStoreBatchResult): number {
 
 /**
  * The legacy installation-wide bind: the secret-less compatibility path, which
- * admits every repository of the installation to its bound workspace. The only
- * other admission fact is now the live target, so there is no second claim
- * surface to exclude.
+ * admits every repository of the installation to its bound workspace. The first
+ * binder of a live installation wins (the `bound_workspace_id` guard below); a
+ * later attachment of the same installation by another workspace does not undo
+ * that binding — the walk filters an installation bound elsewhere.
  */
 function bindUpdate(
   db: AppsStoreD1,
@@ -2683,15 +2684,20 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     /**
      * THE delivery predicate: may `workspaceId` review this delivery's
      * repository through `installationId`. One SELECT: a LIVE target row of
-     * that workspace matching the repository identity — the numeric id when the
-     * payload has one, and a name-only or all-null placeholder row by
-     * owner/name (the rows a FIRST delivery still has to bind) — AND the
-     * delivery admission: this workspace's attachment of that installation, a
-     * live legacy full-claim binding of it, or App ownership. A retired
-     * workspace's own facts admit nothing, and a KNOWN-REMOVED current
-     * installation refuses every branch. The target check keeps a delivery for
-     * another repository of the same workspace from riding on a live target it
-     * does not own.
+     * that workspace matching the repository identity, AND the delivery
+     * admission — this workspace's attachment of that installation, a live
+     * legacy full-claim binding of it, or App ownership. A retired workspace's
+     * own facts admit nothing, and a KNOWN-REMOVED current installation refuses
+     * every branch. The target check keeps a delivery for another repository of
+     * the same workspace from riding on a live target it does not own.
+     *
+     * Identity rows differ: a target that already carries the numeric id, or a
+     * name-only row this workspace added, is matched by that identity — an
+     * attachment is enough there. The bot's single all-NULL placeholder is NOT
+     * a repository anyone added, so it admits a first delivery only through
+     * standing admission (App ownership or a live legacy binding): a bare
+     * attachment must never let a delivery claim a repository the workspace
+     * never explicitly added.
      */
     async canUseRepo(
       appId: string,
@@ -2705,9 +2711,16 @@ export function createReviewBotsStore(db: AppsStoreD1) {
              AND EXISTS (SELECT 1 FROM review_targets t
                      WHERE t.app_id = ?1 AND t.workspace_id = ?5 AND t.deleted_at IS NULL
                        AND ((?2 IS NOT NULL AND t.repo_id = ?2)
-                         OR (t.repo_id IS NULL
-                             AND ((t.repo_owner IS NULL AND t.repo_name IS NULL)
-                               OR (lower(t.repo_owner) = lower(?3) AND lower(t.repo_name) = lower(?6)))))))
+                         OR (t.repo_id IS NULL AND t.repo_owner IS NOT NULL AND t.repo_name IS NOT NULL
+                             AND lower(t.repo_owner) = lower(?3) AND lower(t.repo_name) = lower(?6))
+                         OR (t.repo_id IS NULL AND t.repo_owner IS NULL AND t.repo_name IS NULL
+                             AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                                            JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
+                                           WHERE aw.app_id = ?1 AND aw.workspace_id = ?5)
+                               OR (?4 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
+                                            JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                                           WHERE i.app_id = ?1 AND i.installation_id = ?4
+                                             AND i.bound_workspace_id = ?5 AND i.removed_at IS NULL)))))))
                AS admitted`,
         )
         .bind(appId, repo.id, repo.owner, installationId, workspaceId, repo.name)

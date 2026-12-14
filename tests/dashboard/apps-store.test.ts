@@ -3108,7 +3108,8 @@ describe("the retired claim table is runtime-unused", () => {
     // Names that match no row are refused.
     expect(await store.canUseRepo("app-repo", OTHER, { id: 502, owner: "acme", name: "gadgets" }, INSTALL)).toBe(false);
 
-    // The all-null placeholder accepts a first delivery with only an id.
+    // The all-null placeholder is nobody's added repository: a bare attachment
+    // must not let a delivery claim it.
     db.raw
       .prepare(
         `INSERT INTO review_targets
@@ -3118,8 +3119,23 @@ describe("the retired claim table is runtime-unused", () => {
       )
       .run(OTHER, otherActor);
     expect(await store.canUseRepo("app-repo", OTHER, { id: 501, owner: "other-org", name: "api" }, INSTALL)).toBe(
-      true,
+      false,
     );
+    // A live legacy binding of the delivery installation is standing admission.
+    expect(
+      await store.bindInstallation("app-repo", INSTALL, OTHER, seedWorkspaceMember(db, OTHER, "binder", "owner")),
+    ).toBe("bound");
+    expect(await store.canUseRepo("app-repo", OTHER, { id: 501, owner: "other-org", name: "api" }, INSTALL)).toBe(true);
+    // App ownership is the other standing-admission branch.
+    db.raw
+      .prepare(
+        `INSERT INTO review_targets
+           (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
+            follow_workspace_defaults, created_by, created_at, updated_at)
+         VALUES ('t-owner-placeholder', ?, 'app-repo', 'placeholder', NULL, NULL, NULL, 1, ?, datetime('now'), datetime('now'))`,
+      )
+      .run(OWNER, otherActor);
+    expect(await store.canUseRepo("app-repo", OWNER, { id: 501, owner: "other-org", name: "api" }, INSTALL)).toBe(true);
   });
 
   test("hasStandingAdmission answers owner/legacy only, never a bare attachment", async () => {

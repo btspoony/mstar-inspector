@@ -1700,8 +1700,9 @@ describe("POST /webhook/:workspaceId/:appId — admission enforcement", () => {
     expect(placeholder.repo_owner).toBeNull();
     expect(placeholder.repo_name).toBeNull();
 
-    // The target workspace attaches installation 12: the same delivery now
-    // admits, binds the placeholder's identity, and enqueues.
+    // Attaching installation 12 is NOT enough for the all-null placeholder: an
+    // attachment proves visibility, never that this repository was added, so the
+    // delivery stays unauthorized and the row stays byte-identical.
     seedWorkspaceMember(db, OTHER_WS, "carl", "admin");
     db.raw
       .prepare(
@@ -1709,6 +1710,24 @@ describe("POST /webhook/:workspaceId/:appId — admission enforcement", () => {
       )
       .run(botId, OTHER_WS);
 
+    const attatched = await signedDelivery(db, botId, prPayload(801, 12), queue);
+
+    expect(attatched.status).toBe(200);
+    expect(await attatched.text()).toBe("ignored");
+    expect(sent).toHaveLength(0);
+    expect(
+      (db.raw.query("SELECT repo_id, repo_owner, repo_name FROM review_targets WHERE id = 'placeholder'").get() as {
+        repo_id: number | null;
+        repo_owner: string | null;
+        repo_name: string | null;
+      }),
+    ).toEqual({ repo_id: null, repo_owner: null, repo_name: null });
+
+    // A live legacy binding of the delivery installation is standing admission:
+    // the same delivery now binds the placeholder's identity and enqueues.
+    db.raw
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = ? AND installation_id = 12")
+      .run(OTHER_WS, botId);
     const admitted = await signedDelivery(db, botId, prPayload(801, 12), queue);
 
     expect(admitted.status).toBe(200);
