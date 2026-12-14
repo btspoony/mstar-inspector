@@ -87,7 +87,7 @@ Out of scope: review pipeline behaviour, billing and quota faces, cross-workspac
 
 | ID | Contract |
 |----|----------|
-| V1 | `403 forbidden` — a caller without the workspace owner/admin role on every write of this surface and on the aggregate read faces (insight summary, pull requests). The installation-repositories read is member-readable; its `?refresh=1` walk switch is honoured for managers only, so a member never triggers an uncached walk. |
+| V1 | `403 forbidden` — a caller without the workspace owner/admin role on every write of this surface and on the aggregate read faces (insight summary, pull requests). The installation-repositories read is member-readable; its `?refresh=1` walk switch is honoured for managers only. Members ignore it and reuse a warm cache, while a cold or expired cache still performs the GitHub walk and installation-token mint. |
 | V2 | `404 unknown app` / `404 unknown target` — unknown, foreign or soft-deleted subject; always zero writes. An unmatched path is the family's 404. |
 | V3 | `400` — `no repositories selected`, `invalid repository`, `repository_not_installed` (with `repo_ids`), the keyed settings validation 400s (including `invalid conflicting settings`), and `review_gate_unreadable`. A refused body stores nothing. |
 | V4 | `502 installation_repositories_unavailable` — the installation walk failed for every installation, or could not run at all. The dialog fills its inline error from it; the add write fails closed on it. |
