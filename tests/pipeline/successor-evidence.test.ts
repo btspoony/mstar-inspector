@@ -154,6 +154,7 @@ describe("§7.9 the successor transition", () => {
       sandboxId: attemptSandboxId("attempt-1"),
       activated: false,
       revoked: true,
+      persisted: false,
     });
 
     const db = createMigratedTestD1();

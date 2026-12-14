@@ -472,6 +472,36 @@ describe("the guard still refuses unproven stops", () => {
     };
     expect(await priorAttemptStopEvidence(db as never, unavailable, undefined, ATTEMPT_ID)).toBe("unavailable");
   });
+
+  test("a persisted result is a stop proof even while its container reports running", async () => {
+    const h = createConsumerHarness();
+    const { db } = await makeWorkflowDeps(h);
+    const at = Date.now();
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, at, null)).toBe("claimed");
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'persisted', launched_at_ms = ?, persisted_at_ms = ?, activated_ms = ?,
+                result_outcome = 'persisted', result_json = '{}'
+          WHERE attempt_id = ?`,
+      )
+      .run(at, at, at, ATTEMPT_ID);
+
+    let revoked = 0;
+    const running: (binding: unknown, id: string) => Promise<ReviewSandbox> = async () =>
+      ({
+        revoke: async () => {
+          revoked += 1;
+          return { revoked: false, running: true };
+        },
+      }) as unknown as ReviewSandbox;
+    expect(await priorAttemptStopEvidence(db as never, running, undefined, ATTEMPT_ID)).toBe("revoked");
+    expect(revoked).toBe(1);
+    const row = db.raw
+      .prepare("SELECT revoked_ms FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { revoked_ms: number | null } | null;
+    expect(row?.revoked_ms).not.toBeNull();
+  });
 });
 
 /** Cloudflare Workflows' non-stream step-return ceiling and its reserved headroom. */
