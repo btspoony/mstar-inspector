@@ -814,7 +814,7 @@ describe("review round regressions", () => {
     // listing hides it, so the refusal happens at the guarded write itself.
     legacyTarget(db, OTHER_WS, ACCOUNT, "repo-9011");
 
-    const outcome = await createReviewBotsStore(db).claimAndCreateTarget({
+    const outcome = await createReviewBotsStore(db).createAdmittedTarget({
       appId: APP,
       installationId: INSTALLATION,
       workspaceId: "default",
@@ -822,7 +822,7 @@ describe("review round regressions", () => {
       actorLogin: LOGIN,
       repo: { repoId: 9011, owner: ACCOUNT, name: "repo-9011" },
       mode: "self-hosted",
-      stamp: "2026-01-01T00:00:00.000Z",
+      repositoryProven: true,
     });
 
     expect(outcome.outcome).toBe("duplicate");
