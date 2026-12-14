@@ -111,7 +111,7 @@ Out of scope: review pipeline behaviour, billing and quota faces, cross-workspac
 | Sidebar, repository list rows, 所有仓库 row | visible | visible |
 | `GET …/api/targets` (list payload) | 200 | 200 |
 | `GET …/api/targets/:targetId`, `GET …/api/targets/all` | 200 (read-only face) | 200 |
-| `GET …/api/apps/:appId/installation-repositories` | 403 | 200 |
+| `GET …/api/apps/:appId/installation-repositories` | 200 — repository names/ids only; add and review stay manager-plus-proof | 200 |
 | `POST …/api/targets` (add repository) | 403 | 201, or `200 { authorization_required }` with zero writes when a selection is unclaimed |
 | `POST …/api/targets/:targetId`, `POST …/api/targets/defaults` | 403 | 200 |
 | `POST …/dashboard/:workspaceRef/api/targets/:targetId/remove` | 403 | 200 `{ removed: true }`; 404 unknown/foreign/removed |
