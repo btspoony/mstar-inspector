@@ -5,12 +5,14 @@ import "../../tests/helpers/cloudflare-workers-mock";
 import {
   acquireInflight,
   expireInflightStatement,
+  priorHardStopSql,
   readPriorHardStop,
   releaseInflight,
   type AcquireInflightOptions,
   type InflightKey,
 } from "./inflight-store";
 import { readAttemptCheckProof } from "./review-route-store";
+import { REMOTE_OBSERVED_RECOVERY_STATES, remoteObservedCheckPairSql } from "./check-pair-sql";
 import type { D1Like, D1StatementLike } from "./types";
 import { createMigratedTestD1, type TestD1 } from "../../tests/store/helpers";
 import { claim, seededDb, T0 } from "../../tests/worker/helpers/check-reconcile";
@@ -564,6 +566,31 @@ describe("post-deadline succession", () => {
     });
     expect(flips).toBe(1);
     expect(inflightAttemptIds(db)).toEqual([attemptId]);
+  });
+
+  test("settlement and succession accept exactly the same Check states (I-000888)", async () => {
+    // A proof-policy change must reach BOTH readers or neither: the succession
+    // fragment is the settlement fragment with the outer alias substituted, and
+    // the classifier accepts the same recovery-state set. Asserted over every
+    // state the column admits, so a one-sided edit turns this red.
+    const allStates = ["pending", "done", "remote-unconfirmed", "local-error", "suspended"];
+    const succession = priorHardStopSql("r", "?2");
+    const settlement = remoteObservedCheckPairSql("review_attempt_handoffs");
+    // The succession fragment is exactly the settlement one under its own alias.
+    expect(succession).toContain(settlement.replaceAll("review_attempt_handoffs", "r"));
+    const accepted: readonly string[] = REMOTE_OBSERVED_RECOVERY_STATES;
+    for (const state of allStates) {
+      expect(settlement.includes(`'${state}'`), state).toBe(accepted.includes(state));
+    }
+
+    // The classifier is the third reader of the same set: drive a real row
+    // through each state, with a terminal Check, and compare its answer.
+    for (const state of allStates) {
+      const db = seededDb();
+      const { attemptId } = await seedHardStopFixture(db, { recoveryState: state });
+      const proof = await readAttemptCheckProof(db, attemptId);
+      expect(proof === "remote-observed", state).toBe(accepted.includes(state));
+    }
   });
 
   test("an expired guard does not admit on a future deadline", async () => {

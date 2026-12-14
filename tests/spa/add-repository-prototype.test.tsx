@@ -381,10 +381,10 @@ describe("add-repository dialog prototype acceptance contract", () => {
     }));
     const shuffled = [sample[3]!, sample[0]!, sample[2]!, sample[1]!];
     expect(orderRepositoryApps(shuffled).map((app) => app.app_id)).toEqual([
-      170871484,
-      900102,
-      900309,
-      900205,
+      4110001,
+      4110002,
+      4110004,
+      4110003,
     ]);
     expect(orderRepositoryApps(sample).map((app) => app.app_id)).toEqual(
       FIXTURE.scenarios.multi.expectedCardOrder ?? [],
@@ -865,7 +865,7 @@ describe("add-repository dialog prototype acceptance contract", () => {
       ...baseMulti,
       repositoriesByApp: {
         ...baseMulti.repositoriesByApp,
-        "170871484": [
+        "4110001": [
           { repo_id: 501, owner: "acme", name: "already-added-first", added: true, claimed: false },
           { repo_id: 502, owner: "acme", name: "enabled-alpha", added: false, claimed: false },
           { repo_id: 503, owner: "acme", name: "claimed-middle", added: false, claimed: true },
@@ -980,11 +980,11 @@ describe("add-repository dialog prototype acceptance contract", () => {
       const primaryCard = () =>
         view
           .dialog()
-          ?.querySelector('[data-slot="add-app-card"][data-app-id="170871484"]') as unknown as DomElement | null;
+          ?.querySelector('[data-slot="add-app-card"][data-app-id="4110001"]') as unknown as DomElement | null;
       const secondaryCard = () =>
         view
           .dialog()
-          ?.querySelector('[data-slot="add-app-card"][data-app-id="900102"]') as unknown as DomElement | null;
+          ?.querySelector('[data-slot="add-app-card"][data-app-id="4110002"]') as unknown as DomElement | null;
 
       expect(primaryCard() !== null).toBe(true);
       expect(secondaryCard() !== null).toBe(true);

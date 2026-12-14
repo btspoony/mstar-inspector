@@ -167,7 +167,7 @@ describe("flow-section idiom", () => {
     createElement(
       FlowSection,
       { title: "App info", subtitle: "GitHub identity cache" },
-      createElement("p", null, "4482910"),
+      createElement("p", null, "4110001"),
     ),
   );
 
@@ -196,7 +196,7 @@ describe("flow-section idiom", () => {
     expect(headerClasses).toContain("flex-col");
     expect(headerClasses).not.toContain("justify-between");
     expect(markup).toContain("GitHub identity cache");
-    expect(markup).toContain("4482910");
+    expect(markup).toContain("4110001");
   });
 });
 

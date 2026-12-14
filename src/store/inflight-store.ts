@@ -1,3 +1,4 @@
+import { remoteObservedCheckPairSql } from "./check-pair-sql";
 import type { D1Like, D1StatementLike } from "./types";
 
 /**
@@ -73,12 +74,7 @@ export function priorHardStopSql(alias: string, nowBind: string): string {
   return `EXISTS (SELECT 1 FROM review_attempt_handoffs h
            WHERE h.attempt_id = ${alias}.attempt_id
              AND h.deadline_ms IS NOT NULL AND h.deadline_ms <= ${nowBind})
-  AND EXISTS (SELECT 1 FROM review_launches l
-                JOIN review_checks c
-                  ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
-               WHERE l.attempt_id = ${alias}.attempt_id
-                 AND c.terminal_ms IS NOT NULL
-                 AND c.recovery_state IN ('done', 'remote-unconfirmed'))`;
+  AND ${remoteObservedCheckPairSql(alias)}`;
 }
 
 /**

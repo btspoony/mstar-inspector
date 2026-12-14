@@ -36,14 +36,19 @@
   "scenarios": {
     "multi": {
       "locked": false,
-      "defaultAppId": 170871484,
-      "expectedSelectedAppId": 170871484,
+      "defaultAppId": 4110001,
+      "expectedSelectedAppId": 4110001,
       "step2Enabled": true,
-      "expectedCardOrder": [170871484, 900102, 900205, 900309],
+      "expectedCardOrder": [
+        4110001,
+        4110002,
+        4110003,
+        4110004
+      ],
       "apps": [
         {
           "id": "bot-woods-inspector",
-          "github_app_id": 170871484,
+          "github_app_id": 4110001,
           "name": "Wood's Inspector",
           "slug": "woods-inspector",
           "avatar_url": null,
@@ -57,11 +62,13 @@
             "confirmed": true,
             "ready_bot_count": 1
           },
-          "account_logins": ["btspoony"]
+          "account_logins": [
+            "octo-owner"
+          ]
         },
         {
           "id": "bot-platform-official",
-          "github_app_id": 900102,
+          "github_app_id": 4110002,
           "name": "Morning Star Official",
           "slug": "morning-star-official",
           "avatar_url": null,
@@ -75,11 +82,13 @@
             "confirmed": true,
             "ready_bot_count": 1
           },
-          "account_logins": ["acme-org"]
+          "account_logins": [
+            "acme-org"
+          ]
         },
         {
           "id": "bot-security-audit",
-          "github_app_id": 900205,
+          "github_app_id": 4110003,
           "name": "Security Audit App",
           "slug": "security-audit-app",
           "avatar_url": null,
@@ -94,11 +103,11 @@
             "ready_bot_count": 0
           },
           "account_logins": [],
-          "expectedInstallRoute": "/apps?install=900205"
+          "expectedInstallRoute": "/apps?install=4110003"
         },
         {
           "id": "bot-staging-review",
-          "github_app_id": 900309,
+          "github_app_id": 4110004,
           "name": "Staging Review Bot",
           "slug": "staging-review-bot",
           "avatar_url": null,
@@ -113,54 +122,300 @@
             "ready_bot_count": 0
           },
           "account_logins": [],
-          "expectedInstallRoute": "/apps?install=900309"
+          "expectedInstallRoute": "/apps?install=4110004"
         }
       ],
       "repositoriesByApp": {
-        "170871484": [
-          { "repo_id": 1, "owner": "btspoony", "name": "urenwu", "added": false, "claimed": false },
-          { "repo_id": 2, "owner": "btspoony", "name": "Guardians", "added": false, "claimed": false },
-          { "repo_id": 3, "owner": "btspoony", "name": "node-oauth", "added": false, "claimed": false },
-          { "repo_id": 4, "owner": "btspoony", "name": "MyRobotlegsBundle", "added": false, "claimed": false },
-          { "repo_id": 5, "owner": "btspoony", "name": "pomelo-scheduler", "added": false, "claimed": false },
-          { "repo_id": 6, "owner": "btspoony", "name": "vue-featherjs-seed", "added": false, "claimed": false },
-          { "repo_id": 7, "owner": "btspoony", "name": "unity_logger", "added": false, "claimed": false },
-          { "repo_id": 8, "owner": "btspoony", "name": "substrate-uniswap-app", "added": false, "claimed": false },
-          { "repo_id": 9, "owner": "btspoony", "name": "substrate", "added": false, "claimed": false },
-          { "repo_id": 10, "owner": "btspoony", "name": "hackathon-2021-summer", "added": false, "claimed": false },
-          { "repo_id": 11, "owner": "btspoony", "name": "mintcraft-ue4-plugin", "added": false, "claimed": false },
-          { "repo_id": 12, "owner": "btspoony", "name": "crypto-dappy-learning-hub", "added": false, "claimed": false },
-          { "repo_id": 13, "owner": "btspoony", "name": "flow-cadut", "added": false, "claimed": false },
-          { "repo_id": 14, "owner": "btspoony", "name": "blocto-auth-discord-bot", "added": false, "claimed": false },
-          { "repo_id": 15, "owner": "btspoony", "name": "nuxt3-flow-dapp-starter", "added": false, "claimed": false },
-          { "repo_id": 16, "owner": "btspoony", "name": "lululand-contracts", "added": false, "claimed": false },
-          { "repo_id": 17, "owner": "btspoony", "name": "lululand-pass-website", "added": false, "claimed": false },
-          { "repo_id": 18, "owner": "btspoony", "name": "flow-quest", "added": false, "claimed": false },
-          { "repo_id": 19, "owner": "btspoony", "name": "hybrid-custody", "added": false, "claimed": false },
-          { "repo_id": 20, "owner": "btspoony", "name": "hybrid-custody-helper", "added": false, "claimed": false },
-          { "repo_id": 21, "owner": "btspoony", "name": "nestjs-oauth2-server", "added": false, "claimed": false },
-          { "repo_id": 22, "owner": "btspoony", "name": "turbine", "added": false, "claimed": false },
-          { "repo_id": 23, "owner": "btspoony", "name": ".github", "added": false, "claimed": false },
-          { "repo_id": 24, "owner": "btspoony", "name": "faucet", "added": false, "claimed": false },
-          { "repo_id": 25, "owner": "btspoony", "name": "multicall", "added": false, "claimed": false },
-          { "repo_id": 26, "owner": "btspoony", "name": "Telegram-Integration-Quickstarts", "added": false, "claimed": false },
-          { "repo_id": 27, "owner": "btspoony", "name": "eliza-plugins-registry", "added": false, "claimed": false },
-          { "repo_id": 28, "owner": "btspoony", "name": "plugin-flow", "added": false, "claimed": false },
-          { "repo_id": 29, "owner": "btspoony", "name": "May-The-Flow-Be-With-You", "added": false, "claimed": false },
-          { "repo_id": 30, "owner": "btspoony", "name": "assets", "added": false, "claimed": false },
-          { "repo_id": 31, "owner": "btspoony", "name": "peggedassets-server", "added": false, "claimed": false },
-          { "repo_id": 32, "owner": "btspoony", "name": "flow-assets", "added": false, "claimed": true },
-          { "repo_id": 33, "owner": "btspoony", "name": "mstar-harness", "added": true, "claimed": false },
-          { "repo_id": 34, "owner": "btspoony", "name": "mstar-inspector", "added": true, "claimed": false },
-          { "repo_id": 35, "owner": "btspoony", "name": "mstar-product-site", "added": true, "claimed": false },
-          { "repo_id": 36, "owner": "btspoony", "name": "mstar-factory", "added": true, "claimed": false }
+        "4110001": [
+          {
+            "repo_id": 1,
+            "owner": "octo-owner",
+            "name": "unified-repo-1",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 2,
+            "owner": "octo-owner",
+            "name": "unified-repo-2",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 3,
+            "owner": "octo-owner",
+            "name": "unified-repo-3",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 4,
+            "owner": "octo-owner",
+            "name": "unified-repo-4",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 5,
+            "owner": "octo-owner",
+            "name": "unified-repo-5",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 6,
+            "owner": "octo-owner",
+            "name": "unified-repo-6",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 7,
+            "owner": "octo-owner",
+            "name": "unified-repo-7",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 8,
+            "owner": "octo-owner",
+            "name": "unified-repo-8",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 9,
+            "owner": "octo-owner",
+            "name": "unified-repo-9",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 10,
+            "owner": "octo-owner",
+            "name": "unified-repo-10",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 11,
+            "owner": "octo-owner",
+            "name": "unified-repo-11",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 12,
+            "owner": "octo-owner",
+            "name": "unified-repo-12",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 13,
+            "owner": "octo-owner",
+            "name": "unified-repo-13",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 14,
+            "owner": "octo-owner",
+            "name": "unified-repo-14",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 15,
+            "owner": "octo-owner",
+            "name": "unified-repo-15",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 16,
+            "owner": "octo-owner",
+            "name": "unified-repo-16",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 17,
+            "owner": "octo-owner",
+            "name": "pressed-repo-17",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 18,
+            "owner": "octo-owner",
+            "name": "unified-repo-18",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 19,
+            "owner": "octo-owner",
+            "name": "unified-repo-19",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 20,
+            "owner": "octo-owner",
+            "name": "unified-repo-20",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 21,
+            "owner": "octo-owner",
+            "name": "unified-repo-21",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 22,
+            "owner": "octo-owner",
+            "name": "unified-repo-22",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 23,
+            "owner": "octo-owner",
+            "name": "unified-repo-23",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 24,
+            "owner": "octo-owner",
+            "name": "unified-repo-24",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 25,
+            "owner": "octo-owner",
+            "name": "unified-repo-25",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 26,
+            "owner": "octo-owner",
+            "name": "unified-repo-26",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 27,
+            "owner": "octo-owner",
+            "name": "unified-repo-27",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 28,
+            "owner": "octo-owner",
+            "name": "unified-repo-28",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 29,
+            "owner": "octo-owner",
+            "name": "unified-repo-29",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 30,
+            "owner": "octo-owner",
+            "name": "pressed-repo-30",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 31,
+            "owner": "octo-owner",
+            "name": "pressed-repo-31",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 32,
+            "owner": "octo-owner",
+            "name": "pressed-repo-32",
+            "added": false,
+            "claimed": true
+          },
+          {
+            "repo_id": 33,
+            "owner": "octo-owner",
+            "name": "pressed-repo-33",
+            "added": true,
+            "claimed": false
+          },
+          {
+            "repo_id": 34,
+            "owner": "octo-owner",
+            "name": "unified-repo-34",
+            "added": true,
+            "claimed": false
+          },
+          {
+            "repo_id": 35,
+            "owner": "octo-owner",
+            "name": "unified-repo-35",
+            "added": true,
+            "claimed": false
+          },
+          {
+            "repo_id": 36,
+            "owner": "octo-owner",
+            "name": "specimen-repo-36",
+            "added": true,
+            "claimed": false
+          }
         ],
-        "900102": [
-          { "repo_id": 101, "owner": "acme-org", "name": "core-gateway", "added": false, "claimed": false },
-          { "repo_id": 102, "owner": "acme-org", "name": "billing-service", "added": false, "claimed": false },
-          { "repo_id": 103, "owner": "acme-org", "name": "design-tokens", "added": true, "claimed": false },
-          { "repo_id": 104, "owner": "acme-org", "name": "infra-terraform", "added": false, "claimed": false },
-          { "repo_id": 105, "owner": "acme-org", "name": "docs-portal", "added": false, "claimed": false }
+        "4110002": [
+          {
+            "repo_id": 101,
+            "owner": "acme-org",
+            "name": "core-gateway",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 102,
+            "owner": "acme-org",
+            "name": "billing-service",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 103,
+            "owner": "acme-org",
+            "name": "design-tokens",
+            "added": true,
+            "claimed": false
+          },
+          {
+            "repo_id": 104,
+            "owner": "acme-org",
+            "name": "infra-terraform",
+            "added": false,
+            "claimed": false
+          },
+          {
+            "repo_id": 105,
+            "owner": "acme-org",
+            "name": "docs-portal",
+            "added": false,
+            "claimed": false
+          }
         ]
       }
     },
@@ -173,7 +428,7 @@
       "apps": [
         {
           "id": "bot-platform-official",
-          "github_app_id": 900102,
+          "github_app_id": 4110002,
           "name": "Morning Star Official",
           "slug": "morning-star-official",
           "avatar_url": null,
@@ -188,11 +443,11 @@
             "ready_bot_count": 0
           },
           "account_logins": [],
-          "expectedInstallRoute": "/apps?install=900102"
+          "expectedInstallRoute": "/apps?install=4110002"
         },
         {
           "id": "bot-woods-inspector",
-          "github_app_id": 900205,
+          "github_app_id": 4110003,
           "name": "Wood's Inspector",
           "slug": "woods-inspector",
           "avatar_url": null,
@@ -207,7 +462,7 @@
             "ready_bot_count": 0
           },
           "account_logins": [],
-          "expectedInstallRoute": "/apps?install=900205"
+          "expectedInstallRoute": "/apps?install=4110003"
         }
       ],
       "repositoriesByApp": {}
@@ -217,14 +472,14 @@
       "variants": {
         "installed": {
           "locked": true,
-          "defaultAppId": 900102,
-          "expectedSelectedAppId": 900102,
+          "defaultAppId": 4110002,
+          "expectedSelectedAppId": 4110002,
           "step2Enabled": true,
           "expectedBannerKey": "targets.addDialog.platformFixed",
           "apps": [
             {
               "id": "bot-platform-official",
-              "github_app_id": 900102,
+              "github_app_id": 4110002,
               "name": "Morning Star Official",
               "slug": "morning-star-official",
               "avatar_url": null,
@@ -238,30 +493,62 @@
                 "confirmed": true,
                 "ready_bot_count": 1
               },
-              "account_logins": ["acme-org"]
+              "account_logins": [
+                "acme-org"
+              ]
             }
           ],
           "repositoriesByApp": {
-            "900102": [
-              { "repo_id": 101, "owner": "acme-org", "name": "core-gateway", "added": false, "claimed": false },
-              { "repo_id": 102, "owner": "acme-org", "name": "billing-service", "added": false, "claimed": false },
-              { "repo_id": 103, "owner": "acme-org", "name": "design-tokens", "added": true, "claimed": false },
-              { "repo_id": 104, "owner": "acme-org", "name": "infra-terraform", "added": false, "claimed": false },
-              { "repo_id": 105, "owner": "acme-org", "name": "docs-portal", "added": false, "claimed": false }
+            "4110002": [
+              {
+                "repo_id": 101,
+                "owner": "acme-org",
+                "name": "core-gateway",
+                "added": false,
+                "claimed": false
+              },
+              {
+                "repo_id": 102,
+                "owner": "acme-org",
+                "name": "billing-service",
+                "added": false,
+                "claimed": false
+              },
+              {
+                "repo_id": 103,
+                "owner": "acme-org",
+                "name": "design-tokens",
+                "added": true,
+                "claimed": false
+              },
+              {
+                "repo_id": 104,
+                "owner": "acme-org",
+                "name": "infra-terraform",
+                "added": false,
+                "claimed": false
+              },
+              {
+                "repo_id": 105,
+                "owner": "acme-org",
+                "name": "docs-portal",
+                "added": false,
+                "claimed": false
+              }
             ]
           }
         },
         "not_installed": {
           "locked": true,
-          "defaultAppId": 900102,
+          "defaultAppId": 4110002,
           "expectedSelectedAppId": null,
           "step2Enabled": false,
           "expectedBannerKey": "targets.addDialog.platformInstallRequired",
-          "expectedInstallRoute": "/apps?install=900102",
+          "expectedInstallRoute": "/apps?install=4110002",
           "apps": [
             {
               "id": "bot-platform-official",
-              "github_app_id": 900102,
+              "github_app_id": 4110002,
               "name": "Morning Star Official",
               "slug": "morning-star-official",
               "avatar_url": null,
@@ -276,18 +563,18 @@
                 "ready_bot_count": 0
               },
               "account_logins": [],
-              "expectedInstallRoute": "/apps?install=900102"
+              "expectedInstallRoute": "/apps?install=4110002"
             }
           ],
           "repositoriesByApp": {}
         },
         "pending": {
           "locked": true,
-          "defaultAppId": 900102,
+          "defaultAppId": 4110002,
           "expectedSelectedAppId": null,
           "step2Enabled": false,
           "expectedBannerKey": "targets.addDialog.platformInstallRequired",
-          "expectedInstallRoute": "/apps?install=900102",
+          "expectedInstallRoute": "/apps?install=4110002",
           "platformApp": {
             "slug": "morning-star-official",
             "installed": true
@@ -295,7 +582,7 @@
           "apps": [
             {
               "id": "bot-platform-official",
-              "github_app_id": 900102,
+              "github_app_id": 4110002,
               "name": "Morning Star Official",
               "slug": "morning-star-official",
               "avatar_url": null,
@@ -310,7 +597,7 @@
                 "ready_bot_count": 0
               },
               "account_logins": [],
-              "expectedInstallRoute": "/apps?install=900102"
+              "expectedInstallRoute": "/apps?install=4110002"
             }
           ],
           "repositoriesByApp": {}
@@ -362,11 +649,31 @@
       "truncated": false,
       "expectedHeaderKey": "targets.addDialog.resultsCount",
       "expectedOptions": [
-        { "fullName": "btspoony/lululand-pass-website", "disabled": false, "badgeKey": null },
-        { "fullName": "btspoony/assets", "disabled": false, "badgeKey": null },
-        { "fullName": "btspoony/peggedassets-server", "disabled": false, "badgeKey": null },
-        { "fullName": "btspoony/flow-assets", "disabled": true, "badgeKey": "targets.addDialog.alreadyAdded" },
-        { "fullName": "btspoony/mstar-harness", "disabled": true, "badgeKey": "targets.addDialog.alreadyAdded" }
+        {
+          "fullName": "octo-owner/pressed-repo-17",
+          "disabled": false,
+          "badgeKey": null
+        },
+        {
+          "fullName": "octo-owner/pressed-repo-30",
+          "disabled": false,
+          "badgeKey": null
+        },
+        {
+          "fullName": "octo-owner/pressed-repo-31",
+          "disabled": false,
+          "badgeKey": null
+        },
+        {
+          "fullName": "octo-owner/pressed-repo-32",
+          "disabled": true,
+          "badgeKey": "targets.addDialog.alreadyAdded"
+        },
+        {
+          "fullName": "octo-owner/pressed-repo-33",
+          "disabled": true,
+          "badgeKey": "targets.addDialog.alreadyAdded"
+        }
       ]
     },
     {
@@ -374,19 +681,19 @@
       "scenario": "multi",
       "action": "select-and-remove",
       "selectFullNames": [
-        "btspoony/urenwu",
-        "btspoony/Guardians"
+        "octo-owner/unified-repo-1",
+        "octo-owner/unified-repo-2"
       ],
       "popoverRemainsOpen": true,
       "expectedChips": [
-        "btspoony/urenwu",
-        "btspoony/Guardians"
+        "octo-owner/unified-repo-1",
+        "octo-owner/unified-repo-2"
       ],
       "expectedConfirmKey": "targets.addDialog.confirmCount",
       "expectedConfirmCount": 2,
-      "removeFullName": "btspoony/urenwu",
+      "removeFullName": "octo-owner/unified-repo-1",
       "expectedChipsAfterRemove": [
-        "btspoony/Guardians"
+        "octo-owner/unified-repo-2"
       ],
       "expectedConfirmCountAfterRemove": 1
     },
@@ -394,13 +701,16 @@
       "id": "keyboard-select-and-escape-close",
       "scenario": "multi",
       "action": "keyboard",
-      "keysToSelect": ["ArrowDown", "Enter"],
-      "expectedSelectedFullName": "btspoony/urenwu",
+      "keysToSelect": [
+        "ArrowDown",
+        "Enter"
+      ],
+      "expectedSelectedFullName": "octo-owner/unified-repo-1",
       "expectedPopoverOpenAfterSelect": true,
       "closeKey": "Escape",
       "expectedPopoverOpenAfterEscape": false,
       "expectedChipsAfterEscape": [
-        "btspoony/urenwu"
+        "octo-owner/unified-repo-1"
       ]
     },
     {
@@ -408,44 +718,44 @@
       "cases": [
         {
           "scenario": "multi",
-          "github_app_id": 900205,
+          "github_app_id": 4110003,
           "state": "pending",
-          "expectedRouteSuffix": "/apps?install=900205",
+          "expectedRouteSuffix": "/apps?install=4110003",
           "closesDialog": true
         },
         {
           "scenario": "multi",
-          "github_app_id": 900309,
+          "github_app_id": 4110004,
           "state": "not_installed",
-          "expectedRouteSuffix": "/apps?install=900309",
+          "expectedRouteSuffix": "/apps?install=4110004",
           "closesDialog": true
         },
         {
           "scenario": "none-installed",
-          "github_app_id": 900102,
+          "github_app_id": 4110002,
           "state": "not_installed",
-          "expectedRouteSuffix": "/apps?install=900102",
+          "expectedRouteSuffix": "/apps?install=4110002",
           "closesDialog": true
         },
         {
           "scenario": "none-installed",
-          "github_app_id": 900205,
+          "github_app_id": 4110003,
           "state": "pending",
-          "expectedRouteSuffix": "/apps?install=900205",
+          "expectedRouteSuffix": "/apps?install=4110003",
           "closesDialog": true
         },
         {
           "scenario": "free-locked.not_installed",
-          "github_app_id": 900102,
+          "github_app_id": 4110002,
           "state": "not_installed",
-          "expectedRouteSuffix": "/apps?install=900102",
+          "expectedRouteSuffix": "/apps?install=4110002",
           "closesDialog": true
         },
         {
           "scenario": "free-locked.pending",
-          "github_app_id": 900102,
+          "github_app_id": 4110002,
           "state": "pending",
-          "expectedRouteSuffix": "/apps?install=900102",
+          "expectedRouteSuffix": "/apps?install=4110002",
           "closesDialog": true
         }
       ]

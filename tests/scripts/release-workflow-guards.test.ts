@@ -100,6 +100,26 @@ describe("release.yml guards", () => {
     expect(cond).toContain("startsWith(github.event.pull_request.title, 'release v')");
   });
 
+  test("deploy evidence can never be starved by the release job's own budget (I-000815)", () => {
+    // v1.3.2 ran typecheck + the full test suite + build AND the bounded
+    // evidence wait inside ONE 30-minute job; the run was cancelled at the job
+    // cap while appending evidence (release and prod deploy had both succeeded).
+    // Evidence now owns its own job and budget, so the verification work cannot
+    // consume the wait it needs.
+    const releaseSteps = wf.jobs.release.steps as { name?: string; run?: string; uses?: string }[];
+    const releaseRuns = releaseSteps.map((s) => `${s.name ?? ""} ${s.run ?? ""}`).join("\n");
+    expect(releaseRuns).not.toMatch(/\bbun (run )?test\b/);
+    expect(releaseRuns).not.toContain("collect-deploy-evidence");
+    // Evidence is a job of its own, gated on the publication job, with a budget
+    // strictly larger than the step that waits.
+    expect(wf.jobs.evidence).toBeDefined();
+    expect(wf.jobs.evidence.needs).toEqual(expect.arrayContaining(["checks", "release"]));
+    const evidenceRun = (wf.jobs.evidence.steps as { run?: string }[])
+      .map((s) => s.run ?? "")
+      .join("\n");
+    expect(evidenceRun).toContain("collect-deploy-evidence");
+  });
+
   test("only publication can dispatch; evidence can read runs and edit notes", () => {
     expect(wf.permissions).toEqual({ contents: "read" });
     expect(wf.jobs.release.permissions).toEqual({ contents: "write", actions: "write" });
