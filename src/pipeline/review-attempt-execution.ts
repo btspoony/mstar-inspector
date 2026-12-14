@@ -5081,7 +5081,7 @@ async function preparePhase(
     deps.log,
     fields,
     runnerDeadlineMs,
-    (cause, detail) =>
+    (_cause, detail) =>
       emitInputCapture(
         deps,
         attemptId,
@@ -8844,7 +8844,7 @@ export async function settleAttemptFailureResult(
     }
     if (adopted.failure !== null) failure = adopted.failure;
     if (!adopted.discharge.discharged) {
-      const settled = await settleAttemptFailureCore(deps, ref, failure, prepared, launch, launchJudgement, options.expiry);
+      const settled = await settleAttemptFailureCore(deps, ref, failure, launch, launchJudgement, options.expiry);
       return {
         outcome: settled.outcome,
         adopted: false,
@@ -8856,7 +8856,7 @@ export async function settleAttemptFailureResult(
       };
     }
   }
-  const settled = await settleAttemptFailureCore(deps, ref, failure, null, launch, launchJudgement, options.expiry);
+  const settled = await settleAttemptFailureCore(deps, ref, failure, launch, launchJudgement, options.expiry);
   return {
     outcome: settled.outcome,
     adopted: false,
@@ -8873,7 +8873,6 @@ async function settleAttemptFailureCore(
   deps: ProcessDeps,
   ref: AttemptRef,
   failure: PhaseFailure,
-  prepared: PreparedAttempt | null,
   launch: ReviewLaunchState | null,
   launchJudgement: LaunchVerdict,
   expiry?: { expectedNextAttemptMs: number },
