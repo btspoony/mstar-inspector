@@ -642,8 +642,8 @@ const RETIREMENT_ALLOCATION_ATTEMPTS = 3;
 /**
  * Retire one workspace as ONE `batch`: cancel the active subscription, drop
  * every membership, revoke the pending invites and retire the live review
- * targets (a retired tenant's target must not keep its repository claim from
- * the next workspace that binds the installation), then stamp `deleted_at`.
+ * targets (a retired tenant's target must not keep its repository from the next
+ * workspace that adds it), then stamp `deleted_at`.
  * The row itself is never hard-deleted — every live read filters
  * `deleted_at IS NULL`, so the tenant stops resolving while its history stays
  * readable. The subscription goes with the tenant: a retired workspace must not
@@ -704,13 +704,9 @@ export async function deleteWorkspace(
               WHERE workspace_id = ?1 AND deleted_at IS NULL AND ${retirable}`,
           )
           .bind(workspaceId, deletedAt),
-        // A retired workspace's repository claims are admission facts: left
-        // behind, the cross-workspace "taken" filters would lock those
-        // repositories out of every other workspace forever. Same retirement
-        // guard as the target detach keeps a competing revival safe.
-        db
-          .prepare(`DELETE FROM installation_repo_claims WHERE workspace_id = ?1 AND ${retirable}`)
-          .bind(workspaceId),
+        // The retired targets are the whole ownership surface, so the
+        // cross-workspace "taken" filters release those repositories with the
+        // same retirement guard as the detach.
         db
           .prepare(`UPDATE workspaces SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL AND ${retirable}`)
           .bind(workspaceId, deletedAt),
@@ -731,8 +727,8 @@ export async function deleteWorkspace(
       }
       continue;
     }
-    if ((results[billing.length + 4]?.meta.changes ?? 0) > 0) return "deleted";
-    const facts = results[billing.length + 5]?.results[0] as
+    if ((results[billing.length + 3]?.meta.changes ?? 0) > 0) return "deleted";
+    const facts = results[billing.length + 4]?.results[0] as
       | { live: number; official: number }
       | undefined;
     // Live but not stamped: the official-workspace veto is the only guard the

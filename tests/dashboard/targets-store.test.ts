@@ -326,18 +326,16 @@ describe("create (one repository, one workspace)", () => {
     db.raw
       .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, datetime('now'))")
       .run("app-platform-7", WS);
-    // v1.30: install state alone no longer admits — the repository claim does.
-    db.raw
-      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES ('octocat', 'octocat', 'member', datetime('now'))")
-      .run();
+    // A live legacy binding of installation 777 admits its repositories.
     db.raw
       .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('app-platform-7', 777, 9700, ?, 'acme', 'widgets', 'octocat', datetime('now'))`,
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-platform-777', 'app-platform-7', 777, 'acme', datetime('now'), ?, NULL)`,
       )
       .run(WS);
-    expect((await store.create({ ...base, botId: "app-platform-7", mode: "saas" })).outcome).toBe("created");
+    expect(
+      (await store.create({ ...base, botId: "app-platform-7", mode: "saas", installationId: 777 })).outcome,
+    ).toBe("created");
 
     expect(await store.create({ ...base, repoId: 9701, botId: "app-own", mode: "saas" })).toEqual({
       outcome: "platform_app_required",
@@ -372,20 +370,23 @@ describe("create (one repository, one workspace)", () => {
     db.raw
       .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, datetime('now'))")
       .run("app-platform-8", WS);
-    // v1.30: the repository claim is what admits; the disabled-App refusal
-    // still outranks it (the plan gate answers before the claim gate).
-    db.raw
-      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES ('octocat', 'octocat', 'member', datetime('now'))")
-      .run();
+    // The disabled-App refusal still outranks the legacy admission (the plan
+    // gate answers before the admission gate).
     db.raw
       .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('app-platform-8', 778, 9800, ?, 'acme', 'widgets', 'octocat', datetime('now'))`,
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-platform-778', 'app-platform-8', 778, 'acme', datetime('now'), ?, NULL)`,
       )
       .run(WS);
     const store = createTargetsStore(db);
-    const base = { workspaceId: WS, repoId: 9800, repoOwner: "acme", repoName: "widgets", createdBy: "octocat" };
+    const base = {
+      workspaceId: WS,
+      repoId: 9800,
+      repoOwner: "acme",
+      repoName: "widgets",
+      createdBy: "octocat",
+      installationId: 778,
+    };
 
     expect((await store.create({ ...base, botId: "app-platform-8", mode: "saas" })).outcome).toBe("created");
 
@@ -649,15 +650,18 @@ describe("delivery resolution (select, then bind)", () => {
   test("bindRepoIdentity re-checks admission and removal at the write", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);
-    // A foreign-owned App, installation 82 live, one legacy row for acme/widgets.
+    // A foreign-owned App whose installation 91 this workspace attached.
     seedBot(db, "bot-bind-guard", OTHER_WS);
-    db.raw
-      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES ('octocat', 'octocat', 'member', datetime('now'))")
-      .run();
     db.raw
       .prepare(
         `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
-         VALUES ('inst-bind', 'bot-bind-guard', 91, 'acme', datetime('now'), ?, NULL)`,
+         VALUES ('inst-bind', 'bot-bind-guard', 91, 'acme', datetime('now'), NULL, NULL)`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('bot-bind-guard', 91, ?, datetime('now'))`,
       )
       .run(WS);
     seedTarget(db, {
@@ -669,13 +673,6 @@ describe("delivery resolution (select, then bind)", () => {
       repoName: "widgets",
     });
     db.raw.prepare("UPDATE review_targets SET repo_id = NULL WHERE id = 't-bind-legacy'").run();
-    db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('bot-bind-guard', 91, 9801, ?, 'acme', 'widgets', 'octocat', datetime('now'))`,
-      )
-      .run(WS);
     const store = createTargetsStore(db);
     const repo = { id: 9801 as number | null, owner: "acme", name: "widgets" };
     const candidate = await store.selectByRepo("bot-bind-guard", repo);
@@ -1138,8 +1135,8 @@ describe("setWorkspaceReviewDefaults (defaults + floor, one writer)", () => {
   });
 });
 
-describe("create (claim gate)", () => {
-  function claimInput(botId: string, repoId: number, installationId: number | null = null) {
+describe("create (installation admission)", () => {
+  function admissionInput(botId: string, repoId: number, installationId: number | null = null) {
     return {
       workspaceId: WS,
       botId,
@@ -1152,162 +1149,148 @@ describe("create (claim gate)", () => {
     };
   }
 
-  function seedClaim(db: TestD1, botId: string, repoId: number, claimedBy: string): void {
-    db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES (?, 55, ?, ?, 'acme', 'widgets', ?, datetime('now'))`,
-      )
-      .run(botId, repoId, WS, claimedBy);
-  }
-
-  /** The `claimed_by` FK needs a users row; one fixture user per test. */
-  function seedUser(db: TestD1, login: string): string {
-    db.raw
-      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES (?, ?, 'member', datetime('now'))")
-      .run(login, login);
-    return login;
-  }
-
-  test("a repo claim admits exactly its repository; the rest is repo_unclaimed", async () => {
-    const db = createMigratedTestD1();
-    seedWorkspace(db, OTHER_WS);
-    // The App belongs to ANOTHER workspace, so only the claim branch can admit.
-    seedBot(db, "bot-claim", OTHER_WS);
-    const holder = seedUser(db, "octocat");
-    seedClaim(db, "bot-claim", 9701, holder);
-    const store = createTargetsStore(db);
-
-    expect((await store.create(claimInput("bot-claim", 9701))).outcome).toBe("created");
-    expect(await store.create(claimInput("bot-claim", 9702))).toEqual({ outcome: "repo_unclaimed" });
-    expect(targetCount(db)).toBe(1);
-  });
-
-  test("a claim row removed between walk and write is refused by the write itself", async () => {
-    const db = createMigratedTestD1();
-    seedWorkspace(db, OTHER_WS);
-    seedBot(db, "bot-race", OTHER_WS);
-    const holder = seedUser(db, "octocat");
-    seedClaim(db, "bot-race", 9701, holder);
-    db.raw.prepare("DELETE FROM installation_repo_claims").run();
-    const store = createTargetsStore(db);
-
-    expect(await store.create(claimInput("bot-race", 9701))).toEqual({ outcome: "repo_unclaimed" });
-    expect(targetCount(db)).toBe(0);
-  });
-
-  test("a live legacy binding admits every repository without a claim row", async () => {
-    const db = createMigratedTestD1();
-    seedWorkspace(db, OTHER_WS);
-    seedBot(db, "bot-bound", OTHER_WS);
+  /** A live legacy installation binding: the one non-owner admission fact. */
+  function seedBinding(db: TestD1, botId: string, installationId: number, workspaceId = WS): void {
     db.raw
       .prepare(
         `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
-         VALUES ('inst-bound', 'bot-bound', 66, 'acme', datetime('now'), ?, NULL)`,
+         VALUES (?, ?, ?, 'acme', datetime('now'), ?, NULL)`,
       )
-      .run(WS);
+      .run(`inst-${installationId}`, botId, installationId, workspaceId);
+  }
+
+  /** An attachment: proves the installation is VISIBLE, never that a repo is ours. */
+  function seedAttachment(db: TestD1, botId: string, installationId: number, workspaceId = WS): void {
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES (?, ?, ?, datetime('now'))`,
+      )
+      .run(botId, installationId, workspaceId);
+  }
+
+  const claimRows = (db: TestD1): number => {
+    const row = db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims").get() as
+      | { n: number }
+      | null;
+    return row?.n ?? 0;
+  };
+
+  test("a live legacy binding admits; a repository nothing admits is repo_unclaimed", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    // The App belongs to ANOTHER workspace, so only the legacy branch admits.
+    seedBot(db, "bot-bound", OTHER_WS);
+    seedBinding(db, "bot-bound", 66);
     const store = createTargetsStore(db);
 
-    expect((await store.create(claimInput("bot-bound", 9703, 66))).outcome).toBe("created");
-    expect(targetCount(db)).toBe(1);
+    expect((await store.create(admissionInput("bot-bound", 9703, 66))).outcome).toBe("created");
+    // A binding of that installation admits its other repositories too…
+    expect((await store.create(admissionInput("bot-bound", 9704, 66))).outcome).toBe("created");
+    // …while an installation this workspace holds no fact for admits nothing.
+    expect(await store.create(admissionInput("bot-bound", 9705, 67))).toEqual({ outcome: "repo_unclaimed" });
+    expect(targetCount(db)).toBe(2);
+    expect(claimRows(db)).toBe(0);
   });
 
-  test("a workspace that owns neither the App, a binding nor a claim is repo_unclaimed", async () => {
+  test("a binding removed between walk and write is refused by the write itself", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-race", OTHER_WS);
+    seedBinding(db, "bot-race", 55);
+    db.raw.prepare("UPDATE github_app_installations SET bound_workspace_id = NULL").run();
+    const store = createTargetsStore(db);
+
+    expect(await store.create(admissionInput("bot-race", 9701, 55))).toEqual({ outcome: "repo_unclaimed" });
+    expect(targetCount(db)).toBe(0);
+  });
+
+  test("an installation attachment alone never admits a new target", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-attached", OTHER_WS);
+    seedAttachment(db, "bot-attached", 67);
+    const store = createTargetsStore(db);
+
+    expect(await store.create(admissionInput("bot-attached", 9706, 67))).toEqual({
+      outcome: "repo_unclaimed",
+    });
+    expect(targetCount(db)).toBe(0);
+  });
+
+  test("a workspace that owns neither the App nor a binding is repo_unclaimed", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);
     seedBot(db, "bot-foreign-owned", OTHER_WS);
     const store = createTargetsStore(db);
 
-    expect(await store.create(claimInput("bot-foreign-owned", 9705))).toEqual({ outcome: "repo_unclaimed" });
+    expect(await store.create(admissionInput("bot-foreign-owned", 9705))).toEqual({ outcome: "repo_unclaimed" });
     expect(targetCount(db)).toBe(0);
   });
 
-  test("a legacy binding on installation A never rescues a removed claim on installation B", async () => {
+  test("a legacy binding on installation A never admits a repository of installation B", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);
-    // The App belongs to ANOTHER workspace, so only the claim and legacy
-    // branches can admit; each installation is named by id.
     seedBot(db, "bot-two-installations", OTHER_WS);
-    const holder = seedUser(db, "octocat");
+    seedBinding(db, "bot-two-installations", 71);
     db.raw
       .prepare(
         `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
-         VALUES ('inst-a', 'bot-two-installations', 71, 'acme', datetime('now'), ?, NULL),
-                ('inst-b', 'bot-two-installations', 72, 'acme', datetime('now'), NULL, NULL)`,
+         VALUES ('inst-b', 'bot-two-installations', 72, 'acme', datetime('now'), NULL, NULL)`,
       )
-      .run(WS);
-    db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('bot-two-installations', 72, 9711, ?, 'acme', 'widgets', ?, datetime('now'))`,
-      )
-      .run(WS, holder);
+      .run();
     const store = createTargetsStore(db);
 
-    // The claim admits its repository, named through installation B.
-    expect((await store.create({ ...claimInput("bot-two-installations", 9711), installationId: 72 })).outcome).toBe(
-      "created",
-    );
-    // The claim is removed between the walk and the write: the legacy binding
-    // on installation A must NOT rescue another repository of B — the
-    // write-time legacy check is bound to the repository's own installation
-    // (B), which holds no binding.
-    db.raw.prepare("DELETE FROM installation_repo_claims").run();
-    expect(
-      await store.create({ ...claimInput("bot-two-installations", 9713), installationId: 72 }),
-    ).toEqual({ outcome: "repo_unclaimed" });
-    // A's own repositories stay admitted through A's live legacy binding.
-    expect((await store.create({ ...claimInput("bot-two-installations", 9712), installationId: 71 })).outcome).toBe(
-      "created",
-    );
-    expect(targetCount(db)).toBe(2);
+    // A's own repository stays admitted through A's live legacy binding.
+    expect((await store.create(admissionInput("bot-two-installations", 9712, 71))).outcome).toBe("created");
+    // B names no binding of this workspace: nothing admits its repository.
+    expect(await store.create(admissionInput("bot-two-installations", 9713, 72))).toEqual({
+      outcome: "repo_unclaimed",
+    });
+    expect(targetCount(db)).toBe(1);
   });
 
-  test("a known-removed current installation refuses claim and owner; live or absent admits", async () => {
+  test("a known-removed installation refuses the legacy branch; a live one admits", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);
-    // A foreign-owned App: only the claim and legacy branches could admit, so
-    // the owner-branch refusal is covered by the route's owner test.
     seedBot(db, "bot-removed-current", OTHER_WS);
-    const holder = seedUser(db, "octocat");
     db.raw
       .prepare(
-        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
-         VALUES ('inst-live', 'bot-removed-current', 81, 'acme', datetime('now'), NULL),
-                ('inst-gone', 'bot-removed-current', 82, 'acme', datetime('now'), datetime('now'))`,
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-live', 'bot-removed-current', 81, 'acme', datetime('now'), ?, NULL),
+                ('inst-gone', 'bot-removed-current', 82, 'acme', datetime('now'), ?, datetime('now'))`,
       )
+      .run(WS, WS);
+    const store = createTargetsStore(db);
+
+    expect(await store.create(admissionInput("bot-removed-current", 9720, 82))).toEqual({
+      outcome: "repo_unclaimed",
+    });
+    expect((await store.create(admissionInput("bot-removed-current", 9721, 81))).outcome).toBe("created");
+    expect(targetCount(db)).toBe(1);
+  });
+
+  test("a retired claim row admits nothing and the create writes no claim", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-retired-claim", OTHER_WS);
+    db.raw
+      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES ('holder', 'holder', 'member', datetime('now'))")
       .run();
     db.raw
       .prepare(
         `INSERT INTO installation_repo_claims
            (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('bot-removed-current', 82, 9720, ?, 'acme', 'widgets', ?, datetime('now')),
-                ('bot-removed-current', 81, 9721, ?, 'acme', 'widgets', ?, datetime('now')),
-                ('bot-removed-current', 83, 9722, ?, 'acme', 'widgets', ?, datetime('now'))`,
+         VALUES ('bot-retired-claim', 90, 9730, ?, 'acme', 'widgets', 'holder', datetime('now'))`,
       )
-      .run(WS, holder, WS, holder, WS, holder);
+      .run(WS);
     const store = createTargetsStore(db);
 
-    // The claim points at 9720, but the delivery/installation naming it is
-    // the REMOVED one: refused.
-    expect(await store.create(claimInput("bot-removed-current", 9720, 82))).toEqual({
+    expect(await store.create(admissionInput("bot-retired-claim", 9730, 90))).toEqual({
       outcome: "repo_unclaimed",
     });
-    // The live installation's claim keeps admitting…
-    expect((await store.create(claimInput("bot-removed-current", 9721, 81))).outcome).toBe("created");
-    // …and a not-yet-seen installation (pre-webhook, null id) keeps the moved
-    // claim working: the claim branch ignores the installation.
-    expect((await store.create({ ...claimInput("bot-removed-current", 9722), installationId: null })).outcome).toBe(
-      "created",
-    );
-    // 9722 has no claim row — repo_unclaimed proves the null-installation
-    // create still evaluates the gate rather than skipping it.
-    expect(await store.create({ ...claimInput("bot-removed-current", 9723), installationId: null })).toEqual({
-      outcome: "repo_unclaimed",
-    });
-    expect(targetCount(db)).toBe(2);
+    expect(targetCount(db)).toBe(0);
+    expect(claimRows(db)).toBe(1);
   });
 });
 
@@ -1436,14 +1419,14 @@ describe("create revives a removed target", () => {
     ]);
   });
 
-  test("revival re-checks the claim gate: a vanished claim leaves the row removed", async () => {
+  test("revival re-checks the admission gate: a vanished binding leaves the row removed", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);
-    // The App belongs to another workspace, so only a claim admits creation.
-    seedBot(db, "bot-revive-claim", OTHER_WS);
+    // The App belongs to another workspace, so only a legacy binding admits.
+    seedBot(db, "bot-revive-binding", OTHER_WS);
     const removedId = seedTarget(db, {
-      id: "t-revive-claim",
-      botId: "bot-revive-claim",
+      id: "t-revive-binding",
+      botId: "bot-revive-binding",
       repoId: 9830,
       repoOwner: "acme",
       repoName: "widgets",
@@ -1451,40 +1434,25 @@ describe("create revives a removed target", () => {
     });
     db.raw
       .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('bot-revive-claim', 77, 9830, ?, 'acme', 'widgets', ?, datetime('now'))`,
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-revive', 'bot-revive-binding', 77, 'acme', datetime('now'), ?, NULL)`,
       )
-      .run(WS, seedUserRow(db, "octocat"));
-    db.raw.prepare("DELETE FROM installation_repo_claims").run();
+      .run(WS);
+    // The binding is unbound between the walk and the write.
+    db.raw.prepare("UPDATE github_app_installations SET bound_workspace_id = NULL").run();
 
-    expect(await createTargetsStore(db).create(input("bot-revive-claim", 9830))).toEqual({
+    expect(await createTargetsStore(db).create(input("bot-revive-binding", 9830))).toEqual({
       outcome: "repo_unclaimed",
     });
     expect(targetRow(db, removedId).deleted_at).not.toBeNull();
   });
 
-  /** The `claimed_by` FK needs a users row. */
-  function seedUserRow(db: TestD1, login: string): string {
-    db.raw
-      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES (?, ?, 'member', datetime('now'))")
-      .run(login, login);
-    return login;
-  }
-
-  /** One repository claim owned by `workspaceId`, with no target beside it. */
-  function seedClaimRow(
-    db: TestD1,
-    row: { appId: string; repoId: number; workspaceId: string; claimedBy: string },
-  ): void {
-    db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES (?, 88, ?, ?, 'acme', 'widgets', ?, datetime('now'))`,
-      )
-      .run(row.appId, row.repoId, row.workspaceId, row.claimedBy);
-  }
+  const claimRowsIn = (db: TestD1): number => {
+    const row = db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims").get() as
+      | { n: number }
+      | null;
+    return row?.n ?? 0;
+  };
 
   test("a revived target keeps its review history readable", async () => {
     const db = createMigratedTestD1();
@@ -1519,14 +1487,19 @@ describe("create revives a removed target", () => {
     ]);
   });
 
-  test("another workspace's claim without a live target refuses revival and insertion", async () => {
+  test("an attachment alone cannot revive a removed row", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);
-    seedBot(db, "bot-claim-block");
-    seedClaimRow(db, { appId: "bot-claim-block", repoId: 9860, workspaceId: OTHER_WS, claimedBy: seedUserRow(db, "claim-holder") });
+    seedBot(db, "bot-attach-block", OTHER_WS);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('bot-attach-block', 88, ?, datetime('now'))`,
+      )
+      .run(WS);
     const removedId = seedTarget(db, {
-      id: "t-claim-blocked",
-      botId: "bot-claim-block",
+      id: "t-attach-blocked",
+      botId: "bot-attach-block",
       repoId: 9860,
       repoOwner: "acme",
       repoName: "widgets",
@@ -1534,53 +1507,63 @@ describe("create revives a removed target", () => {
     });
     const store = createTargetsStore(db);
 
-    // WS owns the App and the removed row; OTHER owns the claim and has NOT
-    // created a target. Ownership does not outvote another workspace's claim.
-    expect(await store.create(input("bot-claim-block", 9860))).toEqual({ outcome: "repo_unclaimed" });
+    // WS attached installation 88 but holds no target and owns nothing: the
+    // attachment is visibility, not admission.
+    expect(await store.create(input("bot-attach-block", 9860))).toEqual({ outcome: "repo_unclaimed" });
     expect(targetRow(db, removedId).deleted_at).not.toBeNull();
-    // A repository nobody else claims is unaffected.
-    expect((await store.create(input("bot-claim-block", 9861))).outcome).toBe("created");
-    expect(db.raw.query("SELECT workspace_id, repo_id FROM installation_repo_claims ORDER BY repo_id").all()).toEqual([
-      { workspace_id: OTHER_WS, repo_id: 9860 },
-    ]);
+    expect(claimRowsIn(db)).toBe(0);
   });
 
-  test("a claim insert that loses its conflict still blocks the target batch", async () => {
+  test("a proven add still needs an installation fact and writes no claim row", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);
-    seedBot(db, "bot-claim-batch");
-    seedClaimRow(db, { appId: "bot-claim-batch", repoId: 9870, workspaceId: OTHER_WS, claimedBy: seedUserRow(db, "batch-holder") });
-    const removedId = seedTarget(db, {
-      id: "t-batch",
-      botId: "bot-claim-batch",
-      repoId: 9870,
-      repoOwner: "acme",
-      repoName: "widgets",
-      deleted: true,
-    });
-    // The authorization callback's batch: its claim insert, the shared target
-    // statements, the classifier. The conflict keeps OTHER's row, and the claim
-    // gate must then refuse BOTH the revival and the insert.
-    const claimInsert = db
+    seedBot(db, "bot-proven-add", OTHER_WS);
+    db.raw
       .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('bot-claim-batch', 88, 9870, ?, 'acme', 'widgets', ?, datetime('now'))
-         ON CONFLICT (app_id, repo_id) DO UPDATE SET installation_id = excluded.installation_id
-         WHERE installation_repo_claims.workspace_id = excluded.workspace_id`,
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-proven', 'bot-proven-add', 92, 'acme', datetime('now'), NULL, NULL)`,
       )
-      .bind(WS, seedUserRow(db, "batch-actor"));
-    const { write, classify } = createTargetStatements(db, input("bot-claim-batch", 9870));
-    const [claim, revive, insert, facts] = await db.batch([claimInsert, ...write, classify]);
-
-    expect(claim!.meta.changes).toBe(0);
-    expect(revive!.meta.changes).toBe(0);
-    expect(insert!.meta.changes).toBe(0);
-    expect(facts!.results[0]).toMatchObject({ duplicate: 0, unclaimed: 1 });
-    expect(db.raw.query("SELECT workspace_id FROM installation_repo_claims WHERE repo_id = 9870").all()).toEqual([
-      { workspace_id: OTHER_WS },
+      .run();
+    // No fact yet: the route's GitHub repository-admin answer alone does not
+    // land a target in a workspace holding no installation of this App.
+    const refused = createTargetStatements(
+      db,
+      { ...input("bot-proven-add", 9870), installationId: 92 },
+      null,
+      { repositoryProven: true },
+    );
+    const [refusedRevive, refusedInsert, refusedFacts] = await db.batch([
+      ...refused.write,
+      refused.classify,
     ]);
-    expect(targetRow(db, removedId).deleted_at).not.toBeNull();
+    expect(refusedRevive!.meta.changes).toBe(0);
+    expect(refusedInsert!.meta.changes).toBe(0);
+    expect(refusedFacts!.results[0]).toMatchObject({ duplicate: 0, unclaimed: 1 });
+    expect(targetCount(db)).toBe(0);
+
+    // With the installation attached the same proven write lands — and still
+    // writes no claim row.
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('bot-proven-add', 92, ?, datetime('now'))`,
+      )
+      .run(WS);
+    const admitted = createTargetStatements(
+      db,
+      { ...input("bot-proven-add", 9870), installationId: 92 },
+      null,
+      { repositoryProven: true },
+    );
+    const [revive, insert] = await db.batch([...admitted.write, admitted.classify]);
+    expect(revive!.meta.changes + insert!.meta.changes).toBe(1);
+    const created = db.raw
+      .query(
+        "SELECT repo_id FROM review_targets WHERE app_id = 'bot-proven-add' AND repo_id = 9870 AND deleted_at IS NULL",
+      )
+      .get() as { repo_id: number } | null;
+    expect(created?.repo_id).toBe(9870);
+    expect(claimRowsIn(db)).toBe(0);
   });
 
   test("revival keeps the plan gate: a free saas request leaves the row removed", async () => {
@@ -1605,14 +1588,17 @@ describe("create revives a removed target", () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, OTHER_WS);
     seedBot(db, "bot-gone-installation", OTHER_WS);
-    seedInstallationIsRemoved(db, "bot-gone-installation", 89);
     db.raw
       .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('bot-gone-installation', 89, 9890, ?, 'acme', 'widgets', ?, datetime('now'))`,
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-gone', 'bot-gone-installation', 89, 'acme', datetime('now'), ?, NULL)`,
       )
-      .run(WS, seedUserRow(db, "gone-holder"));
+      .run(WS);
+    db.raw
+      .prepare(
+        "UPDATE github_app_installations SET removed_at = datetime('now') WHERE app_id = 'bot-gone-installation' AND installation_id = 89",
+      )
+      .run();
     const removedId = seedTarget(db, {
       id: "t-gone-installation",
       botId: "bot-gone-installation",

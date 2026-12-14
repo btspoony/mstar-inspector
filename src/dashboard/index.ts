@@ -5896,21 +5896,20 @@ async function requireTargetManagerJson(
  * walker mints installation tokens from whatever it returns.
  *
  * The source is the workspace's own INSTALLATION FACT (`workspace_installations`,
- * written by attach/connect) plus the compatibility facts older rows carry:
- * this workspace's repository claims and its live legacy bindings. The legacy
- * binding marks the installation `legacy` because it admits every repository of
- * that installation installation-wide; attachments and claims do not. A
- * legacy binding held by another live workspace excludes the installation
- * elsewhere (the walk filters it), so it can never enter this scope.
+ * written by attach/connect) plus the compatibility fact older rows carry: its
+ * live legacy bindings. The legacy binding marks the installation `legacy`
+ * because it admits every repository of that installation installation-wide;
+ * an attachment does not. A legacy binding held by another live workspace
+ * excludes the installation elsewhere (the walk filters it), so it can never
+ * enter this scope.
  */
 async function installationsVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
   workspaceId: string,
 ): Promise<Array<{ installation_id: number; legacy: boolean }>> {
-  const [attached, repoClaimed, bound, owned] = await Promise.all([
+  const [attached, bound, owned] = await Promise.all([
     apps.listWorkspaceInstallationIds(app.id, workspaceId),
-    apps.listRepoClaimInstallations(app.id, workspaceId),
     apps.listInstallationsBoundTo(app.id, workspaceId),
     // The App's OWNER keeps its history-wide walk: ownership admits every
     // repository of the App, and the migration deliberately backfills no
@@ -5920,7 +5919,7 @@ async function installationsVisibleTo(
       : Promise.resolve([]),
   ]);
   const boundIds = new Set(bound.map((row) => row.installation_id));
-  const ids = new Set<number>([...attached, ...repoClaimed]);
+  const ids = new Set<number>(attached);
   for (const row of owned) {
     ids.add(row.installation_id);
     if (row.bound_workspace_id === workspaceId) boundIds.add(row.installation_id);
@@ -6301,12 +6300,7 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
  * The installation's own state, read at the callback. The App-level admission
  * is the caller's lookup: the POST route reads a shared App, the setup route
  * and the callback read a claimable one (owner or shared), so what is left
- * here is whether THIS installation may still be claimed.
- *
- * `repo_claimed` is the mutual exclusion: an installation whose repositories are
- * already claimed through the setup flow is owned repo-scoped, and the
- * installation-wide bind is refused (compass D9 — the two claim surfaces never
- * overlap). It outranks `pending` but not a live legacy binding.
+ *  here is whether THIS installation may still be bound.
  */
 async function bindAdmission(
   apps: ReturnType<typeof createReviewBotsStore>,
@@ -6317,14 +6311,12 @@ async function bindAdmission(
   | { kind: "bound" }
   | { kind: "bound_elsewhere" }
   | { kind: "unknown_installation" }
-  | { kind: "repo_claimed" }
   | { kind: "pending" }
 > {
   const binding = await apps.getInstallationBinding(app.id, installationId);
   if (binding === null || binding.removed_at !== null) return { kind: "unknown_installation" };
   if (binding.bound_workspace_id === workspaceId) return { kind: "bound" };
   if (binding.bound_workspace_id !== null) return { kind: "bound_elsewhere" };
-  if ((await apps.listRepoClaims(app.id, installationId)).length > 0) return { kind: "repo_claimed" };
   return { kind: "pending" };
 }
 
@@ -7090,9 +7082,6 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   if (admission.kind === "bound") {
     return c.json({ botId: app.id, installationId, bound: true });
   }
-  if (admission.kind === "repo_claimed") {
-    return c.json({ error: "repo_claimed" }, 409);
-  }
   if (admission.kind !== "pending") return c.json({ error: "unknown app" }, 404);
   const secrets = dashboardSecrets(c.env);
   if (!secrets) return c.text("dashboard OAuth is not configured", 500);
@@ -7156,7 +7145,6 @@ async function completeInstallationBind(
   if ((await apps.getInstallationBinding(app.id, state.installationId)) !== null) {
     const admission = await bindAdmission(apps, app, state.installationId, state.workspaceId);
     if (admission.kind === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");
-    if (admission.kind === "repo_claimed") return fail("common.oauth.bindConflict", 409, "repo_claimed");
     if (admission.kind !== "pending") {
       return fail("common.oauth.bindUnavailable", 404, "unknown_installation");
     }
@@ -8102,9 +8090,18 @@ async function walkInstallationRepositories(
   const version = bucket?.version ?? 0;
   const apps = createReviewBotsStore(db);
   const owner = app.workspace_id === workspaceId;
-  const [visibleInstallations, claimIds, takenRepoIds, takenRepoNames, boundElsewhere] = await Promise.all([
+  const targets = createTargetsStore(db);
+  // Repositories this workspace already holds: the live target is the
+  // ownership fact, so a listed one needs no new authorization.
+  const ownRepoIds = owner
+    ? null
+    : new Set(
+        (await targets.listLiveByWorkspaceBot(app.id, workspaceId))
+          .map((target) => target.repo_id)
+          .filter((repoId): repoId is number => repoId !== null),
+      );
+  const [visibleInstallations, takenRepoIds, takenRepoNames, boundElsewhere] = await Promise.all([
     installationsVisibleTo(apps, app, workspaceId),
-    owner ? Promise.resolve(null) : apps.listWorkspaceRepoClaimIds(app.id, workspaceId),
     // Repository-level ownership filtering applies to the App owner too: an
     // installation's account does not make another workspace's claim this
     // workspace's option.
@@ -8214,7 +8211,7 @@ async function walkInstallationRepositories(
       if (!installationByRepo.has(repository.repo_id)) {
         installationByRepo.set(repository.repo_id, installation.installation_id);
       }
-      if (legacyInstallation.get(installation.installation_id) === true || owner || (claimIds !== null && claimIds.has(repository.repo_id))) {
+      if (legacyInstallation.get(installation.installation_id) === true || owner || (ownRepoIds !== null && ownRepoIds.has(repository.repo_id))) {
         usableRepoIds.add(repository.repo_id);
         admittedBy.set(repository.repo_id, installation.installation_id);
       } else {
@@ -8403,40 +8400,31 @@ async function addRepositories(input: {
       ...empty,
     };
   }
-  const stamp = await apps.currentTimestamp();
   const created: AddedRepository[] = [];
   const duplicates: Array<{ repo_id: number; owner: string; name: string }> = [];
   const refused: RefusedRepository[] = [];
   for (const [index, repository] of input.repositories.entries()) {
     const repo = { repo_id: repository.repo_id, owner: repository.owner, name: repository.name };
-    const claimRepo = { repoId: repository.repo_id, owner: repository.owner, name: repository.name };
+    const repositoryRef = { repoId: repository.repo_id, owner: repository.owner, name: repository.name };
     if (!repository.admitted && !repository.admin) {
       refused.push({ ...repo, reason: "not_admin" });
       continue;
     }
     // EVERY path re-checks the acting manager and the App's claimability
-    // inside the write — the route's direct create included.
-    const outcome = repository.admitted
-      ? await apps.createAdmittedTarget({
-          appId: input.app.id,
-          installationId: repository.installation_id,
-          workspaceId: input.workspaceId,
-          actorUserId: input.actorUserId,
-          actorLogin: input.actorLogin,
-          repo: claimRepo,
-          mode: input.mode,
-          recheckAppClaimability: input.recheckAppClaimability,
-        })
-      : await apps.claimAndCreateTarget({
-          appId: input.app.id,
-          installationId: repository.installation_id,
-          workspaceId: input.workspaceId,
-          actorUserId: input.actorUserId,
-          actorLogin: input.actorLogin,
-          repo: claimRepo,
-          mode: input.mode,
-          stamp,
-        });
+    // inside the write — the route's direct create included. An already
+    // admitted repository keeps the owner/legacy admission gate; one GitHub's
+    // repository-admin answer just proved is admitted by that proof alone.
+    const outcome = await apps.createAdmittedTarget({
+      appId: input.app.id,
+      installationId: repository.installation_id,
+      workspaceId: input.workspaceId,
+      actorUserId: input.actorUserId,
+      actorLogin: input.actorLogin,
+      repo: repositoryRef,
+      mode: input.mode,
+      recheckAppClaimability: input.recheckAppClaimability,
+      repositoryProven: !repository.admitted,
+    });
     // A demotion or an unshared App refuses the WRITE, not just the pre-check:
     // the actor is shared by the whole attempt, so the loop stops here — but
     // the rows already written are REPORTED, never swallowed.

@@ -3007,12 +3007,12 @@ describe("client credentials (migration 0130)", () => {
   });
 });
 
-describe("repo claims (migration 0131)", () => {
+describe("the retired claim table is runtime-unused", () => {
   const OWNER = "ws-owner";
   const OTHER = "ws-other";
   const INSTALL = 901;
 
-  function repoClaimsWorld(): { db: TestD1; store: ReturnType<typeof createReviewBotsStore>; actor: string } {
+  function world(): { db: TestD1; store: ReturnType<typeof createReviewBotsStore>; actor: string } {
     const db = createMigratedTestD1();
     seedWorkspace(db, OWNER);
     seedWorkspace(db, OTHER);
@@ -3025,59 +3025,78 @@ describe("repo claims (migration 0131)", () => {
     };
   }
 
-  const seedClaim = (
-    db: TestD1,
-    input: { installationId: number; repoId: number; workspaceId: string; actor: string },
-  ): void => {
+  const claims = (db: TestD1): number => {
+    const row = db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims").get() as
+      | { n: number }
+      | null;
+    return row?.n ?? 0;
+  };
+
+  test("a legacy claim row neither admits nor refuses the installation-wide bind, and nothing writes claims", async () => {
+    const { db, store, actor } = world();
+    // A row only a pre-cutover release could have written: it is a rollback
+    // carrier, so no runtime path may read or write it.
     db.raw
       .prepare(
         `INSERT INTO installation_repo_claims
            (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('app-repo', ?, ?, ?, 'acme', ?, ?, '2026-01-01T00:00:00.000Z')`,
+         VALUES ('app-repo', ?, 11, ?, 'acme', 'repo-11', ?, '2026-01-01T00:00:00.000Z')`,
       )
-      .run(input.installationId, input.repoId, input.workspaceId, `repo-${input.repoId}`, input.actor);
-  };
+      .run(INSTALL, OWNER, actor);
+    expect(claims(db)).toBe(1);
 
-  test("the reads name an installation's claims and a workspace's installations and repo ids", async () => {
-    const { db, store, actor } = repoClaimsWorld();
-    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
-    seedInstallation(db, "app-repo", INSTALL + 1);
-    seedClaim(db, { installationId: INSTALL, repoId: 11, workspaceId: OWNER, actor });
-    seedClaim(db, { installationId: INSTALL, repoId: 12, workspaceId: OWNER, actor });
-    seedClaim(db, { installationId: INSTALL + 1, repoId: 21, workspaceId: OTHER, actor: otherActor });
-
-    expect(await store.listRepoClaims("app-repo", INSTALL)).toEqual([
-      { repoId: 11, repoOwner: "acme", repoName: "repo-11", workspaceId: OWNER, workspaceName: OWNER },
-      { repoId: 12, repoOwner: "acme", repoName: "repo-12", workspaceId: OWNER, workspaceName: OWNER },
-    ]);
-    expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL]);
-    expect(await store.listRepoClaimInstallations("app-repo", OTHER)).toEqual([INSTALL + 1]);
-    expect(await store.listRepoClaimInstallations("app-repo", "ws-nobody")).toEqual([]);
-    expect(await store.listWorkspaceRepoClaimIds("app-repo", OWNER)).toEqual(new Set([11, 12]));
-    expect(await store.listWorkspaceRepoClaimIds("app-repo", OTHER)).toEqual(new Set([21]));
-    expect(await store.listWorkspaceRepoClaimIds("app-repo", "ws-nobody")).toEqual(new Set());
-
-    // A claim whose installation GitHub removed never joins the walk; a claim
-    // whose installation row does not exist yet still names its installation.
-    seedInstallation(db, "app-repo", INSTALL + 2);
-    seedClaim(db, { installationId: INSTALL + 2, repoId: 31, workspaceId: OWNER, actor });
-    seedClaim(db, { installationId: INSTALL + 3, repoId: 41, workspaceId: OWNER, actor });
-    expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL, INSTALL + 2, INSTALL + 3]);
-    db.raw
-      .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = ?")
-      .run(INSTALL + 2);
-    expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL, INSTALL + 3]);
-    expect(await store.listWorkspaceRepoClaimIds("app-repo", OWNER)).toEqual(new Set([11, 12, 31, 41]));
-  });
-
-  test("a live repo claim refuses the installation-wide legacy bind", async () => {
-    const { db, store, actor } = repoClaimsWorld();
-    seedClaim(db, { installationId: INSTALL, repoId: 11, workspaceId: OWNER, actor });
-
-    expect(await store.bindInstallation("app-repo", INSTALL, OWNER, actor)).toBe("repo_claimed");
+    expect(await store.bindInstallation("app-repo", INSTALL, OWNER, actor)).toBe("bound");
     expect(
       db.raw.query("SELECT bound_workspace_id FROM github_app_installations").all(),
-    ).toEqual([{ bound_workspace_id: null }]);
+    ).toEqual([{ bound_workspace_id: OWNER }]);
+    // The bind read no claim and wrote none.
+    expect(claims(db)).toBe(1);
+  });
+
+  test("canUseRepo admits only the workspace's live target for that repository", async () => {
+    const { db, store, actor } = world();
+    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "owner");
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('app-repo', ?, ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(INSTALL, OTHER);
+    db.raw
+      .prepare(
+        `INSERT INTO review_targets
+           (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
+            follow_workspace_defaults, created_by, created_at, updated_at)
+         VALUES ('t-own', ?, 'app-repo', 'repo-11', 11, 'acme', 'repo-11', 1, ?, datetime('now'), datetime('now'))`,
+      )
+      .run(OTHER, otherActor);
+
+    // The workspace's attached installation admits its live target's repo.
+    expect(await store.canUseRepo("app-repo", OTHER, 11, INSTALL)).toBe(true);
+    // Another repository of the same workspace has no live target: refused.
+    expect(await store.canUseRepo("app-repo", OTHER, 12, INSTALL)).toBe(false);
+    // Another workspace's target is not this workspace's admission.
+    expect(await store.canUseRepo("app-repo", OWNER, 11, INSTALL)).toBe(false);
+    // A removed installation refuses even its own live target.
+    db.raw
+      .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = ?")
+      .run(INSTALL);
+    expect(await store.canUseRepo("app-repo", OTHER, 11, INSTALL)).toBe(false);
+  });
+
+  test("attachment and detach write no claim rows", async () => {
+    const { db, store, actor } = world();
+    expect(
+      await store.attachInstallations({
+        appId: "app-repo",
+        installationIds: [INSTALL],
+        workspaceId: OTHER,
+        actorUserId: seedWorkspaceMember(db, OTHER, "other-manager", "owner"),
+        stamp: "2026-01-01T00:00:00.000Z",
+      }),
+    ).toEqual({ attached: [INSTALL], refused: [] });
+    expect(claims(db)).toBe(0);
+    expect(await store.listWorkspaceInstallationIds("app-repo", OTHER)).toEqual([INSTALL]);
   });
 });
 
@@ -3365,31 +3384,22 @@ describe("installation facts (attach, read, sweep)", () => {
     expect(await store.listWorkspaceInstallationIds("app-facts", OWNER)).toEqual([]);
   });
 
-  test("taken repositories are every other workspace's claim or live target", async () => {
+  test("taken repositories are every other workspace's live target", async () => {
     const db = factWorld();
-    const ownerActor = seedWorkspaceMember(db, OWNER, "owner-manager", "owner");
     const consumerActor = seedWorkspaceMember(db, CONSUMER, "consumer-manager", "owner");
+    seedTarget(db, "app-facts", { workspaceId: OWNER, repoId: 9102, repoOwner: "acme", repoName: "targeted" });
+    // This workspace's own live rows are not taken — they are its own.
+    seedTarget(db, "app-facts", { workspaceId: CONSUMER, repoId: 9103, repoOwner: "acme", repoName: "mine" });
+    // A retired claim row is no ownership fact any more.
     db.raw
       .prepare(
         `INSERT INTO installation_repo_claims
            (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
          VALUES ('app-facts', 7301, 9101, ?, 'acme', 'claimed', ?, datetime('now'))`,
       )
-      .run(OWNER, ownerActor);
-    seedTarget(db, "app-facts", { workspaceId: OWNER, repoId: 9102, repoOwner: "acme", repoName: "targeted" });
-    // This workspace's own rows are not taken — they are its own.
-    seedTarget(db, "app-facts", { workspaceId: CONSUMER, repoId: 9103, repoOwner: "acme", repoName: "mine" });
-    db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES ('app-facts', 7301, 9104, ?, 'acme', 'mine-claim', ?, datetime('now'))`,
-      )
-      .run(CONSUMER, consumerActor);
+      .run(OWNER, consumerActor);
 
-    expect([...(await createReviewBotsStore(db).listTakenRepoIds("app-facts", CONSUMER))].sort()).toEqual([
-      9101, 9102,
-    ]);
+    expect([...(await createReviewBotsStore(db).listTakenRepoIds("app-facts", CONSUMER))].sort()).toEqual([9102]);
   });
 
   /**
