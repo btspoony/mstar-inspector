@@ -1,5 +1,6 @@
 
 import { GITHUB_CODE_SHAPE } from "./github-code-shape";
+import { fetchUserInstallations } from "./github-app-metadata";
 
 export const OAUTH_SCOPE = "read:user";
 /** The step-up scope the installation bind asks for: org admin roles are under `read:org`. */
@@ -177,4 +178,34 @@ export async function orgAdminStatus(accessToken: string, org: string): Promise<
   } catch {
     return "unknown";
   }
+}
+
+/**
+ * Whether the signed-in user can see `installationId` — GitHub's own answer,
+ * `GET /user/installations`, via {@link fetchUserInstallations}. This is the
+ * attachment proof that replaces an organization-membership read; no
+ * `/user/memberships` call is ever made here.
+ *
+ * Three answers, because the caller's next step differs:
+ * - `visible: true` — the id is in the user's listing for this App, so the
+ *   installation is attached. Its repository count is irrelevant: an
+ *   installation with no repositories is a valid, visible installation.
+ * - `visible: false` — the listing ANSWERED and the id is not in it (another
+ *   account's installation, another App's, or a stale id). Refuse.
+ * - `ok: false` — the listing could not answer (`unusable`: malformed page,
+ *   HTTP failure, foreign next link; `too_many`: budget/pages exhausted). No
+ *   proof exists, so a caller must fail closed rather than attach.
+ */
+export type InstallationVisibility =
+  | { ok: true; visible: boolean }
+  | { ok: false; reason: "unusable" | "too_many" };
+
+export async function installationVisibility(
+  userToken: string,
+  githubAppId: number,
+  installationId: number,
+): Promise<InstallationVisibility> {
+  const listed = await fetchUserInstallations(userToken, githubAppId);
+  if (!listed.ok) return { ok: false, reason: listed.reason };
+  return { ok: true, visible: listed.installationIds.includes(installationId) };
 }
