@@ -626,8 +626,9 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
   container's stop before it takes the PR. A lost PAID reply is the other: the originating invocation's
   cleanup destroys the attempt's container (the stop proof) and only then deletes the row. A
   `persisted` launch is the third: its result is already durable, so no container state can change
-  what was reviewed — the successor probe destroys the container best-effort and revokes the launch,
-  which is what releases the PR even when the old container still reports `running`.
+  what was reviewed — the successor probe runs the retention-authorised teardown
+  (`discardReviewAttempt`, which destroys AND fences) and revokes the launch, which is what releases
+  the PR even when the old container still reports `running`.
 - `src/pipeline/review-attempt-execution.ts` — derives each phase's windows from that instant and
   writes it as the Check row's `execution_deadline_ms`; writes the moved-head successor intent before
   it terminalizes the old Check; marks a settlement complete only at its own end.

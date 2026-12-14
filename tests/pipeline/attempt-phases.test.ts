@@ -1691,7 +1691,7 @@ describe("an unreadable activation fact is unknown, never a review failure", () 
     };
     deps.env = {
       ...deps.env,
-      DB: rejectOnce(db, "SELECT sandbox_id, activated_ms, revoked_ms FROM review_launches", "first"),
+      DB: rejectOnce(db, "SELECT sandbox_id, activated_ms, revoked_ms, state FROM review_launches", "first"),
     } as unknown as typeof deps.env;
     const ref = { ...makeRef(payload), checkClaimSha: SHA };
 

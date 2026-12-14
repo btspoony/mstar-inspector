@@ -473,7 +473,8 @@ describe("the guard still refuses unproven stops", () => {
     expect(await priorAttemptStopEvidence(db as never, unavailable, undefined, ATTEMPT_ID)).toBe("unavailable");
   });
 
-  test("a persisted result is a stop proof even while its container reports running", async () => {
+  test("a persisted result is a stop proof and its container is torn down", async () => {
+    // The container double deliberately has no `revoke`: the canonical teardown is `destroyMarked`.
     const h = createConsumerHarness();
     const { db } = await makeWorkflowDeps(h);
     const at = Date.now();
@@ -487,16 +488,16 @@ describe("the guard still refuses unproven stops", () => {
       )
       .run(at, at, at, ATTEMPT_ID);
 
-    let revoked = 0;
-    const running: (binding: unknown, id: string) => Promise<ReviewSandbox> = async () =>
+    let destroyed = 0;
+    const sandboxDouble: (binding: unknown, id: string) => Promise<ReviewSandbox> = async () =>
       ({
-        revoke: async () => {
-          revoked += 1;
-          return { revoked: false, running: true };
+        destroyMarked: async () => {
+          destroyed += 1;
+          return "destroyed" as const;
         },
       }) as unknown as ReviewSandbox;
-    expect(await priorAttemptStopEvidence(db as never, running, undefined, ATTEMPT_ID)).toBe("revoked");
-    expect(revoked).toBe(1);
+    expect(await priorAttemptStopEvidence(db as never, sandboxDouble, undefined, ATTEMPT_ID)).toBe("revoked");
+    expect(destroyed).toBe(1);
     const row = db.raw
       .prepare("SELECT revoked_ms FROM review_launches WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { revoked_ms: number | null } | null;
