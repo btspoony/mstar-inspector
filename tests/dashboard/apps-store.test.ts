@@ -3054,7 +3054,7 @@ describe("the retired claim table is runtime-unused", () => {
   });
 
   test("canUseRepo admits only the workspace's live target for that repository", async () => {
-    const { db, store, actor } = world();
+    const { db, store } = world();
     const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "owner");
     db.raw
       .prepare(
@@ -3072,16 +3072,84 @@ describe("the retired claim table is runtime-unused", () => {
       .run(OTHER, otherActor);
 
     // The workspace's attached installation admits its live target's repo.
-    expect(await store.canUseRepo("app-repo", OTHER, 11, INSTALL)).toBe(true);
+    expect(await store.canUseRepo("app-repo", OTHER, { id: 11, owner: "acme", name: "repo-11" }, INSTALL)).toBe(true);
     // Another repository of the same workspace has no live target: refused.
-    expect(await store.canUseRepo("app-repo", OTHER, 12, INSTALL)).toBe(false);
+    expect(await store.canUseRepo("app-repo", OTHER, { id: 12, owner: "acme", name: "other" }, INSTALL)).toBe(false);
     // Another workspace's target is not this workspace's admission.
-    expect(await store.canUseRepo("app-repo", OWNER, 11, INSTALL)).toBe(false);
+    expect(await store.canUseRepo("app-repo", OWNER, { id: 11, owner: "acme", name: "repo-11" }, INSTALL)).toBe(false);
     // A removed installation refuses even its own live target.
     db.raw
       .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = ?")
       .run(INSTALL);
-    expect(await store.canUseRepo("app-repo", OTHER, 11, INSTALL)).toBe(false);
+    expect(await store.canUseRepo("app-repo", OTHER, { id: 11, owner: "acme", name: "repo-11" }, INSTALL)).toBe(false);
+  });
+
+  test("canUseRepo admits a first delivery onto a name-only or all-null row by owner/name", async () => {
+    const { db, store } = world();
+    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "owner");
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('app-repo', ?, ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(INSTALL, OTHER);
+    db.raw
+      .prepare(
+        `INSERT INTO review_targets
+           (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
+            follow_workspace_defaults, created_by, created_at, updated_at)
+         VALUES ('t-named', ?, 'app-repo', 'widgets', NULL, 'acme', 'widgets', 1, ?, datetime('now'), datetime('now'))`,
+      )
+      .run(OTHER, otherActor);
+
+    // A named repo-id delivery and a null-id delivery both match the name-only row.
+    expect(await store.canUseRepo("app-repo", OTHER, { id: 500, owner: "acme", name: "widgets" }, INSTALL)).toBe(true);
+    expect(await store.canUseRepo("app-repo", OTHER, { id: null, owner: "Acme", name: "WIDGETS" }, INSTALL)).toBe(true);
+    // Names that match no row are refused.
+    expect(await store.canUseRepo("app-repo", OTHER, { id: 502, owner: "acme", name: "gadgets" }, INSTALL)).toBe(false);
+
+    // The all-null placeholder accepts a first delivery with only an id.
+    db.raw
+      .prepare(
+        `INSERT INTO review_targets
+           (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
+            follow_workspace_defaults, created_by, created_at, updated_at)
+         VALUES ('t-placeholder', ?, 'app-repo', 'placeholder', NULL, NULL, NULL, 1, ?, datetime('now'), datetime('now'))`,
+      )
+      .run(OTHER, otherActor);
+    expect(await store.canUseRepo("app-repo", OTHER, { id: 501, owner: "other-org", name: "api" }, INSTALL)).toBe(
+      true,
+    );
+  });
+
+  test("hasStandingAdmission answers owner/legacy only, never a bare attachment", async () => {
+    const { db, store, actor } = world();
+    // OWNER owns the App: standing admission.
+    expect(await store.hasStandingAdmission("app-repo", OWNER, INSTALL)).toBe(true);
+    // OTHER attached the same installation but holds no binding or ownership.
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('app-repo', ?, ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(INSTALL, OTHER);
+    expect(await store.hasStandingAdmission("app-repo", OTHER, INSTALL)).toBe(false);
+    // A legacy binding of that installation admits it.
+    expect(await store.bindInstallation("app-repo", INSTALL, OTHER, seedWorkspaceMember(db, OTHER, "binder", "owner"))).toBe(
+      "bound",
+    );
+    expect(await store.hasStandingAdmission("app-repo", OTHER, INSTALL)).toBe(true);
+    expect(await store.hasStandingAdmission("app-repo", "ws-nobody", INSTALL)).toBe(false);
+    // The retired claim table is not read.
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('app-repo', ?, 77, ?, 'acme', 'repo-77', ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(INSTALL, OTHER, actor);
+    db.raw.prepare("UPDATE github_app_installations SET bound_workspace_id = NULL").run();
+    expect(await store.hasStandingAdmission("app-repo", OTHER, INSTALL)).toBe(false);
   });
 
   test("attachment and detach write no claim rows", async () => {

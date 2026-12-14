@@ -2681,34 +2681,66 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
-     * THE delivery predicate: may `workspaceId` review `repoId` on this App
-     * through `installationId`. One SELECT: a LIVE target row of that workspace
-     * matching the repository (when `repoId` is given; a null-id delivery only
-     * needs the workspace's live row, which the resolver matched by owner/name)
-     * AND the delivery admission — this workspace's attachment of that
-     * installation, a live legacy full-claim binding of it, or App ownership.
-     * A retired workspace's own facts admit nothing, and a KNOWN-REMOVED current
-     * installation refuses every branch. The target check is what keeps a
-     * delivery for another repository of the same workspace from riding on a
-     * live target it does not own.
+     * THE delivery predicate: may `workspaceId` review this delivery's
+     * repository through `installationId`. One SELECT: a LIVE target row of
+     * that workspace matching the repository identity — the numeric id when the
+     * payload has one, and a name-only or all-null placeholder row by
+     * owner/name (the rows a FIRST delivery still has to bind) — AND the
+     * delivery admission: this workspace's attachment of that installation, a
+     * live legacy full-claim binding of it, or App ownership. A retired
+     * workspace's own facts admit nothing, and a KNOWN-REMOVED current
+     * installation refuses every branch. The target check keeps a delivery for
+     * another repository of the same workspace from riding on a live target it
+     * does not own.
      */
     async canUseRepo(
       appId: string,
       workspaceId: string,
-      repoId: number | null,
+      repo: { id: number | null; owner: string; name: string },
       installationId: number | null,
     ): Promise<boolean> {
       const row = await db
         .prepare(
-          `SELECT (${repoAdmissionSql("?1", "?3", "?4")}
-             AND ((?2 IS NOT NULL AND EXISTS (SELECT 1 FROM review_targets t
-                     WHERE t.app_id = ?1 AND t.workspace_id = ?4 AND t.repo_id = ?2
-                       AND t.deleted_at IS NULL))
-               OR (?2 IS NULL AND EXISTS (SELECT 1 FROM review_targets t
-                     WHERE t.app_id = ?1 AND t.workspace_id = ?4 AND t.deleted_at IS NULL))))
+          `SELECT (${repoAdmissionSql("?1", "?4", "?5")}
+             AND EXISTS (SELECT 1 FROM review_targets t
+                     WHERE t.app_id = ?1 AND t.workspace_id = ?5 AND t.deleted_at IS NULL
+                       AND ((?2 IS NOT NULL AND t.repo_id = ?2)
+                         OR (t.repo_id IS NULL
+                             AND ((t.repo_owner IS NULL AND t.repo_name IS NULL)
+                               OR (lower(t.repo_owner) = lower(?3) AND lower(t.repo_name) = lower(?6)))))))
                AS admitted`,
         )
-        .bind(appId, repoId, installationId, workspaceId)
+        .bind(appId, repo.id, repo.owner, installationId, workspaceId, repo.name)
+        .first<{ admitted: number }>();
+      return row?.admitted === 1;
+    },
+
+    /**
+     * Standing admission WITHOUT a target row: App ownership or a live legacy
+     * binding of this installation. Used where a repository is about to be
+     * CREATED (an existing target cannot exist yet) to decide whether the
+     * caller's GitHub repository-admin proof is still owed — so an installation
+     * ATTACHMENT deliberately does not answer here.
+     */
+    async hasStandingAdmission(
+      appId: string,
+      workspaceId: string,
+      installationId: number | null,
+    ): Promise<boolean> {
+      const row = await db
+        .prepare(
+          `SELECT (EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ?2 AND w.deleted_at IS NULL)
+             AND NOT (?3 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations ri
+                      WHERE ri.app_id = ?1 AND ri.installation_id = ?3 AND ri.removed_at IS NOT NULL))
+             AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                            JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
+                           WHERE aw.app_id = ?1 AND aw.workspace_id = ?2)
+               OR (?3 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
+                            JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                           WHERE i.app_id = ?1 AND i.installation_id = ?3
+                             AND i.bound_workspace_id = ?2 AND i.removed_at IS NULL)))) AS admitted`,
+        )
+        .bind(appId, workspaceId, installationId)
         .first<{ admitted: number }>();
       return row?.admitted === 1;
     },

@@ -683,14 +683,16 @@ describe("installation repository cache ownership", () => {
     expect((await readPicker(db)).repositories).toHaveLength(1);
     expect(github.listings()).toBe(1);
 
-    // Only GitHub's listing is cached: another workspace's claim is a workspace
-    // fact and must be read on this response, not replayed from the entry.
+    // Only GitHub's listing is cached: another workspace's live target is a
+    // workspace fact and must be read on this response, not replayed from the
+    // entry.
     db.raw
       .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES (?, 501, 5001, 'ws-other', 'acme', 'api', (SELECT id FROM users LIMIT 1),
-                 '2026-10-02T00:00:00.000Z')`,
+        `INSERT INTO review_targets
+           (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
+            follow_workspace_defaults, created_by, created_at, updated_at)
+         VALUES ('t-other-owned', 'ws-other', ?, 'api', 5001, 'acme', 'api', 1, 'acme',
+                 '2026-10-02T00:00:00.000Z', '2026-10-02T00:00:00.000Z')`,
       )
       .run(appId);
 

@@ -555,6 +555,33 @@ describe("delivery resolution (select, then bind)", () => {
     expect((await resolveVia(store, "bot-claim", { id: 9800, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
   });
 
+  test("a first delivery binds a name-only row through an attached installation", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-first-bind", OTHER_WS);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('bot-first-bind', 93, ?, datetime('now'))`,
+      )
+      .run(WS);
+    const targetId = seedTarget(db, {
+      id: "t-first-bind",
+      botId: "bot-first-bind",
+      workspaceId: WS,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    const store = createTargetsStore(db);
+    const repo = { id: 9910, owner: "acme", name: "widgets" };
+    const candidate = await store.selectByRepo("bot-first-bind", repo);
+    expect(candidate?.binding).toBe("claim");
+
+    const bound = await store.bindRepoIdentity("bot-first-bind", candidate!, repo, 93);
+    expect(bound?.id).toBe(targetId);
+    expect((targetRow(db, targetId) as { repo_id: number | null }).repo_id).toBe(9910);
+  });
+
   test("a delivery without an id resolves the legacy row and claims nothing", async () => {
     const db = createMigratedTestD1();
     seedBot(db, "bot-noid");
@@ -1007,6 +1034,51 @@ describe("setReviewConfig", () => {
     expect(targetRow(db, targetId).deleted_at).not.toBeNull();
     expect(await store.getInWorkspace(WS, targetId)).toBeNull();
     expect(await store.remove(WS, targetId, actorId)).toBe("not_found");
+  });
+
+  test("detach keeps the legacy binding row and the target's history", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-detach-legacy");
+    const targetId = seedTarget(db, {
+      id: "t-detach-legacy",
+      botId: "bot-detach-legacy",
+      repoId: 10610,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-detach', 'bot-detach-legacy', 95, 'acme', datetime('now'), ?, NULL)`,
+      )
+      .run(WS);
+    db.raw
+      .prepare(
+        `INSERT INTO reviews
+           (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, target_id)
+         VALUES ('review-detach', 95, 'acme', 'widgets', 3,
+                 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '2026-04-01 00:00:00', 'comment', 'ok', ?)`,
+      )
+      .run(targetId);
+    const store = createTargetsStore(db);
+    const actorId = seedWorkspaceMember(db, WS, "mallory", "owner");
+
+    expect(await store.remove(WS, targetId, actorId)).toBe("removed");
+    expect(targetRow(db, targetId).deleted_at).not.toBeNull();
+    // The installation binding is an installation fact: detach never touches it.
+    expect(
+      db.raw
+        .query("SELECT bound_workspace_id, removed_at FROM github_app_installations WHERE installation_id = 95")
+        .get(),
+    ).toEqual({ bound_workspace_id: WS, removed_at: null });
+    // History keeps its target_id, and the retired claim table is untouched.
+    expect(
+      (db.raw.query("SELECT target_id FROM reviews WHERE id = 'review-detach'").get() as { target_id: string })
+        .target_id,
+    ).toBe(targetId);
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims").get() as { n: number }).n,
+    ).toBe(0);
   });
 });
 
@@ -1512,6 +1584,40 @@ describe("create revives a removed target", () => {
     expect(await store.create(input("bot-attach-block", 9860))).toEqual({ outcome: "repo_unclaimed" });
     expect(targetRow(db, removedId).deleted_at).not.toBeNull();
     expect(claimRowsIn(db)).toBe(0);
+  });
+
+  test("a proven add revives a removed row and keeps its id", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-proven-revive", OTHER_WS);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+         VALUES ('bot-proven-revive', 94, ?, datetime('now'))`,
+      )
+      .run(WS);
+    const removedId = seedTarget(db, {
+      id: "t-proven-revive",
+      botId: "bot-proven-revive",
+      repoId: 9895,
+      repoOwner: "acme",
+      repoName: "widgets",
+      deleted: true,
+    });
+    const { write, classify } = createTargetStatements(
+      db,
+      { ...input("bot-proven-revive", 9895), installationId: 94 },
+      null,
+      { repositoryProven: true },
+    );
+    const [revive, insert] = await db.batch([...write, classify]);
+
+    expect(revive!.meta.changes).toBe(1);
+    expect(insert!.meta.changes).toBe(0);
+    expect(targetRow(db, removedId).deleted_at).toBeNull();
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims").get() as { n: number }).n,
+    ).toBe(0);
   });
 
   test("a proven add still needs an installation fact and writes no claim row", async () => {

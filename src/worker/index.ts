@@ -590,13 +590,13 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       delivery.target = candidate.target;
       const target = delivery.target;
       if (target === null) return null;
-      // The delivery seam of the claim predicate: a target row alone is not
-      // admission. The target's workspace must still hold a claim fact (its
-      // repo claim, a live legacy binding of this installation, or App
-      // ownership) — otherwise the delivery is dropped exactly like an
-      // unknown repository: no identity binding, no effective read, no job,
-      // no ledger row.
-      if (!(await appsStore.canUseRepo(row.id, target.workspace_id, repo.id, delivery.installationId))) {
+      // The delivery seam of the admission predicate: a target row alone is not
+      // admission. The target's workspace must hold that target for THIS
+      // repository and still admit the delivery installation (an attachment, a
+      // live legacy binding of it, or App ownership) — otherwise the delivery
+      // is dropped exactly like an unknown repository: no identity binding, no
+      // effective read, no job, no ledger row.
+      if (!(await appsStore.canUseRepo(row.id, target.workspace_id, repo, delivery.installationId))) {
         delivery.unclaimed = true;
         delivery.target = null;
         return null;

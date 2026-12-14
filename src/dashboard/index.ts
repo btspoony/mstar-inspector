@@ -7585,9 +7585,10 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
       refused.push({ repo_id: repoId, owner: "", name: `#${repoId}`, reason: "not_installed" } as never);
       continue;
     }
-    // An existing admission (claim, legacy binding, ownership) needs no admin
+    // An existing standing admission (legacy binding, ownership — never a bare
+    // attachment, and no target exists yet for this repository) needs no admin
     // bit; otherwise GitHub's own per-repository answer is the authority.
-    const admitted = await apps.canUseRepo(app.id, state.workspaceId, repoId, installationId);
+    const admitted = await apps.hasStandingAdmission(app.id, state.workspaceId, installationId);
     if (!admitted && !row.admin) {
       refused.push({ repo_id: repoId, owner: row.owner, name: row.name, reason: "not_admin" } as never);
       continue;

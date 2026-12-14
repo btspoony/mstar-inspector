@@ -397,7 +397,8 @@ function targetAdmissionGate(
              WHERE wi.app_id = ${app} AND wi.installation_id = ${installation}
                AND wi.workspace_id = ${workspace}))`);
   }
-  return `((${branches.join("\n OR ")})
+  return `((EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ${workspace} AND w.deleted_at IS NULL)
+ AND (${branches.join("\n OR ")}))
  AND NOT (${installation} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations ri
              WHERE ri.app_id = ${app} AND ri.installation_id = ${installation}
                AND ri.removed_at IS NOT NULL)))`;
