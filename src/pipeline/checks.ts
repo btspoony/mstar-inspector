@@ -1291,7 +1291,7 @@ export type CheckTerminalOutcome =
  * | recovery exhausted                                             | proof-derived, else failure |
  * | empty increment: inherits the reviewed head's gate result      | success/failure |
  * | empty increment with no readable baseline result               | failure |
- * | early claim contradicted by a newer checked-out head           | failure |
+ * | early claim contradicted by a newer checked-out head           | neutral |
  *
  * Proof precedence (normal over degraded within the exact scope/SHA) lives in
  * `readPublicationProof`, which the caller uses to obtain `proof`; this
@@ -1306,11 +1306,12 @@ export type CheckTerminalOutcome =
  * baseline row, its envelope and its verdict are read fail-closed, so a
  * baseline that cannot be read is a `failure`, never a neutral required check
  * an empty commit could use to shed a failing one. `neutral` is reachable from
- * exactly TWO branches: a free-standing `skipped` round with no inheritable
- * head, where there is nothing to inherit and no send to lose, and a
- * `preempted` attempt (superseded by a newer commit before its runner
- * finished, whose own review takes over); a degraded publication cannot prove
- * the gate was met (clarify C3) and concludes `failure`.
+ * exactly THREE branches: a free-standing `skipped` round with no inheritable
+ * head, where there is nothing to inherit and no send to lose, a `preempted`
+ * attempt (superseded by a newer commit before its runner finished, whose own
+ * review takes over), and an attempt superseded by a newer checked-out head;
+ * a degraded publication cannot prove the gate was met (clarify C3) and
+ * concludes `failure`.
  *
  * Every `failure` reached from an EXECUTION fault carries the approved category
  * of that fault (`TERMINAL_FAILURE_TEXT`); when the settlement hands in its
@@ -1414,7 +1415,7 @@ export function decideConclusion(input: {
   }
   if (outcome === "superseded") {
     const sha7 = input.headSha === undefined || input.headSha === "" ? "unknown" : input.headSha.slice(0, 7);
-    return { desired: "failure", title: CHECK_NAME, summary: CHECK_SUMMARIES.superseded(sha7) };
+    return { desired: "neutral", title: CHECK_NAME, summary: CHECK_SUMMARIES.superseded(sha7) };
   }
   const base = terminalFailure("unknown-failure");
   const detail = input.failureDetail;

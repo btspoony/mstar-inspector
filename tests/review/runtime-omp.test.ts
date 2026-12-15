@@ -25,6 +25,9 @@ import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import { RECHECK_STATUS_ERROR_MAX_CHARS, type RecheckDoc, type RecheckInput } from "../../packages/shared/src/recheck-wire";
 import type { TokenUsageBucket } from "../../packages/shared/src/token-usage-wire";
 import { bucketsFromSubagents, deepTokenUsage, mergeBuckets } from "../../packages/runner/src/token-usage";
+import { validateTokenUsageDoc } from "../../packages/shared/src/token-usage-wire";
+import { settlePreemptedAttempt } from "../../src/pipeline/preempted-settlement";
+import { createMigratedTestD1, seedBot, seedTarget } from "../store/helpers";
 import { PLUGIN_ROOT_FIXTURE } from "./plugin-root-fixture";
 
 const TEST_WORKTREE = mkdtempSync(join(tmpdir(), "omp-review-worktree-"));
@@ -99,9 +102,13 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-function fakeSeatSession(id: string): { isStreaming: boolean } & Record<string, unknown> {
+function fakeSeatSession(
+  id: string,
+  entries: unknown[] = [],
+): { isStreaming: boolean; sessionManager: { getEntries: () => unknown[] } } & Record<string, unknown> {
   return {
     isStreaming: true,
+    sessionManager: { getEntries: () => entries },
     prompt: mock(async (text: string, options?: { streamingBehavior?: string }) => {
       nudgeCalls.push({ id, deliverAs: options?.streamingBehavior ?? "turn", text });
       return true;
@@ -112,8 +119,8 @@ function fakeSeatSession(id: string): { isStreaming: boolean } & Record<string, 
   };
 }
 
-function registerSeat(id: string): { isStreaming: boolean } & Record<string, unknown> {
-  const session = fakeSeatSession(id);
+function registerSeat(id: string, entries: unknown[] = []): { isStreaming: boolean } & Record<string, unknown> {
+  const session = fakeSeatSession(id, entries);
   registryRefs.set(id, { id, status: "running", session });
   return session;
 }
@@ -271,6 +278,7 @@ mock.module("@oh-my-pi/pi-coding-agent", () => ({
   AgentRegistry: {
     global: mock(() => ({
       get: mock((id: string) => registryRefs.get(id)),
+      list: mock(() => [...registryRefs.values()]),
     })),
   },
 }));
@@ -3333,6 +3341,60 @@ describe("ompAgentRuntime.runReview — report seat (mstar.report/v1)", () => {
     expect(existsSync(join(TEST_WORKTREE, ".omp", "agents", "mstar-review-seat.md"))).toBe(false);
   });
 
+  test("deep: a caller abort under the report seat flushes its live journaled usage", async () => {
+    parentYields = [deepEnvelope()];
+    const dispatch = deferred();
+    seatDispatchQueue = [dispatch.resolve];
+    seatResults = [{ awaitAbort: true }];
+    const controller = new AbortController();
+    const accruedEntry = {
+      type: "message",
+      id: "report-assistant-1",
+      parentId: null,
+      timestamp: "2026-12-15T20:38:50.000Z",
+      message: {
+        role: "assistant",
+        content: [],
+        api: "openai-completions",
+        provider: "opencode-go",
+        model: "deepseek-v4.1-flash",
+        stopReason: "toolUse",
+        usage: {
+          input: 120,
+          output: 30,
+          cacheRead: 40,
+          cacheWrite: 0,
+          totalTokens: 190,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0012 },
+        },
+      },
+    };
+    const calls: TokenUsageBucket[][] = [];
+    const spy = spyOn(console, "error").mockImplementation(() => {});
+    let result: ReviewRunResult;
+    try {
+      const run = ompAgentRuntime.runReview({
+        ...DEEP_INPUT,
+        prContext: PR_CONTEXT,
+        signal: controller.signal,
+        onTokenUsage: (buckets) => calls.push(buckets),
+      });
+      await dispatch.promise;
+      const reportManager = createdOptions[1]!.sessionManager as { getEntries: () => unknown[] };
+      reportManager.getEntries = () => [accruedEntry];
+      controller.abort();
+      result = await run;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(result.report).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.find((b) => b.provider === "opencode-go" && b.model === "deepseek-v4.1-flash")).toMatchObject({
+      total: 190,
+      requests: 1,
+    });
+  });
+
   for (const [name, input] of [
     ["quick/default", { ...BASE_INPUT, level: "quick" as const }],
     ["deep", DEEP_INPUT],
@@ -3840,5 +3902,108 @@ describe("ompAgentRuntime.runReview — per-turn onTokenUsage hook", () => {
       requests: 2,
     });
     expect(result.tokenUsage).toEqual(buckets);
+  });
+
+  test("a SIGTERM abort mid-turn flushes accrued child-session usage and settles non-zero rows with the launch nonce", async () => {
+    const nonce = "3f0f0f8e-7b2a-4c1e-9b6d-2a6d5c9e4b11";
+    const controller = new AbortController();
+    const accruedEntry = {
+      type: "message",
+      id: "child-assistant-1",
+      parentId: null,
+      timestamp: "2026-12-15T20:38:50.000Z",
+      message: {
+        role: "assistant",
+        content: [],
+        api: "openai-completions",
+        provider: "opencode-go",
+        model: "deepseek-v4.1-flash",
+        stopReason: "toolUse",
+        usage: {
+          input: 120,
+          output: 30,
+          cacheRead: 40,
+          cacheWrite: 0,
+          totalTokens: 190,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0012 },
+        },
+      },
+    };
+    registerSeat("full-diff-combined", [accruedEntry]);
+    const dispatched = deferred();
+    seatDispatchQueue = [dispatched.resolve];
+    seatResults = [{ awaitAbort: true }];
+    const dir = mkdtempSync(join(tmpdir(), "omp-abort-usage-"));
+    const tokenUsagePath = join(dir, "review-token-usage.json");
+    const calls: TokenUsageBucket[][] = [];
+    try {
+      const run = ompAgentRuntime.runReview({
+        ...BASE_INPUT,
+        level: "quick",
+        signal: controller.signal,
+        onTokenUsage: (buckets) => {
+          calls.push(buckets);
+          writeFileSync(tokenUsagePath, JSON.stringify({ version: 1, nonce, buckets }));
+        },
+      });
+      await dispatched.promise;
+      expect(subagentRequests).toHaveLength(1);
+      controller.abort();
+      await expect(run).rejects.toThrow();
+      expect(calls.length).toBeGreaterThanOrEqual(1);
+      const flushed = calls[0]!.find((b) => b.provider === "opencode-go" && b.model === "deepseek-v4.1-flash");
+      expect(flushed).toMatchObject({ total: 190, requests: 1 });
+
+      const parsed: unknown = JSON.parse(readFileSync(tokenUsagePath, "utf8"));
+      const gate = validateTokenUsageDoc(parsed);
+      expect(gate.ok).toBe(true);
+      if (!gate.ok) return;
+      expect(gate.doc.nonce).toBe(nonce);
+
+      const db = createMigratedTestD1();
+      seedBot(db, "bot-preempt", 9201);
+      seedTarget(db, "bot-preempt", { id: "target-preempt" });
+      db.raw
+        .prepare("INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms) VALUES (?, 'launched', 100, 200)")
+        .run("attempt-preempted-mid-turn");
+      const settled = await settlePreemptedAttempt(
+        db,
+        {
+          attemptId: "attempt-preempted-mid-turn",
+          payload: {
+            installation_id: 123,
+            owner: "acme",
+            repo: "widgets",
+            pr_number: 42,
+            head_sha: "a".repeat(40),
+            action: "synchronize",
+            triggered_by: "pull_request",
+            botRef: { appId: "bot-preempt", botId: "bot-preempt" },
+            targetId: "target-preempt",
+          },
+          workspaceId: "default",
+          tokenUsage: readFileSync(tokenUsagePath, "utf8"),
+          launchNonce: nonce,
+          mode: "exec-kill",
+          code: "review.superseded.preempted",
+        },
+        Date.now(),
+      );
+      expect(settled).toEqual({ kind: "settled", usageRows: 1 });
+      const rows = db.raw
+        .query("SELECT provider, model, total_tokens, requests, cost_usd FROM review_token_usage WHERE attempt_id = ?")
+        .all("attempt-preempted-mid-turn") as Array<Record<string, unknown>>;
+      expect(rows).toEqual([
+        {
+          provider: "opencode-go",
+          model: "deepseek-v4.1-flash",
+          total_tokens: 190,
+          requests: 1,
+          cost_usd: 0.0012,
+        },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

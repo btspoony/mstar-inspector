@@ -1284,7 +1284,14 @@ async function reconcileCheckAttempt(
   else if (pending.kind === "pending" && proofPublicationId === null) {
     proofPublicationId = pending.publicationId;
   }
-  if (!isCorrection && beforeDeadline && row.desired !== "neutral") {
+  const staleAbandoned =
+    !isCorrection &&
+    row.desired === "in_progress" &&
+    pending.kind === "none" &&
+    proofPublicationId === null &&
+    (await isStaleAbandonedCheck(db, row));
+  if (outOfOrdinaryTime(budget, now())) return;
+  if (!isCorrection && beforeDeadline && row.desired !== "neutral" && !staleAbandoned) {
     const unusable = await pairUnusableReason(db, scope);
     if (outOfOrdinaryTime(budget, now())) return;
     if (unusable !== null) {
@@ -1485,6 +1492,13 @@ async function reconcileCheckAttempt(
     }
   } else {
     conclusion = terminalConclusion(owned, proof, gate, review, executor, null);
+  }
+  if (staleAbandoned && proof === null) {
+    conclusion = {
+      desired: "neutral",
+      title: CHECK_NAME,
+      summary: CHECK_SUMMARIES.superseded(row.identity.headSha.slice(0, 7)),
+    };
   }
   // The local classification only decides whether the pass WAITS for a
   // publication proof before it may send: a refusal has no publication to wait
@@ -2133,6 +2147,40 @@ type PendingPublication =
 
 function waitIsTerminal(pending: PendingPublication, publicationId: string | null): boolean {
   return pending.kind === "none" && publicationId === null;
+}
+
+/**
+ * A Check abandoned without a handle (the creating invocation lost its budget)
+ * is a stale duplicate or an old-head leftover when another Check row for the
+ * same PR either already concluded on this head or was created for a newer
+ * head. Waiting for publication proof on such a row can only end as the
+ * generic deadline failure, so it concludes as a neutral supersession.
+ */
+async function isStaleAbandonedCheck(db: D1Like, row: CheckAttempt): Promise<boolean> {
+  if (row.terminalizeOutcome !== "no-handle") return false;
+  const { scope } = row.identity;
+  const found = await db
+    .prepare(
+      `SELECT 1 AS present FROM review_checks o
+        WHERE o.app_id = ? AND o.installation_id = ? AND o.owner = ? AND o.repo = ? AND o.pr_number = ?
+          AND o.id <> ?
+          AND ((o.head_sha = ? AND o.terminal_ms IS NOT NULL)
+            OR (o.head_sha <> ? AND o.created_ms > ?))
+        LIMIT 1`,
+    )
+    .bind(
+      scope.appId,
+      scope.installationId,
+      scope.owner,
+      scope.repo,
+      scope.prNumber,
+      row.identity.attemptId,
+      row.identity.headSha,
+      row.identity.headSha,
+      row.createdAtMs,
+    )
+    .first<{ present: number }>();
+  return found !== null;
 }
 
 async function probePendingPublication(db: D1Like, attempt: CheckAttempt): Promise<PendingPublication> {

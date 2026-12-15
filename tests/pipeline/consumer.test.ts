@@ -8333,7 +8333,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     expect((checkRequests[4]!.params as ChecksUpdateParams).check_run_id).toBe(FIRST_CHECK_RUN_ID + 2);
 
     const early = checkRowFor(db, SHA);
-    expect(early.desired).toBe("failure");
+    expect(early.desired).toBe("neutral");
     expect(early.desired_summary).toBe(CHECK_SUMMARIES.superseded(SHA.slice(0, 7)));
     expect(early.observed).toBe("unknown");
     expect(early.terminal_ms).toBeNull();
@@ -8414,7 +8414,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const early = checkRowFor(db, SHA);
-    expect(early.desired).toBe("failure");
+    expect(early.desired).toBe("neutral");
     expect(early.desired_summary).toBe(CHECK_SUMMARIES.superseded(SHA.slice(0, 7)));
     expect(early.recovery_state).toBe("remote-unconfirmed");
     expect(early.holder).toBeNull();
@@ -8460,7 +8460,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
       expect(early.holder, step).not.toBeNull();
       expect(early.lease_until_ms, step).not.toBeNull();
       if (step === "release") {
-        expect(early.desired, step).toBe("failure");
+        expect(early.desired, step).toBe("neutral");
         expect(early.desired_summary, step).toBe(CHECK_SUMMARIES.superseded(SHA.slice(0, 7)));
       } else {
         expect(early.desired, step).toBe("in_progress");
@@ -8515,7 +8515,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
       expect(checkRequests.map((r) => r.op), dedup).toEqual(["create", "update"]);
 
       const early = checkRowFor(db, SHA);
-      expect(early.desired, dedup).toBe("failure");
+      expect(early.desired, dedup).toBe("neutral");
       expect(early.desired_summary, dedup).toBe(CHECK_SUMMARIES.superseded(SHA.slice(0, 7)));
       expect(early.holder, dedup).toBeNull();
 

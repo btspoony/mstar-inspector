@@ -1753,6 +1753,23 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     expect(decided.failureStatus).toBeUndefined();
   });
 
+  test("a superseded attempt is neutral with the author-friendly superseded summary", () => {
+    const decided = decideConclusion({
+      executor: null,
+      proof: null,
+      outcome: "superseded",
+      gate: null,
+      review: null,
+      headSha: SHA,
+    });
+    expect(decided).toEqual({
+      desired: "neutral",
+      title: CHECK_NAME,
+      summary: CHECK_SUMMARIES.superseded(sha7),
+    });
+    expect(decided.failureStatus).toBeUndefined();
+  });
+
   test("a preempted attempt with no newer head still names the latest commit", () => {
     for (const supersededByHeadSha of [undefined, null, ""] as const) {
       const decided = decideConclusion({

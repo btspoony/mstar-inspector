@@ -104,6 +104,7 @@ export type CheckAttempt = {
   attempts: number;
   terminalMs: number | null;
   terminalFailureStatus: CheckFailureStatus | null;
+  terminalizeOutcome: string | null;
   correctionDesired: Exclude<CheckDesired, "in_progress"> | null;
   correctionGeneration: number | null;
   correctionDispatchedMs: number | null;
@@ -366,6 +367,7 @@ function attemptOf(row: ReviewCheckRow): CheckAttempt {
     attempts: row.attempts,
     terminalMs: row.terminal_ms,
     terminalFailureStatus: row.terminal_failure_status as CheckFailureStatus | null,
+    terminalizeOutcome: row.terminalize_outcome,
     correctionDesired: row.correction_desired as Exclude<CheckDesired, "in_progress"> | null,
     correctionGeneration: row.correction_generation,
     correctionDispatchedMs: row.correction_dispatched_ms,
