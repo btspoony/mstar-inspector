@@ -46,8 +46,17 @@ type Warn = { fields: Record<string, unknown>; msg?: string };
 
 type SandboxDouble = {
   events: string[];
+  /** The nonce the attempt minted into its runner input. */
+  tokenUsageNonce: string;
+  /** The nonce the paid exec carried into the process evidence, as the launcher records it. */
+  launchNonce: string | undefined;
   writeFile(marker: string, path: string, content: Uint8Array): Promise<{ kind: "written" }>;
-  runMarked(marker: string, command: string, opts?: { stdin?: string }): Promise<{ kind: "ran"; stdout: string; stderr: string; exitCode: number }>;
+  runMarked(
+    marker: string,
+    command: string,
+    opts?: { stdin?: string },
+    observe?: { launchNonce?: string },
+  ): Promise<{ kind: "ran"; stdout: string; stderr: string; exitCode: number }>;
   runCommand(command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
 };
 
@@ -65,17 +74,25 @@ function sandboxDouble(
   runner?: { exitCode: number; stdout?: string; stderr?: string },
 ): SandboxDouble {
   const events: string[] = [];
-  let nonce = "";
-  return {
+  const state = {
     events,
+    tokenUsageNonce: "",
+    launchNonce: undefined as string | undefined,
     async writeFile(_marker: string, path: string, content: Uint8Array) {
       events.push(`writeFile:${path}`);
       const input = JSON.parse(new TextDecoder().decode(content)) as { tokenUsageNonce?: string };
-      nonce = input.tokenUsageNonce ?? "";
+      state.tokenUsageNonce = input.tokenUsageNonce ?? "";
       return { kind: "written" as const };
     },
-    async runMarked(_marker: string, command: string, _opts?: { stdin?: string }) {
+    async runMarked(
+      _marker: string,
+      command: string,
+      _opts?: { stdin?: string },
+      observe?: { launchNonce?: string },
+    ) {
       events.push(`marked:${command}`);
+      // What the real launcher writes into the evidence: the paid call's nonce.
+      if (observe?.launchNonce !== undefined) state.launchNonce = observe.launchNonce;
       if (runner !== undefined && command.includes(RUNNER_PATH)) {
         return {
           kind: "ran" as const,
@@ -85,7 +102,7 @@ function sandboxDouble(
         };
       }
       if (command.includes(TOKEN_USAGE_PATH)) {
-        const doc = usageDoc?.replace("__NONCE__", nonce) ?? null;
+        const doc = usageDoc?.replace("__NONCE__", state.tokenUsageNonce) ?? null;
         return {
           kind: "ran" as const,
           stdout: doc === null ? "\n2\n" : `${doc}\n0\n`,
@@ -107,6 +124,7 @@ function sandboxDouble(
         : { stdout: "", stderr: "", exitCode: 0 };
     },
   };
+  return state;
 }
 
 function logCapture() {
@@ -202,6 +220,20 @@ describe("the runner's token-usage side document", () => {
     expect(typeof rows[0]!["occurred_at"]).toBe("string");
     // One bounded read of the side document — the same transport as the applied-model read.
     expect(sandbox.events.filter((event) => event.includes(TOKEN_USAGE_PATH))).toHaveLength(1);
+  });
+
+  test("the paid exec's evidence nonce IS the runner-input tokenUsageNonce, so a preemption can trust the document", async () => {
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    const sandbox = sandboxDouble(VALID_DOC_TEMPLATE);
+
+    await runReviewAttempt(executionInput(sandbox, db));
+
+    // The runner stamps the runner-input nonce into its document; the launcher
+    // hands the evidence nonce to `settlePreemptedAttempt`'s gate. Two values
+    // would refuse every preemption as `stopped-unusable` and drop its rows.
+    expect(sandbox.tokenUsageNonce).toMatch(/^[0-9a-f-]{36}$/);
+    expect(sandbox.launchNonce).toBe(sandbox.tokenUsageNonce);
   });
 
   test("a reply-lost usage read alone cannot abort the review — the launch still persists", async () => {

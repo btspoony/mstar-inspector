@@ -3060,6 +3060,10 @@ export async function runReviewAttempt(input: {
     default:
       return noLaunchState(entry);
   }
+  // One nonce for the whole paid attempt: the runner stamps it into its
+  // token-usage document and the launcher writes it into the process evidence
+  // before the exec, so a preemption can prove the document belongs to THIS
+  // launch — two independently minted values refuse every settlement.
   const tokenUsageNonce = crypto.randomUUID();
   const customProviderIds: ReadonlySet<string> = new Set(
     (customProviders ?? []).map((provider) => provider.provider_id),
@@ -3334,10 +3338,6 @@ export async function runReviewAttempt(input: {
     throw capStop("runner declined after the launch claim — the deadline was spent by the claim");
   }
   progress.runnerStartedAt = Date.now();
-  // Minted BEFORE the paid exec and written into the attempt's evidence by the
-  // launcher, so recovery can prove an observation and a document belong to
-  // THIS launch rather than to a directory an earlier process left behind.
-  const launchNonce = crypto.randomUUID();
   let run: PaidRun;
   try {
     run = await runPaidCommand(
@@ -3352,7 +3352,7 @@ export async function runReviewAttempt(input: {
       },
       deps.log,
       fields,
-      { attemptId, redact: progress.secretValues, launchNonce },
+      { attemptId, redact: progress.secretValues, launchNonce: tokenUsageNonce },
     );
   } catch (err) {
     if (err instanceof ContainerLostAfterClaimError) {
