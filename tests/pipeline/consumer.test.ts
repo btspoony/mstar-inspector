@@ -267,6 +267,28 @@ function countDefaultLevelReads(db: TestD1): { db: TestD1; reads: () => number }
   };
 }
 
+/**
+ * Reject the paid single-batch settlement's review_failures write, which
+ * bypasses failureStore.record; every other statement or batch delegates.
+ */
+function failingFailureRowBatch(db: TestD1): TestD1 {
+  const failureStatements = new WeakSet<object>();
+  return {
+    ...db,
+    prepare(sql: string) {
+      const statement = db.prepare(sql);
+      if (/^\s*INSERT\s+INTO\s+review_failures\b/i.test(sql)) failureStatements.add(statement);
+      return statement;
+    },
+    async batch(statements) {
+      if (statements.some((statement) => failureStatements.has(statement))) {
+        throw new Error("d1 down");
+      }
+      return db.batch(statements);
+    },
+  };
+}
+
 const GUARD_FINAL_ATTEMPT = guardRetryDelaysSeconds("default").length + 1;
 
 function inflightRows(db: TestD1): Array<Record<string, unknown>> {
@@ -1338,17 +1360,7 @@ describe("createReviewConsumer", () => {
   test("failure-row write rejects after a returned paid exit → unknown, nothing destroyed, capacity held", async () => {
     h.sandbox.runnerExitCode = 1;
     const db = await createSeededTestD1();
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
-      ...h.overrides,
-      failureStore: {
-        reclassify: async () => {},
-        record: async () => {
-          throw new Error("d1 down");
-        },
-        listRecent: async () => [],
-        countAdmissionDrops24h: async () => ({ "pr-held": 0, "system-cap": 0, "workspace-cap": 0, error: 0 }),
-      },
-    });
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: failingFailureRowBatch(db) as never }), h.testLog, h.overrides);
 
     await consumer(h.makeBatch(makePayload()));
 
@@ -1829,7 +1841,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerExitCode = 124;
     const db = await createSeededTestD1();
     let terminalized = 0;
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: failingFailureRowBatch(db) as never }), h.testLog, {
       ...h.overrides,
       checks: {
         begin: async () => ({
@@ -1842,14 +1854,6 @@ describe("createReviewConsumer", () => {
         terminalize: async () => {
           terminalized += 1;
         },
-      },
-      failureStore: {
-        reclassify: async () => {},
-        record: async () => {
-          throw new Error("d1 down");
-        },
-        listRecent: async () => [],
-        countAdmissionDrops24h: async () => ({ "pr-held": 0, "system-cap": 0, "workspace-cap": 0, error: 0 }),
       },
     });
 
