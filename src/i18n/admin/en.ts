@@ -238,6 +238,40 @@ export const enAdmin = {
       preemptionGraceCurrent: "Effective on the next preemption: {value} ms.",
       preemptionGraceUnreadable:
         "The stored preemption grace could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      livenessHeartbeatTitle: "Liveness heartbeat",
+      livenessHeartbeatDescription:
+        "How long a running review may stay silent before the coordinator watchdog treats the runner as unresponsive.",
+      livenessHeartbeatLabel: "Heartbeat timeout (ms)",
+      livenessHeartbeatRange:
+        "Accepted range: {min}–{max} ms. A value outside it is refused.",
+      livenessHeartbeatSave: "Save",
+      livenessHeartbeatSaved: "Saved.",
+      livenessHeartbeatFailed: "Could not change the liveness heartbeat timeout.",
+      livenessHeartbeatCurrent: "Effective on the next watchdog arming: {value} ms.",
+      livenessHeartbeatUnreadable:
+        "The stored liveness heartbeat timeout could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      drainCushionTitle: "Preemption drain cushion",
+      drainCushionDescription:
+        "Extra per-workspace concurrency slots a preempted attempt may keep draining while a newer generation is admitted.",
+      drainCushionLabel: "Drain cushion (slots)",
+      drainCushionRange: "Accepted range: {min}–{max} integer slots. A value outside it is refused.",
+      drainCushionSave: "Save",
+      drainCushionSaved: "Saved.",
+      drainCushionFailed: "Could not change the preemption drain cushion.",
+      drainCushionCurrent: "Effective on the next admission: {value} extra slot(s).",
+      drainCushionUnreadable:
+        "The stored preemption drain cushion could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      checkProgressTitle: "Check progress interval",
+      checkProgressDescription:
+        "Minimum interval between progress updates on a running review's Check.",
+      checkProgressLabel: "Progress interval (ms)",
+      checkProgressRange: "Accepted range: {min}–{max} ms. A value outside it is refused.",
+      checkProgressSave: "Save",
+      checkProgressSaved: "Saved.",
+      checkProgressFailed: "Could not change the Check progress interval.",
+      checkProgressCurrent: "Effective on the next Check progress update: {value} ms minimum interval.",
+      checkProgressUnreadable:
+        "The stored Check progress interval could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       routeWorkflowTitle: "Review route",
       routeWorkflowDescription:
         "Whether a queued review delivery creates a Workflow instance. Set by the deploy pipeline; read-only here. Off refuses every delivery.",

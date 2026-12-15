@@ -28,6 +28,7 @@ import {
 import type { GitOpsCommands } from "../../src/pipeline/gitops";
 import type {
   ExecObserve,
+  MarkedRun,
   ReviewSandbox,
   SandboxObservation,
   WriteFileOutcome,
@@ -462,6 +463,8 @@ export type FakeSandboxState = {
   markedCalls: string[];
   markedError: Error | undefined;
   markedErrorFromCall: number;
+  /** Runs opened through `runDetached`, keyed by attempt id until `takeRun` drains them. */
+  detachedRuns: Map<string, MarkedRun>;
   destroyMarked: "destroyed" | "stopped" | "unknown";
   /**
    * Scripted probe answers, consumed in order; an exhausted queue is
@@ -550,6 +553,7 @@ export function initialFakeSandboxState(): FakeSandboxState {
     markedCalls: [],
     markedError: undefined,
     markedErrorFromCall: 1,
+    detachedRuns: new Map(),
     destroyMarked: "destroyed",
     observations: [],
     observeCalls: 0,
@@ -694,7 +698,10 @@ function answerCommand(cmd: string, _opts: unknown, state: FakeSandboxState): Ex
 }
 
 /** One scripted probe answer; `launchNonce` omitted means "the launch recorded it". */
-export type ScriptedObservation = Omit<SandboxObservation, "launchNonce"> & { launchNonce?: string | null };
+export type ScriptedObservation = Omit<SandboxObservation, "launchNonce" | "lastOutputAtMs"> & {
+  launchNonce?: string | null;
+  lastOutputAtMs?: number | null;
+};
 
 /** The observation double every sandbox double shares: a slot with NO process evidence. */
 export const UNAVAILABLE_OBSERVATION: SandboxObservation = {
@@ -703,6 +710,7 @@ export const UNAVAILABLE_OBSERVATION: SandboxObservation = {
   bootId: null,
   startedAt: null,
   exitCode: null,
+  lastOutputAtMs: null,
   launchNonce: null,
   stdoutTail: null,
   stderrTail: null,
@@ -771,6 +779,12 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
         ? { kind: "ran" as const, ...(await sandbox.runCommand(cmd, opts)) }
         : { kind: state.marked } as const;
     }),
+    runDetached: mock(async (marker: string, cmd: string, opts?: unknown, observe?: ExecObserve) => {
+      const run = await sandbox.runMarked(marker, cmd, opts, observe);
+      state.detachedRuns.set(observe!.attemptId, run as MarkedRun);
+      return { kind: "started" as const, pid: 4242 };
+    }),
+    takeRun: mock(async (_marker: string, attemptId: string) => state.detachedRuns.get(attemptId) ?? { kind: "absent" as const }),
     destroyMarked: mock(async (_marker: string) => {
       if (state.destroyMarked !== "destroyed") return state.destroyMarked;
       await sandbox.destroy();
@@ -790,6 +804,7 @@ export function createFakeSandbox(state: FakeSandboxState = initialFakeSandboxSt
       return {
         ...scripted,
         launchNonce: scripted.launchNonce === undefined ? (state.launchNonce ?? null) : scripted.launchNonce,
+        lastOutputAtMs: scripted.lastOutputAtMs ?? null,
       };
     }),
   };

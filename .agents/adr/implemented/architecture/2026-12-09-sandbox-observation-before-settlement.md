@@ -23,7 +23,7 @@ The launcher runs the runner in the foreground under an attempt-specific process
 
 Every evidence file is namespaced by `attempt_id`, and the existing attempt marker remains the ownership fence. The launch nonce is minted by the caller before the paid exec and written into the directory after the stale-file clear and before the child starts, so a directory an earlier launch left behind can only carry that earlier launch's nonce. The launcher also records its OWN PID in `publisher` under the same boot identity and nonce before the child starts: it, not the runner, owns result and exit publication, and it routinely outlives the child while it waits for its copiers.
 
-`ReviewSandbox.observeProcess` is a required, read-only member of the sandbox handle contract and `observeSandbox` forwards it like every other proxied call. It returns a closed state vocabulary:
+`ReviewSandbox.observeProcess` is a required, read-only member of the sandbox handle contract and `observeSandbox` forwards it like every other proxied call. It returns a closed state vocabulary and `lastOutputAtMs`, the epoch ms of the evidence stderr log's last write (or `null` when the probe could not read it):
 
 - `running`: the recorded PID belongs to this boot ID and answers `kill -0`, or the launcher that publishes this launch's result and exit is still alive;
 - `exited`: an exit code was atomically recorded, and exit evidence always wins;

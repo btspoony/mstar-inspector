@@ -972,6 +972,23 @@ export const en = {
     concurrencyHeading: "Review concurrency",
     concurrencyDescription: "Max simultaneous reviews (subject to platform limits).",
     concurrencyLabel: "Concurrent reviews",
+    multiPushStrategyHeading: "Multi-push strategy",
+    multiPushStrategyDescription:
+      "What happens when a newer push arrives while a review is still running.",
+    multiPushStrategyLabel: "Strategy",
+    multiPushStrategySave: "Save strategy",
+    multiPushStrategySaved: "Multi-push strategy updated.",
+    multiPushStrategyFailed: "Could not change the multi-push strategy — try again.",
+    rapidPushDebounceHeading: "Rapid push debounce",
+    rapidPushDebounceDescription:
+      "How long rapid consecutive pushes wait before a review starts; the first push is never delayed.",
+    rapidPushDebounceLabel: "Debounce window (ms)",
+    rapidPushDebounceRange: "Accepts {min}–{max} ms.",
+    rapidPushDebounceSave: "Save debounce",
+    rapidPushDebounceSaved: "Rapid push debounce updated.",
+    rapidPushDebounceFailed: "Could not change the rapid push debounce — try again.",
+    rapidPushDebounceUnreadable:
+      "The stored multi-push settings could not be read, so the documented defaults are in use. Saving a value from {min} to {max} sets this workspace's value, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
     concurrencySave: "Save concurrency",
     concurrencySaved: "Review concurrency updated.",
     concurrencyFailed: "Could not change the review concurrency — try again.",

@@ -156,7 +156,7 @@ describe("the PR #984 reply-lost sequence reconstructs from durable events alone
     const enqueued = at((event) => event.event === "webhook_enqueued");
     const handoffCreated = at((event) => event.event === "consumer_handoff_created");
     const reviewStarted = at(
-      (event) => event.event === "workflow_step_started" && event.data.step === "review",
+      (event) => event.event === "workflow_step_started" && event.data.step === "launch-runner",
     );
     const paidLost = at(
       (event) =>

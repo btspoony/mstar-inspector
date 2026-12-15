@@ -3,7 +3,14 @@ import { createMigratedTestD1 } from "../store/helpers";
 import { appendAttemptEvents, readAttemptEvents } from "../../src/store/attempt-log-store";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { AttemptEventEnvelope } from "../../src/contracts/log-event";
-import type { ExecStreamEvidence, MarkedRun, PreemptOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
+import type {
+  DetachedStart,
+  ExecStreamEvidence,
+  MarkedRun,
+  PreemptOutcome,
+  ReviewSandbox,
+  RunTaken,
+} from "../../src/pipeline/sandbox";
 import type { ReviewAttemptProgress } from "../../src/pipeline/review-attempt";
 import { withFrozenClock } from "../helpers/clock";
 import "../helpers/cloudflare-workers-mock";
@@ -33,6 +40,7 @@ describe("observeSandbox", () => {
             startedAt: 1_700_000_000_000,
             launchNonce: null,
             exitCode: 0,
+            lastOutputAtMs: null,
             stdoutTail: "tail",
             stderrTail: null,
             complete: true,
@@ -49,6 +57,7 @@ describe("observeSandbox", () => {
       startedAt: 1_700_000_000_000,
       launchNonce: null,
       exitCode: 0,
+      lastOutputAtMs: null,
       stdoutTail: "tail",
       stderrTail: null,
       complete: true,
@@ -69,6 +78,7 @@ describe("observeSandbox process observation evidence", () => {
         startedAt: 1_700_000_000_000,
         launchNonce: "launch-nonce-1",
         exitCode: null,
+        lastOutputAtMs: null,
         stdoutTail: "starting\n",
         stderrTail: null,
         complete: false,
@@ -80,6 +90,7 @@ describe("observeSandbox process observation evidence", () => {
         startedAt: 1_700_000_000_000,
         launchNonce: "launch-nonce-1",
         exitCode: 3,
+        lastOutputAtMs: null,
         stdoutTail: `cred-1 ${"x".repeat(20_000)}`,
         stderrTail: "cred-1 stderr",
         complete: true,
@@ -129,6 +140,7 @@ describe("observeSandbox process observation evidence", () => {
           startedAt: 1,
           launchNonce: null,
           exitCode: 0,
+          lastOutputAtMs: null,
           stdoutTail: tail,
           stderrTail: null,
           complete: true,
@@ -157,6 +169,7 @@ describe("observeSandbox process observation evidence", () => {
           startedAt: 1,
           launchNonce: null,
           exitCode: 0,
+          lastOutputAtMs: null,
           stdoutTail: tail,
           stderrTail: tail,
           complete: true,
@@ -228,6 +241,7 @@ function handleOf(overrides: Partial<ReviewSandbox> = {}): ReviewSandbox {
       startedAt: null,
       launchNonce: null,
       exitCode: null,
+      lastOutputAtMs: null,
       stdoutTail: null,
       stderrTail: null,
       complete: false,
@@ -420,6 +434,40 @@ describe("observeSandbox transparency", () => {
     );
     expect(await preempted.preempt?.(MARKER, "att-preempt", { graceMs: 2500 })).toBe(outcome);
     expect(seen).toEqual([{ marker: MARKER, attemptId: "att-preempt", graceMs: 2500 }]);
+    expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
+  });
+
+  test("runDetached and takeRun stay absent when the handle has none and are forwarded when it has them", async () => {
+    const attemptId = "att-detached";
+    const plain = observeSandbox(handleOf(), { attemptId, progress: progressOf() });
+    expect(plain.runDetached).toBeUndefined();
+    expect(plain.takeRun).toBeUndefined();
+
+    const started: DetachedStart = { kind: "started", pid: 4242 };
+    const taken: RunTaken = { kind: "ran", stdout: "out", stderr: "", exitCode: 0 };
+    const seen: unknown[] = [];
+    const observed = observeSandbox(
+      handleOf({
+        runDetached: async (marker, command, opts, execObserve) => {
+          seen.push([marker, command, opts, execObserve]);
+          return started;
+        },
+        takeRun: async (marker, attempt) => {
+          seen.push([marker, attempt]);
+          return taken;
+        },
+      }),
+      { attemptId, progress: progressOf() },
+    );
+    const command = shellCommand("bun run runner.ts");
+    const execObserve = { attemptId: "attempt-1", redact: [] };
+
+    expect(await observed.runDetached!(MARKER, command, { deadlineEpochMs: 123 }, execObserve)).toBe(started);
+    expect(await observed.takeRun!(MARKER, "attempt-1")).toBe(taken);
+    expect(seen).toEqual([
+      [MARKER, command, { deadlineEpochMs: 123 }, execObserve],
+      [MARKER, "attempt-1"],
+    ]);
     expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
   });
 

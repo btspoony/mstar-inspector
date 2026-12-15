@@ -46,6 +46,11 @@ describe("failure codes", () => {
     expect(REVIEW_HALT_CODES).toContain("review.superseded.preempted");
   });
 
+  test("review.runner.unresponsive is an infrastructure failure: absent from REVIEW_HALT_CODES", () => {
+    expect(FAILURE_CODES).toContain("review.runner.unresponsive");
+    expect((REVIEW_HALT_CODES as readonly string[]).includes("review.runner.unresponsive")).toBe(false);
+  });
+
   test("isFailureCode admits only members", () => {
     for (const code of FAILURE_CODES) expect(isFailureCode(code)).toBe(true);
     for (const value of ["", "review", "review.nope.nope", 42, null, undefined, {}]) {

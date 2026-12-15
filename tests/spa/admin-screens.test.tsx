@@ -806,6 +806,114 @@ describe("Runtime screen", () => {
     await surface.close();
   });
 
+  test("coordinator knobs: renders the three cards from defaults and each save PATCHes its own field", async () => {
+    let stored = {
+      livenessHeartbeat: { heartbeatTimeoutMs: 120_000, min: 60_000, max: 300_000, degraded: false },
+      drainCushion: { cushion: 1, min: 0, max: 4, degraded: false },
+      checkProgress: { progressIntervalMs: 45_000, min: 15_000, max: 120_000, degraded: false },
+    };
+    const surface = await runtimeScreen((request) => {
+      if (request.method !== "PATCH") return json({ ...RUNTIME, ...stored });
+      const body = request.body as {
+        livenessHeartbeat?: { heartbeatTimeoutMs: number };
+        drainCushion?: { cushion: number };
+        checkProgress?: { progressIntervalMs: number };
+      };
+      if (body.livenessHeartbeat !== undefined) {
+        const heartbeatTimeoutMs = body.livenessHeartbeat.heartbeatTimeoutMs;
+        stored = {
+          ...stored,
+          livenessHeartbeat: { ...stored.livenessHeartbeat, heartbeatTimeoutMs },
+        };
+        return json({ livenessHeartbeat: { heartbeatTimeoutMs } });
+      }
+      if (body.drainCushion !== undefined) {
+        const cushion = body.drainCushion.cushion;
+        stored = { ...stored, drainCushion: { ...stored.drainCushion, cushion } };
+        return json({ drainCushion: { cushion } });
+      }
+      const progressIntervalMs = body.checkProgress!.progressIntervalMs;
+      stored = {
+        ...stored,
+        checkProgress: { ...stored.checkProgress, progressIntervalMs },
+      };
+      return json({ checkProgress: { progressIntervalMs } });
+    });
+    const liveness = surface.container.querySelector(
+      "#liveness-heartbeat-timeout-ms",
+    ) as unknown as HTMLInputElement;
+    expect(liveness.value).toBe("120000");
+    expect(
+      (surface.container.querySelector("#drain-cushion") as unknown as HTMLInputElement).value,
+    ).toBe("1");
+    expect(
+      (surface.container.querySelector("#check-progress-interval-ms") as unknown as HTMLInputElement)
+        .value,
+    ).toBe("45000");
+    expect(surface.container.querySelector('[data-liveness-heartbeat="current"]')?.textContent).toContain(
+      "120000",
+    );
+    expect(surface.container.querySelector('[data-drain-cushion="current"]')?.textContent).toContain(
+      "1",
+    );
+    expect(surface.container.querySelector('[data-check-progress="current"]')?.textContent).toContain(
+      "45000",
+    );
+
+    await surface.type("#liveness-heartbeat-timeout-ms", "90000");
+    await surface.click(
+      surface.container
+        .querySelector("#liveness-heartbeat-timeout-ms")!
+        .closest("form")!
+        .querySelector('button[type="submit"]'),
+    );
+
+    await surface.type("#drain-cushion", "2");
+    await surface.click(
+      surface.container
+        .querySelector("#drain-cushion")!
+        .closest("form")!
+        .querySelector('button[type="submit"]'),
+    );
+
+    await surface.type("#check-progress-interval-ms", "30000");
+    await surface.click(
+      surface.container
+        .querySelector("#check-progress-interval-ms")!
+        .closest("form")!
+        .querySelector('button[type="submit"]'),
+    );
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: { livenessHeartbeat: { heartbeatTimeoutMs: 90_000 } },
+      },
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: { drainCushion: { cushion: 2 } },
+      },
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: { checkProgress: { progressIntervalMs: 30_000 } },
+      },
+    ]);
+    expect(surface.container.querySelector('[data-liveness-heartbeat="current"]')?.textContent).toContain(
+      "90000",
+    );
+    expect(surface.container.querySelector('[data-drain-cushion="current"]')?.textContent).toContain(
+      "2",
+    );
+    expect(surface.container.querySelector('[data-check-progress="current"]')?.textContent).toContain(
+      "30000",
+    );
+    expect(surface.text()).toContain("Saved.");
+    await surface.close();
+  });
+
   test("a zh_CN render shows the page's dictionary copy", async () => {
     const surface = await runtimeScreen(() => json(RUNTIME), "zh_CN");
     expect(surface.text()).toContain("运行时参数");

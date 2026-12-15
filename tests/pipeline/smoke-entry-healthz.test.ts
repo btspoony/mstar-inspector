@@ -29,6 +29,7 @@ function sandboxSink(): { binding: SandboxBinding; sink: Sink } {
       startedAt: null,
       launchNonce: null,
       exitCode: null,
+      lastOutputAtMs: null,
       stdoutTail: null,
       stderrTail: null,
       complete: false,

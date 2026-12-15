@@ -6,14 +6,16 @@
   // the in-repo `SandboxV1` Durable Object (src/pipeline/sandbox.ts) in a NEW
   // class/namespace (a container application canNOT change scheduling policy
   // in place), so `scheduling_policy: "durable_object"` + named `images`
-  // (container.images.sandbox) and a `v2` `new_sqlite_classes` migration tag.
+  // (container.images.sandbox) and a `v2` `new_sqlite_classes` migration tag;
+  // `v3` adds the per-PR PrReviewCoordinator (mirrors wrangler.jsonc).
   // build_context "." = repo root, so the Dockerfile can COPY the runner
   // package manifest, its lockfile and packages/{shared,runner}/src into the
   // image.
   "name": "mstar-inspector-smoke",
   "main": "src/pipeline/smoke-entry.ts",
   "compatibility_date": "2026-08-20",
-  "compatibility_flags": ["nodejs_compat"],
+  // Same detached-drain eviction protection as wrangler.jsonc.
+  "compatibility_flags": ["nodejs_compat", "durable_object_io_tasks_prevent_eviction"],
   "containers": [
     {
       "class_name": "SandboxV1",
@@ -40,6 +42,10 @@
       {
         "class_name": "SandboxV1",
         "name": "SANDBOX"
+      },
+      {
+        "class_name": "PrReviewCoordinator",
+        "name": "PR_COORDINATOR"
       }
     ]
   },
@@ -51,6 +57,10 @@
     {
       "new_sqlite_classes": ["SandboxV1"],
       "tag": "v2"
+    },
+    {
+      "new_sqlite_classes": ["PrReviewCoordinator"],
+      "tag": "v3"
     }
   ]
 }

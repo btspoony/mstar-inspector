@@ -67,6 +67,25 @@ describe("attempt event envelope", () => {
     expect(buildAttemptEvent(input, NOW)).toBeNull();
   });
 
+  test("webhook_enqueued accepts coordinator_generation as an optional integer", () => {
+    const withGeneration = built({
+      source: "webhook",
+      event: "webhook_enqueued",
+      data: { coordinator_generation: 4 },
+    });
+    expect(withGeneration.data.coordinator_generation).toBe(4);
+    const withoutGeneration = built({ source: "webhook", event: "webhook_enqueued", data: {} });
+    expect("coordinator_generation" in withoutGeneration.data).toBe(false);
+    for (const value of [1.5, -1, Number.NaN, "4"]) {
+      expect(
+        buildAttemptEvent(
+          { source: "webhook", event: "webhook_enqueued", data: { coordinator_generation: value } },
+          NOW,
+        ),
+      ).toBeNull();
+    }
+  });
+
   test("rejects an unknown member of any envelope enum", () => {
     expect(buildAttemptEvent({ ...BASE, source: "mystery" as AttemptEventSource }, NOW)).toBeNull();
     expect(

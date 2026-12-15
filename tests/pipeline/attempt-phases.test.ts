@@ -56,7 +56,9 @@ import {
   claimReviewLaunch,
   freezeAttemptIdentity,
   readReviewLaunch,
+  recordReviewFailureStatement,
 } from "../../src/pipeline/review-attempt";
+import { IDEM_SUPERSEDED, kvClaimKey } from "../../src/contracts/idem";
 import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, claimPublication, claimPublicationLease, readLineBatchState, recordLineDispatchIntent, recordPublicationProof, readPublication } from "../../src/store/finding-lifecycle";
 import {
   claimAdoption,
@@ -82,6 +84,7 @@ import { parseReviewInputManifest } from "../../src/store/review-input-manifest"
 import { CHECK_NAME, attachCheckRunId, attemptKey, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
 import { acquireInflight } from "../../src/store/inflight-store";
 import type { WorkflowStep } from "cloudflare:workers";
+import type { ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { TestD1 } from "../store/helpers";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
@@ -96,7 +99,9 @@ import type {
 } from "../../src/pipeline/review-attempt-execution";
 
 const { phaseFailureRecord } = await import("../../src/pipeline/review-attempt-execution");
-const { AttemptUnknownError } = await import("../../src/pipeline/review-attempt");
+const { AttemptUnknownError, attemptMarker, launchReviewRunner, settleReviewRunner } = await import(
+  "../../src/pipeline/review-attempt"
+);
 const {
   adoptStoredResult,
   cleanupAttempt,
@@ -1062,6 +1067,133 @@ describe("cleanupAttempt", () => {
 
     expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
     expect(h.sandbox.destroyCalls).toBe(1);
+  });
+});
+
+describe("the detached paid runner split", () => {
+  function runnerInput(sandbox: ReviewSandbox, db: TestD1) {
+    const now = Date.now();
+    return {
+      deps: { log: h.testLog, env: { DB: db, DASHBOARD_ENCRYPTION_KEY: TEST_KEY } },
+      sandbox,
+      token: "ghs_sandbox_read",
+      level: "default" as const,
+      appCfg: { keys: { opencode: ["sk-test"] }, modelChain: "opencode/deepseek-v4.1-flash" },
+      fields: {},
+      modelOverrides: undefined,
+      customProviders: undefined,
+      runnerAnchor: {
+        kind: "allocated" as const,
+        requestedBudgetMs: 600_000,
+        effectiveBudgetMs: 600_000,
+        execDeadlineMs: now + 600_000,
+        limitedBy: "tier-ceiling" as const,
+      },
+      progress: {
+        failureStage: "pipeline" as const,
+        secretValues: [] as string[],
+        runnerStartedAt: undefined,
+        runnerReturned: false,
+      },
+      attemptId: ATTEMPT_ID,
+      deadlineMs: now + 600_000,
+      headSha: SHA,
+      reconFacts: [] as string[],
+      recheckInput: undefined,
+      recheckAssignmentMaxBytes: undefined,
+      prContext: undefined,
+      observedChangedLines: null,
+    };
+  }
+
+  test("launchReviewRunner opens the paid exec detached and settleReviewRunner completes it from the drained run", async () => {
+    const db = await createSeededTestD1();
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    registerGitOpsCommands(h.sandbox, makePayload());
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const sandbox = h.fakeSandbox as unknown as ReviewSandbox;
+    const input = runnerInput(sandbox, db);
+
+    const launch = await launchReviewRunner(input);
+
+    expect(launch).toMatchObject({ kind: "launched" });
+    expect(h.sandbox.observeCalls).toBe(0);
+    const read = await sandbox.takeRun!(attemptMarker(ATTEMPT_ID), ATTEMPT_ID);
+    expect(read.kind).toBe("ran");
+    if (!("kind" in launch)) throw new Error("the paid exec did not launch");
+    const execution = await settleReviewRunner({
+      ...input,
+      launch,
+      read: read.kind === "absent" ? "absent" : read,
+    });
+    expect(execution.run.exitCode).toBe(0);
+    expect(execution.run.stdout).toBe(JSON.stringify(VALID_OUTPUT));
+    expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
+  });
+
+  test("a lost drained run settles through the evidence lane", async () => {
+    registerGitOpsCommands(h.sandbox, makePayload());
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const liveDb = await createSeededTestD1();
+    await claimReviewAttempt(liveDb as never, ATTEMPT_ID, Date.now(), null);
+    const liveSandbox = h.fakeSandbox as unknown as ReviewSandbox;
+    const liveInput = runnerInput(liveSandbox, liveDb);
+    const liveLaunch = await launchReviewRunner(liveInput);
+    if (!("kind" in liveLaunch)) throw new Error("the live paid exec did not launch");
+    const liveRead = await liveSandbox.takeRun!(attemptMarker(ATTEMPT_ID), ATTEMPT_ID);
+    const live = await settleReviewRunner({
+      ...liveInput,
+      launch: liveLaunch,
+      read: liveRead.kind === "absent" ? "absent" : liveRead,
+    });
+
+    const db = await createSeededTestD1();
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    const sandbox = h.fakeSandbox as unknown as ReviewSandbox;
+    const input = runnerInput(sandbox, db);
+    const launch = await launchReviewRunner(input);
+    if (!("kind" in launch)) throw new Error("the recovered paid exec did not launch");
+    h.sandbox.detachedRuns.clear();
+    h.sandbox.observations = [
+      {
+        state: "exited",
+        pid: 4242,
+        bootId: "boot-0001",
+        startedAt: 1_767_000_000_000,
+        exitCode: 0,
+        stdoutTail: null,
+        stderrTail: null,
+        complete: true,
+      },
+    ];
+    h.sandbox.processResult = { content: JSON.stringify(VALID_OUTPUT), flag: "0", exitCode: 0 };
+    const read = await sandbox.takeRun!(attemptMarker(ATTEMPT_ID), ATTEMPT_ID);
+    expect(read).toEqual({ kind: "absent" });
+
+    const recovered = await settleReviewRunner({ ...input, launch, read: "absent" });
+
+    expect(recovered.run.exitCode).toBe(live.run.exitCode);
+    expect(recovered.run.stdout).toBe(live.run.stdout);
+    expect(recovered.recheck).toEqual(live.recheck);
+    expect(recovered.report).toEqual(live.report);
+    expect(recovered.appliedProvider).toEqual(live.appliedProvider);
+    expect(recovered.observation).toMatchObject({ state: "exited", exitCode: 0 });
+    expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
+  });
+
+  test("an open-time reply-lost defers recovery to settle", async () => {
+    const db = await createSeededTestD1();
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    registerGitOpsCommands(h.sandbox, makePayload());
+    h.sandbox.runnerError = new Error("the exec's reply was lost");
+    const sandbox = h.fakeSandbox as unknown as ReviewSandbox;
+    const input = runnerInput(sandbox, db);
+
+    const launch = await launchReviewRunner(input);
+
+    expect(launch).toMatchObject({ kind: "launched" });
+    expect(h.sandbox.observeCalls).toBe(0);
+    expect(await sandbox.takeRun!(attemptMarker(ATTEMPT_ID), ATTEMPT_ID)).toEqual({ kind: "absent" });
   });
 });
 
@@ -4105,7 +4237,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           },
         },
       ],
-      ["review", reviewed],
+      ["launch-runner", { kind: "launched", launchNonce: "nonce", gateSecretsEnc: "sealed" }],
+      ["settle-runner", reviewed],
+      ["generation-fence", { current: true }],
       ["collect", failed],
     ]);
     const ran: string[] = [];
@@ -4687,7 +4821,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         ...deps,
         env: { ...deps.env, DB: proofWriteFaults(deps.env.DB as unknown as D1Like) as never },
       };
-      const { step, settleResults } = platformStep({ rejectStep: "review" });
+      const { step, settleResults } = platformStep({ rejectStep: "settle-runner" });
 
       await runReviewAttemptWorkflow(faulting, ref, step, async () => {});
 
@@ -4730,11 +4864,11 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
       const ref = makeRef(payload);
       const { step, settleResults } = platformStep({
-        rejectStep: "review",
+        rejectStep: "settle-runner",
         // The paid result is durable but cannot be decoded back: a definite
         // refusal, not a transient read.
         afterResult: (name) => {
-          if (name !== "review") return;
+          if (name !== "settle-runner") return;
           db.raw
             .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
             .run("not json", ATTEMPT_ID);
@@ -5462,6 +5596,100 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       ).toBe(false);
     });
 
+    test("the expiry batch's launch transition is gated on the guarded INSERT: a losing insert transitions nothing, a landed one carries it", async () => {
+      const expiryFailure = (
+        payload: ReviewJobPayload,
+      ): Parameters<typeof landAdoptionExpiryFailure>[1]["failure"] => ({
+        target_id: payload.targetId,
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        head_sha: payload.head_sha ?? SHA,
+        stage: "pipeline",
+        code: "review.publish.deadline_spent",
+        id: ATTEMPT_ID,
+        trackId: ATTEMPT_ID,
+        message: "the adoption window closed",
+        error: "the adoption window closed before a publication journal existed",
+      });
+      /** A claimed adoption lane whose due instant is the batch's token. */
+      const claimedLane = async (
+        recorder: AdoptionRecorder,
+      ): Promise<{ db: Awaited<ReturnType<typeof createSeededTestD1>>; failure: ReturnType<typeof expiryFailure>; token: number }> => {
+        const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+        const due = (db.raw
+          .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+          .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+        const token = due + 60_000;
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due });
+        return { db, failure: expiryFailure(payload), token };
+      };
+
+      // (a) A LOSING insert: the guard needs a `persisted` launch, so a
+      // `launched` one is refused, and the transition it would have carried —
+      // which WOULD match a `launched` row — never runs.
+      {
+        const recorder = checkRecorder();
+        const { db, failure, token } = await claimedLane(recorder);
+        db.raw
+          .prepare(
+            `UPDATE review_launches
+                SET state = 'launched', persisted_at_ms = NULL, result_json = NULL, result_outcome = NULL
+              WHERE attempt_id = ?`,
+          )
+          .run(ATTEMPT_ID);
+        const losing = observeLaunchWrites(db as never);
+        expect(
+          await landAdoptionExpiryFailure(losing.db, {
+            attemptId: ATTEMPT_ID,
+            failure,
+            expectedNextAttemptMs: token,
+            nowMs: Date.now(),
+            launchFailed: recordReviewFailureStatement(losing.db, ATTEMPT_ID, Date.now(), { onlyAfterLandedRow: true }),
+          }),
+        ).toEqual({ inserted: false, marked: false });
+        expect(failureRows(db)).toHaveLength(0);
+        expect(
+          (db.raw.prepare("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID) as { state: string })
+            .state,
+        ).toBe("launched");
+      }
+
+      // (b) A LANDED insert: the transition rides the same batch, after the
+      // mark whose `changes() = 1` already proves the row. The probe carries the
+      // production guard and runs only on a landed row.
+      {
+        const recorder = checkRecorder();
+        const { db, failure, token } = await claimedLane(recorder);
+        const launchedAt = (): number =>
+          (db.raw.prepare("SELECT launched_at_ms FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+            launched_at_ms: number;
+          }).launched_at_ms;
+        const before = launchedAt();
+        const winning = observeLaunchWrites(db as never);
+        // The probe bumps a column no CHECK pins to a value, so the only thing
+        // that can stop it is the `changes() = 1` guard.
+        const probe = winning.db
+          .prepare("UPDATE review_launches SET launched_at_ms = launched_at_ms + 1 WHERE attempt_id = ? AND changes() = 1")
+          .bind(ATTEMPT_ID);
+        expect(
+          (
+            await landAdoptionExpiryFailure(winning.db, {
+              attemptId: ATTEMPT_ID,
+              failure,
+              expectedNextAttemptMs: token,
+              nowMs: Date.now(),
+              launchFailed: probe,
+            })
+          ).inserted,
+        ).toBe(true);
+        expect(winning.batches).toEqual([["failure", "handoff", "launch", "handoff"]]);
+        expect(winning.launchRuns()).toBe(0);
+        expect(launchedAt()).toBe(before + 1);
+      }
+    });
+
     test("an interruption after the guarded insert is finished by the recovery lane exactly once", async () => {
       const recorder = checkRecorder();
       const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
@@ -5547,6 +5775,55 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         }),
       ).toBe(false);
     });
+
+    /**
+     * Records, through a D1 double, every batch's statement kinds and every
+     * launch transition that runs OUTSIDE a batch. The adoption-expiry
+     * settlement must land its failure row and its launch transition in ONE
+     * batch, so neither may surface as a standalone write.
+     */
+    type LaunchWriteLog = { db: D1Like; batches: string[][]; launchRuns: () => number };
+    function observeLaunchWrites(base: D1Like): LaunchWriteLog {
+      const tags = new WeakMap<object, string>();
+      const label = (sql: string): string => {
+        if (sql.includes("INSERT INTO review_failures")) return "failure";
+        if (sql.includes("UPDATE review_launches")) return "launch";
+        if (sql.includes("UPDATE review_attempt_handoffs")) return "handoff";
+        return "other";
+      };
+      let launchRuns = 0;
+      // The D1 double runs a batch by calling each statement's `run()` itself,
+      // so a statement handed to `batch()` is not a standalone write.
+      const inBatch = new WeakSet<object>();
+      const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => {
+        const wrapped: D1StatementLike = {
+          bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+          first: () => statement.first(),
+          all: () => statement.all(),
+          run: () => {
+            // Only the launched→failed transition must never run on its own;
+            // cleanup's check-owed bookkeeping also updates the table.
+            if (!inBatch.has(wrapped as object) && sql.includes("SET state = 'failed', failed_at_ms")) launchRuns += 1;
+            return statement.run();
+          },
+        };
+        tags.set(wrapped as object, label(sql));
+        return wrapped;
+      };
+      const batches: string[][] = [];
+      return {
+        batches,
+        launchRuns: () => launchRuns,
+        db: {
+          prepare: (sql: string) => wrap(sql, base.prepare(sql)),
+          batch: (statements: D1StatementLike[]) => {
+            for (const statement of statements) inBatch.add(statement as object);
+            batches.push(statements.map((statement) => tags.get(statement as object) ?? "unknown"));
+            return base.batch(statements);
+          },
+        },
+      };
+    }
 
     /** One attempt whose snapshot AND handoff share the SAME expired deadline. */
     async function expiredAdoptableAttempt(
@@ -5639,6 +5916,25 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(inflight).toEqual([]);
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
       expect(paidRuns()).toBe(runs);
+    });
+
+    test("the adoption expiry lands its failure row AND its launch transition in one batch, never as a standalone launch write", async () => {
+      const recorder = checkRecorder();
+      let writes: LaunchWriteLog | undefined;
+      const { db, env } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000, (deps) => {
+        writes = observeLaunchWrites(deps.env.DB as unknown as D1Like);
+        deps.env = { ...deps.env, DB: writes.db as never };
+      });
+      if (writes === undefined) throw new Error("the settlement DB was not observed");
+
+      await reconcileReviewRoute(env as never, Date.now());
+
+      expect(failureRows(db)).toHaveLength(1);
+      const settlementBatches = writes.batches.filter((labels) => labels.includes("failure"));
+      expect(settlementBatches).toHaveLength(1);
+      expect(settlementBatches[0]).toContain("launch");
+      // The transition never runs on its own after the batch.
+      expect(writes.launchRuns()).toBe(0);
     });
 
     test("an expired adoption whose object is gone settles through the guarded expiry", async () => {
@@ -6283,7 +6579,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
             .prepare("SELECT workflow_input_key FROM review_attempt_handoffs WHERE attempt_id = ?")
             .get(ATTEMPT_ID) as { workflow_input_key: string | null } | null;
           const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
-          if (name === "review" && before?.workflow_input_key != null) snapshotAtPaid += 1;
+          if (name === "launch-runner" && before?.workflow_input_key != null) snapshotAtPaid += 1;
           store.set(name, output);
           return output;
         },
@@ -6396,7 +6692,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
             ctx: unknown,
           ) => Promise<unknown>;
           const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
-          if (name === "review") throw new Error("WorkflowInternalError: unknown internal workflows error");
+          if (name === "settle-runner") throw new Error("WorkflowInternalError: unknown internal workflows error");
           store.set(name, output);
           return output;
         },
@@ -6453,7 +6749,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           for (let attempt = 0; attempt <= (config.retries?.limit ?? 0); attempt += 1) {
             try {
               const output = await callback({ step: { name, count: 1 }, attempt, config: {} });
-              if (name === "review") {
+              if (name === "settle-runner") {
                 // Adoption will run, but its collect cannot reach the commenter: a
                 // persisted result must not be reported as a concluded settlement.
                 deps.appCommenters.clear();
@@ -6567,7 +6863,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         const step = {
           ...base,
           do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
-            if (name === "review") {
+            if (name === "launch-runner") {
               // The paid result is not readable: the settlement must stay owed.
               throw new AttemptUnknownError("the launch row is not payable", "review.internal.unclassified");
             }
@@ -8460,7 +8756,7 @@ describe("the review step's phase attribution", () => {
     // attribution must come from the workflow's own phase tracking.
     const failingReview: WorkflowStep = {
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
-        if (name === "review") {
+        if (name === "launch-runner") {
           throw Object.assign(new Error("the workflow engine lost the step"), { name: "WorkflowStepError" });
         }
         const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
@@ -8755,7 +9051,7 @@ describe("exact redaction precedes the shape pass (R1/R4 hardening)", () => {
     }
     const hostileSteps: WorkflowStep = {
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
-        if (name === "review") throw hostile;
+        if (name === "launch-runner") throw hostile;
         const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
           ctx: unknown,
         ) => Promise<unknown>;
@@ -8895,7 +9191,7 @@ describe("the log sink carries only sanitized free text (T1/T2)", () => {
     });
     const trapSteps: WorkflowStep = {
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
-        if (name === "review") {
+        if (name === "launch-runner") {
           throw Object.assign(new Error("the step failed"), { facts: trapped });
         }
         const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
@@ -9084,8 +9380,14 @@ describe("the Workflow's durable step trace", () => {
     expect(stepTrace(db)).toEqual([
       { event: "workflow_step_started", step: "prepare", step_attempt: 1 },
       { event: "workflow_step_completed", step: "prepare", step_attempt: 1 },
-      { event: "workflow_step_started", step: "review", step_attempt: 1 },
-      { event: "workflow_step_completed", step: "review", step_attempt: 1 },
+      { event: "workflow_step_started", step: "launch-runner", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "launch-runner", step_attempt: 1 },
+      { event: "workflow_step_started", step: "wait-runner", step_attempt: null },
+      { event: "workflow_step_completed", step: "wait-runner", step_attempt: null },
+      { event: "workflow_step_started", step: "settle-runner", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "settle-runner", step_attempt: 1 },
+      { event: "workflow_step_started", step: "generation-fence", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "generation-fence", step_attempt: 1 },
       { event: "workflow_step_started", step: "collect", step_attempt: 1 },
       { event: "workflow_step_completed", step: "collect", step_attempt: 1 },
       { event: "workflow_step_started", step: "publish", step_attempt: 1 },
@@ -9110,12 +9412,12 @@ describe("the Workflow's durable step trace", () => {
       configOrCallback: unknown,
       maybeCallback?: unknown,
     ) => Promise<unknown>;
-    const reviewOutputs: unknown[] = [];
+    const launchOutputs: unknown[] = [];
     const step = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
         const output = await doStep(name, configOrCallback, maybeCallback);
-        if (name === "review") reviewOutputs.push(output);
+        if (name === "launch-runner") launchOutputs.push(output);
         if (name === "prepare") {
           db.raw
             .prepare("UPDATE review_launches SET state = 'abandoned', abandoned_at_ms = ? WHERE attempt_id = ?")
@@ -9130,15 +9432,15 @@ describe("the Workflow's durable step trace", () => {
 
     // The step ran ONCE: the wrapper returned its recorded-thrown result, so
     // the platform was never handed a throw to retry.
-    expect(reviewOutputs).toHaveLength(1);
-    const recorded = recordedThrowOf(reviewOutputs[0]);
+    expect(launchOutputs).toHaveLength(1);
+    const recorded = recordedThrowOf(launchOutputs[0]);
     expect(recorded).not.toBeNull();
     expect(recorded!.name).toBe("AttemptUnknownError");
 
     // Failed, never completed; the recorded error is what the event carries.
-    expect(stepTrace(db).filter((row) => row.step === "review")).toEqual([
-      { event: "workflow_step_started", step: "review", step_attempt: 1 },
-      { event: "workflow_step_failed", step: "review", step_attempt: 1 },
+    expect(stepTrace(db).filter((row) => row.step === "launch-runner")).toEqual([
+      { event: "workflow_step_started", step: "launch-runner", step_attempt: 1 },
+      { event: "workflow_step_failed", step: "launch-runner", step_attempt: 1 },
     ]);
     const [failed] = traceRows(db).filter((row) => row.event === "workflow_step_failed");
     expect(failed!.data.error_class).toBe(recorded!.name);
@@ -9493,7 +9795,7 @@ describe("the Workflow's durable step trace", () => {
     const step = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
-        if (name !== "review") return doStep(name, configOrCallback, maybeCallback);
+        if (name !== "launch-runner") return doStep(name, configOrCallback, maybeCallback);
         const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
           ctx: unknown,
         ) => Promise<unknown>;
@@ -9508,7 +9810,7 @@ describe("the Workflow's durable step trace", () => {
     await Promise.allSettled(lateCallbacks);
     await Promise.allSettled(pending);
 
-    const review = traceRows(db).filter((row) => row.data.step === "review");
+    const review = traceRows(db).filter((row) => row.data.step === "launch-runner");
     const failed = review.filter((row) => row.event === "workflow_step_failed");
     expect(failed).toHaveLength(1);
     expect(failed[0]!.data.step_attempt).toBe(1);
@@ -9618,7 +9920,7 @@ describe("the Workflow's durable step trace", () => {
         (row) => row.event === "sandbox_command_finished" && row.data.method === "run_marked",
       );
       const reviewDone = rows.findIndex(
-        (row) => row.event === "workflow_step_completed" && row.data.step === "review",
+        (row) => row.event === "workflow_step_completed" && row.data.step === "settle-runner",
       );
       expect(paidIndex).toBeGreaterThan(-1);
       expect(reviewDone).toBeGreaterThan(paidIndex);
@@ -12415,6 +12717,92 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(begins).toHaveLength(0);
     expect(terminalized).toHaveLength(0);
     expect(failureRows(db)).toHaveLength(1);
+  });
+
+  test("a preempted Check: the failure re-adopts the frozen identity, concludes neutral naming the newer head, and stamps the keyed head superseded", async () => {
+    const { deps, db } = await makeDeps();
+    // A launched attempt that froze its Check identity before the host settled it.
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
+    expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
+    expect(
+      await freezeAttemptIdentity(db as never, ATTEMPT_ID, {
+        key: attemptKey({
+          appId: SCOPE.appId,
+          installationId: SCOPE.installationId,
+          owner: SCOPE.owner,
+          repo: SCOPE.repo,
+          prNumber: SCOPE.prNumber,
+          headSha: SHA,
+          triggeredBy: "pull_request",
+          action: "opened",
+        }),
+        generation: 1,
+      }),
+    ).toBe(true);
+    const terminalized: Array<{ publicationId: string | null; outcome: string; supersededByHeadSha: string | null | undefined }> = [];
+    deps.checks = {
+      begin: async () => HANDLE,
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async (input: { publicationId: string | null; outcome: string; supersededByHeadSha?: string | null }) => {
+        terminalized.push({ publicationId: input.publicationId, outcome: input.outcome, supersededByHeadSha: input.supersededByHeadSha });
+      },
+    } as never;
+    const payload = makePayload();
+    const ref = makeRef(payload);
+    const latest = "fedcba9876543210fedcba9876543210fedcba98";
+
+    expect(
+      await settleAttemptFailure(
+        deps,
+        ref,
+        {
+          class: "failure",
+          phase: "review",
+          stage: "pipeline",
+          headSha: SHA,
+          runnerReturned: true,
+          message: FAILURE_SUMMARIES["review.superseded.preempted"],
+          cause: "review.superseded.preempted",
+          sendAttemptPublicationId: null,
+          code: "review.superseded.preempted",
+          supersededByHeadSha: latest,
+        },
+        null,
+      ),
+    ).toEqual({ kind: "ok" });
+
+    // The resumed settlement re-adopts the frozen Check identity and concludes
+    // it as a neutral supersession that names the commit being reviewed.
+    expect(terminalized).toEqual([{ publicationId: null, outcome: "preempted", supersededByHeadSha: latest }]);
+    expect(failureRows(db)).toMatchObject([{ error_code: "review.superseded.preempted" }]);
+    // The keyed head is stamped as superseded, never as a failed delivery.
+    const key = kvClaimKey(payload, SHA);
+    expect(h.kvPuts.filter((put) => put.key === key).map((put) => put.value)).toEqual([IDEM_SUPERSEDED]);
+  });
+
+  test("a preempted failure with no resolved head writes no owed-head row: the newer commit's review already carries the obligation", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload({ triggered_by: "issue_comment", comment_id: 9100, head_sha: null });
+
+    expect(
+      await settleAttemptFailure(
+        deps,
+        makeRef(payload),
+        {
+          class: "failure",
+          phase: "prepare",
+          stage: "pipeline",
+          headSha: null,
+          runnerReturned: false,
+          message: FAILURE_SUMMARIES["review.superseded.preempted"],
+          sendAttemptPublicationId: null,
+          code: "review.superseded.preempted",
+        },
+        null,
+      ),
+    ).toEqual({ kind: "ok" });
+
+    expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
   });
 
   test("settlement writes one failure row and one distinct Check conclusion for the refusal", async () => {

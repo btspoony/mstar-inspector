@@ -537,6 +537,154 @@ export async function setWorkspaceConcurrency(
 }
 
 /**
+ * The per-workspace multi-push policy: whether a newer push preempts the
+ * running attempt or waits for it, and the debounce window for rapid pushes.
+ * NULL on either column reads as its documented default (no backfill).
+ */
+export const MULTI_PUSH_STRATEGIES = ["preempt", "coalesce_wait"] as const;
+export type MultiPushStrategy = (typeof MULTI_PUSH_STRATEGIES)[number];
+export const RAPID_PUSH_DEBOUNCE_DEFAULT_MS = 8_000;
+export const RAPID_PUSH_DEBOUNCE_MIN_MS = 0;
+export const RAPID_PUSH_DEBOUNCE_MAX_MS = 60_000;
+const MULTI_PUSH_STRATEGY_DEFAULT: MultiPushStrategy = "preempt";
+
+/** The workspace's multi-push policy and whether its stored row could be trusted. */
+export type MultiPushSettingsRead = {
+  strategy: MultiPushStrategy;
+  debounceMs: number;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+function isMultiPushStrategy(value: unknown): value is MultiPushStrategy {
+  return typeof value === "string" && (MULTI_PUSH_STRATEGIES as readonly string[]).includes(value);
+}
+
+function degradedMultiPush(reason: DegradedReason): MultiPushSettingsRead {
+  return {
+    strategy: MULTI_PUSH_STRATEGY_DEFAULT,
+    debounceMs: RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+    degraded: true,
+    reason,
+  };
+}
+
+/** ONE row read; an absent column answers its default; a deleted workspace answers the defaults with `degraded: true`. */
+export async function readWorkspaceMultiPush(
+  db: DashboardD1,
+  workspaceId: string,
+): Promise<MultiPushSettingsRead> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT multi_push_strategy AS strategy, rapid_push_debounce_ms AS debounce_ms
+           FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`,
+      )
+      .bind(workspaceId)
+      .first<{ strategy?: unknown; debounce_ms?: unknown }>();
+    if (row === null) return degradedMultiPush("malformed");
+    if (row.strategy === undefined || row.debounce_ms === undefined) {
+      return degradedMultiPush("malformed");
+    }
+    let strategy = MULTI_PUSH_STRATEGY_DEFAULT;
+    if (row.strategy !== null) {
+      if (!isMultiPushStrategy(row.strategy)) return degradedMultiPush("untrusted");
+      strategy = row.strategy;
+    }
+    let debounceMs = RAPID_PUSH_DEBOUNCE_DEFAULT_MS;
+    if (row.debounce_ms !== null) {
+      if (!isIntegerIn(row.debounce_ms, RAPID_PUSH_DEBOUNCE_MIN_MS, RAPID_PUSH_DEBOUNCE_MAX_MS)) {
+        return degradedMultiPush("untrusted");
+      }
+      debounceMs = row.debounce_ms;
+    }
+    return { strategy, debounceMs, degraded: false };
+  } catch {
+    return degradedMultiPush("read-failed");
+  }
+}
+
+/** The workspace multi-push columns a caller names; an unnamed column is left untouched. */
+export type WorkspaceMultiPushPatch = { strategy?: MultiPushStrategy; debounceMs?: number };
+
+const WORKSPACE_MULTI_PUSH_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  SELECT ?1, ?2, 'workspace.multi_push.set', 'workspace', ?3,
+         json_object(
+           'before', json_object(
+             'multiPushStrategy', CASE WHEN multi_push_strategy IN ('preempt', 'coalesce_wait')
+                                       THEN multi_push_strategy ELSE NULL END,
+             'rapidPushDebounceMs', CASE
+               WHEN typeof(rapid_push_debounce_ms) = 'integer'
+                AND rapid_push_debounce_ms BETWEEN ${RAPID_PUSH_DEBOUNCE_MIN_MS} AND ${RAPID_PUSH_DEBOUNCE_MAX_MS}
+               THEN rapid_push_debounce_ms ELSE NULL END),
+           'after', json_object(
+             'multiPushStrategy', COALESCE(?4, CASE WHEN multi_push_strategy IN ('preempt', 'coalesce_wait')
+                                                    THEN multi_push_strategy ELSE 'preempt' END),
+             'rapidPushDebounceMs', COALESCE(?5, CASE
+               WHEN typeof(rapid_push_debounce_ms) = 'integer'
+                AND rapid_push_debounce_ms BETWEEN ${RAPID_PUSH_DEBOUNCE_MIN_MS} AND ${RAPID_PUSH_DEBOUNCE_MAX_MS}
+               THEN rapid_push_debounce_ms ELSE ${RAPID_PUSH_DEBOUNCE_DEFAULT_MS} END))),
+         ?6
+    FROM workspaces
+   WHERE id = ?3 AND deleted_at IS NULL`;
+
+/** Validates before the first write; an off-vocabulary value throws with zero rows written. Audited as 'workspace.multi_push.set' in the same batch. Returns the stored pair. */
+export async function setWorkspaceMultiPush(
+  db: DashboardD1,
+  workspaceId: string,
+  patch: WorkspaceMultiPushPatch,
+  actor: string,
+): Promise<MultiPushSettingsRead> {
+  if (patch.strategy !== undefined && !isMultiPushStrategy(patch.strategy)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `multi-push strategy must be one of ${MULTI_PUSH_STRATEGIES.join(" | ")}`,
+    );
+  }
+  if (
+    patch.debounceMs !== undefined &&
+    !isIntegerIn(patch.debounceMs, RAPID_PUSH_DEBOUNCE_MIN_MS, RAPID_PUSH_DEBOUNCE_MAX_MS)
+  ) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `rapid push debounce must be an integer in ${RAPID_PUSH_DEBOUNCE_MIN_MS}..${RAPID_PUSH_DEBOUNCE_MAX_MS}`,
+    );
+  }
+  const assignments: string[] = [];
+  const values: unknown[] = [];
+  if (patch.strategy !== undefined) {
+    assignments.push(`multi_push_strategy = ?${values.length + 2}`);
+    values.push(patch.strategy);
+  }
+  if (patch.debounceMs !== undefined) {
+    assignments.push(`rapid_push_debounce_ms = ?${values.length + 2}`);
+    values.push(patch.debounceMs);
+  }
+  if (assignments.length === 0) return readWorkspaceMultiPush(db, workspaceId);
+
+  const now = new Date().toISOString();
+  const [, update] = await db.batch([
+    db
+      .prepare(WORKSPACE_MULTI_PUSH_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        workspaceId,
+        patch.strategy ?? null,
+        patch.debounceMs ?? null,
+        now,
+      ),
+    db
+      .prepare(`UPDATE workspaces SET ${assignments.join(", ")} WHERE id = ?1 AND deleted_at IS NULL`)
+      .bind(workspaceId, ...values),
+  ]);
+  if (update?.meta.changes !== 1) throw new UnknownWorkspaceError(workspaceId);
+  return readWorkspaceMultiPush(db, workspaceId);
+}
+
+/**
  * The floor a newly connected App of this workspace starts at. NULL is the
  * absent state and reads as the platform default; a stored value outside
  * 0..100 is untrusted, so the read answers the default with `degraded: true`
@@ -1011,6 +1159,301 @@ export async function setPreemptionGraceMs(
       .prepare(PREEMPTION_GRACE_AUDIT_SQL)
       .bind(crypto.randomUUID(), actor, PREEMPTION_GRACE_TARGET, value, PREEMPTION_GRACE_KEY, now),
     db.prepare(SYSTEM_UPSERT_SQL).bind(PREEMPTION_GRACE_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
+/** PK of the review liveness heartbeat timeout (how long silence lasts before a runner is presumed dead). */
+export const LIVENESS_HEARTBEAT_TIMEOUT_KEY = "review.liveness.heartbeat_timeout_ms";
+/** Absent row: two minutes of silence before a runner is presumed dead. */
+export const LIVENESS_HEARTBEAT_TIMEOUT_DEFAULT_MS = 120_000;
+/** Range of a stored heartbeat timeout. */
+export const LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS = 60_000;
+export const LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS = 300_000;
+const LIVENESS_HEARTBEAT_TARGET = "review.liveness.heartbeat";
+
+/** The heartbeat timeout and whether the stored value could be trusted. */
+export type LivenessHeartbeatTimeoutRead = {
+  heartbeatTimeoutMs: number;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+/**
+ * The liveness heartbeat timeout parsed from one settings read. Only an absent
+ * row is the default; an untrusted value or a failed read answers the default
+ * with `degraded: true` — liveness detection must still proceed.
+ */
+export function parseLivenessHeartbeatTimeout(
+  settings: RuntimeSettings | null,
+): LivenessHeartbeatTimeoutRead {
+  if (settings === null) {
+    return {
+      heartbeatTimeoutMs: LIVENESS_HEARTBEAT_TIMEOUT_DEFAULT_MS,
+      degraded: true,
+      reason: "read-failed",
+    };
+  }
+  if (!settings.has(LIVENESS_HEARTBEAT_TIMEOUT_KEY)) {
+    return { heartbeatTimeoutMs: LIVENESS_HEARTBEAT_TIMEOUT_DEFAULT_MS, degraded: false };
+  }
+  const value = settings.get(LIVENESS_HEARTBEAT_TIMEOUT_KEY);
+  if (value === undefined) {
+    return {
+      heartbeatTimeoutMs: LIVENESS_HEARTBEAT_TIMEOUT_DEFAULT_MS,
+      degraded: true,
+      reason: "malformed",
+    };
+  }
+  const parsed = parseInRange(
+    value,
+    LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
+    LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
+  );
+  if (Number.isNaN(parsed)) {
+    return {
+      heartbeatTimeoutMs: LIVENESS_HEARTBEAT_TIMEOUT_DEFAULT_MS,
+      degraded: true,
+      reason: "untrusted",
+    };
+  }
+  return {
+    heartbeatTimeoutMs: parsed ?? LIVENESS_HEARTBEAT_TIMEOUT_DEFAULT_MS,
+    degraded: false,
+  };
+}
+
+/** The liveness heartbeat timeout on its own. */
+export async function getLivenessHeartbeatTimeoutMs(
+  db: DashboardD1,
+): Promise<LivenessHeartbeatTimeoutRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(LIVENESS_HEARTBEAT_TIMEOUT_KEY)
+      .first<RuntimeSettingRow>();
+    return parseLivenessHeartbeatTimeout(singleSetting(LIVENESS_HEARTBEAT_TIMEOUT_KEY, row));
+  } catch {
+    return parseLivenessHeartbeatTimeout(null);
+  }
+}
+
+const LIVENESS_HEARTBEAT_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.liveness_heartbeat.set', 'runtime', ?3,
+          json_object('before', json_object('heartbeatTimeoutMs', ${storedBudgetSql("?5", "NULL", LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS, LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS)}),
+                      'after', json_object('heartbeatTimeoutMs', ?4)),
+          ?6)`;
+
+/**
+ * Set the liveness heartbeat timeout. A value outside its range refuses the
+ * write (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setLivenessHeartbeatTimeoutMs(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(value, LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS, LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `the liveness heartbeat timeout must be an integer in ${LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS}..${LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS} ms`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(LIVENESS_HEARTBEAT_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        LIVENESS_HEARTBEAT_TARGET,
+        value,
+        LIVENESS_HEARTBEAT_TIMEOUT_KEY,
+        now,
+      ),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(LIVENESS_HEARTBEAT_TIMEOUT_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
+/** PK of the preemption drain cushion (per-identity concurrent preemptions the platform absorbs). */
+export const DRAIN_CUSHION_KEY = "review.preemption.drain_cushion";
+/** Absent row: one preemption at a time before admission waits. */
+export const DRAIN_CUSHION_DEFAULT = 1;
+/** Range of a stored drain cushion. */
+export const DRAIN_CUSHION_MIN = 0;
+export const DRAIN_CUSHION_MAX = 4;
+const DRAIN_CUSHION_TARGET = "review.preemption.drain";
+
+/** The drain cushion and whether the stored value could be trusted. */
+export type DrainCushionRead = { cushion: number; degraded: boolean; reason?: DegradedReason };
+
+/**
+ * The preemption drain cushion parsed from one settings read. Only an absent
+ * row is the default; an untrusted value or a failed read answers the default
+ * with `degraded: true` — preemption must still proceed.
+ */
+export function parseDrainCushion(settings: RuntimeSettings | null): DrainCushionRead {
+  if (settings === null) {
+    return { cushion: DRAIN_CUSHION_DEFAULT, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(DRAIN_CUSHION_KEY)) {
+    return { cushion: DRAIN_CUSHION_DEFAULT, degraded: false };
+  }
+  const value = settings.get(DRAIN_CUSHION_KEY);
+  if (value === undefined) {
+    return { cushion: DRAIN_CUSHION_DEFAULT, degraded: true, reason: "malformed" };
+  }
+  const parsed = parseInRange(value, DRAIN_CUSHION_MIN, DRAIN_CUSHION_MAX);
+  if (Number.isNaN(parsed)) {
+    return { cushion: DRAIN_CUSHION_DEFAULT, degraded: true, reason: "untrusted" };
+  }
+  return { cushion: parsed ?? DRAIN_CUSHION_DEFAULT, degraded: false };
+}
+
+/** The preemption drain cushion on its own. */
+export async function getPreemptionDrainCushion(db: DashboardD1): Promise<DrainCushionRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(DRAIN_CUSHION_KEY)
+      .first<RuntimeSettingRow>();
+    return parseDrainCushion(singleSetting(DRAIN_CUSHION_KEY, row));
+  } catch {
+    return parseDrainCushion(null);
+  }
+}
+
+const DRAIN_CUSHION_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.drain_cushion.set', 'runtime', ?3,
+          json_object('before', json_object('cushion', ${storedBudgetSql("?5", "NULL", DRAIN_CUSHION_MIN, DRAIN_CUSHION_MAX)}),
+                      'after', json_object('cushion', ?4)),
+          ?6)`;
+
+/**
+ * Set the preemption drain cushion. A value outside its range refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setDrainCushion(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(value, DRAIN_CUSHION_MIN, DRAIN_CUSHION_MAX)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `the preemption drain cushion must be an integer in ${DRAIN_CUSHION_MIN}..${DRAIN_CUSHION_MAX}`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(DRAIN_CUSHION_AUDIT_SQL)
+      .bind(crypto.randomUUID(), actor, DRAIN_CUSHION_TARGET, value, DRAIN_CUSHION_KEY, now),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(DRAIN_CUSHION_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
+/** PK of the check progress interval (how often a running check reports progress). */
+export const CHECK_PROGRESS_KEY = "review.check.progress_interval_ms";
+/** Absent row: progress every 45 seconds. */
+export const CHECK_PROGRESS_DEFAULT_MS = 45_000;
+/** Range of a stored progress interval. */
+export const CHECK_PROGRESS_MIN_MS = 15_000;
+export const CHECK_PROGRESS_MAX_MS = 120_000;
+const CHECK_PROGRESS_TARGET = "review.check.progress";
+
+/** The check progress interval and whether the stored value could be trusted. */
+export type CheckProgressRead = { progressIntervalMs: number; degraded: boolean; reason?: DegradedReason };
+
+/**
+ * The check progress interval parsed from one settings read. Only an absent row
+ * is the default; an untrusted value or a failed read answers the default with
+ * `degraded: true` — progress reporting must still proceed.
+ */
+export function parseCheckProgress(settings: RuntimeSettings | null): CheckProgressRead {
+  if (settings === null) {
+    return {
+      progressIntervalMs: CHECK_PROGRESS_DEFAULT_MS,
+      degraded: true,
+      reason: "read-failed",
+    };
+  }
+  if (!settings.has(CHECK_PROGRESS_KEY)) {
+    return { progressIntervalMs: CHECK_PROGRESS_DEFAULT_MS, degraded: false };
+  }
+  const value = settings.get(CHECK_PROGRESS_KEY);
+  if (value === undefined) {
+    return {
+      progressIntervalMs: CHECK_PROGRESS_DEFAULT_MS,
+      degraded: true,
+      reason: "malformed",
+    };
+  }
+  const parsed = parseInRange(value, CHECK_PROGRESS_MIN_MS, CHECK_PROGRESS_MAX_MS);
+  if (Number.isNaN(parsed)) {
+    return {
+      progressIntervalMs: CHECK_PROGRESS_DEFAULT_MS,
+      degraded: true,
+      reason: "untrusted",
+    };
+  }
+  return {
+    progressIntervalMs: parsed ?? CHECK_PROGRESS_DEFAULT_MS,
+    degraded: false,
+  };
+}
+
+/** The check progress interval on its own. */
+export async function getCheckProgressIntervalMs(db: DashboardD1): Promise<CheckProgressRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(CHECK_PROGRESS_KEY)
+      .first<RuntimeSettingRow>();
+    return parseCheckProgress(singleSetting(CHECK_PROGRESS_KEY, row));
+  } catch {
+    return parseCheckProgress(null);
+  }
+}
+
+const CHECK_PROGRESS_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.check_progress.set', 'runtime', ?3,
+          json_object('before', json_object('progressIntervalMs', ${storedBudgetSql("?5", "NULL", CHECK_PROGRESS_MIN_MS, CHECK_PROGRESS_MAX_MS)}),
+                      'after', json_object('progressIntervalMs', ?4)),
+          ?6)`;
+
+/**
+ * Set the check progress interval. A value outside its range refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setCheckProgressIntervalMs(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(value, CHECK_PROGRESS_MIN_MS, CHECK_PROGRESS_MAX_MS)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `the check progress interval must be an integer in ${CHECK_PROGRESS_MIN_MS}..${CHECK_PROGRESS_MAX_MS} ms`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(CHECK_PROGRESS_AUDIT_SQL)
+      .bind(crypto.randomUUID(), actor, CHECK_PROGRESS_TARGET, value, CHECK_PROGRESS_KEY, now),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(CHECK_PROGRESS_KEY, String(value), now, actor),
   ]);
   return value;
 }

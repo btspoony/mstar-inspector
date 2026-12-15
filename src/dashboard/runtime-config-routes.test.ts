@@ -255,6 +255,22 @@ const DEFAULT_PREEMPTION_GRACE = {
   degraded: false,
 };
 
+const DEFAULT_LIVENESS_HEARTBEAT = {
+  heartbeatTimeoutMs: 120_000,
+  min: 60_000,
+  max: 300_000,
+  degraded: false,
+};
+
+const DEFAULT_DRAIN_CUSHION = { cushion: 1, min: 0, max: 4, degraded: false };
+
+const DEFAULT_CHECK_PROGRESS = {
+  progressIntervalMs: 45_000,
+  min: 15_000,
+  max: 120_000,
+  degraded: false,
+};
+
 const DEFAULT_PRO_APP_LIMIT = { value: 5, min: 1, max: 100, degraded: false };
 const DEFAULT_BILLING_GRACE = { hours: 72, min: 1, max: 720, degraded: false };
 
@@ -504,6 +520,9 @@ describe("PUT /dashboard/<ref>/api/settings/concurrency", () => {
       reviewsRunning: DEFAULT_REVIEWS_RUNNING,
       lostReplySettle: DEFAULT_LOST_REPLY_SETTLE,
       preemptionGrace: DEFAULT_PREEMPTION_GRACE,
+      livenessHeartbeat: DEFAULT_LIVENESS_HEARTBEAT,
+      drainCushion: DEFAULT_DRAIN_CUSHION,
+      checkProgress: DEFAULT_CHECK_PROGRESS,
       admissionDrops24h: DEFAULT_ADMISSION_DROPS,
       githubRateLimited24h: 0,
       queue: DEFAULT_QUEUE,
@@ -610,6 +629,9 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       reviewsRunning: DEFAULT_REVIEWS_RUNNING,
       lostReplySettle: DEFAULT_LOST_REPLY_SETTLE,
       preemptionGrace: DEFAULT_PREEMPTION_GRACE,
+      livenessHeartbeat: DEFAULT_LIVENESS_HEARTBEAT,
+      drainCushion: DEFAULT_DRAIN_CUSHION,
+      checkProgress: DEFAULT_CHECK_PROGRESS,
       admissionDrops24h: DEFAULT_ADMISSION_DROPS,
       githubRateLimited24h: 0,
       queue: DEFAULT_QUEUE,
@@ -637,6 +659,9 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       reviewsRunning: DEFAULT_REVIEWS_RUNNING,
       lostReplySettle: DEFAULT_LOST_REPLY_SETTLE,
       preemptionGrace: DEFAULT_PREEMPTION_GRACE,
+      livenessHeartbeat: DEFAULT_LIVENESS_HEARTBEAT,
+      drainCushion: DEFAULT_DRAIN_CUSHION,
+      checkProgress: DEFAULT_CHECK_PROGRESS,
       admissionDrops24h: DEFAULT_ADMISSION_DROPS,
       githubRateLimited24h: 0,
       queue: DEFAULT_QUEUE,

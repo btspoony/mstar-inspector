@@ -126,7 +126,7 @@ export function deliveryOutcomeFromWebhook(
 ): DeliveryOutcome {
   if (outcome.kind === "reject") return "rejected";
   if (outcome.kind === "ignore") return "ignored";
-  if (outcome.kind === "installation" || outcome.kind === "installation_removed") return "ignored";
+  if (outcome.kind === "installation" || outcome.kind === "installation_removed" || outcome.kind === "pr-closed") return "ignored";
   if (reviewEnabled === 0 || !reviewGlobal) return "paused";
   if (routeRefused) return "refused";
   return sharedBotRefused ? "skipped" : "ok";
@@ -692,7 +692,15 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       else console.log(line);
       const outcome = deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, false, true);
       emitWebhookEvent(
-        { env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db }, waitUntil },
+        {
+          env: {
+            IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV,
+            REVIEW_QUEUE: c.env.REVIEW_QUEUE,
+            PR_COORDINATOR: c.env.PR_COORDINATOR,
+            DB: db,
+          },
+          waitUntil,
+        },
         "webhook_delivery_refused",
         // The refusal precedes bot/target resolution: those key slots are null.
         deliveryKeyOf({ ...settled.payload, botRef: undefined, targetId: undefined } as unknown as ReviewJobPayload),
@@ -856,6 +864,30 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     return c.text("accepted", 200);
   }
 
+  if (settled.kind === "pr-closed") {
+    try {
+      if (c.env.PR_COORDINATOR !== undefined) {
+        // Loaded on demand: the coordinator module links cloudflare:workers.
+        const { coordinatorOf } = await import("../pipeline/pr-coordinator");
+        const coordinator = coordinatorOf(c.env, {
+          installation_id: settled.installationId,
+          owner: settled.owner,
+          repo: settled.repo,
+          pr_number: settled.prNumber,
+        }) as { prClosed(): Promise<void> } | null;
+        await coordinator?.prClosed();
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      webhookWarn(
+        "coordinator_pr_closed_failed",
+        detail,
+        "coordinator prClosed failed — webhook response unaffected",
+      );
+    }
+    return c.text("ignored", 200);
+  }
+
   if (paused) {
     webhookInfo(
       "review_paused",
@@ -1006,7 +1038,12 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
   const handleOutcome = await handleReviewJob(
     admittedPayload,
     {
-    env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db },
+    env: {
+      IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV,
+      REVIEW_QUEUE: c.env.REVIEW_QUEUE,
+      PR_COORDINATOR: c.env.PR_COORDINATOR,
+      DB: db,
+    },
     log: defaultLog,
     githubDeliveryId: githubDeliveryId ?? undefined,
     waitUntil,

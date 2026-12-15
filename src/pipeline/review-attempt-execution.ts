@@ -1,5 +1,5 @@
 
-import type { D1Database, KVNamespace, R2Bucket } from "@cloudflare/workers-types";
+import type { D1Database, DurableObjectNamespace, KVNamespace, R2Bucket } from "@cloudflare/workers-types";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import {
   classifyGithubRateLimit,
@@ -15,6 +15,7 @@ import {
   IDEM_DEGRADED,
   IDEM_DONE,
   IDEM_FAILED,
+  IDEM_SUPERSEDED,
   putAbandonClaim,
   type IdempotencyKey,
 } from "../contracts/idem";
@@ -164,6 +165,7 @@ import {
 } from "./sandbox-observation";
 import {
   type DestroyOutcome,
+  type MarkedRun,
   type RetentionProof,
   type ReviewSandbox,
 } from "./sandbox";
@@ -172,6 +174,7 @@ import {
   BudgetExhaustedError,
   RoundBudgetSpent,
   STDERR_TAIL_MAX,
+  attemptMarker,
   attemptSandboxId,
   readAttemptActivation,
   reviewAttemptSandbox,
@@ -194,6 +197,8 @@ import {
   noteCheckOwed,
   lastStageField,
   openGateSecrets,
+  launchReviewRunner,
+  settleReviewRunner,
   runReviewAttempt,
   ConfigDecisionMovedError,
   runnerProviderConfigJson,
@@ -206,6 +211,7 @@ import {
   ContainerLostBeforePaidError,
   discardReviewAttempt,
   type LaunchVerdict,
+  type PaidLaunch,
   type ReviewAttemptExecution,
   type ReviewAttemptProgress,
   type ReviewLaunchState,
@@ -315,6 +321,8 @@ export type PipelineEnv = {
   DB: D1Database;
   IDEMPOTENCY_KV: KVNamespace;
   SANDBOX: unknown;
+  /** The per-PR review coordinator (issue: multi-push preemption). Absent in fetch-face unit tests. */
+  PR_COORDINATOR?: DurableObjectNamespace;
   /**
    * The private bucket holding the full prepared review input. D1 keeps the
    * pointer; the object alone proves neither admission nor payment.
@@ -389,7 +397,7 @@ type DiffCaptureDecline = {
  * query finds every occurrence; `last_stage` is the runner's last traced stage,
  * the only structured answer to where a review stopped without a dashboard read. */
 export type ConsumerLogFields = {
-  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed";
+  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_multi_push_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed" | "review_preemption_grace_degraded" | "review_preempt_refused";
   action: string;
   installation_id: number;
   owner: string;
@@ -415,7 +423,7 @@ export type ConsumerLogFields = {
   required_bytes?: number;
   selected?: number;
   degraded_reason?: DegradedReason;
-  reason?: InflightRefusal | "superseded" | "sealed-secrets-unopenable";
+  reason?: DegradedReason | InflightRefusal | "superseded" | "sealed-secrets-unopenable" | "not-launched" | "unusable-document";
   superseded_by_head_at?: string;
   system_cap?: number;
   workspace_cap?: number;
@@ -2636,6 +2644,12 @@ export type PhaseFailure =
        * unclassified record instead of inventing one.
        */
       code?: FailureCode;
+      /**
+       * The newer commit a coordinator preemption names (`code:
+       * "review.superseded.preempted"`): the Check's neutral sentence names it
+       * as being reviewed. Rides the record unchanged across the step boundary.
+       */
+      supersededByHeadSha?: string | null;
     });
 
 /** A phase wrapper's terminal return: the Workflow turns this into a signal. */
@@ -2747,6 +2761,7 @@ export type CheckSettlement = {
     inheritedHeadSha?: string,
     budgetExhaustion?: BudgetExhaustedOutcome,
     failureDetail?: string,
+    options?: { supersededByHeadSha?: string | null },
   ): Promise<void>;
 };
 
@@ -3047,6 +3062,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     inheritedHeadSha?: string,
     budgetExhaustion?: BudgetExhaustedOutcome,
     failureDetail?: string,
+    options?: { supersededByHeadSha?: string | null },
   ): Promise<void> => {
     const budgets = checkBudgets ?? {
       terminalizeMs: CHECK_TERMINALIZE_DEFAULT,
@@ -3086,6 +3102,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
         ...(budgetExhaustion === undefined ? {} : { budgetExhaustion }),
         ...(inheritedHeadSha === undefined ? {} : { inheritedHeadSha }),
         ...(failureDetail === undefined ? {} : { failureDetail }),
+        ...(options?.supersededByHeadSha === undefined ? {} : { supersededByHeadSha: options.supersededByHeadSha }),
         updateBudgetMs: budgets.updateMs,
       });
       deps.background?.waitUntil(
@@ -3173,10 +3190,19 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     inheritedHeadSha?: string,
     budgetExhaustion?: BudgetExhaustedOutcome,
     failureDetail?: string,
+    options?: { supersededByHeadSha?: string | null },
   ): Promise<void> => {
     if (deps.checks === undefined || settlement.handle === null || settlement.terminalized) return;
     settlement.terminalized = true;
-    await runTerminalize(settlement.handle, publicationId, outcome, inheritedHeadSha, budgetExhaustion, failureDetail);
+    await runTerminalize(
+      settlement.handle,
+      publicationId,
+      outcome,
+      inheritedHeadSha,
+      budgetExhaustion,
+      failureDetail,
+      options,
+    );
   };
 
   const promoteCheckInProgress = async (handle: CheckHandle): Promise<CheckPromotion["kind"]> => {
@@ -5415,6 +5441,232 @@ export async function readDurablePaid(deps: Pick<ProcessDeps, "env">, attemptId:
   }
 }
 
+export type RunnerLaunch = PaidLaunch;
+
+function reviewSummaryOf(
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
+): { summary: ReviewExecutionSummary; preparedOnly: PreparedAttempt | null } {
+  const preparedOnly = "recheckPresent" in summaryOrPrepared ? null : summaryOrPrepared;
+  const summary: ReviewExecutionSummary =
+    preparedOnly === null ? (summaryOrPrepared as ReviewExecutionSummary) : reviewExecutionSummaryOf(preparedOnly);
+  return { summary, preparedOnly };
+}
+
+function runnerAnchorOf(summary: ReviewExecutionSummary) {
+  return {
+    kind: "allocated" as const,
+    requestedBudgetMs: summary.runnerRequestedMs,
+    effectiveBudgetMs: summary.runnerEffectiveMs,
+    execDeadlineMs: summary.runnerDeadlineMs,
+    limitedBy: summary.runnerLimitedBy,
+  };
+}
+
+function legacyInputOf(preparedOnly: PreparedAttempt | null) {
+  return preparedOnly === null
+    ? {}
+    : {
+        legacy: {
+          recheckInput: preparedOnly.recheckInput,
+          recheckAssignmentMaxBytes: preparedOnly.recheckAssignmentMaxBytes,
+          prContext: preparedOnly.prContext,
+          seats: preparedOnly.seatSelection?.seats,
+        },
+      };
+}
+
+function classifyReviewFailure(
+  ref: AttemptRef,
+  summary: ReviewExecutionSummary,
+  progress: ReviewAttemptProgress,
+  err: unknown,
+): ReviewOutcome {
+  const failure = phaseFailureRecord(
+    {
+      phase: "review",
+      stage: progress.failureStage,
+      headSha: summary.headSha,
+      runnerReturned: progress.runnerReturned,
+      ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
+      tier: ref.level,
+      budgetMs: summary.runnerEffectiveMs,
+      limitedBy: summary.runnerLimitedBy,
+      changedLines: summary.observedChangedLines,
+      sendAttemptPublicationId: null,
+    },
+    err,
+  );
+  if (failure === null) {
+    throw new PhaseTransientError(
+      {
+        stage: progress.failureStage,
+        headSha: summary.headSha,
+        runnerReturned: progress.runnerReturned,
+        sendAttemptPublicationId: null,
+        rateLimited: classifyGithubRateLimit(err),
+        ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
+      },
+      err,
+    );
+  }
+  return { kind: "failed", failure };
+}
+
+export async function launchReviewAttempt(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
+  artifact?: ArtifactRef,
+): Promise<ReviewOutcome | RunnerLaunch> {
+  const { payload, attemptId, level } = ref;
+  const { summary, preparedOnly } = reviewSummaryOf(summaryOrPrepared);
+  const admission = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  const artifactRef: ArtifactRef =
+    artifact ??
+    (admission === null
+      ? { attemptId, headSha: summary.headSha, bytes: 0, digest: "" }
+      : { attemptId, headSha: admission.headSha, bytes: admission.bytes, digest: admission.digest });
+  // A callback replayed after this attempt's paid result became durable owns
+  // nothing here: the credentials the model saw are sealed on the row, and a
+  // set derived from today's config would be a DIFFERENT one. Return the row's
+  // state before minting a token, resolving a config or caching anything.
+  const fence = await readDurablePaid(deps, attemptId);
+  if (fence.kind === "persisted") return { state: "persisted", persistedAtMs: fence.persistedAtMs };
+  if (fence.kind === "unpayable") {
+    // Nothing may be paid or collected from this row, and today's config must not
+    // be consulted to say so (a broken config would turn an unpayable replay into
+    // an ordinary failure).
+    throw new AttemptUnknownError(
+      `attempt ${attemptId}: the launch row records a non-payable outcome — no paid step may be taken`,
+      fence.code,
+    );
+  }
+  const runner = requireRunnerConfig(deps, payload);
+  // The provider configuration is part of the ADMITTED decision: a replay that
+  // resolves a different one (or one that no longer fits beside the admitted
+  // artifact) must not take a new paid step. The typed refusal classifies as
+  // `review.input.oversized`, so the settlement states it cost nothing.
+  const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  let launchDecision: string | undefined;
+  if (admittedDecision !== null) {
+    const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
+    const binding = configBindingState(admittedDecision, providerConfig);
+    // The decision is resolved on the CHARGE, not on the binding: a cached
+    // prepare replay with the ORIGINAL configuration is just as uncharged as one
+    // with a changed configuration.
+    if (await chargeEvidenceForReview(deps, attemptId)) {
+      // After payment the decision is frozen: an admission without a REAL digest
+      // never proves which configuration was billed, and nothing may rebind it.
+      const boundDigest = admittedDecision.providerConfigDigest;
+      const proofsMatch =
+        boundDigest !== undefined &&
+        boundDigest === providerConfig.digest &&
+        admittedDecision.providerConfigBytes === providerConfig.bytes;
+      if (binding !== "ok" || !proofsMatch) {
+        throw new WorkflowInputConfigChangedError(admittedDecision.headSha);
+      }
+      launchDecision = providerConfig.digest;
+    } else {
+      launchDecision = await resolveUnchargedDecision(
+        deps,
+        ref,
+        admittedDecision,
+        providerConfig,
+        binding,
+        level,
+        admittedDecision.headSha,
+        ref.usageWorkspaceId,
+      );
+    }
+  }
+  const progress = beginProgress();
+  const sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
+  const token =
+    deps.credentials.get(attemptId) ??
+    (await mintSandboxReadToken({ payload, commenter: requireCommenter(deps, payload) }));
+  const fields = attemptFields(payload, level, attemptId, summary.headSha, summary.budget);
+  try {
+    const launched = await launchReviewRunner({
+      deps,
+      sandbox,
+      token,
+      level,
+      appCfg: runner.appCfg,
+      fields,
+      modelOverrides: runner.modelOverrides,
+      customProviders: runner.customProviders,
+      ...(launchDecision === undefined
+        ? {}
+        : { decision: { providerConfigDigest: launchDecision } }),
+      summary,
+      artifact: artifactRef,
+      ...legacyInputOf(preparedOnly),
+      runnerAnchor: runnerAnchorOf(summary),
+      progress,
+      attemptId,
+      targetId: payload.targetId,
+      usageWorkspaceId: ref.usageWorkspaceId,
+    });
+    if (!("kind" in launched)) return readPersistedLaunch(deps, attemptId);
+    return launched;
+  } catch (err) {
+    return classifyReviewFailure(ref, summary, progress, err);
+  }
+}
+
+export async function settleReviewAttempt(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
+  artifact: ArtifactRef | undefined,
+  launch: RunnerLaunch,
+  read?: MarkedRun | "absent",
+): Promise<ReviewOutcome> {
+  const { payload, attemptId, level } = ref;
+  const { summary, preparedOnly } = reviewSummaryOf(summaryOrPrepared);
+  const admission = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  const artifactRef: ArtifactRef =
+    artifact ??
+    (admission === null
+      ? { attemptId, headSha: summary.headSha, bytes: 0, digest: "" }
+      : { attemptId, headSha: admission.headSha, bytes: admission.bytes, digest: admission.digest });
+  const progress = beginProgress();
+  const sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
+  const fields = attemptFields(payload, level, attemptId, summary.headSha, summary.budget);
+  const taken =
+    read ??
+    (await sandbox
+      .takeRun?.(attemptMarker(attemptId), attemptId)
+      .catch(() => ({ kind: "absent" as const }))) ?? { kind: "absent" as const };
+  const readValue: MarkedRun | "absent" =
+    taken === "absent" || taken.kind === "absent" ? "absent" : taken;
+  try {
+    await settleReviewRunner({
+      deps,
+      sandbox,
+      token: "",
+      level,
+      appCfg: { keys: {}, modelChain: null },
+      fields,
+      modelOverrides: undefined,
+      customProviders: undefined,
+      summary,
+      artifact: artifactRef,
+      ...legacyInputOf(preparedOnly),
+      runnerAnchor: runnerAnchorOf(summary),
+      progress,
+      attemptId,
+      targetId: payload.targetId,
+      usageWorkspaceId: ref.usageWorkspaceId,
+      launch,
+      read: readValue,
+    });
+  } catch (err) {
+    return classifyReviewFailure(ref, summary, progress, err);
+  }
+  return readPersistedLaunch(deps, attemptId);
+}
+
 export async function reviewAttempt(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -5528,35 +5780,7 @@ export async function reviewAttempt(
       usageWorkspaceId: ref.usageWorkspaceId,
     });
   } catch (err) {
-    const failure = phaseFailureRecord(
-      {
-        phase: "review",
-        stage: progress.failureStage,
-        headSha: summary.headSha,
-        runnerReturned: progress.runnerReturned,
-        ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
-        tier: ref.level,
-        budgetMs: summary.runnerEffectiveMs,
-        limitedBy: summary.runnerLimitedBy,
-        changedLines: summary.observedChangedLines,
-        sendAttemptPublicationId: null,
-      },
-      err,
-    );
-    if (failure === null) {
-      throw new PhaseTransientError(
-        {
-          stage: progress.failureStage,
-          headSha: summary.headSha,
-          runnerReturned: progress.runnerReturned,
-          sendAttemptPublicationId: null,
-          rateLimited: classifyGithubRateLimit(err),
-          ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
-        },
-        err,
-      );
-    }
-    return { kind: "failed", failure };
+    return classifyReviewFailure(ref, summary, progress, err);
   }
   return readPersistedLaunch(deps, attemptId);
 }
@@ -7121,6 +7345,9 @@ async function recordUnresolvedHeadDebt(
 ): Promise<void> {
   if (!isExplicitTrigger(ref.payload)) return;
   if (failure.class === "unknown" || failure.class === "moved-head") return;
+  // A coordinator preemption names its successor through the Check's own
+  // neutral sentence; the newer commit's review is already owed to it.
+  if (failure.class === "failure" && failure.code === "review.superseded.preempted") return;
   if (failure.headSha !== null) return;
   if (ref.checkClaimSha !== null) return;
   if (maybeSettlement(deps, ref.attemptId)?.handle != null) return;
@@ -8819,9 +9046,15 @@ export async function settleAttemptFailureResult(
   }
   const launchJudgement = launchVerdict(launch);
   let retryable = false;
+  const failureCode = failureCodeOf(failure);
+  // A coordinator preemption owns the attempt's conclusion: even a result that
+  // persisted before the fence learned it was superseded is never published.
+  const preempted =
+    failureCode === "review.superseded.preempted" || failureCode === "review.runner.unresponsive";
   if (
     options.adoptPersisted !== false &&
     (summary !== null || heldPrepared !== null) &&
+    !preempted &&
     // Only the paid step's own failure is adopted: `collect`/`publish` have
     // already concluded (or are re-throwing) their own outcome, and an
     // `unknown` failure is the workflow's "unobserved" verdict, not a paid result.
@@ -8932,21 +9165,6 @@ async function settleAttemptFailureCore(
       emitStoreFault(deps, attemptId, "attempt_settlement", "write", detail);
     }
   };
-  /**
-   * Release the attempt's slot by terminalizing its launch row: the row stops
-   * matching `PAID_STATE_UNKNOWN`, which is the hold that survives the
-   * admission lease.
-   *
-   * The gate is the caller's: a returned runner is the proof the paid step
-   * ended — the same evidence the lost-reply lane waits a whole window for.
-   * The admission row and the container stay the cleanup's: revoking here would
-   * retire the attempt, and a retired row can never be torn down or retried
-   * (`reviewAttemptSandbox` refuses it), which holds the PR's slot forever
-   * (docs/specs/architecture/review-budget.md, "Where it lives").
-   */
-  const releaseLaunch = async (): Promise<void> => {
-    await recordReviewFailureStatement(deps.env.DB, attemptId, Date.now()).run();
-  };
   // Every result states which fault class it settled under: the owed diagnostic
   // reuses that sanitized value instead of re-reading the failure text.
   const done = (outcome: ProcessOutcome): { outcome: ProcessOutcome; errorClass: string | null } => ({
@@ -9041,13 +9259,17 @@ async function settleAttemptFailureCore(
       ? { publicationId: failure.sendAttemptPublicationId }
       : null;
   // A resumed step has no in-memory settlement. Only the DETERMINISTIC input
-  // refusal, which must conclude the Check it already claimed before the host
-  // died, re-adopts the attempt's FROZEN identity; every other failure class
-  // keeps its existing rule (an in-memory settlement or nothing), so an
-  // unrelated head-bearing failure can never adopt a Check.
+  // refusal and a coordinator preemption — both of which must conclude the
+  // Check they already claimed before the host settled them — re-adopt the
+  // attempt's FROZEN identity; every other failure class keeps its existing
+  // rule (an in-memory settlement or nothing), so an unrelated head-bearing
+  // failure can never adopt a Check.
   const check =
     maybeSettlement(deps, attemptId) ??
-    (code === "review.input.oversized" && headSha !== null
+    ((code === "review.input.oversized" ||
+      code === "review.superseded.preempted" ||
+      code === "review.runner.unresponsive") &&
+    headSha !== null
       ? await settlementFor(deps, ref, headSha)
       : undefined);
   const sandboxMayExist = launch !== null;
@@ -9382,6 +9604,16 @@ async function settleAttemptFailureCore(
         attemptId,
         nowMs: Date.now(),
         expectedNextAttemptMs: expiry.expectedNextAttemptMs,
+        // The launch transition rides the SAME guarded batch as the row it
+        // stands for; its own `changes() = 1` reads the mark, which already
+        // proves the INSERT landed, so a losing guard transitions nothing.
+        ...(paidStateObserved
+          ? {
+              launchFailed: recordReviewFailureStatement(deps.env.DB as unknown as D1Like, attemptId, Date.now(), {
+                onlyAfterLandedRow: true,
+              }),
+            }
+          : {}),
         failure: {
           target_id: payload.targetId,
           installation_id: payload.installation_id,
@@ -9452,9 +9684,6 @@ async function settleAttemptFailureCore(
     return done({ kind: "unknown" });
   }
   await recordUnresolvedHeadDebt(deps, ref, failure);
-  if (expiry !== undefined && paidStateObserved && durableOutcome) {
-    await releaseLaunch();
-  }
   // The Check carries the PUBLISHABLE half — phase, stage, class, attempt —
   // never the runner-controlled message body the row keeps for the operator.
   const failureDetail =
@@ -9470,11 +9699,21 @@ async function settleAttemptFailureCore(
   await claimCheckForConclusion();
   if (sendAttempt !== null) {
     await check?.terminalize(sendAttempt.publicationId, "publication-unknown", undefined, undefined, failureDetail);
+  } else if (code === "review.superseded.preempted") {
+    // Not a fault: the newer commit's review takes over, so the Check reads as
+    // an author-friendly neutral supersession naming that commit.
+    await check?.terminalize(null, "preempted", undefined, undefined, undefined, {
+      supersededByHeadSha: "supersededByHeadSha" in failure ? (failure.supersededByHeadSha ?? null) : null,
+    });
   } else if (code === "review.input.oversized") {
     // Its own category: a deterministic input refusal is neither an
     // infrastructure fault nor a publication loss, and the approved sentence
     // carries no measurement.
     await check?.terminalize(null, "input-refused");
+  } else if (code === "review.runner.unresponsive") {
+    // A watchdog stop is an infrastructure failure, not a supersession; the
+    // author-facing Check carries the approved runner-unresponsive sentence.
+    await check?.terminalize(null, "pre-publication-failure", undefined, undefined, summary);
   } else {
     await check?.terminalize(null, "pre-publication-failure", undefined, undefined, failureDetail);
   }
@@ -9485,7 +9724,8 @@ async function settleAttemptFailureCore(
       await putAbandonClaim(
         deps.env.IDEMPOTENCY_KV,
         kvClaimKey(payload, payload.head_sha!),
-        IDEM_FAILED,
+        // A preemption is a supersession, not a failed delivery of this head.
+        code === "review.superseded.preempted" ? IDEM_SUPERSEDED : IDEM_FAILED,
         IDEMPOTENCY_SECONDS,
       );
       claimStampLanded = true;

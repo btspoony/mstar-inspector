@@ -554,6 +554,17 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
       }
     },
     destroy: () => handle.destroy(),
+    ...(handle.runDetached === undefined
+      ? {}
+      : {
+          runDetached: (...args: Parameters<NonNullable<ReviewSandbox["runDetached"]>>) =>
+            handle.runDetached!(...args),
+        }),
+    ...(handle.takeRun === undefined
+      ? {}
+      : {
+          takeRun: (...args: Parameters<NonNullable<ReviewSandbox["takeRun"]>>) => handle.takeRun!(...args),
+        }),
     ...(handle.preempt === undefined
       ? {}
       : {

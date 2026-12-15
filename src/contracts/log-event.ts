@@ -164,6 +164,10 @@ export const WEBHOOK_PREPARE_STEPS = Object.freeze([
 
 const WORKFLOW_STEPS = Object.freeze([
   "prepare",
+  "launch-runner",
+  "wait-runner",
+  "settle-runner",
+  "generation-fence",
   "review",
   "collect",
   "publish",
@@ -474,6 +478,11 @@ const INPUT_KEYS: ReadonlySet<string> = new Set([
 
 const MAX_DATA_DEPTH = 4;
 
+/** Optional non-negative safe-integer `data` fields per event; absent or null means not applicable. */
+const ATTEMPT_EVENT_DATA_INTEGERS: Partial<Record<AttemptEventName, readonly string[]>> = {
+  webhook_enqueued: ["coordinator_generation"],
+};
+
 /**
  * `data` keys whose value is a validated SHA identity. Only a bare 40- or
  * 64-hex value under one of these keys skips the bare-hex secret shape; every
@@ -762,6 +771,11 @@ export function buildAttemptEvent(
     (input.data === null || typeof input.data !== "object" || Array.isArray(input.data))
   ) {
     return null;
+  }
+  for (const key of ATTEMPT_EVENT_DATA_INTEGERS[input.event] ?? []) {
+    const value = input.data?.[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
   }
   const secrets = input.secrets ?? [];
 

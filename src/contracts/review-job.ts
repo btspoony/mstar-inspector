@@ -42,4 +42,6 @@ export type ReviewJobPayload = {
   targetId: string;
   attachDeliveryId?: string;
   successor_of?: string;
+  /** The coordinator generation this job belongs to. Set only by PrReviewCoordinator; absent on legacy and replayed payloads. */
+  generation?: number;
 };

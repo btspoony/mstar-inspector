@@ -17,6 +17,7 @@ import { quotaMonth } from "../../src/store/quota-store";
 import { sumMonthlyRp } from "../../src/store/usage-store";
 import { DEFAULT_CHECK_MIN_SCORE } from "../../src/contracts/review-gate";
 import { syncSplitPair, createTestD1, type TestD1, syncReviewBotColumn } from "../store/helpers";
+import type { D1StatementLike } from "../../src/store/types";
 import {
   CONSUMER_POST_CHAINS_MIGRATIONS,
   CONSUMER_PRE_CHAINS_MIGRATIONS,
@@ -166,8 +167,8 @@ const {
   INLINE_RESOLVE_MAX_ENTRIES,
   PR_CONTEXT_EXEC_TIMEOUT_MS,
   bindUnboundThreads,
+  capRetryDelaysSeconds,
   createReviewConsumer,
-  guardRetryDelaysSeconds,
 } = await loadConsumer();
 
 let h = createConsumerHarness();
@@ -289,7 +290,7 @@ function failingFailureRowBatch(db: TestD1): TestD1 {
   };
 }
 
-const GUARD_FINAL_ATTEMPT = guardRetryDelaysSeconds("default").length + 1;
+const GUARD_FINAL_ATTEMPT = capRetryDelaysSeconds().length + 1;
 
 function inflightRows(db: TestD1): Array<Record<string, unknown>> {
   return db.raw.query("SELECT * FROM review_inflight ORDER BY rowid").all() as Array<Record<string, unknown>>;
@@ -3274,7 +3275,7 @@ describe("createReviewConsumer", () => {
     expect(JSON.stringify(runnerCredentialPools())).not.toContain("must-not-leak");
   });
 
-  test("a live admission row for the PR → guard-held delayed retry (60s), no throw, no post/insert (BB-3)", async () => {
+  test("a live admission row for the PR → guard-held delayed retry (15s), no throw, no post/insert (BB-3)", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
     await seedInflight(db);
@@ -3287,61 +3288,61 @@ describe("createReviewConsumer", () => {
     expect(reviewCount(db)).toBe(0);
     expect(inflightRows(db)).toHaveLength(1);
     expect(h.sandbox.destroyCalls).toBe(0);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(h.messageAckCalls).toHaveLength(0);
     const infoLine = h.logLines.find((l) => l.level === "info" && l.msg.includes("already in flight"));
     expect(infoLine).toBeDefined();
-    expect(infoLine!.msg).toContain("60s");
+    expect(infoLine!.msg).toContain("15s");
     expect(infoLine!.fields.reason).toBe("pr-held");
     expect(infoLine!.fields.system_cap).toBe(SYSTEM_CONCURRENCY_DEFAULT);
     expect(infoLine!.fields.workspace_cap).toBe(WORKSPACE_CONCURRENCY_DEFAULT);
   });
 
-  test("guard-held backoff escalates 60s → 300s → 300s → 900s → 900s across attempts (BB-3)", async () => {
+  test("guard-held backoff escalates 15s → 30s → 60s → 120s → 240s across attempts (BB-3)", async () => {
     const db = await createSeededTestD1();
     await seedInflight(db);
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
     for (const [attempts] of [
-      [1, 60],
-      [2, 300],
-      [3, 300],
-      [4, 900],
-      [5, 900],
+      [1, 15],
+      [2, 30],
+      [3, 60],
+      [4, 120],
+      [5, 240],
     ] as const) {
       h.queueState.attempts = attempts;
       await consumer(h.makeBatch(makePayload()));
     }
     expect(h.messageRetryCalls).toEqual([
-      { attempts: 1, delaySeconds: 60 },
-      { attempts: 2, delaySeconds: 300 },
-      { attempts: 3, delaySeconds: 300 },
-      { attempts: 4, delaySeconds: 900 },
-      { attempts: 5, delaySeconds: 900 },
+      { attempts: 1, delaySeconds: 15 },
+      { attempts: 2, delaySeconds: 30 },
+      { attempts: 3, delaySeconds: 60 },
+      { attempts: 4, delaySeconds: 120 },
+      { attempts: 5, delaySeconds: 240 },
     ]);
     expect(h.messageAckCalls).toHaveLength(0);
     expect(h.sandbox.calls).toHaveLength(0);
   });
-  test("App row review_level 'deep' guard-held → delayed retries use the deep backoff 90s → 480s → 300s → 900s → 900s (AC-S10-guard)", async () => {
+  test("App row review_level 'deep' guard-held → delayed retries use the cap ladder 15s → 30s → 60s → 120s → 240s", async () => {
     const db = await createSeededTestD1();
     setAppReviewLevel(db, TEST_APP_ID, "deep");
     await seedInflight(db);
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
     for (const [attempts] of [
-      [1, 90],
-      [2, 480],
-      [3, 300],
-      [4, 900],
-      [5, 900],
+      [1, 15],
+      [2, 30],
+      [3, 60],
+      [4, 120],
+      [5, 240],
     ] as const) {
       h.queueState.attempts = attempts;
       await consumer(h.makeBatch(makePayload()));
     }
     expect(h.messageRetryCalls).toEqual([
-      { attempts: 1, delaySeconds: 90 },
-      { attempts: 2, delaySeconds: 480 },
-      { attempts: 3, delaySeconds: 300 },
-      { attempts: 4, delaySeconds: 900 },
-      { attempts: 5, delaySeconds: 900 },
+      { attempts: 1, delaySeconds: 15 },
+      { attempts: 2, delaySeconds: 30 },
+      { attempts: 3, delaySeconds: 60 },
+      { attempts: 4, delaySeconds: 120 },
+      { attempts: 5, delaySeconds: 240 },
     ]);
     expect(h.messageAckCalls).toHaveLength(0);
     expect(h.sandbox.calls).toHaveLength(0);
@@ -3377,7 +3378,7 @@ describe("createReviewConsumer", () => {
     expect(queued[0]!.headSha).toBe(SHA);
     expect(queued[0]!.attachDeliveryId).toBe("delivery-1");
     expect(queued[0]!.updateBudgetMs).toBe(CHECK_UPDATE_DEFAULT);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(h.messageAckCalls).toHaveLength(0);
   });
 
@@ -3397,7 +3398,7 @@ describe("createReviewConsumer", () => {
 
     await consumer(h.makeBatch(makePayload({ attachDeliveryId: "delivery-1" })));
 
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(h.messageAckCalls).toHaveLength(0);
     const warn = h.logLines.find((l) => l.level === "warn" && l.msg.includes("held check relabel failed"));
     expect(warn).toBeDefined();
@@ -3421,7 +3422,7 @@ describe("createReviewConsumer", () => {
     await consumer(h.makeBatch(makePayload({ attachDeliveryId: "delivery-1" })));
 
     expect(Date.now() - started).toBeLessThan(3_000);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(h.messageAckCalls).toHaveLength(0);
     const warn = h.logLines.find((l) => l.level === "warn" && l.msg.includes("exceeded 500ms"));
     expect(warn).toBeDefined();
@@ -3478,7 +3479,7 @@ describe("createReviewConsumer", () => {
     await consumer(h.makeBatch(makePayload({ attachDeliveryId: "delivery-1" })));
 
     expect(queued).toHaveLength(0);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
   });
 
   test("guard still held after the 3 delayed retries → ack with a warning, no DLQ (BB-3)", async () => {
@@ -4193,7 +4194,7 @@ describe("createReviewConsumer", () => {
 
     expect(h.sandbox.calls).toHaveLength(0);
     expect(reviewCount(db)).toBe(0);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(inflightRows(db)).toHaveLength(1);
     const heldLine = h.logLines.find((l) => l.msg.includes("review not admitted"));
     expect(heldLine!.fields.reason).toBe("system-cap");
@@ -4213,7 +4214,7 @@ describe("createReviewConsumer", () => {
 
     expect(h.sandbox.calls).toHaveLength(0);
     expect(reviewCount(db)).toBe(0);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(inflightRows(db)).toHaveLength(1);
     const heldLine = h.logLines.find((l) => l.msg.includes("review not admitted"));
     expect(heldLine!.fields.reason).toBe("workspace-cap");
@@ -4254,7 +4255,7 @@ describe("createReviewConsumer", () => {
 
     expect(h.sandbox.calls).toHaveLength(0);
     expect(reviewCount(db)).toBe(0);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(inflightRows(db)).toHaveLength(2);
   });
 
@@ -4272,7 +4273,7 @@ describe("createReviewConsumer", () => {
     expect(h.sandbox.calls).toHaveLength(0);
     expect(h.commenterCalls).toHaveLength(0);
     expect(reviewCount(db)).toBe(0);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     const warnLine = h.logLines.find((l) => l.level === "warn" && l.msg.includes("admission failed"));
     expect(warnLine).toBeDefined();
     expect(warnLine!.msg).toContain("treating as held");
@@ -4376,7 +4377,7 @@ describe("createReviewConsumer", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(h.sandbox.calls.filter((c) => c.cmd.includes("--input"))).toHaveLength(1);
     expect(reviewCount(db)).toBe(0);
 
@@ -4517,18 +4518,9 @@ describe("createReviewConsumer", () => {
     );
   });
 
-  test("guardRetryDelaysSeconds per level — the schedule covers the guard TTL (AC-4)", () => {
-    expect(guardRetryDelaysSeconds("quick")).toEqual([60, 300, 300, 900, 900]);
-    expect(guardRetryDelaysSeconds("default")).toEqual([60, 300, 300, 900, 900]);
-    expect(guardRetryDelaysSeconds("deep")).toEqual([90, 480, 300, 900, 900]);
-    for (const level of ["quick", "default", "deep"] as const) {
-      const delays = guardRetryDelaysSeconds(level);
-      const ttl = reviewGuardTtlSeconds(level);
-      for (const delay of delays) {
-        expect(delay).toBeLessThan(ttl);
-      }
-      expect(delays.reduce((sum, delay) => sum + delay, 0)).toBeGreaterThan(ttl);
-    }
+  test("capRetryDelaysSeconds is one five-rung cap-backpressure schedule (AC-2)", () => {
+    expect(capRetryDelaysSeconds()).toEqual([15, 30, 60, 120, 240]);
+    expect(capRetryDelaysSeconds()).toHaveLength(5);
   });
 
   test("a late runner start: the guard and Check expiries cover execDeadline + reserve from their own origins", async () => {
@@ -10330,7 +10322,7 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
 
     await consumer(h.makeBatch(payload));
 
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     expect(h.sandbox.calls).toHaveLength(0);
     expect(reviewCount(db)).toBe(0);
     const claim = claimRows(db)[0]!;
@@ -10341,8 +10333,8 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
       attempts: number; queued_ms: number;
     };
     expect(timing.attempts).toBe(1);
-    expect(timing.queued_ms).toBeGreaterThanOrEqual(before + 60_000);
-    expect(timing.queued_ms).toBeLessThanOrEqual(Date.now() + 60_000);
+    expect(timing.queued_ms).toBeGreaterThanOrEqual(before + 15_000);
+    expect(timing.queued_ms).toBeLessThanOrEqual(Date.now() + 15_000);
     expect(failureRows(db)).toHaveLength(0);
 
     db.raw.prepare("DELETE FROM review_inflight").run();
@@ -11006,5 +10998,167 @@ describe("partial seat coverage — a delivered review passes and says what it c
         unreviewed: Array.from({ length: 5 }, (_, i) => ({ seat: `seat${i}`, scope: [], reason: "cap" })),
       }),
     ).toBe("Reviewed 2/6 seats; stopped by cap — not reviewed: seat0 (), seat1 (), seat2 (), +2 more seats");
+  });
+});
+
+function seedHolderHandoff(db: TestD1, attemptId: string, payload: Record<string, unknown>): void {
+  db.raw
+    .prepare(
+      `INSERT INTO review_attempt_handoffs
+         (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+       VALUES (?, ?, ?, 'created', ?, ?)`,
+    )
+    .run(`holder-delivery-${attemptId}`, attemptId, JSON.stringify(payload), Date.now(), Date.now());
+}
+
+function countDrainCushionReads(db: TestD1): { db: TestD1; reads: () => number } {
+  let reads = 0;
+  const wrapped = {
+    ...db,
+    prepare(query: string): D1StatementLike {
+      const statement = db.prepare(query);
+      if (!query.includes("FROM review_runtime_settings")) return statement;
+      let bound: unknown[] = [];
+      const target = (): D1StatementLike => statement.bind(...bound);
+      return {
+        bind(...values: unknown[]) {
+          bound = values;
+          return this;
+        },
+        first<T = Record<string, unknown>>() {
+          if (bound[0] === "review.preemption.drain_cushion") reads++;
+          return target().first<T>();
+        },
+        all<T = Record<string, unknown>>() {
+          return target().all<T>();
+        },
+        run<T = Record<string, unknown>>() {
+          return target().run<T>();
+        },
+      };
+    },
+    batch(statements: D1StatementLike[]) {
+      return db.batch(statements as never);
+    },
+  };
+  return { db: wrapped as unknown as TestD1, reads: () => reads };
+}
+
+describe("generation admission", () => {
+  test("a delivery below the holder generation acks superseded with no retry", async () => {
+    const db = await createSeededTestD1();
+    await seedInflight(db);
+    seedHolderHandoff(db, "seed-attempt", { generation: 2 });
+    const settled: Array<{ reason: string }> = [];
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      checks: {
+        begin: async () => null,
+        terminalize: async () => {},
+        settleSkipped: async (input: { reason: string }) => {
+          settled.push(input);
+          return true;
+        },
+      },
+    });
+
+    await consumer(
+      h.makeBatch(makePayload({ generation: 1, attachDeliveryId: "delivery-1" })),
+    );
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(h.messageRetryCalls).toHaveLength(0);
+    expect(h.sandbox.calls).toHaveLength(0);
+    expect(settled).toHaveLength(1);
+    expect(settled[0]!.reason).toBe("superseded by a newer commit");
+    expect(h.kvPuts.some((put) => put.value === "superseded")).toBe(true);
+    expect(failureRows(db)).toHaveLength(0);
+  });
+
+  test("a workspace-cap refusal retries with the cap ladder's first rung", async () => {
+    const db = await createSeededTestD1();
+    db.raw.prepare(`UPDATE workspaces SET max_concurrent_reviews = 1 WHERE id = 'default'`).run();
+    await seedInflight(db, { pr_number: 7 });
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(makePayload({ generation: 2 })));
+
+    expect(capRetryDelaysSeconds()[0]).toBe(15);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
+    expect(h.messageAckCalls).toHaveLength(0);
+  });
+
+  test("a newer generation takes an older holder over and is admitted with no retry", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const db = await createSeededTestD1();
+    await seedInflight(db);
+    seedHolderHandoff(db, "seed-attempt", { generation: 1 });
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(makePayload({ generation: 2 })));
+
+    expect(h.messageRetryCalls).toHaveLength(0);
+    expect(h.sandbox.calls.some((call) => call.cmd.includes("bun run"))).toBe(true);
+    expect(reviewCount(db)).toBe(1);
+    expect(inflightRows(db)).toHaveLength(0);
+  });
+
+  test("reads the drain cushion once per generation-carrying admission", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const raw = await createSeededTestD1();
+    const counted = countDrainCushionReads(raw);
+    await seedInflight(raw);
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: counted.db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(makePayload()));
+    expect(counted.reads()).toBe(0);
+
+    raw.raw.prepare("DELETE FROM review_inflight").run();
+    await consumer(h.makeBatch(makePayload({ generation: 2 })));
+    expect(counted.reads()).toBe(1);
+
+    await consumer(h.makeBatch(makePayload({ pr_number: 43, generation: 3 })));
+    expect(counted.reads()).toBe(2);
+    expect(reviewCount(raw)).toBe(2);
+  });
+
+  test("a degraded drain-cushion read warns once and admits with the default", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const db = await createSeededTestD1();
+    const failing = {
+      ...db,
+      prepare(query: string): D1StatementLike {
+        const statement = db.prepare(query);
+        if (!query.includes("FROM review_runtime_settings")) return statement;
+        let bound: unknown[] = [];
+        const target = (): D1StatementLike => statement.bind(...bound);
+        return {
+          bind(...values: unknown[]) {
+            bound = values;
+            return this;
+          },
+          first<T = Record<string, unknown>>() {
+            if (bound[0] === "review.preemption.drain_cushion") {
+              throw new Error("cushion read down");
+            }
+            return target().first<T>();
+          },
+          all<T = Record<string, unknown>>() {
+            return target().all<T>();
+          },
+          run<T = Record<string, unknown>>() {
+            return target().run<T>();
+          },
+        };
+      },
+      batch: (statements: D1StatementLike[]) => db.batch(statements as never),
+    };
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: failing as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(makePayload({ generation: 2 })));
+
+    expect(reviewCount(db)).toBe(1);
+    const warns = h.logLines.filter((line) => line.level === "warn" && line.msg.includes("drain cushion"));
+    expect(warns).toHaveLength(1);
   });
 });

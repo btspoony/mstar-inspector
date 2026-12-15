@@ -1,5 +1,5 @@
 
-import type { D1Like } from "../store/types";
+import type { D1Like, ReviewCheckRow } from "../store/types";
 import {
   adoptReleasedCheckAttempt,
   attachCheckRunId,
@@ -715,6 +715,57 @@ async function markQueuedBehindInflightWith(
   return outcome;
 }
 
+/**
+ * The live Check row of a delivery's attached run, as the periodic progress
+ * relabel addresses it: by the delivery's own attach id plus scope and head,
+ * carrying the row's persisted ownership lease so the adapter's in-progress
+ * update still runs through the ownership store. A row held by nobody, or one
+ * that already froze a terminal intent, is not a run this caller owns.
+ */
+async function findAttachedCheckForProgress(
+  db: D1Like,
+  input: { scope: Scope; headSha: string; attachDeliveryId: string | undefined },
+): Promise<{ identity: CheckIdentity; lease: Lease } | null> {
+  if (input.attachDeliveryId === undefined || input.attachDeliveryId.length === 0) return null;
+  const row = await db
+    .prepare(
+      `SELECT * FROM review_checks
+        WHERE app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
+          AND head_sha = ? AND attach_delivery_id = ?
+          AND terminal_ms IS NULL AND create_state = 'known' AND check_run_id IS NOT NULL
+          AND desired = 'in_progress' AND holder IS NOT NULL AND lease_until_ms IS NOT NULL
+        ORDER BY generation DESC LIMIT 1`,
+    )
+    .bind(
+      input.scope.appId,
+      input.scope.installationId,
+      input.scope.owner,
+      input.scope.repo,
+      input.scope.prNumber,
+      input.headSha,
+      input.attachDeliveryId,
+    )
+    .first<ReviewCheckRow>();
+  if (row === null || row.holder === null || row.lease_until_ms === null) return null;
+  return {
+    identity: {
+      attemptId: row.id,
+      generation: row.generation,
+      externalId: row.external_id,
+      scope: {
+        appId: row.app_id,
+        installationId: row.installation_id,
+        owner: row.owner,
+        repo: row.repo,
+        prNumber: row.pr_number,
+      },
+      githubAppId: row.github_app_id,
+      headSha: row.head_sha,
+    },
+    lease: { holder: row.holder, epoch: row.lease_epoch, untilMs: row.lease_until_ms },
+  };
+}
+
 async function fetchCheckRunWith(
   deps: ChecksDeps,
   input: { identity: CheckIdentity; checkRunId: number },
@@ -1040,6 +1091,11 @@ export const CHECK_SUMMARIES = {
       executor,
     ),
   inProgress: (sha7: string) => `Review started for ${sha7} — this run reports the review of this commit.`,
+  /** The periodic in-progress relabel (spec §7.9): the head and the time spent so far, nothing else. */
+  progress: (sha7: string, elapsedMs: number) => {
+    const seconds = Math.max(0, Math.floor(elapsedMs / 1000));
+    return `Review in progress for ${sha7} — ${Math.floor(seconds / 60)}m ${seconds % 60}s elapsed; this run reports the review of this commit.`;
+  },
   unconfirmed: "Review attempt could not be confirmed complete; publication status is unknown.",
   skipped: "No new changes since the last reviewed head; nothing to review for this head.",
   inheritedGateMet: (
@@ -1098,6 +1154,9 @@ export const CHECK_SUMMARIES = {
     ),
   superseded: (sha7: string) =>
     `Review attempt was superseded by a newer commit; no review was published for ${sha7}.`,
+  /** A coordinator preemption: the newer commit's own review takes over, so the author owes nothing. */
+  preempted: (sha7: string, latest7: string | null) =>
+    `This review was superseded by a newer commit before it finished, so nothing was published for ${sha7}. The latest commit${latest7 === null ? "" : ` (${latest7})`} is being reviewed; no action is needed from you.`,
   skippedByDelivery: (reason: string) =>
     `Review was skipped for this head: ${boundedText(reason, "the delivery was skipped before execution")}. No review was published.`,
 } as const;
@@ -1212,6 +1271,7 @@ export type CheckTerminalOutcome =
   | "local-error"
   | "skipped"
   | "superseded"
+  | "preempted"
   | "budget-exhausted"
   | "input-refused";
 
@@ -1245,9 +1305,11 @@ export type CheckTerminalOutcome =
  * to. The `inherited` branch (an EMPTY increment) has NO neutral exit: the
  * baseline row, its envelope and its verdict are read fail-closed, so a
  * baseline that cannot be read is a `failure`, never a neutral required check
- * an empty commit could use to shed a failing one. `neutral` is reachable only
- * for a free-standing `skipped` round with no inheritable head, where there is
- * nothing to inherit and no send to lose; a degraded publication cannot prove
+ * an empty commit could use to shed a failing one. `neutral` is reachable from
+ * exactly TWO branches: a free-standing `skipped` round with no inheritable
+ * head, where there is nothing to inherit and no send to lose, and a
+ * `preempted` attempt (superseded by a newer commit before its runner
+ * finished, whose own review takes over); a degraded publication cannot prove
  * the gate was met (clarify C3) and concludes `failure`.
  *
  * Every `failure` reached from an EXECUTION fault carries the approved category
@@ -1265,6 +1327,12 @@ export function decideConclusion(input: {
   review: PublishedReview | null;
   inherited?: { headSha: string; reviewedHeadSha: string };
   headSha?: string;
+  /**
+   * The newer commit that preempted this attempt (`outcome: "preempted"`):
+   * its sha7 is named as being reviewed. `null`/absent when the coordinator
+   * could not name one — the sentence then names "the latest commit" alone.
+   */
+  supersededByHeadSha?: string | null;
   budgetExhaustion?: BudgetExhaustedOutcome;
   failureDetail?: string;
   /**
@@ -1337,6 +1405,12 @@ export function decideConclusion(input: {
   }
   if (outcome === "skipped") {
     return { desired: "neutral", title: CHECK_NAME, summary: CHECK_SUMMARIES.skipped };
+  }
+  if (outcome === "preempted") {
+    const sha7 = input.headSha === undefined || input.headSha === "" ? "unknown" : input.headSha.slice(0, 7);
+    const latest = input.supersededByHeadSha;
+    const latest7 = latest === undefined || latest === null || latest === "" ? null : latest.slice(0, 7);
+    return { desired: "neutral", title: CHECK_NAME, summary: CHECK_SUMMARIES.preempted(sha7, latest7) };
   }
   if (outcome === "superseded") {
     const sha7 = input.headSha === undefined || input.headSha === "" ? "unknown" : input.headSha.slice(0, 7);
@@ -1498,6 +1572,8 @@ export type CheckLifecycle = {
     publicationId: string | null;
     outcome: CheckTerminalOutcome;
     inheritedHeadSha?: string;
+    /** The newer commit a `preempted` attempt names as being reviewed (see `decideConclusion`). */
+    supersededByHeadSha?: string | null;
     budgetExhaustion?: BudgetExhaustedOutcome;
     failureDetail?: string;
     updateBudgetMs?: number;
@@ -1532,6 +1608,14 @@ export type CheckLifecycle = {
     action: string;
     rerunCheckRunId?: number;
     attachDeliveryId?: string;
+    summary: string;
+    updateBudgetMs: number;
+    warn: (detail: string) => void;
+  }): Promise<boolean>;
+  markProgress?(input: {
+    scope: Scope;
+    headSha: string;
+    attachDeliveryId: string | undefined;
     summary: string;
     updateBudgetMs: number;
     warn: (detail: string) => void;
@@ -2081,6 +2165,26 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
       );
     },
 
+    async markProgress(input) {
+      let found: { identity: CheckIdentity; lease: Lease } | null;
+      try {
+        found = await findAttachedCheckForProgress(deps.db, input);
+      } catch {
+        return false;
+      }
+      if (found === null) return false;
+      const adapter = deps.getAdapter(input.scope);
+      if (adapter === null) return false;
+      const result = await adapter.markInProgress?.({
+        identity: found.identity,
+        lease: found.lease,
+        summary: input.summary,
+        updateBudgetMs: input.updateBudgetMs,
+        warn: input.warn,
+      });
+      return result?.kind === "settled" && result.promoted;
+    },
+
     async markQueuedBehindInflight(input) {
       const selectRelabelable = () =>
         markCheckQueuedBehindInflight(deps.db, {
@@ -2174,6 +2278,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         inherited,
         headSha: handle.headSha,
         executor,
+        ...(input.supersededByHeadSha === undefined ? {} : { supersededByHeadSha: input.supersededByHeadSha }),
         ...(input.budgetExhaustion === undefined ? {} : { budgetExhaustion: input.budgetExhaustion }),
         ...(input.failureDetail === undefined ? {} : { failureDetail: input.failureDetail }),
       });

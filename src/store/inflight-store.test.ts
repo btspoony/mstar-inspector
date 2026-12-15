@@ -70,6 +70,7 @@ describe("inflight-store", () => {
       heldHeadSha: SHA,
       heldAttemptId: "attempt-1",
       heldExpired: false,
+      heldGeneration: null,
     });
   });
 
@@ -86,7 +87,14 @@ describe("inflight-store", () => {
     expect(commentRow.head_sha).toBe("");
     expect(
       await acquireInflight(db, otherPr(9), { ...OPTS, attemptId: "attempt-2", headSha: "a".repeat(40) }),
-    ).toEqual({ ok: false, reason: "pr-held", heldHeadSha: "", heldAttemptId: "attempt-1", heldExpired: false });
+    ).toEqual({
+      ok: false,
+      reason: "pr-held",
+      heldHeadSha: "",
+      heldAttemptId: "attempt-1",
+      heldExpired: false,
+      heldGeneration: null,
+    });
   });
 
   test("refuses when the system cap is reached", async () => {
@@ -141,6 +149,7 @@ describe("inflight-store", () => {
       heldHeadSha: SHA,
       heldAttemptId: "attempt-1",
       heldExpired: true,
+      heldGeneration: null,
     });
     let rows = db.raw.query("SELECT * FROM review_inflight").all() as Array<Record<string, unknown>>;
     expect(rows).toHaveLength(1);
@@ -242,6 +251,7 @@ describe("inflight-store", () => {
       heldHeadSha: SHA,
       heldAttemptId: OPTS.attemptId,
       heldExpired: true,
+      heldGeneration: null,
     });
   });
 
@@ -268,6 +278,7 @@ describe("inflight-store", () => {
       heldHeadSha: SHA,
       heldAttemptId: "attempt-1",
       heldExpired: false,
+      heldGeneration: null,
     });
   });
 
@@ -339,7 +350,14 @@ describe("inflight-store", () => {
     });
     expect(
       await acquireInflight(db, { ...KEY, owner: "acme", repo: "widgets" }, { ...OPTS, attemptId: "attempt-2" }),
-    ).toEqual({ ok: false, reason: "pr-held", heldHeadSha: SHA, heldAttemptId: "attempt-1", heldExpired: false });
+    ).toEqual({
+      ok: false,
+      reason: "pr-held",
+      heldHeadSha: SHA,
+      heldAttemptId: "attempt-1",
+      heldExpired: false,
+      heldGeneration: null,
+    });
     const rows = db.raw.query("SELECT * FROM review_inflight").all() as Array<Record<string, unknown>>;
     expect(rows).toHaveLength(1);
     expect(rows[0]!.owner).toBe("acme");
@@ -469,6 +487,135 @@ async function acquireSuccessor(db: D1Like, attemptId: string, now = ISO_LATER) 
   });
 }
 
+function seedHolderHandoff(db: TestD1, attemptId: string, payload: Record<string, unknown>): void {
+  db.raw
+    .prepare(
+      `INSERT INTO review_attempt_handoffs
+         (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+       VALUES (?, ?, ?, 'created', ?, ?)`,
+    )
+    .run(`delivery-${attemptId}`, attemptId, JSON.stringify(payload), T0, T0);
+}
+
+describe("generation takeover", () => {
+  test("a newer generation takes the row over from an older holder", async () => {
+    const db = freshDb();
+    expect(await acquireInflight(db, KEY, OPTS)).toEqual({ ok: true });
+    seedHolderHandoff(db, "attempt-1", { generation: 1 });
+
+    expect(await acquireInflight(db, KEY, { ...OPTS, attemptId: "attempt-2", generation: 2 })).toEqual({
+      ok: true,
+    });
+    expect(inflightAttemptIds(db)).toEqual(["attempt-2"]);
+  });
+
+  test("an older generation is refused pr-held with the holder's generation", async () => {
+    const db = freshDb();
+    expect(await acquireInflight(db, KEY, OPTS)).toEqual({ ok: true });
+    seedHolderHandoff(db, "attempt-1", { generation: 2 });
+
+    expect(await acquireInflight(db, KEY, { ...OPTS, attemptId: "attempt-2", generation: 1 })).toEqual({
+      ok: false,
+      reason: "pr-held",
+      heldHeadSha: SHA,
+      heldAttemptId: "attempt-1",
+      heldExpired: false,
+      heldGeneration: 2,
+    });
+    expect(inflightAttemptIds(db)).toEqual(["attempt-1"]);
+  });
+
+  test("a holder whose handoff carries no integer generation keeps the stop-proof rule", async () => {
+    const db = freshDb();
+    expect(await acquireInflight(db, KEY, OPTS)).toEqual({ ok: true });
+    seedHolderHandoff(db, "attempt-1", {});
+
+    expect(await acquireInflight(db, KEY, { ...OPTS, attemptId: "attempt-2", generation: 2 })).toEqual({
+      ok: false,
+      reason: "pr-held",
+      heldHeadSha: SHA,
+      heldAttemptId: "attempt-1",
+      heldExpired: false,
+      heldGeneration: null,
+    });
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET payload_json = ? WHERE attempt_id = ?")
+      .run(JSON.stringify({ generation: "2" }), "attempt-1");
+    expect(
+      await acquireInflight(db, KEY, { ...OPTS, attemptId: "attempt-2", generation: 2 }),
+    ).toMatchObject({ ok: false, reason: "pr-held", heldGeneration: null });
+
+    expect(
+      await acquireInflight(db, KEY, {
+        ...OPTS,
+        attemptId: "attempt-2",
+        generation: 2,
+        now: "2026-11-03T00:12:00Z",
+      }),
+    ).toMatchObject({ ok: false, reason: "pr-held", heldExpired: true, heldGeneration: null });
+    expect(inflightAttemptIds(db)).toEqual(["attempt-1"]);
+  });
+
+  test("workspaceCushion admits an older-generation takeover at the workspace cap", async () => {
+    const db = freshDb();
+    expect(await acquireInflight(db, KEY, { ...OPTS, workspaceCap: 1 })).toEqual({ ok: true });
+    seedHolderHandoff(db, "attempt-1", { generation: 1 });
+
+    expect(
+      await acquireInflight(db, KEY, {
+        ...OPTS,
+        attemptId: "attempt-2",
+        workspaceCap: 1,
+        generation: 2,
+        workspaceCushion: 1,
+      }),
+    ).toEqual({ ok: true });
+    expect(inflightAttemptIds(db)).toEqual(["attempt-2"]);
+
+    const noCushion = freshDb();
+    expect(await acquireInflight(noCushion, KEY, { ...OPTS, workspaceCap: 1 })).toEqual({ ok: true });
+    seedHolderHandoff(noCushion, "attempt-1", { generation: 1 });
+    expect(
+      await acquireInflight(noCushion, KEY, {
+        ...OPTS,
+        attemptId: "attempt-2",
+        workspaceCap: 1,
+        generation: 2,
+      }),
+    ).toMatchObject({ ok: false, reason: "pr-held", heldGeneration: 1 });
+    expect(inflightAttemptIds(noCushion)).toEqual(["attempt-1"]);
+  });
+
+  test("workspaceCushion never admits when the holder is not an older generation", async () => {
+    const db = freshDb();
+    expect(await acquireInflight(db, otherPr(8), { ...OPTS, workspaceCap: 1 })).toEqual({ ok: true });
+    seedHolderHandoff(db, "attempt-1", { generation: 1 });
+
+    expect(
+      await acquireInflight(db, KEY, {
+        ...OPTS,
+        attemptId: "attempt-9",
+        workspaceCap: 1,
+        generation: 2,
+        workspaceCushion: 1,
+      }),
+    ).toEqual({ ok: false, reason: "workspace-cap" });
+
+    const sameGeneration = freshDb();
+    expect(await acquireInflight(sameGeneration, KEY, { ...OPTS, workspaceCap: 1 })).toEqual({ ok: true });
+    seedHolderHandoff(sameGeneration, "attempt-1", { generation: 2 });
+    expect(
+      await acquireInflight(sameGeneration, KEY, {
+        ...OPTS,
+        attemptId: "attempt-2",
+        workspaceCap: 1,
+        generation: 2,
+        workspaceCushion: 1,
+      }),
+    ).toMatchObject({ ok: false, reason: "pr-held", heldGeneration: 2 });
+  });
+});
+
 describe("post-deadline succession", () => {
   test("a revoked launch with the hard-stop proof is replaced before the guard expires", async () => {
     const db = seededDb();
@@ -489,6 +636,7 @@ describe("post-deadline succession", () => {
       reason: "pr-held",
       heldAttemptId: attemptId,
       heldExpired: false,
+      heldGeneration: null,
     });
     expect(inflightAttemptIds(db)).toEqual([attemptId]);
   });

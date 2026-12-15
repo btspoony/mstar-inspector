@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
-import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import { FAILURE_SUMMARIES, REVIEW_HALT_CODES } from "../../src/contracts/failure-codes";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { settlePreemptedAttempt } from "../../src/pipeline/preempted-settlement";
@@ -64,6 +64,7 @@ describe("settlePreemptedAttempt", () => {
         tokenUsage: tokenDoc(NONCE),
         launchNonce: NONCE,
         mode: "exec-kill",
+        code: "review.superseded.preempted",
       },
       NOW_MS,
     );
@@ -125,6 +126,7 @@ describe("settlePreemptedAttempt", () => {
         tokenUsage: tokenDoc(NONCE),
         launchNonce: NONCE,
         mode: "exec-kill",
+        code: "review.superseded.preempted",
       },
       NOW_MS,
     );
@@ -163,6 +165,7 @@ describe("settlePreemptedAttempt", () => {
         tokenUsage: null,
         launchNonce: NONCE,
         mode: "pgid-kill",
+        code: "review.superseded.preempted",
       },
       NOW_MS,
     );
@@ -188,6 +191,7 @@ describe("settlePreemptedAttempt", () => {
         tokenUsage: tokenDoc("a-foreign-run"),
         launchNonce: NONCE,
         mode: "forced-kill",
+        code: "review.superseded.preempted",
       },
       NOW_MS,
     );
@@ -213,6 +217,7 @@ describe("settlePreemptedAttempt", () => {
         tokenUsage: "{not json",
         launchNonce: NONCE,
         mode: "exec-kill",
+        code: "review.superseded.preempted",
       },
       NOW_MS,
     );
@@ -239,6 +244,7 @@ describe("settlePreemptedAttempt", () => {
           tokenUsage: tokenDoc(NONCE),
           launchNonce: NONCE,
           mode: "exec-kill",
+          code: "review.superseded.preempted",
         },
         NOW_MS,
       );
@@ -252,5 +258,86 @@ describe("settlePreemptedAttempt", () => {
         ).toEqual({ state: "provisioned", failed_at_ms: null });
       }
     }
+  });
+
+  test("a null launch nonce settles the failure row and no usage row", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: tokenDoc("unbound-run"),
+        launchNonce: null,
+        mode: "exec-kill",
+        code: "review.superseded.preempted",
+      },
+      NOW_MS,
+    );
+
+    // A document that cannot be bound to THIS launch writes nothing.
+    expect(result).toEqual({ kind: "settled", usageRows: 0 });
+    expect(rowCount(db, "review_failures")).toBe(1);
+    expect(rowCount(db, "review_token_usage")).toBe(0);
+    expect(
+      db.raw.query("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?").get(ATTEMPT),
+    ).toEqual({ state: "failed", result_outcome: "failed" });
+  });
+
+  test("code review.runner.unresponsive writes that error_code and the unresponsive line, and is not a halt code", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: null,
+        launchNonce: NONCE,
+        mode: "forced-kill",
+        code: "review.runner.unresponsive",
+      },
+      NOW_MS,
+    );
+
+    expect(result).toEqual({ kind: "settled", usageRows: 0 });
+    expect(db.raw.query("SELECT error_code, error, message FROM review_failures WHERE id = ?").get(ATTEMPT)).toEqual({
+      error_code: "review.runner.unresponsive",
+      error: "unresponsive: forced-kill",
+      message: FAILURE_SUMMARIES["review.runner.unresponsive"],
+    });
+    // A watchdog stop is an infrastructure failure: the sweep keeps counting it.
+    expect(REVIEW_HALT_CODES).not.toContain("review.runner.unresponsive");
+  });
+
+  test("code review.superseded.preempted writes that error_code and the preempted line", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+
+    await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: null,
+        launchNonce: NONCE,
+        mode: "forced-kill",
+        code: "review.superseded.preempted",
+      },
+      NOW_MS,
+    );
+
+    expect(db.raw.query("SELECT error_code, error, message FROM review_failures WHERE id = ?").get(ATTEMPT)).toEqual({
+      error_code: "review.superseded.preempted",
+      error: "preempted: forced-kill",
+      message: FAILURE_SUMMARIES["review.superseded.preempted"],
+    });
+    expect(REVIEW_HALT_CODES).toContain("review.superseded.preempted");
   });
 });

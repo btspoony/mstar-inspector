@@ -1730,6 +1730,51 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
       expect(decided.summary).not.toMatch(/APPROVE|REQUEST_CHANGES/);
     }
   });
+
+  test("a preempted attempt is neutral: superseded by a newer commit, which is being reviewed", () => {
+    const latest = "fedcba9876543210fedcba9876543210fedcba98";
+    const decided = decideConclusion({
+      executor: null,
+      proof: null,
+      outcome: "preempted",
+      gate: null,
+      review: null,
+      headSha: SHA,
+      supersededByHeadSha: latest,
+    });
+    expect(decided).toEqual({
+      desired: "neutral",
+      title: CHECK_NAME,
+      summary: CHECK_SUMMARIES.preempted(sha7, latest.slice(0, 7)),
+    });
+    expect(decided.summary).toContain("superseded by a newer commit");
+    expect(decided.summary).toContain("is being reviewed");
+    expect(decided.summary).toContain(`(${latest.slice(0, 7)})`);
+    expect(decided.failureStatus).toBeUndefined();
+  });
+
+  test("a preempted attempt with no newer head still names the latest commit", () => {
+    for (const supersededByHeadSha of [undefined, null, ""] as const) {
+      const decided = decideConclusion({
+        executor: null,
+        proof: null,
+        outcome: "preempted",
+        gate: null,
+        review: null,
+        headSha: SHA,
+        supersededByHeadSha,
+      });
+      expect(decided).toEqual({ desired: "neutral", title: CHECK_NAME, summary: CHECK_SUMMARIES.preempted(sha7, null) });
+      expect(decided.summary).toContain("The latest commit is being reviewed");
+      expect(decided.summary).not.toContain("()");
+    }
+  });
+
+  test("progress names the head and the elapsed time", () => {
+    expect(CHECK_SUMMARIES.progress("abc1234", 78_000)).toBe(
+      "Review in progress for abc1234 — 1m 18s elapsed; this run reports the review of this commit.",
+    );
+  });
 });
 
 describe("empty increment inheritance (spec §7.9)", () => {
@@ -3823,6 +3868,45 @@ describe("markInProgress — the queued → in_progress promotion (spec §7.9)",
     expect(fake.updates).toHaveLength(1);
     expect(fake.updates[0]!.params.output).toEqual({ title: CHECK_NAME, summary });
     expect(warns).toHaveLength(0);
+  });
+});
+
+describe("markProgress — the periodic in-progress relabel", () => {
+  const summary = CHECK_SUMMARIES.progress(SHA.slice(0, 7), 45_000);
+
+  test("markProgress relabels the attached run of the delivery with the summary and returns true, false when no run is owned", async () => {
+    const db = await seededDb();
+    const { attempt, lease } = await claimedAttempt(db, { attachDeliveryId: "delivery-progress" });
+    await attachedRun(db, attempt, lease, 4242);
+    const fake = fakeChecks({ update: () => runPayload(attempt.identity) });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fake.octokit),
+      getCheckGate: async () => GATE,
+    });
+    const warns: string[] = [];
+    const progress = (attachDeliveryId: string | undefined) =>
+      lifecycle.markProgress!({
+        scope: SCOPE,
+        headSha: SHA,
+        attachDeliveryId,
+        summary,
+        updateBudgetMs: 1_000,
+        warn: (detail) => warns.push(detail),
+      });
+
+    expect(await progress("delivery-progress")).toBe(true);
+    expect(fake.updates).toHaveLength(1);
+    expect(fake.updates[0]!.params.check_run_id).toBe(4242);
+    expect(fake.updates[0]!.raw.status).toBe("in_progress");
+    expect(fake.updates[0]!.params.output).toEqual({ title: CHECK_NAME, summary });
+    expect(warns).toHaveLength(0);
+    expect((await rowOf(db, attempt)).desired).toBe("in_progress");
+
+    expect(await progress("no-such-delivery")).toBe(false);
+    expect(await progress(undefined)).toBe(false);
+    expect(fake.updates).toHaveLength(1);
   });
 });
 

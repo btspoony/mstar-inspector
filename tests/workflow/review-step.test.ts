@@ -3,7 +3,7 @@ import type { WorkflowStep } from "cloudflare:workers";
 
 import "../helpers/cloudflare-workers-mock";
 
-import { createConsumerHarness, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
+import { createConsumerHarness, failureRows, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
 import { deleteStoredInput } from "../helpers/review-input-bucket";
 import { readWorkflowInput } from "../../src/store/review-input-store";
 import {
@@ -25,6 +25,7 @@ import { makeAttemptRef, makeWorkflowDeps } from "../helpers/workflow-attempt";
 import { claimAttempt } from "../../src/store/review-checks";
 import { RUNNER_PATH } from "../../src/pipeline/gitops";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import { IDEM_SUPERSEDED } from "../../src/contracts/idem";
 import {
   readInputAdmission,
   readInputRefusal,
@@ -104,7 +105,13 @@ function rpcStepDouble(calls: StepCall[], platformFailure?: Error): WorkflowStep
       });
     },
   });
-  return { do: doProxy } as unknown as WorkflowStep;
+  return {
+    do: doProxy,
+    waitForEvent: async () => ({
+      type: "runner-settled",
+      payload: { outcome: "settled", source: "sandbox" },
+    }),
+  } as unknown as WorkflowStep;
 }
 
 /** The platform rejects the step AFTER its callback returned its result. */
@@ -150,25 +157,47 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     await Promise.allSettled(pending);
 
     const phases = calls.map((call) => call.name).filter((name) => name !== "attempt-log");
-    expect(phases).toEqual(["prepare", "review", "collect", "publish", "cleanup"]);
+    expect(phases).toEqual([
+      "prepare",
+      "launch-runner",
+      "settle-runner",
+      "generation-fence",
+      "collect",
+      "publish",
+      "cleanup",
+    ]);
     // The wrapper changes neither the config nor the call shape: two-argument
     // calls stay two-argument, and the retry/timeout object passes through.
     expect(calls.find((call) => call.name === "prepare")?.config).toBeUndefined();
     expect(calls.find((call) => call.name === "collect")?.config).toBeUndefined();
-    expect(calls.find((call) => call.name === "review")?.config).toEqual({
+    expect(calls.find((call) => call.name === "launch-runner")?.config).toEqual({
       retries: { limit: 0, delay: 0 },
       timeout: expect.any(Number),
+    });
+    expect(calls.find((call) => call.name === "settle-runner")?.config).toEqual({
+      retries: { limit: 0, delay: 0 },
+      timeout: expect.any(Number),
+    });
+    expect(calls.find((call) => call.name === "generation-fence")?.config).toEqual({
+      retries: { limit: 2, delay: 1 },
+      timeout: "1 minute",
     });
     expect(calls.find((call) => call.name === "cleanup")?.config).toEqual({
       retries: { limit: 0, delay: 0 },
       timeout: "5 minutes",
     });
-    // One started/completed pair per phase: the wrapper's own facts still land.
+    // One started/completed pair per phase, including the event wait.
     expect(stepTrace(db)).toEqual([
       { event: "workflow_step_started", step: "prepare" },
       { event: "workflow_step_completed", step: "prepare" },
-      { event: "workflow_step_started", step: "review" },
-      { event: "workflow_step_completed", step: "review" },
+      { event: "workflow_step_started", step: "launch-runner" },
+      { event: "workflow_step_completed", step: "launch-runner" },
+      { event: "workflow_step_started", step: "wait-runner" },
+      { event: "workflow_step_completed", step: "wait-runner" },
+      { event: "workflow_step_started", step: "settle-runner" },
+      { event: "workflow_step_completed", step: "settle-runner" },
+      { event: "workflow_step_started", step: "generation-fence" },
+      { event: "workflow_step_completed", step: "generation-fence" },
       { event: "workflow_step_started", step: "collect" },
       { event: "workflow_step_completed", step: "collect" },
       { event: "workflow_step_started", step: "publish" },
@@ -211,7 +240,7 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
 
     await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), rpcStepDouble(calls), async () => {});
 
-    const review = calls.find((call) => call.name === "review")?.config as { timeout: number };
+    const review = calls.find((call) => call.name === "settle-runner")?.config as { timeout: number };
     // The runner's own ceiling plus the COMPLETE post-runner reserve (reads,
     // inline resolution, Check hook, guard slack and Check terminalize) — the
     // 90 s read window alone is not the reserve.
@@ -238,7 +267,7 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     await runReviewAttemptWorkflow(
       deps,
       makeAttemptRef(payload, ATTEMPT_ID),
-      rejectAfterCallback(calls, platformError, "review"),
+      rejectAfterCallback(calls, platformError, "settle-runner"),
       async () => {},
     );
     await Promise.allSettled(pending);
@@ -246,10 +275,15 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     const rows = db.raw
       .prepare("SELECT event, data_json FROM review_attempt_events WHERE attempt_id = ? ORDER BY ts_ms, id")
       .all(ATTEMPT_ID) as Array<{ event: string; data_json: string }>;
-    const checkpoint = rows.find((row) => row.event === "workflow_pre_return_checkpoint");
+    const checkpoint = rows
+      .filter((row) => row.event === "workflow_pre_return_checkpoint")
+      .find((row) => {
+        const data: unknown = JSON.parse(row.data_json);
+        return typeof data === "object" && data !== null && "step" in data && data.step === "settle-runner";
+      });
     expect(checkpoint).toBeDefined();
     expect(JSON.parse(checkpoint!.data_json)).toMatchObject({
-      step: "review",
+      step: "settle-runner",
       step_attempt: 1,
       last_operation: "review.persisted",
       persisted: "persisted",
@@ -258,7 +292,7 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     const boundary = rows.find((row) => row.event === "workflow_platform_boundary_failed");
     expect(boundary).toBeDefined();
     expect(JSON.parse(boundary!.data_json)).toMatchObject({
-      step: "review",
+      step: "settle-runner",
       step_attempt: 1,
       last_operation: "review.persisted",
       persisted: "persisted",
@@ -283,7 +317,7 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     const platformError = Object.assign(new Error(`Attempt failed: ${opaque}`), {
       name: `WorkflowInternalError ${opaque}`,
     });
-    const inner = rejectAfterCallback(calls, platformError, "review");
+    const inner = rejectAfterCallback(calls, platformError, "settle-runner");
     const call = inner.do as unknown as (name: string, configOrCallback: unknown, maybeCallback?: unknown) => Promise<unknown>;
     // The paid session seals the set on its own launch row before the platform
     // rejects the completed step.
@@ -427,7 +461,7 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     await runReviewAttemptWorkflow(
       gapDeps,
       makeAttemptRef(payload, ATTEMPT_ID),
-      rejectAfterCallback([], platformError, "review"),
+      rejectAfterCallback([], platformError, "settle-runner"),
       async () => {},
     );
     await Promise.allSettled(pending);
@@ -468,7 +502,7 @@ describe("a platform step failure never reclassifies a persisted result (I-00082
     await runReviewAttemptWorkflow(
       deps,
       makeAttemptRef(payload, ATTEMPT_ID),
-      rejectAfterCallback([], platformError, "review"),
+      rejectAfterCallback([], platformError, "settle-runner"),
       async () => {},
     );
     await Promise.allSettled(pending);
@@ -515,7 +549,7 @@ describe("the adoption input is bounded by the platform ceiling", () => {
 
     const names = calls.map((call) => call.name).filter((name) => name !== "attempt-log");
     expect(names.filter((name) => name === "prepare")).toHaveLength(1);
-    expect(names).not.toContain("review");
+    expect(names).not.toContain("launch-runner");
     expect(names).not.toContain("collect");
     expect(names).not.toContain("publish");
     // No paid work: the runner's marked command was never issued.
@@ -1188,7 +1222,7 @@ function deathStep(
     // and its catch settles, so the death is modeled by losing the settlement
     // mark and the in-process failure record — the state a real restart leaves.
     const ref = makeAttemptRef(payload, ATTEMPT_ID);
-    const dying = deathStep(h, db, store, "review");
+    const dying = deathStep(h, db, store, "launch-runner");
     await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
     dying.restoreInput();
     db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = NULL WHERE attempt_id = ?").run(ATTEMPT_ID);
@@ -1262,7 +1296,7 @@ function deathStep(
         kind: "prepared",
         artifact: mismatch.artifact(cached.outcome.artifact as Artifact),
       });
-      expect(ran, mismatch.name).not.toContain("review");
+      expect(ran, mismatch.name).not.toContain("launch-runner");
       expect(h.sandbox.markedCalls.length, mismatch.name).toBe(markedBefore);
       // The refusal is a real, surfaced outcome — not a swallowed throw.
       expect(error, mismatch.name).not.toBeNull();
@@ -1277,7 +1311,7 @@ function deathStep(
     await deleteStoredInput(h.reviewInputBucket, db as never, ATTEMPT_ID);
     const markedBefore = h.sandbox.markedCalls.length;
     const { ran, error } = await replayWith(h, db, ref, cached);
-    expect(ran).not.toContain("review");
+    expect(ran).not.toContain("launch-runner");
     expect(h.sandbox.markedCalls.length).toBe(markedBefore);
     expect(error).not.toBeNull();
   });
@@ -1297,7 +1331,7 @@ function deathStep(
     // (the marked calls also carry the pre-paid input write, so the command
     // itself is what proves payment), and no failure settlement ran.
     expect(error).toBeNull();
-    expect(ran).toContain("review");
+    expect(ran).toContain("settle-runner");
     expect(ran).not.toContain("settle-failure");
     const paidCommands = h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH));
     expect(paidCommands.length).toBe(paidBefore + 1);
@@ -1353,7 +1387,7 @@ function deathStep(
     const { ran, error } = await replayWith(h, db, ref, cached);
 
     expect(error).toBeNull();
-    expect(ran).toContain("review");
+    expect(ran).toContain("settle-runner");
     const runner = h.sandbox.markedCalls.find((command) => command.includes(RUNNER_PATH)) ?? "";
     expect(runner).toContain("--recheck-out");
   });
@@ -1433,7 +1467,7 @@ function deathStep(
     // The same admitted bytes, re-read, buy the launch the charge already paid for.
     expect(failed).toBe(true);
     expect(error).toBeNull();
-    expect(ran).toContain("review");
+    expect(ran).toContain("settle-runner");
     expect(ran).not.toContain("settle-failure");
     expect(paidCommandCount(h)).toBe(paidBefore + 1);
     // No second charge: prepare replayed from its checkpoint.
@@ -1475,7 +1509,7 @@ function deathStep(
     // command and no NEW usage. The ORIGINAL charge stands, so the classification
     // and its public text say exactly that.
     expect(error).toBeNull();
-    expect(ran).toContain("review");
+    expect(ran).not.toContain("settle-runner");
     expect(ran).toContain("settle-failure");
     expect(paidCommandCount(h)).toBe(paidBefore);
     const usageAfter = usageCount(db);
@@ -1629,7 +1663,7 @@ function deathStep(
     deps.background = { waitUntil: () => {} };
     deps.env = { ...deps.env, DB: chargeFailingDb(db) };
     const store = new Map<string, unknown>();
-    const dying = deathStep(h, db, store, "review");
+    const dying = deathStep(h, db, store, "launch-runner");
     await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
     dying.restoreInput();
     // The window is real: the admission exists, no usage row does, and the paid
@@ -1658,7 +1692,7 @@ function deathStep(
     deps.background = { waitUntil: () => {} };
     deps.env = { ...deps.env, DB: chargeFailingDb(db) };
     const store = new Map<string, unknown>();
-    const dying = deathStep(h, db, store, "review");
+    const dying = deathStep(h, db, store, "launch-runner");
     await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
     dying.restoreInput();
     // The prepare result IS a durable checkpoint that a replay reuses.
@@ -1730,7 +1764,7 @@ function deathStep(
     deps.background = { waitUntil: () => {} };
     deps.env = { ...deps.env, DB: chargeFailingDb(db) };
     const store = new Map<string, unknown>();
-    const dying = deathStep(h, db, store, "review");
+    const dying = deathStep(h, db, store, "launch-runner");
     await runReviewAttemptWorkflow(deps, ref, dying.step, async () => {}).catch(() => undefined);
     dying.restoreInput();
     const cached = store.get("prepare") as { outcome: { kind: string; artifact?: unknown } };
@@ -2241,7 +2275,7 @@ function deathStep(
 
     // Binding `ok` is not proof of payment: the cached replay must still bill.
     expect(error).toBeNull();
-    expect(ran).toContain("review");
+    expect(ran).toContain("settle-runner");
     expect(usageCount(db)).toBe(1);
     expect(paidCommandCount(h)).toBe(1);
     const failure = db.raw
@@ -2292,7 +2326,7 @@ function deathStep(
     // The cached prepare never re-charged; the review resolves the uncharged
     // decision itself: rebind, bill once through the production path, then run.
     expect(error).toBeNull();
-    expect(ran).toContain("review");
+    expect(ran).toContain("settle-runner");
     expect(ran).not.toContain("settle-failure");
     expect(usageCount(db)).toBe(1);
     expect(paidCommandCount(h)).toBe(1);
@@ -2317,7 +2351,7 @@ function deathStep(
       deps.runnerConfigs.set(key, { ...config, modelOverrides: { primary: "p".repeat(RUNNER_DOCUMENT_MAX_BYTES) } });
     });
 
-    expect(ran).toContain("review");
+    expect(ran).not.toContain("settle-runner");
     // The existing atomic refusal (carrier + classified event) is written, and
     // nothing is charged or paid.
     const carrier = db.raw
@@ -2354,7 +2388,7 @@ function deathStep(
     // refuses without running, and the attempt's own (already durable)
     // settlement owns the public record — no "already charged" claim is made
     // for a decision that was never billed.
-    expect(ran).toContain("review");
+    expect(ran).not.toContain("settle-runner");
     expect(ran).toContain("settle-failure");
     const failures = db.raw
       .prepare("SELECT error_code FROM review_failures WHERE id = ?")
@@ -2940,4 +2974,451 @@ function deathStep(
     expect(runnerCommand).toContain("--recheck-out");
   });
 
+});
+
+describe("the detached paid step", () => {
+  test("a successful attempt runs prepare, launch-runner, wait-runner, settle-runner, generation-fence, collect, publish, cleanup", async () => {
+    const h = createConsumerHarness();
+    const { deps } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    deps.background = { waitUntil: () => {} };
+    const order: string[] = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        order.push(`step:${name}`);
+        return inner(name, configOrCallback, maybeCallback);
+      },
+      waitForEvent: async (name: string) => {
+        order.push(`wait:${name}`);
+        return { type: "runner-settled", payload: { outcome: "settled", source: "sandbox" } };
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+
+    expect(order.filter((entry) => entry !== "step:attempt-log")).toEqual([
+      "step:prepare",
+      "step:launch-runner",
+      "wait:wait-runner",
+      "step:settle-runner",
+      "step:generation-fence",
+      "step:collect",
+      "step:publish",
+      "step:cleanup",
+    ]);
+  });
+
+  test("a waitForEvent timeout still settles through the evidence lane", async () => {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const output = await inner(name, configOrCallback, maybeCallback);
+        if (name === "launch-runner") {
+          h.sandbox.detachedRuns.clear();
+          h.sandbox.observations = [
+            {
+              state: "exited",
+              pid: 4242,
+              bootId: "boot-0001",
+              startedAt: 1_767_000_000_000,
+              exitCode: 0,
+              stdoutTail: null,
+              stderrTail: null,
+              complete: true,
+            },
+          ];
+          h.sandbox.processResult = { content: JSON.stringify(VALID_OUTPUT), flag: "0", exitCode: 0 };
+        }
+        return output;
+      },
+      waitForEvent: async () => {
+        throw new Error("the runner-settled event timed out");
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+    await Promise.allSettled(pending);
+
+    expect(h.sandbox.observeCalls).toBeGreaterThan(0);
+    const launch = db.raw
+      .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
+    expect(launch).toEqual({ state: "persisted", result_outcome: "persisted" });
+    expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+  });
+
+  test("the Coordinator is told runnerLaunched after launch and attemptFinished in finally", async () => {
+    const h = createConsumerHarness();
+    const { deps } = await makeWorkflowDeps(h);
+    const payload = makePayload({ generation: 7 });
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    deps.background = { waitUntil: () => {} };
+    const order: string[] = [];
+    const launched: unknown[] = [];
+    const checked: unknown[] = [];
+    const finished: unknown[] = [];
+    const coordinator = {
+      runnerLaunched: async (args: unknown) => {
+        order.push("runnerLaunched");
+        launched.push(args);
+      },
+      isCurrent: async (args: unknown) => {
+        order.push("isCurrent");
+        checked.push(args);
+        return true;
+      },
+      attemptFinished: async (args: unknown) => {
+        order.push("attemptFinished");
+        finished.push(args);
+      },
+    };
+    deps.env = {
+      ...deps.env,
+      PR_COORDINATOR: { idFromName: () => "coordinator-id", get: () => coordinator } as never,
+    };
+    const ref = makeAttemptRef(payload, ATTEMPT_ID);
+
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+
+    expect(launched).toEqual([
+      {
+        attemptId: ATTEMPT_ID,
+        generation: 7,
+        headSha: SHA,
+        startedAtMs: expect.any(Number),
+        payload,
+        usageWorkspaceId: "default",
+      },
+    ]);
+    expect(checked).toEqual([
+      { attemptId: ATTEMPT_ID, generation: 7 },
+      { attemptId: ATTEMPT_ID, generation: 7 },
+    ]);
+    expect(finished).toEqual([{ attemptId: ATTEMPT_ID, generation: 7 }]);
+    expect(order).toEqual(["isCurrent", "runnerLaunched", "isCurrent", "attemptFinished"]);
+  });
+});
+
+describe("the preempted wake path", () => {
+  async function preemptFixture(payload = makePayload()) {
+    const h = createConsumerHarness();
+    const { deps, db } = await makeWorkflowDeps(h);
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    deps.background = { waitUntil: () => {} };
+    const claimed = await claimAttempt(db as never, {
+      scope: { appId: TEST_APP_ID, installationId: 123, owner: TEST_OWNER, repo: TEST_REPO, prNumber: TEST_PR_NUMBER },
+      githubAppId: 424242,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: "consumer:x",
+      nowMs: Date.now(),
+      executionDeadlineMs: Date.now() + 900_000,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`the test could not create a Check row: ${claimed.kind}`);
+    const handle = {
+      attemptId: claimed.attempt.identity.attemptId,
+      scope: claimed.attempt.identity.scope,
+      githubAppId: 424242,
+      headSha: SHA,
+      lease: claimed.lease,
+    };
+    const terminalized: Array<{
+      publicationId: string | null;
+      outcome: string;
+      failureDetail?: string;
+      supersededByHeadSha?: string | null;
+    }> = [];
+    deps.checks = {
+      begin: async () => handle,
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async (input: {
+        publicationId: string | null;
+        outcome: string;
+        failureDetail?: string;
+        supersededByHeadSha?: string | null;
+      }) => {
+        terminalized.push({
+          publicationId: input.publicationId,
+          outcome: input.outcome,
+          ...(input.failureDetail === undefined ? {} : { failureDetail: input.failureDetail }),
+          supersededByHeadSha: input.supersededByHeadSha,
+        });
+      },
+    } as never;
+    return { h, deps, db, payload, terminalized };
+  }
+
+  test("a preempted runner-settled wake settles as review.superseded.preempted and names the newer head", async () => {
+    const { h, deps, db, payload, terminalized } = await preemptFixture();
+    const newerSha = "fedcba9876543210fedcba9876543210fedcba98";
+    const steps: string[] = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        steps.push(name);
+        return inner(name, configOrCallback, maybeCallback);
+      },
+      waitForEvent: async () => ({
+        type: "runner-settled",
+        payload: {
+          outcome: "preempted",
+          reason: "generation",
+          supersededBy: { generation: 8, headSha: newerSha },
+        },
+      }),
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+
+    expect(steps.filter((name) => name !== "attempt-log")).toEqual([
+      "prepare",
+      "launch-runner",
+      "settle-failure",
+      "cleanup",
+    ]);
+    expect(steps).not.toContain("settle-runner");
+    expect(steps).not.toContain("collect");
+    expect(steps).not.toContain("publish");
+    expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+    expect(failureRows(db)).toMatchObject([
+      { id: ATTEMPT_ID, error_code: "review.superseded.preempted", head_sha: SHA },
+    ]);
+    expect(terminalized).toEqual([
+      { publicationId: null, outcome: "preempted", supersededByHeadSha: newerSha },
+    ]);
+    expect(h.kvPuts.some((put) => put.value === IDEM_SUPERSEDED)).toBe(true);
+  });
+
+  test("the generation-fence refuses a persisted result once isCurrent answers false", async () => {
+    const { h, deps, db, payload, terminalized } = await preemptFixture(makePayload({ generation: 7 }));
+    const steps: string[] = [];
+    const checked: unknown[] = [];
+    let finished = 0;
+    let currentCalls = 0;
+    const coordinator = {
+      runnerLaunched: async () => {},
+      isCurrent: async (args: unknown) => {
+        checked.push(args);
+        currentCalls += 1;
+        return currentCalls === 1;
+      },
+      attemptFinished: async () => {
+        finished += 1;
+      },
+    };
+    deps.env = {
+      ...deps.env,
+      PR_COORDINATOR: { idFromName: () => "coordinator-id", get: () => coordinator } as never,
+    };
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        steps.push(name);
+        return inner(name, configOrCallback, maybeCallback);
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+
+    expect(steps).toContain("settle-runner");
+    expect(steps).toContain("generation-fence");
+    expect(steps).not.toContain("collect");
+    expect(steps).not.toContain("publish");
+    expect(checked).toEqual([
+      { attemptId: ATTEMPT_ID, generation: 7 },
+      { attemptId: ATTEMPT_ID, generation: 7 },
+    ]);
+    expect(finished).toBe(1);
+    expect(failureRows(db)).toMatchObject([
+      { id: ATTEMPT_ID, error_code: "review.superseded.preempted", head_sha: SHA },
+    ]);
+    expect(terminalized).toEqual([
+      { publicationId: null, outcome: "preempted", supersededByHeadSha: null },
+    ]);
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string };
+    expect(launch.state).toBe("persisted");
+  });
+
+  test("an old generation attempt is refused before the paid runner is launched", async () => {
+    const { h, deps, db, payload, terminalized } = await preemptFixture(makePayload({ generation: 7 }));
+    const steps: string[] = [];
+    const checked: unknown[] = [];
+    let launched = 0;
+    let finished = 0;
+    const coordinator = {
+      runnerLaunched: async () => {
+        launched += 1;
+      },
+      isCurrent: async (args: unknown) => {
+        checked.push(args);
+        return false;
+      },
+      attemptFinished: async () => {
+        finished += 1;
+      },
+    };
+    deps.env = {
+      ...deps.env,
+      PR_COORDINATOR: { idFromName: () => "coordinator-id", get: () => coordinator } as never,
+    };
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        steps.push(name);
+        return inner(name, configOrCallback, maybeCallback);
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+
+    expect(steps.filter((name) => name !== "attempt-log")).toEqual([
+      "prepare",
+      "launch-runner",
+      "settle-failure",
+      "cleanup",
+    ]);
+    expect(checked).toEqual([{ attemptId: ATTEMPT_ID, generation: 7 }]);
+    expect(launched).toBe(0);
+    expect(finished).toBe(1);
+    expect(h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH))).toHaveLength(0);
+    expect(h.sandbox.detachedRuns.size).toBe(0);
+    expect(failureRows(db)).toMatchObject([
+      { id: ATTEMPT_ID, error_code: "review.superseded.preempted", head_sha: SHA },
+    ]);
+    expect(terminalized).toEqual([
+      { publicationId: null, outcome: "preempted", supersededByHeadSha: null },
+    ]);
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string } | undefined;
+    expect(launch?.state ?? "none").not.toBe("launched");
+    expect(launch?.state ?? "none").not.toBe("persisted");
+  });
+
+  test("a current generation passes the pre-launch fence and launches the runner", async () => {
+    const { h, deps, payload } = await preemptFixture(makePayload({ generation: 8 }));
+    const checked: unknown[] = [];
+    const launched: unknown[] = [];
+    let finished = 0;
+    const coordinator = {
+      runnerLaunched: async (args: unknown) => {
+        launched.push(args);
+      },
+      isCurrent: async (args: unknown) => {
+        checked.push(args);
+        return true;
+      },
+      attemptFinished: async () => {
+        finished += 1;
+      },
+    };
+    deps.env = {
+      ...deps.env,
+      PR_COORDINATOR: { idFromName: () => "coordinator-id", get: () => coordinator } as never,
+    };
+
+    await runReviewAttemptWorkflow(
+      deps,
+      makeAttemptRef(payload, ATTEMPT_ID),
+      inlineWorkflowStep(),
+      async () => {},
+    );
+
+    expect(checked).toEqual([
+      { attemptId: ATTEMPT_ID, generation: 8 },
+      { attemptId: ATTEMPT_ID, generation: 8 },
+    ]);
+    expect(launched).toHaveLength(1);
+    expect(launched[0]).toMatchObject({ attemptId: ATTEMPT_ID, generation: 8 });
+    expect(finished).toBe(1);
+    expect(h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH))).toHaveLength(1);
+  });
+
+  test("a watchdog-stopped attempt re-adopts its Check and terminalizes it as unresponsive", async () => {
+    const { deps, db, payload, terminalized } = await preemptFixture();
+    const steps: string[] = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        steps.push(name);
+        if (name === "settle-failure") deps.checkSettlements.clear();
+        return inner(name, configOrCallback, maybeCallback);
+      },
+      waitForEvent: async () => ({
+        type: "runner-settled",
+        payload: { outcome: "preempted", reason: "watchdog", supersededBy: null },
+      }),
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+
+    expect(steps).not.toContain("collect");
+    expect(steps).not.toContain("publish");
+    expect(failureRows(db)).toMatchObject([
+      { id: ATTEMPT_ID, error_code: "review.runner.unresponsive", head_sha: SHA },
+    ]);
+    expect(terminalized).toEqual([
+      {
+        publicationId: null,
+        outcome: "pre-publication-failure",
+        failureDetail: FAILURE_SUMMARIES["review.runner.unresponsive"],
+        supersededByHeadSha: undefined,
+      },
+    ]);
+  });
 });

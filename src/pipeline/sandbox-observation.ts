@@ -33,6 +33,8 @@ export type SandboxObservation = {
   /** Epoch milliseconds, recorded by the launcher inside the container. */
   startedAt: number | null;
   exitCode: number | null;
+  /** Epoch ms of the evidence stderr log's last write (the runner heartbeats on stderr); null when the probe could not read it. */
+  lastOutputAtMs: number | null;
   /**
    * The per-launch nonce this evidence carries, or `null` when no launcher
    * recorded one. It is minted by the caller BEFORE the paid exec and written

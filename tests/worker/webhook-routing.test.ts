@@ -1,5 +1,6 @@
 
 import { describe, expect, mock, test } from "bun:test";
+import "../helpers/cloudflare-workers-mock";
 import { Webhooks } from "@octokit/webhooks";
 import worker, { refusalSkipSettlement, settleRefusedAfterAttach } from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
@@ -175,6 +176,23 @@ function makeQueue() {
   return { queue, sent };
 }
 
+type CoordinatorIntent = { payload: ReviewJobPayload; kind: "push" | "explicit"; receivedAtMs: number };
+
+function makeCoordinator(generation = 7) {
+  const pushes: CoordinatorIntent[] = [];
+  const ingestPush = mock(async (intent: CoordinatorIntent) => {
+    pushes.push(intent);
+    return { generation, preempting: false };
+  });
+  const prClosed = mock(async () => {});
+  const stub = { ingestPush, prClosed };
+  const namespace = {
+    idFromName: (name: string) => name,
+    get: () => stub,
+  } as never;
+  return { namespace, pushes, ingestPush, prClosed };
+}
+
 function makeKv() {
   const store = new Map<string, string>();
   return {
@@ -306,6 +324,112 @@ const PR_PAYLOAD = {
 };
 
 describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
+  test("a job is handed to the coordinator, never to the queue", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { queue, sent } = makeQueue();
+    const coordinator = makeCoordinator(7);
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, PR_COORDINATOR: coordinator.namespace });
+    const body = JSON.stringify(PR_PAYLOAD);
+    const waited: Promise<unknown>[] = [];
+
+    const res = await postWebhook("/webhook/default/app-x", body, await sigHeaders("secret-x", body), env, waited);
+    await Promise.all(waited);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("accepted");
+    expect(queue.send).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+    expect(coordinator.ingestPush).toHaveBeenCalledTimes(1);
+    const intent = coordinator.pushes[0]!;
+    expect(intent.kind).toBe("push");
+    expect(intent.receivedAtMs).toEqual(expect.any(Number));
+    expect(intent.payload).toMatchObject({
+      installation_id: 123,
+      owner: "test-owner",
+      repo: "test-repo",
+      pr_number: 42,
+      head_sha: "abc123",
+      triggered_by: "pull_request",
+      botRef: { appId: appRow.id, botId: appRow.id },
+      targetId: appRow.targetId,
+    });
+
+    const events = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'webhook_enqueued'")
+      .all() as Array<{ data_json: string }>;
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(events[0]!.data_json)).toMatchObject({ coordinator_generation: 7 });
+  });
+
+  test("without the binding the queue send is unchanged", async () => {
+    const db = createMigratedTestD1();
+    await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const body = JSON.stringify(PR_PAYLOAD);
+    const waited: Promise<unknown>[] = [];
+
+    const res = await postWebhook("/webhook/default/app-x", body, await sigHeaders("secret-x", body), env, waited);
+    await Promise.all(waited);
+
+    expect(res.status).toBe(200);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ pr_number: 42, head_sha: "abc123", triggered_by: "pull_request" });
+    const events = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'webhook_enqueued'")
+      .all() as Array<{ data_json: string }>;
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(events[0]!.data_json)).not.toHaveProperty("coordinator_generation");
+  });
+
+  test("pull_request closed calls prClosed and answers 200", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { queue, sent } = makeQueue();
+    const coordinator = makeCoordinator();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, PR_COORDINATOR: coordinator.namespace });
+    const body = JSON.stringify({
+      ...PR_PAYLOAD,
+      action: "closed",
+      pull_request: { ...PR_PAYLOAD.pull_request, state: "closed" },
+    });
+
+    const res = await postWebhook("/webhook/default/app-x", body, await sigHeaders("secret-x", body), env);
+
+    expect(res.status).toBe(200);
+    expect(coordinator.prClosed).toHaveBeenCalledTimes(1);
+    expect(coordinator.ingestPush).not.toHaveBeenCalled();
+    expect(queue.send).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+    const delivery = db.raw
+      .query("SELECT outcome FROM webhook_deliveries WHERE app_id = ? ORDER BY rowid DESC LIMIT 1")
+      .get(appRow.id) as { outcome: string };
+    expect(delivery.outcome).toBe("ignored");
+  });
+
+  test("a prClosed throw is a warn and the delivery still answers 200", async () => {
+    const db = createMigratedTestD1();
+    await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { queue } = makeQueue();
+    const coordinator = makeCoordinator();
+    coordinator.prClosed.mockRejectedValueOnce(new Error("coordinator down"));
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, PR_COORDINATOR: coordinator.namespace });
+    const body = JSON.stringify({ ...PR_PAYLOAD, action: "closed" });
+    const { warn, stop } = captureWarn();
+    let res: Response;
+    try {
+      res = await postWebhook("/webhook/default/app-x", body, await sigHeaders("secret-x", body), env);
+    } finally {
+      stop();
+    }
+
+    expect(res.status).toBe(200);
+    expect(
+      warn.mock.calls.some((call) => logFields(call[0]).event === "coordinator_pr_closed_failed"),
+    ).toBe(true);
+  });
+
   test("valid signature with the App's own secret → 200 accepted, enqueued with botRef + targetId", async () => {
     const db = createMigratedTestD1();
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
@@ -3390,6 +3514,46 @@ describe("POST /webhook/:workspaceId/:appId — check_run.rerequested", () => {
     );
     if (attached.kind !== "attached") throw new Error(`check seed failed: ${JSON.stringify(attached)}`);
   }
+
+  test("a mention and a rerequest are explicit intents", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const { queue, sent } = makeQueue();
+    const coordinator = makeCoordinator(3);
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, PR_COORDINATOR: coordinator.namespace });
+
+    const mentionBody = JSON.stringify({
+      action: "created",
+      installation: { id: 123 },
+      comment: { body: "@app-x please take another look", id: 900000001 },
+      issue: { number: 42, pull_request: {}, user: { login: "test-owner" } },
+      repository: { name: "test-repo", owner: { login: "test-owner" } },
+      sender: { type: "User", login: "test-owner" },
+    });
+    const mentionRes = await postWebhook(
+      "/webhook/default/app-x",
+      mentionBody,
+      { "x-hub-signature-256": await signatureFor("secret-x", mentionBody), "x-github-event": "issue_comment" },
+      env,
+    );
+    expect(mentionRes.status).toBe(200);
+
+    const rerunBody = checkRunPayload();
+    const rerunRes = await postWebhook(
+      "/webhook/default/app-x",
+      rerunBody,
+      { "x-hub-signature-256": await signatureFor("secret-x", rerunBody), "x-github-event": "check_run" },
+      env,
+    );
+    expect(rerunRes.status).toBe(200);
+
+    expect(coordinator.pushes.map((intent) => intent.kind)).toEqual(["explicit", "explicit"]);
+    expect(coordinator.pushes[0]!.payload.triggered_by).toBe("issue_comment");
+    expect(coordinator.pushes[1]!.payload.triggered_by).toBe("check_run");
+    expect(queue.send).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+  });
 
   test("a rerequested run backed by a review_checks row enqueues a check_run job and attaches a fresh attempt", async () => {
     const db = createMigratedTestD1();

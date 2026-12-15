@@ -2128,6 +2128,26 @@ describe("ompAgentRuntime.runReview — deep parent path", () => {
     expect(stop.seatsStopped).toBe(1);
   });
 
+  test("a resuming deep turn a caller aborts during its parked wait rejects with the abort, never the budget signal", async () => {
+    // A short outer budget makes the UNFIXED resuming tail misclassify the stop
+    // quickly (it would otherwise wait the whole budget before the deadline).
+    anchorRecheckDeadline(Date.now(), "deep", Date.now() + 200);
+    parentParkedEnd = [{ role: "user", content: [{ type: "text", text: "parked" }] }];
+    parentResumeEnd = null;
+    const controller = new AbortController();
+    // The abort lands while the parked turn is resuming and nothing was gathered.
+    parentParkedEndObserved = () => controller.abort();
+
+    const rejection = await ompAgentRuntime
+      .runReview({ ...DEEP_INPUT, signal: controller.signal })
+      .catch((error: unknown) => error);
+
+    expect(rejection).toBeInstanceOf(DOMException);
+    expect((rejection as DOMException).name).toBe("AbortError");
+    expect(rejection).not.toBeInstanceOf(RunnerBudgetExhausted);
+    expect(parentAbortReasons).toEqual([{ reason: "runner aborted" }]);
+  });
+
   test("installs the deep seat roles as OMP-native defs and removes them after", async () => {
     parentYields = [deepEnvelope()];
     await ompAgentRuntime.runReview(DEEP_INPUT);
@@ -2162,7 +2182,10 @@ describe("ompAgentRuntime.runReview — deep parent path", () => {
     const run = ompAgentRuntime.runReview({ ...DEEP_INPUT, signal: controller.signal });
     await started.promise;
     controller.abort();
-    await expect(run).rejects.toThrow(/no structured yield/);
+    // The caller's own abort is the rejection's cause, not a missing yield.
+    const rejection = await run.catch((error: unknown) => error);
+    expect(rejection).toBeInstanceOf(DOMException);
+    expect((rejection as DOMException).name).toBe("AbortError");
     expect(parentAbortReasons).toEqual([{ reason: "runner aborted" }]);
   });
 

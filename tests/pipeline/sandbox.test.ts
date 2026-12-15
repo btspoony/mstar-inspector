@@ -1,6 +1,15 @@
 
 import { describe, expect, jest, mock, spyOn, test, type Mock } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFrozenClock } from "../helpers/clock";
@@ -190,6 +199,7 @@ const {
   PROCESS_LOG_MAX_BYTES,
   PROCESS_PROBE_WRAPPER,
   PROCESS_TAIL_MAX_BYTES,
+  parseProbe,
   EXEC_DEADLINE_REFUSED_SENTINEL,
   DEFAULT_EXEC_TIMEOUT_MS,
   MAX_EXEC_COMMAND_BYTES,
@@ -229,6 +239,7 @@ const NO_OBSERVATION: ReviewSandbox["observeProcess"] = async () => ({
   startedAt: null,
   launchNonce: null,
   exitCode: null,
+  lastOutputAtMs: null,
   stdoutTail: null,
   stderrTail: null,
   complete: false,
@@ -3797,6 +3808,7 @@ describe("SandboxV1 process observation", () => {
       startedAt: 1_700_000_000_000,
       launchNonce: null,
       exitCode: null,
+      lastOutputAtMs: null,
       stdoutTail: "seat 1 done\n",
       stderrTail: "",
       complete: false,
@@ -3822,6 +3834,7 @@ describe("SandboxV1 process observation", () => {
       startedAt: 1_700_000_000_001,
       launchNonce: null,
       exitCode: 0,
+      lastOutputAtMs: null,
       stdoutTail: '{"schema":"mstar.review/v1"}',
       stderrTail: "warn\n",
       complete: true,
@@ -3845,6 +3858,7 @@ describe("SandboxV1 process observation", () => {
       startedAt: 1_700_000_000_002,
       launchNonce: null,
       exitCode: null,
+      lastOutputAtMs: null,
       stdoutTail: "half a line",
       stderrTail: null,
       complete: false,
@@ -3864,6 +3878,7 @@ describe("SandboxV1 process observation", () => {
       startedAt: null,
       launchNonce: null,
       exitCode: null,
+      lastOutputAtMs: null,
       stdoutTail: null,
       stderrTail: null,
       complete: false,
@@ -3962,6 +3977,398 @@ describe("SandboxV1 process observation", () => {
     expect(startCalls).toEqual([]);
     // The marker proof is the ONLY thing that ran.
     expect(execCalls).toHaveLength(1);
+  });
+});
+
+describe("SandboxV1 detached paid exec", () => {
+  type DetachedEvent = { type: string; payload: Record<string, unknown> };
+  type DetachedProcessDouble = {
+    stdin: null;
+    stdout: ReadableStream<Uint8Array>;
+    stderr: ReadableStream<Uint8Array>;
+    exitCode: Promise<number>;
+    pid: number;
+    kill: Mock<(signal?: number) => void>;
+    output: () => Promise<never>;
+  };
+
+  function bufferedAnswer(stdout: string, exitCode = 0) {
+    return {
+      stdin: null,
+      output: async () => ({ stdout: bytes(stdout), stderr: new ArrayBuffer(0), exitCode }),
+    };
+  }
+
+  let pending: Promise<unknown>[] = [];
+
+  function makeDetachedDo(
+    opts: { running?: boolean; sendEvent?: (event: DetachedEvent) => Promise<void> } = {},
+  ) {
+    reset();
+    pending = [];
+    containerRunning = opts.running ?? true;
+    const container = makeContainer();
+    const sendEvent = mock(async (event: DetachedEvent) => {
+      if (opts.sendEvent !== undefined) await opts.sendEvent(event);
+    });
+    const get = mock(async (_id: string) => ({ sendEvent }));
+    const ctx = {
+      container,
+      storage: { get: async () => undefined, put: async () => {} },
+      blockConcurrencyWhile: (fn: () => Promise<unknown>) => fn(),
+      waitUntil: (promise: Promise<unknown>) => {
+        pending.push(promise);
+      },
+    };
+    const sandbox = new SandboxV1(ctx as never, { REVIEW_WORKFLOW: { get } }) as unknown as ReviewSandbox;
+    return { sandbox, container, sendEvent, get };
+  }
+
+  function gatedProcess(
+    gate: Promise<void>,
+    exitCode: Promise<number>,
+    kill: Mock<(signal?: number) => void>,
+    chunks: { stdout?: Uint8Array[]; stderr?: Uint8Array[] } = {},
+  ): DetachedProcessDouble {
+    const stream = (sent: Uint8Array[] | undefined) =>
+      new ReadableStream<Uint8Array>({
+        async start(controller) {
+          await gate;
+          for (const chunk of sent ?? []) controller.enqueue(chunk);
+          controller.close();
+        },
+      });
+    return {
+      stdin: null,
+      stdout: stream(chunks.stdout),
+      stderr: stream(chunks.stderr),
+      exitCode,
+      pid: 4242,
+      kill,
+      output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+    };
+  }
+
+  test("runDetached returns started while the paid exec is still open, lets observeProcess answer, announces runner-settled on drain and hands the run to takeRun once", async () => {
+    const { sandbox, container, sendEvent, get } = makeDetachedDo();
+    markerBytes = MARKER;
+    const gate = Promise.withResolvers<void>();
+    const exitCode = Promise.withResolvers<number>();
+    const kill = mock((_signal?: number) => {});
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === "bun run runner.ts") {
+        return gatedProcess(gate.promise, exitCode.promise, kill, {
+          stdout: [encoder.encode('{"schema":"mstar.review/v1"}')],
+        });
+      }
+      return bufferedAnswer("boot=boot-a\npid=4242\nstarted=1700000000000\nstate=running\n");
+    });
+
+    const started = await sandbox.runDetached!(
+      MARKER,
+      shellCommand("bun run runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "attempt-1", redact: [], launchNonce: "nonce-detached-1" },
+    );
+    expect(started).toEqual({ kind: "started", pid: 4242 });
+
+    const observed = await sandbox.observeProcess(MARKER, "attempt-1", {
+      deadlineEpochMs: Date.now() + 5_000,
+    });
+    expect(observed.state).toBe("running");
+    expect(
+      execCalls.some((call) => (call.cmd.at(-1) ?? "").includes("dir=/tmp/mstar-process/attempt-1;")),
+    ).toBe(true);
+    expect(sendEvent).not.toHaveBeenCalled();
+
+    gate.resolve();
+    exitCode.resolve(0);
+    await Promise.all(pending);
+
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get.mock.calls[0]![0]).toBe("attempt-1");
+    expect(sendEvent).toHaveBeenCalledTimes(1);
+    expect(sendEvent.mock.calls[0]![0]).toEqual({
+      type: "runner-settled",
+      payload: { outcome: "settled", source: "sandbox", kind: "ran", exitCode: 0 },
+    });
+    expect(await sandbox.takeRun!(MARKER, "attempt-1")).toMatchObject({
+      kind: "ran",
+      stdout: '{"schema":"mstar.review/v1"}',
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(await sandbox.takeRun!(MARKER, "attempt-1")).toEqual({ kind: "absent" });
+    expect(container.signal.mock.calls.length).toBe(0);
+    expect(container.monitor.mock.calls.length).toBe(0);
+  });
+
+  test("runDetached answers the open-time refusals with runMarked's shapes and starts no drain", async () => {
+    const observe = { attemptId: "attempt-1", redact: [] };
+
+    {
+      const { sandbox } = makeDetachedDo();
+      markerBytes = MARKER;
+      const result = await sandbox.runDetached!(
+        MARKER,
+        shellCommand("bun run runner.ts"),
+        { deadlineEpochMs: Date.now() - 1 },
+        observe,
+      );
+      expect(result).toMatchObject({ kind: "deadline-spent" });
+      expect(pending).toEqual([]);
+    }
+    {
+      const { sandbox } = makeDetachedDo();
+      markerBytes = "mstar.review-attempt/v1:someone-else\n";
+      const result = await sandbox.runDetached!(
+        MARKER,
+        shellCommand("bun run runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        observe,
+      );
+      expect(result).toEqual({ kind: "marker-mismatch" });
+      expect(pending).toEqual([]);
+    }
+    {
+      const { sandbox } = makeDetachedDo();
+      markerBytes = MARKER;
+      expect(await sandbox.destroyMarked(MARKER, { kind: "retained" })).toBe("destroyed");
+      const result = await sandbox.runDetached!(
+        MARKER,
+        shellCommand("bun run runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        observe,
+      );
+      expect(result).toEqual({ kind: "retired" });
+      expect(pending).toEqual([]);
+    }
+    {
+      const { sandbox } = makeDetachedDo({ running: false });
+      const result = await sandbox.runDetached!(
+        MARKER,
+        shellCommand("bun run runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        observe,
+      );
+      expect(result).toEqual({ kind: "not-running" });
+      expect(pending).toEqual([]);
+      expect(startCalls).toEqual([]);
+    }
+    {
+      const { sandbox, container } = makeDetachedDo();
+      markerBytes = MARKER;
+      container.exec = mock(async (cmd: string[]) => {
+        execCalls.push({ cmd });
+        const line = cmd[cmd.length - 1] ?? "";
+        if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+        throw new Error("exec transport closed");
+      });
+      const result = await sandbox.runDetached!(
+        MARKER,
+        shellCommand("bun run runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        observe,
+      );
+      if (result.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${result.kind}`);
+      expect(result).toMatchObject({ kind: "reply-lost", evidence: null });
+      expect(String(result.cause)).toContain("exec transport closed");
+      expect(pending).toEqual([]);
+      expect(await sandbox.takeRun!(MARKER, "attempt-1")).toEqual({ kind: "absent" });
+    }
+  });
+
+  test("a preempted drain announces nothing and takeRun answers absent", async () => {
+    const { sandbox, container, sendEvent } = makeDetachedDo();
+    markerBytes = MARKER;
+    const USAGE = '{"total":1}';
+    const gate = Promise.withResolvers<void>();
+    const exitCode = Promise.withResolvers<number>();
+    const kill = mock((signal?: number) => {
+      if (signal === 15) exitCode.resolve(143);
+    });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === "bun run runner.ts") return gatedProcess(gate.promise, exitCode.promise, kill);
+      if (line.includes("review-token-usage.json")) return bufferedAnswer(`${USAGE}\n0\n`);
+      throw new Error(`unexpected command: ${line.slice(0, 60)}`);
+    });
+
+    await sandbox.runDetached!(
+      MARKER,
+      shellCommand("bun run runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "attempt-1", redact: [], launchNonce: "nonce-preempt-1" },
+    );
+    const outcome = await sandbox.preempt!(MARKER, "attempt-1", { graceMs: 1_000 });
+    expect(outcome).toMatchObject({ kind: "preempted", mode: "exec-kill", exitCode: 143 });
+
+    gate.resolve();
+    await Promise.all(pending);
+    expect(sendEvent).not.toHaveBeenCalled();
+    expect(await sandbox.takeRun!(MARKER, "attempt-1")).toEqual({ kind: "absent" });
+  });
+
+  test("a drain that throws announces lost with its cause", async () => {
+    const { sandbox, container, sendEvent } = makeDetachedDo();
+    markerBytes = MARKER;
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === "bun run runner.ts") {
+        return {
+          stdin: null,
+          stdout: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.error(new Error("the runner stream broke"));
+            },
+          }),
+          stderr: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.close();
+            },
+          }),
+          exitCode: Promise.withResolvers<number>().promise,
+          pid: 4242,
+          kill: mock(() => {}),
+          output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+        };
+      }
+      throw new Error(`unexpected command: ${line.slice(0, 60)}`);
+    });
+
+    await sandbox.runDetached!(
+      MARKER,
+      shellCommand("bun run runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "attempt-1", redact: [] },
+    );
+    await Promise.all(pending);
+
+    expect(sendEvent).toHaveBeenCalledTimes(1);
+    const event = sendEvent.mock.calls[0]![0];
+    expect(event.type).toBe("runner-settled");
+    expect(event.payload).toMatchObject({ outcome: "lost", source: "sandbox" });
+    expect(String(event.payload.cause)).toContain("the runner stream broke");
+    expect((await sandbox.takeRun!(MARKER, "attempt-1")).kind).toBe("reply-lost");
+  });
+
+  test("sendEvent failure never rejects the drain", async () => {
+    const { sandbox, container, sendEvent } = makeDetachedDo({
+      sendEvent: async () => {
+        throw new Error("workflow unavailable");
+      },
+    });
+    markerBytes = MARKER;
+    const kill = mock((_signal?: number) => {});
+    const gate = Promise.withResolvers<void>();
+    const exitCode = Promise.withResolvers<number>();
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === "bun run runner.ts") {
+        return gatedProcess(gate.promise, exitCode.promise, kill, { stdout: [encoder.encode("ok")] });
+      }
+      throw new Error(`unexpected command: ${line.slice(0, 60)}`);
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await sandbox.runDetached!(
+        MARKER,
+        shellCommand("bun run runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "attempt-1", redact: [] },
+      );
+      gate.resolve();
+      exitCode.resolve(0);
+      await Promise.all(pending);
+
+      expect(sendEvent).toHaveBeenCalledTimes(1);
+      const warnings = warn.mock.calls.map((call) => call[0] as Record<string, unknown>);
+      expect(
+        warnings.some(
+          (entry) =>
+            entry.event === "runner_settled_announce_failed" &&
+            entry.attempt_id === "attempt-1" &&
+            String(entry.cause).includes("workflow unavailable"),
+        ),
+      ).toBe(true);
+      expect(await sandbox.takeRun!(MARKER, "attempt-1")).toMatchObject({
+        kind: "ran",
+        stdout: "ok",
+        exitCode: 0,
+      });
+      // The drain cleared the active handle: a later preempt no longer kills it.
+      await sandbox.preempt!(MARKER, "attempt-1", { graceMs: 1 });
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("SandboxV1 process probe lastOutputAtMs", () => {
+  test("lastOutputAtMs: the probe emits out_mtime only when date -r answers, and parseProbe maps it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mstar-probe-"));
+    const shim = mkdtempSync(join(tmpdir(), "mstar-probe-bin-"));
+    const shimNoDate = mkdtempSync(join(tmpdir(), "mstar-probe-bin-nodate-"));
+    try {
+      writeFileSync(join(dir, "boot"), "boot-host");
+      writeFileSync(join(dir, "pid"), String(process.pid));
+      writeFileSync(join(dir, "started"), "1700000000000");
+      writeFileSync(join(dir, "stderr"), "heartbeat\n");
+      const catShim = join(shim, "cat");
+      writeFileSync(
+        catShim,
+        `#!/bin/sh\nif [ "$1" = "/proc/sys/kernel/random/boot_id" ]; then printf 'boot-host'; exit 0; fi\nexec /bin/cat "$@"\n`,
+        { mode: 0o755 },
+      );
+      symlinkSync(catShim, join(shimNoDate, "cat"));
+      for (const name of ["tail", "base64", "tr"]) {
+        const found = Bun.which(name);
+        if (found === null) throw new Error(`missing host command ${name}`);
+        symlinkSync(found, join(shim, name));
+        symlinkSync(found, join(shimNoDate, name));
+      }
+      const datePath = Bun.which("date");
+      if (datePath === null) throw new Error("missing host command date");
+      symlinkSync(datePath, join(shim, "date"));
+
+      const runProbe = (path: string) =>
+        Bun.spawnSync(["/bin/sh", "-c", `dir=${dir}; max=${PROCESS_TAIL_MAX_BYTES}\n${PROCESS_PROBE_WRAPPER}`], {
+          env: { PATH: path },
+        });
+      const withDate = runProbe(shim);
+      expect(withDate.exitCode).toBe(0);
+      const emitted = withDate.stdout.toString();
+      const match = /^out_mtime=(\d+)$/m.exec(emitted);
+      expect(match).not.toBeNull();
+      const seconds = Number(match![1]);
+      expect(seconds).toBeGreaterThan(0);
+      const parsed = parseProbe(emitted);
+      expect(parsed).not.toBeNull();
+      expect(parsed!.lastOutputAtMs).toBe(seconds * 1000);
+
+      const withoutDate = runProbe(shimNoDate);
+      expect(withoutDate.exitCode).toBe(0);
+      const noDateOut = withoutDate.stdout.toString();
+      expect(noDateOut).not.toContain("out_mtime=");
+      expect(parseProbe(noDateOut)!.lastOutputAtMs).toBeNull();
+
+      const nonNumeric = emitted.replace(/^out_mtime=.*$/m, "out_mtime=not-a-number");
+      expect(parseProbe(nonNumeric)!.lastOutputAtMs).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(shim, { recursive: true, force: true });
+      rmSync(shimNoDate, { recursive: true, force: true });
+    }
   });
 });
 

@@ -5,6 +5,7 @@ import type { ReviewJobPayload } from "../contracts/review-job";
 import type { ReviewTriggerMode } from "../dashboard/targets-store";
 import type { HandlerLog } from "./handlers";
 
+/** Review-triggering PR actions; `closed` classifies separately as `pr-closed`. */
 export const PULL_REQUEST_ACTIONS = ["opened", "synchronize", "reopened", "ready_for_review"] as const;
 
 /**
@@ -263,6 +264,7 @@ export type WebhookOutcome =
       accountAuthoritative: true;
     }
   | { kind: "installation_removed"; installationId: number }
+  | { kind: "pr-closed"; installationId: number; owner: string; repo: string; prNumber: number }
   | {
       kind: "check_rerun";
       checkRunId: number;
@@ -600,13 +602,19 @@ function classifyPullRequest(
     return { kind: "reject", status: 400, reason: "pull_request payload failed validation" };
   }
   const { action, installation, pull_request, repository } = result.data;
-  if (!(PULL_REQUEST_ACTIONS as readonly string[]).includes(action)) {
-    return { kind: "ignore", reason: `pull_request action ${action} is not whitelisted` };
-  }
   const installationId = installation?.id;
   const owner = repository?.owner.login;
   const repo = repository?.name;
   const prNumber = pull_request?.number ?? result.data.number;
+  if (action === "closed") {
+    if (installationId === undefined || owner === undefined || repo === undefined || prNumber === undefined) {
+      return { kind: "reject", status: 400, reason: "pull_request payload missing required fields" };
+    }
+    return { kind: "pr-closed", installationId, owner, repo, prNumber };
+  }
+  if (!(PULL_REQUEST_ACTIONS as readonly string[]).includes(action)) {
+    return { kind: "ignore", reason: `pull_request action ${action} is not whitelisted` };
+  }
   const headSha = pull_request?.head?.sha ?? null;
   const headAt = normalizeRfc3339(pull_request?.updated_at);
   if (installationId === undefined || owner === undefined || repo === undefined || prNumber === undefined) {

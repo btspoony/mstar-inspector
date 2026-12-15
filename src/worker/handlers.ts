@@ -12,6 +12,7 @@ import {
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { SharedBotRefusal } from "../dashboard/entitlement";
 import { CHECK_SUMMARIES } from "../pipeline/checks";
+import type { IngestReply, PushIntent } from "../pipeline/pr-coordinator";
 import { createDiagnosticQueue, enqueueDiagnostic, type DiagnosticQueue } from "../pipeline/review-attempt-execution";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import { createFailureStore, type FailureStage } from "../store/failure-store";
@@ -51,8 +52,12 @@ export type HandlerLog = {
   warn: (fields: WorkerEventLog | WebhookStageWarnLog, msg?: string) => void;
 };
 
+type CoordinatorIngestRpc = {
+  ingestPush(intent: PushIntent): Promise<IngestReply>;
+};
+
 export type HandlerDeps = {
-  env: Pick<Env, "IDEMPOTENCY_KV" | "REVIEW_QUEUE"> & { DB: D1Database };
+  env: Pick<Env, "IDEMPOTENCY_KV" | "REVIEW_QUEUE" | "PR_COORDINATOR"> & { DB: D1Database };
   log: HandlerLog;
   beforeEnqueue?: (payload: ReviewJobPayload) => Promise<ReviewJobPayload | void>;
   /** The invocation's lifetime: queued diagnostic writes must outlive the answer. */
@@ -614,8 +619,24 @@ export async function handleReviewJob(
   // The enqueue fact is timestamped when the send is submitted, so a consumer
   // fact produced by this message can never sort before it.
   const sentAtMs = Date.now();
+  // The coordinator module links cloudflare:workers at module-link time; the
+  // fetch-path tests run without the workerd builtin, so load it only when bound.
+  const coordinator =
+    deps.env.PR_COORDINATOR === undefined
+      ? null
+      : ((await import("../pipeline/pr-coordinator")).coordinatorOf(deps.env, outgoing) as CoordinatorIngestRpc | null);
+  let coordinatorGeneration: number | null = null;
   try {
-    await deps.env.REVIEW_QUEUE.send(outgoing);
+    if (coordinator !== null) {
+      const reply = await coordinator.ingestPush({
+        payload: outgoing,
+        kind: outgoing.triggered_by === "pull_request" ? "push" : "explicit",
+        receivedAtMs: sentAtMs,
+      });
+      coordinatorGeneration = reply.generation;
+    } else {
+      await deps.env.REVIEW_QUEUE.send(outgoing);
+    }
   } catch (err) {
     // A HEALTHY delivery's failed send deletes the claim so GitHub's retry can
     // insert it again. The abandoned delivery's replacement is different: its
@@ -667,6 +688,7 @@ export async function handleReviewJob(
           event: outgoing.triggered_by,
           action: outgoing.action,
           attach_delivery_id: outgoing.attachDeliveryId ?? null,
+          ...(coordinatorGeneration === null ? {} : { coordinator_generation: coordinatorGeneration }),
         },
         ts_ms: sentAtMs,
       },

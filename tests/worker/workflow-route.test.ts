@@ -174,13 +174,15 @@ describe("review route — the workflow is the only paid route", () => {
     expect(started).toHaveLength(1);
     expect(steps.map((step) => step.name)).toEqual([
       "prepare",
-      "review",
+      "launch-runner",
+      "settle-runner",
+      "generation-fence",
       "collect",
       "publish",
       "cleanup",
       "attempt-log",
     ]);
-    expect(steps.find((step) => step.name === "review")!.config?.retries?.limit).toBe(0);
+    expect(steps.find((step) => step.name === "launch-runner")!.config?.retries?.limit).toBe(0);
     expect(steps.find((step) => step.name === "attempt-log")!.config?.retries?.limit).toBe(0);
     const logStep = steps.find((step) => step.name === "attempt-log")!.result as { persisted: number };
     expect(logStep.persisted).toBeGreaterThan(0);
@@ -865,7 +867,7 @@ describe("review route — workflow step results stay bound and survive throws",
 
     await consumer(h.makeBatch(makePayload()));
 
-    const review = steps.find((step) => step.name === "review")!.result as {
+    const review = steps.find((step) => step.name === "launch-runner")!.result as {
       status: string;
       recorded: {
         error: { name: string; message: string };
@@ -1028,7 +1030,7 @@ describe("review route — workflow step results stay bound and survive throws",
     const rejectedReview = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
-        if (name === "review") {
+        if (name === "launch-runner") {
           const stored = await readWorkflowInput(h.reviewInputBucket.bucket, db as never, attemptId);
           storedAtRejection = stored.kind === "ok" ? stored.json : null;
           throw new Error("review platform rejected");
@@ -1110,7 +1112,7 @@ describe("review route — workflow step results stay bound and survive throws",
           return result;
         }
         // The platform terminates the step while the paid exec is in flight.
-        if (name === "review") throw platformError;
+        if (name === "launch-runner") throw platformError;
         const result = await doStep(name, configOrCallback, maybeCallback);
         steps.push({ name, result });
         return result;
