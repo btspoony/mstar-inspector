@@ -1087,10 +1087,9 @@ export function servedModel(
   return model === undefined ? undefined : `${model.provider}/${model.id}`;
 }
 
-function sessionEntries(
-  session: { sessionManager?: { getEntries?: () => SessionEntry[] } } | undefined,
-): SessionEntry[] {
-  const manager = session?.sessionManager;
+function sessionEntries(session: unknown): SessionEntry[] {
+  const manager = (session as { sessionManager?: { getEntries?: () => SessionEntry[] } } | null | undefined)
+    ?.sessionManager;
   if (typeof manager?.getEntries !== "function") return [];
   try {
     return manager.getEntries();
@@ -1130,6 +1129,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
   let session: AgentSession | undefined;
   let recheckSession: AgentSession | undefined;
   let reportSession: AgentSession | undefined;
+  let abortFlush: (() => void) | undefined;
   const teardown = new AbortController();
   try {
     await installDeepSeatAgents(cwd, pluginRoot);
@@ -1167,6 +1167,26 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
       const recheckController = new AbortController();
       let recheckWork: Promise<RecheckSeatResult> | null = null;
       let settledRecheckUsage: SubagentUsageSource[] = [];
+      const reportSingles: SubagentUsageSource[] = [];
+      let usageFrozen = false;
+      const publishUsage = (buckets: TokenUsageBucket[]): void => {
+        if (usageFrozen) return;
+        input.onTokenUsage?.(buckets);
+      };
+      abortFlush = (): void => {
+        if (usageFrozen) return;
+        usageFrozen = true;
+        input.onTokenUsage?.(
+          deepTokenUsage(sessionUsageStats(parentSession), sessionEntries(parentSession), [
+            ...settledRecheckUsage,
+            ...reportSingles,
+          ]),
+        );
+      };
+      if (input.signal !== undefined) {
+        if (input.signal.aborted) abortFlush();
+        else input.signal.addEventListener("abort", abortFlush, { once: true });
+      }
       if (input.recheck !== undefined) {
         const liveRecheckSession = await createSeatSession();
         recheckSession = liveRecheckSession;
@@ -1201,7 +1221,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
             return;
           }
           if (event.type === "agent_end") {
-            input.onTokenUsage?.(
+            publishUsage(
               deepTokenUsage(sessionUsageStats(parentSession), sessionEntries(parentSession), settledRecheckUsage),
             );
             const reversed = [...event.messages].reverse();
@@ -1389,7 +1409,6 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
       }
       if (remainingOuterMs(Date.now(), input.level) <= RECHECK_MIN_REMAINING_MS) recheckController.abort();
       const settled = recheckWork ? await recheckWork : null;
-      const reportSingles: SubagentUsageSource[] = [];
       const report = await tracedReportSeatFor(
         input,
         async () => {
@@ -1417,6 +1436,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
       };
     });
   } finally {
+    if (abortFlush !== undefined) input.signal?.removeEventListener("abort", abortFlush);
     teardown.abort();
     for (const live of [session, recheckSession, reportSession]) {
       if (live) {
@@ -1517,6 +1537,7 @@ export const ompAgentRuntime: AgentRuntime = {
     const skills = await loadHarnessSkills(pluginRoot);
     const cwd = input.worktreePath;
     let session: AgentSession | undefined;
+    let abortFlush: (() => void) | undefined;
     const teardown = new AbortController();
     try {
       traceStage("enter_run_review");
@@ -1570,6 +1591,42 @@ export const ompAgentRuntime: AgentRuntime = {
       const settledSeats = new Set<string>();
       const completedSeatIds = new Set<string>();
       const seatStops = new Map<string, { reason: "cap" | "failed"; detail?: string }>();
+      const seatIds = new Set(seats.map(({ id }) => id));
+      const reportSingles: SubagentUsageSource[] = [];
+      let usageFrozen = false;
+      // A SIGTERM preemption aborts mid-turn, so a flush that waited for seat
+      // settlement would lose every completed provider request. Fold the live
+      // child sessions' journaled turns (their in-flight request has no entry
+      // yet) plus the settled and parent totals synchronously on abort.
+      abortFlush = (): void => {
+        if (usageFrozen) return;
+        usageFrozen = true;
+        if (input.onTokenUsage === undefined) return;
+        const parentId = session?.getAgentId();
+        const liveEntries: SessionEntry[] = [];
+        const registry = AgentRegistry.global();
+        for (const { id } of seats) {
+          if (settledSeats.has(id)) continue;
+          liveEntries.push(...sessionEntries(registry.get(id)?.session));
+        }
+        if (typeof registry.list === "function") {
+          for (const ref of registry.list()) {
+            if (!ref.session || ref.id === parentId || seatIds.has(ref.id) || settledSeats.has(ref.id)) continue;
+            if (ref.status !== "running") continue;
+            liveEntries.push(...sessionEntries(ref.session));
+          }
+        }
+        input.onTokenUsage(
+          runTokenUsage(
+            [...sessionEntries(session), ...liveEntries],
+            [...settledRecheckUsage, ...seatSingles, ...reportSingles],
+          ),
+        );
+      };
+      if (input.signal !== undefined) {
+        if (input.signal.aborted) abortFlush();
+        else input.signal.addEventListener("abort", abortFlush, { once: true });
+      }
       const group = Promise.allSettled(
         seats.map(async ({ plan, index, id }) => {
           const watch = startSeatWatch(input.level);
@@ -1600,7 +1657,9 @@ export const ompAgentRuntime: AgentRuntime = {
               },
             });
             seatSingles.push(result.result);
-            input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [...settledRecheckUsage, ...seatSingles]));
+            if (!usageFrozen) {
+              input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [...settledRecheckUsage, ...seatSingles]));
+            }
             let outcome = seatOutput(result, index, plan);
             const capReason = outcome.output === null ? watchdogCapReason(watch) : undefined;
             if (capReason !== undefined && outcome.gap === null) {
@@ -1626,7 +1685,9 @@ export const ompAgentRuntime: AgentRuntime = {
             const settled = (error as { result?: unknown } | null | undefined)?.result;
             if (settled !== null && typeof settled === "object") {
               seatSingles.push(settled as SubagentUsageSource);
-              input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [...settledRecheckUsage, ...seatSingles]));
+              if (!usageFrozen) {
+                input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [...settledRecheckUsage, ...seatSingles]));
+              }
             }
             const capReason = watchdogCapReason(watch);
             if (capReason !== undefined) {
@@ -1753,7 +1814,6 @@ export const ompAgentRuntime: AgentRuntime = {
         const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
         throw new Error(`synthesized review failed mstar.review/v1 validation: ${detail}`);
       }
-      const reportSingles: SubagentUsageSource[] = [];
       const report = await tracedReportSeatFor(
         input,
         async () => toolSession,
@@ -1781,6 +1841,7 @@ export const ompAgentRuntime: AgentRuntime = {
         ),
       };
     } finally {
+      if (abortFlush !== undefined) input.signal?.removeEventListener("abort", abortFlush);
       teardown.abort();
       if (session) {
         try {

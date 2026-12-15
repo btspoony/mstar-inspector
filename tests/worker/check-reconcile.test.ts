@@ -4800,7 +4800,11 @@ describe("configured Check update budget (spec §7.10)", () => {
 
 const FUTURE_DEADLINE = T0 + 900_000;
 
-async function abandonedAttempt(db: TestD1, deadlineMs: number = FUTURE_DEADLINE): Promise<{ attempt: CheckAttempt; id: string }> {
+async function abandonedAttempt(
+  db: TestD1,
+  deadlineMs: number = FUTURE_DEADLINE,
+  action = "review",
+): Promise<{ attempt: CheckAttempt; id: string }> {
   const transport: CheckTransport = {
     boundMs: () => RECONCILE_DEFAULTS.checkPerRequestMs,
     fetchImpl: (input, init) => fetch(input, init),
@@ -4830,7 +4834,7 @@ async function abandonedAttempt(db: TestD1, deadlineMs: number = FUTURE_DEADLINE
     githubAppId: NUMERIC_APP,
     headSha: SHA,
     triggeredBy: "octocat",
-    action: "review",
+    action,
     executionDeadlineMs: deadlineMs,
     latch,
   });
@@ -4886,6 +4890,101 @@ function recordFailure(db: TestD1, stage: string, error: string, createdAtMs: nu
 }
 
 describe("the publication-proof wait decides when abandonment may conclude (spec §7.9)", () => {
+  test("an abandoned duplicate opened-key Check concludes neutral before the deadline", async () => {
+    const db = seededDb();
+    const { id } = await abandonedAttempt(db, FUTURE_DEADLINE, "opened");
+    const twin = await claim(db, {
+      headSha: SHA,
+      action: "synchronize",
+      nowMs: T0 + 1_000,
+      executionDeadlineMs: FUTURE_DEADLINE,
+    });
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, desired = 'neutral', observed = 'neutral' WHERE id = ?")
+      .run(T0 + 2_000, twin.attempt.identity.attemptId);
+
+    const stub = stubFetch();
+    const sent: { desired?: string; summary?: string } = {};
+    try {
+      const summary = await run(db, {
+        now: () => T0 + 120_000,
+        credentials: scriptedCredentials(db, publishingScript(sent)),
+      });
+      expect(summary.completed).toBe(1);
+      expect(summary.deferred).toBe(0);
+    } finally {
+      stub.restore();
+    }
+
+    expect(sent.desired).toBe("neutral");
+    expect(sent.summary).toBe(CHECK_SUMMARIES.superseded(SHA.slice(0, 7)));
+    const row = await rawRow(db, id);
+    expect(row.desired).toBe("neutral");
+    expect(row.observed).toBe("neutral");
+    expect(row.terminal_ms).not.toBeNull();
+  });
+
+  test("a checkout-superseded Check concludes neutral with its author-friendly summary before the deadline", async () => {
+    const db = seededDb();
+    const transport: CheckTransport = {
+      boundMs: () => RECONCILE_DEFAULTS.checkPerRequestMs,
+      fetchImpl: (input, init) => fetch(input, init),
+    };
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => T0,
+      getAdapter: () =>
+        scriptedAdapter(
+          db,
+          {
+            adopt: async () => ({ kind: "absent" }),
+            begin: async (identity) => ({
+              kind: "ready",
+              remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+            }),
+          },
+          transport,
+        ),
+      getCheckGate: async () => null,
+    });
+    const handle = await lifecycle.begin({
+      scope: SCOPE,
+      githubAppId: NUMERIC_APP,
+      headSha: SHA,
+      triggeredBy: "octocat",
+      action: "opened",
+      executionDeadlineMs: FUTURE_DEADLINE,
+    });
+    if (handle === null) throw new Error("fixture: the Check was not claimed");
+    await lifecycle.abandonTerminalize({
+      handle,
+      reason: "the checkout proved a newer commit than the claim",
+      outcome: "superseded",
+    });
+    const abandoned = await rawRow(db, handle.attemptId);
+    expect(abandoned.desired).toBe("neutral");
+    expect(abandoned.desired_summary).toBe(CHECK_SUMMARIES.superseded(SHA.slice(0, 7)));
+
+    const stub = stubFetch();
+    const sent: { desired?: string; summary?: string } = {};
+    try {
+      const summary = await run(db, {
+        now: () => T0 + 120_000,
+        credentials: scriptedCredentials(db, publishingScript(sent)),
+      });
+      expect(summary.completed).toBe(1);
+      expect(summary.deferred).toBe(0);
+    } finally {
+      stub.restore();
+    }
+
+    expect(sent.desired).toBe("neutral");
+    expect(sent.summary).toBe(CHECK_SUMMARIES.superseded(SHA.slice(0, 7)));
+    const row = await rawRow(db, handle.attemptId);
+    expect(row.observed).toBe("neutral");
+    expect(row.terminal_ms).not.toBeNull();
+  });
+
   test("no proof and a future deadline: the pass claims, gives the claim back and spends no attempt", async () => {
     const db = seededDb();
     const { id } = await abandonedAttempt(db);
