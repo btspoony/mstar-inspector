@@ -394,7 +394,7 @@ describe("claim 8 — the guard decisions are durable events", () => {
 
     await consumer(h.makeBatch(payload));
 
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     const [admission] = await attemptEventsOf(db, "consumer_admission_decided");
     expect(admission!.attempt_id).toBeNull();
     expect(admission!.delivery_key).toBe(deliveryKeyOf(payload));
@@ -409,7 +409,7 @@ describe("claim 8 — the guard decisions are durable events", () => {
     expect(retry!.attempt_id).toBeNull();
     expect(retry!.delivery_key).toBe(deliveryKeyOf(payload));
     expect(JSON.parse(retry!.data_json)).toEqual({
-      delay_s: 60,
+      delay_s: 15,
       delivery_attempt: 1,
       held_head_sha: HELD_SHA,
       claim_restored: null,
@@ -500,7 +500,7 @@ describe("claim 8 — the guard's fault paths are durable events", () => {
 
     await consumer(h.makeBatch(makePayload({ head_sha: DROP_SHA })));
 
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     const [relabel] = await attemptEventsOf(db, "check_update_finished");
     expect(relabel!.attempt_id).toBeNull();
     expect(relabel!.outcome).toBe("failed");
@@ -602,8 +602,9 @@ describe("claim 8 — a confirmed queued relabel is a durable success", () => {
 
     await consumer(h.makeBatch(makePayload({ head_sha: "1111111111111111111111111111111111111111" })));
 
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
     const relabels = await attemptEventsOf(db, "check_update_finished");
+
     expect(relabels).toHaveLength(1);
     expect(relabels[0]!.outcome).toBe("ok");
     expect(JSON.parse(relabels[0]!.data_json)).toEqual({ action: "queued_relabel", outcome: "ok" });

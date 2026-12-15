@@ -416,7 +416,8 @@ describe("§7.9 admission is the successor's one gate", () => {
     expect(rowsOf(db)).toEqual(["attempt-prior"]);
     expect(h.sandbox.calls).toHaveLength(0);
     expect(h.commenterCalls).toHaveLength(0);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
+
     const refusal = h.logLines.find((line) => line.fields.event === "review_succession_refused");
     expect(refusal?.fields.prior_attempt_id).toBe("attempt-prior");
     expect(refusal?.fields.succession).toBe("running");
@@ -646,7 +647,8 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
     expect(started).toHaveLength(0);
     expect(rowsOf(db)).toEqual([prior.attemptId]);
     expect(revokedAtOf(db, prior.attemptId)).toBeNull();
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
+
     const refusal = h.logLines.find((line) => line.fields.event === "review_succession_refused");
     expect(refusal?.fields.prior_attempt_id).toBe(prior.attemptId);
     expect(refusal?.fields.succession).toBe("running");
@@ -686,7 +688,8 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
     expect(started).toHaveLength(0);
     expect(rowsOf(db)).toEqual([prior.attemptId]);
     expect(revokedAtOf(db, prior.attemptId)).toBeNull();
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
+
     const refusal = h.logLines.find((line) => line.fields.event === "review_succession_refused");
     expect(refusal?.fields.succession).toBe("unavailable");
   });
@@ -716,7 +719,8 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
     expect(addressed).toEqual([]);
     expect(started).toHaveLength(0);
     expect(rowsOf(db)).toEqual([prior.attemptId]);
-    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
+
     expect(h.logLines.some((line) => line.fields.event === "review_succession_refused")).toBe(false);
   });
 

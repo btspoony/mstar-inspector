@@ -19,7 +19,7 @@ import type { D1Like, D1StatementLike } from "../../src/store/types";
 // import here would fail before `mock.module` could register the module.
 const { EXEC_DEADLINE_WRAPPER } = await import("../../src/pipeline/sandbox");
 const { boundedStepTimeout, readReviewLaunch, RoundBudgetSpent } = await import("../../src/pipeline/review-attempt");
-const { createReviewConsumer } = await import("../../src/pipeline/consumer");
+const { capRetryDelaysSeconds, createReviewConsumer } = await import("../../src/pipeline/consumer");
 
 let h = createConsumerHarness();
 beforeEach(() => {
@@ -205,10 +205,11 @@ function reviewCount(db: TestD1): number {
 
 /**
  * note: Claim 10 — the attempt's clock starts when the delivery CLAIMS the job.
- * A pr-held guard's cumulative backoff (2460s+) outruns the operator cap, so a
- * message can be delivered long after the enqueue stamp it was sent with. An
- * anchor on that stamp leaves every such delivery a spent deadline: prepare
- * refuses, nothing is reviewed, and the retry only burns the next attempt.
+ * A cap-backpressure delivery is retried after the cumulative ladder backoff
+ * (465s), while the platform keeps the ORIGINAL send stamp across retries, so
+ * the enqueue stamp no longer bounds the attempt's budget. An anchor on that
+ * stamp leaves a delayed delivery on the wrong clock: a spent deadline or a
+ * shrunken window.
  */
 describe("claim 10 — a delayed delivery is anchored on its claim, not its enqueue stamp", () => {
   test("a delivery past the guard backoff derives a positive budget and completes prepare", async () => {
@@ -218,10 +219,11 @@ describe("claim 10 — a delayed delivery is anchored on its claim, not its enqu
     await withFrozenClock(async (clock) => {
       const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
       const batch = h.makeBatch(payload);
-      // note: The guard's cumulative delayed retries, spent before admission —
+      // note: The cap ladder's cumulative delayed retries, spent before admission —
       // the platform keeps the ORIGINAL send stamp across them. Constructed, not
       // mutated: `Message.timestamp` is readonly.
-      const sentAt = new Date(clock.now - 2_460_000);
+      const backoffMs = capRetryDelaysSeconds().reduce((sum, delay) => sum + delay, 0) * 1000;
+      const sentAt = new Date(clock.now - backoffMs);
       const delivered = {
         ...batch,
         messages: batch.messages.map((message) => ({ ...message, timestamp: sentAt })),

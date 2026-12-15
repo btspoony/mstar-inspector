@@ -51,7 +51,7 @@
  * degraded publication is terminal and never blocks a legitimate re-run).
  * Three typed outcomes never throw: the in-flight
  * guard (bugbot BB-3) — guard-held schedules a per-message delayed retry
- * (`guardRetryDelaysSeconds`, five rungs; default [60, 300, 300, 900, 900])
+ * (`capRetryDelaysSeconds`, five cap-only rungs [15, 30, 60, 120, 240])
  * and finally acks with a warning instead of DLQing — a
  * PAUSED App's message (review_enabled=0), which acks
  * immediately with ZERO side effects (no guard, no sandbox, no token
@@ -156,6 +156,7 @@ import {
 import { createSecretbox } from "../dashboard/secretbox";
 import {
   getMaintenanceMode,
+  getPreemptionDrainCushion,
   maintenanceClosed,
   readDefaultReviewLevel,
 } from "../dashboard/runtime-config-store";
@@ -232,7 +233,7 @@ export type {
 /**
  * Total deliveries a message gets before the queue DLQs it: wrangler.jsonc's
  * `queues.consumers[].max_retries` is 5, so 1 initial delivery + 5 retries —
- * one per guard rung (`guardRetryDelaysSeconds`) plus the delivery that acks.
+ * one per cap rung (`capRetryDelaysSeconds`) plus the delivery that acks.
  * The FINAL delivery stamps its idempotency key `failed` (processMessage's
  * catch) because that commit was never reviewed.
  *
@@ -333,15 +334,11 @@ function emitSettingsDegraded(
 
 
 
-const GUARD_RETRY_DELAYS_SECONDS: Record<ReviewLevel, readonly number[]> = {
-  quick: [60, 300, 300, 900, 900],
-  default: [60, 300, 300, 900, 900],
-  deep: [90, 480, 300, 900, 900],
-};
+const CAP_RETRY_DELAYS_SECONDS: readonly number[] = [15, 30, 60, 120, 240];
 
-/** Guard-held backoff schedule for the job's review level (spec d5-budget L4). */
-export function guardRetryDelaysSeconds(level: ReviewLevel): readonly number[] {
-  return GUARD_RETRY_DELAYS_SECONDS[level];
+/** Cap-backpressure backoff schedule (five rungs, every level; cap refusals only). */
+export function capRetryDelaysSeconds(): readonly number[] {
+  return CAP_RETRY_DELAYS_SECONDS;
 }
 
 
@@ -429,12 +426,13 @@ async function markQueuedBehindInflightRow(
   }
 }
 
+type GuardHeldAdmission = AdmissionRefusalFields & { held_generation?: number | null };
+
 async function handleGuardHeld(
   message: Message<ReviewJobPayload>,
   deps: ProcessDeps,
-  admission: AdmissionRefusalFields,
+  admission: GuardHeldAdmission,
   heldHeadSha: string | null,
-  level: ReviewLevel,
   commentClaimConsumed: boolean,
 ): Promise<void> {
   const fields = { ...toBaseFields(message.body), ...admission };
@@ -442,7 +440,7 @@ async function handleGuardHeld(
   const cause = admission.error_cause === undefined ? "" : `; cause ${admission.error_cause}`;
   const heldBecause = `held by ${admission.reason} (system_cap ${admission.system_cap}, workspace_cap ${admission.workspace_cap}${cause})`;
   const what = admission.reason === "pr-held" ? "review already in flight" : "review not admitted";
-  const delays = guardRetryDelaysSeconds(level);
+  const delays = capRetryDelaysSeconds();
   const delaySeconds = delays[message.attempts - 1];
   let restoreFailure: string | null = null;
   const restoreClaimForRetry = async (queuedMs: number): Promise<"none" | "restored" | "failed"> => {
@@ -1623,9 +1621,8 @@ export function createReviewConsumer(
         await handleGuardHeld(
           message,
           deliveryDeps,
-          outcome.admission,
+          outcome.admission as GuardHeldAdmission,
           outcome.heldHeadSha,
-          outcome.level,
           outcome.commentClaimConsumed,
         );
       } else if (outcome.kind === "paused") {
@@ -1969,15 +1966,40 @@ async function processMessage(
       headSha: payload.head_sha ?? null,
       now: new Date(Date.now()).toISOString(),
     };
+    admissionOpts.generation = payload.generation;
+    if (payload.generation !== undefined) {
+      const cushion = await getPreemptionDrainCushion(deps.env.DB);
+      if (cushion.degraded) {
+        deps.log.warn(
+          {
+            ...baseFields,
+            ...payloadIdentityFields(payload),
+            degraded_reason: cushion.reason,
+          },
+          "preemption drain cushion read degraded — using the documented default",
+        );
+      }
+      admissionOpts.workspaceCushion = cushion.cushion;
+    }
     let admission = await acquireInflight(deps.env.DB, inflightKey, admissionOpts);
     // One clock sample decides the probe AND its re-acquire: a deadline that
     // passes while the initial admission is in flight must not authorize the
     // probe and then fail the same delivery's takeover against the earlier
     // instant.
     const probeNowMs = Date.now();
-    if (
+    const staleGenerationRefusal =
       !admission.ok &&
       admission.reason === "pr-held" &&
+      payload.generation !== undefined &&
+      admission.heldGeneration !== null &&
+      admission.heldGeneration > payload.generation
+        ? admission
+        : null;
+    if (
+      staleGenerationRefusal === null &&
+      !admission.ok &&
+      admission.reason === "pr-held" &&
+      (payload.generation === undefined || admission.heldGeneration === null) &&
       (await priorAttemptProbeDue(deps.env.DB, admission, probeNowMs))
     ) {
       const priorAttemptId = admission.heldAttemptId;
@@ -2021,18 +2043,56 @@ async function processMessage(
           reason: admission.ok ? "ok" : admission.reason,
           held_attempt_id: heldRefusal?.heldAttemptId ?? null,
           held_expired: heldRefusal?.heldExpired ?? null,
+          held_generation: heldRefusal?.heldGeneration ?? null,
           guard_ttl_s: ttlSeconds,
           deadline_ms: deadlineMs,
         },
       },
     ]);
+    if (staleGenerationRefusal !== null) {
+      const staleHeadSha = payload.head_sha;
+      const staleFields = {
+        ...baseFields,
+        held_attempt_id: staleGenerationRefusal.heldAttemptId,
+        held_generation: staleGenerationRefusal.heldGeneration,
+        generation: payload.generation,
+      };
+      deps.log.info(
+        staleFields,
+        `delivery superseded — the PR is held by generation ${staleGenerationRefusal.heldGeneration} newer than ${payload.generation}; acking with no review side effects`,
+      );
+      if (staleHeadSha) {
+        try {
+          await putAbandonClaim(
+            deps.env.IDEMPOTENCY_KV,
+            kvClaimKey(payload, staleHeadSha),
+            IDEM_SUPERSEDED,
+            IDEMPOTENCY_SECONDS,
+          );
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          deps.log.warn(
+            staleFields,
+            `superseded-claim KV write failed (a redelivery may review this obsolete commit): ${detail}`,
+          );
+          void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+            store: "idempotency_kv",
+            op: "write",
+            detail,
+          });
+        }
+      }
+      await settleSkippedRow(deps, payload, payload.head_sha, "superseded by a newer commit");
+      return finish({ kind: "superseded" }, "generation_superseded");
+    }
     if (!admission.ok) {
       const errorCause = admission.reason === "error" ? describeInflightError(admission.cause) : undefined;
-      const refusal: AdmissionRefusalFields = {
+      const refusal: GuardHeldAdmission = {
         reason: admission.reason,
         system_cap: concurrency.system,
         workspace_cap: concurrency.workspace,
         error_cause: errorCause,
+        held_generation: admission.reason === "pr-held" ? admission.heldGeneration : null,
       };
       if (errorCause !== undefined) {
         deps.log.warn(
