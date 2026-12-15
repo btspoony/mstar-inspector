@@ -23,6 +23,8 @@ import { anchorRecheckDeadline, RECHECK_OUTPUT_SCHEMA, resetRecheckAnchor } from
 import { REPORT_OUTPUT_SCHEMA } from "../../packages/runner/src/report";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import { RECHECK_STATUS_ERROR_MAX_CHARS, type RecheckDoc, type RecheckInput } from "../../packages/shared/src/recheck-wire";
+import type { TokenUsageBucket } from "../../packages/shared/src/token-usage-wire";
+import { bucketsFromSubagents, deepTokenUsage, mergeBuckets } from "../../packages/runner/src/token-usage";
 import { PLUGIN_ROOT_FIXTURE } from "./plugin-root-fixture";
 
 const TEST_WORKTREE = mkdtempSync(join(tmpdir(), "omp-review-worktree-"));
@@ -46,6 +48,8 @@ let seatResults: Array<{
   firstTurnAfterMs?: number;
   requests?: number;
   rejectOnAbort?: string;
+  usage?: Record<string, unknown>;
+  resolvedModel?: string;
 }> = [];
 let installedSeatAgent: string | null = null;
 let installedAgentFiles: string[] | null = null;
@@ -75,6 +79,8 @@ const nudgeCalls: Array<{ id: string; deliverAs: string; text: string }> = [];
 const registryRefs = new Map<string, { id: string; status: string; session: unknown }>();
 
 let parentStreaming = true;
+let parentEntries: Array<Record<string, unknown>> = [];
+let parentStats: Record<string, unknown> | undefined;
 let parentPromptStarted: (() => void) | null = null;
 let parentPromptRelease: Promise<void> | null = null;
 let holdSeats = false;
@@ -248,7 +254,12 @@ mock.module("@oh-my-pi/pi-coding-agent", () => ({
     };
   }),
   SessionManager: {
-    inMemory: mock((cwd?: string) => ({ kind: "in-memory", cwd })),
+    inMemory: mock((cwd?: string) => ({
+      kind: "in-memory",
+      cwd,
+      getEntries: () => parentEntries,
+      getUsageStatistics: () => parentStats,
+    })),
   },
   Settings: {
     isolated: mock((overrides?: Record<string, unknown>) => ({ kind: "isolated", overrides })),
@@ -333,6 +344,8 @@ mock.module("@oh-my-pi/pi-coding-agent/task/structured-subagent", () => ({
         aborted: plan.aborted,
         abortReason: plan.abortReason,
         requests: plan.requests ?? 0,
+        ...(plan.usage === undefined ? {} : { usage: plan.usage }),
+        ...(plan.resolvedModel === undefined ? {} : { resolvedModel: plan.resolvedModel }),
         structuredOutput:
           status === "absent"
             ? undefined
@@ -516,6 +529,8 @@ afterEach(() => {
   nudgeCalls.length = 0;
   registryRefs.clear();
   parentStreaming = true;
+  parentEntries = [];
+  parentStats = undefined;
   parentPromptStarted = null;
   parentPromptRelease = null;
   holdSeats = false;
@@ -3642,5 +3657,72 @@ describe("seat progress events", () => {
     const without: string[] = [];
     createSeatProgressReporter("code-seat-1", (line) => without.push(line))({ status: "running" });
     expect(JSON.parse(without[0]!)).not.toHaveProperty("model");
+  });
+});
+
+describe("ompAgentRuntime.runReview — per-turn onTokenUsage hook", () => {
+  const SEAT_USAGE = {
+    input: 10,
+    output: 2,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 12,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+  };
+
+  test("onTokenUsage is called once per settled seat with the running total and never after runReview settles", async () => {
+    const s1 = { usage: SEAT_USAGE, requests: 1, resolvedModel: "ark/deepseek-v4-flash" };
+    const s2 = { usage: SEAT_USAGE, requests: 1, resolvedModel: "ark/deepseek-v4-flash" };
+    seatResults = [
+      { data: seatPayload(), ...s1 },
+      { data: seatPayload({ findings: [] }), ...s2 },
+    ];
+    const calls: TokenUsageBucket[][] = [];
+
+    const result = await ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      onTokenUsage: (buckets) => calls.push(buckets),
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual(bucketsFromSubagents([s1 as never]));
+    expect(calls[1]).toEqual(mergeBuckets(bucketsFromSubagents([s1 as never, s2 as never])));
+    expect(result.tokenUsage).toEqual(calls[1]);
+    await flushMicrotasks(3);
+    expect(calls).toHaveLength(2);
+  });
+
+  test("deep: onTokenUsage fires once per agent_end with deepTokenUsage's total", async () => {
+    parentEntries = [
+      {
+        type: "message",
+        id: "e1",
+        parentId: null,
+        timestamp: "2026-12-15T00:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [],
+          api: "anthropic-messages",
+          provider: "ark",
+          model: "deepseek-v4",
+          stopReason: "stop",
+          usage: SEAT_USAGE,
+        },
+      },
+    ];
+    parentStats = { input: 15, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 18, cost: 0.03 };
+    parentYields = [deepEnvelope()];
+    parentAgentEnd = [{ role: "assistant", content: [] }];
+    const calls: TokenUsageBucket[][] = [];
+
+    const result = await ompAgentRuntime.runReview({
+      ...DEEP_INPUT,
+      onTokenUsage: (buckets) => calls.push(buckets),
+    });
+
+    const expected = deepTokenUsage(parentStats as never, parentEntries as never, []);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual(expected);
+    expect(result.tokenUsage).toEqual(expected);
   });
 });

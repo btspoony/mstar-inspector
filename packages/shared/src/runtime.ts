@@ -128,6 +128,8 @@ export type AgentRuntimeRunInput = {
   seats?: number;
   prContext?: PrContext;
   signal?: AbortSignal;
+  /** Called after every completed turn with the running per-(provider, model) total; the runner flushes it to TOKEN_USAGE_PATH. Never called after runReview settles. */
+  onTokenUsage?: (buckets: TokenUsageBucket[]) => void;
 };
 
 /** One completed review run: the validated envelope plus its optional side documents. */

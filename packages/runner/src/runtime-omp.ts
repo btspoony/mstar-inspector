@@ -1160,6 +1160,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         ).session;
       const recheckController = new AbortController();
       let recheckWork: Promise<RecheckSeatResult> | null = null;
+      let settledRecheckUsage: SubagentUsageSource | undefined;
       if (input.recheck !== undefined) {
         const liveRecheckSession = await createSeatSession();
         recheckSession = liveRecheckSession;
@@ -1173,6 +1174,12 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
               ? {}
               : { assignmentMaxBytes: input.recheckAssignmentMaxBytes }),
           }),
+        );
+        void recheckWork.then(
+          (settled) => {
+            settledRecheckUsage = settled.usage;
+          },
+          () => {},
         );
       }
 
@@ -1188,6 +1195,9 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
             return;
           }
           if (event.type === "agent_end") {
+            input.onTokenUsage?.(
+              deepTokenUsage(sessionUsageStats(parentSession), sessionEntries(parentSession), [settledRecheckUsage]),
+            );
             const reversed = [...event.messages].reverse();
             const terminal = reversed.find((entry) => entry.role === "assistant");
             let summary: string | undefined;
@@ -1510,6 +1520,7 @@ export const ompAgentRuntime: AgentRuntime = {
 
       const recheckController = new AbortController();
       const recheckDoc = input.recheck;
+      let settledRecheckUsage: SubagentUsageSource | undefined;
       const recheckWork =
         recheckDoc !== undefined
           ? tracedRecheck(
@@ -1524,6 +1535,12 @@ export const ompAgentRuntime: AgentRuntime = {
               }),
             )
           : null;
+      void recheckWork?.then(
+        (settled) => {
+          settledRecheckUsage = settled.usage;
+        },
+        () => {},
+      );
       const seats = plans.map((plan, index) => ({ plan, index, id: `${plan.domain}-${plan.seat}` }));
       const servedBySeat = new Map<string, string | undefined>();
       const seatSingles: SubagentUsageSource[] = [];
@@ -1550,13 +1567,17 @@ export const ompAgentRuntime: AgentRuntime = {
               enableLsp: false,
               enableIrc: false,
               maxRuntimeMs: 0,
-              signal: watch.controller.signal,
+              signal:
+                input.signal === undefined
+                  ? watch.controller.signal
+                  : AbortSignal.any([watch.controller.signal, input.signal]),
               onProgress: (progress) => {
                 if (startsFirstTurn(progress)) watch.markFirstTurn();
                 reportProgress(progress);
               },
             });
             seatSingles.push(result.result);
+            input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [settledRecheckUsage, ...seatSingles]));
             let outcome = seatOutput(result, index, plan);
             const capReason = outcome.output === null ? watchdogCapReason(watch) : undefined;
             if (capReason !== undefined && outcome.gap === null) {
@@ -1580,7 +1601,10 @@ export const ompAgentRuntime: AgentRuntime = {
             return outcome;
           } catch (error) {
             const settled = (error as { result?: unknown } | null | undefined)?.result;
-            if (settled !== null && typeof settled === "object") seatSingles.push(settled as SubagentUsageSource);
+            if (settled !== null && typeof settled === "object") {
+              seatSingles.push(settled as SubagentUsageSource);
+              input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [settledRecheckUsage, ...seatSingles]));
+            }
             const capReason = watchdogCapReason(watch);
             if (capReason !== undefined) {
               seatStops.set(id, { reason: "cap", detail: capReason });

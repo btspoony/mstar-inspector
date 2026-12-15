@@ -100,7 +100,7 @@
  * success and the failure path (best-effort; a removal failure never replaces
  * the run's own outcome).
  */
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AuthStorage, ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import {
@@ -133,7 +133,7 @@ import { APPLIED_MODEL_PATH, type AppliedModelDoc } from "../../shared/src/runti
 import { RECHECK_STATUS_PATH, type RecheckInput, type RecheckStatus } from "../../shared/src/recheck-wire";
 import { isReviewCoverage } from "../../shared/src/coverage-wire";
 import { type PrContext } from "../../shared/src/report-wire";
-import { TOKEN_USAGE_PATH, type TokenUsageDoc } from "../../shared/src/token-usage-wire";
+import { TOKEN_USAGE_PATH, type TokenUsageBucket, type TokenUsageDoc } from "../../shared/src/token-usage-wire";
 import { REDACTED, redactSecretShapes } from "../../shared/src/secret-shapes";
 
 const USAGE =
@@ -915,6 +915,20 @@ export function chainAttributionBlock(
     return formatFailureAttribution(cause, [`chain attribution unavailable: ${(error as Error).message}`]);
   }
 }
+export function writeTokenUsageDoc(path: string, doc: TokenUsageDoc): void {
+  const part = `${path}.part`;
+  try {
+    writeFileSync(part, JSON.stringify(doc));
+    renameSync(part, path);
+  } catch (error) {
+    logRunnerEvent({
+      event: "token_usage_write_failed",
+      path,
+      reason: (error as Error).message,
+    });
+  }
+}
+
 function clearTokenUsageDoc(path: string): boolean {
   try {
     rmSync(path, { force: true });
@@ -1063,6 +1077,16 @@ export function installFatalHandlers(
   target.on("unhandledRejection", handle("unhandled_rejection"));
 }
 
+type StopListenerTarget = {
+  on(signal: "SIGTERM" | "SIGINT", listener: () => void): unknown;
+};
+
+/** Graceful stop: the handler only requests abort; the entry decides the final exit code. */
+export function installStopHandlers(target: StopListenerTarget, onSignal: () => void): void {
+  target.on("SIGTERM", onSignal);
+  target.on("SIGINT", onSignal);
+}
+
 /**
  * Run the CLI. Returns the process exit code; prints the mstar.review/v1
  * envelope JSON to stdout and diagnostics to stderr. Exported for
@@ -1077,7 +1101,9 @@ export async function main(
   statusPath: string = process.env.MSTAR_RECHECK_STATUS_PATH?.trim() || RECHECK_STATUS_PATH,
   appliedModelPath: string = APPLIED_MODEL_PATH,
   tokenUsagePath: string = TOKEN_USAGE_PATH,
+  signal?: AbortSignal,
 ): Promise<number> {
+  const stoppedCode = (code: number): number => (signal?.aborted === true ? 143 : code);
   let level: string;
   let inputPath: string;
   let recheckOutPath: string | undefined;
@@ -1108,6 +1134,10 @@ export async function main(
   }
   const tokenUsageClearFailed = !clearTokenUsageDoc(tokenUsagePath);
   let tokenUsageNonce: string | undefined;
+  const flushTokenUsage = (buckets: TokenUsageBucket[]): void => {
+    if (tokenUsageNonce === undefined || tokenUsageClearFailed) return;
+    writeTokenUsageDoc(tokenUsagePath, { version: 1, nonce: tokenUsageNonce, buckets });
+  };
   let agentDir: string | undefined;
   const removeAgentDir = (): void => {
     if (agentDir === undefined) return;
@@ -1164,8 +1194,10 @@ export async function main(
           : {}),
         ...(json.prContext !== undefined ? { prContext: json.prContext } : {}),
         ...(json.seats !== undefined ? { seats: json.seats } : {}),
+        ...(signal === undefined ? {} : { signal }),
         agentDir: dir,
         authStorage,
+        onTokenUsage: flushTokenUsage,
       };
     } catch (error) {
       console.error(`review: cannot read runner input ${inputPath}: ${redactUrls((error as Error).message)}`);
@@ -1198,18 +1230,11 @@ export async function main(
       if (tokenUsageClearFailed || tokenUsageNonce === undefined || tokenUsage === undefined || tokenUsage.length === 0) {
         clearTokenUsageDoc(tokenUsagePath);
       } else {
-        try {
-          writeFileSync(
-            tokenUsagePath,
-            JSON.stringify({ version: 1, nonce: tokenUsageNonce, buckets: tokenUsage } satisfies TokenUsageDoc),
-          );
-        } catch (error) {
-          logRunnerEvent({
-            event: "token_usage_write_failed",
-            path: tokenUsagePath,
-            reason: (error as Error).message,
-          });
-        }
+        writeTokenUsageDoc(tokenUsagePath, {
+          version: 1,
+          nonce: tokenUsageNonce,
+          buckets: tokenUsage,
+        } satisfies TokenUsageDoc);
       }
       if (recheckOutPath !== undefined && recheck !== null) {
         try {
@@ -1240,7 +1265,7 @@ export async function main(
         return 1;
       }
       console.log(JSON.stringify(coverage === undefined ? envelope : { ...envelope, coverage }));
-      return 0;
+      return stoppedCode(0);
     } catch (error) {
       if (error instanceof RunnerBudgetExhausted) {
         const signal = error.signal();
@@ -1270,7 +1295,7 @@ export async function main(
           writeRecheckStatus(error.recheckStatus, statusPath);
         }
         console.log(JSON.stringify(signal));
-        return 0;
+        return stoppedCode(0);
       }
       if (error instanceof ReviewNoOutputFailure) {
         if (recheckOutPath !== undefined && error.recheck !== null) {
@@ -1290,7 +1315,7 @@ export async function main(
       } else {
         console.error(formatFailureAttribution(cause, []));
       }
-      return 1;
+      return stoppedCode(1);
     }
   } finally {
     authStorage?.close();
@@ -1302,8 +1327,16 @@ if (import.meta.main) {
   installFatalHandlers();
   const argv = Bun.argv.slice(2);
   const stopHeartbeat = startRunnerHeartbeat(argvLevel(argv));
+  const stop = new AbortController();
+  let abortRequested = false;
+  installStopHandlers(process, () => {
+    abortRequested = true;
+    stop.abort();
+    setTimeout(() => process.exit(143), 2_000).unref();
+  });
   try {
-    process.exitCode = await main(argv);
+    const code = await main(argv, undefined, undefined, undefined, undefined, undefined, stop.signal);
+    process.exitCode = abortRequested ? 143 : code;
   } finally {
     stopHeartbeat();
   }
