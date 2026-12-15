@@ -322,6 +322,28 @@ function makeRef(payload: ReviewJobPayload): AttemptRef {
   };
 }
 
+/** A DB face whose batch containing the review_failures insert rejects. */
+function failingFailureRowBatch(base: D1Like): D1Like {
+  const failureStatements = new WeakSet<object>();
+  const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => {
+    const wrapped: D1StatementLike = {
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: () => statement.first(),
+      all: () => statement.all(),
+      run: () => statement.run(),
+    };
+    if (sql.includes("INSERT INTO review_failures")) failureStatements.add(wrapped as object);
+    return wrapped;
+  };
+  return {
+    prepare: (sql: string) => wrap(sql, base.prepare(sql)),
+    batch: (statements: D1StatementLike[]) =>
+      statements.some((statement) => failureStatements.has(statement as object))
+        ? Promise.reject(new Error("injected: no durable failure row"))
+        : base.batch(statements),
+  };
+}
+
 const INSTANCE_DIED = "review workflow instance died mid-step";
 
 /**
@@ -3970,12 +3992,7 @@ describe("the SEC-01 publish gate", () => {
     await sealStoredGateSecrets(db, [KEY]);
     // A live launch row plus an unwritable failure row: the failure settlement
     // returns `unknown` instead of certifying an outcome it cannot prove.
-    deps.failureStore = {
-      ...deps.failureStore,
-      record: async () => {
-        throw new Error("injected: no durable failure row");
-      },
-    };
+    deps.env = { ...deps.env, DB: failingFailureRowBatch(deps.env.DB) as never };
 
     expect(await collectAttempt(deps, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "unknown" } });
     const handoff = db.raw
@@ -9830,11 +9847,7 @@ describe("the review-attempt execution log", () => {
 
   test("a failed settlement stores its path and the faulted failure row", async () => {
     const { deps, db, pending } = await loggedDeps();
-    deps.failureStore = {
-      record: async () => {
-        throw new Error("failure store down");
-      },
-    } as never;
+    deps.env = { ...deps.env, DB: failingFailureRowBatch(deps.env.DB) as never };
 
     const outcome = await settleAttemptFailure(
       deps,
@@ -12445,5 +12458,143 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(rows[0]).toMatchObject({ error_code: "review.input.oversized" });
     expect(String(rows[0]!.error)).toContain("2048 bytes");
     expect(terminalized).toEqual([{ publicationId: null, outcome: "input-refused" }]);
+  });
+});
+
+describe("settlement token usage", () => {
+  const EXECUTION_TOKEN = `usage-attempt:${ATTEMPT_ID}`;
+  const BUCKETS = [
+    { provider: "ark", model: "deepseek-v4-flash", input: 100, output: 40, cacheRead: 10, cacheWrite: 5, total: 155, requests: 3, costUsd: 0.0123 },
+    { provider: "openai", model: "gpt-5.2", input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, requests: 1, costUsd: 0.0004 },
+  ];
+
+  function observeSettlementBatches(base: D1Like): { db: D1Like; batches: string[][] } {
+    const tags = new WeakMap<object, string>();
+    const label = (sql: string): string => {
+      if (sql.includes("INSERT INTO review_failures")) return "failure";
+      if (sql.includes("UPDATE review_launches")) return "launch";
+      if (sql.includes("DELETE FROM review_token_usage")) return "usage-delete";
+      if (sql.includes("INSERT INTO review_token_usage")) return "usage-upsert";
+      return "other";
+    };
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => {
+      const wrapped: D1StatementLike = {
+        bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+        first: () => statement.first(),
+        all: () => statement.all(),
+        run: () => statement.run(),
+      };
+      tags.set(wrapped as object, label(sql));
+      return wrapped;
+    };
+    const batches: string[][] = [];
+    return {
+      batches,
+      db: {
+        prepare: (sql: string) => wrap(sql, base.prepare(sql)),
+        batch: (statements: D1StatementLike[]) => {
+          batches.push(statements.map((statement) => tags.get(statement as object) ?? "unknown"));
+          return base.batch(statements);
+        },
+      },
+    };
+  }
+
+  async function launchedAttemptDeps(): Promise<{
+    deps: ProcessDeps;
+    db: TestD1;
+    batches: string[][];
+  }> {
+    const { deps, db } = await makeDeps();
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
+    expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES ('review-settlement-usage', 1, ?, 'default', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(EXECUTION_TOKEN);
+    const observed = observeSettlementBatches(deps.env.DB);
+    deps.env = { ...deps.env, DB: observed.db as never };
+    return { deps, db, batches: observed.batches };
+  }
+
+  function usageEventCount(db: TestD1): number {
+    const row = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM usage_events WHERE execution_token = ?")
+      .get(EXECUTION_TOKEN) as { n: number } | null;
+    return row?.n ?? 0;
+  }
+
+  test("budget-exhausted settlement writes token usage rows in the same batch as the failure row", async () => {
+    const { deps, db, batches } = await launchedAttemptDeps();
+    const outcome = await settleAttemptFailure(
+      deps,
+      makeRef(makePayload()),
+      {
+        class: "budget",
+        phase: "review",
+        stage: "runner",
+        headSha: SHA,
+        runnerReturned: true,
+        message: "runner signalled budget exhaustion",
+        window: "runner",
+        outcome: {
+          kind: "budget-exhausted",
+          cause: "runner-deadline",
+          tier: "default",
+          budgetWindow: "runner",
+          limitedBy: "tier-ceiling",
+          budgetMs: 600_000,
+          seatsDispatched: 1,
+          seatsStopped: 1,
+          changedLines: null,
+        },
+        sendAttemptPublicationId: null,
+        tokenUsage: BUCKETS,
+      },
+      null,
+    );
+
+    expect(outcome).toMatchObject({ kind: "budget-exhausted" });
+    expect(batches).toContainEqual(["failure", "launch", "usage-delete", "usage-upsert", "usage-upsert"]);
+    const usage = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_token_usage WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { n: number } | null;
+    expect(usage?.n).toBe(BUCKETS.length);
+    expect(usageEventCount(db)).toBe(1);
+    expect(db.raw.prepare("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID)).toEqual({
+      state: "failed",
+    });
+  });
+
+  test("ordinary failure settlement writes token usage rows in the same batch as the failure row", async () => {
+    const { deps, db, batches } = await launchedAttemptDeps();
+    const outcome = await settleAttemptFailure(
+      deps,
+      makeRef(makePayload()),
+      {
+        class: "failure",
+        phase: "review",
+        stage: "runner",
+        headSha: SHA,
+        runnerReturned: true,
+        message: "runner failed: exit 1, stdout 0B, stderr tail: boom",
+        sendAttemptPublicationId: null,
+        tokenUsage: BUCKETS,
+      },
+      null,
+    );
+
+    expect(outcome).toEqual({ kind: "ok" });
+    expect(batches).toContainEqual(["failure", "launch", "usage-delete", "usage-upsert", "usage-upsert"]);
+    const usage = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_token_usage WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { n: number } | null;
+    expect(usage?.n).toBe(BUCKETS.length);
+    expect(usageEventCount(db)).toBe(1);
+    expect(db.raw.prepare("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID)).toEqual({
+      state: "failed",
+    });
   });
 });

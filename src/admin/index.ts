@@ -26,6 +26,8 @@ import {
   CONCURRENCY_MIN,
   LOST_REPLY_SETTLE_MAX_MS,
   LOST_REPLY_SETTLE_MIN_MS,
+  PREEMPTION_GRACE_MAX_MS,
+  PREEMPTION_GRACE_MIN_MS,
   PRO_APP_LIMIT_MAX,
   PRO_APP_LIMIT_MIN,
   RECHECK_ASSIGNMENT_MAX,
@@ -55,6 +57,7 @@ import {
   parseDefaultReviewLevel,
   parseLostReplySettle,
   parseMaintenanceSettings,
+  parsePreemptionGrace,
   parseProAppLimit,
   parseRecheckAssignmentMaxBytes,
   parseReconcileSettings,
@@ -74,6 +77,7 @@ import {
   setLostReplySettleMs,
   setMaintenanceMode,
   setOfficialWorkspace,
+  setPreemptionGraceMs,
   setProAppLimit,
   setRecheckAssignmentMaxBytes,
   setReconcileSettings,
@@ -358,6 +362,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const attemptCap = parseReviewAttemptCapSetting(settings);
   const seats = parseReviewSeatSettings(settings);
   const lostReplySettle = parseLostReplySettle(settings);
+  const preemptionGrace = parsePreemptionGrace(settings);
   const maintenance = parseMaintenanceSettings(settings);
   const reviews = resolveReviewRunState(
     parseReviewRouteWorkflowGate(settings),
@@ -453,6 +458,12 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       min: LOST_REPLY_SETTLE_MIN_MS,
       max: LOST_REPLY_SETTLE_MAX_MS,
       degraded: lostReplySettle.degraded,
+    },
+    preemptionGrace: {
+      graceMs: preemptionGrace.graceMs,
+      min: PREEMPTION_GRACE_MIN_MS,
+      max: PREEMPTION_GRACE_MAX_MS,
+      degraded: preemptionGrace.degraded,
     },
     admissionDrops24h: snapshot.admissionDrops,
     githubRateLimited24h: snapshot.githubRateLimited24h,
@@ -562,6 +573,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawRecheck: unknown;
   let rawAttemptCap: unknown;
   let rawLostReply: unknown;
+  let rawPreemptionGrace: unknown;
   let rawMaintenance: unknown;
   let rawRouteWorkflow: unknown;
   let rawSeatSettings: unknown;
@@ -579,6 +591,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       recheckAssignment?: unknown;
       attemptCap?: unknown;
       lostReplySettle?: unknown;
+      preemptionGrace?: unknown;
       maintenance?: unknown;
       routeWorkflow?: unknown;
       seatSettings?: unknown;
@@ -595,6 +608,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawRecheck = body.recheckAssignment;
     rawAttemptCap = body.attemptCap;
     rawLostReply = body.lostReplySettle;
+    rawPreemptionGrace = body.preemptionGrace;
     rawMaintenance = body.maintenance;
     rawRouteWorkflow = body.routeWorkflow;
     rawSeatSettings = body.seatSettings;
@@ -623,6 +637,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawRecheck,
       rawAttemptCap,
       rawLostReply,
+      rawPreemptionGrace,
       rawMaintenance,
       rawSeatSettings,
       rawProAppLimit,
@@ -632,7 +647,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
+          "body must carry exactly one of concurrency | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
       },
       400,
     );
@@ -739,6 +754,23 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     }
     try {
       return c.json({ lostReplySettle: { settleMs: await setLostReplySettleMs(db, settleMs, login) } });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawPreemptionGrace !== undefined) {
+    const graceMs =
+      typeof rawPreemptionGrace === "object" &&
+      rawPreemptionGrace !== null &&
+      "graceMs" in rawPreemptionGrace
+        ? rawPreemptionGrace.graceMs
+        : undefined;
+    if (typeof graceMs !== "number") {
+      return c.json({ error: "body must be { preemptionGrace: { graceMs } }" }, 400);
+    }
+    try {
+      return c.json({ preemptionGrace: { graceMs: await setPreemptionGraceMs(db, graceMs, login) } });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
       throw error;

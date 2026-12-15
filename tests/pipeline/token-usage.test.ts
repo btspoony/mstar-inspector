@@ -7,11 +7,13 @@ import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 // registers — the same loading-boundary idiom as paid-launch-fence.test.ts.
 const {
   AttemptUnknownError,
+  BudgetExhaustedError,
   claimReviewAttempt,
   readReviewLaunch,
   runReviewAttempt,
 } = await import("../../src/pipeline/review-attempt");
 const { TOKEN_USAGE_PATH } = await import("../../packages/shared/src/token-usage-wire");
+const { RUNNER_PATH, readTokenUsageCommand } = await import("../../src/pipeline/gitops");
 
 const ATTEMPT = "2b0c4f8e-7a11-4a4e-9b1f-2a5f4f2f1c01";
 const SHA = "a".repeat(40);
@@ -35,12 +37,26 @@ const STALE_DOC = VALID_DOC_TEMPLATE.replace("__NONCE__", "an-older-run");
 
 const INVALID_DOC = JSON.stringify({ version: 2, buckets: [] });
 
+function tokenUsageOf(err: unknown): unknown {
+  if (err === null || typeof err !== "object" || !("tokenUsage" in err)) return undefined;
+  return err.tokenUsage;
+}
+
 type Warn = { fields: Record<string, unknown>; msg?: string };
 
 type SandboxDouble = {
   events: string[];
+  /** The nonce the attempt minted into its runner input. */
+  tokenUsageNonce: string;
+  /** The nonce the paid exec carried into the process evidence, as the launcher records it. */
+  launchNonce: string | undefined;
   writeFile(marker: string, path: string, content: Uint8Array): Promise<{ kind: "written" }>;
-  runMarked(marker: string, command: string, opts?: { stdin?: string }): Promise<{ kind: "ran"; stdout: string; stderr: string; exitCode: number }>;
+  runMarked(
+    marker: string,
+    command: string,
+    opts?: { stdin?: string },
+    observe?: { launchNonce?: string },
+  ): Promise<{ kind: "ran"; stdout: string; stderr: string; exitCode: number }>;
   runCommand(command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
 };
 
@@ -53,21 +69,40 @@ type SandboxDouble = {
  * empty stdout, the applied-model path parses as unreadable (harmless: it
  * only warns), and `rev-parse` answers the fixture head.
  */
-function sandboxDouble(usageDoc: string | null): SandboxDouble {
+function sandboxDouble(
+  usageDoc: string | null,
+  runner?: { exitCode: number; stdout?: string; stderr?: string },
+): SandboxDouble {
   const events: string[] = [];
-  let nonce = "";
-  return {
+  const state = {
     events,
+    tokenUsageNonce: "",
+    launchNonce: undefined as string | undefined,
     async writeFile(_marker: string, path: string, content: Uint8Array) {
       events.push(`writeFile:${path}`);
       const input = JSON.parse(new TextDecoder().decode(content)) as { tokenUsageNonce?: string };
-      nonce = input.tokenUsageNonce ?? "";
+      state.tokenUsageNonce = input.tokenUsageNonce ?? "";
       return { kind: "written" as const };
     },
-    async runMarked(_marker: string, command: string, _opts?: { stdin?: string }) {
+    async runMarked(
+      _marker: string,
+      command: string,
+      _opts?: { stdin?: string },
+      observe?: { launchNonce?: string },
+    ) {
       events.push(`marked:${command}`);
+      // What the real launcher writes into the evidence: the paid call's nonce.
+      if (observe?.launchNonce !== undefined) state.launchNonce = observe.launchNonce;
+      if (runner !== undefined && command.includes(RUNNER_PATH)) {
+        return {
+          kind: "ran" as const,
+          stdout: runner.stdout ?? "",
+          stderr: runner.stderr ?? "",
+          exitCode: runner.exitCode,
+        };
+      }
       if (command.includes(TOKEN_USAGE_PATH)) {
-        const doc = usageDoc?.replace("__NONCE__", nonce) ?? null;
+        const doc = usageDoc?.replace("__NONCE__", state.tokenUsageNonce) ?? null;
         return {
           kind: "ran" as const,
           stdout: doc === null ? "\n2\n" : `${doc}\n0\n`,
@@ -89,6 +124,7 @@ function sandboxDouble(usageDoc: string | null): SandboxDouble {
         : { stdout: "", stderr: "", exitCode: 0 };
     },
   };
+  return state;
 }
 
 function logCapture() {
@@ -186,6 +222,20 @@ describe("the runner's token-usage side document", () => {
     expect(sandbox.events.filter((event) => event.includes(TOKEN_USAGE_PATH))).toHaveLength(1);
   });
 
+  test("the paid exec's evidence nonce IS the runner-input tokenUsageNonce, so a preemption can trust the document", async () => {
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    const sandbox = sandboxDouble(VALID_DOC_TEMPLATE);
+
+    await runReviewAttempt(executionInput(sandbox, db));
+
+    // The runner stamps the runner-input nonce into its document; the launcher
+    // hands the evidence nonce to `settlePreemptedAttempt`'s gate. Two values
+    // would refuse every preemption as `stopped-unusable` and drop its rows.
+    expect(sandbox.tokenUsageNonce).toMatch(/^[0-9a-f-]{36}$/);
+    expect(sandbox.launchNonce).toBe(sandbox.tokenUsageNonce);
+  });
+
   test("a reply-lost usage read alone cannot abort the review — the launch still persists", async () => {
     const db = createMigratedTestD1();
     await claimedAttempt(db);
@@ -260,6 +310,87 @@ describe("the runner's token-usage side document", () => {
     // semantics decide the attempt, unchanged) and no usage rows survive.
     expect((await readReviewLaunch(db, ATTEMPT))?.state).toBe("launched");
     expect(usageRows(db)).toEqual([]);
+  });
+
+  test("exit 124 reads the token document before throwing and the BudgetExhaustedError carries its buckets", async () => {
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    const sandbox = sandboxDouble(VALID_DOC_TEMPLATE, { exitCode: 124 });
+    let caught: unknown;
+    try {
+      await runReviewAttempt(executionInput(sandbox, db));
+    } catch (err) {
+      caught = err;
+    }
+    if (!(caught instanceof BudgetExhaustedError)) throw new Error("expected a BudgetExhaustedError");
+    expect(tokenUsageOf(caught)).toEqual([
+      { provider: "ark", model: "deepseek-v4-flash", input: 100, output: 40, cacheRead: 10, cacheWrite: 5, total: 155, requests: 3, costUsd: 0.0123 },
+      { provider: "openai", model: "gpt-5.2", input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, requests: 1, costUsd: 0.0004 },
+    ]);
+    expect(sandbox.events).toContain(`marked:${readTokenUsageCommand()}`);
+  });
+
+  test("a non-zero runner exit carries the token buckets on the thrown error", async () => {
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    const sandbox = sandboxDouble(VALID_DOC_TEMPLATE, { exitCode: 7, stderr: "runner failed\n" });
+    let caught: unknown;
+    try {
+      await runReviewAttempt(executionInput(sandbox, db));
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(BudgetExhaustedError);
+    expect(typeof caught === "object" && caught !== null && Object.hasOwn(caught, "tokenUsage")).toBe(true);
+    expect(tokenUsageOf(caught)).toEqual([
+      { provider: "ark", model: "deepseek-v4-flash", input: 100, output: 40, cacheRead: 10, cacheWrite: 5, total: 155, requests: 3, costUsd: 0.0123 },
+      { provider: "openai", model: "gpt-5.2", input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, requests: 1, costUsd: 0.0004 },
+    ]);
+    expect(sandbox.events).toContain(`marked:${readTokenUsageCommand()}`);
+  });
+
+  test("the budget signal carries the token buckets", async () => {
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    const signal = JSON.stringify({
+      schema: "mstar.review-budget-exhausted/v1",
+      seatsDispatched: 5,
+      seatsStopped: 2,
+    });
+    const sandbox = sandboxDouble(VALID_DOC_TEMPLATE, { exitCode: 0, stdout: signal });
+    let caught: unknown;
+    try {
+      await runReviewAttempt(executionInput(sandbox, db));
+    } catch (err) {
+      caught = err;
+    }
+    if (!(caught instanceof BudgetExhaustedError)) throw new Error("expected a BudgetExhaustedError");
+    expect(tokenUsageOf(caught)).toEqual([
+      { provider: "ark", model: "deepseek-v4-flash", input: 100, output: 40, cacheRead: 10, cacheWrite: 5, total: 155, requests: 3, costUsd: 0.0123 },
+      { provider: "openai", model: "gpt-5.2", input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, requests: 1, costUsd: 0.0004 },
+    ]);
+    expect(sandbox.events).toContain(`marked:${readTokenUsageCommand()}`);
+  });
+
+  test("an absent or invalid document throws with tokenUsage undefined and the classification unchanged", async () => {
+    for (const doc of [null, INVALID_DOC]) {
+      const db = createMigratedTestD1();
+      await claimedAttempt(db);
+      const sandbox = sandboxDouble(doc, { exitCode: 124 });
+      let caught: unknown;
+      try {
+        await runReviewAttempt(executionInput(sandbox, db));
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(BudgetExhaustedError);
+      expect(tokenUsageOf(caught)).toBeUndefined();
+      if (!(caught instanceof BudgetExhaustedError)) throw new Error("expected a BudgetExhaustedError");
+      expect(caught.outcome.cause).toBe("sandbox-kill");
+      expect(caught.outcome.budgetWindow).toBe("runner");
+      expect(sandbox.events).toContain(`marked:${readTokenUsageCommand()}`);
+    }
   });
 });
 

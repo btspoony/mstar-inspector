@@ -28,6 +28,9 @@ const historical = (row: Pick<PullRequestFailure, "stage" | "error" | "created_a
   message: null,
   error_code: null,
   track_id: null,
+  token_total: null,
+  cost_usd: null,
+  rp: null,
 });
 
 const failuresOnly = (failures: PullRequestFailure[] = FAILURES) =>
@@ -690,6 +693,9 @@ describe("pull request detail (mounted)", () => {
       error_code: "review.budget.runner_spent",
       track_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000001",
       created_at: "2026-11-02 00:00:00",
+      token_total: null,
+      cost_usd: null,
+      rp: null,
     };
     const { container, win, unmount } = await mountDetailView(failuresOnly([classified]));
     try {
@@ -709,6 +715,58 @@ describe("pull request detail (mounted)", () => {
       ]);
     } finally {
       await unmount();
+    }
+  });
+
+  test("a preempted failure shows the badge and figures only when token_total is present", async () => {
+    const preempted = {
+      stage: "runner",
+      error: "preempted mechanism",
+      message: FAILURE_SUMMARIES["review.superseded.preempted"],
+      error_code: "review.superseded.preempted",
+      track_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000042",
+      created_at: "2026-11-02 00:00:00",
+      token_total: 150,
+      cost_usd: 0.003,
+      rp: 1200,
+    };
+    const withFigures = await mountDetailView(failuresOnly([preempted]));
+    try {
+      expect(
+        withFigures.container.querySelector('[data-slot="failure-outcome"]')?.textContent,
+      ).toBe(t("en", "pullRequests.failurePreempted"));
+      expect(
+        withFigures.container.querySelector('[data-slot="failure-usage"]')?.textContent,
+      ).toBe(t("en", "pullRequests.failureUsage", {
+        tokens: 150,
+        cost: "0.0030",
+        credits: "1.20 Credits",
+      }));
+    } finally {
+      await withFigures.unmount();
+    }
+
+    const withoutFigures = await mountDetailView(
+      failuresOnly([{ ...preempted, token_total: null, cost_usd: 0.003, rp: 1200 }]),
+    );
+    try {
+      expect(
+        withoutFigures.container.querySelector('[data-slot="failure-outcome"]')?.textContent,
+      ).toBe(t("en", "pullRequests.failurePreempted"));
+      expect(withoutFigures.container.querySelector('[data-slot="failure-usage"]')).toBeNull();
+    } finally {
+      await withoutFigures.unmount();
+    }
+
+    const missingSubValues = await mountDetailView(
+      failuresOnly([{ ...preempted, token_total: 150, cost_usd: null, rp: null }]),
+    );
+    try {
+      expect(
+        missingSubValues.container.querySelector('[data-slot="failure-usage"]')?.textContent,
+      ).toBe(t("en", "pullRequests.failureUsage", { tokens: 150, cost: "—", credits: "—" }));
+    } finally {
+      await missingSubValues.unmount();
     }
   });
 

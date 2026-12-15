@@ -31,6 +31,7 @@ export const FAILURE_CODES = [
   "review.github.rate_limited",
   "review.github.cleanup_limited",
   "review.admission.refused",
+  "review.superseded.preempted",
   "review.paused.platform",
   "review.blocked.deployment_gate",
   "review.delivery.deferred",
@@ -45,16 +46,18 @@ export type FailureCode = (typeof FAILURE_CODES)[number];
 
 /**
  * The codes a DELIBERATE halt writes: the platform switch is off (operator
- * action) or the deployment's routing gate is not open (deployment action).
- * Both are recorded as ordinary `pipeline` rows, so the PR keeps its durable
- * trace and the dashboard keeps counting them — but neither is an incident, so
- * the sweep's infrastructure total excludes these CODES the same way it
- * excludes the `maintenance_deferred` STAGE. Keyed by code rather than stage
- * because both rows share `pipeline` with real infrastructure failures.
+ * action), the deployment's routing gate is not open (deployment action), or
+ * a newer commit deliberately preempted this attempt (supersession). All are
+ * recorded as ordinary `pipeline` rows, so the PR keeps its durable trace and
+ * the dashboard keeps counting them — but none is an incident, so the sweep's
+ * infrastructure total excludes these CODES the same way it excludes the
+ * `maintenance_deferred` STAGE. Keyed by code rather than stage because these
+ * rows share `pipeline` with real infrastructure failures.
  */
 export const REVIEW_HALT_CODES = Object.freeze([
   "review.paused.platform",
   "review.blocked.deployment_gate",
+  "review.superseded.preempted",
 ] as const);
 
 const CODE_SET: ReadonlySet<string> = new Set(FAILURE_CODES);
@@ -99,6 +102,8 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
     "GitHub rate-limited cleanup of an older review comment. The review itself was published; an older comment may remain.",
   "review.admission.refused":
     "This commit was not reviewed: another review holds a slot for this pull request, or a concurrent-review limit (workspace or platform) was reached. Nothing was charged.",
+  "review.superseded.preempted":
+    "This review was stopped because a newer commit replaced it. The work it had done is recorded and charged for; nothing was published.",
   "review.paused.platform":
     "This commit was not reviewed: the platform has paused code reviews. Nothing was charged; a new push or mention reviews it after the operator resumes the service.",
   "review.blocked.deployment_gate":

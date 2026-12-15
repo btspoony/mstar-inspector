@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { PR_REVIEW_TIER_BUDGETS } from "@mstar-harness/engine/review-qc";
+import type { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 
-import { anchorRecheckDeadline, currentRecheckBudget, OUTER_RUNNER_CAP_MS, PUBLICATION_TAIL_MS, RECHECK_OUTPUT_SCHEMA, recheckAssignment, recheckBudget, recheckRoundStatus, remainingOuterMs, remainingSoftMinutes, resetRecheckAnchor } from "../../packages/runner/src/recheck";
-import { MODEL_ITEM_MAX_CHARS, MODEL_MAX_ITEMS, MODEL_TOTAL_MAX_CHARS, RECHECK_MAX_RUNTIME_MS, RECHECK_MIN_REMAINING_MS, type Assessment, type RecheckGateResult, type RecheckInput, type RecheckRowRejection } from "../../packages/shared/src/recheck-wire";
+import { anchorRecheckDeadline, currentRecheckBudget, OUTER_RUNNER_CAP_MS, PUBLICATION_TAIL_MS, RECHECK_OUTPUT_SCHEMA, recheckAssignment, recheckBudget, recheckRoundStatus, remainingOuterMs, remainingSoftMinutes, resetRecheckAnchor, runRecheckSeat } from "../../packages/runner/src/recheck";
+import { MODEL_ITEM_MAX_CHARS, MODEL_MAX_ITEMS, MODEL_TOTAL_MAX_CHARS, RECHECK_MAX_RUNTIME_MS, RECHECK_MIN_REMAINING_MS, type Assessment, type RecheckDoc, type RecheckGateResult, type RecheckInput, type RecheckRowRejection } from "../../packages/shared/src/recheck-wire";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -401,6 +402,180 @@ describe("remainingOuterMs (the outer exec guard, as opposed to the soft clock)"
     expect(remainingOuterMs(start)).toBe(-5_000);
     expect(currentRecheckBudget(start)).toBe(0);
     expect(remainingSoftMinutes(start)).toBe(PR_REVIEW_TIER_BUDGETS.default.wallClockMinutes);
+  });
+});
+
+describe("runRecheckSeat — ONE retry on a failed first round", () => {
+  const VALID_DOC: RecheckDoc = {
+    schema: "mstar.recheck/v1",
+    headSha: SHA,
+    results: [
+      {
+        rowId: "row-1",
+        disposition: "unverifiable",
+        reason: "no-evidence",
+        evidence: null,
+        relatedCurrentFindingIndexes: [],
+      },
+    ],
+  };
+  const STALE_DOC = { ...VALID_DOC, headSha: "f".repeat(40) };
+
+  function seatReply(answer: {
+    structuredOutput?:
+      | { source: "caller"; mode: "strict"; status: "valid"; data: unknown }
+      | { source: "caller"; mode: "strict"; status: "invalid"; data: unknown; error: string }
+      | { source: "caller"; mode: "strict"; status: "unavailable"; error?: string };
+    error?: string;
+    exitCode?: number;
+    requests?: number;
+    resolvedModel?: string;
+    usage?: unknown;
+  }): unknown {
+    return {
+      result: {
+        index: 0,
+        id: "seat-1",
+        agent: "mstar-review-seat",
+        exitCode: answer.exitCode ?? (answer.error !== undefined ? 1 : undefined),
+        output: "",
+        stderr: "",
+        error: answer.error,
+        ...(answer.requests === undefined ? {} : { requests: answer.requests }),
+        ...(answer.resolvedModel === undefined ? {} : { resolvedModel: answer.resolvedModel }),
+        ...(answer.usage === undefined ? {} : { usage: answer.usage }),
+        structuredOutput: answer.structuredOutput,
+      },
+      policy: {},
+      mergeSummary: "",
+      changesApplied: null,
+      artifactsDir: "/tmp/fake-artifacts",
+      temporaryArtifacts: true,
+    };
+  }
+
+  function run(retrySeat: (call: number, maxRuntimeMs?: number) => unknown, signal = new AbortController().signal) {
+    let calls = 0;
+    const maxRuntimeMs: (number | undefined)[] = [];
+    const runSeat = (async (request: { maxRuntimeMs?: number }) => {
+      calls += 1;
+      maxRuntimeMs.push(request.maxRuntimeMs);
+      return retrySeat(calls, request.maxRuntimeMs);
+    }) as unknown as typeof runStructuredSubagent;
+    return runRecheckSeat({
+      session: {} as never,
+      input: recheckInput(),
+      model: ["test-model"],
+      signal,
+      runSeat,
+    }).then((result) => ({ ...result, calls, maxRuntimeMs }));
+  }
+
+  beforeEach(() => {
+    resetRecheckAnchor();
+  });
+
+  afterEach(() => {
+    resetRecheckAnchor();
+  });
+
+  test("retry: first round invalid-document, second valid → outcome ok and two seat calls", async () => {
+    const logged: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      const result = await run((call) =>
+        seatReply({
+          structuredOutput: {
+            source: "caller",
+            mode: "strict",
+            status: "valid",
+            data: call === 1 ? STALE_DOC : VALID_DOC,
+          },
+        }),
+      );
+      expect(result.doc).toEqual(VALID_DOC);
+      expect(result.status.outcome).toBe("ok");
+      expect(result.calls).toBe(2);
+      expect(result.maxRuntimeMs[0]).toBeGreaterThan(0);
+      expect(result.maxRuntimeMs[1]).toBeGreaterThan(0);
+    } finally {
+      console.error = original;
+    }
+    expect(logged.some((line) => line.includes('"event":"recheck_seat_retried"') && line.includes('"first_reason":"invalid-document"'))).toBe(true);
+  });
+
+  test("retry: an aborted signal skips the retry after a skipped/aborted round", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const result = await run(() => {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }, controller.signal);
+    expect(result.calls).toBe(1);
+    expect(result.doc).toBeNull();
+    expect(result.status).toMatchObject({ outcome: "skipped", reason: "aborted" });
+  });
+
+  test("retry: a spent budget after the first failed round skips the retry", async () => {
+    const result = await run(() => {
+      anchorRecheckDeadline(Date.now(), "default", Date.now() - 1_000);
+      return seatReply({
+        structuredOutput: { source: "caller", mode: "strict", status: "valid", data: STALE_DOC },
+      });
+    });
+    expect(result.calls).toBe(1);
+    expect(result.doc).toBeNull();
+    expect(result.status).toMatchObject({ outcome: "failed", reason: "invalid-document" });
+  });
+
+  test("retry: both rounds' usage is preserved per resolved identity", async () => {
+    const usage = (tokens: number) => ({
+      input: tokens,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: tokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
+    const result = await run((call) =>
+      seatReply({
+        ...(call === 1
+          ? { usage: usage(10), requests: 1, resolvedModel: "ark/model-a" }
+          : { usage: usage(20), requests: 2, resolvedModel: "openai/model-b" }),
+        structuredOutput: {
+          source: "caller",
+          mode: "strict",
+          status: "valid",
+          data: call === 1 ? STALE_DOC : VALID_DOC,
+        },
+      }),
+    );
+    expect(result.doc).toEqual(VALID_DOC);
+    expect(result.status.outcome).toBe("ok");
+    expect(result.calls).toBe(2);
+    expect(result.usages).toEqual([
+      expect.objectContaining({ requests: 1, resolvedModel: "ark/model-a" }),
+      expect.objectContaining({ requests: 2, resolvedModel: "openai/model-b" }),
+    ]);
+  });
+
+  test("retry: both rounds fail → the second round's status is returned", async () => {
+    const result = await run((call) => {
+      const message = call === 1 ? "first failure" : "second failure";
+      return seatReply({
+        error: message,
+        structuredOutput: { source: "caller", mode: "strict", status: "invalid", data: {}, error: message },
+      });
+    });
+    expect(result.calls).toBe(2);
+    expect(result.doc).toBeNull();
+    expect(result.status).toMatchObject({
+      outcome: "failed",
+      reason: "seat-failed",
+      error: "recheck seat failed: second failure",
+    });
   });
 });
 

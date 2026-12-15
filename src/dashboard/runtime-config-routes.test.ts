@@ -248,6 +248,13 @@ const DEFAULT_LOST_REPLY_SETTLE = {
   degraded: false,
 };
 
+const DEFAULT_PREEMPTION_GRACE = {
+  graceMs: 5_000,
+  min: 1_000,
+  max: 15_000,
+  degraded: false,
+};
+
 const DEFAULT_PRO_APP_LIMIT = { value: 5, min: 1, max: 100, degraded: false };
 const DEFAULT_BILLING_GRACE = { hours: 72, min: 1, max: 720, degraded: false };
 
@@ -496,6 +503,7 @@ describe("PUT /dashboard/<ref>/api/settings/concurrency", () => {
       routeWorkflow: DEFAULT_ROUTE_WORKFLOW,
       reviewsRunning: DEFAULT_REVIEWS_RUNNING,
       lostReplySettle: DEFAULT_LOST_REPLY_SETTLE,
+      preemptionGrace: DEFAULT_PREEMPTION_GRACE,
       admissionDrops24h: DEFAULT_ADMISSION_DROPS,
       githubRateLimited24h: 0,
       queue: DEFAULT_QUEUE,
@@ -601,6 +609,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       routeWorkflow: DEFAULT_ROUTE_WORKFLOW,
       reviewsRunning: DEFAULT_REVIEWS_RUNNING,
       lostReplySettle: DEFAULT_LOST_REPLY_SETTLE,
+      preemptionGrace: DEFAULT_PREEMPTION_GRACE,
       admissionDrops24h: DEFAULT_ADMISSION_DROPS,
       githubRateLimited24h: 0,
       queue: DEFAULT_QUEUE,
@@ -627,6 +636,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       routeWorkflow: DEFAULT_ROUTE_WORKFLOW,
       reviewsRunning: DEFAULT_REVIEWS_RUNNING,
       lostReplySettle: DEFAULT_LOST_REPLY_SETTLE,
+      preemptionGrace: DEFAULT_PREEMPTION_GRACE,
       admissionDrops24h: DEFAULT_ADMISSION_DROPS,
       githubRateLimited24h: 0,
       queue: DEFAULT_QUEUE,

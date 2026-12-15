@@ -12,12 +12,18 @@ import type { AgentRuntime, AgentRuntimeRunInput, CustomProviderDeclaration, Rev
 import type { CapabilityHost } from "../../packages/shared/src/runtime";
 import { encodeCredentialPayload } from "../../packages/shared/src/credential-payload";
 import type { RecheckStatus } from "../../packages/shared/src/recheck-wire";
-import { RunnerBudgetExhausted } from "../../packages/shared/src/budget-exhausted-wire";
+import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../packages/shared/src/budget-exhausted-wire";
+import {
+  TOKEN_USAGE_PATH,
+  validateTokenUsageDoc,
+  type TokenUsageBucket,
+} from "../../packages/shared/src/token-usage-wire";
 import { readRecheckStatusCommand } from "../../src/pipeline/gitops";
 import {
   chainAttributionBlock,
   createInMemoryAuthStorage,
   installFatalHandlers,
+  installStopHandlers,
   main,
   parseRunnerInput,
   readCredentialStdin,
@@ -33,6 +39,8 @@ let fakeRecheckStatus: RecheckStatus | undefined;
 let fakeReport: Record<string, unknown> | null = null;
 let runtimeError: Error | undefined;
 let fakeAppliedModel: string | undefined;
+let fakeTokenUsage: TokenUsageBucket[] | undefined;
+let fakeFlushedTokenUsage: TokenUsageBucket[] | undefined;
 const CHAIN = "commandcode/deepseek/deepseek-v4.1-flash, opencode-go/deepseek-v4.1-flash";
 const runInputs: AgentRuntimeRunInput[] = [];
 const runDirs: string[] = [];
@@ -60,6 +68,7 @@ const fakeRuntime: AgentRuntime = {
     runStores.push(input.authStorage);
     inFlight = { dir: input.agentDir, hadStore: existsSync(join(input.agentDir, "agent.db")) };
     preserveAgentDir(input.agentDir);
+    if (fakeFlushedTokenUsage !== undefined) input.onTokenUsage?.(fakeFlushedTokenUsage);
     if (runtimeError) throw runtimeError;
     return {
       envelope: fakeEnvelope as MstarReviewV1,
@@ -67,6 +76,7 @@ const fakeRuntime: AgentRuntime = {
       ...(fakeRecheckStatus !== undefined ? { recheckStatus: fakeRecheckStatus } : {}),
       report: fakeReport as ReviewRunResult["report"],
       ...(fakeAppliedModel !== undefined ? { appliedModel: fakeAppliedModel } : {}),
+      ...(fakeTokenUsage !== undefined ? { tokenUsage: fakeTokenUsage } : {}),
     };
   }),
 };
@@ -105,6 +115,8 @@ async function runCli(
   argv: string[],
   payload = encodeCredentialPayload({}),
   appliedModelPath = APPLIED_MODEL_PATH,
+  tokenUsagePath = TOKEN_USAGE_PATH,
+  signal?: AbortSignal,
 ): Promise<{ code: number; stdout: string; stderr: string; statusPath: string }> {
   const logs: string[] = [];
   const errors: string[] = [];
@@ -114,7 +126,7 @@ async function runCli(
   console.log = (...args: unknown[]) => logs.push(args.join(" "));
   console.error = (...args: unknown[]) => errors.push(args.join(" "));
   try {
-    const code = await main(argv, fakeRuntime, async () => payload, statusPath, appliedModelPath);
+    const code = await main(argv, fakeRuntime, async () => payload, statusPath, appliedModelPath, tokenUsagePath, signal);
     return { code, stdout: logs.join("\n"), stderr: errors.join("\n"), statusPath };
   } finally {
     console.log = originalLog;
@@ -233,6 +245,8 @@ afterEach(() => {
   fakeReport = null;
   runtimeError = undefined;
   fakeAppliedModel = undefined;
+  fakeTokenUsage = undefined;
+  fakeFlushedTokenUsage = undefined;
   cleanupAgentDirs();
   runInputs.length = 0;
   runStores.length = 0;
@@ -1690,6 +1704,189 @@ describe("runner entry — fatal evidence", () => {
       expect(event.message.length).toBeLessThanOrEqual(500);
     } finally {
       setFatalRedactValues([]);
+    }
+  });
+});
+
+describe("runner per-turn token flush and graceful stop", () => {
+  const NONCE = "run-token-nonce";
+  const BUCKET: TokenUsageBucket = {
+    provider: "ark",
+    model: "deepseek-v4",
+    input: 10,
+    output: 2,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 12,
+    requests: 1,
+    costUsd: 0.05,
+  };
+
+  function paths() {
+    const dir = mkdtempSync(join(tmpdir(), "runner-token-"));
+    statusDirs.push(dir);
+    return {
+      appliedModelPath: join(dir, "applied-model.json"),
+      tokenUsagePath: join(dir, "token-usage.json"),
+    };
+  }
+
+  function nonceInput(): string {
+    return writeInput({
+      capabilityHosts: OMP_HOSTS,
+      worktreePath: "/workspace/clone",
+      tokenUsageNonce: NONCE,
+    });
+  }
+
+  test("a budget stop leaves the flushed token document on disk", async () => {
+    fakeFlushedTokenUsage = [BUCKET];
+    runtimeError = new RunnerBudgetExhausted(2, 1);
+    const { appliedModelPath, tokenUsagePath } = paths();
+
+    const { code } = await runCli(
+      ["--level", "quick", "--input", nonceInput()],
+      encodeCredentialPayload({}),
+      appliedModelPath,
+      tokenUsagePath,
+    );
+
+    expect(code).toBe(0);
+    const gate = validateTokenUsageDoc(JSON.parse(readFileSync(tokenUsagePath, "utf8")));
+    expect(gate.ok).toBe(true);
+    if (gate.ok) {
+      expect(gate.doc.nonce).toBe(NONCE);
+      expect(gate.doc.buckets).toEqual([BUCKET]);
+    }
+  });
+
+  test("a no-output failure keeps the last flushed document", async () => {
+    fakeFlushedTokenUsage = [BUCKET];
+    runtimeError = new ReviewNoOutputFailure("seat: no output");
+    const { appliedModelPath, tokenUsagePath } = paths();
+
+    const { code } = await runCli(
+      ["--level", "quick", "--input", nonceInput()],
+      encodeCredentialPayload({}),
+      appliedModelPath,
+      tokenUsagePath,
+    );
+
+    expect(code).toBe(1);
+    const gate = validateTokenUsageDoc(JSON.parse(readFileSync(tokenUsagePath, "utf8")));
+    expect(gate.ok).toBe(true);
+    if (gate.ok) {
+      expect(gate.doc.nonce).toBe(NONCE);
+      expect(gate.doc.buckets).toEqual([BUCKET]);
+    }
+  });
+
+  test("a plain runtime failure keeps the last flushed document (it is not cleared)", async () => {
+    fakeFlushedTokenUsage = [BUCKET];
+    runtimeError = new Error("boom");
+    const { appliedModelPath, tokenUsagePath } = paths();
+
+    const { code } = await runCli(
+      ["--level", "quick", "--input", nonceInput()],
+      encodeCredentialPayload({}),
+      appliedModelPath,
+      tokenUsagePath,
+    );
+
+    expect(code).toBe(1);
+    const gate = validateTokenUsageDoc(JSON.parse(readFileSync(tokenUsagePath, "utf8")));
+    expect(gate.ok).toBe(true);
+    if (gate.ok) {
+      expect(gate.doc.nonce).toBe(NONCE);
+      expect(gate.doc.buckets).toEqual([BUCKET]);
+    }
+  });
+
+  test("valid invocation → the document is exactly the final tokenUsage", async () => {
+    const earlier: TokenUsageBucket = { ...BUCKET, provider: "openai", model: "gpt-5.2", total: 1 };
+    const final: TokenUsageBucket = { ...BUCKET, input: 50, output: 7, total: 57, requests: 4 };
+    fakeFlushedTokenUsage = [earlier];
+    fakeTokenUsage = [final];
+    const { appliedModelPath, tokenUsagePath } = paths();
+
+    const { code } = await runCli(
+      ["--level", "quick", "--input", nonceInput()],
+      encodeCredentialPayload({}),
+      appliedModelPath,
+      tokenUsagePath,
+    );
+
+    expect(code).toBe(0);
+    expect(JSON.parse(readFileSync(tokenUsagePath, "utf8"))).toEqual({
+      version: 1,
+      nonce: NONCE,
+      buckets: [final],
+    });
+  });
+
+  test("SIGTERM mid-run aborts the runtime signal, flushes and exits 143", async () => {
+    const controller = new AbortController();
+    const listeners = new Map<string, () => void>();
+    installStopHandlers(
+      {
+        on: (signal, listener) => {
+          listeners.set(signal, listener);
+        },
+      },
+      () => controller.abort(),
+    );
+    const { appliedModelPath, tokenUsagePath } = paths();
+    const statusPath = statusPathForRun();
+    const entered = Promise.withResolvers<void>();
+    let observedAborted: boolean | undefined;
+    const runtime: AgentRuntime = {
+      runReview: async (input) => {
+        input.onTokenUsage?.([BUCKET]);
+        entered.resolve();
+        const aborted = Promise.withResolvers<never>();
+        input.signal?.addEventListener(
+          "abort",
+          () => {
+            observedAborted = input.signal?.aborted;
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            aborted.reject(error);
+          },
+          { once: true },
+        );
+        await aborted.promise;
+        throw new Error("unreachable");
+      },
+    };
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = () => {};
+    console.error = () => {};
+    try {
+      const pending = main(
+        ["--level", "quick", "--input", nonceInput()],
+        runtime,
+        async () => encodeCredentialPayload({}),
+        statusPath,
+        appliedModelPath,
+        tokenUsagePath,
+        controller.signal,
+      );
+      await entered.promise;
+      listeners.get("SIGTERM")!();
+      const code = await pending;
+
+      expect(code).toBe(143);
+      expect(observedAborted).toBe(true);
+      const gate = validateTokenUsageDoc(JSON.parse(readFileSync(tokenUsagePath, "utf8")));
+      expect(gate.ok).toBe(true);
+      if (gate.ok) {
+        expect(gate.doc.nonce).toBe(NONCE);
+        expect(gate.doc.buckets).toEqual([BUCKET]);
+      }
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
     }
   });
 });

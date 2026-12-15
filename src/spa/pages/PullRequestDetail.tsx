@@ -27,6 +27,7 @@ import { ErrorState } from "../components/state/ErrorState";
 import { PageNotice } from "./PageNotice";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
+  formatCredits,
   githubCommitUrl,
   githubPullRequestUrl,
   githubRepoUrl,
@@ -1176,6 +1177,8 @@ export function PullRequestDetailView({
                             });
                       const failureKey = `${failure.created_at}-${index}`;
                       const outcome = copyOutcome[failureKey];
+                      const preempted = code === "review.superseded.preempted";
+                      const hasUsage = failure.token_total !== null;
                       return (
                         <li
                           key={failureKey}
@@ -1191,6 +1194,14 @@ export function PullRequestDetailView({
                                 {failure.stage}
                               </span>
                             )}
+                            {preempted ? (
+                              <span
+                                data-slot="failure-outcome"
+                                className="rounded-(--radius-control) border border-(--tone-danger-border) px-1.5 py-0.5 text-(--tone-danger-fg)"
+                              >
+                                {t(locale, "pullRequests.failurePreempted")}
+                              </span>
+                            ) : null}
                             <span className="ml-auto tabular-nums text-(--text-faint)" title={failure.created_at}>
                               {formatRelativeTime(failure.created_at, locale)}
                             </span>
@@ -1200,6 +1211,18 @@ export function PullRequestDetailView({
                               {firstLine}
                             </p>
                           )}
+                          {hasUsage ? (
+                            <div
+                              data-slot="failure-usage"
+                              className="tabular-nums text-(length:--typo-label-12-size) text-(--text-secondary)"
+                            >
+                              {t(locale, "pullRequests.failureUsage", {
+                                tokens: failure.token_total === null ? "—" : String(failure.token_total),
+                                cost: failure.cost_usd === null ? "—" : failure.cost_usd.toFixed(4),
+                                credits: failure.rp === null ? "—" : formatCredits(failure.rp),
+                              })}
+                            </div>
+                          ) : null}
                           {lines.length > 1 || failure.message !== null ? (
                             <details>
                               <summary className="cursor-pointer text-(length:--typo-label-12-size) text-(--text-secondary)">

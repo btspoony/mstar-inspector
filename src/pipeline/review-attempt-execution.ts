@@ -21,6 +21,7 @@ import {
 import { dropAllSuggestionFences, dropRedactedSuggestions, parseReviewOutput, capFindings, clampFindingSizes } from "../review/schema";
 import type { BudgetExhaustedOutcome, ReviewFinding, ReviewOutput } from "../review/schema";
 import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
+import type { TokenUsageBucket } from "../../packages/shared/src/token-usage-wire";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
 import { REVIEW_SEATS } from "../../packages/shared/src/runtime";
@@ -42,9 +43,12 @@ import {
 } from "../store/review-input-store";
 import { planReviewInputManifest } from "../store/review-input-manifest";
 import {
+  settlementFailureRowStatement,
   type FailureStage,
   type FailureStore,
+  type ReviewFailureInput,
 } from "../store/failure-store";
+import { terminalSettlementStatements } from "../store/token-usage-store";
 import {
   hasUsageEventForExecutionToken,
   chargeUsage,
@@ -2577,6 +2581,12 @@ type PhaseFailureBase = {
    */
   observation?: SandboxTeardownObservation;
   stopReason?: SandboxStopReason;
+  /**
+   * Buckets read from TOKEN_USAGE_PATH at the throw site (runner exited,
+   * document valid, nonce matched); absent when none was readable. Rides
+   * every class like `observation`.
+   */
+  tokenUsage?: TokenUsageBucket[];
 };
 
 export type PhaseFailure =
@@ -3807,12 +3817,41 @@ const SANDBOX_STOP_REASONS: readonly SandboxStopReason[] = [
   "none",
 ];
 
+const TOKEN_USAGE_BUCKET_NUMBER_FIELDS = [
+  "input",
+  "output",
+  "cacheRead",
+  "cacheWrite",
+  "total",
+  "requests",
+  "costUsd",
+] as const;
+
+function isTokenUsageBuckets(value: unknown): value is TokenUsageBucket[] {
+  if (!Array.isArray(value)) return false;
+  try {
+    return value.every((item) => {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) return false;
+      const bucket = item as Record<string, unknown>;
+      if (typeof bucket["provider"] !== "string" || typeof bucket["model"] !== "string") return false;
+      return TOKEN_USAGE_BUCKET_NUMBER_FIELDS.every((key) => {
+        const field = bucket[key];
+        return typeof field === "number" && Number.isFinite(field) && field >= 0;
+      });
+    });
+  } catch {
+    return false;
+  }
+}
+
 export function teardownEvidenceOf(err: object): {
   observation?: SandboxTeardownObservation;
   stopReason?: SandboxStopReason;
+  tokenUsage?: TokenUsageBucket[];
 } {
   const observation = safeStringProp(err, "observation");
   const stopReason = safeStringProp(err, "stopReason");
+  const tokenUsage = safeStringProp(err, "tokenUsage");
   return {
     ...(isSandboxTeardownObservation(observation)
       ? { observation: sandboxTeardownObservation(observation) }
@@ -3820,6 +3859,7 @@ export function teardownEvidenceOf(err: object): {
     ...(SANDBOX_STOP_REASONS.includes(stopReason as SandboxStopReason)
       ? { stopReason: stopReason as SandboxStopReason }
       : {}),
+    ...(isTokenUsageBuckets(tokenUsage) ? { tokenUsage } : {}),
   };
 }
 
@@ -9085,6 +9125,40 @@ async function settleAttemptFailureCore(
   }
   let durableOutcome = false;
   let failureRowInserted: boolean | undefined;
+  const usageWorkspaceId: string | undefined = ref.usageWorkspaceId;
+  /**
+   * Record the terminal failure. With the paid state observed, the failure row,
+   * the launched→failed transition and any attributable usage land in ONE batch;
+   * without it, the launch stays `launched` and only today's row is written.
+   */
+  const settleFailureRecord = async (input: ReviewFailureInput): Promise<boolean> => {
+    if (!paidStateObserved) {
+      await deps.failureStore.record(input);
+      return true;
+    }
+    const db = deps.env.DB as unknown as D1Like;
+    const now = Date.now();
+    const results = await db.batch(
+      terminalSettlementStatements(db, {
+        failureRow: settlementFailureRowStatement(db, input, attemptId),
+        launchFailed: recordReviewFailureStatement(db, attemptId, now),
+        usage:
+          failure.tokenUsage === undefined || usageWorkspaceId === undefined
+            ? null
+            : {
+                attemptId,
+                targetId: payload.targetId,
+                workspaceId: usageWorkspaceId,
+                occurredAt: new Date(now).toISOString(),
+                buckets: failure.tokenUsage,
+              },
+      }),
+    );
+    return (
+      results[0]?.meta.changes === 1 ||
+      (await db.prepare("SELECT 1 AS present FROM review_failures WHERE id = ?").bind(attemptId).first()) !== null
+    );
+  };
   /**
    * Give this invocation the Check authority its conclusion needs. A claim made
    * inside the attempt's frozen deadline holds a lease capped AT that instant,
@@ -9195,7 +9269,7 @@ async function settleAttemptFailureCore(
       detail: budgetDetail,
     });
     try {
-      await deps.failureStore.record({
+      durableOutcome = await settleFailureRecord({
         target_id: payload.targetId,
         installation_id: payload.installation_id,
         owner: payload.owner,
@@ -9209,7 +9283,6 @@ async function settleAttemptFailureCore(
         message: summary,
         error: budgetDetail,
       });
-      durableOutcome = true;
     } catch (recordErr) {
       const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
       deps.log.warn(
@@ -9243,7 +9316,6 @@ async function settleAttemptFailureCore(
       return done({ kind: "unknown" });
     }
     await recordUnresolvedHeadDebt(deps, ref, failure);
-    if (paidStateObserved) await releaseLaunch();
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
     await markSettled(["failure-row"]);
     return done({ kind: "budget-exhausted", outcome: budgetOutcome });
@@ -9332,7 +9404,7 @@ async function settleAttemptFailureCore(
         return { outcome: { kind: "unknown" }, errorClass: sanitizedErrorClass ?? null, failureRowInserted: false };
       }
     } else {
-      await deps.failureStore.record({
+      durableOutcome = await settleFailureRecord({
         target_id: payload.targetId,
         installation_id: payload.installation_id,
         owner: payload.owner,
@@ -9346,7 +9418,6 @@ async function settleAttemptFailureCore(
         message: summary,
         error: redactedDetail,
       });
-      durableOutcome = true;
     }
   } catch (recordErr) {
     const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
@@ -9381,7 +9452,7 @@ async function settleAttemptFailureCore(
     return done({ kind: "unknown" });
   }
   await recordUnresolvedHeadDebt(deps, ref, failure);
-  if (paidStateObserved && durableOutcome) {
+  if (expiry !== undefined && paidStateObserved && durableOutcome) {
     await releaseLaunch();
   }
   // The Check carries the PUBLISHABLE half — phase, stage, class, attempt —

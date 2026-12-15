@@ -12,6 +12,10 @@ import {
   COMMENT_CLAIM_RETRY_DEFAULT,
   COMMENT_CLAIM_RETRY_KEY,
   CONCURRENCY_MIN,
+  PREEMPTION_GRACE_DEFAULT_MS,
+  PREEMPTION_GRACE_KEY,
+  PREEMPTION_GRACE_MAX_MS,
+  PREEMPTION_GRACE_MIN_MS,
   RECHECK_ASSIGNMENT_DEFAULT,
   RECHECK_ASSIGNMENT_KEY,
   RECHECK_ASSIGNMENT_MAX,
@@ -34,6 +38,7 @@ import {
   getSystemConcurrency,
   getWorkspaceCheckMinScore,
   getWorkspaceConcurrency,
+  parsePreemptionGrace,
   readDefaultReviewLevel,
   setCheckBudgets,
   setCommentClaimSettings,
@@ -1045,5 +1050,54 @@ describe("reconciler settings snapshot", () => {
   test("read failure is distinguished without exposing the error or stored values", async () => {
     const db = { prepare: () => { throw new Error("sensitive database error"); } } as unknown as DashboardD1;
     expect(await getReconcileSettings(db)).toEqual({ values: RECONCILE_DEFAULTS, issue: { kind: "read_failed" } });
+  });
+});
+
+describe("preemption grace parsing", () => {
+  const settings = (value: unknown) => new Map([[PREEMPTION_GRACE_KEY, value]]);
+
+  test("null answers the default, marked read-failed", () => {
+    expect(parsePreemptionGrace(null)).toEqual({
+      graceMs: PREEMPTION_GRACE_DEFAULT_MS,
+      degraded: true,
+      reason: "read-failed",
+    });
+  });
+
+  test("absent key answers the default, not degraded", () => {
+    expect(parsePreemptionGrace(new Map())).toEqual({
+      graceMs: PREEMPTION_GRACE_DEFAULT_MS,
+      degraded: false,
+    });
+  });
+
+  test("in-range stored values parse, including the boundaries", () => {
+    expect(parsePreemptionGrace(settings("7000"))).toEqual({ graceMs: 7000, degraded: false });
+    expect(parsePreemptionGrace(settings(PREEMPTION_GRACE_MIN_MS))).toEqual({
+      graceMs: PREEMPTION_GRACE_MIN_MS,
+      degraded: false,
+    });
+    expect(parsePreemptionGrace(settings(PREEMPTION_GRACE_MAX_MS))).toEqual({
+      graceMs: PREEMPTION_GRACE_MAX_MS,
+      degraded: false,
+    });
+  });
+
+  test("untrusted stored values answer the default, marked untrusted", () => {
+    for (const raw of ["abc", String(PREEMPTION_GRACE_MIN_MS - 1), String(PREEMPTION_GRACE_MAX_MS + 1), 1.5]) {
+      expect(parsePreemptionGrace(settings(raw)), JSON.stringify(raw)).toEqual({
+        graceMs: PREEMPTION_GRACE_DEFAULT_MS,
+        degraded: true,
+        reason: "untrusted",
+      });
+    }
+  });
+
+  test("a malformed undefined value answers the default, marked malformed", () => {
+    expect(parsePreemptionGrace(settings(undefined))).toEqual({
+      graceMs: PREEMPTION_GRACE_DEFAULT_MS,
+      degraded: true,
+      reason: "malformed",
+    });
   });
 });

@@ -561,6 +561,8 @@ export const en = {
     foldLabelBare: "{action} — #{position}",
     failureRemainingOutput: "Remaining output",
     failureFirstLine: "{summary} · {code} · {track}",
+    failurePreempted: "preempted (superseded)",
+    failureUsage: "{tokens} tokens · ${cost} · {credits}",
     failureTrackLabel: "track {track}",
     copyError: "Copy error",
     copyCopied: "Copied",

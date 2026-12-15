@@ -2,8 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createMigratedTestD1, execMigrationScript, type TestD1 } from "./helpers";
-import { tokenUsageStatements, type TokenUsageRow } from "../../src/store/token-usage-store";
+import { createMigratedTestD1, execMigrationScript, seedBot, seedTarget, type TestD1 } from "./helpers";
+import {
+  terminalSettlementStatements,
+  tokenUsageStatements,
+  type TokenUsageRow,
+} from "../../src/store/token-usage-store";
+import { settlementFailureRowStatement } from "../../src/store/failure-store";
+import { recordReviewFailureStatement } from "../../src/pipeline/review-attempt";
 
 const MIGRATION = "0111_review_token_usage.sql";
 const ATTEMPT_A = "2b0c4f8e-7a11-4a4e-9b1f-2a5f4f2f1c01";
@@ -152,5 +158,156 @@ describe("review_token_usage is idempotent on (attempt_id, provider, model)", ()
     expect(rowsFor(db, ATTEMPT_A)).toHaveLength(2);
     expect(rowsFor(db, ATTEMPT_B)).toHaveLength(1);
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_token_usage").get() as { n: number }).toEqual({ n: 3 });
+  });
+});
+
+describe("terminal settlement statements", () => {
+  const nowMs = 1_750_000_000_000;
+
+  function seedTerminalDb(): TestD1 {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-terminal", 9201);
+    seedTarget(db, "bot-terminal", { id: TARGET });
+    db.raw
+      .prepare(
+        "INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms) VALUES (?, 'launched', 100, 200)",
+      )
+      .run(ATTEMPT_A);
+    return db;
+  }
+
+  function failureInput(attemptId: string, error: string) {
+    return {
+      target_id: TARGET,
+      installation_id: 123,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 42,
+      head_sha: "",
+      stage: "pipeline" as const,
+      error,
+      code: "review.budget.runner_spent" as const,
+      id: attemptId,
+      trackId: attemptId,
+      message: "the review used its whole time budget",
+    };
+  }
+
+  function recording(db: TestD1) {
+    const sqls: string[] = [];
+    return {
+      sqls,
+      db: {
+        prepare(sql: string) {
+          sqls.push(sql);
+          return db.prepare(sql);
+        },
+        batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+      },
+    };
+  }
+
+  test("terminalSettlementStatements emits failure row, launch transition, delete and upserts in that order", async () => {
+    const db = seedTerminalDb();
+    const recorder = recording(db);
+    const stmts = terminalSettlementStatements(recorder.db, {
+      failureRow: settlementFailureRowStatement(recorder.db, failureInput(ATTEMPT_A, "budget exhausted"), ATTEMPT_A),
+      launchFailed: recordReviewFailureStatement(recorder.db, ATTEMPT_A, nowMs),
+      usage: {
+        attemptId: ATTEMPT_A,
+        targetId: TARGET,
+        workspaceId: WORKSPACE,
+        occurredAt: "2026-11-25T10:00:00.000Z",
+        buckets: buckets(),
+      },
+    });
+
+    expect(stmts).toHaveLength(5);
+    expect(recorder.sqls).toHaveLength(5);
+    expect(recorder.sqls[0]).toContain("INSERT INTO review_failures");
+    expect(recorder.sqls[1]).toContain("UPDATE review_launches");
+    expect(recorder.sqls[2]).toContain("DELETE FROM review_token_usage");
+    expect(recorder.sqls.slice(3)).toEqual([
+      expect.stringContaining("INSERT INTO review_token_usage"),
+      expect.stringContaining("INSERT INTO review_token_usage"),
+    ]);
+
+    const results = await recorder.db.batch(stmts);
+    expect(results).toHaveLength(5);
+    expect(results[0]!.meta.changes).toBe(1);
+    expect(results[1]!.meta.changes).toBe(1);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM review_failures").get()).toEqual({ n: 1 });
+    expect(
+      db.raw
+        .query("SELECT state, failed_at_ms, result_outcome FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_A),
+    ).toEqual({ state: "failed", failed_at_ms: nowMs, result_outcome: "failed" });
+    expect(rowsFor(db, ATTEMPT_A)).toHaveLength(2);
+  });
+
+  test("a second terminal batch for the same attempt changes nothing on the failure row and the launch row and replaces the usage rows", async () => {
+    const db = seedTerminalDb();
+    await db.batch(
+      terminalSettlementStatements(db, {
+        failureRow: settlementFailureRowStatement(db, failureInput(ATTEMPT_A, "budget exhausted"), ATTEMPT_A),
+        launchFailed: recordReviewFailureStatement(db, ATTEMPT_A, nowMs),
+        usage: {
+          attemptId: ATTEMPT_A,
+          targetId: TARGET,
+          workspaceId: WORKSPACE,
+          occurredAt: "2026-11-25T10:00:00.000Z",
+          buckets: buckets(),
+        },
+      }),
+    );
+    const failureBefore = db.raw.query("SELECT * FROM review_failures WHERE id = ?").get(ATTEMPT_A);
+    const launchBefore = db.raw.query("SELECT * FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_A);
+
+    const replacement: TokenUsageRow = {
+      provider: "ark",
+      model: "deepseek-v4-flash",
+      input: 900,
+      output: 50,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 950,
+      requests: 9,
+      costUsd: 0.05,
+    };
+    const results = await db.batch(
+      terminalSettlementStatements(db, {
+        failureRow: settlementFailureRowStatement(db, failureInput(ATTEMPT_A, "second write"), ATTEMPT_A),
+        launchFailed: recordReviewFailureStatement(db, ATTEMPT_A, nowMs + 5_000),
+        usage: {
+          attemptId: ATTEMPT_A,
+          targetId: TARGET,
+          workspaceId: WORKSPACE,
+          occurredAt: "2026-11-25T10:05:00.000Z",
+          buckets: [replacement],
+        },
+      }),
+    );
+
+    expect(results[0]!.meta.changes).toBe(0);
+    expect(results[1]!.meta.changes).toBe(0);
+    expect(db.raw.query("SELECT * FROM review_failures WHERE id = ?").get(ATTEMPT_A)).toEqual(failureBefore);
+    expect(db.raw.query("SELECT * FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_A)).toEqual(launchBefore);
+    expect(rowsFor(db, ATTEMPT_A)).toEqual([
+      {
+        attempt_id: ATTEMPT_A,
+        provider: "ark",
+        model: "deepseek-v4-flash",
+        target_id: TARGET,
+        workspace_id: WORKSPACE,
+        input_tokens: 900,
+        output_tokens: 50,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 950,
+        requests: 9,
+        cost_usd: 0.05,
+        occurred_at: "2026-11-25T10:05:00.000Z",
+      },
+    ]);
   });
 });

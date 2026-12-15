@@ -649,12 +649,12 @@ function rowContentError(
 
 /**
  * Recheck document validation (spec §7.3). Document-level distrust — wrong
- * schema, stale HEAD, non-array or oversized results, a duplicate or foreign
- * row ID — fails closed as a whole. A row-level content error instead drops
- * that one row into `rejected` and the surviving rows form `doc.results`, so
- * one imprecise citation cannot discard the rest of the report. Row identity
- * is decided before any other row-level check: a malformed row carrying a
- * duplicate or foreign rowId still fails the whole document.
+ * schema, stale HEAD, non-array or oversized results — fails closed as a
+ * whole. A row-level fault drops that one row into `rejected` and the
+ * surviving rows form `doc.results`, so one imprecise citation cannot discard
+ * the rest of the report. Row identity is row-level and decided before any
+ * other row-level check: a foreign or duplicate rowId drops that row alone
+ * (the first occurrence of a duplicate keeps its normal checks).
  * Omitted selected rows becoming unverifiable is the consumer's
  * reconciliation job, not this validator's.
  */
@@ -690,11 +690,15 @@ function recheckGate(value: unknown, input: RecheckGateInput): RecheckGateResult
     const raw = doc.results[i];
     const rawRowId = rawResultRowId(raw);
     if (rawRowId !== null) {
-      if (seenRowIds.has(rawRowId)) return fail(`${where}.rowId ${JSON.stringify(rawRowId)} is a duplicate row ID`);
-      seenRowIds.add(rawRowId);
-      if (!input.rowIds.has(rawRowId)) {
-        return fail(`${where}.rowId ${JSON.stringify(rawRowId)} is not in the input targets (foreign row)`);
+      if (seenRowIds.has(rawRowId)) {
+        rejected.push({ rowId: rawRowId, index: i, error: `${where}.rowId ${JSON.stringify(rawRowId)} is a duplicate row ID` });
+        continue;
       }
+      if (!input.rowIds.has(rawRowId)) {
+        rejected.push({ rowId: rawRowId, index: i, error: `${where}.rowId ${JSON.stringify(rawRowId)} is not in the input targets (foreign row)` });
+        continue;
+      }
+      seenRowIds.add(rawRowId);
     }
     const result = exactObject(raw, ['rowId', 'disposition', 'reason', 'evidence', 'relatedCurrentFindingIndexes']);
     if (result === null) {

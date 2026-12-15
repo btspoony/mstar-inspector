@@ -933,6 +933,88 @@ export async function setLostReplySettleMs(
   return value;
 }
 
+/** PK of the preemption grace window (how long a preempted runner may drain). */
+export const PREEMPTION_GRACE_KEY = "review.preemption.grace_ms";
+/** Absent row: five seconds for a preempted runner to stop before force-kill. */
+export const PREEMPTION_GRACE_DEFAULT_MS = 5_000;
+/** Range of a stored grace window. */
+export const PREEMPTION_GRACE_MIN_MS = 1_000;
+export const PREEMPTION_GRACE_MAX_MS = 15_000;
+const PREEMPTION_GRACE_TARGET = "review.preemption.grace";
+
+/** The grace window and whether the stored value could be trusted. */
+export type PreemptionGraceRead = { graceMs: number; degraded: boolean; reason?: DegradedReason };
+
+/**
+ * The preemption grace window parsed from one settings read. Only an absent
+ * row is the default; an untrusted value or a failed read answers the default
+ * with `degraded: true` — a preemption must still proceed.
+ */
+export function parsePreemptionGrace(settings: RuntimeSettings | null): PreemptionGraceRead {
+  if (settings === null) {
+    return { graceMs: PREEMPTION_GRACE_DEFAULT_MS, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(PREEMPTION_GRACE_KEY)) {
+    return { graceMs: PREEMPTION_GRACE_DEFAULT_MS, degraded: false };
+  }
+  const value = settings.get(PREEMPTION_GRACE_KEY);
+  if (value === undefined) {
+    return { graceMs: PREEMPTION_GRACE_DEFAULT_MS, degraded: true, reason: "malformed" };
+  }
+  const parsed = parseInRange(value, PREEMPTION_GRACE_MIN_MS, PREEMPTION_GRACE_MAX_MS);
+  if (Number.isNaN(parsed)) {
+    return { graceMs: PREEMPTION_GRACE_DEFAULT_MS, degraded: true, reason: "untrusted" };
+  }
+  return { graceMs: parsed ?? PREEMPTION_GRACE_DEFAULT_MS, degraded: false };
+}
+
+/** The preemption grace window on its own. */
+export async function getPreemptionGraceMs(db: DashboardD1): Promise<PreemptionGraceRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(PREEMPTION_GRACE_KEY)
+      .first<RuntimeSettingRow>();
+    return parsePreemptionGrace(singleSetting(PREEMPTION_GRACE_KEY, row));
+  } catch {
+    return parsePreemptionGrace(null);
+  }
+}
+
+const PREEMPTION_GRACE_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.preemption_grace.set', 'runtime', ?3,
+          json_object('before', json_object('graceMs', ${storedBudgetSql("?5", "NULL", PREEMPTION_GRACE_MIN_MS, PREEMPTION_GRACE_MAX_MS)}),
+                      'after', json_object('graceMs', ?4)),
+          ?6)`;
+
+/**
+ * Set the preemption grace window. A value outside its range refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setPreemptionGraceMs(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(value, PREEMPTION_GRACE_MIN_MS, PREEMPTION_GRACE_MAX_MS)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `the preemption grace window must be an integer in ${PREEMPTION_GRACE_MIN_MS}..${PREEMPTION_GRACE_MAX_MS} ms`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(PREEMPTION_GRACE_AUDIT_SQL)
+      .bind(crypto.randomUUID(), actor, PREEMPTION_GRACE_TARGET, value, PREEMPTION_GRACE_KEY, now),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(PREEMPTION_GRACE_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
 /**
  * The gate's answer. `off` is the answer for an ABSENT row, a stored `off`, an
  * untrusted value and an unreadable row alike — the modes are deliberately not

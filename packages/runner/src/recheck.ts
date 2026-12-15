@@ -34,13 +34,15 @@
  *
  * Failure contract: ANY seat failure/timeout/invalid payload logs one
  * structured stderr event and resolves `{ doc: null, status }` — it never
- * throws and never loses the review. The status document is the attributable
- * record (outcome + reason + error) the runner writes for D1; the stderr
- * event stays for container logs. Validation is `validateRecheckDoc`
- * against the FITTED assignment the seat received (a slice the fit omitted
- * is not citable proof), fail-closed at document level, row-level drops named
- * in `status.rejected_row_ids` and counted by `status.rejected`; the strict
- * outputSchema only enforces shape.
+ * throws and never loses the review. A first round whose status outcome is
+ * `failed` is retried ONCE while the signal is live and the budget remains.
+ * The status document is the attributable record (outcome + reason + error)
+ * the runner writes for D1; the stderr event stays for container logs.
+ * Validation is `validateRecheckDoc` against the FITTED assignment the seat
+ * received (a slice the fit omitted is not citable proof), fail-closed at
+ * document level, row-level drops (including foreign or duplicate row IDs)
+ * named in `status.rejected_row_ids` and counted by `status.rejected`; the
+ * strict outputSchema only enforces shape.
  *
  * Shared soft clock: the same `anchorRecheckDeadline` call also anchors the
  * tier's SOFT clock, and `remainingSoftMinutes(now)` is its pure view — one
@@ -307,11 +309,11 @@ function recheckStructuredData(single: Partial<StructuredSubagentResult["result"
   );
 }
 
-/** What the seat always resolves: the document (or null), the attributable status, and the settled child's usage slice. */
+/** What the seat always resolves: the document (or null), the attributable status, and each round's settled usage slice. */
 export type RecheckSeatResult = {
   doc: RecheckDoc | null;
   status: RecheckStatus;
-  usage?: SubagentUsageSource;
+  usages?: SubagentUsageSource[];
 };
 
 /**
@@ -395,52 +397,62 @@ export async function runRecheckSeat(input: {
   if (ask.omittedSlices > 0) {
     logRunnerEvent({ event: "recheck_fitted", omitted: ask.omittedSlices, budget: assignmentMaxBytes });
   }
-  let gate: RecheckGateResult;
-  let usage: SubagentUsageSource | undefined;
-  try {
-    const result = await runSeat({
-      session: input.session,
-      invocationKind: "task",
-      assignment: recheckAssignment(ask.input),
-      agent: "mstar-review-seat",
-      model: input.model,
-      outputSchema: RECHECK_OUTPUT_SCHEMA,
-      schemaMode: "strict",
-      enableLsp: false,
-      enableIrc: false,
-      maxRuntimeMs,
-      signal: input.signal,
-    });
-    usage = result.result;
-    gate = validateRecheckDoc(recheckStructuredData(result.result), ask.input);
-  } catch (error) {
-    usage ??= settledChildResult(error);
-    if (input.signal.aborted) {
-      logRunnerEvent({ event: "recheck_seat_aborted", reason: "aborted" });
-      return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "skipped", reason: "aborted", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: null }, ...(usage === undefined ? {} : { usage }) };
+  const runOnce = async (roundMaxRuntimeMs: number): Promise<RecheckSeatResult> => {
+    let gate: RecheckGateResult;
+    let usage: SubagentUsageSource | undefined;
+    try {
+      const result = await runSeat({
+        session: input.session,
+        invocationKind: "task",
+        assignment: recheckAssignment(ask.input),
+        agent: "mstar-review-seat",
+        model: input.model,
+        outputSchema: RECHECK_OUTPUT_SCHEMA,
+        schemaMode: "strict",
+        enableLsp: false,
+        enableIrc: false,
+        maxRuntimeMs: roundMaxRuntimeMs,
+        signal: input.signal,
+      });
+      usage = result.result;
+      gate = validateRecheckDoc(recheckStructuredData(result.result), ask.input);
+    } catch (error) {
+      usage ??= settledChildResult(error);
+      if (input.signal.aborted) {
+        logRunnerEvent({ event: "recheck_seat_aborted", reason: "aborted" });
+        return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "skipped", reason: "aborted", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: null }, ...(usage === undefined ? {} : { usages: [usage] }) };
+      }
+      const settled = settledChildResult(error);
+      const yielded = usableRecheckData(settled);
+      if (yielded !== undefined) {
+        gate = validateRecheckDoc(yielded, ask.input);
+      } else {
+        const message = redactedStatusError(
+          (settled === undefined ? "" : recheckFailureEvidence(settled)) ||
+            (error instanceof Error ? error.message : String(error)) ||
+            "exit unknown",
+        );
+        logRunnerEvent({ event: "recheck_seat_failed", error: message });
+        return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "seat-failed", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: message }, ...(usage === undefined ? {} : { usages: [usage] }) };
+      }
     }
-    const settled = settledChildResult(error);
-    const yielded = usableRecheckData(settled);
-    if (yielded !== undefined) {
-      gate = validateRecheckDoc(yielded, ask.input);
-    } else {
-      const message = redactedStatusError(
-        (settled === undefined ? "" : recheckFailureEvidence(settled)) ||
-          (error instanceof Error ? error.message : String(error)) ||
-          "exit unknown",
-      );
-      logRunnerEvent({ event: "recheck_seat_failed", error: message });
-      return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "seat-failed", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: message }, ...(usage === undefined ? {} : { usage }) };
+    if (!gate.ok) {
+      const error = redactedStatusError(gate.error);
+      logRunnerEvent({ event: "recheck_seat_failed", error: `recheck document failed validation: ${error}` });
+      return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "invalid-document", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error }, ...(usage === undefined ? {} : { usages: [usage] }) };
     }
-  }
-  if (!gate.ok) {
-    const error = redactedStatusError(gate.error);
-    logRunnerEvent({ event: "recheck_seat_failed", error: `recheck document failed validation: ${error}` });
-    return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "invalid-document", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error }, ...(usage === undefined ? {} : { usage }) };
-  }
-  return {
-    doc: gate.doc,
-    status: recheckRoundStatus(gate, input.input.targets.length, headSha),
-    ...(usage === undefined ? {} : { usage }),
+    return {
+      doc: gate.doc,
+      status: recheckRoundStatus(gate, input.input.targets.length, headSha),
+      ...(usage === undefined ? {} : { usages: [usage] }),
+    };
   };
+  const first = await runOnce(maxRuntimeMs);
+  if (first.status.outcome !== "failed" || input.signal.aborted) return first;
+  const retryMaxRuntimeMs = currentRecheckBudget(Date.now());
+  if (retryMaxRuntimeMs <= 0) return first;
+  logRunnerEvent({ event: "recheck_seat_retried", first_reason: first.status.reason });
+  const second = await runOnce(retryMaxRuntimeMs);
+  const usages = [...(first.usages ?? []), ...(second.usages ?? [])];
+  return { ...second, ...(usages.length === 0 ? {} : { usages }) };
 }

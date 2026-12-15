@@ -545,3 +545,28 @@ export function issueViewCommand(owner: string, repo: string, issueNumber: numbe
   assertPrNumber(issueNumber);
   return shellCommand(`gh issue view '${issueNumber}' --repo '${owner}/${repo}' --json number,title,body`);
 }
+
+/**
+ * In-container signal to the paid process group: reads <dir>/pid, proves <dir>/boot is this boot, reads the pgid from /proc/<pid>/stat, and sends `kill -<sig> -<pgid>` only while the pid is alive. Prints `pid=<n> pgid=<n>` then `signalled` or `gone`; exits 6 on a boot mismatch, 4 when no pid is recorded.
+ */
+export function preemptSignalCommand(attemptId: string, signal: "TERM" | "KILL"): ShellCommand {
+  assertShellSafe(signal, /^(?:TERM|KILL)$/, "preempt signal");
+  const dir = processEvidenceDir(attemptId);
+  return shellCommand(
+    [
+      `dir='${dir}'`,
+      `proc=\${MSTAR_PROC_ROOT:-/proc}`,
+      `[ -d "$dir" ] || exit 4`,
+      `boot=$(cat "$proc/sys/kernel/random/boot_id") || exit 5`,
+      `[ "$(cat "$dir/boot")" = "$boot" ] || exit 6`,
+      `pid=$(cat "$dir/pid") || exit 4`,
+      `case "$pid" in ''|*[!0-9]*) exit 4 ;; esac`,
+      `[ "$pid" -gt 0 ] || exit 4`,
+      `pgid=$(sed 's/.*) //' "$proc/$pid/stat" | cut -d' ' -f3)`,
+      `case "$pgid" in ''|*[!0-9]*) exit 4 ;; esac`,
+      `[ "$pgid" -gt 1 ] || exit 4`,
+      `printf 'pid=%s pgid=%s\\n' "$pid" "$pgid"`,
+      `if kill -0 "$pid" 2>/dev/null; then kill -${signal} "-$pgid" && printf 'signalled\\n'; else printf 'gone\\n'; fi`,
+    ].join("\n"),
+  );
+}

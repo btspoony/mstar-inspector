@@ -518,6 +518,8 @@ export const zhCN: WorkspaceDictionary = {
     foldLabelBare: "{action} — #{position}",
     failureRemainingOutput: "其余输出",
     failureFirstLine: "{summary} · {code} · {track}",
+    failurePreempted: "已被抢占（已被取代）",
+    failureUsage: "{tokens} 个 Token · ${cost} · {credits}",
     failureTrackLabel: "跟踪号 {track}",
     copyError: "复制错误",
     copyCopied: "已复制",

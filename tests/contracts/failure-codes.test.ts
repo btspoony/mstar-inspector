@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   FAILURE_CODES,
   FAILURE_SUMMARIES,
+  REVIEW_HALT_CODES,
   isFailureCode,
   type FailureCode,
 } from "../../src/contracts/failure-codes";
@@ -39,6 +40,10 @@ describe("failure codes", () => {
       // hyphenated English ("rate-limited") must not trip this guard.
       expect(summary).not.toMatch(/\b[a-z]+-[0-9a-z]*\d[0-9a-z]*\b/i);
     }
+  });
+
+  test("review.superseded.preempted is a deliberate halt: listed in REVIEW_HALT_CODES", () => {
+    expect(REVIEW_HALT_CODES).toContain("review.superseded.preempted");
   });
 
   test("isFailureCode admits only members", () => {

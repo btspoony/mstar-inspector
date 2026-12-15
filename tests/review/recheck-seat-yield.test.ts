@@ -258,8 +258,22 @@ describe("recheck seat yield at the documented input limits", () => {
     expect(status.rejected + status.rejected_unnamed).toBe(0);
   });
 
+  test("(b2) a duplicate rowId keeps the first occurrence and drops only the later copy — the round stays ok", async () => {
+    const results = INPUT.targets.map((target) => row(target.rowId));
+    results[RECHECK_MAX_TARGETS - 1] = row("row-0");
+    seatResult = {
+      stderr: "",
+      structuredOutput: { source: "caller", mode: "strict", status: "valid", data: doc(results) },
+    };
+    const { doc: seatDoc, status } = await run();
+    expect(seatDoc?.results).toHaveLength(RECHECK_MAX_TARGETS - 1);
+    expect(seatDoc?.results[0]?.rowId).toBe("row-0");
+    expect(status).toMatchObject({ outcome: "ok", reason: null, rejected: 1, rejected_row_ids: ["row-0"] });
+    expect(seatCalls).toHaveLength(1);
+  });
+
   test("(d) a strict-schema rejection is ALSO seat-failed, but carries the validator text", async () => {
-    const failure = "results[0].rowId is a duplicate row ID";
+    const failure = "results[0].rowId is not a string";
     seatResult = {
       stderr: failure,
       error: failure,
@@ -491,7 +505,7 @@ describe("the recheck seat's wall clock comes from the anchored tier", () => {
 
   test("(i) the dispatched cap is the tier's clock, not the outer guard", async () => {
     anchorRecheckDeadline(Date.now(), "quick");
-    seatResult = { stderr: "", structuredOutput: { source: "caller", mode: "strict", status: "valid", data: doc([]) } };
+    seatResult = answerAll(INPUT);
     await run();
     expect(seatCalls).toHaveLength(1);
     expect(seatCalls[0]!.maxRuntimeMs).toBe(300_000);
@@ -499,7 +513,7 @@ describe("the recheck seat's wall clock comes from the anchored tier", () => {
 
   test("(j) a late dispatch keeps the contract floor instead of skipping", async () => {
     anchorRecheckDeadline(Date.now() - OUTER_RUNNER_CAP_MS.default + 100_000, "default");
-    seatResult = { stderr: "", structuredOutput: { source: "caller", mode: "strict", status: "valid", data: doc([]) } };
+    seatResult = answerAll(INPUT);
     const { status } = await run();
     expect(status.outcome).not.toBe("skipped");
     expect(seatCalls).toHaveLength(1);

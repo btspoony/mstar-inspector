@@ -1366,6 +1366,57 @@ describe("failure attribution follows the ledger head", () => {
   });
 });
 
+describe("failure usage figures", () => {
+  test("listPullRequestFailures carries token total, cost and rp from attempt usage, null without", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-usage", 9921);
+    const targetId = seedTarget(db, "bot-usage", {
+      workspaceId: WS,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO pull_requests
+           (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at)
+         VALUES ('pr-7', 'bot-usage', ?, 'acme', 'widgets', 7, 'PR', 'open', 'sha-now',
+                 datetime('now'), datetime('now'))`,
+      )
+      .run(targetId);
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures
+           (id, installation_id, owner, repo, pr_number, head_sha, stage, error, target_id, error_code, created_at)
+         VALUES ('usage-row', 1, 'acme', 'widgets', 7, 'sha-now', 'runner', 'preempted', ?, 'review.superseded.preempted', '2026-11-02 00:00:00'),
+                ('plain-row', 1, 'acme', 'widgets', 7, 'sha-now', 'runner', 'boom', ?, NULL, '2026-11-01 00:00:00')`,
+      )
+      .run(targetId, targetId);
+    db.raw
+      .prepare(
+        `INSERT INTO review_token_usage
+           (attempt_id, provider, model, target_id, workspace_id, input_tokens, output_tokens,
+            cache_read_tokens, cache_write_tokens, total_tokens, requests, cost_usd, occurred_at)
+         VALUES ('usage-row', 'p1', 'm1', ?, ?, 0, 0, 0, 0, 100, 1, 0.001, '2026-11-02 00:00:00'),
+                ('usage-row', 'p2', 'm2', ?, ?, 0, 0, 0, 0, 50, 1, 0.002, '2026-11-02 00:00:01')`,
+      )
+      .run(targetId, WS, targetId, WS);
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source)
+         VALUES ('rev-usage', 0, 'usage-attempt:usage-row', ?, '2026-11-02 00:00:00', 1200, 'shared')`,
+      )
+      .run(WS);
+
+    const scope = { kind: "workspace", workspaceId: WS } as const;
+    const store = createReviewBotsStore(db);
+    const page = (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }))!;
+    expect(page.items).toMatchObject([
+      { stage: "runner", error: "preempted", token_total: 150, cost_usd: 0.003, rp: 1200 },
+      { stage: "runner", error: "boom", token_total: null, cost_usd: null, rp: null },
+    ]);
+  });
+});
+
 describe("pending unknown settlements", () => {
   const scope = { kind: "workspace", workspaceId: WS } as const;
   const settle = { settleMs: 900_000, settleDegraded: false };

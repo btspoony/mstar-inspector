@@ -2,12 +2,12 @@
  * why: Recheck wire contract tests (spec review-lifecycle §7.3) —
  * `packages/shared/src/recheck-wire.ts` `validateRecheckDoc` against a trusted input.
  *
- * Document-level distrust fails the whole document closed; a row-level content
- * error only drops that row into `rejected`, so the rest of the report stands:
+ * Document-level distrust fails the whole document closed; a row-level fault
+ * (content or row identity) only drops that row into `rejected`, so the rest
+ * of the report stands:
  *   - valid doc round-trips (typed, results preserved)
  *   - exact schema + HEAD equality (stale/foreign documents rejected)
- *   - at most 25 results; unique row IDs contained in the input
- *     (duplicate/foreign rejected)
+ *   - at most 25 results; a foreign or duplicate row ID drops that row alone
  *   - every other rule degrades one row: it lands in `rejected` with its index
  *     and row ID and the surviving rows form `doc.results`
  *   - addressed requires verified-fix + eligible complete catalog slice:
@@ -290,7 +290,7 @@ describe("validateRecheckDoc — schema/HEAD/duplicate/foreign rejection", () =>
     if (!result.ok) expect(result.error).toContain("at most 25");
   });
 
-  test("a duplicate row ID is rejected", () => {
+  test("a duplicate row ID drops only the later copy", () => {
     const doc = {
       schema: "mstar.recheck/v1",
       headSha: SHA,
@@ -300,22 +300,30 @@ describe("validateRecheckDoc — schema/HEAD/duplicate/foreign rejection", () =>
       ],
     };
     const result = validateRecheckDoc(doc, input());
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toContain("duplicate row ID");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.doc.results.map((row) => row.rowId)).toEqual(["row-1"]);
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]!.index).toBe(1);
+    expect(result.rejected[0]!.error).toContain("duplicate row ID");
   });
 
-  test("a foreign row ID (not in the input targets) is rejected", () => {
+  test("a foreign row ID (not in the input targets) drops only that row", () => {
     const doc = {
       schema: "mstar.recheck/v1",
       headSha: SHA,
       results: [{ rowId: "row-999", disposition: "unverifiable", reason: "no-evidence", evidence: null, relatedCurrentFindingIndexes: [] }],
     };
     const result = validateRecheckDoc(doc, input());
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toContain("foreign row");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.doc.results).toHaveLength(0);
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]!.rowId).toBe("row-999");
+    expect(result.rejected[0]!.error).toContain("foreign row");
   });
 
-  test("a duplicate row ID carrying an extra key still fails the whole document — identity is decided before row shape", () => {
+  test("a duplicate row ID carrying an extra key drops only the later copy — identity is decided before row shape", () => {
     const result = validateRecheckDoc(
       {
         schema: "mstar.recheck/v1",
@@ -324,11 +332,14 @@ describe("validateRecheckDoc — schema/HEAD/duplicate/foreign rejection", () =>
       },
       pairedInput(),
     );
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toContain("duplicate row ID");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.doc.results.map((row) => row.rowId)).toEqual(["row-1"]);
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]!.error).toContain("duplicate row ID");
   });
 
-  test("a foreign row ID carrying an extra key still fails the whole document — identity is decided before row shape", () => {
+  test("a foreign row ID carrying an extra key drops only that row — identity is decided before row shape", () => {
     const result = validateRecheckDoc(
       {
         schema: "mstar.recheck/v1",
@@ -337,8 +348,12 @@ describe("validateRecheckDoc — schema/HEAD/duplicate/foreign rejection", () =>
       },
       pairedInput(),
     );
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toContain("foreign row");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.doc.results.map((row) => row.rowId)).toEqual(["row-1"]);
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]!.rowId).toBe("row-999");
+    expect(result.rejected[0]!.error).toContain("foreign row");
   });
 });
 

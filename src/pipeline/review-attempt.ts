@@ -1,7 +1,7 @@
 
 import type { CustomProviderDeclaration, ReviewLevel } from "../../packages/shared/src/runtime";
 import { APPLIED_MODEL_MAX_CHARS, APPLIED_MODEL_PATH, APPLIED_MODEL_PATTERN } from "../../packages/shared/src/runtime";
-import { validateTokenUsageDoc, type TokenUsageDoc } from "../../packages/shared/src/token-usage-wire";
+import { validateTokenUsageDoc, type TokenUsageBucket, type TokenUsageDoc } from "../../packages/shared/src/token-usage-wire";
 import type { FailureCode } from "../contracts/failure-codes";
 import type { AttemptEventInput } from "../contracts/log-event";
 import type { ReviewJobPayload } from "../contracts/review-job";
@@ -1272,6 +1272,7 @@ export class BudgetExhaustedError extends Error {
     message: string,
     readonly lastStage?: string,
     evidence?: { observation?: SandboxTeardownObservation | null; stopReason?: SandboxStopReason },
+    readonly tokenUsage?: TokenUsageBucket[],
   ) {
     super(message);
     this.name = "BudgetExhaustedError";
@@ -3059,6 +3060,10 @@ export async function runReviewAttempt(input: {
     default:
       return noLaunchState(entry);
   }
+  // One nonce for the whole paid attempt: the runner stamps it into its
+  // token-usage document and the launcher writes it into the process evidence
+  // before the exec, so a preemption can prove the document belongs to THIS
+  // launch — two independently minted values refuse every settlement.
   const tokenUsageNonce = crypto.randomUUID();
   const customProviderIds: ReadonlySet<string> = new Set(
     (customProviders ?? []).map((provider) => provider.provider_id),
@@ -3333,10 +3338,6 @@ export async function runReviewAttempt(input: {
     throw capStop("runner declined after the launch claim — the deadline was spent by the claim");
   }
   progress.runnerStartedAt = Date.now();
-  // Minted BEFORE the paid exec and written into the attempt's evidence by the
-  // launcher, so recovery can prove an observation and a document belong to
-  // THIS launch rather than to a directory an earlier process left behind.
-  const launchNonce = crypto.randomUUID();
   let run: PaidRun;
   try {
     run = await runPaidCommand(
@@ -3351,7 +3352,7 @@ export async function runReviewAttempt(input: {
       },
       deps.log,
       fields,
-      { attemptId, redact: progress.secretValues, launchNonce },
+      { attemptId, redact: progress.secretValues, launchNonce: tokenUsageNonce },
     );
   } catch (err) {
     if (err instanceof ContainerLostAfterClaimError) {
@@ -3379,6 +3380,15 @@ export async function runReviewAttempt(input: {
     run.observation === undefined
       ? undefined
       : { observation: sandboxTeardownObservation(run.observation), stopReason: "exited" as const };
+  const readFailureUsage = async (): Promise<TokenUsageBucket[] | undefined> =>
+    targetId !== undefined && usageWorkspaceId !== undefined
+      ? (
+          await readTokenUsage(sandbox, attemptMarker(attemptId), tokenUsageNonce, deps.log, {
+            ...fields,
+            failure_path: true,
+          })
+        ).doc?.buckets
+      : undefined;
   if (run.exitCode === 124) {
     deps.log.warn(
       {
@@ -3388,6 +3398,7 @@ export async function runReviewAttempt(input: {
       },
       "runner exec killed at the anchored deadline (provider stderr on this line only)",
     );
+    const failureUsage = await readFailureUsage();
     throw new BudgetExhaustedError(
       {
         kind: "budget-exhausted",
@@ -3403,13 +3414,16 @@ export async function runReviewAttempt(input: {
       `runner exec killed at its deadline: exit 124, stdout ${new TextEncoder().encode(run.stdout).length}B${lastStageNote(lastStage)}`,
       lastStage,
       recoveredEvidence,
+      failureUsage,
     );
   }
   if (run.exitCode !== 0) {
+    const failureUsage = await readFailureUsage();
     const detail = runnerFailureDetail(run, progress.secretValues, lastStage);
     const failure = new Error(detail);
     if (lastStage !== undefined) (failure as Error & { lastStage?: string }).lastStage = lastStage;
     if (recoveredEvidence !== undefined) Object.assign(failure, recoveredEvidence);
+    if (failureUsage !== undefined) Object.assign(failure, { tokenUsage: failureUsage });
     throw failure;
   }
   deps.log.info(
@@ -3423,6 +3437,7 @@ export async function runReviewAttempt(input: {
 
   const budgetSignal = parseBudgetExhaustedSignal(run.stdout);
   if (budgetSignal.ok) {
+    const failureUsage = await readFailureUsage();
     throw new BudgetExhaustedError(
       {
         kind: "budget-exhausted",
@@ -3438,6 +3453,7 @@ export async function runReviewAttempt(input: {
       `runner signalled budget exhaustion (seats ${budgetSignal.signal.seatsStopped}/${budgetSignal.signal.seatsDispatched})${lastStageNote(lastStage)}`,
       lastStage,
       recoveredEvidence,
+      failureUsage,
     );
   }
 

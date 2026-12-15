@@ -105,6 +105,9 @@ export const FAILURES: PullRequestFailure[] = [
     error_code: null,
     track_id: null,
     created_at: "2026-10-31 23:00:00",
+    token_total: null,
+    cost_usd: null,
+    rp: null,
   },
 ];
 

@@ -217,6 +217,17 @@ export const zhCNAdmin: AdminDictionary = {
       lostReplyCurrent: "下一次巡检生效值：该次审查 deadline 后 {value} 毫秒。",
       lostReplyUnreadable:
         "无法读取已存储的回执丢失窗口，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      preemptionGraceTitle: "抢占宽限窗口",
+      preemptionGraceDescription:
+        "被抢占的审查等待运行器停止的最长时间；超时后强制终止，并将该次尝试结算为失败。",
+      preemptionGraceLabel: "宽限窗口（毫秒）",
+      preemptionGraceRange: "允许范围：{min}–{max} 毫秒（{minSeconds}–{maxSeconds} 秒）。超出范围的值会被拒绝。",
+      preemptionGraceSave: "保存",
+      preemptionGraceSaved: "已保存。",
+      preemptionGraceFailed: "修改抢占宽限窗口失败。",
+      preemptionGraceCurrent: "下一次抢占生效值：{value} 毫秒。",
+      preemptionGraceUnreadable:
+        "无法读取已存储的抢占宽限窗口，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       routeWorkflowTitle: "审查路由",
       routeWorkflowDescription:
         "队列中的审查投递是否创建 Workflow 实例。由部署流水线设置，此处为只读；关闭时拒绝所有投递。",
