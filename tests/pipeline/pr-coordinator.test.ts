@@ -113,6 +113,7 @@ type MakeCoordinatorOptions = {
   dbDouble?: unknown;
   overrides?: CoordinatorOverrides;
   workflowSendError?: Error;
+  queueSendError?: Error;
 };
 
 async function makeCoordinator(options: MakeCoordinatorOptions = {}) {
@@ -125,6 +126,7 @@ async function makeCoordinator(options: MakeCoordinatorOptions = {}) {
     SANDBOX: {},
     REVIEW_QUEUE: {
       send: async (message: ReviewJobPayload) => {
+        if (options.queueSendError !== undefined) throw options.queueSendError;
         queueSends.push(message);
         return { metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } };
       },
@@ -289,6 +291,86 @@ describe("PrReviewCoordinator", () => {
       await coordinator.alarm();
       expect(queueSends).toEqual([{ ...payload, generation: 1 }]);
       expect(taskOf(ctx, "debounce")).toBeUndefined();
+    });
+  });
+
+  test("a failed queue send leaves the generation pending and the next alarm sends it", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const options: MakeCoordinatorOptions = { queueSendError: new Error("queue unavailable") };
+      const { coordinator, ctx, queueSends } = await makeCoordinator(options);
+      const payload = makePayload({ head_sha: OLD_SHA });
+
+      await coordinator.ingestPush({ payload, kind: "push", receivedAtMs: BASE });
+      await coordinator.alarm();
+      expect(queueSends).toHaveLength(0);
+      const state = ctx.store.get("state") as {
+        latest: { enqueued: boolean; generation: number };
+        pendingSinceMs: number | null;
+      };
+      expect(state.latest).toMatchObject({ enqueued: false, generation: 1 });
+      const retry = taskOf(ctx, "debounce");
+      expect(retry).toBeDefined();
+      expect(retry!.due_ms).toBeGreaterThan(BASE);
+
+      options.queueSendError = undefined;
+      clock.now = retry!.due_ms;
+      await coordinator.alarm();
+      expect(queueSends).toEqual([{ ...payload, generation: 1 }]);
+      expect(taskOf(ctx, "debounce")).toBeUndefined();
+      const after = ctx.store.get("state") as { latest: { enqueued: boolean } };
+      expect(after.latest.enqueued).toBe(true);
+    });
+  });
+
+  test("runnerLaunched refuses a lower generation and registers the current one", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const { coordinator, ctx } = await makeCoordinator();
+      const payload = makePayload({ head_sha: OLD_SHA });
+      await coordinator.ingestPush({ payload, kind: "push", receivedAtMs: BASE });
+      await coordinator.ingestPush({ payload, kind: "push", receivedAtMs: BASE + 1 });
+      const afterIngest = ctx.store.get("state") as { generation: number; active: unknown };
+      expect(afterIngest).toMatchObject({ generation: 2, active: null });
+
+      await coordinator.runnerLaunched({
+        attemptId: "attempt-stale",
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+      const afterStale = ctx.store.get("state") as { active: unknown };
+      expect(afterStale.active).toBeNull();
+      expect(taskOf(ctx, "watchdog:attempt-stale")).toBeUndefined();
+      expect(taskOf(ctx, "progress:attempt-stale")).toBeUndefined();
+
+      await coordinator.runnerLaunched({
+        attemptId: "attempt-current",
+        generation: 2,
+        headSha: NEW_SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+      await coordinator.runnerLaunched({
+        attemptId: "attempt-late",
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+      const afterLate = ctx.store.get("state") as {
+        active: { attemptId: string; generation: number } | null;
+      };
+      expect(afterLate.active).toMatchObject({
+        attemptId: "attempt-current",
+        generation: 2,
+      });
+      expect(taskOf(ctx, "watchdog:attempt-current")?.due_ms).toBe(BASE + 120_000);
+      expect(taskOf(ctx, "watchdog:attempt-late")).toBeUndefined();
     });
   });
 

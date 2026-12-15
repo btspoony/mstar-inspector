@@ -150,7 +150,7 @@ function preemptedFailure(
     headSha: summary.headSha,
     runnerReturned: true,
     message: FAILURE_SUMMARIES[code],
-    cause: "review.superseded.preempted",
+    cause: code,
     sendAttemptPublicationId: null,
     code,
     supersededByHeadSha: waited.supersededBy?.headSha ?? null,
@@ -1454,6 +1454,36 @@ export async function runReviewAttemptWorkflow(
       "launch-runner",
       { retries: { limit: 0, delay: 0 }, timeout: launchTimeoutMs },
       async (): Promise<ReviewOutcome | RunnerLaunch> => {
+        const coordinator = coordinatorOf(deps.env, coordKey) as CoordinatorRpc | null;
+        const generation = ref.payload.generation;
+        if (coordinator !== null && generation !== undefined) {
+          let current = false;
+          try {
+            current = await coordinator.isCurrent({ attemptId: ref.attemptId, generation });
+          } catch (err) {
+            deps.log.warn(
+              {
+                ...payloadIdentityFields(ref.payload),
+                attempt_id: ref.attemptId,
+                error_cause: err instanceof Error ? err.message : String(err),
+              },
+              "coordinator generation fence read failed — the attempt is refused before launch",
+            );
+          }
+          if (!current) {
+            return {
+              kind: "failed",
+              failure: {
+                ...preemptedFailure(ref, runnerSummary, {
+                  outcome: "preempted",
+                  reason: "generation",
+                  supersededBy: null,
+                }),
+                runnerReturned: false,
+              },
+            };
+          }
+        }
         reviewBoundary.lastOperation = "review.payable_read";
         if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
           await ensureRunnerConfig(ref.payload, deps);

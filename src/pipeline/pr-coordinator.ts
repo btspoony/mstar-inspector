@@ -110,6 +110,7 @@ type DrainTaskPayload = {
 
 const DRAIN_BACKOFF_SECONDS = [15, 30, 60, 120, 240] as const;
 const DRAIN_MAX_TRIES = 5;
+const QUEUE_SEND_RETRY_MS = 5_000;
 
 const consumerLog: ConsumerLog = {
   info: (fields, msg) => writeWorkerLog("info", fields, msg),
@@ -169,6 +170,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     usageWorkspaceId: string;
   }): Promise<void> {
     const state = await this.load();
+    if (args.generation < state.generation) return;
     state.active = {
       attemptId: args.attemptId,
       generation: args.generation,
@@ -196,7 +198,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
 
   async attemptFinished(args: { attemptId: string; generation: number }): Promise<void> {
     const state = await this.load();
-    if (state.active?.attemptId === args.attemptId) {
+    if (state.active?.attemptId === args.attemptId && state.active.generation === args.generation) {
       state.active = null;
       await this.deleteTask(`watchdog:${args.attemptId}`);
       await this.deleteTask(`progress:${args.attemptId}`);
@@ -357,6 +359,15 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
   ): Promise<void> {
     const latest = state.latest;
     if (latest === null) return;
+    try {
+      await this.env.REVIEW_QUEUE.send({ ...latest.payload, generation: latest.generation });
+    } catch (err) {
+      // Nothing is recorded as enqueued yet: re-arm the debounce so the next
+      // alarm retries the same generation instead of dropping the push.
+      await this.putTask("debounce", at + QUEUE_SEND_RETRY_MS);
+      await this.arm();
+      throw err;
+    }
     latest.enqueued = true;
     state.pendingSinceMs = null;
     const active = state.active;
@@ -372,12 +383,11 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     }
     await this.save(state);
     await this.arm();
-    await this.env.REVIEW_QUEUE.send({ ...latest.payload, generation: latest.generation });
     writeWorkerLog("info", {
       event: "coordinator_generation_enqueued",
       generation: latest.generation,
       head_sha: latest.payload.head_sha,
-      preempting: active !== null,
+      preempting,
     });
   }
 

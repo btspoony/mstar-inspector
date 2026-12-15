@@ -9266,7 +9266,10 @@ async function settleAttemptFailureCore(
   // failure can never adopt a Check.
   const check =
     maybeSettlement(deps, attemptId) ??
-    ((code === "review.input.oversized" || code === "review.superseded.preempted") && headSha !== null
+    ((code === "review.input.oversized" ||
+      code === "review.superseded.preempted" ||
+      code === "review.runner.unresponsive") &&
+    headSha !== null
       ? await settlementFor(deps, ref, headSha)
       : undefined);
   const sandboxMayExist = launch !== null;
@@ -9707,6 +9710,10 @@ async function settleAttemptFailureCore(
     // infrastructure fault nor a publication loss, and the approved sentence
     // carries no measurement.
     await check?.terminalize(null, "input-refused");
+  } else if (code === "review.runner.unresponsive") {
+    // A watchdog stop is an infrastructure failure, not a supersession; the
+    // author-facing Check carries the approved runner-unresponsive sentence.
+    await check?.terminalize(null, "pre-publication-failure", undefined, undefined, summary);
   } else {
     await check?.terminalize(null, "pre-publication-failure", undefined, undefined, failureDetail);
   }

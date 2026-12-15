@@ -3116,9 +3116,12 @@ describe("the detached paid step", () => {
         usageWorkspaceId: "default",
       },
     ]);
-    expect(checked).toEqual([{ attemptId: ATTEMPT_ID, generation: 7 }]);
+    expect(checked).toEqual([
+      { attemptId: ATTEMPT_ID, generation: 7 },
+      { attemptId: ATTEMPT_ID, generation: 7 },
+    ]);
     expect(finished).toEqual([{ attemptId: ATTEMPT_ID, generation: 7 }]);
-    expect(order).toEqual(["runnerLaunched", "isCurrent", "attemptFinished"]);
+    expect(order).toEqual(["isCurrent", "runnerLaunched", "isCurrent", "attemptFinished"]);
   });
 });
 
@@ -3151,6 +3154,7 @@ describe("the preempted wake path", () => {
     const terminalized: Array<{
       publicationId: string | null;
       outcome: string;
+      failureDetail?: string;
       supersededByHeadSha?: string | null;
     }> = [];
     deps.checks = {
@@ -3159,11 +3163,13 @@ describe("the preempted wake path", () => {
       terminalize: async (input: {
         publicationId: string | null;
         outcome: string;
+        failureDetail?: string;
         supersededByHeadSha?: string | null;
       }) => {
         terminalized.push({
           publicationId: input.publicationId,
           outcome: input.outcome,
+          ...(input.failureDetail === undefined ? {} : { failureDetail: input.failureDetail }),
           supersededByHeadSha: input.supersededByHeadSha,
         });
       },
@@ -3223,11 +3229,13 @@ describe("the preempted wake path", () => {
     const steps: string[] = [];
     const checked: unknown[] = [];
     let finished = 0;
+    let currentCalls = 0;
     const coordinator = {
       runnerLaunched: async () => {},
       isCurrent: async (args: unknown) => {
         checked.push(args);
-        return false;
+        currentCalls += 1;
+        return currentCalls === 1;
       },
       attemptFinished: async () => {
         finished += 1;
@@ -3257,7 +3265,10 @@ describe("the preempted wake path", () => {
     expect(steps).toContain("generation-fence");
     expect(steps).not.toContain("collect");
     expect(steps).not.toContain("publish");
-    expect(checked).toEqual([{ attemptId: ATTEMPT_ID, generation: 7 }]);
+    expect(checked).toEqual([
+      { attemptId: ATTEMPT_ID, generation: 7 },
+      { attemptId: ATTEMPT_ID, generation: 7 },
+    ]);
     expect(finished).toBe(1);
     expect(failureRows(db)).toMatchObject([
       { id: ATTEMPT_ID, error_code: "review.superseded.preempted", head_sha: SHA },
@@ -3269,5 +3280,145 @@ describe("the preempted wake path", () => {
       .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { state: string };
     expect(launch.state).toBe("persisted");
+  });
+
+  test("an old generation attempt is refused before the paid runner is launched", async () => {
+    const { h, deps, db, payload, terminalized } = await preemptFixture(makePayload({ generation: 7 }));
+    const steps: string[] = [];
+    const checked: unknown[] = [];
+    let launched = 0;
+    let finished = 0;
+    const coordinator = {
+      runnerLaunched: async () => {
+        launched += 1;
+      },
+      isCurrent: async (args: unknown) => {
+        checked.push(args);
+        return false;
+      },
+      attemptFinished: async () => {
+        finished += 1;
+      },
+    };
+    deps.env = {
+      ...deps.env,
+      PR_COORDINATOR: { idFromName: () => "coordinator-id", get: () => coordinator } as never,
+    };
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        steps.push(name);
+        return inner(name, configOrCallback, maybeCallback);
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+
+    expect(steps.filter((name) => name !== "attempt-log")).toEqual([
+      "prepare",
+      "launch-runner",
+      "settle-failure",
+      "cleanup",
+    ]);
+    expect(checked).toEqual([{ attemptId: ATTEMPT_ID, generation: 7 }]);
+    expect(launched).toBe(0);
+    expect(finished).toBe(1);
+    expect(h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH))).toHaveLength(0);
+    expect(h.sandbox.detachedRuns.size).toBe(0);
+    expect(failureRows(db)).toMatchObject([
+      { id: ATTEMPT_ID, error_code: "review.superseded.preempted", head_sha: SHA },
+    ]);
+    expect(terminalized).toEqual([
+      { publicationId: null, outcome: "preempted", supersededByHeadSha: null },
+    ]);
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string } | undefined;
+    expect(launch?.state ?? "none").not.toBe("launched");
+    expect(launch?.state ?? "none").not.toBe("persisted");
+  });
+
+  test("a current generation passes the pre-launch fence and launches the runner", async () => {
+    const { h, deps, payload } = await preemptFixture(makePayload({ generation: 8 }));
+    const checked: unknown[] = [];
+    const launched: unknown[] = [];
+    let finished = 0;
+    const coordinator = {
+      runnerLaunched: async (args: unknown) => {
+        launched.push(args);
+      },
+      isCurrent: async (args: unknown) => {
+        checked.push(args);
+        return true;
+      },
+      attemptFinished: async () => {
+        finished += 1;
+      },
+    };
+    deps.env = {
+      ...deps.env,
+      PR_COORDINATOR: { idFromName: () => "coordinator-id", get: () => coordinator } as never,
+    };
+
+    await runReviewAttemptWorkflow(
+      deps,
+      makeAttemptRef(payload, ATTEMPT_ID),
+      inlineWorkflowStep(),
+      async () => {},
+    );
+
+    expect(checked).toEqual([
+      { attemptId: ATTEMPT_ID, generation: 8 },
+      { attemptId: ATTEMPT_ID, generation: 8 },
+    ]);
+    expect(launched).toHaveLength(1);
+    expect(launched[0]).toMatchObject({ attemptId: ATTEMPT_ID, generation: 8 });
+    expect(finished).toBe(1);
+    expect(h.sandbox.markedCalls.filter((cmd) => cmd.includes(RUNNER_PATH))).toHaveLength(1);
+  });
+
+  test("a watchdog-stopped attempt re-adopts its Check and terminalizes it as unresponsive", async () => {
+    const { deps, db, payload, terminalized } = await preemptFixture();
+    const steps: string[] = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        steps.push(name);
+        if (name === "settle-failure") deps.checkSettlements.clear();
+        return inner(name, configOrCallback, maybeCallback);
+      },
+      waitForEvent: async () => ({
+        type: "runner-settled",
+        payload: { outcome: "preempted", reason: "watchdog", supersededBy: null },
+      }),
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+
+    expect(steps).not.toContain("collect");
+    expect(steps).not.toContain("publish");
+    expect(failureRows(db)).toMatchObject([
+      { id: ATTEMPT_ID, error_code: "review.runner.unresponsive", head_sha: SHA },
+    ]);
+    expect(terminalized).toEqual([
+      {
+        publicationId: null,
+        outcome: "pre-publication-failure",
+        failureDetail: FAILURE_SUMMARIES["review.runner.unresponsive"],
+        supersededByHeadSha: undefined,
+      },
+    ]);
   });
 });
