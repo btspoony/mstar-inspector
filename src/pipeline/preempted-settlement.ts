@@ -1,0 +1,80 @@
+import { FAILURE_SUMMARIES } from "../contracts/failure-codes";
+import type { ReviewJobPayload } from "../contracts/review-job";
+import { settlementFailureRowStatement } from "../store/failure-store";
+import { terminalSettlementStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
+import type { D1Like } from "../store/types";
+import { validateTokenUsageDoc } from "../../packages/shared/src/token-usage-wire";
+import { launchVerdict, readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
+import type { PreemptOutcome } from "./sandbox";
+
+export type PreemptedSettlement =
+  | { kind: "settled"; usageRows: number }
+  | { kind: "refused"; reason: "not-launched" | "unusable-document" };
+
+/**
+ * Settle one preempted attempt: failure row, launched→failed transition and
+ * attributable token usage in ONE batch. A row that is not `launched`, or a
+ * usage document that cannot be trusted, refuses with zero writes so the
+ * caller falls back to the ordinary failure path.
+ */
+export async function settlePreemptedAttempt(
+  db: D1Like,
+  input: {
+    attemptId: string;
+    payload: ReviewJobPayload;
+    workspaceId: string | null;
+    tokenUsage: string | null;
+    launchNonce: string | null;
+    mode: Extract<PreemptOutcome, { kind: "preempted" }>["mode"];
+  },
+  nowMs: number,
+): Promise<PreemptedSettlement> {
+  const verdict = launchVerdict(await readReviewLaunch(db, input.attemptId));
+  if (verdict.kind !== "paid-unknown") return { kind: "refused", reason: "not-launched" };
+
+  let usage: ReviewTokenUsageWrite | null = null;
+  if (input.tokenUsage !== null && input.tokenUsage.trim() !== "") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(input.tokenUsage);
+    } catch {
+      return { kind: "refused", reason: "unusable-document" };
+    }
+    const gate = validateTokenUsageDoc(parsed);
+    if (!gate.ok) return { kind: "refused", reason: "unusable-document" };
+    if (input.launchNonce !== null && gate.doc.nonce !== input.launchNonce) {
+      return { kind: "refused", reason: "unusable-document" };
+    }
+    if (input.workspaceId !== null) {
+      usage = {
+        attemptId: input.attemptId,
+        targetId: input.payload.targetId,
+        workspaceId: input.workspaceId,
+        occurredAt: new Date(nowMs).toISOString(),
+        buckets: gate.doc.buckets,
+      };
+    }
+  }
+
+  const failureRow = settlementFailureRowStatement(
+    db,
+    {
+      target_id: input.payload.targetId,
+      installation_id: input.payload.installation_id,
+      owner: input.payload.owner,
+      repo: input.payload.repo,
+      pr_number: input.payload.pr_number,
+      head_sha: "",
+      stage: "pipeline",
+      error: `preempted: ${input.mode}`,
+      code: "review.superseded.preempted",
+      id: input.attemptId,
+      trackId: input.attemptId,
+      message: FAILURE_SUMMARIES["review.superseded.preempted"],
+    },
+    input.attemptId,
+  );
+  const launchFailed = recordReviewFailureStatement(db, input.attemptId, nowMs);
+  const results = await db.batch(terminalSettlementStatements(db, { failureRow, launchFailed, usage }));
+  return { kind: "settled", usageRows: Math.max(0, results.length - 2) };
+}

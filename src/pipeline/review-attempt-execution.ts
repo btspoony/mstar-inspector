@@ -43,9 +43,12 @@ import {
 } from "../store/review-input-store";
 import { planReviewInputManifest } from "../store/review-input-manifest";
 import {
+  settlementFailureRowStatement,
   type FailureStage,
   type FailureStore,
+  type ReviewFailureInput,
 } from "../store/failure-store";
+import { terminalSettlementStatements } from "../store/token-usage-store";
 import {
   hasUsageEventForExecutionToken,
   chargeUsage,
@@ -9122,6 +9125,40 @@ async function settleAttemptFailureCore(
   }
   let durableOutcome = false;
   let failureRowInserted: boolean | undefined;
+  const usageWorkspaceId: string | undefined = ref.usageWorkspaceId;
+  /**
+   * Record the terminal failure. With the paid state observed, the failure row,
+   * the launched→failed transition and any attributable usage land in ONE batch;
+   * without it, the launch stays `launched` and only today's row is written.
+   */
+  const settleFailureRecord = async (input: ReviewFailureInput): Promise<boolean> => {
+    if (!paidStateObserved) {
+      await deps.failureStore.record(input);
+      return true;
+    }
+    const db = deps.env.DB as unknown as D1Like;
+    const now = Date.now();
+    const results = await db.batch(
+      terminalSettlementStatements(db, {
+        failureRow: settlementFailureRowStatement(db, input, attemptId),
+        launchFailed: recordReviewFailureStatement(db, attemptId, now),
+        usage:
+          failure.tokenUsage === undefined || usageWorkspaceId === undefined
+            ? null
+            : {
+                attemptId,
+                targetId: payload.targetId,
+                workspaceId: usageWorkspaceId,
+                occurredAt: new Date(now).toISOString(),
+                buckets: failure.tokenUsage,
+              },
+      }),
+    );
+    return (
+      results[0]?.meta.changes === 1 ||
+      (await db.prepare("SELECT 1 AS present FROM review_failures WHERE id = ?").bind(attemptId).first()) !== null
+    );
+  };
   /**
    * Give this invocation the Check authority its conclusion needs. A claim made
    * inside the attempt's frozen deadline holds a lease capped AT that instant,
@@ -9232,7 +9269,7 @@ async function settleAttemptFailureCore(
       detail: budgetDetail,
     });
     try {
-      await deps.failureStore.record({
+      durableOutcome = await settleFailureRecord({
         target_id: payload.targetId,
         installation_id: payload.installation_id,
         owner: payload.owner,
@@ -9246,7 +9283,6 @@ async function settleAttemptFailureCore(
         message: summary,
         error: budgetDetail,
       });
-      durableOutcome = true;
     } catch (recordErr) {
       const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
       deps.log.warn(
@@ -9280,7 +9316,6 @@ async function settleAttemptFailureCore(
       return done({ kind: "unknown" });
     }
     await recordUnresolvedHeadDebt(deps, ref, failure);
-    if (paidStateObserved) await releaseLaunch();
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
     await markSettled(["failure-row"]);
     return done({ kind: "budget-exhausted", outcome: budgetOutcome });
@@ -9369,7 +9404,7 @@ async function settleAttemptFailureCore(
         return { outcome: { kind: "unknown" }, errorClass: sanitizedErrorClass ?? null, failureRowInserted: false };
       }
     } else {
-      await deps.failureStore.record({
+      durableOutcome = await settleFailureRecord({
         target_id: payload.targetId,
         installation_id: payload.installation_id,
         owner: payload.owner,
@@ -9383,7 +9418,6 @@ async function settleAttemptFailureCore(
         message: summary,
         error: redactedDetail,
       });
-      durableOutcome = true;
     }
   } catch (recordErr) {
     const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
@@ -9418,7 +9452,7 @@ async function settleAttemptFailureCore(
     return done({ kind: "unknown" });
   }
   await recordUnresolvedHeadDebt(deps, ref, failure);
-  if (paidStateObserved && durableOutcome) {
+  if (expiry !== undefined && paidStateObserved && durableOutcome) {
     await releaseLaunch();
   }
   // The Check carries the PUBLISHABLE half — phase, stage, class, attempt —

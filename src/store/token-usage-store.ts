@@ -88,3 +88,22 @@ export function tokenUsageStatements(db: D1Like, write: ReviewTokenUsageWrite): 
   ];
 }
 
+/** The caller-built pieces of one attempt's terminal settlement batch. */
+export type TerminalSettlementInput = {
+  /** The caller-built review_failures INSERT (ON CONFLICT(id) DO NOTHING). */
+  failureRow: D1StatementLike;
+  /** The caller-built launched→failed UPDATE. */
+  launchFailed: D1StatementLike;
+  /** `null` when no attributable usage was readable — then no usage statement is emitted. */
+  usage: ReviewTokenUsageWrite | null;
+};
+
+/** ONE transaction, in this order: the failure row, the launch transition, then the usage delete+upserts. */
+export function terminalSettlementStatements(db: D1Like, input: TerminalSettlementInput): D1StatementLike[] {
+  return [
+    input.failureRow,
+    input.launchFailed,
+    ...(input.usage === null ? [] : tokenUsageStatements(db, input.usage)),
+  ];
+}
+

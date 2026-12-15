@@ -1,0 +1,210 @@
+import { describe, expect, test } from "bun:test";
+import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
+import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import { settlePreemptedAttempt } from "../../src/pipeline/preempted-settlement";
+
+const ATTEMPT = "attempt-preempted-1";
+const TARGET = "target-preempted";
+const WORKSPACE = "workspace-preempted";
+const NONCE = "preempt-launch-nonce";
+const NOW_MS = 1_750_000_000_000;
+
+const BUCKETS = [
+  { provider: "ark", model: "deepseek-v4-flash", input: 100, output: 40, cacheRead: 10, cacheWrite: 5, total: 155, requests: 3, costUsd: 0.0123 },
+  { provider: "openai", model: "gpt-5.2", input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, requests: 1, costUsd: 0.0004 },
+];
+
+const PAYLOAD: ReviewJobPayload = {
+  installation_id: 123,
+  owner: "acme",
+  repo: "widgets",
+  pr_number: 42,
+  head_sha: "a".repeat(40),
+  action: "opened",
+  triggered_by: "pull_request",
+  botRef: { appId: "bot-preempt", botId: "bot-preempt" },
+  targetId: TARGET,
+};
+
+function tokenDoc(nonce: string): string {
+  return JSON.stringify({ version: 1, nonce, buckets: BUCKETS });
+}
+
+function freshDb(): TestD1 {
+  const db = createMigratedTestD1();
+  seedBot(db, "bot-preempt", 9201);
+  seedTarget(db, "bot-preempt", { id: TARGET });
+  return db;
+}
+
+function seedLaunch(db: TestD1, state: "launched" | "provisioned"): void {
+  db.raw
+    .prepare("INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms) VALUES (?, ?, 100, ?)")
+    .run(ATTEMPT, state, state === "launched" ? 200 : null);
+}
+
+function rowCount(db: TestD1, table: "review_failures" | "review_token_usage"): number {
+  const row = db.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number } | null;
+  return row?.n ?? 0;
+}
+
+describe("settlePreemptedAttempt", () => {
+  test("a preempted attempt with a valid document settles the halt code, the failed transition and the usage rows", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: tokenDoc(NONCE),
+        launchNonce: NONCE,
+        mode: "exec-kill",
+      },
+      NOW_MS,
+    );
+
+    expect(result).toEqual({ kind: "settled", usageRows: 3 });
+    expect(db.raw.query("SELECT * FROM review_failures WHERE id = ?").get(ATTEMPT)).toMatchObject({
+      id: ATTEMPT,
+      target_id: TARGET,
+      installation_id: PAYLOAD.installation_id,
+      owner: PAYLOAD.owner,
+      repo: PAYLOAD.repo,
+      pr_number: PAYLOAD.pr_number,
+      head_sha: "",
+      stage: "pipeline",
+      error: "preempted: exec-kill",
+      error_code: "review.superseded.preempted",
+      track_id: ATTEMPT,
+      message: FAILURE_SUMMARIES["review.superseded.preempted"],
+    });
+    expect(
+      db.raw
+        .query("SELECT state, failed_at_ms, result_outcome FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT),
+    ).toEqual({ state: "failed", failed_at_ms: NOW_MS, result_outcome: "failed" });
+    const rows = db.raw
+      .query(
+        "SELECT provider, model, target_id, workspace_id, total_tokens, occurred_at FROM review_token_usage WHERE attempt_id = ? ORDER BY provider, model",
+      )
+      .all(ATTEMPT) as Array<Record<string, unknown>>;
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      provider: "ark",
+      model: "deepseek-v4-flash",
+      target_id: TARGET,
+      workspace_id: WORKSPACE,
+      total_tokens: 155,
+      occurred_at: new Date(NOW_MS).toISOString(),
+    });
+    expect(rows[1]).toMatchObject({ provider: "openai", model: "gpt-5.2", total_tokens: 10 });
+  });
+
+  test("with no document it writes the failure row and the transition and no usage row", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: null,
+        launchNonce: NONCE,
+        mode: "pgid-kill",
+      },
+      NOW_MS,
+    );
+
+    expect(result).toEqual({ kind: "settled", usageRows: 0 });
+    expect(rowCount(db, "review_failures")).toBe(1);
+    expect(
+      db.raw.query("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?").get(ATTEMPT),
+    ).toEqual({ state: "failed", result_outcome: "failed" });
+    expect(rowCount(db, "review_token_usage")).toBe(0);
+  });
+
+  test("a launchNonce mismatch is refused as unusable-document with zero writes", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: tokenDoc("a-foreign-run"),
+        launchNonce: NONCE,
+        mode: "forced-kill",
+      },
+      NOW_MS,
+    );
+
+    expect(result).toEqual({ kind: "refused", reason: "unusable-document" });
+    expect(rowCount(db, "review_failures")).toBe(0);
+    expect(rowCount(db, "review_token_usage")).toBe(0);
+    expect(
+      db.raw.query("SELECT state, failed_at_ms FROM review_launches WHERE attempt_id = ?").get(ATTEMPT),
+    ).toEqual({ state: "launched", failed_at_ms: null });
+  });
+
+  test("an unparseable document is refused as unusable-document with zero writes", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: "{not json",
+        launchNonce: NONCE,
+        mode: "exec-kill",
+      },
+      NOW_MS,
+    );
+
+    expect(result).toEqual({ kind: "refused", reason: "unusable-document" });
+    expect(rowCount(db, "review_failures")).toBe(0);
+    expect(rowCount(db, "review_token_usage")).toBe(0);
+    expect(
+      db.raw.query("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT),
+    ).toEqual({ state: "launched" });
+  });
+
+  test("a row not in launched is refused as not-launched with zero writes", async () => {
+    for (const state of ["provisioned", "absent"] as const) {
+      const db = freshDb();
+      if (state !== "absent") seedLaunch(db, state);
+
+      const result = await settlePreemptedAttempt(
+        db,
+        {
+          attemptId: ATTEMPT,
+          payload: PAYLOAD,
+          workspaceId: WORKSPACE,
+          tokenUsage: tokenDoc(NONCE),
+          launchNonce: NONCE,
+          mode: "exec-kill",
+        },
+        NOW_MS,
+      );
+
+      expect(result).toEqual({ kind: "refused", reason: "not-launched" });
+      expect(rowCount(db, "review_failures")).toBe(0);
+      expect(rowCount(db, "review_token_usage")).toBe(0);
+      if (state !== "absent") {
+        expect(
+          db.raw.query("SELECT state, failed_at_ms FROM review_launches WHERE attempt_id = ?").get(ATTEMPT),
+        ).toEqual({ state: "provisioned", failed_at_ms: null });
+      }
+    }
+  });
+});
