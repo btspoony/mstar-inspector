@@ -176,24 +176,26 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     payload: ReviewJobPayload;
     usageWorkspaceId: string;
   }): Promise<void> {
-    const state = await this.load();
-    if (args.generation < state.generation) return;
-    state.active = {
-      attemptId: args.attemptId,
-      generation: args.generation,
-      headSha: args.headSha,
-      launchedMs: args.startedAtMs,
-      payload: args.payload,
-      usageWorkspaceId: args.usageWorkspaceId,
-      preemptedAtMs: null,
-      preemptReason: null,
-      lastOutputAtMs: null,
-    };
     const [heartbeat, progress] = await Promise.all([
       getLivenessHeartbeatTimeoutMs(this.env.DB),
       getCheckProgressIntervalMs(this.env.DB),
     ]);
-    await this.save(state);
+    const applied = await this.updateState((fresh) => {
+      if (args.generation < fresh.generation) return false;
+      fresh.active = {
+        attemptId: args.attemptId,
+        generation: args.generation,
+        headSha: args.headSha,
+        launchedMs: args.startedAtMs,
+        payload: args.payload,
+        usageWorkspaceId: args.usageWorkspaceId,
+        preemptedAtMs: null,
+        preemptReason: null,
+        lastOutputAtMs: null,
+      };
+      return true;
+    });
+    if (!applied) return;
     await this.putTask(`watchdog:${args.attemptId}`, args.startedAtMs + heartbeat.heartbeatTimeoutMs);
     await this.putTask(`progress:${args.attemptId}`, args.startedAtMs + progress.progressIntervalMs);
     await this.arm();
@@ -298,6 +300,14 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     await this.ctx.storage.put("state", state);
   }
 
+  /** Load, mutate synchronously, save. External I/O must happen before calling this. */
+  private async updateState<T>(mutate: (state: PrState) => T): Promise<T> {
+    const state = await this.load();
+    const result = mutate(state);
+    await this.save(state);
+    return result;
+  }
+
   private async putTask(name: string, dueMs: number, payload?: unknown): Promise<void> {
     await this.ctx.storage.put(
       `task:${name}`,
@@ -341,6 +351,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     const state = await this.load();
     const latest = state.latest;
     if (latest === null || latest.enqueued) return;
+    const generation = latest.generation;
 
     const deps = this.processDeps();
     const db = deps.env.DB;
@@ -354,6 +365,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     const settings = await readMultiPushSettings(db, workspaceId, settingsLog);
 
     if (latest.kind === "explicit") {
+      let payload = latest.payload;
       try {
         const live = await deps.selectPrHead({
           targetId: latest.payload.targetId,
@@ -362,69 +374,97 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
           prNumber: latest.payload.pr_number,
         });
         if (live?.headSha) {
-          latest.payload = {
-            ...latest.payload,
+          payload = {
+            ...payload,
             head_sha: live.headSha,
-            head_at: live.headAt ?? latest.payload.head_at,
+            head_at: live.headAt ?? payload.head_at,
           };
         }
       } catch (err) {
         writeWorkerLog("warn", { event: "coordinator_explicit_head_failed", cause: errorMessage(err) });
       }
-      await this.fire(state, settings, now, true);
+      await this.fire(generation, payload, settings, now, true);
       return;
     }
 
-    if (state.active !== null && settings.strategy === "coalesce_wait") return;
-    const due = Math.min(
-      state.lastPushMs + settings.debounceMs,
-      (state.pendingSinceMs ?? state.lastPushMs) + 4 * settings.debounceMs,
-    );
-    if (state.active === null || due <= now) {
-      await this.fire(state, settings, now, false);
+    const decision = await this.updateState((fresh) => {
+      const freshLatest = fresh.latest;
+      if (freshLatest === null || freshLatest.generation !== generation || freshLatest.enqueued) {
+        return { kind: "skip" as const };
+      }
+      if (fresh.active !== null && settings.strategy === "coalesce_wait") return { kind: "skip" as const };
+      const due = Math.min(
+        fresh.lastPushMs + settings.debounceMs,
+        (fresh.pendingSinceMs ?? fresh.lastPushMs) + 4 * settings.debounceMs,
+      );
+      if (fresh.active === null || due <= now) {
+        return { kind: "fire" as const, payload: freshLatest.payload };
+      }
+      return { kind: "defer" as const, due };
+    });
+    if (decision.kind === "skip") return;
+    if (decision.kind === "defer") {
+      await this.putTask("debounce", decision.due);
+      await this.arm();
       return;
     }
-    await this.putTask("debounce", due);
-    await this.arm();
+    await this.fire(generation, decision.payload, settings, now, false);
   }
 
   private async fire(
-    state: PrState,
+    generation: number,
+    payload: ReviewJobPayload,
     settings: MultiPushSettingsRead,
     at: number,
     preemptAlways: boolean,
   ): Promise<void> {
-    const latest = state.latest;
-    if (latest === null) return;
+    const current = await this.load();
+    if (current.latest === null || current.latest.generation !== generation || current.latest.enqueued) {
+      return;
+    }
     try {
-      await this.env.REVIEW_QUEUE.send({ ...latest.payload, generation: latest.generation });
+      await this.env.REVIEW_QUEUE.send({ ...payload, generation });
     } catch (err) {
       // Nothing is recorded as enqueued yet: re-arm the debounce so the next
       // alarm retries the same generation instead of dropping the push.
-      await this.putTask("debounce", at + QUEUE_SEND_RETRY_MS);
-      await this.arm();
+      const sameGeneration = await this.updateState(
+        (fresh) =>
+          fresh.latest !== null && fresh.latest.generation === generation && !fresh.latest.enqueued,
+      );
+      if (sameGeneration) {
+        await this.putTask("debounce", at + QUEUE_SEND_RETRY_MS);
+        await this.arm();
+      }
       throw err;
     }
-    latest.enqueued = true;
-    state.pendingSinceMs = null;
-    const active = state.active;
-    const preempting = active !== null && (preemptAlways || settings.strategy === "preempt");
-    if (active !== null && preempting) {
-      await this.putTask("preempt", at, {
-        attemptId: active.attemptId,
-        generation: active.generation,
-        payload: active.payload,
-        usageWorkspaceId: active.usageWorkspaceId,
-        reason: "generation",
-      } satisfies PreemptTaskPayload);
+    const recorded = await this.updateState((fresh) => {
+      if (fresh.latest === null || fresh.latest.generation !== generation) return null;
+      fresh.latest = { ...fresh.latest, payload, enqueued: true };
+      fresh.pendingSinceMs = null;
+      const active = fresh.active;
+      const preempting = active !== null && (preemptAlways || settings.strategy === "preempt");
+      const preemptTask =
+        active !== null && preempting
+          ? ({
+              attemptId: active.attemptId,
+              generation: active.generation,
+              payload: active.payload,
+              usageWorkspaceId: active.usageWorkspaceId,
+              reason: "generation",
+            } satisfies PreemptTaskPayload)
+          : null;
+      return { preempting, preemptTask };
+    });
+    if (recorded === null) return;
+    if (recorded.preemptTask !== null) {
+      await this.putTask("preempt", at, recorded.preemptTask);
     }
-    await this.save(state);
     await this.arm();
     writeWorkerLog("info", {
       event: "coordinator_generation_enqueued",
-      generation: latest.generation,
-      head_sha: latest.payload.head_sha,
-      preempting,
+      generation,
+      head_sha: payload.head_sha,
+      preempting: recorded.preempting,
     });
   }
 
@@ -437,16 +477,19 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
   }
 
   private async dispatchPreempt(payload: PreemptTaskPayload, now: number): Promise<void> {
-    const state = await this.load();
-    if (
-      state.active === null ||
-      state.active.attemptId !== payload.attemptId ||
-      state.active.preemptedAtMs !== null
-    ) {
-      return;
-    }
-    state.active.preemptedAtMs = now;
-    state.active.preemptReason = payload.reason;
+    const claimed = await this.updateState((fresh) => {
+      if (
+        fresh.active === null ||
+        fresh.active.attemptId !== payload.attemptId ||
+        fresh.active.preemptedAtMs !== null
+      ) {
+        return false;
+      }
+      fresh.active.preemptedAtMs = now;
+      fresh.active.preemptReason = payload.reason;
+      return true;
+    });
+    if (!claimed) return;
     await this.deleteTask(`watchdog:${payload.attemptId}`);
     await this.deleteTask(`progress:${payload.attemptId}`);
     await this.putTask(`drain:${payload.attemptId}`, now + 15_000, {
@@ -457,7 +500,6 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
       tries: 1,
       reason: payload.reason,
     } satisfies DrainTaskPayload);
-    await this.save(state);
     await this.arm();
 
     const deps = this.processDeps();
@@ -481,6 +523,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
       await this.deleteTask(`drain:${payload.attemptId}`);
       await this.arm();
     }
+    const latest = await this.load();
     await this.sendRunnerSettled(
       payload.attemptId,
       {
@@ -488,7 +531,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
         reason: payload.reason,
         supersededBy:
           payload.reason === "generation"
-            ? { generation: state.generation, headSha: state.latest?.payload.head_sha ?? null }
+            ? { generation: latest.generation, headSha: latest.latest?.payload.head_sha ?? null }
             : null,
       },
       "coordinator_preempt_event_failed",
@@ -501,6 +544,11 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     if (active === null || active.attemptId !== attemptId || active.preemptedAtMs !== null) return;
     const heartbeat = await getLivenessHeartbeatTimeoutMs(this.env.DB);
     const period = heartbeat.heartbeatTimeoutMs;
+    const stillActive = () =>
+      this.updateState(
+        (fresh) =>
+          fresh.active !== null && fresh.active.attemptId === attemptId && fresh.active.preemptedAtMs === null,
+      );
     let observed: SandboxObservation;
     try {
       const deps = this.processDeps();
@@ -514,13 +562,17 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
         attempt_id: attemptId,
         cause: errorMessage(err),
       });
-      await this.putTask(`watchdog:${attemptId}`, now + period);
-      await this.arm();
+      if (await stillActive()) {
+        await this.putTask(`watchdog:${attemptId}`, now + period);
+        await this.arm();
+      }
       return;
     }
     if (observed.state === "unavailable") {
-      await this.putTask(`watchdog:${attemptId}`, now + period);
-      await this.arm();
+      if (await stillActive()) {
+        await this.putTask(`watchdog:${attemptId}`, now + period);
+        await this.arm();
+      }
       return;
     }
     if (observed.state === "exited" || observed.state === "lost") {
@@ -529,23 +581,49 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
         { outcome: "settled", source: "watchdog" },
         "coordinator_watchdog_event_failed",
       );
-      await this.putTask(`watchdog:${attemptId}`, now + period);
-      await this.arm();
+      if (await stillActive()) {
+        await this.putTask(`watchdog:${attemptId}`, now + period);
+        await this.arm();
+      }
       return;
     }
     if (observed.lastOutputAtMs !== null && now - observed.lastOutputAtMs > period) {
-      await this.putTask("preempt", now, {
-        attemptId,
-        generation: active.generation,
-        payload: active.payload,
-        usageWorkspaceId: active.usageWorkspaceId,
-        reason: "watchdog",
-      } satisfies PreemptTaskPayload);
-      await this.arm();
+      const preemptTask = await this.updateState((fresh) => {
+        const freshActive = fresh.active;
+        if (
+          freshActive === null ||
+          freshActive.attemptId !== attemptId ||
+          freshActive.preemptedAtMs !== null
+        ) {
+          return null;
+        }
+        return {
+          attemptId,
+          generation: freshActive.generation,
+          payload: freshActive.payload,
+          usageWorkspaceId: freshActive.usageWorkspaceId,
+          reason: "watchdog",
+        } satisfies PreemptTaskPayload;
+      });
+      if (preemptTask !== null) {
+        await this.putTask("preempt", now, preemptTask);
+        await this.arm();
+      }
       return;
     }
-    active.lastOutputAtMs = observed.lastOutputAtMs;
-    await this.save(state);
+    const updated = await this.updateState((fresh) => {
+      const freshActive = fresh.active;
+      if (
+        freshActive === null ||
+        freshActive.attemptId !== attemptId ||
+        freshActive.preemptedAtMs !== null
+      ) {
+        return false;
+      }
+      freshActive.lastOutputAtMs = observed.lastOutputAtMs;
+      return true;
+    });
+    if (!updated) return;
     await this.putTask(`watchdog:${attemptId}`, now + period);
     await this.arm();
   }
@@ -556,28 +634,45 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     if (active === null || active.attemptId !== attemptId || active.preemptedAtMs !== null) return;
     const progress = await getCheckProgressIntervalMs(this.env.DB);
     const interval = progress.progressIntervalMs;
-    if (now - state.lastCheckPatchMs < interval) {
+    const plan = await this.updateState((fresh) => {
+      const freshActive = fresh.active;
+      if (
+        freshActive === null ||
+        freshActive.attemptId !== attemptId ||
+        freshActive.preemptedAtMs !== null
+      ) {
+        return null;
+      }
+      if (now - fresh.lastCheckPatchMs < interval) return "defer" as const;
+      return {
+        headSha: freshActive.headSha,
+        launchedMs: freshActive.launchedMs,
+        payload: freshActive.payload,
+      };
+    });
+    if (plan === null) return;
+    if (plan === "defer") {
       await this.putTask(`progress:${attemptId}`, now + interval);
       await this.arm();
       return;
     }
-    const summary = CHECK_SUMMARIES.progress(active.headSha.slice(0, 7), now - active.launchedMs);
+    const summary = CHECK_SUMMARIES.progress(plan.headSha.slice(0, 7), now - plan.launchedMs);
     const deps = this.processDeps();
     const budgets = await readCheckBudgets(this.env.DB, budgetsLog);
     const checks = deps.checks as Partial<CheckLifecycle> | undefined;
     const step = Promise.resolve().then(async () => {
-      if (this.overrides.checks === undefined) await primeCheckAdapter(deps, active.payload);
+      if (this.overrides.checks === undefined) await primeCheckAdapter(deps, plan.payload);
       return (
         checks?.markProgress?.({
           scope: {
-            appId: active.payload.botRef.appId,
-            installationId: active.payload.installation_id,
-            owner: active.payload.owner,
-            repo: active.payload.repo,
-            prNumber: active.payload.pr_number,
+            appId: plan.payload.botRef.appId,
+            installationId: plan.payload.installation_id,
+            owner: plan.payload.owner,
+            repo: plan.payload.repo,
+            prNumber: plan.payload.pr_number,
           },
-          headSha: active.headSha,
-          attachDeliveryId: active.payload.attachDeliveryId,
+          headSha: plan.headSha,
+          attachDeliveryId: plan.payload.attachDeliveryId,
           summary,
           updateBudgetMs: budgets.updateMs,
           warn: (detail) => {
@@ -599,8 +694,19 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
         cause: errorMessage(err),
       });
     }
-    state.lastCheckPatchMs = now;
-    await this.save(state);
+    const updated = await this.updateState((fresh) => {
+      const freshActive = fresh.active;
+      if (
+        freshActive === null ||
+        freshActive.attemptId !== attemptId ||
+        freshActive.preemptedAtMs !== null
+      ) {
+        return false;
+      }
+      fresh.lastCheckPatchMs = now;
+      return true;
+    });
+    if (!updated) return;
     await this.putTask(`progress:${attemptId}`, now + interval);
     await this.arm();
   }
