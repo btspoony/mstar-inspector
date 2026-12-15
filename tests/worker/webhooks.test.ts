@@ -298,9 +298,20 @@ describe("classifyEvent — pull_request whitelist", () => {
     });
   }
 
-  test("pull_request.closed is ignored (200, no job)", () => {
+  test("pull_request.closed yields pr-closed (200, no job)", () => {
     const outcome = classifyEvent("pull_request", pullRequestBody("closed"));
-    expect(outcome).toEqual({ kind: "ignore", reason: "pull_request action closed is not whitelisted" });
+    expect(outcome).toEqual({
+      kind: "pr-closed",
+      installationId: 123,
+      owner: "test-owner",
+      repo: "test-repo",
+      prNumber: 42,
+    });
+  });
+
+  test("malformed pull_request.closed with missing required fields is rejected with 400", () => {
+    const outcome = classifyEvent("pull_request", pullRequestBody("closed", { installation: null }));
+    expect(outcome).toEqual({ kind: "reject", status: 400, reason: "pull_request payload missing required fields" });
   });
 
   test("pull_request.labeled is ignored", () => {
@@ -400,14 +411,20 @@ describe("classifyEvent — review trigger mode matrix (spec §2.1, exhaustive)"
     }
   }
 
-  test("pull_request.closed by a [bot] author → the action reason (whitelist runs first)", () => {
+  test("pull_request.closed by a [bot] author still yields pr-closed (closed runs before the author guard)", () => {
     const outcome = classifyEvent(
       "pull_request",
       pullRequestBody("closed", {
         pull_request: { number: 42, head: { sha: HEAD_SHA }, user: { login: "dependabot[bot]" } },
       }),
     );
-    expect(outcome).toEqual({ kind: "ignore", reason: "pull_request action closed is not whitelisted" });
+    expect(outcome).toEqual({
+      kind: "pr-closed",
+      installationId: 123,
+      owner: "test-owner",
+      repo: "test-repo",
+      prNumber: 42,
+    });
   });
 
   test("malformed payload by a [bot] author still rejects 400 (reject outranks the bot guard)", () => {
@@ -438,12 +455,18 @@ describe("classifyEvent — review trigger mode matrix (spec §2.1, exhaustive)"
   }
 
   for (const mode of MODES) {
-    test(`${mode} × pull_request.closed (never whitelisted) → the action reason, not a mode reason`, () => {
+    test(`${mode} × pull_request.closed → pr-closed, not a mode reason`, () => {
       const outcome = classifyEvent("pull_request", pullRequestBody("closed"), undefined, {
         mode,
         appSlug: APP_SLUG,
       });
-      expect(outcome).toEqual({ kind: "ignore", reason: "pull_request action closed is not whitelisted" });
+      expect(outcome).toEqual({
+        kind: "pr-closed",
+        installationId: 123,
+        owner: "test-owner",
+        repo: "test-repo",
+        prNumber: 42,
+      });
     });
     test(`${mode} × malformed payload still rejects 400 (reject set is mode-invariant)`, () => {
       const outcome = classifyEvent("pull_request", pullRequestBody("opened", { installation: null }), undefined, {
