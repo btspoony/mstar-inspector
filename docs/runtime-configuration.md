@@ -207,8 +207,9 @@ secrets; they stay out of this inventory because they are not tuning parameters
 ### Review depth
 
 The effective `review_level` (and the operator default it falls through to)
-selects three bounds — the runner budget and the guard TTL derived in
-`src/review-budget.ts`, and the retry schedule in `src/pipeline/consumer.ts`:
+selects two bounds — the runner budget and the guard TTL derived in
+`src/review-budget.ts`; the cap-only retry schedule in `src/pipeline/consumer.ts`
+is the same five rungs for every level:
 
 | Level | Tenant label | Orchestration | Runner budget | `review_inflight` TTL |
 |---|---|---|---|---|
@@ -216,13 +217,14 @@ selects three bounds — the runner budget and the guard TTL derived in
 | `default` | Standard | Bun fan-out, 2 seats | 600 s | 2412 s |
 | `deep` | Deep | one parent session, no seat split | 646 s | 2458 s |
 
-`runnerTimeoutMs`, `reviewGuardTtlSeconds` and `guardRetryDelaysSeconds` are the
-only consumers of the tier. The review's Check window and attempt lease are the
-same constant (`CHECK_WINDOW_MS`, the 900,000 ms round budget) measured from
-each claim's or adoption's own begin instant — a claim is not bound to the
-invocation that opened it. The resolved tier rides the `guard-held` outcome,
-so the retry path never re-reads it. An off-vocabulary stored value is treated
-as absent, never a throw: a review must still run.
+`runnerTimeoutMs` and `reviewGuardTtlSeconds` are the tier's consumers; the
+cap-only `CAP_RETRY_DELAYS_SECONDS` ladder is not tier-specific. The review's
+Check window and attempt lease are the same constant (`CHECK_WINDOW_MS`, the
+900,000 ms round budget) measured from each claim's or adoption's own begin
+instant — a claim is not bound to the invocation that opened it. The resolved
+tier still rides the `guard-held` outcome for diagnostics, but the retry path
+uses the cap-only ladder and never re-reads it. An off-vocabulary stored value
+is treated as absent, never a throw: a review must still run.
 
 ## Deploy-time layer — `wrangler.jsonc`
 
