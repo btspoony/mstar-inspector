@@ -1,6 +1,10 @@
 import { RECONCILE_DEFAULTS, RECONCILE_LIMITS, RECONCILE_RULES } from "../contracts/reconcile-settings";
 import { describe, expect, test } from "bun:test";
 import {
+  CHECK_PROGRESS_DEFAULT_MS,
+  CHECK_PROGRESS_KEY,
+  CHECK_PROGRESS_MAX_MS,
+  CHECK_PROGRESS_MIN_MS,
   CHECK_TERMINALIZE_DEFAULT,
   CHECK_TERMINALIZE_KEY,
   CHECK_UPDATE_DEFAULT,
@@ -12,6 +16,14 @@ import {
   COMMENT_CLAIM_RETRY_DEFAULT,
   COMMENT_CLAIM_RETRY_KEY,
   CONCURRENCY_MIN,
+  DRAIN_CUSHION_DEFAULT,
+  DRAIN_CUSHION_KEY,
+  DRAIN_CUSHION_MAX,
+  DRAIN_CUSHION_MIN,
+  LIVENESS_HEARTBEAT_TIMEOUT_DEFAULT_MS,
+  LIVENESS_HEARTBEAT_TIMEOUT_KEY,
+  LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
+  LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
   PREEMPTION_GRACE_DEFAULT_MS,
   PREEMPTION_GRACE_KEY,
   PREEMPTION_GRACE_MAX_MS,
@@ -29,6 +41,7 @@ import {
   WORKSPACE_CONCURRENCY_DEFAULT,
   WORKSPACE_CONCURRENCY_MAX,
   type EffectiveConcurrency,
+  type RuntimeSettings,
   getCheckBudgets,
   getReconcileSettings,
   setReconcileSettings,
@@ -38,6 +51,9 @@ import {
   getSystemConcurrency,
   getWorkspaceCheckMinScore,
   getWorkspaceConcurrency,
+  parseCheckProgress,
+  parseDrainCushion,
+  parseLivenessHeartbeatTimeout,
   parsePreemptionGrace,
   readDefaultReviewLevel,
   setCheckBudgets,
@@ -1100,4 +1116,83 @@ describe("preemption grace parsing", () => {
       reason: "malformed",
     });
   });
+});
+
+describe("coordinator settings parsing", () => {
+  type Parsed = { value: number; degraded: boolean; reason?: string };
+  const cases: Array<{
+    name: string;
+    key: string;
+    defaultValue: number;
+    min: number;
+    max: number;
+    parse: (settings: RuntimeSettings | null) => Parsed;
+  }> = [
+    {
+      name: "liveness heartbeat timeout",
+      key: LIVENESS_HEARTBEAT_TIMEOUT_KEY,
+      defaultValue: LIVENESS_HEARTBEAT_TIMEOUT_DEFAULT_MS,
+      min: LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
+      max: LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
+      parse: (settings: RuntimeSettings | null) => {
+        const read = parseLivenessHeartbeatTimeout(settings);
+        return { value: read.heartbeatTimeoutMs, degraded: read.degraded, reason: read.reason };
+      },
+    },
+    {
+      name: "preemption drain cushion",
+      key: DRAIN_CUSHION_KEY,
+      defaultValue: DRAIN_CUSHION_DEFAULT,
+      min: DRAIN_CUSHION_MIN,
+      max: DRAIN_CUSHION_MAX,
+      parse: (settings: RuntimeSettings | null) => {
+        const read = parseDrainCushion(settings);
+        return { value: read.cushion, degraded: read.degraded, reason: read.reason };
+      },
+    },
+    {
+      name: "check progress interval",
+      key: CHECK_PROGRESS_KEY,
+      defaultValue: CHECK_PROGRESS_DEFAULT_MS,
+      min: CHECK_PROGRESS_MIN_MS,
+      max: CHECK_PROGRESS_MAX_MS,
+      parse: (settings: RuntimeSettings | null) => {
+        const read = parseCheckProgress(settings);
+        return { value: read.progressIntervalMs, degraded: read.degraded, reason: read.reason };
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    test(`${c.name}: null settings answer the default, marked read-failed`, () => {
+      expect(c.parse(null)).toEqual({
+        value: c.defaultValue,
+        degraded: true,
+        reason: "read-failed",
+      });
+    });
+
+    test(`${c.name}: absent key answers the default, not degraded`, () => {
+      expect(c.parse(new Map())).toEqual({ value: c.defaultValue, degraded: false });
+    });
+
+    test(`${c.name}: both range ends are accepted`, () => {
+      for (const value of [c.min, c.max]) {
+        expect(c.parse(new Map([[c.key, String(value)]]))).toEqual({
+          value,
+          degraded: false,
+        });
+      }
+    });
+
+    test(`${c.name}: untrusted stored values answer the default, marked untrusted`, () => {
+      for (const raw of ["abc", c.min - 1, c.max + 1, String(c.min - 1), String(c.max + 1), 1.5]) {
+        expect(c.parse(new Map([[c.key, raw]])), JSON.stringify(raw)).toEqual({
+          value: c.defaultValue,
+          degraded: true,
+          reason: "untrusted",
+        });
+      }
+    });
+  }
 });

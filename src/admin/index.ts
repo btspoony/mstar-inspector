@@ -15,6 +15,8 @@ import {
   BILLING_PAST_DUE_GRACE_MIN,
   CHECK_TERMINALIZE_MAX,
   CHECK_TERMINALIZE_MIN,
+  CHECK_PROGRESS_MAX_MS,
+  CHECK_PROGRESS_MIN_MS,
   CHECK_UPDATE_MAX,
   CHECK_UPDATE_MIN,
   COMMENT_CLAIM_ATTEMPTS_MAX,
@@ -24,6 +26,10 @@ import {
   COMMENT_CLAIM_RETRY_MAX,
   COMMENT_CLAIM_RETRY_MIN,
   CONCURRENCY_MIN,
+  DRAIN_CUSHION_MAX,
+  DRAIN_CUSHION_MIN,
+  LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
+  LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
   LOST_REPLY_SETTLE_MAX_MS,
   LOST_REPLY_SETTLE_MIN_MS,
   PREEMPTION_GRACE_MAX_MS,
@@ -53,8 +59,11 @@ import {
   isConcurrencyValue,
   parseBillingPastDueGrace,
   parseCheckBudgets,
+  parseCheckProgress,
   parseCommentClaimSettings,
   parseDefaultReviewLevel,
+  parseDrainCushion,
+  parseLivenessHeartbeatTimeout,
   parseLostReplySettle,
   parseMaintenanceSettings,
   parsePreemptionGrace,
@@ -72,8 +81,11 @@ import {
   runtimeSettingsStatement,
   setBillingPastDueGrace,
   setCheckBudgets,
+  setCheckProgressIntervalMs,
   setCommentClaimSettings,
   setDefaultReviewLevel,
+  setDrainCushion,
+  setLivenessHeartbeatTimeoutMs,
   setLostReplySettleMs,
   setMaintenanceMode,
   setOfficialWorkspace,
@@ -363,6 +375,9 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const seats = parseReviewSeatSettings(settings);
   const lostReplySettle = parseLostReplySettle(settings);
   const preemptionGrace = parsePreemptionGrace(settings);
+  const livenessHeartbeat = parseLivenessHeartbeatTimeout(settings);
+  const drainCushion = parseDrainCushion(settings);
+  const checkProgress = parseCheckProgress(settings);
   const maintenance = parseMaintenanceSettings(settings);
   const reviews = resolveReviewRunState(
     parseReviewRouteWorkflowGate(settings),
@@ -464,6 +479,24 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       min: PREEMPTION_GRACE_MIN_MS,
       max: PREEMPTION_GRACE_MAX_MS,
       degraded: preemptionGrace.degraded,
+    },
+    livenessHeartbeat: {
+      heartbeatTimeoutMs: livenessHeartbeat.heartbeatTimeoutMs,
+      min: LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
+      max: LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
+      degraded: livenessHeartbeat.degraded,
+    },
+    drainCushion: {
+      cushion: drainCushion.cushion,
+      min: DRAIN_CUSHION_MIN,
+      max: DRAIN_CUSHION_MAX,
+      degraded: drainCushion.degraded,
+    },
+    checkProgress: {
+      progressIntervalMs: checkProgress.progressIntervalMs,
+      min: CHECK_PROGRESS_MIN_MS,
+      max: CHECK_PROGRESS_MAX_MS,
+      degraded: checkProgress.degraded,
     },
     admissionDrops24h: snapshot.admissionDrops,
     githubRateLimited24h: snapshot.githubRateLimited24h,
@@ -574,6 +607,9 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawAttemptCap: unknown;
   let rawLostReply: unknown;
   let rawPreemptionGrace: unknown;
+  let rawLiveness: unknown;
+  let rawDrainCushion: unknown;
+  let rawCheckProgress: unknown;
   let rawMaintenance: unknown;
   let rawRouteWorkflow: unknown;
   let rawSeatSettings: unknown;
@@ -592,6 +628,9 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       attemptCap?: unknown;
       lostReplySettle?: unknown;
       preemptionGrace?: unknown;
+      livenessHeartbeat?: unknown;
+      drainCushion?: unknown;
+      checkProgress?: unknown;
       maintenance?: unknown;
       routeWorkflow?: unknown;
       seatSettings?: unknown;
@@ -609,6 +648,9 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawAttemptCap = body.attemptCap;
     rawLostReply = body.lostReplySettle;
     rawPreemptionGrace = body.preemptionGrace;
+    rawLiveness = body.livenessHeartbeat;
+    rawDrainCushion = body.drainCushion;
+    rawCheckProgress = body.checkProgress;
     rawMaintenance = body.maintenance;
     rawRouteWorkflow = body.routeWorkflow;
     rawSeatSettings = body.seatSettings;
@@ -638,6 +680,9 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawAttemptCap,
       rawLostReply,
       rawPreemptionGrace,
+      rawLiveness,
+      rawDrainCushion,
+      rawCheckProgress,
       rawMaintenance,
       rawSeatSettings,
       rawProAppLimit,
@@ -647,7 +692,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
+          "body must carry exactly one of concurrency | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
       },
       400,
     );
@@ -771,6 +816,65 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     }
     try {
       return c.json({ preemptionGrace: { graceMs: await setPreemptionGraceMs(db, graceMs, login) } });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawLiveness !== undefined) {
+    const heartbeatTimeoutMs =
+      typeof rawLiveness === "object" &&
+      rawLiveness !== null &&
+      "heartbeatTimeoutMs" in rawLiveness
+        ? rawLiveness.heartbeatTimeoutMs
+        : undefined;
+    if (typeof heartbeatTimeoutMs !== "number") {
+      return c.json({ error: "body must be { livenessHeartbeat: { heartbeatTimeoutMs } }" }, 400);
+    }
+    try {
+      return c.json({
+        livenessHeartbeat: {
+          heartbeatTimeoutMs: await setLivenessHeartbeatTimeoutMs(db, heartbeatTimeoutMs, login),
+        },
+      });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawDrainCushion !== undefined) {
+    const cushion =
+      typeof rawDrainCushion === "object" &&
+      rawDrainCushion !== null &&
+      "cushion" in rawDrainCushion
+        ? rawDrainCushion.cushion
+        : undefined;
+    if (typeof cushion !== "number") {
+      return c.json({ error: "body must be { drainCushion: { cushion } }" }, 400);
+    }
+    try {
+      return c.json({ drainCushion: { cushion: await setDrainCushion(db, cushion, login) } });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawCheckProgress !== undefined) {
+    const progressIntervalMs =
+      typeof rawCheckProgress === "object" &&
+      rawCheckProgress !== null &&
+      "progressIntervalMs" in rawCheckProgress
+        ? rawCheckProgress.progressIntervalMs
+        : undefined;
+    if (typeof progressIntervalMs !== "number") {
+      return c.json({ error: "body must be { checkProgress: { progressIntervalMs } }" }, 400);
+    }
+    try {
+      return c.json({
+        checkProgress: {
+          progressIntervalMs: await setCheckProgressIntervalMs(db, progressIntervalMs, login),
+        },
+      });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
       throw error;
