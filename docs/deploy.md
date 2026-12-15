@@ -2950,11 +2950,13 @@ parameter). The body takes the same `reviewLevel` group the GET reports, so the
 read result is a valid save body. It applies only where the effective level is
 null.
 
-The tier decides three bounds: the runner budget and the guard TTL are
-derived in `src/review-budget.ts` — `runnerTimeoutMs` (480 s / 600 s / 646 s)
-and `reviewGuardTtlSeconds` (2292 s / 2412 s / 2458 s) — and the retry
-schedule `guardRetryDelaysSeconds` lives in `src/pipeline/consumer.ts`. The
-review's Check is bounded separately: `CHECK_WINDOW_MS` (the round budget,
+The tier decides two bounds: the runner budget and the guard TTL are derived
+in `src/review-budget.ts` — `runnerTimeoutMs` (480 s / 600 s / 646 s) and
+`reviewGuardTtlSeconds` (2292 s / 2412 s / 2458 s) — while the cap-only retry
+schedule `capRetryDelaysSeconds` (`CAP_RETRY_DELAYS_SECONDS`: 15 s → 30 s →
+60 s → 120 s → 240 s, the same five rungs for every level) lives in
+`src/pipeline/consumer.ts`. The review's Check is bounded separately:
+`CHECK_WINDOW_MS` (the round budget,
 900,000 ms) is both the execution window and the attempt lease, measured from
 each claim's or adoption's own begin instant rather than from one invocation,
 so a claim may outlive the invocation that opened it. None of it is a
@@ -3021,7 +3023,9 @@ Observation checklist after a concurrency change:
 - [ ] Throughput moved the way the runtime caps predict: raising the D1 caps
       changes the admitted rate on the **next** message; raising only the
       ceiling changes nothing while the caps stay at 256/32.
-- [ ] No `pr-held` burst in the logs for a single busy PR — a repeat there
+- [ ] No `pr-held` burst in the logs for a single busy PR except legacy
+      no-generation deliveries — a generation-carrying delivery is preempted
+      and replaced by the coordinator instead of retried, so a repeat there
       means retries are outrunning the lock, not that the ceiling is low.
 - [ ] Container count stays under the account's container limit; the ceiling
       is a hard upper bound on simultaneously live sandboxes.
@@ -3036,8 +3040,10 @@ Observation checklist after a concurrency change:
 Where the counts are read: a dropped admission has already written one
 `review_failures` row (`stage: "pipeline"`, reason in the error prefix), and
 the `/_internal_admin` runtime page groups the last 24 hours' rows by reason —
-`pr-held` (the PR lock), `system-cap`, `workspace-cap` and `error` (a storage
-fault) — on the same `GET /_internal_admin/api/runtime` read that reports the
+`pr-held` (the PR lock; a generation-carrying delivery takes the row over
+instead, so this count is legacy no-generation traffic), `system-cap`,
+`workspace-cap` and `error` (a storage fault) — on the same
+`GET /_internal_admin/api/runtime` read that reports the
 caps, field `admissionDrops24h`. That page is the surface for this signal
 because the 15 min cron sweep (§ Cron failure sweep) pages only above the
 configured failure threshold.

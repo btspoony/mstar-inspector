@@ -69,7 +69,7 @@ Twenty-four emit points sit outside the per-file tables above and are listed und
 | `src/pipeline/consumer.ts:274` | (a) `check_update_finished` | held-check relabel warning; `action` `queued_relabel`, `outcome` `failed`, source `consumer` (the emitter is `emitConsumerEvent`, which stamps `consumer`; the catalog's `consumer` row is the pair), `detail` the failure. The one confirmed success, which has no log call, writes `outcome` `ok` once |
 | `src/pipeline/consumer.ts:278` | (a) `consumer_settings_degraded` | relay of the check budgets reader fallback; `setting` is `check_budgets` |
 | `src/pipeline/consumer.ts:361` | (a) `side_store_fault` | comment-claim restoration failed. Not a drop: on the pre-retry call the handler goes on to drop, on the post-intent call it throws and the delivery stays unacked; `store` is `comment_claim`, `op` is `write` |
-| `src/pipeline/consumer.ts:371` | (a) `consumer_guard_retry` | a held delivery schedules its delayed retry |
+| `src/pipeline/consumer.ts:371` | (a) `consumer_guard_retry` | a held delivery schedules its delayed retry on the cap-only ladder `CAP_RETRY_DELAYS_SECONDS` (five rungs, every level) |
 | `src/pipeline/consumer.ts:380` | (a) `consumer_drop_decided` | pre-settlement: the handler decides to drop this held delivery; `cause` is `retries_exhausted` or `claim_restore_failed`. The drop itself is `consumer_delivery_dropped`, emitted only once the benign-duplicate check, the owed-intent write, the claim restore and the ack have actually completed |
 | `src/pipeline/consumer.ts:396` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/pipeline/consumer.ts:410` | (a) `side_store_fault` | the owed-drop intent could not be recorded; the handler throws and the delivery stays unacked; `store` is `delivery_refusal`, `op` is `write` |
@@ -138,7 +138,7 @@ Twenty-four emit points sit outside the per-file tables above and are listed und
 | `src/worker/handlers.ts:438` | (a) `webhook_delivery_refused` | the webhook face does not enqueue; `outcome` and `reason` carry this line |
 | `src/worker/handlers.ts:470` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
 | `src/worker/handlers.ts:474` | (a) `webhook_delivery_refused` | the webhook face does not enqueue; `outcome` and `reason` carry this line |
-| `src/worker/handlers.ts:480` | (a) `webhook_enqueued` | the delivery is enqueued. The event itself is submitted right after `REVIEW_QUEUE.send` succeeds, before the idempotency claim, with the send-submission timestamp; this log line comes after that claim |
+| `src/worker/handlers.ts:707` | (a) `webhook_enqueued` | the delivery is enqueued. The event itself is submitted after `PrReviewCoordinator.ingestPush` succeeds (or after `REVIEW_QUEUE.send` succeeds without the `PR_COORDINATOR` binding), before the idempotency claim, with the send-submission timestamp; this log line comes after that claim. `coordinator_generation` is present only on the Coordinator path |
 
 ### `src/worker/webhooks.ts` — 6 emit points
 
