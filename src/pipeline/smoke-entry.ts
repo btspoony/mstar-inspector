@@ -39,6 +39,7 @@ import { parseReviewOutput } from "../review/schema";
 import { encodeCredentialPayload } from "../../packages/shared/src/credential-payload";
 
 export { Sandbox, SandboxV1 };
+export { PrReviewCoordinator } from "./pr-coordinator";
 
 type SmokeEnv = {
   SANDBOX: SandboxBinding;
