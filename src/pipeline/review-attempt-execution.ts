@@ -21,6 +21,7 @@ import {
 import { dropAllSuggestionFences, dropRedactedSuggestions, parseReviewOutput, capFindings, clampFindingSizes } from "../review/schema";
 import type { BudgetExhaustedOutcome, ReviewFinding, ReviewOutput } from "../review/schema";
 import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
+import type { TokenUsageBucket } from "../../packages/shared/src/token-usage-wire";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
 import { REVIEW_SEATS } from "../../packages/shared/src/runtime";
@@ -2577,6 +2578,12 @@ type PhaseFailureBase = {
    */
   observation?: SandboxTeardownObservation;
   stopReason?: SandboxStopReason;
+  /**
+   * Buckets read from TOKEN_USAGE_PATH at the throw site (runner exited,
+   * document valid, nonce matched); absent when none was readable. Rides
+   * every class like `observation`.
+   */
+  tokenUsage?: TokenUsageBucket[];
 };
 
 export type PhaseFailure =
@@ -3807,12 +3814,41 @@ const SANDBOX_STOP_REASONS: readonly SandboxStopReason[] = [
   "none",
 ];
 
+const TOKEN_USAGE_BUCKET_NUMBER_FIELDS = [
+  "input",
+  "output",
+  "cacheRead",
+  "cacheWrite",
+  "total",
+  "requests",
+  "costUsd",
+] as const;
+
+function isTokenUsageBuckets(value: unknown): value is TokenUsageBucket[] {
+  if (!Array.isArray(value)) return false;
+  try {
+    return value.every((item) => {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) return false;
+      const bucket = item as Record<string, unknown>;
+      if (typeof bucket["provider"] !== "string" || typeof bucket["model"] !== "string") return false;
+      return TOKEN_USAGE_BUCKET_NUMBER_FIELDS.every((key) => {
+        const field = bucket[key];
+        return typeof field === "number" && Number.isFinite(field) && field >= 0;
+      });
+    });
+  } catch {
+    return false;
+  }
+}
+
 export function teardownEvidenceOf(err: object): {
   observation?: SandboxTeardownObservation;
   stopReason?: SandboxStopReason;
+  tokenUsage?: TokenUsageBucket[];
 } {
   const observation = safeStringProp(err, "observation");
   const stopReason = safeStringProp(err, "stopReason");
+  const tokenUsage = safeStringProp(err, "tokenUsage");
   return {
     ...(isSandboxTeardownObservation(observation)
       ? { observation: sandboxTeardownObservation(observation) }
@@ -3820,6 +3856,7 @@ export function teardownEvidenceOf(err: object): {
     ...(SANDBOX_STOP_REASONS.includes(stopReason as SandboxStopReason)
       ? { stopReason: stopReason as SandboxStopReason }
       : {}),
+    ...(isTokenUsageBuckets(tokenUsage) ? { tokenUsage } : {}),
   };
 }
 

@@ -747,13 +747,17 @@ describe("runSweep", () => {
   });
 
   test("a deliberate halt row never joins the infrastructure pager", async () => {
-    for (const code of ["review.paused.platform", "review.blocked.deployment_gate"] as const) {
+    for (const [code, error] of [
+      ["review.paused.platform", "platform_paused: paused"],
+      ["review.blocked.deployment_gate", "deployment_gate_closed: closed"],
+      ["review.superseded.preempted", "superseded: preempted"],
+    ] as const) {
       const db = failureDb();
       const store = createFailureStore(db);
       // ONE deliberate halt row beside ONE real infrastructure failure: the
       // halt must not be counted, and it must not be hidden either.
       await store.record({
-        ...failureRow("pipeline", code === "review.paused.platform" ? "platform_paused: paused" : "deployment_gate_closed: closed"),
+        ...failureRow("pipeline", error),
         code,
       });
       await store.record(failureRow("sandbox", "container acquisition failed"));
