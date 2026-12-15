@@ -296,6 +296,9 @@ import {
 import { clampWindow, createInsightsStore } from "./insights-store";
 import {
   CONCURRENCY_MIN,
+  MULTI_PUSH_STRATEGIES,
+  RAPID_PUSH_DEBOUNCE_MAX_MS,
+  RAPID_PUSH_DEBOUNCE_MIN_MS,
   RuntimeConfigError,
   UnknownWorkspaceError,
   WORKSPACE_CONCURRENCY_MAX,
@@ -310,9 +313,12 @@ import {
   officialWorkspaceIdStatement,
   parseDefaultReviewLevelRows,
   parseMaintenanceModeRows,
+  readWorkspaceMultiPush,
   setWorkspaceConcurrency,
+  setWorkspaceMultiPush,
   type DegradedReason,
   type MaintenanceMode,
+  type WorkspaceMultiPushPatch,
 } from "./runtime-config-store";
 import { readTokenUsage } from "./token-usage-store";
 
@@ -2356,6 +2362,83 @@ const workspaceConcurrencyWriteRoute = async (c: DashboardContext) => {
       min: CONCURRENCY_MIN,
       max: WORKSPACE_CONCURRENCY_MAX,
     });
+  }
+};
+
+const workspaceMultiPushReadRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const read = await readWorkspaceMultiPush(member.db, member.scope.workspaceId);
+  return c.json({
+    multiPushStrategy: read.strategy,
+    rapidPushDebounceMs: read.debounceMs,
+    min: RAPID_PUSH_DEBOUNCE_MIN_MS,
+    max: RAPID_PUSH_DEBOUNCE_MAX_MS,
+    degraded: read.degraded,
+  });
+};
+
+const workspaceMultiPushWriteRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const { db, user, scope } = member;
+
+  let strategyValue: unknown;
+  let debounceValue: unknown;
+  try {
+    const body: unknown = await c.req.json();
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "body must be { multiPushStrategy?, rapidPushDebounceMs? }" }, 400);
+    }
+    strategyValue = "multiPushStrategy" in body ? body.multiPushStrategy : undefined;
+    debounceValue = "rapidPushDebounceMs" in body ? body.rapidPushDebounceMs : undefined;
+  } catch {
+    return c.json({ error: "body must be { multiPushStrategy?, rapidPushDebounceMs? }" }, 400);
+  }
+
+  const patch: WorkspaceMultiPushPatch = {};
+  if (strategyValue !== undefined) {
+    const strategy = MULTI_PUSH_STRATEGIES.find((value) => value === strategyValue);
+    if (strategy === undefined) {
+      return c.json(
+        { error: `multiPushStrategy must be one of ${MULTI_PUSH_STRATEGIES.join(" | ")}` },
+        400,
+      );
+    }
+    patch.strategy = strategy;
+  }
+  if (debounceValue !== undefined) {
+    if (
+      typeof debounceValue !== "number" ||
+      !Number.isInteger(debounceValue) ||
+      debounceValue < RAPID_PUSH_DEBOUNCE_MIN_MS ||
+      debounceValue > RAPID_PUSH_DEBOUNCE_MAX_MS
+    ) {
+      return c.json(
+        {
+          error: `rapidPushDebounceMs must be an integer in ${RAPID_PUSH_DEBOUNCE_MIN_MS}..${RAPID_PUSH_DEBOUNCE_MAX_MS}`,
+        },
+        400,
+      );
+    }
+    patch.debounceMs = debounceValue;
+  }
+
+  try {
+    const read = await setWorkspaceMultiPush(db, scope.workspaceId, patch, user.github_login);
+    return c.json({
+      multiPushStrategy: read.strategy,
+      rapidPushDebounceMs: read.debounceMs,
+      min: RAPID_PUSH_DEBOUNCE_MIN_MS,
+      max: RAPID_PUSH_DEBOUNCE_MAX_MS,
+      degraded: read.degraded,
+    });
+  } catch (err) {
+    if (!(err instanceof RuntimeConfigError)) throw err;
+    if (err.reason === "unknown_workspace") return await tenantNotFound(c);
+    return c.json({ error: err.message }, 400);
   }
 };
 
@@ -9181,6 +9264,14 @@ dashboardApp.get(
 dashboardApp.put(
   "/:workspaceRef/api/settings/concurrency",
   workspaceOnly(workspaceConcurrencyWriteRoute),
+);
+dashboardApp.get(
+  "/:workspaceRef/api/settings/multi-push",
+  workspaceOnly(workspaceMultiPushReadRoute),
+);
+dashboardApp.put(
+  "/:workspaceRef/api/settings/multi-push",
+  workspaceOnly(workspaceMultiPushWriteRoute),
 );
 dashboardApp.get(
   "/:workspaceRef/api/settings/check-min-score",

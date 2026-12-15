@@ -537,6 +537,154 @@ export async function setWorkspaceConcurrency(
 }
 
 /**
+ * The per-workspace multi-push policy: whether a newer push preempts the
+ * running attempt or waits for it, and the debounce window for rapid pushes.
+ * NULL on either column reads as its documented default (no backfill).
+ */
+export const MULTI_PUSH_STRATEGIES = ["preempt", "coalesce_wait"] as const;
+export type MultiPushStrategy = (typeof MULTI_PUSH_STRATEGIES)[number];
+export const RAPID_PUSH_DEBOUNCE_DEFAULT_MS = 8_000;
+export const RAPID_PUSH_DEBOUNCE_MIN_MS = 0;
+export const RAPID_PUSH_DEBOUNCE_MAX_MS = 60_000;
+const MULTI_PUSH_STRATEGY_DEFAULT: MultiPushStrategy = "preempt";
+
+/** The workspace's multi-push policy and whether its stored row could be trusted. */
+export type MultiPushSettingsRead = {
+  strategy: MultiPushStrategy;
+  debounceMs: number;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+function isMultiPushStrategy(value: unknown): value is MultiPushStrategy {
+  return typeof value === "string" && (MULTI_PUSH_STRATEGIES as readonly string[]).includes(value);
+}
+
+function degradedMultiPush(reason: DegradedReason): MultiPushSettingsRead {
+  return {
+    strategy: MULTI_PUSH_STRATEGY_DEFAULT,
+    debounceMs: RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+    degraded: true,
+    reason,
+  };
+}
+
+/** ONE row read; an absent column answers its default; a deleted workspace answers the defaults with `degraded: true`. */
+export async function readWorkspaceMultiPush(
+  db: DashboardD1,
+  workspaceId: string,
+): Promise<MultiPushSettingsRead> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT multi_push_strategy AS strategy, rapid_push_debounce_ms AS debounce_ms
+           FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`,
+      )
+      .bind(workspaceId)
+      .first<{ strategy?: unknown; debounce_ms?: unknown }>();
+    if (row === null) return degradedMultiPush("malformed");
+    if (row.strategy === undefined || row.debounce_ms === undefined) {
+      return degradedMultiPush("malformed");
+    }
+    let strategy = MULTI_PUSH_STRATEGY_DEFAULT;
+    if (row.strategy !== null) {
+      if (!isMultiPushStrategy(row.strategy)) return degradedMultiPush("untrusted");
+      strategy = row.strategy;
+    }
+    let debounceMs = RAPID_PUSH_DEBOUNCE_DEFAULT_MS;
+    if (row.debounce_ms !== null) {
+      if (!isIntegerIn(row.debounce_ms, RAPID_PUSH_DEBOUNCE_MIN_MS, RAPID_PUSH_DEBOUNCE_MAX_MS)) {
+        return degradedMultiPush("untrusted");
+      }
+      debounceMs = row.debounce_ms;
+    }
+    return { strategy, debounceMs, degraded: false };
+  } catch {
+    return degradedMultiPush("read-failed");
+  }
+}
+
+/** The workspace multi-push columns a caller names; an unnamed column is left untouched. */
+export type WorkspaceMultiPushPatch = { strategy?: MultiPushStrategy; debounceMs?: number };
+
+const WORKSPACE_MULTI_PUSH_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  SELECT ?1, ?2, 'workspace.multi_push.set', 'workspace', ?3,
+         json_object(
+           'before', json_object(
+             'multiPushStrategy', CASE WHEN multi_push_strategy IN ('preempt', 'coalesce_wait')
+                                       THEN multi_push_strategy ELSE NULL END,
+             'rapidPushDebounceMs', CASE
+               WHEN typeof(rapid_push_debounce_ms) = 'integer'
+                AND rapid_push_debounce_ms BETWEEN ${RAPID_PUSH_DEBOUNCE_MIN_MS} AND ${RAPID_PUSH_DEBOUNCE_MAX_MS}
+               THEN rapid_push_debounce_ms ELSE NULL END),
+           'after', json_object(
+             'multiPushStrategy', COALESCE(?4, CASE WHEN multi_push_strategy IN ('preempt', 'coalesce_wait')
+                                                    THEN multi_push_strategy ELSE 'preempt' END),
+             'rapidPushDebounceMs', COALESCE(?5, CASE
+               WHEN typeof(rapid_push_debounce_ms) = 'integer'
+                AND rapid_push_debounce_ms BETWEEN ${RAPID_PUSH_DEBOUNCE_MIN_MS} AND ${RAPID_PUSH_DEBOUNCE_MAX_MS}
+               THEN rapid_push_debounce_ms ELSE ${RAPID_PUSH_DEBOUNCE_DEFAULT_MS} END))),
+         ?6
+    FROM workspaces
+   WHERE id = ?3 AND deleted_at IS NULL`;
+
+/** Validates before the first write; an off-vocabulary value throws with zero rows written. Audited as 'workspace.multi_push.set' in the same batch. Returns the stored pair. */
+export async function setWorkspaceMultiPush(
+  db: DashboardD1,
+  workspaceId: string,
+  patch: WorkspaceMultiPushPatch,
+  actor: string,
+): Promise<MultiPushSettingsRead> {
+  if (patch.strategy !== undefined && !isMultiPushStrategy(patch.strategy)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `multi-push strategy must be one of ${MULTI_PUSH_STRATEGIES.join(" | ")}`,
+    );
+  }
+  if (
+    patch.debounceMs !== undefined &&
+    !isIntegerIn(patch.debounceMs, RAPID_PUSH_DEBOUNCE_MIN_MS, RAPID_PUSH_DEBOUNCE_MAX_MS)
+  ) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `rapid push debounce must be an integer in ${RAPID_PUSH_DEBOUNCE_MIN_MS}..${RAPID_PUSH_DEBOUNCE_MAX_MS}`,
+    );
+  }
+  const assignments: string[] = [];
+  const values: unknown[] = [];
+  if (patch.strategy !== undefined) {
+    assignments.push(`multi_push_strategy = ?${values.length + 2}`);
+    values.push(patch.strategy);
+  }
+  if (patch.debounceMs !== undefined) {
+    assignments.push(`rapid_push_debounce_ms = ?${values.length + 2}`);
+    values.push(patch.debounceMs);
+  }
+  if (assignments.length === 0) return readWorkspaceMultiPush(db, workspaceId);
+
+  const now = new Date().toISOString();
+  const [, update] = await db.batch([
+    db
+      .prepare(WORKSPACE_MULTI_PUSH_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        workspaceId,
+        patch.strategy ?? null,
+        patch.debounceMs ?? null,
+        now,
+      ),
+    db
+      .prepare(`UPDATE workspaces SET ${assignments.join(", ")} WHERE id = ?1 AND deleted_at IS NULL`)
+      .bind(workspaceId, ...values),
+  ]);
+  if (update?.meta.changes !== 1) throw new UnknownWorkspaceError(workspaceId);
+  return readWorkspaceMultiPush(db, workspaceId);
+}
+
+/**
  * The floor a newly connected App of this workspace starts at. NULL is the
  * absent state and reads as the platform default; a stored value outside
  * 0..100 is untrusted, so the read answers the default with `degraded: true`
