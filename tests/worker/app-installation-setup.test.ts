@@ -194,7 +194,7 @@ describe("GET App installation setup", () => {
       .toEqual({ stamp: "2026-01-01T00:00:00Z" });
   });
 
-  test.each([false, true])("unconnected Apps ask for GitHub only and expose no claim candidates (repo mode %s)", async (repoMode) => {
+  test.each([false, true])("unconnected Apps ask for GitHub only and expose no pending installation candidates (repo mode %s)", async (repoMode) => {
     const { db, env } = await world();
     app(db, "shared", 9104, "official", true);
     if (repoMode) db.raw.run("UPDATE github_apps SET client_secret_enc = 'hidden-client-secret'");
@@ -207,17 +207,16 @@ describe("GET App installation setup", () => {
     expect(JSON.stringify(body)).not.toMatch(/hidden-client-secret|bound_workspace|foreign/);
   });
 
-  test("partial own repo claim connects without a webhook; foreign claims reveal neither owner nor readiness", async () => {
+  test("partial own installation attachment connects without a webhook; foreign attachments reveal neither owner nor readiness", async () => {
     const { db, env } = await world();
     app(db, "shared", 9105, "official", true); bot(db, "ready"); mounted(db, "shared", ["ready"], true);
-    db.raw.run(`INSERT INTO installation_repo_claims
-      (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-      SELECT 'shared', 101, 1001, 'default', 'acme', 'one', id, datetime('now') FROM users WHERE github_login = 'manager'`);
+    db.raw.run(`INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+      VALUES ('shared', 101, 'default', datetime('now'))`);
     expect((await setupPayload(env, 9105)).app.installation.state).toBe("installed");
-    db.raw.run("UPDATE installation_repo_claims SET workspace_id = 'foreign'");
+    db.raw.run("UPDATE workspace_installations SET workspace_id = 'foreign'");
     const body = await setupPayload(env, 9105);
     expect(body.app.installation.state).toBe("not_installed");
-    expect(JSON.stringify(body)).not.toMatch(/repo_owner|repo_name|claimed_by|foreign/);
+    expect(JSON.stringify(body)).not.toMatch(/foreign/);
   });
 
   test("setup read failures are keyed retries rather than partial successful DTOs", async () => {
@@ -352,16 +351,15 @@ describe("available App installation catalog", () => {
     ]);
   });
 
-  test("own partial repository claims count before webhook, foreign and known-removed claims do not", async () => {
+  test("own partial installation attachments count before webhook, foreign and known-removed ones do not", async () => {
     const { db, env } = await world();
     app(db, "app", 9071, "official", true); bot(db, "ready"); mounted(db, "app", ["ready"], true);
-    db.raw.run(`INSERT INTO installation_repo_claims
-      (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-      SELECT 'app', 101, 1001, 'default', 'acme', 'one', id, datetime('now') FROM users WHERE github_login = 'manager'`);
+    db.raw.run(`INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+      VALUES ('app', 101, 'default', datetime('now'))`);
     expect((await catalog(env)).available_apps[0]?.installation.state).toBe("installed");
-    db.raw.run("UPDATE installation_repo_claims SET workspace_id = 'foreign'");
+    db.raw.run("UPDATE workspace_installations SET workspace_id = 'foreign'");
     expect((await catalog(env)).available_apps[0]?.installation.state).toBe("not_installed");
-    db.raw.run("UPDATE installation_repo_claims SET workspace_id = 'default'");
+    db.raw.run("UPDATE workspace_installations SET workspace_id = 'default'");
     installation(db, "app", 101, null, true);
     expect((await catalog(env)).available_apps[0]?.installation.state).toBe("not_installed");
   });

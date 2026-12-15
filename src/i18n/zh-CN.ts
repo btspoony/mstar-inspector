@@ -67,6 +67,7 @@ export const zhCN: WorkspaceDictionary = {
       profileFailed: "无法读取你的 GitHub 资料。",
       signupClosed: "平台当前已关闭注册。",
       bindDenied: "只有该安装所属 GitHub 账号的管理员才能将其绑定到这里。",
+      installationNotVisible: "当前 GitHub 账号无权连接此安装。请使用有权访问该安装的账号登录后重试。",
       bindConflict: "该安装已绑定到其他工作区。",
       bindUnavailable: "无法通过 GitHub 验证该安装。请重新加载应用页面后重试。",
       accountAdminRequired:
@@ -349,11 +350,11 @@ export const zhCN: WorkspaceDictionary = {
       boundApp: "绑定应用",
       dangerTitle: "危险操作",
       dangerBody:
-        "移除后将停止新的评审、释放该仓库的认领，任何工作区都可以重新添加。绑定的应用、其安装事实与全部评审历史都会保留。",
+        "移除后将停止新的评审，该仓库从本工作区移除，任何工作区都可以重新添加。绑定的应用、其安装事实与全部评审历史都会保留。",
       removeAction: "移除仓库",
       removeTitle: "移除 {repo}？",
       removeBody:
-        "新的评审会立即停止，仓库认领同时释放。应用绑定、安装事实以及以往所有评审、发现与失败记录都会保留——重新添加该仓库后会带着这些历史继续。",
+        "新的评审会立即停止，该仓库同时从本工作区移除。应用绑定、安装事实以及以往所有评审、发现与失败记录都会保留——重新添加该仓库后会带着这些历史继续。",
       removeConfirm: "移除",
       removeFailed: "移除仓库失败，请重试。",
       memberReadOnly: "仅工作区所有者与管理员可以移除仓库。",
@@ -418,7 +419,7 @@ export const zhCN: WorkspaceDictionary = {
       claimedElsewhere: "已被其他工作区占用",
       degraded: "部分安装无法读取 — 此列表可能不完整。",
       duplicates: "以下仓库已存在：{names}",
-      unclaimed: "以下仓库尚未被本工作区认领：{names}。再次提交即可开始 GitHub 授权。",
+      unclaimed: "以下仓库尚未添加到本工作区：{names}。再次提交即可开始 GitHub 授权。",
       notInstalled: "以下仓库尚未被本应用的任何安装授予：{names}。待 GitHub 授权后请重新检查。",
       platformFixed: "此工作区的仓库通过平台应用进行评审。",
       platformInstallRequired: "此工作区通过平台应用进行评审，请先安装平台应用后继续。",

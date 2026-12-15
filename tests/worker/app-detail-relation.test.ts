@@ -357,17 +357,15 @@ describe("GET /api/apps/:appId — can_edit_chain states the install fact", () =
     expect(body.can_edit_chain).toBe(true);
   });
 
-  test("a manager installing through a live repository claim reads can_edit_chain true", async () => {
+  test("a manager installing through a live installation attachment reads can_edit_chain true", async () => {
     const db = await world();
-    // A repository claim is an install surface of its own: it stays the
+    // An installation attachment is an install surface of its own: it stays the
     // installer fact after the legacy install row is gone.
     db.raw.run(
       `DELETE FROM app_install_bots WHERE github_app_id = '${APP_ID}' AND workspace_id = '${TENANT_WS}';
        DELETE FROM app_installations WHERE github_app_id = '${APP_ID}' AND workspace_id = '${TENANT_WS}';
-       INSERT INTO installation_repo_claims
-         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-       VALUES ('${APP_ID}', 8801, 11, '${TENANT_WS}', 'acme', 'one',
-               (SELECT id FROM users WHERE github_login = 'carol'), '2026-01-01T00:00:00.000Z');`,
+       INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+       VALUES ('${APP_ID}', 8801, '${TENANT_WS}', '2026-01-01T00:00:00.000Z');`,
     );
 
     const manager = (await (await get(db, TENANT_DETAIL, "carol")).json()) as Record<string, unknown>;
@@ -382,8 +380,8 @@ describe("GET /api/apps/:appId — can_edit_chain states the install fact", () =
       appId: APP_ID, workspaceId: TENANT_WS, botIds: [APP_ID], confirmInstallation: false,
     })).toBe("ok");
 
-    // …and once the only installation is removed the claim is dead, the sweep
-    // retires the repaired row, and the capability goes with it.
+    // …and once the only installation is removed the attachment is dead, the
+    // sweep retires the repaired row, and the capability goes with it.
     await createReviewBotsStore(db).markInstallationRemoved(APP_ID, 8801);
     const afterRemoval = (await (await get(db, TENANT_DETAIL, "carol")).json()) as Record<string, unknown>;
     expect(afterRemoval.can_edit_chain).toBe(false);

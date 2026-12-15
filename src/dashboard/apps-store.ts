@@ -17,10 +17,7 @@ import {
 import {
   classifyCreateTargetFacts,
   createTargetStatements,
-  duplicateRepoSql,
-  legacyAmbiguitySql,
   repoAdmissionSql,
-  targetPlanOrPlatformGate,
   type CreateTargetFacts,
   type CreateTargetInput,
   type CreateTargetOutcome,
@@ -254,20 +251,14 @@ export type BindInstallationOutcome =
   | "bound_elsewhere"
   | "unknown"
   | "app_unavailable"
-  | "not_manager"
-  /**
-   * The installation's repositories are already claimed through the setup flow.
-   * The two claim surfaces never overlap (compass D9), so the installation-wide
-   * bind is refused exactly as a repo claim is refused on a legacy binding.
-   */
-  | "repo_claimed";
+  | "not_manager";
 
 /**
- * One repository a caller wants to claim: the identity GitHub gave it plus the
- * names it reported at claim time. The names are display text — `repo_id` is
- * the identity a rename cannot move.
+ * One repository a caller wants to add: the identity GitHub gave it plus the
+ * names GitHub reported. The names are display text — `repo_id` is the identity
+ * a rename cannot move.
  */
-export type RepoClaimRef = { repoId: number; owner: string; name: string };
+export type RepositoryRef = { repoId: number; owner: string; name: string };
 
 /**
  * One installation INCLUDING a removed one — the bound-state read. Unlike
@@ -643,12 +634,11 @@ function countOf(result: AppsStoreBatchResult): number {
 }
 
 /**
- * The legacy installation-wide bind, admitted only while the installation holds
- * NO repo claim: `installation_repo_claims` and `bound_workspace_id` are the two
- * claim surfaces, and compass D9 forbids them overlapping on one installation —
- * the repo-claim guard refuses a live binding, so this write is the other half
- * of that exclusion. A repository claim landing between the route's check and
- * this statement therefore refuses the bind rather than creating both.
+ * The legacy installation-wide bind: the secret-less compatibility path, which
+ * admits every repository of the installation to its bound workspace. The first
+ * binder of a live installation wins (the `bound_workspace_id` guard below); a
+ * later attachment of the same installation by another workspace does not undo
+ * that binding — the walk filters an installation bound elsewhere.
  */
 function bindUpdate(
   db: AppsStoreD1,
@@ -668,9 +658,7 @@ function bindUpdate(
           AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?3 AND ws.deleted_at IS NULL)
           AND EXISTS (SELECT 1 FROM workspace_members wm
                        WHERE wm.workspace_id = ?3 AND wm.user_id = ?4
-                         AND wm.role IN ('owner', 'admin'))
-          AND NOT EXISTS (SELECT 1 FROM installation_repo_claims c
-                           WHERE c.app_id = ?1 AND c.installation_id = ?2)`,
+                         AND wm.role IN ('owner', 'admin'))`,
     )
     .bind(appId, installationId, workspaceId, actorUserId);
 }
@@ -782,78 +770,6 @@ function installChainCopy(
 }
 
 /**
- * The claim INSERT's admission test over `?1` App, `?2` installation, `?3`
- * workspace and `?4` actor: the App is still claimable by this live workspace,
- * the actor is still its manager, the installation carries no live legacy
- * binding (compass D9) and no removal tombstone. An ABSENT installation row is
- * the install race the caller already proved through the App JWT.
- */
-function repoClaimGuardSql(): string {
-  return `EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${APP_CLAIMABLE_SQL})
-          AND EXISTS (SELECT 1 FROM workspace_members wm
-                       WHERE wm.workspace_id = ?3 AND wm.user_id = ?4 AND wm.role IN ('owner','admin'))
-          AND NOT EXISTS (SELECT 1 FROM github_app_installations i
-                           JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
-                          WHERE i.app_id = ?1 AND i.installation_id = ?2)
-          AND NOT EXISTS (SELECT 1 FROM github_app_installations i
-                          WHERE i.app_id = ?1 AND i.installation_id = ?2
-                            AND i.removed_at IS NOT NULL)`;
-}
-
-/**
- * One claim batch's INSERT: every candidate in one statement over a JSON array,
- * so the whole batch is a single write whose guards see one snapshot. The four
- * `EXISTS` restate the callback's checks inside the write — a workspace retired
- * or a manager demoted after the callback checked writes zero rows — and the
- * last one is compass D9: a live `bound_workspace_id` owns the whole
- * installation and admits no repo claim, while a retired binding's workspace
- * reads as unclaimed (the rule `getInstallationBinding` already applies).
- *
- * Conflict: the repository keeps its claiming workspace — `DO UPDATE` is
- * qualified by that workspace, so another workspace's row is never taken. The
- * update itself requires the installation to have CHANGED: a replay on the same
- * installation is a true no-op (same row, same actor, same instant), while a
- * repository GitHub moved to another installation of this App keeps one row that
- * names the installation it is now reached through.
- */
-function repoClaimInsert(
-  db: AppsStoreD1,
-  input: {
-    appId: string;
-    installationId: number;
-    workspaceId: string;
-    actorUserId: string;
-    stamp: string;
-    reposJson: string;
-    /**
-     * Extra target-eligibility predicates (`?1` App, `?2` installation, `?3`
-     * workspace, `?6` the JSON candidates). The authorization batch adds the
-     * duplicate and plan/platform gates here, so a claim is never written for a
-     * repository whose target write will refuse — no orphan claim.
-     */
-    extraGuard?: string;
-  },
-): AppsStoreStatement {
-  return db
-    .prepare(
-      `INSERT INTO installation_repo_claims
-         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-       SELECT ?1, ?2, json_extract(j.value, '$.repo_id'), ?3,
-              json_extract(j.value, '$.owner'), json_extract(j.value, '$.name'), ?4, ?5
-         FROM json_each(?6) AS j
-        WHERE ${repoClaimGuardSql()}${input.extraGuard === undefined ? "" : `
-          AND (${input.extraGuard})`}
-       ON CONFLICT (app_id, repo_id) DO UPDATE SET
-         installation_id = excluded.installation_id,
-         claimed_by = excluded.claimed_by,
-         claimed_at = excluded.claimed_at
-       WHERE installation_repo_claims.workspace_id = excluded.workspace_id
-         AND installation_repo_claims.installation_id <> excluded.installation_id`,
-    )
-    .bind(input.appId, input.installationId, input.workspaceId, input.actorUserId, input.stamp, input.reposJson);
-}
-
-/**
  * The canonical App claimability rule (AC-4): an App this workspace owns, or a
  * shared App it may reach, and only ever for a LIVE requesting workspace. `?3`
  * is the claiming workspace: a retired or unknown id admits nothing, so an App
@@ -883,17 +799,13 @@ function installationConnectedSql(app: string, workspace: string): string {
            OR EXISTS (SELECT 1 FROM workspace_installations wi
                         LEFT JOIN github_app_installations i
                           ON i.app_id = wi.app_id AND i.installation_id = wi.installation_id
-                       WHERE wi.app_id = ${app} AND wi.workspace_id = ${workspace} AND i.removed_at IS NULL)
-           OR EXISTS (SELECT 1 FROM installation_repo_claims c
-                        LEFT JOIN github_app_installations i
-                          ON i.app_id = c.app_id AND i.installation_id = c.installation_id
-                       WHERE c.app_id = ${app} AND c.workspace_id = ${workspace} AND i.removed_at IS NULL))`;
+                       WHERE wi.app_id = ${app} AND wi.workspace_id = ${workspace} AND i.removed_at IS NULL))`;
 }
 
 /**
  * The live installer fact the App-detail capability and the ordinary chain
- * write both read: a legacy install row, a live installation binding, or this
- * workspace's live repository claim. A target alone is none of them.
+ * write both read: an install state row, a live installation binding, or a
+ * live attachment. A target alone is none of them.
  */
 export function liveInstallerSql(app: string, workspace: string): string {
   return `(EXISTS (SELECT 1 FROM app_installations s
@@ -1115,26 +1027,6 @@ function confirmationScopeSql(app: string, workspace: string, actor: string): st
     ELSE 'ok' END`;
 }
 
-/**
- * An installation's claim rows with their workspaces' names. One text for the
- * bind's mutual-exclusion verdict and the route's admission, so "this
- * installation is claimed" has a single spelling.
- */
-const REPO_CLAIMS_FOR_INSTALLATION_SQL = `SELECT c.repo_id AS repoId, c.repo_owner AS repoOwner, c.repo_name AS repoName,
-              c.workspace_id AS workspaceId, w.name AS workspaceName
-         FROM installation_repo_claims c
-         LEFT JOIN workspaces w ON w.id = c.workspace_id
-        WHERE c.app_id = ?1 AND c.installation_id = ?2
-        ORDER BY c.repo_id`;
-
-type RepoClaimRow = {
-  repoId: number;
-  repoOwner: string;
-  repoName: string;
-  workspaceId: string;
-  workspaceName: string | null;
-};
-
 async function readClock(db: AppsStoreD1): Promise<string> {
   const row = await db.prepare(`SELECT strftime('%Y-%m-%d %H:%M:%f','now') AS now`).first<{ now: string }>();
   if (!row) throw new Error("D1 returned no clock row");
@@ -1235,20 +1127,16 @@ function installChainForCreatedStates(
 }
 /**
  * An install state survives while its workspace OWNS the App, attached a live
- * installation of it, holds a live bound installation of it, or claims its
- * repositories through a live installation of it. Absent all four it is an
- * orphan. The `NOT EXISTS` clauses read as "none of …": an owner's state,
- * written by `createApp` with zero physical installations, is legal; a
- * consumer's state bound to another workspace's shared App is legal; an
- * installation-only consumer — which `attachInstallations` creates before any
- * repository exists — must never be swept, or attaching an installation would
- * lose the App's chain until a repository is added; and a repo-only consumer —
- * which the claim batch creates and a reconcile must never sweep — survives on
- * its live `installation_repo_claims` rows alone. An attachment of a RETIRED
- * workspace is not a reason either (the claim branch already requires a live
- * claimant), and a claim or attachment whose installation is gone is as dead as
- * a removed binding: keeping it would preserve installer authority forever
- * after the ordinary save repaired the legacy row.
+ * installation of it, or holds a live bound installation of it. Absent all
+ * three it is an orphan. The `NOT EXISTS` clauses read as "none of …": an
+ * owner's state, written by `createApp` with zero physical installations, is
+ * legal; a consumer's state bound to another workspace's shared App is legal;
+ * and an installation-only consumer — which `attachInstallations` creates
+ * before any repository exists, and a reconcile must never sweep — survives on
+ * its live `workspace_installations` rows alone. An attachment of a RETIRED
+ * workspace is not a reason either, and an attachment whose installation is
+ * gone is as dead as a removed binding: keeping it would preserve installer
+ * authority forever after the ordinary save repaired the legacy row.
  * Exported so the sweep below and the split-integrity report delete and count by
  * ONE predicate.
  */
@@ -1265,13 +1153,6 @@ export function orphanInstallStateSql(s: string): string {
      AND NOT EXISTS (SELECT 1 FROM github_app_installations i
                       WHERE i.app_id = ${s}.github_app_id
                         AND i.bound_workspace_id = ${s}.workspace_id
-                        AND i.removed_at IS NULL)
-     AND NOT EXISTS (SELECT 1 FROM installation_repo_claims c
-                       LEFT JOIN github_app_installations i
-                         ON i.app_id = c.app_id AND i.installation_id = c.installation_id
-                       JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
-                      WHERE c.app_id = ${s}.github_app_id
-                        AND c.workspace_id = ${s}.workspace_id
                         AND i.removed_at IS NULL)`;
 }
 
@@ -1432,7 +1313,7 @@ export const APP_READ_SQL = {
   listApps: `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN app_workspaces w ON w.app_id = g.id WHERE g.deleted_at IS NULL ORDER BY g.created_at DESC, g.id`,
 } as const;
 
-const SCOPED_APP_SQL = `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN app_workspaces w ON w.app_id = g.id INNER JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL WHERE g.github_app_id = ?1 AND g.deleted_at IS NULL AND (w.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = g.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?2) OR EXISTS (SELECT 1 FROM installation_repo_claims c JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL WHERE c.app_id = g.id AND c.workspace_id = ?2)) ORDER BY (w.workspace_id = ?2) DESC, w.workspace_id LIMIT 1`;
+const SCOPED_APP_SQL = `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN app_workspaces w ON w.app_id = g.id INNER JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL WHERE g.github_app_id = ?1 AND g.deleted_at IS NULL AND (w.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = g.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?2) OR EXISTS (SELECT 1 FROM workspace_installations wi JOIN workspaces wiw ON wiw.id = wi.workspace_id AND wiw.deleted_at IS NULL WHERE wi.app_id = g.id AND wi.workspace_id = ?2)) ORDER BY (w.workspace_id = ?2) DESC, w.workspace_id LIMIT 1`;
 
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
@@ -2284,7 +2165,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .bind(id),
         db
           .prepare(
-            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
              WHERE app_id = ?1 AND deleted_at IS NULL AND ${deletable}`,
           )
           .bind(id),
@@ -2481,14 +2362,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       if (binding.bound_workspace_id !== null && binding.bound_workspace_id !== workspaceId) {
         return "bound_elsewhere";
       }
-      const claim = await db
-        .prepare(
-          `SELECT 1 AS present FROM installation_repo_claims
-            WHERE app_id = ?1 AND installation_id = ?2 LIMIT 1`,
-        )
-        .bind(appId, installationId)
-        .first<{ present: number }>();
-      if (claim !== null) return "repo_claimed";
       return "app_unavailable";
     },
 
@@ -2644,94 +2517,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
-     * ONE authorized repository, claimed and admitted in ONE batch: the guarded
-     * claim insert, then the shared target write pair and its classifier, then
-     * the actor probe. The claim insert carries the SAME duplicate and
-     * plan/platform gates as the target write, so an unsuccessful add cannot
-     * leave a NEW orphan claim; a claim that already existed is untouched.
-     *
-     * The target writes also re-check the acting manager and the App's
-     * claimability inside the batch, so a demotion or an unshared App between
-     * the callback's checks and this write refuses the row itself.
-     */
-    async claimAndCreateTarget(input: {
-      appId: string;
-      installationId: number;
-      workspaceId: string;
-      actorUserId: string;
-      actorLogin: string;
-      repo: RepoClaimRef;
-      mode: DeploymentMode;
-      stamp: string;
-    }): Promise<GuardedCreateOutcome> {
-      const createInput: CreateTargetInput = {
-        workspaceId: input.workspaceId,
-        botId: input.appId,
-        repoId: input.repo.repoId,
-        repoOwner: input.repo.owner,
-        repoName: input.repo.name,
-        createdBy: input.actorLogin,
-        installationId: input.installationId,
-        mode: input.mode,
-      };
-      const selfHosted = input.mode === "self-hosted";
-      const guard: CreateTargetWriteGuard = {
-        insert: targetActorGateSql("?3", "?2", "?10"),
-        revive: targetActorGateSql("?2", "?1", "?7"),
-        bind: [input.actorUserId],
-      };
-      const { write, classify } = createTargetStatements(db, createInput, guard);
-      const results = await db.batch([
-        repoClaimInsert(db, {
-          appId: input.appId,
-          installationId: input.installationId,
-          workspaceId: input.workspaceId,
-          actorUserId: input.actorUserId,
-          stamp: input.stamp,
-          reposJson: JSON.stringify([
-            { repo_id: input.repo.repoId, owner: input.repo.owner, name: input.repo.name },
-          ]),
-          // The claim may only land when the target would too: no live target
-          // for this App/repository (id or legacy owner/name) and the same
-          // plan/platform eligibility.
-          extraGuard: `NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${duplicateRepoSql(
-            "?1",
-            "json_extract(j.value, '$.repo_id')",
-            "json_extract(j.value, '$.owner')",
-            "json_extract(j.value, '$.name')",
-          )})
-            AND NOT ${legacyAmbiguitySql(
-              "t",
-              "?3",
-              "?1",
-              "json_extract(j.value, '$.repo_id')",
-              "json_extract(j.value, '$.owner')",
-              "json_extract(j.value, '$.name')",
-            )}
-            AND ${targetPlanOrPlatformGate("?3", "?1", selfHosted ? "1" : "0")}`,
-        }),
-        ...write,
-        classify,
-        targetActorProbe(db, input.appId, input.workspaceId, input.actorUserId),
-      ]);
-      if ((results[1]!.meta.changes ?? 0) + (results[2]!.meta.changes ?? 0) > 0) {
-        return {
-          outcome: "created",
-          target: await readCreatedTarget(db, input.workspaceId, input.appId, input.repo.repoId),
-        };
-      }
-      const probe = results[4]!.results?.[0] as { manager: number; claimable: number } | undefined;
-      if (probe?.manager !== 1) return { outcome: "not_manager" };
-      if (probe?.claimable !== 1) return { outcome: "app_unavailable" };
-      const facts = results[3]!.results?.[0] as CreateTargetFacts | undefined;
-      return classifyCreateTargetFacts(facts);
-    },
-
-    /**
-     * The callback's DIRECT path for an already-admitted repository (claim,
-     * legacy binding or App ownership): the shared target write pair with the
-     * same acting-manager / App-claimability guard, so a demotion during the
-     * GitHub listing cannot create or revive a target.
+     * ONE repository after its authorization: the shared target write pair, its
+     * classifier and the actor probe. The route established the repository with
+     * GitHub's repository-admin answer, so `repositoryProven` drops the
+     * owner/legacy admission gate; duplicate, plan, ambiguity and tenant gates
+     * still hold inside the batch, so a demotion or an unshared App between the
+     * route's checks and this write refuses the row itself.
      */
     async createAdmittedTarget(input: {
       appId: string;
@@ -2739,10 +2530,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       workspaceId: string;
       actorUserId: string;
       actorLogin: string;
-      repo: RepoClaimRef;
+      repo: RepositoryRef;
       mode: DeploymentMode;
       /** Re-check the App's claimability too (callback); the route holds the actor guard alone. */
       recheckAppClaimability?: boolean;
+      /** GitHub proved this repository's admin for the caller: no owner/legacy admission is owed. */
+      repositoryProven?: boolean;
     }): Promise<GuardedCreateOutcome> {
       const createInput: CreateTargetInput = {
         workspaceId: input.workspaceId,
@@ -2765,7 +2558,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             : targetActorGateSql("?2", "?1", "?7"),
         bind: [input.actorUserId],
       };
-      const { write, classify } = createTargetStatements(db, createInput, guard);
+      const { write, classify } = createTargetStatements(db, createInput, guard, {
+        repositoryProven: input.repositoryProven === true,
+      });
       const results = await db.batch([
         ...write,
         classify,
@@ -2808,9 +2603,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
 
     /**
      * The installations of this App a DIFFERENT live workspace holds through a
-     * legacy `bound_workspace_id`. The walk subtracts them: an installation is
-     * one claim surface (D9), and another workspace's binding names no
-     * repository, so only the installation id can exclude it.
+     * legacy `bound_workspace_id`. The walk subtracts them: the binding admits
+     * every repository installation-wide, and it names no repository, so only
+     * the installation id can exclude it.
      */
     async listInstallationsBoundElsewhere(appId: string, workspaceId: string): Promise<Set<number>> {
       const res = await db
@@ -2822,51 +2617,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .bind(appId, workspaceId)
         .all<{ installation_id: number }>();
       return new Set(res.results.map((row) => row.installation_id));
-    },
-
-    /**
-     * One installation's claims as the result page reads them: every row with
-     * its claiming workspace's name, including a claim held by a workspace that
-     * has since been retired (`workspace_name` NULL) — the row is what the
-     * result page reports, and hiding it would claim the repository is free.
-     */
-    async listRepoClaims(appId: string, installationId: number): Promise<RepoClaimRow[]> {
-      const res = await db
-        .prepare(REPO_CLAIMS_FOR_INSTALLATION_SQL)
-        .bind(appId, installationId)
-        .all<RepoClaimRow>();
-      return res.results;
-    },
-
-    /**
-     * The installations this workspace holds at least one claim on, for one
-     * App. LEFT JOIN: a claim completed before the App's webhook row exists
-     * still walks (it mints through the App JWT); only a KNOWN removal
-     * (`removed_at IS NOT NULL`) is excluded.
-     */
-    async listRepoClaimInstallations(appId: string, workspaceId: string): Promise<number[]> {
-      const res = await db
-        .prepare(
-          `SELECT DISTINCT c.installation_id FROM installation_repo_claims c
-             LEFT JOIN github_app_installations i
-               ON i.app_id = c.app_id AND i.installation_id = c.installation_id
-            WHERE c.app_id = ?1 AND c.workspace_id = ?2 AND i.removed_at IS NULL
-            ORDER BY c.installation_id`,
-        )
-        .bind(appId, workspaceId)
-        .all<{ installation_id: number }>();
-      return res.results.map((row) => row.installation_id);
-    },
-
-    /** Every repository this workspace claims on this App, as the enforcement walk reads it. */
-    async listWorkspaceRepoClaimIds(appId: string, workspaceId: string): Promise<Set<number>> {
-      const res = await db
-        .prepare(
-          `SELECT repo_id FROM installation_repo_claims WHERE app_id = ?1 AND workspace_id = ?2`,
-        )
-        .bind(appId, workspaceId)
-        .all<{ repo_id: number }>();
-      return new Set(res.results.map((row) => row.repo_id));
     },
 
     /**
@@ -2912,21 +2662,17 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
-     * The repositories some OTHER workspace holds on this App: a live
-     * `review_targets` row or a claim row. Neither moves between workspaces, so
-     * a retired holder still counts — the write gates refuse those writes
-     * anyway, and offering the repository would only produce a refusal. The
-     * walk subtracts these from GitHub's listing; an installation legacy-bound
-     * to another live workspace is excluded by installation id, since the
-     * binding names no repository.
+     * The repositories some OTHER workspace holds on this App: the live
+     * `review_targets` row is the ownership fact. It does not move between
+     * workspaces, so a retired holder still counts — the write gates refuse
+     * those writes anyway, and offering the repository would only produce a
+     * refusal. An installation legacy-bound to another live workspace is
+     * excluded by installation id, since the binding names no repository.
      */
     async listTakenRepoIds(appId: string, workspaceId: string): Promise<Set<number>> {
       const res = await db
         .prepare(
-          `SELECT repo_id FROM installation_repo_claims
-            WHERE app_id = ?1 AND workspace_id <> ?2
-           UNION
-           SELECT repo_id FROM review_targets
+          `SELECT repo_id FROM review_targets
             WHERE app_id = ?1 AND workspace_id <> ?2
               AND deleted_at IS NULL AND repo_id IS NOT NULL`,
         )
@@ -2936,28 +2682,78 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
-     * THE claim predicate: may `workspaceId` use `repoId` on this App. One
-     * SELECT, three admitting branches — this workspace's repo claim on the
-     * exact repository, a live legacy full-claim binding of this installation
-     * (the installation's repository list proves the repository is inside it),
-     * or App ownership via `app_workspaces`. Every branch requires the acting
-     * workspace to be LIVE, so a retired workspace's own rows — its claims, its
-     * legacy binding, its ownership — admit nothing. `repoId === null` (a
-     * delivery without a repository id) cannot match the claim branch; only
-     * legacy and ownership admit. A KNOWN-REMOVED current installation refuses
-     * every branch: its repository list is gone, so neither a claim pointing
-     * at it nor App ownership may act through it — a live or not-yet-seen
-     * installation keeps admitting.
+     * THE delivery predicate: may `workspaceId` review this delivery's
+     * repository through `installationId`. One SELECT: a LIVE target row of
+     * that workspace matching the repository identity, AND the delivery
+     * admission — this workspace's attachment of that installation, a live
+     * legacy full-claim binding of it, or App ownership. A retired workspace's
+     * own facts admit nothing, and a KNOWN-REMOVED current installation refuses
+     * every branch. The target check keeps a delivery for another repository of
+     * the same workspace from riding on a live target it does not own.
+     *
+     * Identity rows differ: a target that already carries the numeric id, or a
+     * name-only row this workspace added, is matched by that identity — an
+     * attachment is enough there. The bot's single all-NULL placeholder is NOT
+     * a repository anyone added, so it admits a first delivery only through
+     * standing admission (App ownership or a live legacy binding): a bare
+     * attachment must never let a delivery claim a repository the workspace
+     * never explicitly added.
      */
     async canUseRepo(
       appId: string,
       workspaceId: string,
-      repoId: number | null,
+      repo: { id: number | null; owner: string; name: string },
       installationId: number | null,
     ): Promise<boolean> {
       const row = await db
-        .prepare(`SELECT ${repoAdmissionSql("?1", "?2", "?3", "?4")} AS admitted`)
-        .bind(appId, repoId, installationId, workspaceId)
+        .prepare(
+          `SELECT (${repoAdmissionSql("?1", "?4", "?5")}
+             AND EXISTS (SELECT 1 FROM review_targets t
+                     WHERE t.app_id = ?1 AND t.workspace_id = ?5 AND t.deleted_at IS NULL
+                       AND ((?2 IS NOT NULL AND t.repo_id = ?2)
+                         OR (t.repo_id IS NULL AND t.repo_owner IS NOT NULL AND t.repo_name IS NOT NULL
+                             AND lower(t.repo_owner) = lower(?3) AND lower(t.repo_name) = lower(?6))
+                         OR (t.repo_id IS NULL AND t.repo_owner IS NULL AND t.repo_name IS NULL
+                             AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                                            JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
+                                           WHERE aw.app_id = ?1 AND aw.workspace_id = ?5)
+                               OR (?4 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
+                                            JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                                           WHERE i.app_id = ?1 AND i.installation_id = ?4
+                                             AND i.bound_workspace_id = ?5 AND i.removed_at IS NULL)))))))
+               AS admitted`,
+        )
+        .bind(appId, repo.id, repo.owner, installationId, workspaceId, repo.name)
+        .first<{ admitted: number }>();
+      return row?.admitted === 1;
+    },
+
+    /**
+     * Standing admission WITHOUT a target row: App ownership or a live legacy
+     * binding of this installation. Used where a repository is about to be
+     * CREATED (an existing target cannot exist yet) to decide whether the
+     * caller's GitHub repository-admin proof is still owed — so an installation
+     * ATTACHMENT deliberately does not answer here.
+     */
+    async hasStandingAdmission(
+      appId: string,
+      workspaceId: string,
+      installationId: number | null,
+    ): Promise<boolean> {
+      const row = await db
+        .prepare(
+          `SELECT (EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ?2 AND w.deleted_at IS NULL)
+             AND NOT (?3 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations ri
+                      WHERE ri.app_id = ?1 AND ri.installation_id = ?3 AND ri.removed_at IS NOT NULL))
+             AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                            JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
+                           WHERE aw.app_id = ?1 AND aw.workspace_id = ?2)
+               OR (?3 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
+                            JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                           WHERE i.app_id = ?1 AND i.installation_id = ?3
+                             AND i.bound_workspace_id = ?2 AND i.removed_at IS NULL)))) AS admitted`,
+        )
+        .bind(appId, workspaceId, installationId)
         .first<{ admitted: number }>();
       return row?.admitted === 1;
     },

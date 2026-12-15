@@ -186,7 +186,7 @@ describe("target connection tab (mounted)", () => {
 
       await view.click(view.button(t("en", "targets.connection.removeAction")));
       expect(dialogText(view)).toContain(t("en", "targets.connection.removeTitle", { repo: "acme/api" }));
-      expect(dialogText(view)).toContain("claim is released");
+      expect(dialogText(view)).toContain(t("en", "targets.connection.removeBody"));
 
       const posts = view.sent.filter((wire) => wire.method === "POST");
       expect(posts).toHaveLength(0);
