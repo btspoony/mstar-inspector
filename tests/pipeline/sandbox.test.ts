@@ -20,6 +20,8 @@ type FakeContainer = {
     ) => Promise<{ output: () => Promise<ExecOutput>; stdin?: WritableStream | null }>
   >;
   destroy: Mock<() => Promise<void>>;
+  signal: Mock<(...args: unknown[]) => unknown>;
+  monitor: Mock<(...args: unknown[]) => unknown>;
 };
 
 const encoder = new TextEncoder();
@@ -170,6 +172,8 @@ function makeContainer(): FakeContainer {
       containerRunning = false;
       markerBytes = null;
     }),
+    signal: mock((..._args: unknown[]) => undefined),
+    monitor: mock((..._args: unknown[]) => undefined),
   };
 }
 
@@ -204,6 +208,7 @@ const {
   BOUNDED_READ_ABSENT_FLAG,
   PROCESS_DIR_ROOT,
   PROCESS_RESULT_MAX_BYTES,
+  preemptSignalCommand,
   processResultReadCommand,
 } = await import("../../src/pipeline/gitops");
 import type { ResultSummary, ReviewSandbox } from "../../src/pipeline/sandbox";
@@ -942,6 +947,299 @@ describe("SandboxV1 Durable Object", () => {
     await expect(sandbox.runCommand(shellCommand("echo hi"))).rejects.toThrow(
       "container binding is not configured",
     );
+  });
+
+  type PaidProcessDouble = {
+    stdin: null;
+    stdout: ReadableStream<Uint8Array>;
+    stderr: ReadableStream<Uint8Array>;
+    exitCode: Promise<number>;
+    pid: number;
+    kill: Mock<(signal?: number) => void>;
+    output: () => Promise<never>;
+  };
+
+  function closedStream(): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close();
+      },
+    });
+  }
+
+  function paidProcess(
+    exitCode: Promise<number>,
+    kill: Mock<(signal?: number) => void>,
+    streams: { stdout?: ReadableStream<Uint8Array>; stderr?: ReadableStream<Uint8Array> } = {},
+  ): PaidProcessDouble {
+    return {
+      stdin: null,
+      stdout: streams.stdout ?? closedStream(),
+      stderr: streams.stderr ?? closedStream(),
+      exitCode,
+      pid: 4242,
+      kill,
+      output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+    };
+  }
+
+  function bufferedAnswer(stdout: string, exitCode = 0) {
+    return {
+      stdin: null,
+      output: async () => ({ stdout: bytes(stdout), stderr: new ArrayBuffer(0), exitCode }),
+    };
+  }
+
+  test("runMarked releases the exclusive gate once the exec is open: observeProcess answers while the paid run drains", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const streamGate = Promise.withResolvers<void>();
+    const exitCode = Promise.withResolvers<number>();
+    const kill = mock((_signal?: number) => {});
+    let probes = 0;
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === "bun run runner.ts") {
+        const open = () =>
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              await streamGate.promise;
+              controller.close();
+            },
+          });
+        return paidProcess(exitCode.promise, kill, { stdout: open(), stderr: open() });
+      }
+      probes += 1;
+      return bufferedAnswer("boot=boot-a\npid=4242\nstarted=1700000000000\nstate=running\n");
+    });
+
+    const pending = sandbox.runMarked(
+      MARKER,
+      shellCommand("bun run runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "attempt-1", redact: [] },
+    );
+    const observed = await sandbox.observeProcess(MARKER, "attempt-1", {
+      deadlineEpochMs: Date.now() + 5_000,
+    });
+    expect(observed.state).toBe("running");
+    expect(probes).toBe(1);
+    expect(
+      execCalls.some((call) => (call.cmd.at(-1) ?? "").includes("dir=/tmp/mstar-process/attempt-1;")),
+    ).toBe(true);
+    streamGate.resolve();
+    exitCode.resolve(0);
+    expect(await pending).toMatchObject({ kind: "ran", exitCode: 0 });
+  });
+
+  test("preempt with a live handle kills the exec with SIGTERM, awaits exit inside the grace, reads the token document and destroys the slot (mode exec-kill)", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const USAGE = '{"total":42}';
+    const exitCode = Promise.withResolvers<number>();
+    const kills: Array<number | undefined> = [];
+    const kill = mock((signal?: number) => {
+      kills.push(signal);
+      if (signal === 15) exitCode.resolve(143);
+    });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === "bun run runner.ts") return paidProcess(exitCode.promise, kill);
+      if (line.includes("review-token-usage.json")) return bufferedAnswer(`${USAGE}\n0\n`);
+      throw new Error(`unexpected command: ${line.slice(0, 60)}`);
+    });
+
+    const pending = sandbox.runMarked(
+      MARKER,
+      shellCommand("bun run runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "attempt-1", redact: [], launchNonce: "nonce-live-1" },
+    );
+    // The preempt gate entry is queued behind runMarked's openExec, so the
+    // paid handle is active before the marker proof starts.
+    const outcome = await sandbox.preempt!(MARKER, "attempt-1", { graceMs: 1_000 });
+
+    expect(outcome).toEqual({
+      kind: "preempted",
+      mode: "exec-kill",
+      exitCode: 143,
+      launchNonce: "nonce-live-1",
+      tokenUsage: USAGE,
+    });
+    expect(kills).toEqual([15]);
+    expect(destroyCalls).toContain("container");
+    expect(container.signal.mock.calls.length).toBe(0);
+    expect(container.monitor.mock.calls.length).toBe(0);
+    expect(await pending).toMatchObject({ kind: "ran", exitCode: 143 });
+  });
+
+  test("preempt with a live handle that ignores SIGTERM is force-killed after graceMs (mode forced-kill)", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const USAGE = '{"total":7}';
+    const never = Promise.withResolvers<number>().promise;
+    const kills: Array<number | undefined> = [];
+    const kill = mock((signal?: number) => {
+      kills.push(signal);
+    });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === "bun run runner.ts") return paidProcess(never, kill);
+      if (line.includes("review-token-usage.json")) return bufferedAnswer(`${USAGE}\n0\n`);
+      throw new Error(`unexpected command: ${line.slice(0, 60)}`);
+    });
+
+    void sandbox.runMarked(
+      MARKER,
+      shellCommand("bun run runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "attempt-1", redact: [], launchNonce: "nonce-force-1" },
+    );
+    const started = Date.now();
+    const outcome = await sandbox.preempt!(MARKER, "attempt-1", { graceMs: 40 });
+
+    expect(outcome).toEqual({
+      kind: "preempted",
+      mode: "forced-kill",
+      exitCode: null,
+      launchNonce: "nonce-force-1",
+      tokenUsage: USAGE,
+    });
+    expect(kills).toEqual([15, 9]);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(30);
+    expect(destroyCalls).toContain("container");
+    expect(container.signal.mock.calls.length).toBe(0);
+    expect(container.monitor.mock.calls.length).toBe(0);
+  });
+
+  test("preempt after a DO rebuild (no live handle) sends TERM to the pid's pgid, polls observeProcess and destroys (mode pgid-kill)", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const USAGE = '{"total":11}';
+    const ATTEMPT = "att-rebuild-1";
+    let probes = 0;
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === preemptSignalCommand(ATTEMPT, "TERM")) {
+        return bufferedAnswer("pid=4242 pgid=4242\nsignalled\n");
+      }
+      if (line.includes("review-token-usage.json")) return bufferedAnswer(`${USAGE}\n0\n`);
+      probes += 1;
+      return bufferedAnswer(
+        "boot=boot-a\npid=4242\nstarted=1700000000000\nnonce=nonce-rebuilt\nexit=143\n",
+      );
+    });
+
+    const outcome = await sandbox.preempt!(MARKER, ATTEMPT, { graceMs: 400 });
+
+    expect(outcome).toEqual({
+      kind: "preempted",
+      mode: "pgid-kill",
+      exitCode: 143,
+      launchNonce: "nonce-rebuilt",
+      tokenUsage: USAGE,
+    });
+    expect(execCalls.some((call) => call.cmd.at(-1) === preemptSignalCommand(ATTEMPT, "TERM"))).toBe(true);
+    expect(probes).toBe(1);
+    expect(destroyCalls).toContain("container");
+    expect(container.signal.mock.calls.length).toBe(0);
+    expect(container.monitor.mock.calls.length).toBe(0);
+  });
+
+  test("preempt with a pid that survives the grace runs the KILL builder before destroying (mode forced-kill)", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const USAGE = '{"total":3}';
+    const ATTEMPT = "att-rebuild-2";
+    const events: string[] = [];
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      const line = cmd[cmd.length - 1] ?? "";
+      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (line === preemptSignalCommand(ATTEMPT, "TERM")) {
+        return bufferedAnswer("pid=4242 pgid=4242\nsignalled\n");
+      }
+      if (line === preemptSignalCommand(ATTEMPT, "KILL")) {
+        events.push("kill");
+        return bufferedAnswer("pid=4242 pgid=4242\nsignalled\n");
+      }
+      if (line.includes("review-token-usage.json")) return bufferedAnswer(`${USAGE}\n0\n`);
+      return bufferedAnswer(
+        "boot=boot-a\npid=4242\nstarted=1700000000000\nnonce=nonce-rebuild-2\nstate=running\n",
+      );
+    });
+    const originalDestroy = container.destroy;
+    container.destroy = mock(async () => {
+      events.push("destroy");
+      await originalDestroy();
+    });
+
+    const outcome = await sandbox.preempt!(MARKER, ATTEMPT, { graceMs: 25 });
+
+    expect(outcome).toEqual({
+      kind: "preempted",
+      mode: "forced-kill",
+      exitCode: null,
+      launchNonce: "nonce-rebuild-2",
+      tokenUsage: USAGE,
+    });
+    expect(execCalls.some((call) => call.cmd.at(-1) === preemptSignalCommand(ATTEMPT, "KILL"))).toBe(true);
+    expect(events).toEqual(["kill", "destroy"]);
+    expect(destroyCalls).toContain("container");
+    expect(container.signal.mock.calls.length).toBe(0);
+    expect(container.monitor.mock.calls.length).toBe(0);
+  });
+
+  test("preempt on a foreign marker kills nothing and answers marker-mismatch", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+
+    const outcome = await sandbox.preempt!("mstar.review-attempt/v1:other\n", "att-foreign", {
+      graceMs: 100,
+    });
+
+    expect(outcome).toEqual({ kind: "marker-mismatch" });
+    expect(destroyCalls).toEqual([]);
+    expect(
+      execCalls.every((call) => (call.cmd.at(-1) ?? "").includes("/tmp/mstar-review-attempt")),
+    ).toBe(true);
+    expect(container.signal.mock.calls.length).toBe(0);
+  });
+
+  test("preempt on a retired slot answers retired", async () => {
+    reset();
+    const { sandbox } = makeDo(true);
+    markerBytes = MARKER;
+    expect(await sandbox.destroyMarked(MARKER, { kind: "retained" })).toBe("destroyed");
+    const before = execCalls.length;
+
+    expect(await sandbox.preempt!(MARKER, "att-retired", { graceMs: 100 })).toEqual({ kind: "retired" });
+    expect(execCalls.length).toBe(before);
+  });
+
+  test("preempt on a stopped slot answers not-running", async () => {
+    reset();
+    const { sandbox } = makeDo(false);
+
+    expect(await sandbox.preempt!(MARKER, "att-stopped", { graceMs: 100 })).toEqual({
+      kind: "not-running",
+    });
+    expect(execCalls).toEqual([]);
+    expect(destroyCalls).toEqual([]);
   });
 });
 

@@ -3,7 +3,7 @@ import { createMigratedTestD1 } from "../store/helpers";
 import { appendAttemptEvents, readAttemptEvents } from "../../src/store/attempt-log-store";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { AttemptEventEnvelope } from "../../src/contracts/log-event";
-import type { ExecStreamEvidence, MarkedRun, ReviewSandbox } from "../../src/pipeline/sandbox";
+import type { ExecStreamEvidence, MarkedRun, PreemptOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { ReviewAttemptProgress } from "../../src/pipeline/review-attempt";
 import { withFrozenClock } from "../helpers/clock";
 import "../helpers/cloudflare-workers-mock";
@@ -393,12 +393,33 @@ describe("observeSandbox transparency", () => {
     const attemptId = "att-revoke";
     const observed = observeSandbox(handleOf(), { attemptId, progress: progressOf() });
     expect(observed.revoke).toBeUndefined();
+    expect(observed.preempt).toBeUndefined();
 
     const revoked = observeSandbox(
       handleOf({ revoke: async () => ({ revoked: true, running: false }) }),
       { attemptId, progress: progressOf() },
     );
     expect(await revoked.revoke?.()).toEqual({ revoked: true, running: false });
+
+    const seen: Array<{ marker: string; attemptId: string; graceMs: number }> = [];
+    const outcome: PreemptOutcome = {
+      kind: "preempted",
+      mode: "pgid-kill",
+      exitCode: 143,
+      launchNonce: "nonce-1",
+      tokenUsage: '{"total":1}',
+    };
+    const preempted = observeSandbox(
+      handleOf({
+        preempt: async (marker, attempt, opts) => {
+          seen.push({ marker, attemptId: attempt, graceMs: opts.graceMs });
+          return outcome;
+        },
+      }),
+      { attemptId, progress: progressOf() },
+    );
+    expect(await preempted.preempt?.(MARKER, "att-preempt", { graceMs: 2500 })).toBe(outcome);
+    expect(seen).toEqual([{ marker: MARKER, attemptId: "att-preempt", graceMs: 2500 }]);
     expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
   });
 

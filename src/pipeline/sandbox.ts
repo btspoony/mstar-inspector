@@ -5,7 +5,12 @@ import type { SandboxObservation, SandboxProcessState } from "./sandbox-observat
 import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
 import { REDACTED, redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
-import { PROCESS_RESULT_MAX_BYTES, processEvidenceDir } from "./gitops";
+import {
+  PROCESS_RESULT_MAX_BYTES,
+  preemptSignalCommand,
+  processEvidenceDir,
+  readTokenUsageCommand,
+} from "./gitops";
 import { shellCommand, type ShellCommand } from "./shell-command";
 import {
   FACT_MAX_ENTRIES,
@@ -73,6 +78,15 @@ type CommandOpts = {
   diagnosticCommand?: string;
 };
 
+/** The process a `runMarked` exec opened; drained outside the exclusive gate. */
+type OpenedExec = {
+  process: ExecProcess;
+  openedAtMs: number;
+  deadlineMs: number | undefined;
+  probeOnly: boolean;
+  stdinPayload: Uint8Array | undefined;
+  describeError: (err: unknown) => string;
+};
 type ExecDeadlineSpent = { kind: "deadline-spent"; remainingMs: number } & ExecStreamed;
 /**
  * The process was opened and its reply never arrived inside the host timer. The
@@ -124,6 +138,24 @@ export type MarkedRun =
  * proven, nothing was destroyed and the slot keeps whatever it holds.
  */
 export type DestroyOutcome = "destroyed" | "stopped" | "unknown";
+
+/**
+ * The closed outcome of ONE preemption attempt: either the slot was stopped
+ * through a proven path and its token document was read before destruction, or
+ * the refusal names why nothing was signalled.
+ */
+export type PreemptOutcome =
+  | {
+      kind: "preempted";
+      mode: "exec-kill" | "pgid-kill" | "forced-kill";
+      exitCode: number | null;
+      launchNonce: string | null;
+      tokenUsage: string | null;
+    }
+  | { kind: "not-running" }
+  | { kind: "marker-mismatch" }
+  | { kind: "retired" }
+  | { kind: "unavailable" };
 
 /**
  * A command was addressed to a slot that is not running. Declared in the
@@ -528,6 +560,12 @@ export type ReviewSandbox = {
   destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome>;
   destroy(): Promise<void>;
   revoke?(): Promise<{ revoked: boolean; running: boolean }>;
+  /**
+   * Stop this attempt's paid process: a live `ExecProcess` is killed directly;
+   * after a DO rebuild the recorded pid/pgid is signalled in-container. The
+   * slot is destroyed only after the process exits or the grace forces it.
+   */
+  preempt?(marker: string, attemptId: string, opts: { graceMs: number }): Promise<PreemptOutcome>;
 };
 
 /**
@@ -890,6 +928,31 @@ function normalizedTimeoutMs(requested: number | undefined): number {
   return Number.isFinite(ms) ? Math.max(1, ms) : DEFAULT_EXEC_TIMEOUT_MS;
 }
 
+/** The TERM/KILL builder's stdout: `pid=<n> pgid=<n>` then `signalled` or `gone`. */
+function parseSignalStatus(stdout: string): "signalled" | "gone" | null {
+  let ids = false;
+  let status: "signalled" | "gone" | null = null;
+  for (const raw of stdout.split("\n")) {
+    const line = raw.trim();
+    const match = /^pid=(\d+) pgid=(\d+)$/.exec(line);
+    if (match !== null) {
+      if (Number(match[1]) <= 0 || Number(match[2]) <= 0) return null;
+      ids = true;
+    } else if (line === "signalled" || line === "gone") {
+      status = line;
+    }
+  }
+  return ids ? status : null;
+}
+
+/** Bounded read of the token-usage document; absent or over-cap is `null`. */
+function parseTokenUsageRead(stdout: string): string | null {
+  const out = stdout.trimEnd();
+  const split = out.lastIndexOf("\n");
+  if (split < 0) return null;
+  return out.slice(split + 1).trim() === "0" ? out.slice(0, split) : null;
+}
+
 async function boundedAwait<T>(work: Promise<T>, atMs: number): Promise<T | typeof AWAIT_EXPIRED> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -964,6 +1027,13 @@ async function writeExecStdin(stream: WritableStream | null, payload: Uint8Array
  */
 export class SandboxV1 extends DurableObject {
   private revoked = false;
+  /** The paid exec this incarnation opened, so a preempt can kill the handle. */
+  private active: {
+    attemptId: string;
+    marker: string;
+    process: ExecProcess;
+    launchNonce: string | null;
+  } | null = null;
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -1078,36 +1148,80 @@ export class SandboxV1 extends DurableObject {
     opts?: CommandOpts,
     observe?: ExecObserve,
   ): Promise<MarkedRun> {
-    return this.exclusive(async () => {
-      if (this.revoked) return { kind: "retired" };
-      const container = this.container;
-      if (!container.running) return { kind: "not-running" };
-      const deadlineEpochMs =
-        opts?.deadlineEpochMs ?? Date.now() + normalizedTimeoutMs(opts?.timeout);
-      // A probe may spend the whole window — any positive remainder, the final
-      // second included; the paid exec keeps its kill reserve.
-      const reserveMs = opts?.probeOnly === true ? 0 : KILL_GRACE_MS;
-      if (deadlineEpochMs - Date.now() <= reserveMs) {
-        return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
-      }
-      const proof = await this.readMarker(container, deadlineEpochMs);
-      if (proof.kind === "unreadable") return { kind: "marker-unreadable" };
-      if (proof.kind !== "bytes" || proof.text !== marker) return { kind: "marker-mismatch" };
-      if (deadlineEpochMs - Date.now() <= reserveMs) {
-        return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
-      }
-      const openedAtMs = Date.now();
-      try {
-        const ran = await this.execCommand(container, command, { ...opts, deadlineEpochMs }, undefined, observe);
-        return "kind" in ran ? ran : ({ kind: "ran", ...ran } as const);
-      } catch (err) {
-        return {
-          kind: "reply-lost",
-          cause: execCause(err, openedAtMs, execSensitiveValues(command, opts)),
-          ...(observe === undefined ? {} : { evidence: null }),
-        };
-      }
-    });
+    const gated = await this.exclusive(
+      async (): Promise<MarkedRun | { kind: "opened"; opened: OpenedExec; observe: ExecObserve }> => {
+        if (this.revoked) return { kind: "retired" };
+        const container = this.container;
+        if (!container.running) return { kind: "not-running" };
+        const deadlineEpochMs =
+          opts?.deadlineEpochMs ?? Date.now() + normalizedTimeoutMs(opts?.timeout);
+        // A probe may spend the whole window — any positive remainder, the final
+        // second included; the paid exec keeps its kill reserve.
+        const reserveMs = opts?.probeOnly === true ? 0 : KILL_GRACE_MS;
+        if (deadlineEpochMs - Date.now() <= reserveMs) {
+          return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
+        }
+        const proof = await this.readMarker(container, deadlineEpochMs);
+        if (proof.kind === "unreadable") return { kind: "marker-unreadable" };
+        if (proof.kind !== "bytes" || proof.text !== marker) return { kind: "marker-mismatch" };
+        if (deadlineEpochMs - Date.now() <= reserveMs) {
+          return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
+        }
+        const openedAtMs = Date.now();
+        try {
+          const opened = await this.openExec(
+            container,
+            command,
+            { ...opts, deadlineEpochMs },
+            undefined,
+            observe,
+          );
+          if ("kind" in opened) return opened;
+          if (observe === undefined) {
+            // A non-paid command drains under the gate as before.
+            const ran = await this.drainExec(opened);
+            return "kind" in ran ? ran : ({ kind: "ran", ...ran } as const);
+          }
+          this.active = {
+            attemptId: observe.attemptId,
+            marker,
+            process: opened.process,
+            launchNonce: observe.launchNonce ?? null,
+          };
+          return { kind: "opened", opened, observe };
+        } catch (err) {
+          return {
+            kind: "reply-lost",
+            cause: execCause(err, openedAtMs, execSensitiveValues(command, opts)),
+            ...(observe === undefined ? {} : { evidence: null }),
+          };
+        }
+      },
+    );
+    if (gated.kind !== "opened") return gated;
+    const { opened, observe: observer } = gated;
+    // The paid exec is open: the gate is released so process observation and
+    // preemption answer while this run drains outside it.
+    try {
+      const ran = await this.execStreaming(
+        opened.process,
+        opened.openedAtMs,
+        opened.deadlineMs,
+        opened.stdinPayload,
+        observer,
+        opened.describeError,
+      );
+      return "kind" in ran ? ran : ({ kind: "ran", ...ran } as const);
+    } catch (err) {
+      const failed = err as Error & { evidence?: ExecStreamEvidence | null };
+      return {
+        kind: "reply-lost",
+        cause: opened.describeError(err),
+        evidence: failed.evidence ?? null,
+      };
+    } finally {
+      if (this.active?.process === opened.process) this.active = null;
+    }
   }
 
   /**
@@ -1239,6 +1353,149 @@ export class SandboxV1 extends DurableObject {
     });
   }
 
+  async preempt(
+    marker: string,
+    attemptId: string,
+    opts: { graceMs: number },
+  ): Promise<PreemptOutcome> {
+    const graceMs = Number.isFinite(opts.graceMs) ? Math.max(0, opts.graceMs) : 0;
+    const graceUntil = Date.now() + graceMs;
+
+    // Refusals and the marker proof run through the same gate as every other
+    // container operation, so the proof still precedes the signal.
+    const refusal = await this.exclusive(async (): Promise<PreemptOutcome | null> => {
+      if (this.revoked) return { kind: "retired" };
+      let container: Container;
+      try {
+        container = this.container;
+      } catch {
+        return { kind: "unavailable" };
+      }
+      if (!container.running) return { kind: "not-running" };
+      const proof = await this.readMarker(container, Date.now() + DEFAULT_EXEC_TIMEOUT_MS);
+      if (proof.kind !== "bytes" || proof.text !== marker) return { kind: "marker-mismatch" };
+      return null;
+    });
+    if (refusal !== null) return refusal;
+
+    let container: Container;
+    try {
+      container = this.container;
+    } catch {
+      return { kind: "unavailable" };
+    }
+
+    let mode: "exec-kill" | "pgid-kill" | "forced-kill";
+    let exitCode: number | null = null;
+    let launchNonce: string | null = null;
+
+    const active = this.active;
+    if (active !== null && active.attemptId === attemptId && active.marker === marker) {
+      mode = "exec-kill";
+      launchNonce = active.launchNonce;
+      try {
+        active.process.kill(15);
+      } catch {
+        // An already-dead handle still answers through its exit code below.
+      }
+      const exited = await boundedAwait(active.process.exitCode, graceUntil);
+      if (exited === AWAIT_EXPIRED) {
+        try {
+          active.process.kill(9);
+        } catch {
+          // The exit code promise never settled; null is the honest answer.
+        }
+        mode = "forced-kill";
+      } else {
+        exitCode = exited;
+      }
+    } else {
+      mode = "pgid-kill";
+      const term = await this.exclusive(async () => {
+        try {
+          return await this.execCommand(container, preemptSignalCommand(attemptId, "TERM"), {
+            deadlineEpochMs: Date.now() + graceMs,
+            probeOnly: true,
+          });
+        } catch {
+          return null;
+        }
+      });
+      if (term === null || "kind" in term || term.exitCode !== 0) return { kind: "unavailable" };
+      const status = parseSignalStatus(term.stdout);
+      if (status === null) return { kind: "unavailable" };
+      if (status === "gone") {
+        // The pid was already dead: one probe reads the recorded exit, if any.
+        const observed = await this.observeProcess(marker, attemptId, {
+          deadlineEpochMs: Date.now() + DEFAULT_EXEC_TIMEOUT_MS,
+        });
+        exitCode = observed.state === "exited" ? observed.exitCode : null;
+        launchNonce = observed.launchNonce;
+      } else {
+        for (;;) {
+          const observed = await this.observeProcess(marker, attemptId, {
+            deadlineEpochMs: graceUntil,
+          });
+          launchNonce = observed.launchNonce ?? launchNonce;
+          if (observed.state === "exited") {
+            exitCode = observed.exitCode;
+            break;
+          }
+          if (observed.state === "lost") break;
+          const remaining = graceUntil - Date.now();
+          if (remaining <= 0) {
+            // The grace passed while the pid was still alive: force it.
+            mode = "forced-kill";
+            await this.exclusive(async () => {
+              try {
+                await this.execCommand(container, preemptSignalCommand(attemptId, "KILL"), {
+                  deadlineEpochMs: Date.now() + DEFAULT_EXEC_TIMEOUT_MS,
+                  probeOnly: true,
+                });
+              } catch {
+                // The force signal is best effort; teardown below still runs.
+              }
+            });
+            break;
+          }
+          const { promise: wait, resolve: wake } = Promise.withResolvers<void>();
+          setTimeout(wake, Math.min(250, remaining));
+          await wait;
+        }
+      }
+    }
+
+    const tokenUsage = await this.exclusive(async (): Promise<string | null> => {
+      let current: Container;
+      try {
+        current = this.container;
+      } catch {
+        await this.fence();
+        return null;
+      }
+      let usage: string | null = null;
+      if (current.running) {
+        try {
+          const read = await this.execCommand(current, readTokenUsageCommand(), {
+            deadlineEpochMs: Date.now() + DEFAULT_EXEC_TIMEOUT_MS,
+            probeOnly: true,
+          });
+          if (!("kind" in read) && read.exitCode === 0) usage = parseTokenUsageRead(read.stdout);
+        } catch {
+          usage = null;
+        }
+        await current.destroy();
+      }
+      await this.fence();
+      if (this.active !== null && this.active.attemptId === attemptId && this.active.marker === marker) {
+        this.active = null;
+      }
+      return usage;
+    });
+
+    return { kind: "preempted", mode, exitCode, launchNonce, tokenUsage };
+  }
+
   async destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome> {
     if (!isRetentionProof(retention)) return "unknown";
     return this.exclusive(async () => {
@@ -1321,13 +1578,13 @@ export class SandboxV1 extends DurableObject {
     return stdinPayload;
   }
 
-  private async execCommand(
+  private async openExec(
     container: Container,
     command: ShellCommand,
     opts: CommandOpts | undefined,
     prepared?: { stdin: Uint8Array | undefined },
     observe?: ExecObserve,
-  ): Promise<{ stdout: string; stderr: string; exitCode: number } | ExecDeadlineSpent | ExecReplyLost> {
+  ): Promise<OpenedExec | ExecDeadlineSpent | ExecReplyLost> {
     const stdinPayload = prepared === undefined ? this.assertBounds(command, opts) : prepared.stdin;
     const deadlineMs = opts?.deadlineEpochMs;
     const probeOnly = opts?.probeOnly === true;
@@ -1405,18 +1662,13 @@ export class SandboxV1 extends DurableObject {
       if (observe !== undefined) emitExecLost(observe, cause);
       return { kind: "reply-lost", cause, ...(observe === undefined ? {} : { evidence: null }) };
     }
-    const process = opened;
-    if (observe !== undefined) {
-      try {
-        return await this.execStreaming(process, openedAtMs, deadlineMs, stdinPayload, observe, describeError);
-      } catch (err) {
-        // A stream failure thrown out of the drain still carries what the
-        // evidence assembly attached before rethrowing, so the caller
-        // classifies the same reply lost AND records the bytes seen up to it.
-        const failed = err as Error & { evidence?: ExecStreamEvidence | null };
-        return { kind: "reply-lost", cause: describeError(err), evidence: failed.evidence ?? null };
-      }
-    }
+    return { process: opened, openedAtMs, deadlineMs, probeOnly, stdinPayload, describeError };
+  }
+
+  private async drainExec(
+    opened: OpenedExec,
+  ): Promise<{ stdout: string; stderr: string; exitCode: number } | ExecDeadlineSpent | ExecReplyLost> {
+    const { process, openedAtMs, deadlineMs, probeOnly, stdinPayload } = opened;
     const drained = process.output();
     let stdinFailure: Error | undefined;
     if (stdinPayload !== undefined) {
@@ -1459,6 +1711,40 @@ export class SandboxV1 extends DurableObject {
             : `${stderrText.trimEnd()}\n${stdinNote}`,
       exitCode: output.exitCode,
     };
+  }
+
+  private async execCommand(
+    container: Container,
+    command: ShellCommand,
+    opts: CommandOpts | undefined,
+    prepared?: { stdin: Uint8Array | undefined },
+    observe?: ExecObserve,
+  ): Promise<{ stdout: string; stderr: string; exitCode: number } | ExecDeadlineSpent | ExecReplyLost> {
+    const opened = await this.openExec(container, command, opts, prepared, observe);
+    if ("kind" in opened) return opened;
+    if (observe !== undefined) {
+      try {
+        return await this.execStreaming(
+          opened.process,
+          opened.openedAtMs,
+          opened.deadlineMs,
+          opened.stdinPayload,
+          observe,
+          opened.describeError,
+        );
+      } catch (err) {
+        // A stream failure thrown out of the drain still carries what the
+        // evidence assembly attached before rethrowing, so the caller
+        // classifies the same reply lost AND records the bytes seen up to it.
+        const failed = err as Error & { evidence?: ExecStreamEvidence | null };
+        return {
+          kind: "reply-lost",
+          cause: opened.describeError(err),
+          evidence: failed.evidence ?? null,
+        };
+      }
+    }
+    return this.drainExec(opened);
   }
 
   /**

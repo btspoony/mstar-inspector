@@ -23,6 +23,8 @@ import {
   numstatCommand,
   parseCompareGate,
   prBodyCommand,
+  preemptSignalCommand,
+  processEvidenceDir,
   pullRequestBaseRefCommand,
   readRecheckCommand,
   readRecheckStatusCommand,
@@ -449,5 +451,85 @@ describe("gitops command builders", () => {
         }),
       ).toThrow(/unsafe prNumber/);
     });
+  });
+});
+
+describe("preemptSignalCommand", () => {
+  test("preemptSignalCommand refuses a foreign boot (exit 6), a missing pid (exit 4) and a dead pid (gone), and signals the pgid only while alive", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mstar-preempt-signal-"));
+    const attemptId = `preempt-test-${process.pid}-${Date.now()}`;
+    const evidenceDir = processEvidenceDir(attemptId);
+    try {
+      const proc = join(root, "proc");
+      await mkdir(join(proc, "sys", "kernel", "random"), { recursive: true });
+      await Bun.write(join(proc, "sys", "kernel", "random", "boot_id"), "boot-1\n");
+      const writeProc = async (pid: number, pgid: number) => {
+        await mkdir(join(proc, String(pid)), { recursive: true });
+        await Bun.write(join(proc, String(pid), "stat"), `${pid} (bun) S 1 ${pgid} 0 -1 0\n`);
+      };
+      await writeProc(4242, 4242);
+      await writeProc(4343, 4343);
+      const bin = join(root, "bin");
+      await mkdir(bin, { recursive: true });
+      const logPath = join(root, "kill.log");
+      await Bun.write(
+        join(bin, "kill"),
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> '${logPath}'\ncase "$1" in\n  -0) if [ "$2" = "$KILL_ALIVE_PID" ]; then exit 0; else exit 1; fi ;;\n  *) exit 0 ;;\nesac\n`,
+      );
+      Bun.spawnSync(["chmod", "+x", join(bin, "kill")]);
+      await mkdir(evidenceDir, { recursive: true });
+      const run = async (signal: "TERM" | "KILL", alivePid: number) => {
+        await rm(logPath, { force: true });
+        const child = Bun.spawn(
+          ["/bin/bash", "-c", `enable -n kill\n${preemptSignalCommand(attemptId, signal)}`],
+          {
+            env: {
+              ...process.env,
+              MSTAR_PROC_ROOT: proc,
+              PATH: `${bin}:${process.env.PATH ?? ""}`,
+              KILL_ALIVE_PID: String(alivePid),
+            },
+          },
+        );
+        const stdout = await new Response(child.stdout).text();
+        const exitCode = await child.exited;
+        const log = (await Bun.file(logPath).exists())
+          ? (await Bun.file(logPath).text()).trim().split("\n").filter(Boolean)
+          : [];
+        return { exitCode, stdout, log };
+      };
+
+      await Bun.write(join(evidenceDir, "boot"), "boot-other\n");
+      await Bun.write(join(evidenceDir, "pid"), "4242\n");
+      const foreign = await run("TERM", 4242);
+      expect(foreign.exitCode).toBe(6);
+      expect(foreign.log).toEqual([]);
+
+      await Bun.write(join(evidenceDir, "boot"), "boot-1\n");
+      await rm(join(evidenceDir, "pid"), { force: true });
+      const missing = await run("TERM", 4242);
+      expect(missing.exitCode).toBe(4);
+      expect(missing.log).toEqual([]);
+
+      await Bun.write(join(evidenceDir, "pid"), "4343\n");
+      const dead = await run("KILL", 4242);
+      expect(dead.exitCode).toBe(0);
+      expect(dead.stdout).toBe("pid=4343 pgid=4343\ngone\n");
+      expect(dead.log).toEqual(["-0 4343"]);
+
+      await Bun.write(join(evidenceDir, "pid"), "4242\n");
+      const term = await run("TERM", 4242);
+      expect(term.exitCode).toBe(0);
+      expect(term.stdout).toBe("pid=4242 pgid=4242\nsignalled\n");
+      expect(term.log).toEqual(["-0 4242", "-TERM -4242"]);
+
+      const kill = await run("KILL", 4242);
+      expect(kill.exitCode).toBe(0);
+      expect(kill.stdout).toBe("pid=4242 pgid=4242\nsignalled\n");
+      expect(kill.log).toEqual(["-0 4242", "-KILL -4242"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(evidenceDir, { recursive: true, force: true });
+    }
   });
 });

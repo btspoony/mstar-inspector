@@ -554,6 +554,12 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
       }
     },
     destroy: () => handle.destroy(),
+    ...(handle.preempt === undefined
+      ? {}
+      : {
+          preempt: (marker: string, attemptId: string, opts: { graceMs: number }) =>
+            handle.preempt!(marker, attemptId, opts),
+        }),
     ...(handle.revoke === undefined ? {} : { revoke: () => handle.revoke!() }),
   };
 }
