@@ -1286,7 +1286,6 @@ async function reconcileCheckAttempt(
   }
   const staleAbandoned =
     !isCorrection &&
-    beforeDeadline &&
     row.desired === "in_progress" &&
     pending.kind === "none" &&
     proofPublicationId === null &&

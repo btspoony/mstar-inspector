@@ -4924,6 +4924,41 @@ describe("the publication-proof wait decides when abandonment may conclude (spec
     expect(row.terminal_ms).not.toBeNull();
   });
 
+  test("an abandoned duplicate opened-key Check concludes neutral after the deadline", async () => {
+    const db = seededDb();
+    const deadline = T0 + 60_000;
+    const { id } = await abandonedAttempt(db, deadline, "opened");
+    const twin = await claim(db, {
+      headSha: SHA,
+      action: "synchronize",
+      nowMs: T0 + 1_000,
+      executionDeadlineMs: FUTURE_DEADLINE,
+    });
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, desired = 'neutral', observed = 'neutral' WHERE id = ?")
+      .run(T0 + 2_000, twin.attempt.identity.attemptId);
+
+    const stub = stubFetch();
+    const sent: { desired?: string; summary?: string } = {};
+    try {
+      const summary = await run(db, {
+        now: () => deadline + 1_000,
+        credentials: scriptedCredentials(db, publishingScript(sent)),
+      });
+      expect(summary.completed).toBe(1);
+      expect(summary.deferred).toBe(0);
+    } finally {
+      stub.restore();
+    }
+
+    expect(sent.desired).toBe("neutral");
+    expect(sent.summary).toBe(CHECK_SUMMARIES.superseded(SHA.slice(0, 7)));
+    const row = await rawRow(db, id);
+    expect(row.desired).toBe("neutral");
+    expect(row.observed).toBe("neutral");
+    expect(row.terminal_ms).not.toBeNull();
+  });
+
   test("a checkout-superseded Check concludes neutral with its author-friendly summary before the deadline", async () => {
     const db = seededDb();
     const transport: CheckTransport = {

@@ -1176,11 +1176,16 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
       abortFlush = (): void => {
         if (usageFrozen) return;
         usageFrozen = true;
+        const liveChildEntries = [
+          ...(settledRecheckUsage.length === 0 ? sessionEntries(recheckSession) : []),
+          ...(reportSingles.length === 0 ? sessionEntries(reportSession) : []),
+        ];
+        const usage = deepTokenUsage(sessionUsageStats(parentSession), sessionEntries(parentSession), [
+          ...settledRecheckUsage,
+          ...reportSingles,
+        ]);
         input.onTokenUsage?.(
-          deepTokenUsage(sessionUsageStats(parentSession), sessionEntries(parentSession), [
-            ...settledRecheckUsage,
-            ...reportSingles,
-          ]),
+          liveChildEntries.length === 0 ? usage : mergeBuckets(usage, bucketsFromSession(liveChildEntries)),
         );
       };
       if (input.signal !== undefined) {

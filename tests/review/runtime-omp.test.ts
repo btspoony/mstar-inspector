@@ -3341,6 +3341,60 @@ describe("ompAgentRuntime.runReview — report seat (mstar.report/v1)", () => {
     expect(existsSync(join(TEST_WORKTREE, ".omp", "agents", "mstar-review-seat.md"))).toBe(false);
   });
 
+  test("deep: a caller abort under the report seat flushes its live journaled usage", async () => {
+    parentYields = [deepEnvelope()];
+    const dispatch = deferred();
+    seatDispatchQueue = [dispatch.resolve];
+    seatResults = [{ awaitAbort: true }];
+    const controller = new AbortController();
+    const accruedEntry = {
+      type: "message",
+      id: "report-assistant-1",
+      parentId: null,
+      timestamp: "2026-12-15T20:38:50.000Z",
+      message: {
+        role: "assistant",
+        content: [],
+        api: "openai-completions",
+        provider: "opencode-go",
+        model: "deepseek-v4.1-flash",
+        stopReason: "toolUse",
+        usage: {
+          input: 120,
+          output: 30,
+          cacheRead: 40,
+          cacheWrite: 0,
+          totalTokens: 190,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0012 },
+        },
+      },
+    };
+    const calls: TokenUsageBucket[][] = [];
+    const spy = spyOn(console, "error").mockImplementation(() => {});
+    let result: ReviewRunResult;
+    try {
+      const run = ompAgentRuntime.runReview({
+        ...DEEP_INPUT,
+        prContext: PR_CONTEXT,
+        signal: controller.signal,
+        onTokenUsage: (buckets) => calls.push(buckets),
+      });
+      await dispatch.promise;
+      const reportManager = createdOptions[1]!.sessionManager as { getEntries: () => unknown[] };
+      reportManager.getEntries = () => [accruedEntry];
+      controller.abort();
+      result = await run;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(result.report).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.find((b) => b.provider === "opencode-go" && b.model === "deepseek-v4.1-flash")).toMatchObject({
+      total: 190,
+      requests: 1,
+    });
+  });
+
   for (const [name, input] of [
     ["quick/default", { ...BASE_INPUT, level: "quick" as const }],
     ["deep", DEEP_INPUT],
