@@ -59,7 +59,7 @@ import {
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
 import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import { RESULT_READ_NONCE_PLACEHOLDER } from "../pipeline/gitops";
-import { coordinatorOf, type RunnerSettledEvent } from "../pipeline/pr-coordinator";
+import { coordinatorOf, type PreemptionState, type RunnerSettledEvent } from "../pipeline/pr-coordinator";
 import { RUNNER_SETTLED_EVENT, type SandboxStopReason, type SandboxTeardownObservation } from "../pipeline/sandbox";
 import { FAILURE_SUMMARIES } from "../contracts/failure-codes";
 import {
@@ -120,6 +120,7 @@ type CoordinatorRpc = {
     usageWorkspaceId: string;
   }): Promise<void>;
   isCurrent(args: { attemptId: string; generation: number }): Promise<boolean>;
+  preemptionState?(args: { attemptId: string; generation: number }): Promise<PreemptionState | null>;
   attemptFinished(args: { attemptId: string; generation: number }): Promise<void>;
 };
 
@@ -155,6 +156,43 @@ function preemptedFailure(
     code,
     supersededByHeadSha: waited.supersededBy?.headSha ?? null,
   };
+}
+
+/**
+ * The sandbox drain can announce an exit-143 runner before the Coordinator's
+ * preempted event wakes the Workflow. Re-read the Coordinator's persisted
+ * preemption state before settling the runner failure so the preempted
+ * classification and its newer head do not depend on wake ordering.
+ */
+async function preemptedAfterSettle(
+  deps: ProcessDeps,
+  coordKey: { installation_id: number; owner: string; repo: string; pr_number: number },
+  ref: AttemptRef,
+  summary: ReviewExecutionSummary,
+): Promise<PhaseFailure | null> {
+  const generation = ref.payload.generation;
+  if (generation === undefined) return null;
+  const coordinator = coordinatorOf(deps.env, coordKey) as CoordinatorRpc | null;
+  if (coordinator?.preemptionState === undefined) return null;
+  try {
+    const state = await coordinator.preemptionState({ attemptId: ref.attemptId, generation });
+    if (state === null) return null;
+    return preemptedFailure(ref, summary, {
+      outcome: "preempted",
+      reason: state.reason,
+      supersededBy: state.supersededBy,
+    });
+  } catch (err) {
+    deps.log.warn(
+      {
+        ...payloadIdentityFields(ref.payload),
+        attempt_id: ref.attemptId,
+        error_cause: err instanceof Error ? err.message : String(err),
+      },
+      "coordinator preemption read failed — using the runner failure",
+    );
+    return null;
+  }
 }
 
 /** Aggregate diagnostic bytes one step result may carry. */
@@ -1564,10 +1602,15 @@ export async function runReviewAttemptWorkflow(
       const settledIsResult = isPhaseStepResult<ReviewOutcome>(settled);
       if (settledIsResult) retainDiagnostics(settled.diagnostics);
       if (settledIsResult && settled.status === "thrown") {
+        const preempted = await preemptedAfterSettle(deps, coordKey, ref, runnerSummary);
+        if (preempted !== null) throw new PhaseFailed(preempted);
         throw new RecordedFailureError(settled.recorded);
       }
       reviewOutcome = settledIsResult ? settled.outcome : settled;
-      if (isFailureStep(reviewOutcome)) throw new PhaseFailed(reviewOutcome.failure);
+      if (isFailureStep(reviewOutcome)) {
+        const preempted = await preemptedAfterSettle(deps, coordKey, ref, runnerSummary);
+        throw new PhaseFailed(preempted ?? reviewOutcome.failure);
+      }
       const fence = await tracedStep<{ current: boolean }>(
         deps,
         ref,

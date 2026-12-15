@@ -701,6 +701,19 @@ async function resolveCommenter(payload: ReviewJobPayload, deps: ProcessDeps): P
   };
 }
 
+/**
+ * Resolve and cache the per-App commenter (and its Checks adapter) for a host
+ * that only holds a payload, such as the Coordinator's progress timer. The
+ * Checks lifecycle's getAdapter reads this cache synchronously.
+ */
+export async function primeCheckAdapter(
+  deps: ProcessDeps,
+  payload: ReviewJobPayload,
+): Promise<boolean> {
+  const resolution = await resolveCommenter(payload, deps);
+  return resolution.kind === "ok" && resolution.commenter.checks !== undefined;
+}
+
 type PrHeadAnswer = { headSha: string | null; headAt: string | null };
 
 async function resolveAppConfig(payload: ReviewJobPayload, deps: ProcessDeps): Promise<RunnerAppConfig> {

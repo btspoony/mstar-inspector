@@ -15,7 +15,7 @@ import {
 import { writeWorkerLog } from "../observability/workers-log";
 import { readCheckBudgets, type CheckBudgetsLog } from "./check-budgets-reader";
 import { CHECK_SUMMARIES, type CheckLifecycle } from "./checks";
-import { createProcessDeps } from "./consumer";
+import { createProcessDeps, primeCheckAdapter } from "./consumer";
 import {
   readMultiPushSettings,
   type MultiPushSettingsLog,
@@ -69,7 +69,13 @@ export type RunnerSettledEvent =
 export type CoordinatorOverrides = {
   getSandbox?: ProcessDeps["getSandbox"];
   selectPrHead?: ProcessDeps["selectPrHead"];
+  createAppCommenter?: ProcessDeps["createAppCommenter"];
   checks?: { markProgress?: CheckLifecycle["markProgress"] };
+};
+
+export type PreemptionState = {
+  reason: PreemptReason;
+  supersededBy: { generation: number; headSha: string | null } | null;
 };
 
 type PrState = {
@@ -85,6 +91,7 @@ type PrState = {
     payload: ReviewJobPayload;
     usageWorkspaceId: string;
     preemptedAtMs: number | null;
+    preemptReason: PreemptReason | null;
     lastOutputAtMs: number | null;
   } | null;
   lastCheckPatchMs: number;
@@ -179,6 +186,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
       payload: args.payload,
       usageWorkspaceId: args.usageWorkspaceId,
       preemptedAtMs: null,
+      preemptReason: null,
       lastOutputAtMs: null,
     };
     const [heartbeat, progress] = await Promise.all([
@@ -194,6 +202,34 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
   async isCurrent(args: { attemptId: string; generation: number }): Promise<boolean> {
     const state = await this.load();
     return state.generation === args.generation;
+  }
+
+  /**
+   * Why this attempt was stopped, when the Coordinator stopped it. The Workflow
+   * reads this after a runner-settled wake that beat the preempted event, so
+   * the classification does not depend on which wake arrived first.
+   */
+  async preemptionState(args: { attemptId: string; generation: number }): Promise<PreemptionState | null> {
+    const state = await this.load();
+    const active = state.active;
+    if (active !== null && active.attemptId === args.attemptId && active.preemptedAtMs !== null) {
+      const reason: PreemptReason =
+        active.preemptReason ?? (state.generation !== active.generation ? "generation" : "watchdog");
+      return {
+        reason,
+        supersededBy:
+          reason === "generation"
+            ? { generation: state.generation, headSha: state.latest?.payload.head_sha ?? null }
+            : null,
+      };
+    }
+    if (state.generation !== args.generation) {
+      return {
+        reason: "generation",
+        supersededBy: { generation: state.generation, headSha: state.latest?.payload.head_sha ?? null },
+      };
+    }
+    return null;
   }
 
   async attemptFinished(args: { attemptId: string; generation: number }): Promise<void> {
@@ -288,6 +324,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     return createProcessDeps(this.env, consumerLog, {
       ...(overrides.getSandbox === undefined ? {} : { getSandbox: overrides.getSandbox }),
       ...(overrides.selectPrHead === undefined ? {} : { selectPrHead: overrides.selectPrHead }),
+      ...(overrides.createAppCommenter === undefined ? {} : { createAppCommenter: overrides.createAppCommenter }),
       ...(overrides.checks === undefined ? {} : { checks: overrides.checks as never }),
     });
   }
@@ -409,6 +446,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
       return;
     }
     state.active.preemptedAtMs = now;
+    state.active.preemptReason = payload.reason;
     await this.deleteTask(`watchdog:${payload.attemptId}`);
     await this.deleteTask(`progress:${payload.attemptId}`);
     await this.putTask(`drain:${payload.attemptId}`, now + 15_000, {
@@ -527,8 +565,9 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     const deps = this.processDeps();
     const budgets = await readCheckBudgets(this.env.DB, budgetsLog);
     const checks = deps.checks as Partial<CheckLifecycle> | undefined;
-    const step = Promise.resolve().then(
-      () =>
+    const step = Promise.resolve().then(async () => {
+      if (this.overrides.checks === undefined) await primeCheckAdapter(deps, active.payload);
+      return (
         checks?.markProgress?.({
           scope: {
             appId: active.payload.botRef.appId,
@@ -548,8 +587,9 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
               detail,
             });
           },
-        }) ?? Promise.resolve(false),
-    );
+        }) ?? Promise.resolve(false)
+      );
+    });
     try {
       await boundedBestEffort(step, budgets.updateMs);
     } catch (err) {

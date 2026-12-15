@@ -74,6 +74,7 @@ const {
 } = await import("../../src/pipeline/review-attempt-execution");
 const { ConfigDecisionMovedError } = await import("../../src/pipeline/review-attempt");
 const { sealGateSecrets } = await import("../../src/pipeline/review-attempt");
+const { settlePreemptedAttempt } = await import("../../src/pipeline/preempted-settlement");
 
 const ATTEMPT_ID = "attempt-step-proxy-0001";
 
@@ -3212,6 +3213,75 @@ describe("the preempted wake path", () => {
       "cleanup",
     ]);
     expect(steps).not.toContain("settle-runner");
+    expect(steps).not.toContain("collect");
+    expect(steps).not.toContain("publish");
+    expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+    expect(failureRows(db)).toMatchObject([
+      { id: ATTEMPT_ID, error_code: "review.superseded.preempted", head_sha: SHA },
+    ]);
+    expect(terminalized).toEqual([
+      { publicationId: null, outcome: "preempted", supersededByHeadSha: newerSha },
+    ]);
+    expect(h.kvPuts.some((put) => put.value === IDEM_SUPERSEDED)).toBe(true);
+  });
+
+  test("an exit-143 drain wake that beats the preempted event still settles as preempted with the newer head", async () => {
+    const { h, deps, db, payload, terminalized } = await preemptFixture(makePayload({ generation: 7 }));
+    h.sandbox.runnerExitCode = 143;
+    h.sandbox.runnerStderr = "terminated";
+    const newerSha = "fedcba9876543210fedcba9876543210fedcba98";
+    const steps: string[] = [];
+    const coordinator = {
+      runnerLaunched: async () => {},
+      isCurrent: async () => true,
+      preemptionState: async () => ({
+        reason: "generation" as const,
+        supersededBy: { generation: 8, headSha: newerSha },
+      }),
+      attemptFinished: async () => {},
+    };
+    deps.env = {
+      ...deps.env,
+      PR_COORDINATOR: { idFromName: () => "coordinator-id", get: () => coordinator } as never,
+    };
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        steps.push(name);
+        return inner(name, configOrCallback, maybeCallback);
+      },
+      waitForEvent: async () => {
+        expect(
+          await settlePreemptedAttempt(
+            db as never,
+            {
+              attemptId: ATTEMPT_ID,
+              payload,
+              workspaceId: "default",
+              tokenUsage: null,
+              launchNonce: null,
+              mode: "exec-kill",
+              code: "review.superseded.preempted",
+            },
+            Date.now(),
+          ),
+        ).toEqual({ kind: "settled", usageRows: 0 });
+        return {
+          type: "runner-settled",
+          payload: { outcome: "settled", source: "sandbox", kind: "ran", exitCode: 143 },
+        };
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+
+    expect(steps).toContain("settle-runner");
     expect(steps).not.toContain("collect");
     expect(steps).not.toContain("publish");
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
