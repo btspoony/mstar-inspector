@@ -1,5 +1,5 @@
 
-import type { D1Like } from "../store/types";
+import type { D1Like, ReviewCheckRow } from "../store/types";
 import {
   adoptReleasedCheckAttempt,
   attachCheckRunId,
@@ -713,6 +713,57 @@ async function markQueuedBehindInflightWith(
     return false;
   }
   return outcome;
+}
+
+/**
+ * The live Check row of a delivery's attached run, as the periodic progress
+ * relabel addresses it: by the delivery's own attach id plus scope and head,
+ * carrying the row's persisted ownership lease so the adapter's in-progress
+ * update still runs through the ownership store. A row held by nobody, or one
+ * that already froze a terminal intent, is not a run this caller owns.
+ */
+async function findAttachedCheckForProgress(
+  db: D1Like,
+  input: { scope: Scope; headSha: string; attachDeliveryId: string | undefined },
+): Promise<{ identity: CheckIdentity; lease: Lease } | null> {
+  if (input.attachDeliveryId === undefined || input.attachDeliveryId.length === 0) return null;
+  const row = await db
+    .prepare(
+      `SELECT * FROM review_checks
+        WHERE app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
+          AND head_sha = ? AND attach_delivery_id = ?
+          AND terminal_ms IS NULL AND create_state = 'known' AND check_run_id IS NOT NULL
+          AND desired = 'in_progress' AND holder IS NOT NULL AND lease_until_ms IS NOT NULL
+        ORDER BY generation DESC LIMIT 1`,
+    )
+    .bind(
+      input.scope.appId,
+      input.scope.installationId,
+      input.scope.owner,
+      input.scope.repo,
+      input.scope.prNumber,
+      input.headSha,
+      input.attachDeliveryId,
+    )
+    .first<ReviewCheckRow>();
+  if (row === null || row.holder === null || row.lease_until_ms === null) return null;
+  return {
+    identity: {
+      attemptId: row.id,
+      generation: row.generation,
+      externalId: row.external_id,
+      scope: {
+        appId: row.app_id,
+        installationId: row.installation_id,
+        owner: row.owner,
+        repo: row.repo,
+        prNumber: row.pr_number,
+      },
+      githubAppId: row.github_app_id,
+      headSha: row.head_sha,
+    },
+    lease: { holder: row.holder, epoch: row.lease_epoch, untilMs: row.lease_until_ms },
+  };
 }
 
 async function fetchCheckRunWith(
@@ -1561,6 +1612,14 @@ export type CheckLifecycle = {
     updateBudgetMs: number;
     warn: (detail: string) => void;
   }): Promise<boolean>;
+  markProgress?(input: {
+    scope: Scope;
+    headSha: string;
+    attachDeliveryId: string | undefined;
+    summary: string;
+    updateBudgetMs: number;
+    warn: (detail: string) => void;
+  }): Promise<boolean>;
   abandonTerminalize(input: {
     handle: CheckLifecycleHandle;
     reason: string;
@@ -2104,6 +2163,26 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         observedFence.nowMs,
         { endLease: true },
       );
+    },
+
+    async markProgress(input) {
+      let found: { identity: CheckIdentity; lease: Lease } | null;
+      try {
+        found = await findAttachedCheckForProgress(deps.db, input);
+      } catch {
+        return false;
+      }
+      if (found === null) return false;
+      const adapter = deps.getAdapter(input.scope);
+      if (adapter === null) return false;
+      const result = await adapter.markInProgress?.({
+        identity: found.identity,
+        lease: found.lease,
+        summary: input.summary,
+        updateBudgetMs: input.updateBudgetMs,
+        warn: input.warn,
+      });
+      return result?.kind === "settled" && result.promoted;
     },
 
     async markQueuedBehindInflight(input) {

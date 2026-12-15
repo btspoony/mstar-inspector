@@ -3871,6 +3871,45 @@ describe("markInProgress — the queued → in_progress promotion (spec §7.9)",
   });
 });
 
+describe("markProgress — the periodic in-progress relabel", () => {
+  const summary = CHECK_SUMMARIES.progress(SHA.slice(0, 7), 45_000);
+
+  test("markProgress relabels the attached run of the delivery with the summary and returns true, false when no run is owned", async () => {
+    const db = await seededDb();
+    const { attempt, lease } = await claimedAttempt(db, { attachDeliveryId: "delivery-progress" });
+    await attachedRun(db, attempt, lease, 4242);
+    const fake = fakeChecks({ update: () => runPayload(attempt.identity) });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fake.octokit),
+      getCheckGate: async () => GATE,
+    });
+    const warns: string[] = [];
+    const progress = (attachDeliveryId: string | undefined) =>
+      lifecycle.markProgress!({
+        scope: SCOPE,
+        headSha: SHA,
+        attachDeliveryId,
+        summary,
+        updateBudgetMs: 1_000,
+        warn: (detail) => warns.push(detail),
+      });
+
+    expect(await progress("delivery-progress")).toBe(true);
+    expect(fake.updates).toHaveLength(1);
+    expect(fake.updates[0]!.params.check_run_id).toBe(4242);
+    expect(fake.updates[0]!.raw.status).toBe("in_progress");
+    expect(fake.updates[0]!.params.output).toEqual({ title: CHECK_NAME, summary });
+    expect(warns).toHaveLength(0);
+    expect((await rowOf(db, attempt)).desired).toBe("in_progress");
+
+    expect(await progress("no-such-delivery")).toBe(false);
+    expect(await progress(undefined)).toBe(false);
+    expect(fake.updates).toHaveLength(1);
+  });
+});
+
 describe("budget-exhausted Check vocabulary", () => {
   const TAIL =
     " — a time-budget failure, not a verdict on the PR; shrink the diff or use a tier whose ceiling covers it.";

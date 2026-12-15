@@ -1,0 +1,929 @@
+import { describe, expect, test } from "bun:test";
+import "../helpers/cloudflare-workers-mock";
+import { withFrozenClock } from "../helpers/clock";
+import { makePayload } from "../helpers/consumer-harness";
+import {
+  createSeededTestD1,
+  SHA,
+  TEST_APP_ID,
+  TEST_INSTALLATION_ID,
+  TEST_OWNER,
+  TEST_PR_NUMBER,
+  TEST_REPO,
+} from "../helpers/consumer-fixtures";
+import type { TestD1 } from "../store/helpers";
+import type {
+  CoordinatorEnv,
+  CoordinatorOverrides,
+  PrCoordKey,
+  RunnerSettledEvent,
+} from "../../src/pipeline/pr-coordinator";
+import type { PreemptOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
+import type { SandboxObservation } from "../../src/pipeline/sandbox-observation";
+import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import { attemptMarker, claimReviewAttempt, claimReviewLaunch } from "../../src/pipeline/review-attempt";
+
+// The workerd shim must be installed before modules linking cloudflare:workers load.
+const { PrReviewCoordinator, coordinatorName, coordinatorOf } = await import("../../src/pipeline/pr-coordinator");
+
+const BASE = 1_700_000_000_000;
+const OLD_SHA = "1111111111111111111111111111111111111111";
+const NEW_SHA = "2222222222222222222222222222222222222222";
+const OLD_ATTEMPT = "attempt-old";
+const WATCH_ATTEMPT = "attempt-watch";
+const NONCE = "coordinator-nonce";
+const TOKEN_DOC = JSON.stringify({
+  version: 1,
+  nonce: NONCE,
+  buckets: [
+    { provider: "ark", model: "test-model", input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, requests: 1, costUsd: 0.001 },
+  ],
+});
+
+type StoredTask = { due_ms: number; payload?: unknown };
+
+type TestStorage = {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  list(options?: { prefix?: string }): Promise<Map<string, unknown>>;
+  deleteAll(): Promise<void>;
+  setAlarm(when: number | Date): Promise<void>;
+  deleteAlarm(): Promise<void>;
+};
+
+type TestCtx = {
+  ctx: {
+    storage: TestStorage;
+    waitUntil: (promise: Promise<unknown>) => void;
+    blockConcurrencyWhile: (fn: () => Promise<unknown>) => unknown;
+  };
+  store: Map<string, unknown>;
+  counters: { alarms: number[]; alarm: number | null; deleteAlarm: number; deleteAll: number };
+  waitUntil: Array<Promise<unknown>>;
+};
+
+function makeCtx(): TestCtx {
+  const store = new Map<string, unknown>();
+  const counters = { alarms: [] as number[], alarm: null as number | null, deleteAlarm: 0, deleteAll: 0 };
+  const waitUntil: Array<Promise<unknown>> = [];
+  const storage = {
+    async get(key: string) {
+      return store.get(key);
+    },
+    async put(key: string, value: unknown) {
+      store.set(key, structuredClone(value));
+    },
+    async delete(key: string) {
+      return store.delete(key);
+    },
+    async list(options?: { prefix?: string }) {
+      const out = new Map<string, unknown>();
+      for (const [key, value] of store) {
+        if (options?.prefix === undefined || key.startsWith(options.prefix)) out.set(key, structuredClone(value));
+      }
+      return out;
+    },
+    async deleteAll() {
+      counters.deleteAll += 1;
+      store.clear();
+    },
+    async setAlarm(when: number | Date) {
+      const ms = when instanceof Date ? when.getTime() : when;
+      counters.alarm = ms;
+      counters.alarms.push(ms);
+    },
+    async deleteAlarm() {
+      counters.deleteAlarm += 1;
+      counters.alarm = null;
+    },
+  };
+  const ctx = {
+    storage,
+    waitUntil: (promise: Promise<unknown>) => {
+      waitUntil.push(promise);
+    },
+    blockConcurrencyWhile: (fn: () => Promise<unknown>) => fn(),
+  };
+  return { ctx, store, counters, waitUntil };
+}
+
+type MakeCoordinatorOptions = {
+  db?: TestD1;
+  dbDouble?: unknown;
+  overrides?: CoordinatorOverrides;
+  workflowSendError?: Error;
+};
+
+async function makeCoordinator(options: MakeCoordinatorOptions = {}) {
+  const db = options.db ?? (await createSeededTestD1());
+  const testCtx = makeCtx();
+  const queueSends: ReviewJobPayload[] = [];
+  const workflowEvents: Array<{ id: string; type: string; payload: unknown }> = [];
+  const env = {
+    DB: options.dbDouble ?? db,
+    SANDBOX: {},
+    REVIEW_QUEUE: {
+      send: async (message: ReviewJobPayload) => {
+        queueSends.push(message);
+        return { metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } };
+      },
+    },
+    REVIEW_WORKFLOW: {
+      get: async (id: string) => ({
+        sendEvent: async (event: { type: string; payload: unknown }) => {
+          if (options.workflowSendError !== undefined) throw options.workflowSendError;
+          workflowEvents.push({ id, ...event });
+        },
+      }),
+    },
+  } as unknown as CoordinatorEnv;
+  const coordinator = new PrReviewCoordinator(testCtx.ctx as never, env, options.overrides);
+  return { coordinator, ctx: testCtx, db, env, queueSends, workflowEvents };
+}
+
+function setRuntimeSetting(db: TestD1, key: string, value: number): void {
+  db.raw
+    .prepare(
+      `INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+    .run(key, String(value), new Date().toISOString());
+}
+
+function setWorkspaceMultiPush(db: TestD1, strategy: string, debounceMs: number): void {
+  db.raw
+    .prepare(`UPDATE workspaces SET multi_push_strategy = ?, rapid_push_debounce_ms = ? WHERE id = 'default'`)
+    .run(strategy, debounceMs);
+}
+
+async function activateAttempt(db: TestD1, attemptId: string, now: number): Promise<void> {
+  expect(await claimReviewAttempt(db as never, attemptId, now, null)).toBe("claimed");
+  expect(await claimReviewLaunch(db as never, attemptId, now + 1)).toEqual({ ok: true });
+}
+
+function observation(state: SandboxObservation["state"], lastOutputAtMs: number | null = null): SandboxObservation {
+  return {
+    state,
+    pid: state === "running" ? 4242 : null,
+    bootId: state === "running" ? "boot-1" : null,
+    startedAt: state === "running" ? BASE : null,
+    exitCode: state === "exited" ? 0 : null,
+    lastOutputAtMs,
+    launchNonce: null,
+    stdoutTail: null,
+    stderrTail: null,
+    complete: state === "exited",
+  };
+}
+
+type ObserveCall = { marker: string; attemptId: string; deadlineEpochMs: number };
+
+function makeSandboxDouble(handlers: {
+  preempt?: (marker: string, attemptId: string, opts: { graceMs: number }) => PreemptOutcome | Promise<PreemptOutcome>;
+  observe?: (marker: string, attemptId: string, opts: { deadlineEpochMs: number }) => SandboxObservation | Promise<SandboxObservation>;
+} = {}) {
+  const preemptCalls: Array<{ marker: string; attemptId: string; graceMs: number }> = [];
+  const observeCalls: ObserveCall[] = [];
+  const sandbox = {
+    preempt: async (marker: string, attemptId: string, opts: { graceMs: number }): Promise<PreemptOutcome> => {
+      preemptCalls.push({ marker, attemptId, graceMs: opts.graceMs });
+      return handlers.preempt === undefined ? { kind: "not-running" } : await handlers.preempt(marker, attemptId, opts);
+    },
+    observeProcess: async (marker: string, attemptId: string, opts: { deadlineEpochMs: number }): Promise<SandboxObservation> => {
+      observeCalls.push({ marker, attemptId, deadlineEpochMs: opts.deadlineEpochMs });
+      return handlers.observe === undefined ? observation("unavailable") : await handlers.observe(marker, attemptId, opts);
+    },
+  } as unknown as ReviewSandbox;
+  return { sandbox, preemptCalls, observeCalls };
+}
+
+const noProgress: CoordinatorOverrides = { checks: { markProgress: async () => false } };
+
+function taskOf(ctx: TestCtx, name: string): StoredTask | undefined {
+  return ctx.store.get(`task:${name}`) as StoredTask | undefined;
+}
+
+describe("PrReviewCoordinator", () => {
+  test("coordinatorName folds owner/repo and coordinatorOf is null without the binding", () => {
+    const upper: PrCoordKey = { installation_id: 7, owner: "Acme", repo: "Widgets", pr_number: 42 };
+    const lower: PrCoordKey = { installation_id: 7, owner: "acme", repo: "widgets", pr_number: 42 };
+    expect(coordinatorName(upper)).toBe(coordinatorName(lower));
+    expect(coordinatorName(upper)).toContain("acme");
+    expect(coordinatorName(upper)).toContain("widgets");
+    expect(coordinatorOf({}, upper)).toBeNull();
+
+    const stub = { ingestPush: async () => ({ generation: 1, preempting: false }) } as never;
+    const calls: string[] = [];
+    const namespace = {
+      idFromName: (name: string) => {
+        calls.push(`id:${name}`);
+        return name;
+      },
+      get: (id: string) => {
+        calls.push(`get:${id}`);
+        return stub;
+      },
+    };
+    expect(coordinatorOf({ PR_COORDINATOR: namespace as never }, upper)).toBe(stub);
+    expect(calls).toEqual([`id:${coordinatorName(upper)}`, `get:${coordinatorName(upper)}`]);
+  });
+
+  test("ingestPush is storage-only: no D1, no GitHub, no queue, and replies { generation, preempting }", async () => {
+    let prepares = 0;
+    const dbDouble = {
+      prepare: () => {
+        prepares += 1;
+        throw new Error("the coordinator must not read D1 during ingestPush");
+      },
+      batch: async () => [],
+    };
+    const { coordinator, ctx, queueSends } = await makeCoordinator({ dbDouble });
+    const payload = makePayload({ head_sha: OLD_SHA });
+
+    expect(await coordinator.ingestPush({ payload, kind: "push", receivedAtMs: BASE })).toEqual({
+      generation: 1,
+      preempting: false,
+    });
+    expect(taskOf(ctx, "debounce")).toEqual({ due_ms: BASE });
+    expect(prepares).toBe(0);
+    expect(queueSends).toHaveLength(0);
+
+    await ctx.ctx.storage.put("state", {
+      generation: 1,
+      lastPushMs: BASE,
+      pendingSinceMs: null,
+      latest: { payload, kind: "push", generation: 1, enqueued: true },
+      active: {
+        attemptId: OLD_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        launchedMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+        preemptedAtMs: null,
+        lastOutputAtMs: null,
+      },
+      lastCheckPatchMs: 0,
+      closed: false,
+    });
+
+    expect(await coordinator.ingestPush({ payload, kind: "push", receivedAtMs: BASE + 5 })).toEqual({
+      generation: 2,
+      preempting: true,
+    });
+    expect(prepares).toBe(0);
+    expect(queueSends).toHaveLength(0);
+  });
+
+  test("debounce sends the first push immediately as generation 1", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const { coordinator, ctx, queueSends } = await makeCoordinator();
+      const payload = makePayload({ head_sha: OLD_SHA });
+
+      await coordinator.ingestPush({ payload, kind: "push", receivedAtMs: BASE });
+      expect(taskOf(ctx, "debounce")).toEqual({ due_ms: BASE });
+      expect(queueSends).toHaveLength(0);
+
+      await coordinator.alarm();
+      expect(queueSends).toEqual([{ ...payload, generation: 1 }]);
+      expect(taskOf(ctx, "debounce")).toBeUndefined();
+    });
+  });
+
+  test("debounce coalesces ten rapid pushes with an active attempt into one send of the last payload at generation 10 after the window", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const { coordinator, ctx, queueSends } = await makeCoordinator();
+      const activePayload = makePayload({ head_sha: OLD_SHA });
+      await coordinator.runnerLaunched({
+        attemptId: OLD_ATTEMPT,
+        generation: 0,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: activePayload,
+        usageWorkspaceId: "default",
+      });
+
+      let last: ReviewJobPayload | null = null;
+      for (let i = 1; i <= 10; i += 1) {
+        clock.now = BASE + i * 1_000;
+        last = makePayload({ head_sha: `${String(i).padStart(40, "0")}`, attachDeliveryId: `delivery-${i}` });
+        const reply = await coordinator.ingestPush({ payload: last, kind: "push", receivedAtMs: clock.now });
+        expect(reply).toEqual({ generation: i, preempting: true });
+      }
+      expect(queueSends).toHaveLength(0);
+
+      // The last push arrived at BASE + 10s; the window is 8s (due BASE + 18s).
+      clock.now = BASE + 10_000;
+      await coordinator.alarm();
+      expect(queueSends).toHaveLength(0);
+      expect(taskOf(ctx, "debounce")).toEqual({ due_ms: BASE + 18_000 });
+
+      clock.now = BASE + 17_000;
+      await coordinator.alarm();
+      expect(queueSends).toHaveLength(0);
+      expect(taskOf(ctx, "debounce")).toEqual({ due_ms: BASE + 18_000 });
+
+      clock.now = BASE + 18_000;
+      await coordinator.alarm();
+      expect(queueSends).toEqual([{ ...last!, generation: 10 }]);
+      expect(taskOf(ctx, "debounce")).toBeUndefined();
+    });
+  });
+
+  test("debounce coalesce_wait sends nothing until attemptFinished", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      setWorkspaceMultiPush(db, "coalesce_wait", 8_000);
+      const { coordinator, ctx, queueSends } = await makeCoordinator({ db });
+      const first = makePayload({ head_sha: OLD_SHA });
+
+      await coordinator.ingestPush({ payload: first, kind: "push", receivedAtMs: BASE });
+      await coordinator.alarm();
+      expect(queueSends).toEqual([{ ...first, generation: 1 }]);
+
+      await coordinator.runnerLaunched({
+        attemptId: OLD_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: first,
+        usageWorkspaceId: "default",
+      });
+
+      const second = makePayload({ head_sha: NEW_SHA });
+      clock.now = BASE + 1_000;
+      expect(await coordinator.ingestPush({ payload: second, kind: "push", receivedAtMs: clock.now })).toEqual({
+        generation: 2,
+        preempting: true,
+      });
+      await coordinator.alarm();
+      expect(queueSends).toHaveLength(1);
+      expect(taskOf(ctx, "debounce")).toBeUndefined();
+
+      clock.now = BASE + 2_000;
+      await coordinator.attemptFinished({ attemptId: OLD_ATTEMPT, generation: 1 });
+      expect(taskOf(ctx, "debounce")).toEqual({ due_ms: clock.now });
+      expect(queueSends).toHaveLength(1);
+
+      await coordinator.alarm();
+      expect(queueSends).toEqual([{ ...first, generation: 1 }, { ...second, generation: 2 }]);
+    });
+  });
+
+  test("alarm arms MIN(due_ms) after each mutation batch and dispatches only due tasks", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const { coordinator, ctx, queueSends } = await makeCoordinator();
+      const payload = makePayload({ head_sha: OLD_SHA });
+
+      await coordinator.ingestPush({ payload, kind: "push", receivedAtMs: BASE + 200_000 });
+      expect(ctx.counters.alarms).toEqual([BASE + 200_000]);
+
+      await coordinator.runnerLaunched({
+        attemptId: "a",
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+      // debounce 200s, watchdog 120s, progress 45s -> MIN is the progress task.
+      expect(ctx.counters.alarms).toHaveLength(2);
+      expect(ctx.counters.alarms[1]).toBe(BASE + 45_000);
+      expect(taskOf(ctx, "debounce")).toEqual({ due_ms: BASE + 200_000 });
+      expect(taskOf(ctx, "watchdog:a")).toEqual({ due_ms: BASE + 120_000 });
+      expect(taskOf(ctx, "progress:a")).toEqual({ due_ms: BASE + 45_000 });
+
+      // Fresh storage with three scheduled tasks at different due times and no active state.
+      const dispatch = await makeCoordinator({ overrides: noProgress });
+      await dispatch.ctx.ctx.storage.put("task:debounce", { due_ms: 300 });
+      await dispatch.ctx.ctx.storage.put("task:watchdog:a", { due_ms: 100 });
+      await dispatch.ctx.ctx.storage.put("task:progress:a", { due_ms: 200 });
+
+      clock.now = 150;
+      await dispatch.coordinator.alarm();
+      expect(dispatch.ctx.counters.alarms).toEqual([200]);
+      expect(taskOf(dispatch.ctx, "watchdog:a")).toBeUndefined();
+      expect(taskOf(dispatch.ctx, "progress:a")).toEqual({ due_ms: 200 });
+      expect(taskOf(dispatch.ctx, "debounce")).toEqual({ due_ms: 300 });
+      expect(dispatch.queueSends).toHaveLength(0);
+
+      clock.now = 250;
+      await dispatch.coordinator.alarm();
+      expect(dispatch.ctx.counters.alarms).toEqual([200, 300]);
+      expect(taskOf(dispatch.ctx, "progress:a")).toBeUndefined();
+      expect(taskOf(dispatch.ctx, "debounce")).toEqual({ due_ms: 300 });
+
+      clock.now = 300;
+      await dispatch.coordinator.alarm();
+      expect(taskOf(dispatch.ctx, "debounce")).toBeUndefined();
+      expect(dispatch.ctx.store.size).toBe(0);
+      expect(dispatch.ctx.counters.deleteAlarm).toBe(1);
+      expect(queueSends).toHaveLength(0);
+      expect(dispatch.queueSends).toHaveLength(0);
+    });
+  });
+
+  test("alarm prClosed deletes all storage when idle and defers until attemptFinished when an active attempt exists", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const idle = await makeCoordinator();
+      await idle.coordinator.ingestPush({ payload: makePayload(), kind: "push", receivedAtMs: BASE });
+      await idle.coordinator.prClosed();
+      expect(idle.ctx.counters.deleteAll).toBe(1);
+      expect(idle.ctx.counters.deleteAlarm).toBe(1);
+      expect(idle.ctx.store.size).toBe(0);
+
+      const busy = await makeCoordinator({ overrides: noProgress });
+      const payload = makePayload({ head_sha: OLD_SHA });
+      await busy.coordinator.runnerLaunched({
+        attemptId: OLD_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+      await busy.coordinator.prClosed();
+      expect(busy.ctx.counters.deleteAll).toBe(0);
+      const state = busy.ctx.store.get("state") as { closed: boolean };
+      expect(state.closed).toBe(true);
+      expect(busy.ctx.store.has("task:debounce")).toBe(false);
+
+      await busy.coordinator.attemptFinished({ attemptId: OLD_ATTEMPT, generation: 1 });
+      expect(busy.ctx.counters.deleteAll).toBe(1);
+      expect(busy.ctx.counters.deleteAlarm).toBe(1);
+      expect(busy.ctx.store.size).toBe(0);
+    });
+  });
+
+  test("preempt sends the newer generation before stopping the old attempt, settles it, and wakes the old workflow with supersededBy", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, OLD_ATTEMPT, BASE);
+      let queueSendsAtPreempt = -1;
+      const sandbox = makeSandboxDouble({
+        preempt: async () => {
+          queueSendsAtPreempt = queueSends.length;
+          return {
+            kind: "preempted",
+            mode: "exec-kill",
+            exitCode: 143,
+            launchNonce: NONCE,
+            tokenUsage: TOKEN_DOC,
+          };
+        },
+      });
+      const { coordinator, ctx, queueSends, workflowEvents } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA, attachDeliveryId: "delivery-old" });
+      const newPayload = makePayload({ head_sha: NEW_SHA, attachDeliveryId: "delivery-new" });
+
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+      await coordinator.alarm();
+      expect(queueSends).toHaveLength(1);
+      await coordinator.runnerLaunched({
+        attemptId: OLD_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: oldPayload,
+        usageWorkspaceId: "workspace-old",
+      });
+
+      await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: BASE + 1_000 });
+      clock.now = BASE + 9_000;
+      await coordinator.alarm();
+      expect(queueSends.map((message) => message.generation)).toEqual([1, 2]);
+      expect(queueSends[1]).toEqual({ ...newPayload, generation: 2 });
+      expect(taskOf(ctx, "preempt")).toEqual({
+        due_ms: BASE + 9_000,
+        payload: {
+          attemptId: OLD_ATTEMPT,
+          generation: 1,
+          payload: oldPayload,
+          usageWorkspaceId: "workspace-old",
+          reason: "generation",
+        },
+      });
+      expect(sandbox.preemptCalls).toHaveLength(0);
+
+      await coordinator.alarm();
+      expect(sandbox.preemptCalls).toHaveLength(1);
+      expect(sandbox.preemptCalls[0]).toMatchObject({
+        marker: attemptMarker(OLD_ATTEMPT),
+        attemptId: OLD_ATTEMPT,
+      });
+      expect(queueSendsAtPreempt).toBe(2);
+      expect(taskOf(ctx, `drain:${OLD_ATTEMPT}`)).toBeUndefined();
+      expect(taskOf(ctx, `watchdog:${OLD_ATTEMPT}`)).toBeUndefined();
+      expect(taskOf(ctx, `progress:${OLD_ATTEMPT}`)).toBeUndefined();
+      expect(workflowEvents).toEqual([
+        {
+          id: OLD_ATTEMPT,
+          type: "runner-settled",
+          payload: {
+            outcome: "preempted",
+            reason: "generation",
+            supersededBy: { generation: 2, headSha: NEW_SHA },
+          } satisfies RunnerSettledEvent,
+        },
+      ]);
+
+      const failure = db.raw
+        .query("SELECT target_id, installation_id, owner, repo, pr_number, head_sha, error_code, error FROM review_failures WHERE id = ?")
+        .get(OLD_ATTEMPT);
+      expect(failure).toEqual({
+        target_id: oldPayload.targetId,
+        installation_id: oldPayload.installation_id,
+        owner: oldPayload.owner,
+        repo: oldPayload.repo,
+        pr_number: oldPayload.pr_number,
+        head_sha: OLD_SHA,
+        error_code: "review.superseded.preempted",
+        error: "preempted: exec-kill",
+      });
+      expect(
+        db.raw.query("SELECT target_id, workspace_id FROM review_token_usage WHERE attempt_id = ?").all(OLD_ATTEMPT),
+      ).toEqual([{ target_id: oldPayload.targetId, workspace_id: "workspace-old" }]);
+    });
+  });
+
+  test("preempt arms a drain task at +15s when the old attempt is not preempted", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, OLD_ATTEMPT, BASE);
+      const sandbox = makeSandboxDouble({ preempt: async () => ({ kind: "not-running" }) });
+      const { coordinator, ctx, queueSends } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA });
+      const newPayload = makePayload({ head_sha: NEW_SHA });
+
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+      await coordinator.alarm();
+      await coordinator.runnerLaunched({
+        attemptId: OLD_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: oldPayload,
+        usageWorkspaceId: "workspace-old",
+      });
+      await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: BASE + 1_000 });
+      clock.now = BASE + 9_000;
+      await coordinator.alarm();
+      await coordinator.alarm();
+
+      expect(sandbox.preemptCalls).toHaveLength(1);
+      const drain = taskOf(ctx, `drain:${OLD_ATTEMPT}`);
+      expect(drain?.due_ms).toBe(BASE + 9_000 + 15_000);
+      expect(drain?.payload).toEqual({
+        attemptId: OLD_ATTEMPT,
+        generation: 1,
+        payload: oldPayload,
+        usageWorkspaceId: "workspace-old",
+        tries: 1,
+        reason: "generation",
+      });
+      expect(db.raw.query("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(OLD_ATTEMPT)).toEqual({ n: 0 });
+      expect(queueSends.map((message) => message.generation)).toEqual([1, 2]);
+    });
+  });
+
+  test("watchdog arms a watchdog preempt when a running runner's last output is older than the heartbeat timeout", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, WATCH_ATTEMPT, BASE);
+      const sandbox = makeSandboxDouble({ observe: async () => observation("running", BASE - 1_000) });
+      const { coordinator, ctx } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      const payload = makePayload({ head_sha: OLD_SHA });
+      await coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+
+      clock.now = BASE + 120_000;
+      await coordinator.alarm();
+      expect(sandbox.observeCalls[0]).toEqual({
+        marker: attemptMarker(WATCH_ATTEMPT),
+        attemptId: WATCH_ATTEMPT,
+        deadlineEpochMs: BASE + 130_000,
+      });
+      expect(taskOf(ctx, "preempt")).toEqual({
+        due_ms: BASE + 120_000,
+        payload: {
+          attemptId: WATCH_ATTEMPT,
+          generation: 1,
+          payload,
+          usageWorkspaceId: "default",
+          reason: "watchdog",
+        },
+      });
+      expect(taskOf(ctx, `watchdog:${WATCH_ATTEMPT}`)).toBeUndefined();
+      const state = ctx.store.get("state") as { active: { preemptedAtMs: number | null } };
+      expect(state.active.preemptedAtMs).toBeNull();
+    });
+  });
+
+  test("watchdog re-arms one period later when the runner has fresh output", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, WATCH_ATTEMPT, BASE);
+      const sandbox = makeSandboxDouble({ observe: async () => observation("running", BASE + 110_000) });
+      const { coordinator, ctx } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      await coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: makePayload({ head_sha: OLD_SHA }),
+        usageWorkspaceId: "default",
+      });
+
+      clock.now = BASE + 120_000;
+      await coordinator.alarm();
+      expect(taskOf(ctx, "preempt")).toBeUndefined();
+      expect(taskOf(ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
+      const state = ctx.store.get("state") as { active: { lastOutputAtMs: number | null } };
+      expect(state.active.lastOutputAtMs).toBe(BASE + 110_000);
+    });
+  });
+
+  test("watchdog re-sends runner-settled when the observed process exited, and swallows a send failure", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, WATCH_ATTEMPT, BASE);
+      const sandbox = makeSandboxDouble({ observe: async () => observation("exited") });
+      const { coordinator, ctx, workflowEvents } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      await coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: makePayload({ head_sha: OLD_SHA }),
+        usageWorkspaceId: "default",
+      });
+
+      clock.now = BASE + 120_000;
+      await coordinator.alarm();
+      expect(workflowEvents).toEqual([
+        {
+          id: WATCH_ATTEMPT,
+          type: "runner-settled",
+          payload: { outcome: "settled", source: "watchdog" } satisfies RunnerSettledEvent,
+        },
+      ]);
+      expect(taskOf(ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
+
+      const failing = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+        workflowSendError: new Error("instance finished"),
+      });
+      await failing.coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: makePayload({ head_sha: OLD_SHA }),
+        usageWorkspaceId: "default",
+      });
+      await failing.coordinator.alarm();
+      expect(taskOf(failing.ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
+    });
+  });
+
+  test("watchdog re-arms on unavailable and never preempts when lastOutputAtMs is null", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, WATCH_ATTEMPT, BASE);
+      const unavailableSandbox = makeSandboxDouble({ observe: async () => observation("unavailable") });
+      const unavailable = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => unavailableSandbox.sandbox },
+      });
+      await unavailable.coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: makePayload({ head_sha: OLD_SHA }),
+        usageWorkspaceId: "default",
+      });
+      clock.now = BASE + 120_000;
+      await unavailable.coordinator.alarm();
+      expect(unavailable.workflowEvents).toHaveLength(0);
+      expect(taskOf(unavailable.ctx, "preempt")).toBeUndefined();
+      expect(taskOf(unavailable.ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
+
+      const nullSandbox = makeSandboxDouble({ observe: async () => observation("running", null) });
+      const nullOutput = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => nullSandbox.sandbox },
+      });
+      await nullOutput.coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: makePayload({ head_sha: OLD_SHA }),
+        usageWorkspaceId: "default",
+      });
+      await nullOutput.coordinator.alarm();
+      expect(taskOf(nullOutput.ctx, "preempt")).toBeUndefined();
+      expect(taskOf(nullOutput.ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
+      const state = nullOutput.ctx.store.get("state") as { active: { lastOutputAtMs: number | null } };
+      expect(state.active.lastOutputAtMs).toBeNull();
+    });
+  });
+
+  test("progress patches at most once per review.check.progress_interval_ms with sha7 and elapsed time", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      const calls: Array<Parameters<NonNullable<NonNullable<CoordinatorOverrides["checks"]>["markProgress"]>>[0]> = [];
+      const { coordinator, ctx } = await makeCoordinator({
+        db,
+        overrides: {
+          checks: {
+            markProgress: async (input) => {
+              calls.push(input);
+              return true;
+            },
+          },
+        },
+      });
+      const payload = makePayload({ head_sha: SHA, attachDeliveryId: "delivery-progress" });
+      await coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+      expect(taskOf(ctx, `progress:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 45_000);
+
+      clock.now = BASE + 45_000;
+      await coordinator.alarm();
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        scope: {
+          appId: TEST_APP_ID,
+          installationId: TEST_INSTALLATION_ID,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          prNumber: TEST_PR_NUMBER,
+        },
+        headSha: SHA,
+        attachDeliveryId: "delivery-progress",
+      });
+      expect(calls[0]!.summary).toContain("0123456");
+      expect(calls[0]!.summary).toContain("0m 45s elapsed");
+      expect(calls[0]!.updateBudgetMs).toBeGreaterThan(0);
+      expect(taskOf(ctx, `progress:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 90_000);
+
+      // A second progress alarm inside the interval must not call markProgress again.
+      await ctx.ctx.storage.put(`task:progress:${WATCH_ATTEMPT}`, { due_ms: BASE + 50_000 });
+      clock.now = BASE + 50_000;
+      await coordinator.alarm();
+      expect(calls).toHaveLength(1);
+      expect(taskOf(ctx, `progress:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 95_000);
+    });
+  });
+
+  test("explicit intent resolves the live head inside the alarm, fires with zero debounce, and preempts even when the head is unchanged", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      setWorkspaceMultiPush(db, "coalesce_wait", 8_000);
+      await activateAttempt(db, OLD_ATTEMPT, BASE);
+      const selectCalls: Array<{ targetId: string; owner: string; repo: string; prNumber: number }> = [];
+      const liveHead = { headSha: OLD_SHA, headAt: "2026-12-15T00:00:00.000Z" };
+      const sandbox = makeSandboxDouble({ preempt: async () => ({ kind: "not-running" }) });
+      const { coordinator, ctx, queueSends } = await makeCoordinator({
+        db,
+        overrides: {
+          ...noProgress,
+          getSandbox: async () => sandbox.sandbox,
+          selectPrHead: async (input) => {
+            selectCalls.push(input);
+            return liveHead;
+          },
+        },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA });
+
+      // First push (gen 1) has no active attempt, so it fires immediately.
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+      await coordinator.alarm();
+      expect(queueSends).toEqual([{ ...oldPayload, generation: 1 }]);
+      await coordinator.runnerLaunched({
+        attemptId: OLD_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: oldPayload,
+        usageWorkspaceId: "default",
+      });
+
+      const explicitPayload = makePayload({
+        head_sha: NEW_SHA,
+        triggered_by: "issue_comment",
+        action: "created",
+        comment_id: 77,
+      });
+      const receivedAtMs = BASE + 2_000;
+      clock.now = receivedAtMs;
+      const reply = await coordinator.ingestPush({ payload: explicitPayload, kind: "explicit", receivedAtMs });
+      expect(reply).toEqual({ generation: 2, preempting: true });
+      expect(selectCalls).toHaveLength(0);
+      expect(queueSends).toHaveLength(1);
+
+      await coordinator.alarm();
+      expect(selectCalls).toEqual([
+        { targetId: explicitPayload.targetId, owner: explicitPayload.owner, repo: explicitPayload.repo, prNumber: explicitPayload.pr_number },
+      ]);
+      expect(queueSends).toHaveLength(2);
+      expect(queueSends[1]).toEqual({
+        ...explicitPayload,
+        head_sha: OLD_SHA,
+        head_at: liveHead.headAt,
+        generation: 2,
+      });
+      expect(taskOf(ctx, "preempt")).toEqual({
+        due_ms: receivedAtMs,
+        payload: {
+          attemptId: OLD_ATTEMPT,
+          generation: 1,
+          payload: oldPayload,
+          usageWorkspaceId: "default",
+          reason: "generation",
+        },
+      });
+
+      await coordinator.alarm();
+      expect(sandbox.preemptCalls).toHaveLength(1);
+      expect(sandbox.preemptCalls[0]?.attemptId).toBe(OLD_ATTEMPT);
+    });
+  });
+
+  test("explicit intent fires with zero debounce and sends the live head when idle", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      const liveHead = { headSha: NEW_SHA, headAt: "2026-12-15T01:02:03.000Z" };
+      let selectCalls = 0;
+      const { coordinator, queueSends } = await makeCoordinator({
+        db,
+        overrides: {
+          ...noProgress,
+          selectPrHead: async () => {
+            selectCalls += 1;
+            return liveHead;
+          },
+        },
+      });
+      const payload = makePayload({ head_sha: OLD_SHA, triggered_by: "check_run", action: "rerequested" });
+      expect(await coordinator.ingestPush({ payload, kind: "explicit", receivedAtMs: BASE })).toEqual({
+        generation: 1,
+        preempting: false,
+      });
+      expect(selectCalls).toBe(0);
+      expect(queueSends).toHaveLength(0);
+
+      await coordinator.alarm();
+      expect(selectCalls).toBe(1);
+      expect(queueSends).toEqual([
+        { ...payload, head_sha: NEW_SHA, head_at: liveHead.headAt, generation: 1 },
+      ]);
+    });
+  });
+});
