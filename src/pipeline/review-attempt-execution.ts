@@ -9046,9 +9046,15 @@ export async function settleAttemptFailureResult(
   }
   const launchJudgement = launchVerdict(launch);
   let retryable = false;
+  const failureCode = failureCodeOf(failure);
+  // A coordinator preemption owns the attempt's conclusion: even a result that
+  // persisted before the fence learned it was superseded is never published.
+  const preempted =
+    failureCode === "review.superseded.preempted" || failureCode === "review.runner.unresponsive";
   if (
     options.adoptPersisted !== false &&
     (summary !== null || heldPrepared !== null) &&
+    !preempted &&
     // Only the paid step's own failure is adopted: `collect`/`publish` have
     // already concluded (or are re-throwing) their own outcome, and an
     // `unknown` failure is the workflow's "unobserved" verdict, not a paid result.

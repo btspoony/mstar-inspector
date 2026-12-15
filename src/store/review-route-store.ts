@@ -3226,6 +3226,10 @@ export async function listAdoptionSettlements(
         WHERE h.settled_ms IS NULL
           AND h.settlement_dead_letter IS NULL
           AND h.settle_attempt_ms IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM review_failures f
+             WHERE f.id = h.attempt_id OR f.track_id = h.attempt_id
+          )
           AND ${hasStoredInputSql("h")}
           AND h.adoption_next_attempt_ms IS NOT NULL
           AND h.adoption_next_attempt_ms <= ?1

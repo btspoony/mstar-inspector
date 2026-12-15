@@ -13,6 +13,7 @@ import {
   beginAttemptSettlementStatement,
   deadLetterSettlement,
   deliveryKeyOf,
+  listAdoptionSettlements,
   listIncompleteSettlements,
   listLostReplyLaunchSettlements,
   listUnpublishedLaunchSettlements,
@@ -5660,5 +5661,55 @@ describe("stored-input maintenance under a degraded policy", () => {
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_input_claims WHERE object_key = ?").get(CLAIM)).toEqual({
       n: 1,
     });
+  });
+});
+
+describe("the persisted-adoption lane and preempted attempts", () => {
+  test("the persisted-adoption lane never adopts an attempt that carries review.superseded.preempted", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: Date.now() + 900_000,
+    });
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET workflow_input_key = ?, adoption_next_attempt_ms = ? WHERE attempt_id = ?")
+      .run("snapshot/adoption-input", Date.now() - 1, ATTEMPT_ID);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome)
+         VALUES (?, 'persisted', ?, ?, ?, '{"run":{"stdout":"","exitCode":0}}', 'persisted')`,
+      )
+      .run(ATTEMPT_ID, 900, 950, 990);
+    const selected = async (): Promise<string[]> =>
+      (await listAdoptionSettlements(db as never, { dueBeforeMs: Date.now() + 1_000, limit: 10 })).map(
+        (row) => row.attemptId,
+      );
+    // Control: a persisted attempt with no failure row is adoptable.
+    expect(await selected()).toEqual([ATTEMPT_ID]);
+
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pipeline', 'preempted', 'review.superseded.preempted', ?, ?, datetime('now'))`,
+      )
+      .run(
+        ATTEMPT_ID,
+        payload.targetId,
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        payload.head_sha,
+        ATTEMPT_ID,
+        FAILURE_SUMMARIES["review.superseded.preempted"],
+      );
+    expect(await selected()).toEqual([]);
   });
 });
