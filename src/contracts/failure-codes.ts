@@ -32,6 +32,7 @@ export const FAILURE_CODES = [
   "review.github.cleanup_limited",
   "review.admission.refused",
   "review.superseded.preempted",
+  "review.runner.unresponsive",
   "review.paused.platform",
   "review.blocked.deployment_gate",
   "review.delivery.deferred",
@@ -104,6 +105,8 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
     "This commit was not reviewed: another review holds a slot for this pull request, or a concurrent-review limit (workspace or platform) was reached. Nothing was charged.",
   "review.superseded.preempted":
     "This review was stopped because a newer commit replaced it. The work it had done is recorded and charged for; nothing was published.",
+  "review.runner.unresponsive":
+    "This review was stopped because its runner stopped making progress. Nothing was published, and the work it had done is recorded and charged for. Nothing is wrong with your change; mention the review bot in a PR comment to run it again.",
   "review.paused.platform":
     "This commit was not reviewed: the platform has paused code reviews. Nothing was charged; a new push or mention reviews it after the operator resumes the service.",
   "review.blocked.deployment_gate":

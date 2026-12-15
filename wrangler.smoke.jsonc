@@ -13,7 +13,8 @@
   "name": "mstar-inspector-smoke",
   "main": "src/pipeline/smoke-entry.ts",
   "compatibility_date": "2026-08-20",
-  "compatibility_flags": ["nodejs_compat"],
+  // Same detached-drain eviction protection as wrangler.jsonc.
+  "compatibility_flags": ["nodejs_compat", "durable_object_io_tasks_prevent_eviction"],
   "containers": [
     {
       "class_name": "SandboxV1",

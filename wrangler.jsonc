@@ -5,7 +5,9 @@
   "main": "src/worker/entry.ts",
   "compatibility_date": "2026-08-20",
   // 06: nodejs_compat required by the Sandbox container binding (T1-verified).
-  "compatibility_flags": ["nodejs_compat"],
+  // The detached drain must outlive the RPC that opened it; without this flag
+  // a Durable Object can be evicted while its waitUntil drain is still pending.
+  "compatibility_flags": ["nodejs_compat", "durable_object_io_tasks_prevent_eviction"],
   "kv_namespaces": [
     {
       "binding": "IDEMPOTENCY_KV",
@@ -24,14 +26,13 @@
     // in-flight — deep is pinned under the 15 min CF Queue consumer wall-clock
     // cap, src/pipeline/consumer.ts runnerTimeoutMs); failures retry
     // up to max_retries then land in review-dlq. Requires `wrangler queues create review-dlq` before
-    // deploy. max_retries covers EVERY delivery, guard-held ones
-    // included: each per-message `message.retry({ delaySeconds })` is a
-    // delivery and spends the budget. The guard's backoff has FIVE rungs (the
-    // per-level schedule lives ONLY in src/pipeline/consumer.ts
-    // guardRetryDelaysSeconds — do not restate it here), so the contract is
-    // `max_retries === QUEUE_MAX_ATTEMPTS - 1`: one retry per rung; the next
-    // delivery acks. Anything lower puts the last rung's retry on review-dlq
-    // instead of the clean drop.
+    // deploy. max_retries covers EVERY delivery: each per-message
+    // `message.retry({ delaySeconds })` is a delivery and spends the budget.
+    // Cap backpressure only has FIVE rungs (the schedule lives ONLY in
+    // src/pipeline/consumer.ts CAP_RETRY_DELAYS_SECONDS — do not restate it
+    // here), so the contract is `max_retries === QUEUE_MAX_ATTEMPTS - 1`: one
+    // retry per rung; the next delivery acks. Anything lower puts the last
+    // rung's retry on review-dlq instead of the clean drop.
     "consumers": [
       {
         "queue": "review-queue",
@@ -51,8 +52,8 @@
         // UNSET would let the platform auto-scale by backlog with no bound
         // at all (wrangler config schema), which is why this is explicit.
         "max_concurrency": 250,
-        // One retry per guard rung (src/pipeline/consumer.ts
-        // guardRetryDelaysSeconds: five rungs), plus the delivery that acks. A
+        // One retry per cap-backpressure rung (src/pipeline/consumer.ts
+        // CAP_RETRY_DELAYS_SECONDS: five rungs), plus the delivery that acks. A
         // lower value would put the fifth rung's retry on the DLQ instead of
         // letting the schedule finish, and the terminal ack is the clean drop.
         "max_retries": 5,
@@ -166,6 +167,10 @@
       {
         "class_name": "SandboxV1",
         "name": "SANDBOX"
+      },
+      {
+        "class_name": "PrReviewCoordinator",
+        "name": "PR_COORDINATOR"
       }
     ]
   },
@@ -177,6 +182,10 @@
     {
       "new_sqlite_classes": ["SandboxV1"],
       "tag": "v2"
+    },
+    {
+      "new_sqlite_classes": ["PrReviewCoordinator"],
+      "tag": "v3"
     }
   ],
   // Observability (dashboard-managed; matched to the live Worker via
@@ -345,10 +354,14 @@
           {
             "class_name": "SandboxV1",
             "name": "SANDBOX"
+          },
+          {
+            "class_name": "PrReviewCoordinator",
+            "name": "PR_COORDINATOR"
           }
         ]
       },
-      // A fresh Worker replays both migrations, which is why
+      // A fresh Worker replays every migration, which is why
       // src/pipeline/sandbox.ts keeps exporting the compatibility `Sandbox`
       // class.
       "migrations": [
@@ -359,6 +372,10 @@
         {
           "new_sqlite_classes": ["SandboxV1"],
           "tag": "v2"
+        },
+        {
+          "new_sqlite_classes": ["PrReviewCoordinator"],
+          "tag": "v3"
         }
       ],
       "observability": {

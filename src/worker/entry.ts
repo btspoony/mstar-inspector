@@ -14,3 +14,4 @@
 export { default } from "./index";
 export { ReviewWorkflow } from "../workflow/review";
 export { Sandbox, SandboxV1 } from "../pipeline/sandbox";
+export { PrReviewCoordinator } from "../pipeline/pr-coordinator";

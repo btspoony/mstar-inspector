@@ -1,5 +1,5 @@
 
-import type { D1Database, KVNamespace, R2Bucket } from "@cloudflare/workers-types";
+import type { D1Database, DurableObjectNamespace, KVNamespace, R2Bucket } from "@cloudflare/workers-types";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import {
   classifyGithubRateLimit,
@@ -315,6 +315,8 @@ export type PipelineEnv = {
   DB: D1Database;
   IDEMPOTENCY_KV: KVNamespace;
   SANDBOX: unknown;
+  /** The per-PR review coordinator (issue: multi-push preemption). Absent in fetch-face unit tests. */
+  PR_COORDINATOR?: DurableObjectNamespace;
   /**
    * The private bucket holding the full prepared review input. D1 keeps the
    * pointer; the object alone proves neither admission nor payment.
