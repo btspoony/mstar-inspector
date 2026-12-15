@@ -1491,6 +1491,9 @@ export type PullRequestFailure = {
   error_code: string | null;
   track_id: string | null;
   created_at: string;
+  token_total: number | null;
+  cost_usd: number | null;
+  rp: number | null;
 };
 /**
  * One attempt the ledger counts as paid but whose terminal outcome was never
@@ -1664,6 +1667,9 @@ function parsePullRequestFailure(value: unknown): PullRequestFailure | null {
     error_code: typeof value.error_code === "string" ? value.error_code : null,
     track_id: typeof value.track_id === "string" ? value.track_id : null,
     created_at: value.created_at,
+    token_total: finiteCount(value.token_total),
+    cost_usd: finiteCount(value.cost_usd),
+    rp: finiteCount(value.rp),
   };
 }
 function parsePendingUnknownSettlement(value: unknown): PendingUnknownSettlement | null {

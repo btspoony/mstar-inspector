@@ -3879,7 +3879,10 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .bind(...scopeBinds, owner, repo, prNumber),
         db
           .prepare(
-            `SELECT f.stage, f.error, f.message, f.error_code, f.track_id, f.created_at
+            `SELECT f.stage, f.error, f.message, f.error_code, f.track_id, f.created_at,
+                    (SELECT SUM(u.total_tokens) FROM review_token_usage u WHERE u.attempt_id = f.id) AS token_total,
+                    (SELECT SUM(u.cost_usd) FROM review_token_usage u WHERE u.attempt_id = f.id) AS cost_usd,
+                    (SELECT e.rp FROM usage_events e WHERE e.execution_token = 'usage-attempt:' || f.id LIMIT 1) AS rp
              FROM review_failures f
              WHERE ${ledgerScopeSql("f", scope)}
                AND f.stage NOT IN (${sqlStageList(ATTRIBUTION_EXCLUDED_STAGES)})${headPredicate}
@@ -4949,6 +4952,9 @@ export type PullRequestFailureDetailRow = {
   error_code: string | null;
   track_id: string | null;
   created_at: string;
+  token_total: number | null;
+  cost_usd: number | null;
+  rp: number | null;
 };
 
 /**

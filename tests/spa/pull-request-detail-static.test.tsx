@@ -1208,7 +1208,7 @@ describe("pull request detail face (static SSR)", () => {
       face({
         findings: page([]),
         reviews: page([]),
-        failures: page([{ stage: "sandbox", error, message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:00:00" }]),
+        failures: page([{ stage: "sandbox", error, message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:00:00", token_total: null, cost_usd: null, rp: null }]),
       });
     const multiline = failureText("a\nb");
     expect(multiline).toContain(t("en", "pullRequests.failureRemainingOutput"));
@@ -1235,7 +1235,7 @@ describe("pull request detail face (static SSR)", () => {
       face({
         findings: page([]),
         reviews: page([]),
-        failures: page([{ stage: "", error: "boom", message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:00:00" }]),
+        failures: page([{ stage: "", error: "boom", message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:00:00", token_total: null, cost_usd: null, rp: null }]),
       }),
       (container) => {
         const entry = [...container.querySelectorAll<HTMLElement>('[data-slot="activity-entry"]')].find((row) =>
@@ -1262,6 +1262,9 @@ describe("pull request detail face (static SSR)", () => {
       error_code: "review.budget.runner_spent",
       track_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000001",
       created_at: "2026-11-02 00:00:00",
+      token_total: null,
+      cost_usd: null,
+      rp: null,
     };
     const read = await withMarkup(
       face({ findings: page([]), reviews: page([]), failures: page([classified]) }),
@@ -1294,6 +1297,9 @@ describe("pull request detail face (static SSR)", () => {
       error_code: "review.github.unavailable",
       track_id: null,
       created_at: "2026-11-05 00:00:00",
+      token_total: null,
+      cost_usd: null,
+      rp: null,
     };
     const read = await withMarkup(
       face({ findings: page([]), reviews: page([]), failures: page([stale]) }),
@@ -1318,6 +1324,9 @@ describe("pull request detail face (static SSR)", () => {
       error_code: null,
       track_id: null,
       created_at: "2026-10-31 23:00:00",
+      token_total: null,
+      cost_usd: null,
+      rp: null,
     };
     const read = await withMarkup(
       face({ findings: page([]), reviews: page([]), failures: page([historical]) }),
