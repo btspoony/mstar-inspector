@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import {
+  isSandboxTeardownObservation,
+  sandboxTeardownObservation,
+  type SandboxObservation,
+} from "../../src/pipeline/sandbox-observation";
 
 /**
  * The module-graph regression: `./sandbox` links the workerd-only
@@ -31,5 +36,30 @@ describe("the observation leaf is dependency-free", () => {
       expect(result.stderr.toString()).not.toContain("cloudflare:workers");
       expect(result.exitCode).toBe(0);
     }
+  });
+
+  test("the stored-shape guard accepts an observation carrying lastOutputAtMs and the projection keeps teardown fields only", () => {
+    const observation: SandboxObservation = {
+      state: "running",
+      pid: 42,
+      bootId: "boot-a",
+      startedAt: 1_700_000_000_000,
+      exitCode: null,
+      lastOutputAtMs: 1_700_000_001_000,
+      launchNonce: "nonce-1",
+      stdoutTail: null,
+      stderrTail: null,
+      complete: false,
+    };
+    expect(isSandboxTeardownObservation(observation)).toBe(true);
+    expect(sandboxTeardownObservation(observation)).toEqual({
+      state: "running",
+      pid: 42,
+      bootId: "boot-a",
+      startedAt: 1_700_000_000_000,
+      exitCode: null,
+      complete: false,
+    });
+    expect("lastOutputAtMs" in sandboxTeardownObservation(observation)).toBe(false);
   });
 });

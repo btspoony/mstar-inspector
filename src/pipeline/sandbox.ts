@@ -2,7 +2,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Files } from "@cloudflare/sandbox";
 import type { SandboxObservation, SandboxProcessState } from "./sandbox-observation";
-import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
+import type { Container, DurableObjectState, ExecProcess, Workflow } from "@cloudflare/workers-types";
 import { REDACTED, redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import {
@@ -131,6 +131,19 @@ export type MarkedRun =
   | { kind: "marker-unreadable" }
   | { kind: "retired" }
   | ({ kind: "deadline-spent"; remainingMs: number } & ExecStreamed);
+
+/** The answer of a detached paid exec: opened and draining in the background, or any refusal runMarked returns before the exec exists. */
+export type DetachedStart =
+  | { kind: "started"; pid: number | null }
+  | Exclude<MarkedRun, { kind: "ran" }>;
+/** The drained run of one detached paid exec, kept in this incarnation's memory until it is collected once. */
+export type RunTaken = MarkedRun | { kind: "absent" };
+
+/** The event the paid drain sends to the attempt's Workflow instance when it settles. */
+export const RUNNER_SETTLED_EVENT = "runner-settled";
+export type RunnerSettledAnnouncement =
+  | { outcome: "settled"; source: "sandbox"; kind: MarkedRun["kind"]; exitCode: number | null }
+  | { outcome: "lost"; source: "sandbox"; cause: string };
 
 /**
  * The terminal state of a destruction attempt. `destroyed` and `stopped` both
@@ -537,6 +550,13 @@ export type ReviewSandbox = {
     opts?: CommandOpts,
   ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   runMarked(marker: string, command: ShellCommand, opts?: CommandOpts, observe?: ExecObserve): Promise<MarkedRun>;
+  runDetached?(
+    marker: string,
+    command: ShellCommand,
+    opts: CommandOpts | undefined,
+    observe: ExecObserve,
+  ): Promise<DetachedStart>;
+  takeRun?(marker: string, attemptId: string): Promise<RunTaken>;
   /**
    * Stream the runner-input document to a sandbox file through the SDK's
    * `Files.writeFile` — no base64, no exec argument, no stdin pipe. The marker
@@ -840,6 +860,7 @@ export const PROCESS_PROBE_WRAPPER = [
   `if [ -f "$dir/exit" ]; then printf 'exit=%s\\n' "$(cat "$dir/exit")"; else\n${PROCESS_LIVENESS_WRAPPER}\nfi`,
   `if [ -f "$dir/stdout" ]; then printf 'out=%s\\n' "$(tail -c "$max" "$dir/stdout" | base64 | tr -d '\\n')"; fi`,
   `if [ -f "$dir/stderr" ]; then printf 'err=%s\\n' "$(tail -c "$max" "$dir/stderr" | base64 | tr -d '\\n')"; fi`,
+  'if [ -f "$dir/stderr" ]; then m=$(date -r "$dir/stderr" +%s 2>/dev/null); case "$m" in *[!0-9]*|"") ;; *) printf "out_mtime=%s\\n" "$m";; esac; fi',
 ].join("\n");
 
 /**
@@ -857,6 +878,7 @@ type ProbedProcess = {
   startedAt: number;
   launchNonce: string | null;
   exitCode: number | null;
+  lastOutputAtMs: number | null;
   state: "running" | "lost" | null;
   stdout: string | null;
   stderr: string | null;
@@ -875,7 +897,7 @@ function decodeProbedTail(encoded: string | undefined): string | null {
   }
 }
 
-function parseProbe(stdout: string): ProbedProcess | null {
+export function parseProbe(stdout: string): ProbedProcess | null {
   const fields = new Map<string, string>();
   for (const line of stdout.split("\n")) {
     const at = line.indexOf("=");
@@ -887,6 +909,7 @@ function parseProbe(stdout: string): ProbedProcess | null {
   const pid = Number(fields.get("pid"));
   const startedAt = Number(fields.get("started"));
   const rawExit = fields.get("exit");
+  const rawMtime = fields.get("out_mtime");
   const rawState = fields.get("state");
   if (bootId === undefined || bootId === "") return null;
   if (!Number.isInteger(pid) || pid <= 0) return null;
@@ -902,6 +925,10 @@ function parseProbe(stdout: string): ProbedProcess | null {
     startedAt,
     launchNonce: fields.get("nonce") ?? null,
     exitCode,
+    lastOutputAtMs:
+      rawMtime !== undefined && /^\d+$/.test(rawMtime) && Number.isFinite(Number(rawMtime) * 1000)
+        ? Number(rawMtime) * 1000
+        : null,
     state: rawState ?? null,
     stdout: decodeProbedTail(fields.get("out")),
     stderr: decodeProbedTail(fields.get("err")),
@@ -918,6 +945,7 @@ const UNAVAILABLE_OBSERVATION: SandboxObservation = Object.freeze({
   bootId: null,
   startedAt: null,
   exitCode: null,
+  lastOutputAtMs: null,
   launchNonce: null,
   stdoutTail: null,
   stderrTail: null,
@@ -1035,6 +1063,8 @@ export class SandboxV1 extends DurableObject {
     process: ExecProcess;
     launchNonce: string | null;
   } | null = null;
+  /** The drained run of the paid exec this incarnation opened, until takeRun collects it once. */
+  private drained: { attemptId: string; marker: string; run: MarkedRun } | null = null;
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -1051,6 +1081,12 @@ export class SandboxV1 extends DurableObject {
     const container = this.ctx.container;
     if (!container) throw new Error("The container binding is not configured");
     return container;
+  }
+
+  private get workflowBinding(): Workflow | undefined {
+    // The DurableObject base types env as the deployment-specific binding map.
+    const env = this.env as { REVIEW_WORKFLOW?: Workflow } | undefined;
+    return env?.REVIEW_WORKFLOW;
   }
 
   async provision(marker: string, opts: { deadlineEpochMs: number }): Promise<ProvisionOutcome> {
@@ -1143,13 +1179,25 @@ export class SandboxV1 extends DurableObject {
    * the ONE budget — the marker read and the command share it, and the proof
    * gets none of its own.
    */
-  async runMarked(
+  private openMarked(
+    marker: string,
+    command: ShellCommand,
+    opts: CommandOpts | undefined,
+    observe: ExecObserve,
+  ): Promise<Exclude<MarkedRun, { kind: "ran" }> | { kind: "opened"; opened: OpenedExec; observe: ExecObserve }>;
+  private openMarked(
     marker: string,
     command: ShellCommand,
     opts?: CommandOpts,
     observe?: ExecObserve,
-  ): Promise<MarkedRun> {
-    const gated = await this.exclusive(
+  ): Promise<MarkedRun | { kind: "opened"; opened: OpenedExec; observe: ExecObserve }>;
+  private async openMarked(
+    marker: string,
+    command: ShellCommand,
+    opts?: CommandOpts,
+    observe?: ExecObserve,
+  ): Promise<MarkedRun | { kind: "opened"; opened: OpenedExec; observe: ExecObserve }> {
+    return this.exclusive(
       async (): Promise<MarkedRun | { kind: "opened"; opened: OpenedExec; observe: ExecObserve }> => {
         if (this.revoked) return { kind: "retired" };
         const container = this.container;
@@ -1199,6 +1247,15 @@ export class SandboxV1 extends DurableObject {
         }
       },
     );
+  }
+
+  async runMarked(
+    marker: string,
+    command: ShellCommand,
+    opts?: CommandOpts,
+    observe?: ExecObserve,
+  ): Promise<MarkedRun> {
+    const gated = await this.openMarked(marker, command, opts, observe);
     if (gated.kind !== "opened") return gated;
     const { opened, observe: observer } = gated;
     // The paid exec is open: the gate is released so process observation and
@@ -1223,6 +1280,89 @@ export class SandboxV1 extends DurableObject {
     } finally {
       if (this.active?.process === opened.process) this.active = null;
     }
+  }
+
+  async runDetached(
+    marker: string,
+    command: ShellCommand,
+    opts: CommandOpts | undefined,
+    observe: ExecObserve,
+  ): Promise<DetachedStart> {
+    const gated = await this.openMarked(marker, command, opts, observe);
+    if (gated.kind !== "opened") return gated;
+    this.ctx.waitUntil(this.drainDetached(marker, gated));
+    return { kind: "started", pid: gated.opened.process.pid ?? null };
+  }
+
+  private async drainDetached(
+    marker: string,
+    gated: { opened: OpenedExec; observe: ExecObserve },
+  ): Promise<void> {
+    const { opened, observe } = gated;
+    let run: MarkedRun;
+    try {
+      const ran = await this.execStreaming(
+        opened.process,
+        opened.openedAtMs,
+        opened.deadlineMs,
+        opened.stdinPayload,
+        observe,
+        opened.describeError,
+      );
+      run = "kind" in ran ? ran : ({ kind: "ran", ...ran } as const);
+    } catch (err) {
+      const failed = err as Error & { evidence?: ExecStreamEvidence | null };
+      run = {
+        kind: "reply-lost",
+        cause: opened.describeError(err),
+        evidence: failed.evidence ?? null,
+      };
+    }
+    try {
+      if (this.active?.process === opened.process) {
+        this.drained = { attemptId: observe.attemptId, marker, run };
+        await this.announce(observe.attemptId, run);
+      }
+    } finally {
+      if (this.active?.process === opened.process) this.active = null;
+    }
+  }
+
+  private async announce(attemptId: string, run: MarkedRun): Promise<void> {
+    const workflow = this.workflowBinding;
+    if (workflow === undefined) return;
+    const payload: RunnerSettledAnnouncement =
+      run.kind === "ran"
+        ? { outcome: "settled", source: "sandbox", kind: "ran", exitCode: run.exitCode }
+        : {
+            outcome: "lost",
+            source: "sandbox",
+            cause:
+              run.kind === "reply-lost"
+                ? (run.cause ?? "the paid exec reply was lost")
+                : run.kind === "deadline-spent"
+                  ? "the exec deadline was spent before the drain settled"
+                  : `the drain ended ${run.kind}`,
+          };
+    try {
+      const instance = await workflow.get(attemptId);
+      await instance.sendEvent({ type: RUNNER_SETTLED_EVENT, payload });
+    } catch (err) {
+      writeWorkerLog("warn", {
+        attempt_id: attemptId,
+        event: "runner_settled_announce_failed",
+        cause: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async takeRun(marker: string, attemptId: string): Promise<RunTaken> {
+    const drained = this.drained;
+    if (drained === null || drained.marker !== marker || drained.attemptId !== attemptId) {
+      return { kind: "absent" };
+    }
+    this.drained = null;
+    return drained.run;
   }
 
   /**
@@ -1346,6 +1486,7 @@ export class SandboxV1 extends DurableObject {
         bootId: probed.bootId,
         startedAt: probed.startedAt,
         exitCode: probed.exitCode,
+        lastOutputAtMs: probed.lastOutputAtMs,
         launchNonce: probed.launchNonce,
         stdoutTail: probed.stdout === null ? null : redactTail(probed.stdout),
         stderrTail: probed.stderr === null ? null : redactTail(probed.stderr),
@@ -1490,6 +1631,9 @@ export class SandboxV1 extends DurableObject {
       await this.fence();
       if (this.active !== null && this.active.attemptId === attemptId && this.active.marker === marker) {
         this.active = null;
+      }
+      if (this.drained !== null && this.drained.attemptId === attemptId && this.drained.marker === marker) {
+        this.drained = null;
       }
       return usage;
     });
