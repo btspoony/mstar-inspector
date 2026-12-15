@@ -88,6 +88,7 @@ describe("§7.9 the successor transition", () => {
       heldHeadSha: SHA,
       heldAttemptId: "attempt-1",
       heldExpired: true,
+      heldGeneration: null,
     });
     expect(rowsOf(db)).toEqual(["attempt-1"]);
   });

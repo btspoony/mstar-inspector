@@ -30,7 +30,14 @@ export type InflightErrorCause =
 export type InflightAcquireResult =
   | { ok: true }
   | { ok: false; reason: "system-cap" | "workspace-cap" }
-  | { ok: false; reason: "pr-held"; heldHeadSha: string; heldAttemptId: string; heldExpired: boolean }
+  | {
+      ok: false;
+      reason: "pr-held";
+      heldHeadSha: string;
+      heldAttemptId: string;
+      heldExpired: boolean;
+      heldGeneration: number | null;
+    }
   | { ok: false; reason: "error"; cause: InflightErrorCause };
 
 /** The operator-facing text of an `error` refusal (log field, drop row). */
@@ -48,7 +55,16 @@ export type AcquireInflightOptions = {
   headSha: string | null;
   now: string;
   priorStopped?: { attemptId: string };
+  generation?: number;
+  workspaceCushion?: number;
 };
+
+/** A holder attempt's generation from its handoff row; NULL when absent or non-integer. */
+function heldGenerationSql(attemptExpr: string): string {
+  return `(SELECT CASE WHEN json_type(h.payload_json, '$.generation') = 'integer'
+          THEN json_extract(h.payload_json, '$.generation') END
+          FROM review_attempt_handoffs h WHERE h.attempt_id = ${attemptExpr})`;
+}
 
 /**
  * The paid state nothing observed: the launch row is still `launched` with no
@@ -115,7 +131,12 @@ SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
 WHERE (SELECT COUNT(*) FROM review_inflight r
         WHERE ${HOLDS_CAP_SQL}) < ?
   AND (SELECT COUNT(*) FROM review_inflight r
-        WHERE r.workspace_id = ? AND ${HOLDS_CAP_SQL}) < ?
+        WHERE r.workspace_id = ? AND ${HOLDS_CAP_SQL}) < (
+          ? + CASE WHEN ${heldGenerationSql(
+            `(SELECT ri.attempt_id FROM review_inflight ri
+               WHERE ri.installation_id = ? AND ri.owner = ? AND ri.repo = ? AND ri.pr_number = ?)`,
+          )} < ? THEN ? ELSE 0 END
+        )
 ON CONFLICT (installation_id, owner, repo, pr_number) DO UPDATE SET
   workspace_id = excluded.workspace_id,
   attempt_id   = excluded.attempt_id,
@@ -138,6 +159,10 @@ WHERE (
                           AND l.revoked_ms IS NULL)
        AND ${priorHardStopSql("review_inflight", "?")}
       )
+   OR (
+       review_inflight.attempt_id <> ?
+       AND ${heldGenerationSql("review_inflight.attempt_id")} < ?
+      )
 `;
 
 const REFUSAL_SQL = `
@@ -153,7 +178,11 @@ SELECT
   (SELECT r.attempt_id FROM review_inflight r
     WHERE r.installation_id = ? AND r.owner = ? AND r.repo = ? AND r.pr_number = ?) AS held_attempt_id,
   (SELECT r.expires_at FROM review_inflight r
-    WHERE r.installation_id = ? AND r.owner = ? AND r.repo = ? AND r.pr_number = ?) AS held_expires_at
+    WHERE r.installation_id = ? AND r.owner = ? AND r.repo = ? AND r.pr_number = ?) AS held_expires_at,
+  ${heldGenerationSql(
+    `(SELECT r.attempt_id FROM review_inflight r
+       WHERE r.installation_id = ? AND r.owner = ? AND r.repo = ? AND r.pr_number = ?)`,
+  )} AS held_generation
 `;
 
 const RELEASE_SQL = `
@@ -290,11 +319,19 @@ export async function acquireInflight(
         now,
         now,
         opts.workspaceCap,
+        key.installation_id,
+        key.owner,
+        key.repo,
+        key.pr_number,
+        opts.generation ?? null,
+        opts.workspaceCushion ?? 0,
         now,
         opts.attemptId,
         opts.priorStopped?.attemptId ?? "",
         opts.priorStopped?.attemptId ?? "",
         nowMs,
+        opts.attemptId,
+        opts.generation ?? null,
       );
     const written = await acquire.run();
     if (written.meta.changes === 1) return { ok: true };
@@ -324,6 +361,10 @@ export async function acquireInflight(
         key.owner,
         key.repo,
         key.pr_number,
+        key.installation_id,
+        key.owner,
+        key.repo,
+        key.pr_number,
       )
       .first<{
         held: number;
@@ -332,6 +373,7 @@ export async function acquireInflight(
         workspace_total: number;
         held_attempt_id: string | null;
         held_expires_at: string | null;
+        held_generation: number | null;
       }>();
     if (row === null) {
       return { ok: false, reason: "error", cause: { kind: "fault", detail: "refusal read returned no row" } };
@@ -343,6 +385,7 @@ export async function acquireInflight(
         heldHeadSha: row.held_head_sha ?? "",
         heldAttemptId: row.held_attempt_id ?? "",
         heldExpired: row.held_expires_at !== null && Date.parse(row.held_expires_at) <= nowMs,
+        heldGeneration: row.held_generation,
       };
     }
     if (row.total >= opts.systemCap) return { ok: false, reason: "system-cap" };
