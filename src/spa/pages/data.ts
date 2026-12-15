@@ -3104,6 +3104,24 @@ export function parseConcurrencySettings(data: unknown): ConcurrencySettings | n
   if (typeof degraded !== "boolean") return null;
   return { concurrency, min, max, degraded };
 }
+/** The workspace multi-push policy: preempt the running attempt or wait for it. */
+export type MultiPushStrategy = "preempt" | "coalesce_wait";
+export type MultiPushSettings = {
+  strategy: MultiPushStrategy;
+  debounceMs: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
+export function parseMultiPushSettings(data: unknown): MultiPushSettings | null {
+  if (!isRecord(data)) return null;
+  const { multiPushStrategy, rapidPushDebounceMs, min, max, degraded } = data;
+  if (multiPushStrategy !== "preempt" && multiPushStrategy !== "coalesce_wait") return null;
+  if (typeof rapidPushDebounceMs !== "number") return null;
+  if (typeof min !== "number" || typeof max !== "number") return null;
+  if (typeof degraded !== "boolean") return null;
+  return { strategy: multiPushStrategy, debounceMs: rapidPushDebounceMs, min, max, degraded };
+}
 /**
  * A write's answer: the value the server actually stored, or null on a body
  * that is not JSON or carries no number. The parse is guarded here — a 2xx

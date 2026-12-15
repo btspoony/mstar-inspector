@@ -182,6 +182,27 @@ export type PreemptionGraceConfig = {
   max: number;
   degraded: boolean;
 };
+/** The liveness heartbeat timeout as the operator API reports it. */
+export type LivenessHeartbeatConfig = {
+  heartbeatTimeoutMs: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
+/** The preemption drain cushion as the operator API reports it. */
+export type DrainCushionConfig = {
+  cushion: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
+/** The Check progress interval as the operator API reports it. */
+export type CheckProgressConfig = {
+  progressIntervalMs: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
 /**
  * The Pro plan's App cap as the operator API reports it: how many Apps a
  * workspace on Pro may own.
@@ -278,6 +299,9 @@ export type RuntimeConfig = {
   attemptCap: AttemptCapConfig | null;
   lostReplySettle: LostReplySettleConfig | null;
   preemptionGrace: PreemptionGraceConfig | null;
+  livenessHeartbeat: LivenessHeartbeatConfig | null;
+  drainCushion: DrainCushionConfig | null;
+  checkProgress: CheckProgressConfig | null;
   seatSettings: SeatSettingsConfig | null;
   routeWorkflow: RouteWorkflowConfig | null;
   reviewsRunning: ReviewsRunningConfig | null;
@@ -451,6 +475,39 @@ function parsePreemptionGrace(row: Json): PreemptionGraceConfig | null {
     degraded: bool(window, "degraded"),
   };
 }
+function parseLivenessHeartbeat(row: Json): LivenessHeartbeatConfig | null {
+  const raw = row.livenessHeartbeat;
+  if (raw === undefined) return null;
+  const block = map(raw, "runtime livenessHeartbeat");
+  return {
+    heartbeatTimeoutMs: num(block, "heartbeatTimeoutMs"),
+    min: num(block, "min"),
+    max: num(block, "max"),
+    degraded: bool(block, "degraded"),
+  };
+}
+function parseDrainCushion(row: Json): DrainCushionConfig | null {
+  const raw = row.drainCushion;
+  if (raw === undefined) return null;
+  const block = map(raw, "runtime drainCushion");
+  return {
+    cushion: num(block, "cushion"),
+    min: num(block, "min"),
+    max: num(block, "max"),
+    degraded: bool(block, "degraded"),
+  };
+}
+function parseCheckProgress(row: Json): CheckProgressConfig | null {
+  const raw = row.checkProgress;
+  if (raw === undefined) return null;
+  const block = map(raw, "runtime checkProgress");
+  return {
+    progressIntervalMs: num(block, "progressIntervalMs"),
+    min: num(block, "min"),
+    max: num(block, "max"),
+    degraded: bool(block, "degraded"),
+  };
+}
 function routeWorkflowGate(raw: unknown): RouteWorkflowConfig | null {
   if (typeof raw !== "object" || raw === null) return null;
   const gate = raw as Json;
@@ -565,6 +622,9 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     billingPastDueGraceHours: parseBillingPastDueGrace(body),
     lostReplySettle: parseLostReplySettle(body),
     preemptionGrace: parsePreemptionGrace(body),
+    livenessHeartbeat: parseLivenessHeartbeat(body),
+    drainCushion: parseDrainCushion(body),
+    checkProgress: parseCheckProgress(body),
     routeWorkflow: parseRouteWorkflow(body),
     reviewsRunning: parseReviewsRunning(body),
     maintenance: parseMaintenance(body),
@@ -898,6 +958,60 @@ export async function setPreemptionGraceMs(
     }
   }
   return { ...stored, graceMs, degraded: false };
+}
+export async function setLivenessHeartbeatTimeoutMs(
+  heartbeatTimeoutMs: number,
+  stored: LivenessHeartbeatConfig,
+): Promise<LivenessHeartbeatConfig> {
+  const answer = await write("PATCH", "/runtime", { livenessHeartbeat: { heartbeatTimeoutMs } });
+  if (typeof answer === "object" && answer !== null && "livenessHeartbeat" in answer) {
+    const saved = answer.livenessHeartbeat;
+    if (
+      typeof saved === "object" &&
+      saved !== null &&
+      "heartbeatTimeoutMs" in saved &&
+      typeof saved.heartbeatTimeoutMs === "number"
+    ) {
+      return { ...stored, heartbeatTimeoutMs: saved.heartbeatTimeoutMs, degraded: false };
+    }
+  }
+  return { ...stored, heartbeatTimeoutMs, degraded: false };
+}
+export async function setDrainCushion(
+  cushion: number,
+  stored: DrainCushionConfig,
+): Promise<DrainCushionConfig> {
+  const answer = await write("PATCH", "/runtime", { drainCushion: { cushion } });
+  if (typeof answer === "object" && answer !== null && "drainCushion" in answer) {
+    const saved = answer.drainCushion;
+    if (
+      typeof saved === "object" &&
+      saved !== null &&
+      "cushion" in saved &&
+      typeof saved.cushion === "number"
+    ) {
+      return { ...stored, cushion: saved.cushion, degraded: false };
+    }
+  }
+  return { ...stored, cushion, degraded: false };
+}
+export async function setCheckProgressIntervalMs(
+  progressIntervalMs: number,
+  stored: CheckProgressConfig,
+): Promise<CheckProgressConfig> {
+  const answer = await write("PATCH", "/runtime", { checkProgress: { progressIntervalMs } });
+  if (typeof answer === "object" && answer !== null && "checkProgress" in answer) {
+    const saved = answer.checkProgress;
+    if (
+      typeof saved === "object" &&
+      saved !== null &&
+      "progressIntervalMs" in saved &&
+      typeof saved.progressIntervalMs === "number"
+    ) {
+      return { ...stored, progressIntervalMs: saved.progressIntervalMs, degraded: false };
+    }
+  }
+  return { ...stored, progressIntervalMs, degraded: false };
 }
 /**
  * Save the small-diff seat rule, answering the values the server stored. The

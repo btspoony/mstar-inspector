@@ -13,6 +13,7 @@ import { WorkspaceBillingCard } from "./WorkspaceBillingCard";
 import {
   WorkspaceCheckMinScoreCard,
   WorkspaceConcurrencyCard,
+  WorkspaceMultiPushCards,
   WorkspaceNameCard,
 } from "./SettingsPage";
 import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
@@ -65,6 +66,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                   {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
                   <WorkspaceConcurrencyCard locale={boot.locale} />
                   <WorkspaceCheckMinScoreCard locale={boot.locale} />
+                  <WorkspaceMultiPushCards locale={boot.locale} />
                   {isOwner ? (
                     <WorkspaceDeleteCard
                       locale={boot.locale}

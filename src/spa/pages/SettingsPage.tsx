@@ -36,6 +36,7 @@ import {
   modelChainTabs,
   parseCheckMinScoreSettings,
   parseConcurrencySettings,
+  parseMultiPushSettings,
   parseStoredCheckMinScore,
   parseStoredConcurrency,
   REVIEW_LEVELS,
@@ -47,6 +48,7 @@ import {
   type ChainTab,
   type BotConfigSections,
   type ModelOptionGroup,
+  type MultiPushStrategy,
   type ReviewLevel,
   type AppIdentityCardApp,
   type AppInstallApp,
@@ -910,6 +912,7 @@ function NumberSettingCard({
   copy,
   parse,
   parseStored,
+  extraPayload,
 }: {
   locale: SpaBoot["locale"];
   getPath: string;
@@ -919,6 +922,7 @@ function NumberSettingCard({
   copy: NumberSettingCopy;
   parse: (data: unknown) => NumberSettingValue | null;
   parseStored: (body: string) => number | null;
+  extraPayload?: () => Record<string, unknown>;
 }) {
   const [loaded, setLoaded] = useState<NumberSettingValue | null>(null);
   const [failed, setFailed] = useState(false);
@@ -959,6 +963,7 @@ function NumberSettingCard({
     try {
       const { status, body } = await putJson(`${apiBase()}${putPath}`, {
         [payloadKey]: submitted,
+        ...extraPayload?.(),
       });
       const outcome = settingsOpOutcome(locale, status, body, t(locale, copy.saved));
       if (outcome.kind === "success") {
@@ -1077,6 +1082,161 @@ export function WorkspaceConcurrencyCard({ locale }: { locale: SpaBoot["locale"]
       }}
       parseStored={parseStoredConcurrency}
     />
+  );
+}
+/**
+ * The default review-gate floor for Apps connected later. Owner/admin only,
+ * same server gate as the concurrency card. Existing Apps are untouched: this
+ * is the value `createApp` seeds, not a backfill.
+ */
+export function WorkspaceMultiPushCards({ locale }: { locale: SpaBoot["locale"] }) {
+  const [strategy, setStrategy] = useState<MultiPushStrategy | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [notice, setNotice] = useState<OpNotice | null>(null);
+  const [busy, setBusy] = useState(false);
+  const signal = useSaveSignal();
+  const [savedCopy, setSavedCopy] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    fetchJson(`${apiBase()}/api/settings/multi-push`).then(
+      (data) => {
+        if (!live) return;
+        const parsed = parseMultiPushSettings(data);
+        if (parsed === null) setFailed(true);
+        else {
+          setFailed(false);
+          setStrategy(parsed.strategy);
+        }
+      },
+      () => {
+        if (live) setFailed(true);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [attempt]);
+  async function saveStrategy(): Promise<void> {
+    if (busy || strategy === null) return;
+    setBusy(true);
+    signal.start();
+    setNotice(null);
+    try {
+      const { status, body } = await putJson(`${apiBase()}/api/settings/multi-push`, {
+        multiPushStrategy: strategy,
+      });
+      const outcome = settingsOpOutcome(
+        locale,
+        status,
+        body,
+        t(locale, "workspace.multiPushStrategySaved"),
+      );
+      if (outcome.kind === "success") {
+        setSavedCopy(outcome.message);
+        signal.succeed();
+      } else {
+        setNotice(outcome);
+        if (outcome.kind === "error") signal.fail();
+      }
+    } catch {
+      setNotice({ kind: "error", message: t(locale, "workspace.multiPushStrategyFailed") });
+      signal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="flex flex-col">
+      <FlowSection
+        title={t(locale, "workspace.multiPushStrategyHeading")}
+        subtitle={t(locale, "workspace.multiPushStrategyDescription")}
+      >
+        {failed ? (
+          <LoadFailedNotice locale={locale} />
+        ) : strategy === null ? (
+          <LoadingNotice locale={locale} />
+        ) : (
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="flex flex-col gap-1.5">
+              <label className="text-sm font-medium" htmlFor="workspace-multi-push-strategy">
+                {t(locale, "workspace.multiPushStrategyLabel")}
+              </label>
+              <Select
+                value={strategy}
+                onValueChange={(next) => {
+                  if (next === "preempt" || next === "coalesce_wait") setStrategy(next);
+                }}
+              >
+                <SelectTrigger
+                  id="workspace-multi-push-strategy"
+                  aria-label={t(locale, "workspace.multiPushStrategyLabel")}
+                  className="w-48"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="preempt">preempt</SelectItem>
+                  <SelectItem value="coalesce_wait">coalesce_wait</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <Button
+              type="button"
+              disabled={busy}
+              onClick={() => void saveStrategy()}
+              status={signal.status === "idle" ? undefined : signal.status}
+            >
+              {t(locale, "workspace.multiPushStrategySave")}
+            </Button>
+            <SaveInFlight show={signal.status === "loading"} locale={locale} />
+            {signal.status === "success" && savedCopy !== null ? (
+              <span role="status" className="sr-only">
+                {savedCopy}
+              </span>
+            ) : null}
+          </div>
+        )}
+        {failed ? (
+          <Button type="button" variant="secondary" onClick={() => setAttempt((count) => count + 1)}>
+            {t(locale, "common.retry")}
+          </Button>
+        ) : null}
+        <NoticeRegion notice={notice} />
+      </FlowSection>
+      <NumberSettingCard
+        locale={locale}
+        getPath="/api/settings/multi-push"
+        putPath="/api/settings/multi-push"
+        payloadKey="rapidPushDebounceMs"
+        inputId="workspace-rapid-push-debounce"
+        extraPayload={() => (strategy === null ? {} : { multiPushStrategy: strategy })}
+        copy={{
+          heading: "workspace.rapidPushDebounceHeading",
+          description: "workspace.rapidPushDebounceDescription",
+          label: "workspace.rapidPushDebounceLabel",
+          save: "workspace.rapidPushDebounceSave",
+          saved: "workspace.rapidPushDebounceSaved",
+          failed: "workspace.rapidPushDebounceFailed",
+          range: "workspace.rapidPushDebounceRange",
+          unreadable: "workspace.rapidPushDebounceUnreadable",
+        }}
+        parse={(data) => {
+          const parsed = parseMultiPushSettings(data);
+          return parsed === null
+            ? null
+            : { value: parsed.debounceMs, min: parsed.min, max: parsed.max, degraded: parsed.degraded };
+        }}
+        parseStored={(body) => {
+          try {
+            const parsed = parseMultiPushSettings(JSON.parse(body) as unknown);
+            return parsed === null ? null : parsed.debounceMs;
+          } catch {
+            return null;
+          }
+        }}
+      />
+    </div>
   );
 }
 /**

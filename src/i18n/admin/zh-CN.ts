@@ -228,6 +228,38 @@ export const zhCNAdmin: AdminDictionary = {
       preemptionGraceCurrent: "下一次抢占生效值：{value} 毫秒。",
       preemptionGraceUnreadable:
         "无法读取已存储的抢占宽限窗口，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      livenessHeartbeatTitle: "心跳失联阈值",
+      livenessHeartbeatDescription:
+        "运行中的审查保持静默多久后，协调器看门狗会判定运行器无响应。",
+      livenessHeartbeatLabel: "心跳超时（毫秒）",
+      livenessHeartbeatRange: "允许范围：{min}–{max} 毫秒。超出范围的值会被拒绝。",
+      livenessHeartbeatSave: "保存",
+      livenessHeartbeatSaved: "已保存。",
+      livenessHeartbeatFailed: "修改心跳失联阈值失败。",
+      livenessHeartbeatCurrent: "下一次看门狗布防生效值：{value} 毫秒。",
+      livenessHeartbeatUnreadable:
+        "无法读取已存储的心跳失联阈值，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      drainCushionTitle: "抢占排空缓冲",
+      drainCushionDescription:
+        "被抢占的尝试等待排空期间，每个工作区可额外占用的并发槽数，用于同时准入更新一代的尝试。",
+      drainCushionLabel: "排空缓冲（槽）",
+      drainCushionRange: "允许范围：{min}–{max} 个整数槽。超出范围的值会被拒绝。",
+      drainCushionSave: "保存",
+      drainCushionSaved: "已保存。",
+      drainCushionFailed: "修改抢占排空缓冲失败。",
+      drainCushionCurrent: "下一次准入生效值：额外 {value} 个槽。",
+      drainCushionUnreadable:
+        "无法读取已存储的抢占排空缓冲，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      checkProgressTitle: "Check 进度间隔",
+      checkProgressDescription: "运行中的审查更新 Check 进度的最小间隔。",
+      checkProgressLabel: "进度间隔（毫秒）",
+      checkProgressRange: "允许范围：{min}–{max} 毫秒。超出范围的值会被拒绝。",
+      checkProgressSave: "保存",
+      checkProgressSaved: "已保存。",
+      checkProgressFailed: "修改 Check 进度间隔失败。",
+      checkProgressCurrent: "下一次 Check 进度更新生效值：最小间隔 {value} 毫秒。",
+      checkProgressUnreadable:
+        "无法读取已存储的 Check 进度间隔，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       routeWorkflowTitle: "审查路由",
       routeWorkflowDescription:
         "队列中的审查投递是否创建 Workflow 实例。由部署流水线设置，此处为只读；关闭时拒绝所有投递。",

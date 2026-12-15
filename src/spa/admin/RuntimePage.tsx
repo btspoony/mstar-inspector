@@ -26,7 +26,10 @@ import {
   setBillingPastDueGrace,
   saveReconcileSettings,
   setCheckBudgets,
+  setCheckProgressIntervalMs,
   setCommentClaimSettings,
+  setDrainCushion,
+  setLivenessHeartbeatTimeoutMs,
   setLostReplySettleMs,
   setMaintenance,
   setPreemptionGraceMs,
@@ -40,9 +43,12 @@ import {
   type AttemptCapConfig,
   type BillingPastDueGraceConfig,
   type CheckBudgetConfig,
+  type CheckProgressConfig,
   type CommentClaimConfig,
+  type DrainCushionConfig,
   type DurationPercentiles,
   type DurationReport,
+  type LivenessHeartbeatConfig,
   type Loaded,
   type LostReplySettleConfig,
   type MaintenanceConfig,
@@ -410,6 +416,9 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [seatSeatsDraft, setSeatSeatsDraft] = useState<string | null>(null);
   const [lostReplyDraft, setLostReplyDraft] = useState<string | null>(null);
   const [preemptionGraceDraft, setPreemptionGraceDraft] = useState<string | null>(null);
+  const [livenessHeartbeatDraft, setLivenessHeartbeatDraft] = useState<string | null>(null);
+  const [drainCushionDraft, setDrainCushionDraft] = useState<string | null>(null);
+  const [checkProgressDraft, setCheckProgressDraft] = useState<string | null>(null);
   const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
   const [billingGraceDraft, setBillingGraceDraft] = useState<string | null>(null);
   const [attemptCapDraft, setAttemptCapDraft] = useState<string | null>(null);
@@ -430,6 +439,9 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const seatSettingsSignal = useSaveSignal();
   const lostReplySignal = useSaveSignal();
   const preemptionGraceSignal = useSaveSignal();
+  const livenessHeartbeatSignal = useSaveSignal();
+  const drainCushionSignal = useSaveSignal();
+  const checkProgressSignal = useSaveSignal();
   const proLimitSignal = useSaveSignal();
   const billingGraceSignal = useSaveSignal();
   const attemptCapSignal = useSaveSignal();
@@ -448,6 +460,9 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "seatSettings"
       | "lostReplySettle"
       | "preemptionGrace"
+      | "livenessHeartbeat"
+      | "drainCushion"
+      | "checkProgress"
       | "proAppLimit"
       | "billingPastDueGraceHours"
       | "attemptCap"
@@ -847,6 +862,118 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSaveLivenessHeartbeat(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: LivenessHeartbeatConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, livenessHeartbeatDraft)) return;
+    const heartbeatTimeoutMs = Number(
+      (livenessHeartbeatDraft ?? String(stored.heartbeatTimeoutMs)).trim(),
+    );
+    setBusy(true);
+    setNotice(null);
+    livenessHeartbeatSignal.start();
+    try {
+      const saved = await setLivenessHeartbeatTimeoutMs(heartbeatTimeoutMs, stored);
+      update((data) => ({ ...data, livenessHeartbeat: saved }));
+      setLivenessHeartbeatDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.livenessHeartbeatSaved"),
+        source: "livenessHeartbeat",
+      });
+      livenessHeartbeatSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.livenessHeartbeatFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "livenessHeartbeat",
+      });
+      livenessHeartbeatSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onSaveDrainCushion(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: DrainCushionConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, drainCushionDraft)) return;
+    const cushion = Number((drainCushionDraft ?? String(stored.cushion)).trim());
+    setBusy(true);
+    setNotice(null);
+    drainCushionSignal.start();
+    try {
+      const saved = await setDrainCushion(cushion, stored);
+      update((data) => ({ ...data, drainCushion: saved }));
+      setDrainCushionDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.drainCushionSaved"),
+        source: "drainCushion",
+      });
+      drainCushionSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.drainCushionFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "drainCushion",
+      });
+      drainCushionSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onSaveCheckProgress(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: CheckProgressConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, checkProgressDraft)) return;
+    const progressIntervalMs = Number(
+      (checkProgressDraft ?? String(stored.progressIntervalMs)).trim(),
+    );
+    setBusy(true);
+    setNotice(null);
+    checkProgressSignal.start();
+    try {
+      const saved = await setCheckProgressIntervalMs(progressIntervalMs, stored);
+      update((data) => ({ ...data, checkProgress: saved }));
+      setCheckProgressDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.checkProgressSaved"),
+        source: "checkProgress",
+      });
+      checkProgressSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.checkProgressFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "checkProgress",
+      });
+      checkProgressSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function onSaveProAppLimit(
     event: SubmitEvent<HTMLFormElement>,
     stored: ProAppLimitConfig,
@@ -1048,6 +1175,9 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const attemptCap = data.attemptCap;
           const lostReplySettle = data.lostReplySettle;
           const preemptionGrace = data.preemptionGrace;
+          const livenessHeartbeat = data.livenessHeartbeat;
+          const drainCushion = data.drainCushion;
+          const checkProgress = data.checkProgress;
           const proAppLimit = data.proAppLimit;
           const billingGrace = data.billingPastDueGraceHours;
           const routeWorkflow = data.routeWorkflow;
@@ -1595,6 +1725,232 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                   <p className="mt-2 text-xs text-muted-foreground" data-preemption-grace="current">
                     {t(locale, "admin.runtime.preemptionGraceCurrent", {
                       value: preemptionGrace.graceMs,
+                    })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {livenessHeartbeat === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.livenessHeartbeatTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.livenessHeartbeatDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-liveness-heartbeat="range">
+                  {t(locale, "admin.runtime.livenessHeartbeatRange", {
+                    min: livenessHeartbeat.min,
+                    max: livenessHeartbeat.max,
+                  })}
+                </p>
+                {notice?.source === "livenessHeartbeat" ? (
+                  <CardOutcome notice={notice} status={livenessHeartbeatSignal.status} />
+                ) : null}
+                {livenessHeartbeat.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.livenessHeartbeatUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveLivenessHeartbeat(event, livenessHeartbeat)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="liveness-heartbeat-timeout-ms">
+                      {t(locale, "admin.runtime.livenessHeartbeatLabel")}
+                    </label>
+                    <Input
+                      id="liveness-heartbeat-timeout-ms"
+                      type="number"
+                      min={livenessHeartbeat.min}
+                      max={livenessHeartbeat.max}
+                      className="w-40"
+                      autoComplete="off"
+                      required
+                      value={
+                        livenessHeartbeatDraft ??
+                        (livenessHeartbeat.degraded
+                          ? ""
+                          : String(livenessHeartbeat.heartbeatTimeoutMs))
+                      }
+                      onChange={(event) => setLivenessHeartbeatDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={
+                      livenessHeartbeatSignal.status === "idle"
+                        ? undefined
+                        : livenessHeartbeatSignal.status
+                    }
+                  >
+                    {t(locale, "admin.runtime.livenessHeartbeatSave")}
+                  </Button>
+                  <SaveInFlight
+                    show={livenessHeartbeatSignal.status === "loading"}
+                    locale={locale}
+                  />
+                  {livenessHeartbeat.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {livenessHeartbeat.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-liveness-heartbeat="current">
+                    {t(locale, "admin.runtime.livenessHeartbeatCurrent", {
+                      value: livenessHeartbeat.heartbeatTimeoutMs,
+                    })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {drainCushion === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.drainCushionTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.drainCushionDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-drain-cushion="range">
+                  {t(locale, "admin.runtime.drainCushionRange", {
+                    min: drainCushion.min,
+                    max: drainCushion.max,
+                  })}
+                </p>
+                {notice?.source === "drainCushion" ? (
+                  <CardOutcome notice={notice} status={drainCushionSignal.status} />
+                ) : null}
+                {drainCushion.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.drainCushionUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveDrainCushion(event, drainCushion)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="drain-cushion">
+                      {t(locale, "admin.runtime.drainCushionLabel")}
+                    </label>
+                    <Input
+                      id="drain-cushion"
+                      type="number"
+                      min={drainCushion.min}
+                      max={drainCushion.max}
+                      className="w-40"
+                      autoComplete="off"
+                      required
+                      value={
+                        drainCushionDraft ??
+                        (drainCushion.degraded ? "" : String(drainCushion.cushion))
+                      }
+                      onChange={(event) => setDrainCushionDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={drainCushionSignal.status === "idle" ? undefined : drainCushionSignal.status}
+                  >
+                    {t(locale, "admin.runtime.drainCushionSave")}
+                  </Button>
+                  <SaveInFlight show={drainCushionSignal.status === "loading"} locale={locale} />
+                  {drainCushion.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {drainCushion.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-drain-cushion="current">
+                    {t(locale, "admin.runtime.drainCushionCurrent", { value: drainCushion.cushion })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {checkProgress === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.checkProgressTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.checkProgressDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-check-progress="range">
+                  {t(locale, "admin.runtime.checkProgressRange", {
+                    min: checkProgress.min,
+                    max: checkProgress.max,
+                  })}
+                </p>
+                {notice?.source === "checkProgress" ? (
+                  <CardOutcome notice={notice} status={checkProgressSignal.status} />
+                ) : null}
+                {checkProgress.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.checkProgressUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveCheckProgress(event, checkProgress)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="check-progress-interval-ms">
+                      {t(locale, "admin.runtime.checkProgressLabel")}
+                    </label>
+                    <Input
+                      id="check-progress-interval-ms"
+                      type="number"
+                      min={checkProgress.min}
+                      max={checkProgress.max}
+                      className="w-40"
+                      autoComplete="off"
+                      required
+                      value={
+                        checkProgressDraft ??
+                        (checkProgress.degraded ? "" : String(checkProgress.progressIntervalMs))
+                      }
+                      onChange={(event) => setCheckProgressDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={checkProgressSignal.status === "idle" ? undefined : checkProgressSignal.status}
+                  >
+                    {t(locale, "admin.runtime.checkProgressSave")}
+                  </Button>
+                  <SaveInFlight show={checkProgressSignal.status === "loading"} locale={locale} />
+                  {checkProgress.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {checkProgress.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-check-progress="current">
+                    {t(locale, "admin.runtime.checkProgressCurrent", {
+                      value: checkProgress.progressIntervalMs,
                     })}
                   </p>
                 )}
