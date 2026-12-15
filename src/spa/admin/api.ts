@@ -175,6 +175,13 @@ export type LostReplySettleConfig = {
   max: number;
   degraded: boolean;
 };
+/** The preemption grace window as the operator API reports it. */
+export type PreemptionGraceConfig = {
+  graceMs: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
 /**
  * The Pro plan's App cap as the operator API reports it: how many Apps a
  * workspace on Pro may own.
@@ -270,6 +277,7 @@ export type RuntimeConfig = {
   recheckAssignment: RecheckAssignmentConfig | null;
   attemptCap: AttemptCapConfig | null;
   lostReplySettle: LostReplySettleConfig | null;
+  preemptionGrace: PreemptionGraceConfig | null;
   seatSettings: SeatSettingsConfig | null;
   routeWorkflow: RouteWorkflowConfig | null;
   reviewsRunning: ReviewsRunningConfig | null;
@@ -432,6 +440,17 @@ function parseLostReplySettle(row: Json): LostReplySettleConfig | null {
     degraded: bool(window, "degraded"),
   };
 }
+function parsePreemptionGrace(row: Json): PreemptionGraceConfig | null {
+  const raw = row.preemptionGrace;
+  if (raw === undefined) return null;
+  const window = map(raw, "runtime preemptionGrace");
+  return {
+    graceMs: num(window, "graceMs"),
+    min: num(window, "min"),
+    max: num(window, "max"),
+    degraded: bool(window, "degraded"),
+  };
+}
 function routeWorkflowGate(raw: unknown): RouteWorkflowConfig | null {
   if (typeof raw !== "object" || raw === null) return null;
   const gate = raw as Json;
@@ -545,6 +564,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     seatSettings: parseSeatSettings(body),
     billingPastDueGraceHours: parseBillingPastDueGrace(body),
     lostReplySettle: parseLostReplySettle(body),
+    preemptionGrace: parsePreemptionGrace(body),
     routeWorkflow: parseRouteWorkflow(body),
     reviewsRunning: parseReviewsRunning(body),
     maintenance: parseMaintenance(body),
@@ -860,6 +880,24 @@ export async function setLostReplySettleMs(
     }
   }
   return { ...stored, settleMs, degraded: false };
+}
+export async function setPreemptionGraceMs(
+  graceMs: number,
+  stored: PreemptionGraceConfig,
+): Promise<PreemptionGraceConfig> {
+  const answer = await write("PATCH", "/runtime", { preemptionGrace: { graceMs } });
+  if (typeof answer === "object" && answer !== null && "preemptionGrace" in answer) {
+    const saved = answer.preemptionGrace;
+    if (
+      typeof saved === "object" &&
+      saved !== null &&
+      "graceMs" in saved &&
+      typeof saved.graceMs === "number"
+    ) {
+      return { ...stored, graceMs: saved.graceMs, degraded: false };
+    }
+  }
+  return { ...stored, graceMs, degraded: false };
 }
 /**
  * Save the small-diff seat rule, answering the values the server stored. The

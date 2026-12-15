@@ -777,6 +777,35 @@ describe("Runtime screen", () => {
     await surface.close();
   });
 
+  test("the preemption grace card renders the stored window and saving fires one PATCH", async () => {
+    let stored = { graceMs: 5_000, min: 1_000, max: 15_000, degraded: false };
+    const surface = await runtimeScreen((request) => {
+      if (request.method !== "PATCH") return json({ ...RUNTIME, preemptionGrace: stored });
+      stored = { ...stored, graceMs: 2_500 };
+      return json({ preemptionGrace: { graceMs: 2_500 } });
+    });
+    expect(surface.text()).toContain("Preemption grace");
+    const field = surface.container.querySelector("#preemption-grace-ms") as unknown as HTMLInputElement;
+    expect(field).not.toBeNull();
+    expect(field.value).toBe("5000");
+    expect(surface.container.querySelector('[data-preemption-grace="current"]')?.textContent).toContain("5000");
+
+    await surface.type("#preemption-grace-ms", "2500");
+    const form = surface.container.querySelector("#preemption-grace-ms")!.closest("form")!;
+    await surface.click(form.querySelector('button[type="submit"]'));
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: { preemptionGrace: { graceMs: 2_500 } },
+      },
+    ]);
+    expect(surface.container.querySelector('[data-preemption-grace="current"]')?.textContent).toContain("2500");
+    expect(surface.text()).toContain("Saved.");
+    await surface.close();
+  });
+
   test("a zh_CN render shows the page's dictionary copy", async () => {
     const surface = await runtimeScreen(() => json(RUNTIME), "zh_CN");
     expect(surface.text()).toContain("运行时参数");

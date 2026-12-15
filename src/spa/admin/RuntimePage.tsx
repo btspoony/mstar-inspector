@@ -29,6 +29,7 @@ import {
   setCommentClaimSettings,
   setLostReplySettleMs,
   setMaintenance,
+  setPreemptionGraceMs,
   setProAppLimit,
   setRecheckAssignmentMaxBytes,
   setReviewSignalSettings,
@@ -45,6 +46,7 @@ import {
   type Loaded,
   type LostReplySettleConfig,
   type MaintenanceConfig,
+  type PreemptionGraceConfig,
   type ProAppLimitConfig,
   type QueueBacklog,
   type RecheckAssignmentConfig,
@@ -407,6 +409,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [seatLinesDraft, setSeatLinesDraft] = useState<string | null>(null);
   const [seatSeatsDraft, setSeatSeatsDraft] = useState<string | null>(null);
   const [lostReplyDraft, setLostReplyDraft] = useState<string | null>(null);
+  const [preemptionGraceDraft, setPreemptionGraceDraft] = useState<string | null>(null);
   const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
   const [billingGraceDraft, setBillingGraceDraft] = useState<string | null>(null);
   const [attemptCapDraft, setAttemptCapDraft] = useState<string | null>(null);
@@ -426,6 +429,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const recheckAssignmentSignal = useSaveSignal();
   const seatSettingsSignal = useSaveSignal();
   const lostReplySignal = useSaveSignal();
+  const preemptionGraceSignal = useSaveSignal();
   const proLimitSignal = useSaveSignal();
   const billingGraceSignal = useSaveSignal();
   const attemptCapSignal = useSaveSignal();
@@ -443,6 +447,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "recheckAssignment"
       | "seatSettings"
       | "lostReplySettle"
+      | "preemptionGrace"
       | "proAppLimit"
       | "billingPastDueGraceHours"
       | "attemptCap"
@@ -806,6 +811,42 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSavePreemptionGrace(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: PreemptionGraceConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, preemptionGraceDraft)) return;
+    const graceMs = Number((preemptionGraceDraft ?? String(stored.graceMs)).trim());
+    setBusy(true);
+    setNotice(null);
+    preemptionGraceSignal.start();
+    try {
+      const saved = await setPreemptionGraceMs(graceMs, stored);
+      update((data) => ({ ...data, preemptionGrace: saved }));
+      setPreemptionGraceDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.preemptionGraceSaved"),
+        source: "preemptionGrace",
+      });
+      preemptionGraceSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.preemptionGraceFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "preemptionGrace",
+      });
+      preemptionGraceSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function onSaveProAppLimit(
     event: SubmitEvent<HTMLFormElement>,
     stored: ProAppLimitConfig,
@@ -1006,6 +1047,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const seatSettings = data.seatSettings;
           const attemptCap = data.attemptCap;
           const lostReplySettle = data.lostReplySettle;
+          const preemptionGrace = data.preemptionGrace;
           const proAppLimit = data.proAppLimit;
           const billingGrace = data.billingPastDueGraceHours;
           const routeWorkflow = data.routeWorkflow;
@@ -1474,6 +1516,86 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 {lostReplySettle.degraded ? null : (
                   <p className="mt-2 text-xs text-muted-foreground" data-lost-reply="current">
                     {t(locale, "admin.runtime.lostReplyCurrent", { value: lostReplySettle.settleMs })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {preemptionGrace === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.preemptionGraceTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.preemptionGraceDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-preemption-grace="range">
+                  {t(locale, "admin.runtime.preemptionGraceRange", {
+                    min: preemptionGrace.min,
+                    max: preemptionGrace.max,
+                    minSeconds: Math.round(preemptionGrace.min / 1_000),
+                    maxSeconds: Math.round(preemptionGrace.max / 1_000),
+                  })}
+                </p>
+                {notice?.source === "preemptionGrace" ? (
+                  <CardOutcome notice={notice} status={preemptionGraceSignal.status} />
+                ) : null}
+                {preemptionGrace.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.preemptionGraceUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSavePreemptionGrace(event, preemptionGrace)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="preemption-grace-ms">
+                      {t(locale, "admin.runtime.preemptionGraceLabel")}
+                    </label>
+                    <Input
+                      id="preemption-grace-ms"
+                      type="number"
+                      min={preemptionGrace.min}
+                      max={preemptionGrace.max}
+                      className="w-40"
+                      autoComplete="off"
+                      required
+                      value={
+                        preemptionGraceDraft ??
+                        (preemptionGrace.degraded ? "" : String(preemptionGrace.graceMs))
+                      }
+                      onChange={(event) => setPreemptionGraceDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={
+                      preemptionGraceSignal.status === "idle" ? undefined : preemptionGraceSignal.status
+                    }
+                  >
+                    {t(locale, "admin.runtime.preemptionGraceSave")}
+                  </Button>
+                  <SaveInFlight
+                    show={preemptionGraceSignal.status === "loading"}
+                    locale={locale}
+                  />
+                  {preemptionGrace.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {preemptionGrace.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-preemption-grace="current">
+                    {t(locale, "admin.runtime.preemptionGraceCurrent", {
+                      value: preemptionGrace.graceMs,
+                    })}
                   </p>
                 )}
               </CardContent>

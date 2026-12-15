@@ -226,6 +226,18 @@ export const enAdmin = {
       lostReplyCurrent: "Effective on the next pass: {value} ms past the attempt's deadline.",
       lostReplyUnreadable:
         "The stored lost reply window could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      preemptionGraceTitle: "Preemption grace",
+      preemptionGraceDescription:
+        "How long a preempted review waits for its runner to stop before it is force-killed and the attempt is settled as failed.",
+      preemptionGraceLabel: "Grace window (ms)",
+      preemptionGraceRange:
+        "Accepted range: {min}–{max} ms ({minSeconds}–{maxSeconds} seconds). A value outside it is refused.",
+      preemptionGraceSave: "Save",
+      preemptionGraceSaved: "Saved.",
+      preemptionGraceFailed: "Could not change the preemption grace window.",
+      preemptionGraceCurrent: "Effective on the next preemption: {value} ms.",
+      preemptionGraceUnreadable:
+        "The stored preemption grace could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       routeWorkflowTitle: "Review route",
       routeWorkflowDescription:
         "Whether a queued review delivery creates a Workflow instance. Set by the deploy pipeline; read-only here. Off refuses every delivery.",
