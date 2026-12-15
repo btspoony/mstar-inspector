@@ -26,6 +26,7 @@ export async function settlePreemptedAttempt(
     tokenUsage: string | null;
     launchNonce: string | null;
     mode: Extract<PreemptOutcome, { kind: "preempted" }>["mode"];
+    code: "review.superseded.preempted" | "review.runner.unresponsive";
   },
   nowMs: number,
 ): Promise<PreemptedSettlement> {
@@ -33,7 +34,9 @@ export async function settlePreemptedAttempt(
   if (verdict.kind !== "paid-unknown") return { kind: "refused", reason: "not-launched" };
 
   let usage: ReviewTokenUsageWrite | null = null;
-  if (input.tokenUsage !== null && input.tokenUsage.trim() !== "") {
+  // A document that cannot be bound to THIS launch (no launch nonce) writes
+  // nothing: its buckets may belong to whichever run last held the container.
+  if (input.launchNonce !== null && input.tokenUsage !== null && input.tokenUsage.trim() !== "") {
     let parsed: unknown;
     try {
       parsed = JSON.parse(input.tokenUsage);
@@ -42,7 +45,7 @@ export async function settlePreemptedAttempt(
     }
     const gate = validateTokenUsageDoc(parsed);
     if (!gate.ok) return { kind: "refused", reason: "unusable-document" };
-    if (input.launchNonce !== null && gate.doc.nonce !== input.launchNonce) {
+    if (gate.doc.nonce !== input.launchNonce) {
       return { kind: "refused", reason: "unusable-document" };
     }
     if (input.workspaceId !== null) {
@@ -66,11 +69,11 @@ export async function settlePreemptedAttempt(
       pr_number: input.payload.pr_number,
       head_sha: input.payload.head_sha ?? "",
       stage: "pipeline",
-      error: `preempted: ${input.mode}`,
-      code: "review.superseded.preempted",
+      error: `${input.code === "review.superseded.preempted" ? "preempted" : "unresponsive"}: ${input.mode}`,
+      code: input.code,
       id: input.attemptId,
       trackId: input.attemptId,
-      message: FAILURE_SUMMARIES["review.superseded.preempted"],
+      message: FAILURE_SUMMARIES[input.code],
     },
     input.attemptId,
   );

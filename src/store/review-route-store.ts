@@ -3420,6 +3420,12 @@ function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: strin
  * mark, both re-proving the adoption shape at write time. `inserted` is the
  * receipt THIS pass created the row (`meta.changes === 1`); a pre-existing row
  * or an ON CONFLICT no-op is not proof that this pass landed anything.
+ *
+ * `launchFailed` lands the launch `launched`→`failed` transition in this SAME
+ * batch. It follows the mark, not the INSERT: the mark's own `changes() = 1`
+ * reads the INSERT, and the transition must not be the row count it reads. The
+ * caller builds it with the same `changes() = 1` guard, so a losing INSERT (the
+ * mark then changes nothing) transitions no launch.
  */
 export async function landAdoptionExpiryFailure(
   db: D1Like,
@@ -3429,6 +3435,7 @@ export async function landAdoptionExpiryFailure(
     /** The exact due instant THIS host claimed: the claim's identity. */
     expectedNextAttemptMs: number;
     nowMs: number;
+    launchFailed?: D1StatementLike;
   },
 ): Promise<{ inserted: boolean; marked: boolean }> {
   const plan = await settlementPlan(db, { attemptId: input.attemptId, landed: ["failure-row"] });
@@ -3470,7 +3477,7 @@ export async function landAdoptionExpiryFailure(
       input.expectedNextAttemptMs,
       input.expectedNextAttemptMs,
     );
-  const results = await db.batch([insert, mark, started]);
+  const results = await db.batch([insert, mark, ...(input.launchFailed === undefined ? [] : [input.launchFailed]), started]);
   // `marked` reads the mark's RETURNING row: D1's `meta.changes` also counts the
   // outbox row a trigger wrote (0167), so it can be 2 for this one-row update.
   const marked = results[1]?.results[0];

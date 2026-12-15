@@ -1730,6 +1730,51 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
       expect(decided.summary).not.toMatch(/APPROVE|REQUEST_CHANGES/);
     }
   });
+
+  test("a preempted attempt is neutral: superseded by a newer commit, which is being reviewed", () => {
+    const latest = "fedcba9876543210fedcba9876543210fedcba98";
+    const decided = decideConclusion({
+      executor: null,
+      proof: null,
+      outcome: "preempted",
+      gate: null,
+      review: null,
+      headSha: SHA,
+      supersededByHeadSha: latest,
+    });
+    expect(decided).toEqual({
+      desired: "neutral",
+      title: CHECK_NAME,
+      summary: CHECK_SUMMARIES.preempted(sha7, latest.slice(0, 7)),
+    });
+    expect(decided.summary).toContain("superseded by a newer commit");
+    expect(decided.summary).toContain("is being reviewed");
+    expect(decided.summary).toContain(`(${latest.slice(0, 7)})`);
+    expect(decided.failureStatus).toBeUndefined();
+  });
+
+  test("a preempted attempt with no newer head still names the latest commit", () => {
+    for (const supersededByHeadSha of [undefined, null, ""] as const) {
+      const decided = decideConclusion({
+        executor: null,
+        proof: null,
+        outcome: "preempted",
+        gate: null,
+        review: null,
+        headSha: SHA,
+        supersededByHeadSha,
+      });
+      expect(decided).toEqual({ desired: "neutral", title: CHECK_NAME, summary: CHECK_SUMMARIES.preempted(sha7, null) });
+      expect(decided.summary).toContain("The latest commit is being reviewed");
+      expect(decided.summary).not.toContain("()");
+    }
+  });
+
+  test("progress names the head and the elapsed time", () => {
+    expect(CHECK_SUMMARIES.progress("abc1234", 78_000)).toBe(
+      "Review in progress for abc1234 — 1m 18s elapsed; this run reports the review of this commit.",
+    );
+  });
 });
 
 describe("empty increment inheritance (spec §7.9)", () => {

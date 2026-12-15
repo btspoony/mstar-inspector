@@ -15,6 +15,7 @@ import {
   IDEM_DEGRADED,
   IDEM_DONE,
   IDEM_FAILED,
+  IDEM_SUPERSEDED,
   putAbandonClaim,
   type IdempotencyKey,
 } from "../contracts/idem";
@@ -391,7 +392,7 @@ type DiffCaptureDecline = {
  * query finds every occurrence; `last_stage` is the runner's last traced stage,
  * the only structured answer to where a review stopped without a dashboard read. */
 export type ConsumerLogFields = {
-  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_multi_push_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed";
+  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_multi_push_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed" | "review_preemption_grace_degraded" | "review_preempt_refused";
   action: string;
   installation_id: number;
   owner: string;
@@ -417,7 +418,7 @@ export type ConsumerLogFields = {
   required_bytes?: number;
   selected?: number;
   degraded_reason?: DegradedReason;
-  reason?: InflightRefusal | "superseded" | "sealed-secrets-unopenable";
+  reason?: DegradedReason | InflightRefusal | "superseded" | "sealed-secrets-unopenable" | "not-launched" | "unusable-document";
   superseded_by_head_at?: string;
   system_cap?: number;
   workspace_cap?: number;
@@ -2638,6 +2639,12 @@ export type PhaseFailure =
        * unclassified record instead of inventing one.
        */
       code?: FailureCode;
+      /**
+       * The newer commit a coordinator preemption names (`code:
+       * "review.superseded.preempted"`): the Check's neutral sentence names it
+       * as being reviewed. Rides the record unchanged across the step boundary.
+       */
+      supersededByHeadSha?: string | null;
     });
 
 /** A phase wrapper's terminal return: the Workflow turns this into a signal. */
@@ -2749,6 +2756,7 @@ export type CheckSettlement = {
     inheritedHeadSha?: string,
     budgetExhaustion?: BudgetExhaustedOutcome,
     failureDetail?: string,
+    options?: { supersededByHeadSha?: string | null },
   ): Promise<void>;
 };
 
@@ -3049,6 +3057,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     inheritedHeadSha?: string,
     budgetExhaustion?: BudgetExhaustedOutcome,
     failureDetail?: string,
+    options?: { supersededByHeadSha?: string | null },
   ): Promise<void> => {
     const budgets = checkBudgets ?? {
       terminalizeMs: CHECK_TERMINALIZE_DEFAULT,
@@ -3088,6 +3097,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
         ...(budgetExhaustion === undefined ? {} : { budgetExhaustion }),
         ...(inheritedHeadSha === undefined ? {} : { inheritedHeadSha }),
         ...(failureDetail === undefined ? {} : { failureDetail }),
+        ...(options?.supersededByHeadSha === undefined ? {} : { supersededByHeadSha: options.supersededByHeadSha }),
         updateBudgetMs: budgets.updateMs,
       });
       deps.background?.waitUntil(
@@ -3175,10 +3185,19 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     inheritedHeadSha?: string,
     budgetExhaustion?: BudgetExhaustedOutcome,
     failureDetail?: string,
+    options?: { supersededByHeadSha?: string | null },
   ): Promise<void> => {
     if (deps.checks === undefined || settlement.handle === null || settlement.terminalized) return;
     settlement.terminalized = true;
-    await runTerminalize(settlement.handle, publicationId, outcome, inheritedHeadSha, budgetExhaustion, failureDetail);
+    await runTerminalize(
+      settlement.handle,
+      publicationId,
+      outcome,
+      inheritedHeadSha,
+      budgetExhaustion,
+      failureDetail,
+      options,
+    );
   };
 
   const promoteCheckInProgress = async (handle: CheckHandle): Promise<CheckPromotion["kind"]> => {
@@ -7123,6 +7142,9 @@ async function recordUnresolvedHeadDebt(
 ): Promise<void> {
   if (!isExplicitTrigger(ref.payload)) return;
   if (failure.class === "unknown" || failure.class === "moved-head") return;
+  // A coordinator preemption names its successor through the Check's own
+  // neutral sentence; the newer commit's review is already owed to it.
+  if (failure.class === "failure" && failure.code === "review.superseded.preempted") return;
   if (failure.headSha !== null) return;
   if (ref.checkClaimSha !== null) return;
   if (maybeSettlement(deps, ref.attemptId)?.handle != null) return;
@@ -8934,21 +8956,6 @@ async function settleAttemptFailureCore(
       emitStoreFault(deps, attemptId, "attempt_settlement", "write", detail);
     }
   };
-  /**
-   * Release the attempt's slot by terminalizing its launch row: the row stops
-   * matching `PAID_STATE_UNKNOWN`, which is the hold that survives the
-   * admission lease.
-   *
-   * The gate is the caller's: a returned runner is the proof the paid step
-   * ended — the same evidence the lost-reply lane waits a whole window for.
-   * The admission row and the container stay the cleanup's: revoking here would
-   * retire the attempt, and a retired row can never be torn down or retried
-   * (`reviewAttemptSandbox` refuses it), which holds the PR's slot forever
-   * (docs/specs/architecture/review-budget.md, "Where it lives").
-   */
-  const releaseLaunch = async (): Promise<void> => {
-    await recordReviewFailureStatement(deps.env.DB, attemptId, Date.now()).run();
-  };
   // Every result states which fault class it settled under: the owed diagnostic
   // reuses that sanitized value instead of re-reading the failure text.
   const done = (outcome: ProcessOutcome): { outcome: ProcessOutcome; errorClass: string | null } => ({
@@ -9043,13 +9050,14 @@ async function settleAttemptFailureCore(
       ? { publicationId: failure.sendAttemptPublicationId }
       : null;
   // A resumed step has no in-memory settlement. Only the DETERMINISTIC input
-  // refusal, which must conclude the Check it already claimed before the host
-  // died, re-adopts the attempt's FROZEN identity; every other failure class
-  // keeps its existing rule (an in-memory settlement or nothing), so an
-  // unrelated head-bearing failure can never adopt a Check.
+  // refusal and a coordinator preemption — both of which must conclude the
+  // Check they already claimed before the host settled them — re-adopt the
+  // attempt's FROZEN identity; every other failure class keeps its existing
+  // rule (an in-memory settlement or nothing), so an unrelated head-bearing
+  // failure can never adopt a Check.
   const check =
     maybeSettlement(deps, attemptId) ??
-    (code === "review.input.oversized" && headSha !== null
+    ((code === "review.input.oversized" || code === "review.superseded.preempted") && headSha !== null
       ? await settlementFor(deps, ref, headSha)
       : undefined);
   const sandboxMayExist = launch !== null;
@@ -9384,6 +9392,16 @@ async function settleAttemptFailureCore(
         attemptId,
         nowMs: Date.now(),
         expectedNextAttemptMs: expiry.expectedNextAttemptMs,
+        // The launch transition rides the SAME guarded batch as the row it
+        // stands for; its own `changes() = 1` reads the mark, which already
+        // proves the INSERT landed, so a losing guard transitions nothing.
+        ...(paidStateObserved
+          ? {
+              launchFailed: recordReviewFailureStatement(deps.env.DB as unknown as D1Like, attemptId, Date.now(), {
+                onlyAfterLandedRow: true,
+              }),
+            }
+          : {}),
         failure: {
           target_id: payload.targetId,
           installation_id: payload.installation_id,
@@ -9454,9 +9472,6 @@ async function settleAttemptFailureCore(
     return done({ kind: "unknown" });
   }
   await recordUnresolvedHeadDebt(deps, ref, failure);
-  if (expiry !== undefined && paidStateObserved && durableOutcome) {
-    await releaseLaunch();
-  }
   // The Check carries the PUBLISHABLE half — phase, stage, class, attempt —
   // never the runner-controlled message body the row keeps for the operator.
   const failureDetail =
@@ -9472,6 +9487,12 @@ async function settleAttemptFailureCore(
   await claimCheckForConclusion();
   if (sendAttempt !== null) {
     await check?.terminalize(sendAttempt.publicationId, "publication-unknown", undefined, undefined, failureDetail);
+  } else if (code === "review.superseded.preempted") {
+    // Not a fault: the newer commit's review takes over, so the Check reads as
+    // an author-friendly neutral supersession naming that commit.
+    await check?.terminalize(null, "preempted", undefined, undefined, undefined, {
+      supersededByHeadSha: "supersededByHeadSha" in failure ? (failure.supersededByHeadSha ?? null) : null,
+    });
   } else if (code === "review.input.oversized") {
     // Its own category: a deterministic input refusal is neither an
     // infrastructure fault nor a publication loss, and the approved sentence
@@ -9487,7 +9508,8 @@ async function settleAttemptFailureCore(
       await putAbandonClaim(
         deps.env.IDEMPOTENCY_KV,
         kvClaimKey(payload, payload.head_sha!),
-        IDEM_FAILED,
+        // A preemption is a supersession, not a failed delivery of this head.
+        code === "review.superseded.preempted" ? IDEM_SUPERSEDED : IDEM_FAILED,
         IDEMPOTENCY_SECONDS,
       );
       claimStampLanded = true;

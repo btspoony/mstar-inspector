@@ -54,6 +54,9 @@ export type FailureCode = (typeof FAILURE_CODES)[number];
  * infrastructure total excludes these CODES the same way it excludes the
  * `maintenance_deferred` STAGE. Keyed by code rather than stage because these
  * rows share `pipeline` with real infrastructure failures.
+ *
+ * A watchdog stop (`review.runner.unresponsive`) is deliberately absent: the
+ * runner stalled on its own, so that one IS an incident and stays counted.
  */
 export const REVIEW_HALT_CODES = Object.freeze([
   "review.paused.platform",

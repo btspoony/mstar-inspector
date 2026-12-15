@@ -1,11 +1,20 @@
 import type { ReviewJobPayload } from "../contracts/review-job";
-import { getPreemptionGraceMs } from "../dashboard/runtime-config-store";
+import { getPreemptionGraceMs, type DegradedReason } from "../dashboard/runtime-config-store";
 import { settlePreemptedAttempt } from "./preempted-settlement";
 import { attemptMarker, reviewAttemptSandbox } from "./review-attempt";
-import { toBaseFields, type ConsumerLogFields, type ProcessDeps } from "./review-attempt-execution";
+import { toBaseFields, type ProcessDeps } from "./review-attempt-execution";
 import type { PreemptOutcome } from "./sandbox";
 
 type PreemptMode = Extract<PreemptOutcome, { kind: "preempted" }>["mode"];
+
+/** Why the coordinator stopped this attempt: a newer generation, or a silent runner. */
+export type PreemptReason = "generation" | "watchdog";
+
+/** `reason` → the failure code its row carries: supersession is a halt, a watchdog stop an incident. */
+const PREEMPT_CODE = {
+  generation: "review.superseded.preempted",
+  watchdog: "review.runner.unresponsive",
+} as const;
 
 export type PreemptAttemptResult =
   | { kind: "settled"; mode: PreemptMode; exitCode: number | null; usageRows: number }
@@ -20,6 +29,7 @@ export type PreemptAttemptResult =
 export async function preemptAttempt(
   deps: Pick<ProcessDeps, "env" | "getSandbox" | "log">,
   ref: { attemptId: string; payload: ReviewJobPayload; usageWorkspaceId?: string },
+  opts: { reason: PreemptReason },
 ): Promise<PreemptAttemptResult> {
   const db = deps.env.DB;
   const grace = await getPreemptionGraceMs(db);
@@ -41,6 +51,7 @@ export async function preemptAttempt(
       tokenUsage: outcome.tokenUsage,
       launchNonce: outcome.launchNonce,
       mode: outcome.mode,
+      code: PREEMPT_CODE[opts.reason],
     },
     Date.now(),
   );
@@ -51,19 +62,16 @@ export async function preemptAttempt(
   return { kind: "stopped-unusable", mode: outcome.mode, exitCode: outcome.exitCode };
 }
 
-/**
- * Live-tail warn. The preemption event names are not part of the durable
- * attempt-event catalog, so the cast only widens the local log fields.
- */
+/** Live-tail warn. The event names and reasons are typed members of `ConsumerLogFields`. */
 function preemptWarn(
   log: ProcessDeps["log"],
   payload: ReviewJobPayload,
   attemptId: string,
   event: "review_preemption_grace_degraded" | "review_preempt_refused",
-  reason: string,
+  reason: DegradedReason | "not-launched" | "unusable-document",
 ): void {
   log.warn(
-    { ...toBaseFields(payload), attempt_id: attemptId, event, reason } as unknown as ConsumerLogFields,
+    { ...toBaseFields(payload), attempt_id: attemptId, event, reason },
     `${event}: ${reason}`,
   );
 }

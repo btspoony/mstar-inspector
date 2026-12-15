@@ -1040,6 +1040,11 @@ export const CHECK_SUMMARIES = {
       executor,
     ),
   inProgress: (sha7: string) => `Review started for ${sha7} — this run reports the review of this commit.`,
+  /** The periodic in-progress relabel (spec §7.9): the head and the time spent so far, nothing else. */
+  progress: (sha7: string, elapsedMs: number) => {
+    const seconds = Math.max(0, Math.floor(elapsedMs / 1000));
+    return `Review in progress for ${sha7} — ${Math.floor(seconds / 60)}m ${seconds % 60}s elapsed; this run reports the review of this commit.`;
+  },
   unconfirmed: "Review attempt could not be confirmed complete; publication status is unknown.",
   skipped: "No new changes since the last reviewed head; nothing to review for this head.",
   inheritedGateMet: (
@@ -1098,6 +1103,9 @@ export const CHECK_SUMMARIES = {
     ),
   superseded: (sha7: string) =>
     `Review attempt was superseded by a newer commit; no review was published for ${sha7}.`,
+  /** A coordinator preemption: the newer commit's own review takes over, so the author owes nothing. */
+  preempted: (sha7: string, latest7: string | null) =>
+    `This review was superseded by a newer commit before it finished, so nothing was published for ${sha7}. The latest commit${latest7 === null ? "" : ` (${latest7})`} is being reviewed; no action is needed from you.`,
   skippedByDelivery: (reason: string) =>
     `Review was skipped for this head: ${boundedText(reason, "the delivery was skipped before execution")}. No review was published.`,
 } as const;
@@ -1212,6 +1220,7 @@ export type CheckTerminalOutcome =
   | "local-error"
   | "skipped"
   | "superseded"
+  | "preempted"
   | "budget-exhausted"
   | "input-refused";
 
@@ -1245,9 +1254,11 @@ export type CheckTerminalOutcome =
  * to. The `inherited` branch (an EMPTY increment) has NO neutral exit: the
  * baseline row, its envelope and its verdict are read fail-closed, so a
  * baseline that cannot be read is a `failure`, never a neutral required check
- * an empty commit could use to shed a failing one. `neutral` is reachable only
- * for a free-standing `skipped` round with no inheritable head, where there is
- * nothing to inherit and no send to lose; a degraded publication cannot prove
+ * an empty commit could use to shed a failing one. `neutral` is reachable from
+ * exactly TWO branches: a free-standing `skipped` round with no inheritable
+ * head, where there is nothing to inherit and no send to lose, and a
+ * `preempted` attempt (superseded by a newer commit before its runner
+ * finished, whose own review takes over); a degraded publication cannot prove
  * the gate was met (clarify C3) and concludes `failure`.
  *
  * Every `failure` reached from an EXECUTION fault carries the approved category
@@ -1265,6 +1276,12 @@ export function decideConclusion(input: {
   review: PublishedReview | null;
   inherited?: { headSha: string; reviewedHeadSha: string };
   headSha?: string;
+  /**
+   * The newer commit that preempted this attempt (`outcome: "preempted"`):
+   * its sha7 is named as being reviewed. `null`/absent when the coordinator
+   * could not name one — the sentence then names "the latest commit" alone.
+   */
+  supersededByHeadSha?: string | null;
   budgetExhaustion?: BudgetExhaustedOutcome;
   failureDetail?: string;
   /**
@@ -1337,6 +1354,12 @@ export function decideConclusion(input: {
   }
   if (outcome === "skipped") {
     return { desired: "neutral", title: CHECK_NAME, summary: CHECK_SUMMARIES.skipped };
+  }
+  if (outcome === "preempted") {
+    const sha7 = input.headSha === undefined || input.headSha === "" ? "unknown" : input.headSha.slice(0, 7);
+    const latest = input.supersededByHeadSha;
+    const latest7 = latest === undefined || latest === null || latest === "" ? null : latest.slice(0, 7);
+    return { desired: "neutral", title: CHECK_NAME, summary: CHECK_SUMMARIES.preempted(sha7, latest7) };
   }
   if (outcome === "superseded") {
     const sha7 = input.headSha === undefined || input.headSha === "" ? "unknown" : input.headSha.slice(0, 7);
@@ -1498,6 +1521,8 @@ export type CheckLifecycle = {
     publicationId: string | null;
     outcome: CheckTerminalOutcome;
     inheritedHeadSha?: string;
+    /** The newer commit a `preempted` attempt names as being reviewed (see `decideConclusion`). */
+    supersededByHeadSha?: string | null;
     budgetExhaustion?: BudgetExhaustedOutcome;
     failureDetail?: string;
     updateBudgetMs?: number;
@@ -2174,6 +2199,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         inherited,
         headSha: handle.headSha,
         executor,
+        ...(input.supersededByHeadSha === undefined ? {} : { supersededByHeadSha: input.supersededByHeadSha }),
         ...(input.budgetExhaustion === undefined ? {} : { budgetExhaustion: input.budgetExhaustion }),
         ...(input.failureDetail === undefined ? {} : { failureDetail: input.failureDetail }),
       });

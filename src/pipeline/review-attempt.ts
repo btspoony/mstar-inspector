@@ -567,9 +567,20 @@ WHERE attempt_id = ? AND state = 'launched'
  * ONE batch beside the durable failure row it stands for (the lost-reply
  * settlement): a row may never be authorised as settled ahead of the fact it
  * records, and a half-applied settlement must not exist.
+ *
+ * `onlyAfterLandedRow` additionally requires the statement placed immediately
+ * before it in the same batch to have changed exactly one row (the adoption
+ * expiry's guarded chain), so a losing guard never transitions a launch.
  */
-export function recordReviewFailureStatement(db: D1Like, attemptId: string, nowMs: number): D1StatementLike {
-  return db.prepare(RECORD_LAUNCH_FAILURE_SQL).bind(nowMs, attemptId);
+export function recordReviewFailureStatement(
+  db: D1Like,
+  attemptId: string,
+  nowMs: number,
+  options: { onlyAfterLandedRow?: boolean } = {},
+): D1StatementLike {
+  return db
+    .prepare(`${RECORD_LAUNCH_FAILURE_SQL}${options.onlyAfterLandedRow === true ? " AND changes() = 1" : ""}`)
+    .bind(nowMs, attemptId);
 }
 
 const ABANDON_LAUNCH_SQL = `

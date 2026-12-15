@@ -1272,7 +1272,10 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         } catch (error) {
           turnError = error;
         } finally {
-          if (resuming && gathered === undefined) {
+          // The resuming tail exists to learn the turn's own outcome; a caller
+          // abort ends the wait at once instead of spending the rest of the
+          // budget to classify the stop it caused itself.
+          if (resuming && gathered === undefined && signal?.aborted !== true) {
             const settled = await waitTick(
               Math.max(1, remainingOuterMs(Date.now(), input.level) - PUBLICATION_TAIL_MS),
               outcome,
@@ -1282,6 +1285,9 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
           clearTimeout(deadlineTimer);
           signal?.removeEventListener("abort", abortFromSignal);
           unsubscribe();
+        }
+        if (signal?.aborted === true) {
+          throw turnError ?? new DOMException("runner aborted", "AbortError");
         }
         if (stoppedByDeadline) {
           throw new RunnerBudgetExhausted(1, 1);

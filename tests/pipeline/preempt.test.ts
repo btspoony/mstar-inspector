@@ -5,7 +5,7 @@ import { makeWorkflowDeps } from "../helpers/workflow-attempt";
 import type { TestD1 } from "../store/helpers";
 import type { TestLogLine } from "../helpers/consumer-fixtures";
 import type { PreemptOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
-import type { ConsumerLogFields, ProcessDeps } from "../../src/pipeline/review-attempt-execution";
+import type { ProcessDeps } from "../../src/pipeline/review-attempt-execution";
 import { attemptMarker, claimReviewAttempt, claimReviewLaunch } from "../../src/pipeline/review-attempt";
 import { preemptAttempt } from "../../src/pipeline/preempt";
 
@@ -81,7 +81,7 @@ describe("preemptAttempt", () => {
       attemptId: ATTEMPT,
       payload,
       usageWorkspaceId: "default",
-    });
+    }, { reason: "generation" });
 
     expect(result).toEqual({ kind: "settled", mode: "exec-kill", exitCode: 143, usageRows: 2 });
     expect(calls).toEqual([{ marker: attemptMarker(ATTEMPT), attemptId: ATTEMPT, graceMs: 5_000 }]);
@@ -110,7 +110,7 @@ describe("preemptAttempt", () => {
       tokenUsage: null,
     });
 
-    const result = await preemptAttempt(deps, { attemptId: ATTEMPT, payload });
+    const result = await preemptAttempt(deps, { attemptId: ATTEMPT, payload }, { reason: "generation" });
 
     expect(result).toEqual({ kind: "settled", mode: "pgid-kill", exitCode: null, usageRows: 0 });
     expect(rowCount(db, "review_failures")).toBe(1);
@@ -124,7 +124,7 @@ describe("preemptAttempt", () => {
     const payload = makePayload();
     const { db, deps } = await setup({ kind: "marker-mismatch" });
 
-    expect(await preemptAttempt(deps, { attemptId: ATTEMPT, payload })).toEqual({
+    expect(await preemptAttempt(deps, { attemptId: ATTEMPT, payload }, { reason: "generation" })).toEqual({
       kind: "not-preempted",
       reason: "marker-mismatch",
     });
@@ -139,7 +139,7 @@ describe("preemptAttempt", () => {
     const payload = makePayload();
     const { db, deps } = await setup(undefined);
 
-    expect(await preemptAttempt(deps, { attemptId: ATTEMPT, payload })).toEqual({
+    expect(await preemptAttempt(deps, { attemptId: ATTEMPT, payload }, { reason: "generation" })).toEqual({
       kind: "not-preempted",
       reason: "unavailable",
     });
@@ -155,7 +155,7 @@ describe("preemptAttempt", () => {
       launchNonce: NONCE,
       tokenUsage: null,
     });
-    await preemptAttempt(absent.deps, { attemptId: ATTEMPT, payload });
+    await preemptAttempt(absent.deps, { attemptId: ATTEMPT, payload }, { reason: "generation" });
     expect(absent.calls[0]?.graceMs).toBe(5_000);
 
     const stored = await setup(
@@ -168,7 +168,7 @@ describe("preemptAttempt", () => {
       },
       { grace: "2500" },
     );
-    await preemptAttempt(stored.deps, { attemptId: ATTEMPT, payload });
+    await preemptAttempt(stored.deps, { attemptId: ATTEMPT, payload }, { reason: "generation" });
     expect(stored.calls[0]?.graceMs).toBe(2_500);
   });
 
@@ -182,20 +182,87 @@ describe("preemptAttempt", () => {
       tokenUsage: tokenDoc("foreign-nonce"),
     });
 
-    expect(await preemptAttempt(deps, { attemptId: ATTEMPT, payload, usageWorkspaceId: "default" })).toEqual({
+    expect(await preemptAttempt(deps, { attemptId: ATTEMPT, payload, usageWorkspaceId: "default" }, { reason: "generation" })).toEqual({
       kind: "stopped-unusable",
       mode: "forced-kill",
       exitCode: null,
     });
     expect(rowCount(db, "review_failures")).toBe(0);
     expect(rowCount(db, "review_token_usage")).toBe(0);
-    const refusals = logLines.filter(
-      (line) => line.fields.event === ("review_preempt_refused" as ConsumerLogFields["event"]),
-    );
+    // The refusal is a typed event: no cast is needed to read its fields.
+    const refusals = logLines.filter((line) => line.fields.event === "review_preempt_refused");
     expect(refusals).toHaveLength(1);
-    expect(refusals[0]?.fields.reason as string | undefined).toBe("unusable-document");
+    expect(refusals[0]?.fields.reason).toBe("unusable-document");
     expect(
       db.raw.query("SELECT state FROM review_launches WHERE attempt_id = ?").get(ATTEMPT),
     ).toEqual({ state: "launched" });
+  });
+
+  test("a stop the launch row cannot vouch for is refused as not-launched through the typed event and writes nothing", async () => {
+    const payload = makePayload();
+    const { db, deps, logLines } = await setup({
+      kind: "preempted",
+      mode: "exec-kill",
+      exitCode: 143,
+      launchNonce: NONCE,
+      tokenUsage: tokenDoc(NONCE),
+    });
+    db.raw
+      .prepare("UPDATE review_launches SET state = 'provisioned', launched_at_ms = NULL WHERE attempt_id = ?")
+      .run(ATTEMPT);
+
+    expect(await preemptAttempt(deps, { attemptId: ATTEMPT, payload }, { reason: "generation" })).toEqual({
+      kind: "stopped-unusable",
+      mode: "exec-kill",
+      exitCode: 143,
+    });
+    expect(rowCount(db, "review_failures")).toBe(0);
+    expect(rowCount(db, "review_token_usage")).toBe(0);
+    const refusals = logLines.filter((line) => line.fields.event === "review_preempt_refused");
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0]?.fields.reason).toBe("not-launched");
+  });
+
+  test("a degraded grace read is logged as the typed review_preemption_grace_degraded event with its reason", async () => {
+    const payload = makePayload();
+    const { deps, logLines } = await setup(
+      {
+        kind: "preempted",
+        mode: "pgid-kill",
+        exitCode: null,
+        launchNonce: NONCE,
+        tokenUsage: null,
+      },
+      { grace: "not-a-number" },
+    );
+
+    await preemptAttempt(deps, { attemptId: ATTEMPT, payload }, { reason: "generation" });
+
+    const degraded = logLines.filter((line) => line.fields.event === "review_preemption_grace_degraded");
+    expect(degraded).toHaveLength(1);
+    expect(degraded[0]?.fields.reason).toBe("untrusted");
+    expect(degraded[0]?.msg).toBe("review_preemption_grace_degraded: untrusted");
+  });
+
+  test("a watchdog preemption settles the failure row as review.runner.unresponsive", async () => {
+    const payload = makePayload();
+    const { db, deps } = await setup({
+      kind: "preempted",
+      mode: "exec-kill",
+      exitCode: 143,
+      launchNonce: NONCE,
+      tokenUsage: null,
+    });
+
+    expect(await preemptAttempt(deps, { attemptId: ATTEMPT, payload }, { reason: "watchdog" })).toEqual({
+      kind: "settled",
+      mode: "exec-kill",
+      exitCode: 143,
+      usageRows: 0,
+    });
+    expect(db.raw.query("SELECT error_code, error FROM review_failures WHERE id = ?").get(ATTEMPT)).toEqual({
+      error_code: "review.runner.unresponsive",
+      error: "unresponsive: exec-kill",
+    });
   });
 });
