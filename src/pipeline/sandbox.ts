@@ -330,6 +330,7 @@ const RUNNER_FACT_EVENTS: Record<string, true> = Object.freeze({
   recheck_skipped: true,
   recheck_fitted: true,
   recheck_seat_aborted: true,
+  recheck_seat_retried: true,
   recheck_seat_failed: true,
   report_skipped: true,
   report_seat_aborted: true,
@@ -1359,7 +1360,6 @@ export class SandboxV1 extends DurableObject {
     opts: { graceMs: number },
   ): Promise<PreemptOutcome> {
     const graceMs = Number.isFinite(opts.graceMs) ? Math.max(0, opts.graceMs) : 0;
-    const graceUntil = Date.now() + graceMs;
 
     // Refusals and the marker proof run through the same gate as every other
     // container operation, so the proof still precedes the signal.
@@ -1377,6 +1377,7 @@ export class SandboxV1 extends DurableObject {
       return null;
     });
     if (refusal !== null) return refusal;
+    const graceUntil = Date.now() + graceMs;
 
     let container: Container;
     try {

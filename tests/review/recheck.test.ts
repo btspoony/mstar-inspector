@@ -428,6 +428,9 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
       | { source: "caller"; mode: "strict"; status: "unavailable"; error?: string };
     error?: string;
     exitCode?: number;
+    requests?: number;
+    resolvedModel?: string;
+    usage?: unknown;
   }): unknown {
     return {
       result: {
@@ -438,6 +441,9 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
         output: "",
         stderr: "",
         error: answer.error,
+        ...(answer.requests === undefined ? {} : { requests: answer.requests }),
+        ...(answer.resolvedModel === undefined ? {} : { resolvedModel: answer.resolvedModel }),
+        ...(answer.usage === undefined ? {} : { usage: answer.usage }),
         structuredOutput: answer.structuredOutput,
       },
       policy: {},
@@ -522,6 +528,37 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
     expect(result.calls).toBe(1);
     expect(result.doc).toBeNull();
     expect(result.status).toMatchObject({ outcome: "failed", reason: "invalid-document" });
+  });
+
+  test("retry: both rounds' usage is preserved per resolved identity", async () => {
+    const usage = (tokens: number) => ({
+      input: tokens,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: tokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
+    const result = await run((call) =>
+      seatReply({
+        ...(call === 1
+          ? { usage: usage(10), requests: 1, resolvedModel: "ark/model-a" }
+          : { usage: usage(20), requests: 2, resolvedModel: "openai/model-b" }),
+        structuredOutput: {
+          source: "caller",
+          mode: "strict",
+          status: "valid",
+          data: call === 1 ? STALE_DOC : VALID_DOC,
+        },
+      }),
+    );
+    expect(result.doc).toEqual(VALID_DOC);
+    expect(result.status.outcome).toBe("ok");
+    expect(result.calls).toBe(2);
+    expect(result.usages).toEqual([
+      expect.objectContaining({ requests: 1, resolvedModel: "ark/model-a" }),
+      expect.objectContaining({ requests: 2, resolvedModel: "openai/model-b" }),
+    ]);
   });
 
   test("retry: both rounds fail → the second round's status is returned", async () => {

@@ -64,7 +64,7 @@ export async function settlePreemptedAttempt(
       owner: input.payload.owner,
       repo: input.payload.repo,
       pr_number: input.payload.pr_number,
-      head_sha: "",
+      head_sha: input.payload.head_sha ?? "",
       stage: "pipeline",
       error: `preempted: ${input.mode}`,
       code: "review.superseded.preempted",
@@ -76,5 +76,5 @@ export async function settlePreemptedAttempt(
   );
   const launchFailed = recordReviewFailureStatement(db, input.attemptId, nowMs);
   const results = await db.batch(terminalSettlementStatements(db, { failureRow, launchFailed, usage }));
-  return { kind: "settled", usageRows: Math.max(0, results.length - 2) };
+  return { kind: "settled", usageRows: usage === null ? 0 : usage.buckets.length };
 }

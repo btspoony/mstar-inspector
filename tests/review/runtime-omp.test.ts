@@ -403,7 +403,7 @@ const {
   recheckStage: (result: {
     doc: unknown;
     status: { outcome: string; reason?: string };
-    usage?: { requests?: number };
+    usages?: Array<{ requests?: number }>;
   }) => string;
   reportStage: (report: unknown, turns: number | undefined) => string;
   SUMMARY_MD_BUDGET: number;
@@ -2154,6 +2154,18 @@ describe("ompAgentRuntime.runReview — deep parent path", () => {
     }
   });
 
+  test("a caller abort aborts the in-flight deep parent turn", async () => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    parentPromptStarted = started.resolve;
+    parentPromptRelease = new Promise(() => {});
+    const run = ompAgentRuntime.runReview({ ...DEEP_INPUT, signal: controller.signal });
+    await started.promise;
+    controller.abort();
+    await expect(run).rejects.toThrow(/no structured yield/);
+    expect(parentAbortReasons).toEqual([{ reason: "runner aborted" }]);
+  });
+
   test("a partially-failed install cleans the seat files from the clone (qc1 F-002)", async () => {
     const pluginRoot = mkdtempSync(join(tmpdir(), "mstar-harness-partial-"));
     cpSync(PLUGIN_ROOT_FIXTURE, pluginRoot, { recursive: true });
@@ -2495,7 +2507,7 @@ describe("ompAgentRuntime.runReview — recheck seat (spec §7.8)", () => {
   });
 
   test("invalid recheck payload → recheck null + failed status (invalid-document); the envelope is untouched", async () => {
-    seatResults = [{ data: staleRecheckDoc() }, { data: seatPayload() }];
+    seatResults = [{ data: staleRecheckDoc() }, { data: seatPayload() }, { data: staleRecheckDoc() }];
     const errorCalls: unknown[][] = [];
     const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
       errorCalls.push(args);
@@ -2550,7 +2562,7 @@ describe("ompAgentRuntime.runReview — recheck seat (spec §7.8)", () => {
   });
 
   test("a seat throw → recheck null + failed status (seat-failed) carrying the message", async () => {
-    seatResults = [{ reject: "provider boom" }, { data: seatPayload() }];
+    seatResults = [{ reject: "provider boom" }, { data: seatPayload() }, { reject: "provider boom" }];
     const spy = spyOn(console, "error").mockImplementation(() => {});
     let result: ReviewRunResult;
     try {
@@ -2636,7 +2648,7 @@ describe("ompAgentRuntime.runReview — recheck seat (spec §7.8)", () => {
   });
 
   test("a seat rejecting with a plain string still resolves failed — never throws out of the catch", async () => {
-    seatResults = [{ rejectWith: "provider boom" }, { data: seatPayload() }];
+    seatResults = [{ rejectWith: "provider boom" }, { data: seatPayload() }, { rejectWith: "provider boom" }];
     const spy = spyOn(console, "error").mockImplementation(() => {});
     let result: ReviewRunResult;
     try {
@@ -2656,7 +2668,8 @@ describe("ompAgentRuntime.runReview — recheck seat (spec §7.8)", () => {
   test("a long secret-bearing seat error is redacted BEFORE it is truncated", async () => {
     const token = `AIza${"B".repeat(40)}`;
     const padding = "x".repeat(RECHECK_STATUS_ERROR_MAX_CHARS - 10);
-    seatResults = [{ reject: `${padding} ${token} tail` }, { data: seatPayload() }];
+    const rejected = { reject: `${padding} ${token} tail` };
+    seatResults = [rejected, { data: seatPayload() }, rejected];
     const spy = spyOn(console, "error").mockImplementation(() => {});
     let result: ReviewRunResult;
     try {
@@ -2691,7 +2704,7 @@ describe("ompAgentRuntime.runReview — recheck seat (spec §7.8)", () => {
         { rowId: "row-2", disposition: "dismissed", reason: "verified-fix", evidence: null, relatedCurrentFindingIndexes: [] },
       ],
     };
-    seatResults = [{ data: docWithRejectedRows }, { data: seatPayload() }];
+    seatResults = [{ data: docWithRejectedRows }, { data: seatPayload() }, { data: docWithRejectedRows }];
     const { recheck, recheckStatus } = await ompAgentRuntime.runReview({
       ...BASE_INPUT,
       level: "quick",
@@ -2846,6 +2859,31 @@ describe("ompAgentRuntime.runReview — recheck seat (spec §7.8)", () => {
     expect(existsSync(TEST_WORKTREE)).toBe(true);
   });
 
+  test("quick: a caller abort aborts the in-flight recheck seat", async () => {
+    const controller = new AbortController();
+    holdSeats = true;
+    const dispatched = [deferred(), deferred()];
+    seatDispatchQueue = dispatched.map((entry) => entry.resolve);
+    seatResults = [{ awaitAbort: true }, { data: seatPayload() }];
+    const run = ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      level: "quick",
+      recheck: recheckInput(),
+      signal: controller.signal,
+    });
+    await dispatched[1]!.promise;
+    seatReleases[0]!();
+    await flushMicrotasks(3);
+    controller.abort();
+    await flushMicrotasks(3);
+    seatReleases[1]!();
+    const result = await run;
+
+    expect((subagentRequests[0]!.signal as AbortSignal).aborted).toBe(true);
+    expect(result.recheck).toBeNull();
+    expect(result.recheckStatus).toMatchObject({ outcome: "skipped", reason: "aborted" });
+  });
+
   test("deep: a parent-turn failure aborts the recheck child and still rejects", async () => {
     parentPromptThrow = "model provider exploded before any yield";
     seatResults = [{ data: validRecheckDoc() }];
@@ -2894,7 +2932,7 @@ describe("ompAgentRuntime.runReview — every seat is visible in the trace", () 
     expect(recheckStage({ doc: null, status: { outcome: "skipped", reason: "budget" } })).toBe(
       "recheck_gap:skipped-budget",
     );
-    expect(recheckStage({ doc: {}, status: { outcome: "applied" }, usage: { requests: 4 } })).toBe(
+    expect(recheckStage({ doc: {}, status: { outcome: "applied" }, usages: [{ requests: 4 }] })).toBe(
       "recheck_done:turns=4",
     );
     expect(reportStage(null, undefined)).toBe("report_absent");
@@ -3724,5 +3762,60 @@ describe("ompAgentRuntime.runReview — per-turn onTokenUsage hook", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual(expected);
     expect(result.tokenUsage).toEqual(expected);
+  });
+
+  test("quick: a retried recheck seat contributes both rounds' buckets to onTokenUsage and tokenUsage", async () => {
+    const usage = (tokens: number) => ({
+      input: tokens,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: tokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+    });
+    const round1 = { usage: usage(10), requests: 1, resolvedModel: "ark/recheck-one" };
+    const round2 = { usage: usage(20), requests: 2, resolvedModel: "openai/recheck-two" };
+    const seat = { usage: SEAT_USAGE, requests: 1, resolvedModel: "ark/deepseek-v4-flash" };
+    holdSeats = true;
+    const dispatched = [deferred(), deferred(), deferred(), deferred()];
+    seatDispatchQueue = dispatched.map((entry) => entry.resolve);
+    seatResults = [
+      { data: staleRecheckDoc(), ...round1 },
+      { data: seatPayload(), ...seat },
+      { data: seatPayload({ findings: [] }), ...seat },
+      { data: validRecheckDoc(), ...round2 },
+    ];
+    const calls: TokenUsageBucket[][] = [];
+    const run = ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      recheck: recheckInput(),
+      onTokenUsage: (buckets) => calls.push(buckets),
+    });
+
+    await dispatched[2]!.promise;
+    seatReleases[0]!();
+    await dispatched[3]!.promise;
+    await flushMicrotasks(3);
+    seatReleases[3]!();
+    await flushMicrotasks(3);
+    seatReleases[1]!();
+    seatReleases[2]!();
+    const result = await run;
+
+    expect(calls).toHaveLength(2);
+    const buckets = calls.at(-1)!;
+    expect(buckets.find((b) => b.provider === "ark" && b.model === "recheck-one")).toMatchObject({
+      total: 10,
+      requests: 1,
+    });
+    expect(buckets.find((b) => b.provider === "openai" && b.model === "recheck-two")).toMatchObject({
+      total: 20,
+      requests: 2,
+    });
+    expect(buckets.find((b) => b.provider === "ark" && b.model === "deepseek-v4-flash")).toMatchObject({
+      total: 24,
+      requests: 2,
+    });
+    expect(result.tokenUsage).toEqual(buckets);
   });
 });

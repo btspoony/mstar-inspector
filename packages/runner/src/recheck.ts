@@ -309,11 +309,11 @@ function recheckStructuredData(single: Partial<StructuredSubagentResult["result"
   );
 }
 
-/** What the seat always resolves: the document (or null), the attributable status, and the settled child's usage slice. */
+/** What the seat always resolves: the document (or null), the attributable status, and each round's settled usage slice. */
 export type RecheckSeatResult = {
   doc: RecheckDoc | null;
   status: RecheckStatus;
-  usage?: SubagentUsageSource;
+  usages?: SubagentUsageSource[];
 };
 
 /**
@@ -420,7 +420,7 @@ export async function runRecheckSeat(input: {
       usage ??= settledChildResult(error);
       if (input.signal.aborted) {
         logRunnerEvent({ event: "recheck_seat_aborted", reason: "aborted" });
-        return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "skipped", reason: "aborted", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: null }, ...(usage === undefined ? {} : { usage }) };
+        return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "skipped", reason: "aborted", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: null }, ...(usage === undefined ? {} : { usages: [usage] }) };
       }
       const settled = settledChildResult(error);
       const yielded = usableRecheckData(settled);
@@ -433,18 +433,18 @@ export async function runRecheckSeat(input: {
             "exit unknown",
         );
         logRunnerEvent({ event: "recheck_seat_failed", error: message });
-        return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "seat-failed", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: message }, ...(usage === undefined ? {} : { usage }) };
+        return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "seat-failed", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: message }, ...(usage === undefined ? {} : { usages: [usage] }) };
       }
     }
     if (!gate.ok) {
       const error = redactedStatusError(gate.error);
       logRunnerEvent({ event: "recheck_seat_failed", error: `recheck document failed validation: ${error}` });
-      return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "invalid-document", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error }, ...(usage === undefined ? {} : { usage }) };
+      return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "invalid-document", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error }, ...(usage === undefined ? {} : { usages: [usage] }) };
     }
     return {
       doc: gate.doc,
       status: recheckRoundStatus(gate, input.input.targets.length, headSha),
-      ...(usage === undefined ? {} : { usage }),
+      ...(usage === undefined ? {} : { usages: [usage] }),
     };
   };
   const first = await runOnce(maxRuntimeMs);
@@ -452,5 +452,7 @@ export async function runRecheckSeat(input: {
   const retryMaxRuntimeMs = currentRecheckBudget(Date.now());
   if (retryMaxRuntimeMs <= 0) return first;
   logRunnerEvent({ event: "recheck_seat_retried", first_reason: first.status.reason });
-  return runOnce(retryMaxRuntimeMs);
+  const second = await runOnce(retryMaxRuntimeMs);
+  const usages = [...(first.usages ?? []), ...(second.usages ?? [])];
+  return { ...second, ...(usages.length === 0 ? {} : { usages }) };
 }

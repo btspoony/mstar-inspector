@@ -1178,10 +1178,7 @@ export function PullRequestDetailView({
                       const failureKey = `${failure.created_at}-${index}`;
                       const outcome = copyOutcome[failureKey];
                       const preempted = code === "review.superseded.preempted";
-                      const hasUsage =
-                        failure.token_total !== null ||
-                        failure.cost_usd !== null ||
-                        failure.rp !== null;
+                      const hasUsage = failure.token_total !== null;
                       return (
                         <li
                           key={failureKey}

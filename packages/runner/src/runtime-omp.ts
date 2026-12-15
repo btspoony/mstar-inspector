@@ -153,7 +153,13 @@ export function seatFailedStage(seat: string, cause: string | undefined): string
 
 /** The recheck seat's terminal token: its turn count, or why it ended empty. */
 export function recheckStage(result: RecheckSeatResult): string {
-  if (result.doc !== null) return `recheck_done:turns=${result.usage?.requests ?? 0}`;
+  if (result.doc !== null) {
+    const turns = (result.usages ?? []).reduce(
+      (sum, single) => sum + (typeof single.requests === "number" ? single.requests : 0),
+      0,
+    );
+    return `recheck_done:turns=${turns}`;
+  }
   return `recheck_gap:${result.status.outcome}${result.status.reason === undefined ? "" : `-${result.status.reason}`}`;
 }
 
@@ -1160,7 +1166,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         ).session;
       const recheckController = new AbortController();
       let recheckWork: Promise<RecheckSeatResult> | null = null;
-      let settledRecheckUsage: SubagentUsageSource | undefined;
+      let settledRecheckUsage: SubagentUsageSource[] = [];
       if (input.recheck !== undefined) {
         const liveRecheckSession = await createSeatSession();
         recheckSession = liveRecheckSession;
@@ -1169,7 +1175,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
             session: asToolSession(liveRecheckSession, cwd),
             input: input.recheck,
             model: seatModelChain(input),
-            signal: recheckController.signal,
+            signal: composeSignal(recheckController, input),
             ...(input.recheckAssignmentMaxBytes === undefined
               ? {}
               : { assignmentMaxBytes: input.recheckAssignmentMaxBytes }),
@@ -1177,7 +1183,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         );
         void recheckWork.then(
           (settled) => {
-            settledRecheckUsage = settled.usage;
+            settledRecheckUsage = settled.usages ?? [];
           },
           () => {},
         );
@@ -1196,7 +1202,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
           }
           if (event.type === "agent_end") {
             input.onTokenUsage?.(
-              deepTokenUsage(sessionUsageStats(parentSession), sessionEntries(parentSession), [settledRecheckUsage]),
+              deepTokenUsage(sessionUsageStats(parentSession), sessionEntries(parentSession), settledRecheckUsage),
             );
             const reversed = [...event.messages].reverse();
             const terminal = reversed.find((entry) => entry.role === "assistant");
@@ -1242,6 +1248,16 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         };
         let turnError: unknown;
         let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        const signal = input.signal;
+        const abortFromSignal = (): void => {
+          void parentSession.abort({ reason: "runner aborted" }).catch((error: unknown) => {
+            console.error("deep parent signal abort failed", error);
+          });
+        };
+        if (signal !== undefined) {
+          if (signal.aborted) abortFromSignal();
+          else signal.addEventListener("abort", abortFromSignal, { once: true });
+        }
         try {
           const assignment = await deepAssignment(input, pluginRoot);
           if (remainingOuterMs(Date.now(), input.level) <= 0) {
@@ -1264,6 +1280,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
             if (!settled) deadlineAbort();
           }
           clearTimeout(deadlineTimer);
+          signal?.removeEventListener("abort", abortFromSignal);
           unsubscribe();
         }
         if (stoppedByDeadline) {
@@ -1375,14 +1392,14 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         },
         envelope,
         settled?.doc ?? null,
-        runTeardownSignal(teardown, input),
+        composeSignal(teardown, input),
         reportSingles,
       );
       const appliedModel = servedModel(session);
       const tokenUsage = deepTokenUsage(
         sessionUsageStats(parentSession),
         sessionEntries(parentSession),
-        [settled?.usage, ...reportSingles],
+        [...(settled?.usages ?? []), ...reportSingles],
       );
       return {
         envelope,
@@ -1408,7 +1425,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
   }
 }
 
-function runTeardownSignal(controller: AbortController, input: AgentRuntimeRunInput): AbortSignal {
+function composeSignal(controller: AbortController, input: AgentRuntimeRunInput): AbortSignal {
   return input.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, input.signal]);
 }
 
@@ -1520,7 +1537,7 @@ export const ompAgentRuntime: AgentRuntime = {
 
       const recheckController = new AbortController();
       const recheckDoc = input.recheck;
-      let settledRecheckUsage: SubagentUsageSource | undefined;
+      let settledRecheckUsage: SubagentUsageSource[] = [];
       const recheckWork =
         recheckDoc !== undefined
           ? tracedRecheck(
@@ -1528,7 +1545,7 @@ export const ompAgentRuntime: AgentRuntime = {
                 session: toolSession,
                 input: recheckDoc,
                 model: seatModels,
-                signal: recheckController.signal,
+                signal: composeSignal(recheckController, input),
                 ...(input.recheckAssignmentMaxBytes === undefined
                   ? {}
                   : { assignmentMaxBytes: input.recheckAssignmentMaxBytes }),
@@ -1537,7 +1554,7 @@ export const ompAgentRuntime: AgentRuntime = {
           : null;
       void recheckWork?.then(
         (settled) => {
-          settledRecheckUsage = settled.usage;
+          settledRecheckUsage = settled.usages ?? [];
         },
         () => {},
       );
@@ -1577,7 +1594,7 @@ export const ompAgentRuntime: AgentRuntime = {
               },
             });
             seatSingles.push(result.result);
-            input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [settledRecheckUsage, ...seatSingles]));
+            input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [...settledRecheckUsage, ...seatSingles]));
             let outcome = seatOutput(result, index, plan);
             const capReason = outcome.output === null ? watchdogCapReason(watch) : undefined;
             if (capReason !== undefined && outcome.gap === null) {
@@ -1603,7 +1620,7 @@ export const ompAgentRuntime: AgentRuntime = {
             const settled = (error as { result?: unknown } | null | undefined)?.result;
             if (settled !== null && typeof settled === "object") {
               seatSingles.push(settled as SubagentUsageSource);
-              input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [settledRecheckUsage, ...seatSingles]));
+              input.onTokenUsage?.(runTokenUsage(sessionEntries(session), [...settledRecheckUsage, ...seatSingles]));
             }
             const capReason = watchdogCapReason(watch);
             if (capReason !== undefined) {
@@ -1736,7 +1753,7 @@ export const ompAgentRuntime: AgentRuntime = {
         async () => toolSession,
         envelope,
         settled?.doc ?? null,
-        runTeardownSignal(teardown, input),
+        composeSignal(teardown, input),
         reportSingles,
       );
       const served = new Set<string>();
@@ -1754,7 +1771,7 @@ export const ompAgentRuntime: AgentRuntime = {
         ...(appliedModel === undefined ? {} : { appliedModel }),
         tokenUsage: runTokenUsage(
           sessionEntries(session),
-          [settled?.usage, ...seatSingles, ...reportSingles],
+          [...(settled?.usages ?? []), ...seatSingles, ...reportSingles],
         ),
       };
     } finally {

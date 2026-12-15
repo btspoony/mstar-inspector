@@ -532,4 +532,62 @@ describe("preemptSignalCommand", () => {
       await rm(evidenceDir, { recursive: true, force: true });
     }
   });
+
+  test("preemptSignalCommand refuses a non-numeric or non-positive pid/pgid before any kill", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mstar-preempt-signal-invalid-"));
+    const attemptId = `preempt-test-invalid-${process.pid}-${Date.now()}`;
+    const evidenceDir = processEvidenceDir(attemptId);
+    try {
+      const proc = join(root, "proc");
+      await mkdir(join(proc, "sys", "kernel", "random"), { recursive: true });
+      await Bun.write(join(proc, "sys", "kernel", "random", "boot_id"), "boot-1\n");
+      const bin = join(root, "bin");
+      await mkdir(bin, { recursive: true });
+      const logPath = join(root, "kill.log");
+      await Bun.write(join(bin, "kill"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${logPath}'\nexit 0\n`);
+      Bun.spawnSync(["chmod", "+x", join(bin, "kill")]);
+      await mkdir(evidenceDir, { recursive: true });
+      await Bun.write(join(evidenceDir, "boot"), "boot-1\n");
+      const run = async () => {
+        await rm(logPath, { force: true });
+        const child = Bun.spawn(
+          ["/bin/bash", "-c", `enable -n kill\n${preemptSignalCommand(attemptId, "TERM")}`],
+          {
+            env: {
+              ...process.env,
+              MSTAR_PROC_ROOT: proc,
+              PATH: `${bin}:${process.env.PATH ?? ""}`,
+            },
+          },
+        );
+        const stdout = await new Response(child.stdout).text();
+        const exitCode = await child.exited;
+        const log = (await Bun.file(logPath).exists())
+          ? (await Bun.file(logPath).text()).trim().split("\n").filter(Boolean)
+          : [];
+        return { exitCode, stdout, log };
+      };
+      const writeStat = async (pid: number, pgid: string) => {
+        await mkdir(join(proc, String(pid)), { recursive: true });
+        await Bun.write(join(proc, String(pid), "stat"), `${pid} (bun) S 1 ${pgid} 0 -1 0\n`);
+      };
+      await writeStat(4242, "4242");
+      for (const pid of ["", "abc", "../4242", "0", "-1"]) {
+        await Bun.write(join(evidenceDir, "pid"), pid);
+        const result = await run();
+        expect(result.exitCode).toBe(4);
+        expect(result.log).toEqual([]);
+      }
+      await Bun.write(join(evidenceDir, "pid"), "4242\n");
+      for (const pgid of ["", "abc", "0", "1", "-5"]) {
+        await writeStat(4242, pgid);
+        const result = await run();
+        expect(result.exitCode).toBe(4);
+        expect(result.log).toEqual([]);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(evidenceDir, { recursive: true, force: true });
+    }
+  });
 });

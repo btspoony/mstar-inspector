@@ -83,7 +83,7 @@ describe("preemptAttempt", () => {
       usageWorkspaceId: "default",
     });
 
-    expect(result).toEqual({ kind: "settled", mode: "exec-kill", exitCode: 143, usageRows: 3 });
+    expect(result).toEqual({ kind: "settled", mode: "exec-kill", exitCode: 143, usageRows: 2 });
     expect(calls).toEqual([{ marker: attemptMarker(ATTEMPT), attemptId: ATTEMPT, graceMs: 5_000 }]);
     expect(db.raw.query("SELECT error_code, error FROM review_failures WHERE id = ?").get(ATTEMPT)).toEqual({
       error_code: "review.superseded.preempted",

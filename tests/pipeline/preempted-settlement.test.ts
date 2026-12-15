@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { settlePreemptedAttempt } from "../../src/pipeline/preempted-settlement";
 
 const ATTEMPT = "attempt-preempted-1";
@@ -67,7 +68,7 @@ describe("settlePreemptedAttempt", () => {
       NOW_MS,
     );
 
-    expect(result).toEqual({ kind: "settled", usageRows: 3 });
+    expect(result).toEqual({ kind: "settled", usageRows: 2 });
     expect(db.raw.query("SELECT * FROM review_failures WHERE id = ?").get(ATTEMPT)).toMatchObject({
       id: ATTEMPT,
       target_id: TARGET,
@@ -75,7 +76,7 @@ describe("settlePreemptedAttempt", () => {
       owner: PAYLOAD.owner,
       repo: PAYLOAD.repo,
       pr_number: PAYLOAD.pr_number,
-      head_sha: "",
+      head_sha: PAYLOAD.head_sha,
       stage: "pipeline",
       error: "preempted: exec-kill",
       error_code: "review.superseded.preempted",
@@ -102,6 +103,51 @@ describe("settlePreemptedAttempt", () => {
       occurred_at: new Date(NOW_MS).toISOString(),
     });
     expect(rows[1]).toMatchObject({ provider: "openai", model: "gpt-5.2", total_tokens: 10 });
+  });
+
+  test("the settled failure row carries the payload head and is readable through listPullRequestFailures", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+    db.raw
+      .prepare(
+        `INSERT INTO pull_requests
+           (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at)
+         VALUES ('pr-42', 'bot-preempt', ?, ?, ?, ?, 'PR', 'open', ?, datetime('now'), datetime('now'))`,
+      )
+      .run(TARGET, PAYLOAD.owner, PAYLOAD.repo, PAYLOAD.pr_number, PAYLOAD.head_sha);
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: tokenDoc(NONCE),
+        launchNonce: NONCE,
+        mode: "exec-kill",
+      },
+      NOW_MS,
+    );
+
+    expect(result).toEqual({ kind: "settled", usageRows: 2 });
+    const store = createReviewBotsStore(db);
+    const scope = { kind: "workspace" as const, workspaceId: "default" };
+    const page = await store.listPullRequestFailures(scope, PAYLOAD.owner, PAYLOAD.repo, PAYLOAD.pr_number, {
+      offset: 0,
+      limit: 10,
+    });
+    expect(page?.total).toBe(1);
+    expect(page?.items[0]).toMatchObject({
+      stage: "pipeline",
+      error: "preempted: exec-kill",
+      error_code: "review.superseded.preempted",
+    });
+    const history = await store.listPullRequestFailures(scope, PAYLOAD.owner, PAYLOAD.repo, PAYLOAD.pr_number, {
+      offset: 0,
+      limit: 10,
+      history: true,
+    });
+    expect(history?.total).toBe(1);
   });
 
   test("with no document it writes the failure row and the transition and no usage row", async () => {

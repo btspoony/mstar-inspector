@@ -718,7 +718,7 @@ describe("pull request detail (mounted)", () => {
     }
   });
 
-  test("a preempted failure shows the badge and usage figures only when any figure exists", async () => {
+  test("a preempted failure shows the badge and figures only when token_total is present", async () => {
     const preempted = {
       stage: "runner",
       error: "preempted mechanism",
@@ -747,7 +747,7 @@ describe("pull request detail (mounted)", () => {
     }
 
     const withoutFigures = await mountDetailView(
-      failuresOnly([{ ...preempted, token_total: null, cost_usd: null, rp: null }]),
+      failuresOnly([{ ...preempted, token_total: null, cost_usd: 0.003, rp: 1200 }]),
     );
     try {
       expect(
@@ -756,6 +756,17 @@ describe("pull request detail (mounted)", () => {
       expect(withoutFigures.container.querySelector('[data-slot="failure-usage"]')).toBeNull();
     } finally {
       await withoutFigures.unmount();
+    }
+
+    const missingSubValues = await mountDetailView(
+      failuresOnly([{ ...preempted, token_total: 150, cost_usd: null, rp: null }]),
+    );
+    try {
+      expect(
+        missingSubValues.container.querySelector('[data-slot="failure-usage"]')?.textContent,
+      ).toBe(t("en", "pullRequests.failureUsage", { tokens: 150, cost: "—", credits: "—" }));
+    } finally {
+      await missingSubValues.unmount();
     }
   });
 
