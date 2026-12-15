@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   normalizeQuoteText,
   validateRecheckDoc,
+  validateRecheckStructure,
   type Assessment,
   type EvidenceSlice,
   type RecheckInput,
@@ -97,6 +98,72 @@ describe("validateRecheckDoc — per-row degradation", () => {
     expect(outcome.rejected).toHaveLength(0);
   });
 
+  test("a foreign rowId drops only that row", () => {
+    const targets = [target(1), target(2)];
+    const results = [addressed("row-1"), addressed("row-999"), addressed("row-2")];
+
+    const outcome = validateRecheckDoc(
+      { schema: "mstar.recheck/v1", headSha: SHA, results },
+      input({ targets }),
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.doc.results.map((row) => row.rowId)).toEqual(["row-1", "row-2"]);
+    expect(outcome.rejected).toHaveLength(1);
+    expect(outcome.rejected[0]!.index).toBe(1);
+    expect(outcome.rejected[0]!.rowId).toBe("row-999");
+    expect(outcome.rejected[0]!.error).toContain("foreign row");
+  });
+
+  test("a duplicate rowId drops only the later copy", () => {
+    const targets = [target(1), target(2)];
+    const results = [addressed("row-1"), addressed("row-1"), addressed("row-2")];
+
+    const outcome = validateRecheckDoc(
+      { schema: "mstar.recheck/v1", headSha: SHA, results },
+      input({ targets }),
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.doc.results.map((row) => row.rowId)).toEqual(["row-1", "row-2"]);
+    expect(outcome.rejected).toHaveLength(1);
+    expect(outcome.rejected[0]!.index).toBe(1);
+    expect(outcome.rejected[0]!.rowId).toBe("row-1");
+    expect(outcome.rejected[0]!.error).toContain("duplicate row ID");
+  });
+
+  test("a foreign rowId with an extra key still drops only that row before row shape", () => {
+    const targets = [target(1), target(2)];
+    const results = [addressed("row-1"), { rowId: "row-999", extra: 1 }, addressed("row-2")];
+
+    const outcome = validateRecheckDoc(
+      { schema: "mstar.recheck/v1", headSha: SHA, results },
+      input({ targets }),
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.doc.results.map((row) => row.rowId)).toEqual(["row-1", "row-2"]);
+    expect(outcome.rejected[0]!.error).toContain("foreign row");
+  });
+
+  test("a duplicate rowId with an extra key still drops only the later copy before row shape", () => {
+    const targets = [target(1), target(2)];
+    const results = [addressed("row-1"), { rowId: "row-1", extra: 1 }, addressed("row-2")];
+
+    const outcome = validateRecheckDoc(
+      { schema: "mstar.recheck/v1", headSha: SHA, results },
+      input({ targets }),
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.doc.results.map((row) => row.rowId)).toEqual(["row-1", "row-2"]);
+    expect(outcome.rejected[0]!.error).toContain("duplicate row ID");
+  });
+
   test("a whitespace-only quote cannot cite a blank line and close the row", () => {
     const blankLine: EvidenceSlice = {
       ...HUNK,
@@ -125,6 +192,38 @@ describe("validateRecheckDoc — per-row degradation", () => {
       expect(outcome.rejected[0]!.error).toContain("nonblank");
       expect(outcome.doc.results.map((row) => row.rowId)).toEqual(["row-2"]);
     }
+  });
+});
+
+describe("validateRecheckStructure — row-level rowId isolation", () => {
+  const rowIds = new Set(["row-1", "row-2"]);
+
+  test("a foreign rowId drops only that row", () => {
+    const outcome = validateRecheckStructure(
+      { schema: "mstar.recheck/v1", headSha: SHA, results: [addressed("row-1"), addressed("row-999"), addressed("row-2")] },
+      { headSha: SHA, rowIds },
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.doc.results.map((row) => row.rowId)).toEqual(["row-1", "row-2"]);
+    expect(outcome.rejected).toHaveLength(1);
+    expect(outcome.rejected[0]!.index).toBe(1);
+    expect(outcome.rejected[0]!.error).toContain("foreign row");
+  });
+
+  test("a duplicate rowId drops only the later copy", () => {
+    const outcome = validateRecheckStructure(
+      { schema: "mstar.recheck/v1", headSha: SHA, results: [addressed("row-1"), addressed("row-1"), addressed("row-2")] },
+      { headSha: SHA, rowIds },
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.doc.results.map((row) => row.rowId)).toEqual(["row-1", "row-2"]);
+    expect(outcome.rejected).toHaveLength(1);
+    expect(outcome.rejected[0]!.index).toBe(1);
+    expect(outcome.rejected[0]!.error).toContain("duplicate row ID");
   });
 });
 

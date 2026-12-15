@@ -67,14 +67,22 @@ describe("summary-path recheck structural gate", () => {
     expectRowRejected(result({ extra: true }));
   });
 
-  test("duplicate/foreign rows and oversized documents fail closed", () => {
+  test("duplicate/foreign rows drop alone; oversized, stale and extra-key documents fail closed", () => {
     const duplicate = validateRecheckStructure(doc([result(), result()]), { headSha: HEAD, rowIds: ROWS });
-    expect(duplicate.ok).toBe(false);
+    expect(duplicate.ok).toBe(true);
+    if (!duplicate.ok) throw new Error(duplicate.error);
+    expect(duplicate.doc.results).toHaveLength(1);
+    expect(duplicate.rejected).toHaveLength(1);
+    expect(duplicate.rejected[0]!.error).toContain("duplicate row ID");
     const foreign = validateRecheckStructure(
       doc([result({ rowId: "row-9" })]),
       { headSha: HEAD, rowIds: ROWS },
     );
-    expect(foreign.ok).toBe(false);
+    expect(foreign.ok).toBe(true);
+    if (!foreign.ok) throw new Error(foreign.error);
+    expect(foreign.doc.results).toHaveLength(0);
+    expect(foreign.rejected).toHaveLength(1);
+    expect(foreign.rejected[0]!.error).toContain("foreign row");
     const huge = validateRecheckStructure(
       doc(Array.from({ length: RECHECK_MAX_TARGETS + 1 }, (_, index) => result({ rowId: `row-${index}` }))),
       { headSha: HEAD, rowIds: new Set(Array.from({ length: RECHECK_MAX_TARGETS + 1 }, (_, index) => `row-${index}`)) },
