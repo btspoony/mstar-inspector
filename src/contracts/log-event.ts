@@ -164,6 +164,10 @@ export const WEBHOOK_PREPARE_STEPS = Object.freeze([
 
 const WORKFLOW_STEPS = Object.freeze([
   "prepare",
+  "launch-runner",
+  "wait-runner",
+  "settle-runner",
+  "generation-fence",
   "review",
   "collect",
   "publish",

@@ -2,6 +2,7 @@ import {
   WorkflowEntrypoint,
   type WorkflowEvent,
   type WorkflowStep,
+  type WorkflowStepConfig,
   type WorkflowStepContext,
 } from "cloudflare:workers";
 import type { ReviewJobPayload } from "../contracts/review-job";
@@ -14,9 +15,10 @@ import {
   boundedBestEffort,
   cleanupAttempt,
   collectAttempt,
+  launchReviewAttempt,
   prepareAttempt,
   publishAttempt,
-  reviewAttempt,
+  settleReviewAttempt,
   readDurablePaid,
   settleAttemptFailureResult,
   inputRefusalPhaseFailure,
@@ -46,6 +48,7 @@ import {
   type ProcessDeps,
   type PublishResult,
   type ReviewOutcome,
+  type RunnerLaunch,
   type TransientFacts,
   type PublishDischarge,
   type SettlementFence,
@@ -56,7 +59,9 @@ import {
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
 import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import { RESULT_READ_NONCE_PLACEHOLDER } from "../pipeline/gitops";
-import type { SandboxStopReason, SandboxTeardownObservation } from "../pipeline/sandbox";
+import { coordinatorOf, type RunnerSettledEvent } from "../pipeline/pr-coordinator";
+import { RUNNER_SETTLED_EVENT, type SandboxStopReason, type SandboxTeardownObservation } from "../pipeline/sandbox";
+import { FAILURE_SUMMARIES } from "../contracts/failure-codes";
 import {
   acquireAttemptEventClock,
   drainSandboxDiagnostics,
@@ -68,6 +73,7 @@ import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-
 import type { AttemptEventInput } from "../contracts/log-event";
 import {
   attemptPostRunnerReserveMs,
+  EXEC_TIMEOUT_GIT_MS,
   STEP_RESULT_MAX_BYTES,
   STEP_RESULT_SAFETY_BYTES,
 } from "../review-budget";
@@ -104,6 +110,19 @@ export type WorkflowPrepareStep =
 /** How the workflow re-admits a head that displaced the frozen identity. */
 export type SuccessorQueue = (payload: ReviewJobPayload) => Promise<void>;
 
+type CoordinatorRpc = {
+  runnerLaunched(args: {
+    attemptId: string;
+    generation: number;
+    headSha: string;
+    startedAtMs: number;
+    payload: ReviewJobPayload;
+    usageWorkspaceId: string;
+  }): Promise<void>;
+  isCurrent(args: { attemptId: string; generation: number }): Promise<boolean>;
+  attemptFinished(args: { attemptId: string; generation: number }): Promise<void>;
+};
+
 /**
  * A phase's classified terminal failure, raised INSIDE the Workflow (never
  * inside a `step.do` callback) so the existing try/catch/finally shape keeps
@@ -114,6 +133,28 @@ export class PhaseFailed extends Error {
     super(failure.message);
     this.name = "PhaseFailed";
   }
+}
+
+export type WaitedRunner = RunnerSettledEvent | { outcome: "timeout" };
+
+function preemptedFailure(
+  ref: AttemptRef,
+  summary: ReviewExecutionSummary,
+  waited: Extract<RunnerSettledEvent, { outcome: "preempted" }>,
+): PhaseFailure {
+  const code = waited.reason === "generation" ? "review.superseded.preempted" : "review.runner.unresponsive";
+  return {
+    class: "failure",
+    phase: "review",
+    stage: "pipeline",
+    headSha: summary.headSha,
+    runnerReturned: true,
+    message: FAILURE_SUMMARIES[code],
+    cause: "review.superseded.preempted",
+    sendAttemptPublicationId: null,
+    code,
+    supersededByHeadSha: waited.supersededBy?.headSha ?? null,
+  };
 }
 
 /** Aggregate diagnostic bytes one step result may carry. */
@@ -1314,14 +1355,15 @@ export async function runReviewAttemptWorkflow(
     const storedSummary = admission === null ? null : runnerSummaryOf(admission);
     const legacyPrepared =
       storedSummary === null ? await loadAdmittedArtifact(deps, ref, prepareOutcome.artifact) : null;
-    summary = storedSummary ?? reviewExecutionSummaryOf(legacyPrepared!);
+    const runnerSummary = storedSummary ?? reviewExecutionSummaryOf(legacyPrepared!);
+    summary = runnerSummary;
     if (
-      summary.manifestBytes !== undefined &&
+      runnerSummary.manifestBytes !== undefined &&
       !(await assertStoredReviewInputPresent(deps.env.REVIEW_INPUT_BUCKET, deps.env.DB, ref.attemptId))
     ) {
       throw new Error("the admitted artifact or one of its chunks is missing — refusing the paid step");
     }
-    cleanup.headSha = summary.headSha;
+    cleanup.headSha = runnerSummary.headSha;
     inPhase = "review";
     /**
      * Facts the review callback states before its result returns. A platform
@@ -1333,87 +1375,193 @@ export async function runReviewAttemptWorkflow(
       persistedAtMs: null,
       checkpointed: false,
     };
-    const reviewed = await tracedStep<PhaseStepResult<ReviewOutcome> | ReviewOutcome>(
-      deps,
-      ref,
-      step,
-      "review",
-      {
-        retries: { limit: 0, delay: 0 },
-        // The FULL post-runner reserve, not just its read windows: this step
-        // also checkpoints, persists diagnostics and hands its result back, and
-        // a timeout that drops the reserve kills those before they finish.
-        timeout: Math.max(
-          1,
-          summary.runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) - Date.now(),
-        ),
-      },
-      async (ctx: WorkflowStepContext): Promise<PhaseStepResult<ReviewOutcome> | ReviewOutcome> => {
-        try {
-          reviewBoundary.lastOperation = "review.payable_read";
-          if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
-            await ensureRunnerConfig(ref.payload, deps);
+    const runRunnerStep = async <T extends object>(
+      name: string,
+      config: WorkflowStepConfig,
+      work: (ctx: WorkflowStepContext) => Promise<T>,
+    ): Promise<PhaseStepResult<T> | T> =>
+      tracedStep<PhaseStepResult<T> | T>(
+        deps,
+        ref,
+        step,
+        name,
+        config,
+        async (ctx: WorkflowStepContext): Promise<PhaseStepResult<T> | T> => {
+          try {
+            const outcome = await work(ctx);
+            const bounded = boundPhaseStepResult(
+              drainSandboxDiagnostics(ref.attemptId),
+              (diagnostics) => ({ status: "ok" as const, outcome, diagnostics, recorded: null }),
+              outcome,
+            );
+            if (bounded.fallback) {
+              warnFallbackDiagnostics(deps, ref, bounded.handoff);
+              persistFallbackDiagnostics(deps, bounded.outOfBand);
+            }
+            const record = outcome as Record<string, unknown>;
+            const persisted = record.state === "persisted" && typeof record.persistedAtMs === "number";
+            if (persisted) {
+              reviewBoundary.lastOperation = "review.persisted";
+              reviewBoundary.persisted = "persisted";
+              reviewBoundary.persistedAtMs = record.persistedAtMs as number;
+            } else {
+              reviewBoundary.lastOperation =
+                name === "launch-runner" && record.kind === "launched" ? "review.launched" : "review.failed";
+              reviewBoundary.persisted = "unknown";
+              reviewBoundary.persistedAtMs = null;
+            }
+            await recordPreReturnCheckpoint(deps, ref, name, ctx.attempt, reviewBoundary);
+            return bounded.result;
+          } catch (err) {
+            const transient = transientFactsOf(err);
+            const recorded = recordThrownFailure(
+              ref,
+              "review",
+              transient,
+              err,
+              summary,
+              await stepSanitizer(deps, ref.attemptId),
+            );
+            const bounded = boundPhaseStepResult<T, PhaseStepResult<T>>(
+              drainSandboxDiagnostics(ref.attemptId),
+              (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
+              { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
+            );
+            if (bounded.fallback) {
+              warnFallbackDiagnostics(deps, ref, bounded.handoff);
+              persistFallbackDiagnostics(deps, bounded.outOfBand);
+            }
+            reviewBoundary.lastOperation = "review.threw";
+            await recordPreReturnCheckpoint(deps, ref, name, ctx.attempt, reviewBoundary);
+            return bounded.result;
           }
-          reviewBoundary.lastOperation = "review.runner";
-          const outcome = await reviewAttempt(
+        },
+        reviewBoundary,
+      );
+    const postRunnerTimeoutMs = (): number =>
+      Math.max(1, runnerSummary.runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) - Date.now());
+    const coordKey = {
+      installation_id: ref.payload.installation_id,
+      owner: ref.payload.owner,
+      repo: ref.payload.repo,
+      pr_number: ref.payload.pr_number,
+    };
+    const launchTimeoutMs = Math.max(
+      1,
+      Math.min(postRunnerTimeoutMs(), EXEC_TIMEOUT_GIT_MS * 2),
+    );
+    const launched = await runRunnerStep<ReviewOutcome | RunnerLaunch>(
+      "launch-runner",
+      { retries: { limit: 0, delay: 0 }, timeout: launchTimeoutMs },
+      async (): Promise<ReviewOutcome | RunnerLaunch> => {
+        reviewBoundary.lastOperation = "review.payable_read";
+        if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
+          await ensureRunnerConfig(ref.payload, deps);
+        }
+        reviewBoundary.lastOperation = "review.runner";
+        return launchReviewAttempt(
+          deps,
+          ref,
+          legacyPrepared ?? summary!,
+          prepareOutcome.artifact,
+        );
+      },
+    );
+    const launchedIsResult = isPhaseStepResult<ReviewOutcome | RunnerLaunch>(launched);
+    if (launchedIsResult) retainDiagnostics(launched.diagnostics);
+    if (launchedIsResult && launched.status === "thrown") {
+      throw new RecordedFailureError(launched.recorded);
+    }
+    const isFailureStep = (value: ReviewOutcome | RunnerLaunch): value is PhaseFailureStep =>
+      "kind" in value && value.kind === "failed";
+    const launchOutcome: ReviewOutcome | RunnerLaunch = launchedIsResult ? launched.outcome : launched;
+    if (isFailureStep(launchOutcome)) throw new PhaseFailed(launchOutcome.failure);
+    let reviewOutcome: ReviewOutcome;
+    if (!("kind" in launchOutcome)) {
+      reviewOutcome = launchOutcome;
+    } else {
+      const launch = launchOutcome;
+      try {
+        await (coordinatorOf(deps.env, coordKey) as CoordinatorRpc | null)?.runnerLaunched({
+          attemptId: ref.attemptId,
+          generation: ref.payload.generation ?? 0,
+          headSha: runnerSummary.headSha,
+          startedAtMs: Date.now(),
+          payload: ref.payload,
+          usageWorkspaceId: ref.usageWorkspaceId,
+        });
+      } catch (err) {
+        deps.log.warn(
+          {
+            ...payloadIdentityFields(ref.payload),
+            attempt_id: ref.attemptId,
+            error_cause: err instanceof Error ? err.message : String(err),
+          },
+          "coordinator runnerLaunched failed — the review continues",
+        );
+      }
+      submitWorkflowEvents(deps, ref, [
+        stepEventInput(ref, "workflow_step_started", "wait-runner", null),
+      ]);
+      let waited: WaitedRunner;
+      try {
+        const event = await step.waitForEvent<RunnerSettledEvent>("wait-runner", {
+          type: RUNNER_SETTLED_EVENT,
+          timeout: postRunnerTimeoutMs(),
+        });
+        waited = event.payload;
+      } catch {
+        waited = { outcome: "timeout" };
+      }
+      submitWorkflowEvents(deps, ref, [
+        stepEventInput(ref, "workflow_step_completed", "wait-runner", null),
+      ]);
+      if (waited.outcome === "preempted") {
+        throw new PhaseFailed(preemptedFailure(ref, runnerSummary, waited));
+      }
+      const settled = await runRunnerStep<ReviewOutcome>(
+        "settle-runner",
+        { retries: { limit: 0, delay: 0 }, timeout: postRunnerTimeoutMs() },
+        () =>
+          settleReviewAttempt(
             deps,
             ref,
-            legacyPrepared ?? summary!,
+            legacyPrepared ?? runnerSummary,
             prepareOutcome.artifact,
-          );
-          const bounded = boundPhaseStepResult(
-            drainSandboxDiagnostics(ref.attemptId),
-            (diagnostics) => ({ status: "ok" as const, outcome, diagnostics, recorded: null }),
-            outcome,
-          );
-          if (bounded.fallback) {
-            // The paid return path never waits: fire-and-forget, live-tail warned.
-            warnFallbackDiagnostics(deps, ref, bounded.handoff);
-            persistFallbackDiagnostics(deps, bounded.outOfBand);
-          }
-          const persistedOutcome = "state" in outcome ? outcome : null;
-          reviewBoundary.lastOperation = persistedOutcome === null ? "review.failed" : "review.persisted";
-          // A failure classification is NOT a durable-result status: only the
-          // paid outcome proves the row persisted; otherwise the fence is
-          // unknown and the boundary fact says so.
-          reviewBoundary.persisted = persistedOutcome === null ? "unknown" : "persisted";
-          reviewBoundary.persistedAtMs = persistedOutcome?.persistedAtMs ?? null;
-          await recordPreReturnCheckpoint(deps, ref, "review", ctx.attempt, reviewBoundary);
-          return bounded.result;
-        } catch (err) {
-          // Review failures are not retried by policy: record them with the handoff.
-          const transient = transientFactsOf(err);
-          const recorded = recordThrownFailure(
-            ref,
-            "review",
-            transient,
-            err,
-            summary,
-            await stepSanitizer(deps, ref.attemptId),
-          );
-          const bounded = boundPhaseStepResult<ReviewOutcome, PhaseStepResult<ReviewOutcome>>(
-            drainSandboxDiagnostics(ref.attemptId),
-            (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
-            { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
-          );
-          if (bounded.fallback) {
-            warnFallbackDiagnostics(deps, ref, bounded.handoff);
-            persistFallbackDiagnostics(deps, bounded.outOfBand);
-          }
-          reviewBoundary.lastOperation = "review.threw";
-          await recordPreReturnCheckpoint(deps, ref, "review", ctx.attempt, reviewBoundary);
-          return bounded.result;
-        }
-      },
-      reviewBoundary,
-    );
-    const reviewedIsResult = isPhaseStepResult<ReviewOutcome>(reviewed);
-    if (reviewedIsResult) retainDiagnostics(reviewed.diagnostics);
-    if (reviewedIsResult && reviewed.status === "thrown") {
-      throw new RecordedFailureError(reviewed.recorded);
+            launch,
+          ),
+      );
+      const settledIsResult = isPhaseStepResult<ReviewOutcome>(settled);
+      if (settledIsResult) retainDiagnostics(settled.diagnostics);
+      if (settledIsResult && settled.status === "thrown") {
+        throw new RecordedFailureError(settled.recorded);
+      }
+      reviewOutcome = settledIsResult ? settled.outcome : settled;
+      if (isFailureStep(reviewOutcome)) throw new PhaseFailed(reviewOutcome.failure);
+      const fence = await tracedStep<{ current: boolean }>(
+        deps,
+        ref,
+        step,
+        "generation-fence",
+        { retries: { limit: 2, delay: 1 }, timeout: "1 minute" },
+        async () => {
+          const coordinator = coordinatorOf(deps.env, coordKey) as CoordinatorRpc | null;
+          const generation = ref.payload.generation;
+          if (coordinator === null || generation === undefined) return { current: true };
+          return { current: await coordinator.isCurrent({ attemptId: ref.attemptId, generation }) };
+        },
+      );
+      if (!fence.current) {
+        throw new PhaseFailed(
+          preemptedFailure(ref, runnerSummary, {
+            outcome: "preempted",
+            reason: "generation",
+            supersededBy: null,
+          }),
+        );
+      }
     }
-    const reviewOutcome: ReviewOutcome = reviewedIsResult ? reviewed.outcome : reviewed;
-    if ("failure" in reviewOutcome) throw new PhaseFailed(reviewOutcome.failure);
+    if (isFailureStep(reviewOutcome)) throw new PhaseFailed(reviewOutcome.failure);
     inPhase = "collect";
     // Collect genuinely needs the full snapshot; it loads it on demand here,
     // never as part of the paid step's runner-input construction.
@@ -1659,6 +1807,14 @@ export async function runReviewAttemptWorkflow(
       owner: ref.attemptId,
       nowMs: Date.now(),
     }).catch(() => false);
+    await (coordinatorOf(deps.env, {
+      installation_id: ref.payload.installation_id,
+      owner: ref.payload.owner,
+      repo: ref.payload.repo,
+      pr_number: ref.payload.pr_number,
+    }) as CoordinatorRpc | null)
+      ?.attemptFinished({ attemptId: ref.attemptId, generation: ref.payload.generation ?? 0 })
+      .catch(() => undefined);
     try {
       await tracedStep<{ cleaned: boolean; skipped: boolean }>(
         deps,

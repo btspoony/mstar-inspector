@@ -26,8 +26,9 @@ export function inlineWorkflowStep(): WorkflowStep {
     },
     sleep: async () => {},
     sleepUntil: async () => {},
-    waitForEvent: async () => {
-      throw new Error("the in-place workflow step does not wait for events");
-    },
+    waitForEvent: async () => ({
+      type: "runner-settled",
+      payload: { outcome: "settled", source: "sandbox" },
+    }),
   } as unknown as WorkflowStep;
 }

@@ -4237,7 +4237,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           },
         },
       ],
-      ["review", reviewed],
+      ["launch-runner", { kind: "launched", launchNonce: "nonce", gateSecretsEnc: "sealed" }],
+      ["settle-runner", reviewed],
+      ["generation-fence", { current: true }],
       ["collect", failed],
     ]);
     const ran: string[] = [];
@@ -4819,7 +4821,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         ...deps,
         env: { ...deps.env, DB: proofWriteFaults(deps.env.DB as unknown as D1Like) as never },
       };
-      const { step, settleResults } = platformStep({ rejectStep: "review" });
+      const { step, settleResults } = platformStep({ rejectStep: "settle-runner" });
 
       await runReviewAttemptWorkflow(faulting, ref, step, async () => {});
 
@@ -4862,11 +4864,11 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
       const ref = makeRef(payload);
       const { step, settleResults } = platformStep({
-        rejectStep: "review",
+        rejectStep: "settle-runner",
         // The paid result is durable but cannot be decoded back: a definite
         // refusal, not a transient read.
         afterResult: (name) => {
-          if (name !== "review") return;
+          if (name !== "settle-runner") return;
           db.raw
             .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
             .run("not json", ATTEMPT_ID);
@@ -6577,7 +6579,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
             .prepare("SELECT workflow_input_key FROM review_attempt_handoffs WHERE attempt_id = ?")
             .get(ATTEMPT_ID) as { workflow_input_key: string | null } | null;
           const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
-          if (name === "review" && before?.workflow_input_key != null) snapshotAtPaid += 1;
+          if (name === "launch-runner" && before?.workflow_input_key != null) snapshotAtPaid += 1;
           store.set(name, output);
           return output;
         },
@@ -6690,7 +6692,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
             ctx: unknown,
           ) => Promise<unknown>;
           const output = await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
-          if (name === "review") throw new Error("WorkflowInternalError: unknown internal workflows error");
+          if (name === "settle-runner") throw new Error("WorkflowInternalError: unknown internal workflows error");
           store.set(name, output);
           return output;
         },
@@ -6747,7 +6749,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
           for (let attempt = 0; attempt <= (config.retries?.limit ?? 0); attempt += 1) {
             try {
               const output = await callback({ step: { name, count: 1 }, attempt, config: {} });
-              if (name === "review") {
+              if (name === "settle-runner") {
                 // Adoption will run, but its collect cannot reach the commenter: a
                 // persisted result must not be reported as a concluded settlement.
                 deps.appCommenters.clear();
@@ -6861,7 +6863,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         const step = {
           ...base,
           do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
-            if (name === "review") {
+            if (name === "launch-runner") {
               // The paid result is not readable: the settlement must stay owed.
               throw new AttemptUnknownError("the launch row is not payable", "review.internal.unclassified");
             }
@@ -8754,7 +8756,7 @@ describe("the review step's phase attribution", () => {
     // attribution must come from the workflow's own phase tracking.
     const failingReview: WorkflowStep = {
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
-        if (name === "review") {
+        if (name === "launch-runner") {
           throw Object.assign(new Error("the workflow engine lost the step"), { name: "WorkflowStepError" });
         }
         const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
@@ -9049,7 +9051,7 @@ describe("exact redaction precedes the shape pass (R1/R4 hardening)", () => {
     }
     const hostileSteps: WorkflowStep = {
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
-        if (name === "review") throw hostile;
+        if (name === "launch-runner") throw hostile;
         const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
           ctx: unknown,
         ) => Promise<unknown>;
@@ -9189,7 +9191,7 @@ describe("the log sink carries only sanitized free text (T1/T2)", () => {
     });
     const trapSteps: WorkflowStep = {
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> => {
-        if (name === "review") {
+        if (name === "launch-runner") {
           throw Object.assign(new Error("the step failed"), { facts: trapped });
         }
         const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
@@ -9378,8 +9380,14 @@ describe("the Workflow's durable step trace", () => {
     expect(stepTrace(db)).toEqual([
       { event: "workflow_step_started", step: "prepare", step_attempt: 1 },
       { event: "workflow_step_completed", step: "prepare", step_attempt: 1 },
-      { event: "workflow_step_started", step: "review", step_attempt: 1 },
-      { event: "workflow_step_completed", step: "review", step_attempt: 1 },
+      { event: "workflow_step_started", step: "launch-runner", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "launch-runner", step_attempt: 1 },
+      { event: "workflow_step_started", step: "wait-runner", step_attempt: null },
+      { event: "workflow_step_completed", step: "wait-runner", step_attempt: null },
+      { event: "workflow_step_started", step: "settle-runner", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "settle-runner", step_attempt: 1 },
+      { event: "workflow_step_started", step: "generation-fence", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "generation-fence", step_attempt: 1 },
       { event: "workflow_step_started", step: "collect", step_attempt: 1 },
       { event: "workflow_step_completed", step: "collect", step_attempt: 1 },
       { event: "workflow_step_started", step: "publish", step_attempt: 1 },
@@ -9404,12 +9412,12 @@ describe("the Workflow's durable step trace", () => {
       configOrCallback: unknown,
       maybeCallback?: unknown,
     ) => Promise<unknown>;
-    const reviewOutputs: unknown[] = [];
+    const launchOutputs: unknown[] = [];
     const step = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
         const output = await doStep(name, configOrCallback, maybeCallback);
-        if (name === "review") reviewOutputs.push(output);
+        if (name === "launch-runner") launchOutputs.push(output);
         if (name === "prepare") {
           db.raw
             .prepare("UPDATE review_launches SET state = 'abandoned', abandoned_at_ms = ? WHERE attempt_id = ?")
@@ -9424,15 +9432,15 @@ describe("the Workflow's durable step trace", () => {
 
     // The step ran ONCE: the wrapper returned its recorded-thrown result, so
     // the platform was never handed a throw to retry.
-    expect(reviewOutputs).toHaveLength(1);
-    const recorded = recordedThrowOf(reviewOutputs[0]);
+    expect(launchOutputs).toHaveLength(1);
+    const recorded = recordedThrowOf(launchOutputs[0]);
     expect(recorded).not.toBeNull();
     expect(recorded!.name).toBe("AttemptUnknownError");
 
     // Failed, never completed; the recorded error is what the event carries.
-    expect(stepTrace(db).filter((row) => row.step === "review")).toEqual([
-      { event: "workflow_step_started", step: "review", step_attempt: 1 },
-      { event: "workflow_step_failed", step: "review", step_attempt: 1 },
+    expect(stepTrace(db).filter((row) => row.step === "launch-runner")).toEqual([
+      { event: "workflow_step_started", step: "launch-runner", step_attempt: 1 },
+      { event: "workflow_step_failed", step: "launch-runner", step_attempt: 1 },
     ]);
     const [failed] = traceRows(db).filter((row) => row.event === "workflow_step_failed");
     expect(failed!.data.error_class).toBe(recorded!.name);
@@ -9787,7 +9795,7 @@ describe("the Workflow's durable step trace", () => {
     const step = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
-        if (name !== "review") return doStep(name, configOrCallback, maybeCallback);
+        if (name !== "launch-runner") return doStep(name, configOrCallback, maybeCallback);
         const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
           ctx: unknown,
         ) => Promise<unknown>;
@@ -9802,7 +9810,7 @@ describe("the Workflow's durable step trace", () => {
     await Promise.allSettled(lateCallbacks);
     await Promise.allSettled(pending);
 
-    const review = traceRows(db).filter((row) => row.data.step === "review");
+    const review = traceRows(db).filter((row) => row.data.step === "launch-runner");
     const failed = review.filter((row) => row.event === "workflow_step_failed");
     expect(failed).toHaveLength(1);
     expect(failed[0]!.data.step_attempt).toBe(1);
@@ -9912,7 +9920,7 @@ describe("the Workflow's durable step trace", () => {
         (row) => row.event === "sandbox_command_finished" && row.data.method === "run_marked",
       );
       const reviewDone = rows.findIndex(
-        (row) => row.event === "workflow_step_completed" && row.data.step === "review",
+        (row) => row.event === "workflow_step_completed" && row.data.step === "settle-runner",
       );
       expect(paidIndex).toBeGreaterThan(-1);
       expect(reviewDone).toBeGreaterThan(paidIndex);
