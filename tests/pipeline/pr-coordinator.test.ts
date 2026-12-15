@@ -7,6 +7,7 @@ import {
   SHA,
   TEST_APP_ID,
   TEST_INSTALLATION_ID,
+  TEST_KEY,
   TEST_OWNER,
   TEST_PR_NUMBER,
   TEST_REPO,
@@ -22,6 +23,7 @@ import type { PreemptOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { SandboxObservation } from "../../src/pipeline/sandbox-observation";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { attemptMarker, claimReviewAttempt, claimReviewLaunch } from "../../src/pipeline/review-attempt";
+import { attachCheckRunId, claimAttempt, setCheckCreateState } from "../../src/store/review-checks";
 
 // The workerd shim must be installed before modules linking cloudflare:workers load.
 const { PrReviewCoordinator, coordinatorName, coordinatorOf } = await import("../../src/pipeline/pr-coordinator");
@@ -123,6 +125,7 @@ async function makeCoordinator(options: MakeCoordinatorOptions = {}) {
   const workflowEvents: Array<{ id: string; type: string; payload: unknown }> = [];
   const env = {
     DB: options.dbDouble ?? db,
+    DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
     SANDBOX: {},
     REVIEW_QUEUE: {
       send: async (message: ReviewJobPayload) => {
@@ -618,6 +621,10 @@ describe("PrReviewCoordinator", () => {
           } satisfies RunnerSettledEvent,
         },
       ]);
+      expect(await coordinator.preemptionState({ attemptId: OLD_ATTEMPT, generation: 1 })).toEqual({
+        reason: "generation",
+        supersededBy: { generation: 2, headSha: NEW_SHA },
+      });
 
       const failure = db.raw
         .query("SELECT target_id, installation_id, owner, repo, pr_number, head_sha, error_code, error FROM review_failures WHERE id = ?")
@@ -898,6 +905,68 @@ describe("PrReviewCoordinator", () => {
       await coordinator.alarm();
       expect(calls).toHaveLength(1);
       expect(taskOf(ctx, `progress:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 95_000);
+    });
+  });
+
+  test("progress resolves the App commenter in a Coordinator isolate and reaches the Checks adapter", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      const deliveryId = "delivery-progress-wired";
+      const payload = makePayload({ head_sha: SHA, attachDeliveryId: deliveryId });
+      const claimed = await claimAttempt(db, {
+        scope: {
+          appId: TEST_APP_ID,
+          installationId: TEST_INSTALLATION_ID,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          prNumber: TEST_PR_NUMBER,
+        },
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: "consumer:x",
+        nowMs: BASE,
+        executionDeadlineMs: BASE + 900_000,
+        attachDeliveryId: deliveryId,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`fixture: expected claimed, got ${claimed.kind}`);
+      expect(
+        await setCheckCreateState(db as never, claimed.attempt.identity.attemptId, claimed.lease, "sending", undefined, BASE),
+      ).toBe(true);
+      expect(
+        await attachCheckRunId(db as never, claimed.attempt.identity.attemptId, claimed.lease, 4242, BASE),
+      ).toBe(true);
+      const progress: Array<{ summary?: string }> = [];
+      const { coordinator } = await makeCoordinator({
+        db,
+        overrides: {
+          createAppCommenter: () =>
+            ({
+              checks: {
+                markInProgress: async (input: { summary?: string }) => {
+                  progress.push(input);
+                  return { kind: "settled" as const, promoted: true };
+                },
+              },
+            }) as never,
+        },
+      });
+      await coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+
+      clock.now = BASE + 45_000;
+      await coordinator.alarm();
+
+      expect(progress).toHaveLength(1);
+      expect(progress[0]!.summary).toContain("0m 45s elapsed");
     });
   });
 
