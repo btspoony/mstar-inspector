@@ -116,6 +116,7 @@ type MakeCoordinatorOptions = {
   overrides?: CoordinatorOverrides;
   workflowSendError?: Error;
   queueSendError?: Error;
+  queueSend?: (message: ReviewJobPayload) => Promise<void> | void;
 };
 
 async function makeCoordinator(options: MakeCoordinatorOptions = {}) {
@@ -130,6 +131,7 @@ async function makeCoordinator(options: MakeCoordinatorOptions = {}) {
     REVIEW_QUEUE: {
       send: async (message: ReviewJobPayload) => {
         if (options.queueSendError !== undefined) throw options.queueSendError;
+        if (options.queueSend !== undefined) await options.queueSend(message);
         queueSends.push(message);
         return { metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } };
       },
@@ -207,6 +209,10 @@ const noProgress: CoordinatorOverrides = { checks: { markProgress: async () => f
 
 function taskOf(ctx: TestCtx, name: string): StoredTask | undefined {
   return ctx.store.get(`task:${name}`) as StoredTask | undefined;
+}
+
+function deferredSignal() {
+  return Promise.withResolvers<void>();
 }
 
 describe("PrReviewCoordinator", () => {
@@ -1075,6 +1081,326 @@ describe("PrReviewCoordinator", () => {
       expect(queueSends).toEqual([
         { ...payload, head_sha: NEW_SHA, head_at: liveHead.headAt, generation: 1 },
       ]);
+    });
+  });
+
+  test("progress GitHub PATCH paused does not overwrite a concurrent ingestPush generation", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      const started = deferredSignal();
+      const release = deferredSignal();
+      const { coordinator, ctx, queueSends } = await makeCoordinator({
+        db,
+        overrides: {
+          checks: {
+            markProgress: async () => {
+              started.resolve();
+              await release.promise;
+              return true;
+            },
+          },
+        },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA, attachDeliveryId: "delivery-progress-old" });
+      const newPayload = makePayload({ head_sha: NEW_SHA, attachDeliveryId: "delivery-progress-new" });
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+      await coordinator.alarm();
+      await coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: oldPayload,
+        usageWorkspaceId: "default",
+      });
+
+      clock.now = BASE + 45_000;
+      const alarm = coordinator.alarm();
+      await started.promise;
+      expect(await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: clock.now })).toEqual({
+        generation: 2,
+        preempting: true,
+      });
+      release.resolve();
+      await alarm;
+
+      const state = ctx.store.get("state") as {
+        generation: number;
+        latest: { generation: number; enqueued: boolean; payload: ReviewJobPayload };
+        active: { attemptId: string } | null;
+        lastCheckPatchMs: number;
+      };
+      expect(state.generation).toBe(2);
+      expect(state.latest).toMatchObject({ generation: 2, enqueued: false });
+      expect(state.latest.payload.head_sha).toBe(NEW_SHA);
+      expect(state.active?.attemptId).toBe(WATCH_ATTEMPT);
+      expect(state.lastCheckPatchMs).toBe(BASE + 45_000);
+      expect(taskOf(ctx, `progress:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 90_000);
+      expect(taskOf(ctx, "debounce")?.due_ms).toBe(BASE + 45_000);
+
+      clock.now = BASE + 53_000;
+      await coordinator.alarm();
+      expect(queueSends.map((message) => message.generation)).toEqual([1, 2]);
+      expect(queueSends[1]).toEqual({ ...newPayload, generation: 2 });
+      const after = ctx.store.get("state") as { latest: { generation: number; enqueued: boolean } };
+      expect(after.latest).toMatchObject({ generation: 2, enqueued: true });
+    });
+  });
+
+  test("watchdog observeProcess paused does not overwrite a concurrent ingestPush generation", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, WATCH_ATTEMPT, BASE);
+      const started = deferredSignal();
+      const release = deferredSignal();
+      const sandbox = makeSandboxDouble({
+        observe: async () => {
+          started.resolve();
+          await release.promise;
+          return observation("running", BASE + 110_000);
+        },
+      });
+      const { coordinator, ctx, queueSends } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA });
+      const newPayload = makePayload({ head_sha: NEW_SHA });
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+      await coordinator.alarm();
+      await coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: oldPayload,
+        usageWorkspaceId: "default",
+      });
+
+      clock.now = BASE + 120_000;
+      const alarm = coordinator.alarm();
+      await started.promise;
+      expect(await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: clock.now })).toEqual({
+        generation: 2,
+        preempting: true,
+      });
+      release.resolve();
+      await alarm;
+
+      const state = ctx.store.get("state") as {
+        generation: number;
+        latest: { generation: number; enqueued: boolean; payload: ReviewJobPayload };
+        active: { attemptId: string; lastOutputAtMs: number | null } | null;
+      };
+      expect(state.generation).toBe(2);
+      expect(state.latest).toMatchObject({ generation: 2, enqueued: false });
+      expect(state.latest.payload.head_sha).toBe(NEW_SHA);
+      expect(state.active).toMatchObject({ attemptId: WATCH_ATTEMPT, lastOutputAtMs: BASE + 110_000 });
+      expect(taskOf(ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
+      expect(taskOf(ctx, "debounce")?.due_ms).toBe(BASE + 120_000);
+
+      clock.now = BASE + 128_000;
+      await coordinator.alarm();
+      expect(queueSends.map((message) => message.generation)).toEqual([1, 2]);
+      expect(queueSends[1]).toEqual({ ...newPayload, generation: 2 });
+      const after = ctx.store.get("state") as { latest: { generation: number; enqueued: boolean } };
+      expect(after.latest).toMatchObject({ generation: 2, enqueued: true });
+    });
+  });
+
+  test("fire REVIEW_QUEUE.send paused does not mark a newer generation enqueued or clear its debounce", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      const started = deferredSignal();
+      const release = deferredSignal();
+      let sends = 0;
+      const { coordinator, ctx, queueSends } = await makeCoordinator({
+        db,
+        queueSend: async () => {
+          sends += 1;
+          if (sends === 1) {
+            started.resolve();
+            await release.promise;
+          }
+        },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA });
+      const newPayload = makePayload({ head_sha: NEW_SHA });
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+
+      const alarm = coordinator.alarm();
+      await started.promise;
+      expect(await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: BASE + 1_000 })).toEqual({
+        generation: 2,
+        preempting: false,
+      });
+      release.resolve();
+      await alarm;
+
+      expect(queueSends).toEqual([{ ...oldPayload, generation: 1 }]);
+      const state = ctx.store.get("state") as {
+        generation: number;
+        latest: { generation: number; enqueued: boolean; payload: ReviewJobPayload };
+      };
+      expect(state.generation).toBe(2);
+      expect(state.latest).toMatchObject({ generation: 2, enqueued: false });
+      expect(state.latest.payload.head_sha).toBe(NEW_SHA);
+      expect(taskOf(ctx, "debounce")?.due_ms).toBe(BASE + 1_000);
+
+      clock.now = BASE + 1_000;
+      await coordinator.alarm();
+      expect(queueSends.map((message) => message.generation)).toEqual([1, 2]);
+      expect(queueSends[1]).toEqual({ ...newPayload, generation: 2 });
+      const after = ctx.store.get("state") as { latest: { generation: number; enqueued: boolean } };
+      expect(after.latest).toMatchObject({ generation: 2, enqueued: true });
+    });
+  });
+
+  test("runnerLaunched D1 reads paused refuses to install a stale generation and keeps the newer push", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      const entered = deferredSignal();
+      const release = deferredSignal();
+      let gated = false;
+      const pausedDb = {
+        prepare(sql: string) {
+          const stmt = db.prepare(sql);
+          return {
+            bind(...args: unknown[]) {
+              const bound = stmt.bind(...args) as Record<PropertyKey, unknown>;
+              return new Proxy(bound, {
+                get(target, prop) {
+                  const value = (target as Record<PropertyKey, unknown>)[prop];
+                  if (typeof value !== "function") return value;
+                  if (prop === "first") {
+                    return async (...firstArgs: unknown[]) => {
+                      if (!gated) {
+                        gated = true;
+                        entered.resolve();
+                      }
+                      await release.promise;
+                      return value.apply(target, firstArgs);
+                    };
+                  }
+                  return value.bind(target);
+                },
+              });
+            },
+          };
+        },
+        batch: (...args: unknown[]) =>
+          (db as unknown as { batch: (...a: unknown[]) => Promise<unknown> }).batch(...args),
+      };
+      const { coordinator, ctx, queueSends } = await makeCoordinator({ db, dbDouble: pausedDb });
+      const oldPayload = makePayload({ head_sha: OLD_SHA });
+      const newPayload = makePayload({ head_sha: NEW_SHA });
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+
+      const launched = coordinator.runnerLaunched({
+        attemptId: WATCH_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: oldPayload,
+        usageWorkspaceId: "default",
+      });
+      await entered.promise;
+      expect(await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: BASE + 1_000 })).toEqual({
+        generation: 2,
+        preempting: false,
+      });
+      release.resolve();
+      await launched;
+
+      const state = ctx.store.get("state") as {
+        generation: number;
+        latest: { generation: number; enqueued: boolean; payload: ReviewJobPayload };
+        active: unknown;
+      };
+      expect(state.generation).toBe(2);
+      expect(state.latest).toMatchObject({ generation: 2, enqueued: false });
+      expect(state.latest.payload.head_sha).toBe(NEW_SHA);
+      expect(state.active).toBeNull();
+      expect(taskOf(ctx, `watchdog:${WATCH_ATTEMPT}`)).toBeUndefined();
+      expect(taskOf(ctx, `progress:${WATCH_ATTEMPT}`)).toBeUndefined();
+      expect(taskOf(ctx, "debounce")?.due_ms).toBe(BASE + 1_000);
+
+      clock.now = BASE + 1_000;
+      await coordinator.alarm();
+      expect(queueSends).toEqual([{ ...newPayload, generation: 2 }]);
+      const after = ctx.store.get("state") as { latest: { generation: number; enqueued: boolean } };
+      expect(after.latest).toMatchObject({ generation: 2, enqueued: true });
+    });
+  });
+
+  test("preempt computes supersededBy from fresh state after the preempt call returns", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, OLD_ATTEMPT, BASE);
+      const started = deferredSignal();
+      const release = deferredSignal();
+      const sandbox = makeSandboxDouble({
+        preempt: async () => {
+          started.resolve();
+          await release.promise;
+          return { kind: "not-running" };
+        },
+      });
+      const { coordinator, ctx, queueSends, workflowEvents } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA });
+      const newPayload = makePayload({ head_sha: NEW_SHA });
+      const thirdSha = "3333333333333333333333333333333333333333";
+      const thirdPayload = makePayload({ head_sha: thirdSha });
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+      await coordinator.alarm();
+      await coordinator.runnerLaunched({
+        attemptId: OLD_ATTEMPT,
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: oldPayload,
+        usageWorkspaceId: "workspace-old",
+      });
+      await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: BASE + 1_000 });
+      clock.now = BASE + 9_000;
+      await coordinator.alarm();
+      expect(queueSends.map((message) => message.generation)).toEqual([1, 2]);
+
+      const alarm = coordinator.alarm();
+      await started.promise;
+      clock.now = BASE + 9_500;
+      expect(await coordinator.ingestPush({ payload: thirdPayload, kind: "push", receivedAtMs: clock.now })).toEqual({
+        generation: 3,
+        preempting: true,
+      });
+      release.resolve();
+      await alarm;
+
+      expect(workflowEvents.at(-1)).toEqual({
+        id: OLD_ATTEMPT,
+        type: "runner-settled",
+        payload: {
+          outcome: "preempted",
+          reason: "generation",
+          supersededBy: { generation: 3, headSha: thirdSha },
+        } satisfies RunnerSettledEvent,
+      });
+      const state = ctx.store.get("state") as {
+        generation: number;
+        latest: { generation: number; enqueued: boolean; payload: ReviewJobPayload };
+      };
+      expect(state.generation).toBe(3);
+      expect(state.latest).toMatchObject({ generation: 3, enqueued: false });
+      expect(state.latest.payload.head_sha).toBe(thirdSha);
+      expect(taskOf(ctx, "debounce")?.due_ms).toBe(BASE + 9_500);
     });
   });
 });
