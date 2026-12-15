@@ -165,6 +165,7 @@ import {
 } from "./sandbox-observation";
 import {
   type DestroyOutcome,
+  type MarkedRun,
   type RetentionProof,
   type ReviewSandbox,
 } from "./sandbox";
@@ -173,6 +174,7 @@ import {
   BudgetExhaustedError,
   RoundBudgetSpent,
   STDERR_TAIL_MAX,
+  attemptMarker,
   attemptSandboxId,
   readAttemptActivation,
   reviewAttemptSandbox,
@@ -195,6 +197,8 @@ import {
   noteCheckOwed,
   lastStageField,
   openGateSecrets,
+  launchReviewRunner,
+  settleReviewRunner,
   runReviewAttempt,
   ConfigDecisionMovedError,
   runnerProviderConfigJson,
@@ -207,6 +211,7 @@ import {
   ContainerLostBeforePaidError,
   discardReviewAttempt,
   type LaunchVerdict,
+  type PaidLaunch,
   type ReviewAttemptExecution,
   type ReviewAttemptProgress,
   type ReviewLaunchState,
@@ -5436,6 +5441,232 @@ export async function readDurablePaid(deps: Pick<ProcessDeps, "env">, attemptId:
   }
 }
 
+export type RunnerLaunch = PaidLaunch;
+
+function reviewSummaryOf(
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
+): { summary: ReviewExecutionSummary; preparedOnly: PreparedAttempt | null } {
+  const preparedOnly = "recheckPresent" in summaryOrPrepared ? null : summaryOrPrepared;
+  const summary: ReviewExecutionSummary =
+    preparedOnly === null ? (summaryOrPrepared as ReviewExecutionSummary) : reviewExecutionSummaryOf(preparedOnly);
+  return { summary, preparedOnly };
+}
+
+function runnerAnchorOf(summary: ReviewExecutionSummary) {
+  return {
+    kind: "allocated" as const,
+    requestedBudgetMs: summary.runnerRequestedMs,
+    effectiveBudgetMs: summary.runnerEffectiveMs,
+    execDeadlineMs: summary.runnerDeadlineMs,
+    limitedBy: summary.runnerLimitedBy,
+  };
+}
+
+function legacyInputOf(preparedOnly: PreparedAttempt | null) {
+  return preparedOnly === null
+    ? {}
+    : {
+        legacy: {
+          recheckInput: preparedOnly.recheckInput,
+          recheckAssignmentMaxBytes: preparedOnly.recheckAssignmentMaxBytes,
+          prContext: preparedOnly.prContext,
+          seats: preparedOnly.seatSelection?.seats,
+        },
+      };
+}
+
+function classifyReviewFailure(
+  ref: AttemptRef,
+  summary: ReviewExecutionSummary,
+  progress: ReviewAttemptProgress,
+  err: unknown,
+): ReviewOutcome {
+  const failure = phaseFailureRecord(
+    {
+      phase: "review",
+      stage: progress.failureStage,
+      headSha: summary.headSha,
+      runnerReturned: progress.runnerReturned,
+      ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
+      tier: ref.level,
+      budgetMs: summary.runnerEffectiveMs,
+      limitedBy: summary.runnerLimitedBy,
+      changedLines: summary.observedChangedLines,
+      sendAttemptPublicationId: null,
+    },
+    err,
+  );
+  if (failure === null) {
+    throw new PhaseTransientError(
+      {
+        stage: progress.failureStage,
+        headSha: summary.headSha,
+        runnerReturned: progress.runnerReturned,
+        sendAttemptPublicationId: null,
+        rateLimited: classifyGithubRateLimit(err),
+        ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
+      },
+      err,
+    );
+  }
+  return { kind: "failed", failure };
+}
+
+export async function launchReviewAttempt(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
+  artifact?: ArtifactRef,
+): Promise<ReviewOutcome | RunnerLaunch> {
+  const { payload, attemptId, level } = ref;
+  const { summary, preparedOnly } = reviewSummaryOf(summaryOrPrepared);
+  const admission = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  const artifactRef: ArtifactRef =
+    artifact ??
+    (admission === null
+      ? { attemptId, headSha: summary.headSha, bytes: 0, digest: "" }
+      : { attemptId, headSha: admission.headSha, bytes: admission.bytes, digest: admission.digest });
+  // A callback replayed after this attempt's paid result became durable owns
+  // nothing here: the credentials the model saw are sealed on the row, and a
+  // set derived from today's config would be a DIFFERENT one. Return the row's
+  // state before minting a token, resolving a config or caching anything.
+  const fence = await readDurablePaid(deps, attemptId);
+  if (fence.kind === "persisted") return { state: "persisted", persistedAtMs: fence.persistedAtMs };
+  if (fence.kind === "unpayable") {
+    // Nothing may be paid or collected from this row, and today's config must not
+    // be consulted to say so (a broken config would turn an unpayable replay into
+    // an ordinary failure).
+    throw new AttemptUnknownError(
+      `attempt ${attemptId}: the launch row records a non-payable outcome — no paid step may be taken`,
+      fence.code,
+    );
+  }
+  const runner = requireRunnerConfig(deps, payload);
+  // The provider configuration is part of the ADMITTED decision: a replay that
+  // resolves a different one (or one that no longer fits beside the admitted
+  // artifact) must not take a new paid step. The typed refusal classifies as
+  // `review.input.oversized`, so the settlement states it cost nothing.
+  const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  let launchDecision: string | undefined;
+  if (admittedDecision !== null) {
+    const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
+    const binding = configBindingState(admittedDecision, providerConfig);
+    // The decision is resolved on the CHARGE, not on the binding: a cached
+    // prepare replay with the ORIGINAL configuration is just as uncharged as one
+    // with a changed configuration.
+    if (await chargeEvidenceForReview(deps, attemptId)) {
+      // After payment the decision is frozen: an admission without a REAL digest
+      // never proves which configuration was billed, and nothing may rebind it.
+      const boundDigest = admittedDecision.providerConfigDigest;
+      const proofsMatch =
+        boundDigest !== undefined &&
+        boundDigest === providerConfig.digest &&
+        admittedDecision.providerConfigBytes === providerConfig.bytes;
+      if (binding !== "ok" || !proofsMatch) {
+        throw new WorkflowInputConfigChangedError(admittedDecision.headSha);
+      }
+      launchDecision = providerConfig.digest;
+    } else {
+      launchDecision = await resolveUnchargedDecision(
+        deps,
+        ref,
+        admittedDecision,
+        providerConfig,
+        binding,
+        level,
+        admittedDecision.headSha,
+        ref.usageWorkspaceId,
+      );
+    }
+  }
+  const progress = beginProgress();
+  const sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
+  const token =
+    deps.credentials.get(attemptId) ??
+    (await mintSandboxReadToken({ payload, commenter: requireCommenter(deps, payload) }));
+  const fields = attemptFields(payload, level, attemptId, summary.headSha, summary.budget);
+  try {
+    const launched = await launchReviewRunner({
+      deps,
+      sandbox,
+      token,
+      level,
+      appCfg: runner.appCfg,
+      fields,
+      modelOverrides: runner.modelOverrides,
+      customProviders: runner.customProviders,
+      ...(launchDecision === undefined
+        ? {}
+        : { decision: { providerConfigDigest: launchDecision } }),
+      summary,
+      artifact: artifactRef,
+      ...legacyInputOf(preparedOnly),
+      runnerAnchor: runnerAnchorOf(summary),
+      progress,
+      attemptId,
+      targetId: payload.targetId,
+      usageWorkspaceId: ref.usageWorkspaceId,
+    });
+    if (!("kind" in launched)) return readPersistedLaunch(deps, attemptId);
+    return launched;
+  } catch (err) {
+    return classifyReviewFailure(ref, summary, progress, err);
+  }
+}
+
+export async function settleReviewAttempt(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
+  artifact: ArtifactRef | undefined,
+  launch: RunnerLaunch,
+  read?: MarkedRun | "absent",
+): Promise<ReviewOutcome> {
+  const { payload, attemptId, level } = ref;
+  const { summary, preparedOnly } = reviewSummaryOf(summaryOrPrepared);
+  const admission = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
+  const artifactRef: ArtifactRef =
+    artifact ??
+    (admission === null
+      ? { attemptId, headSha: summary.headSha, bytes: 0, digest: "" }
+      : { attemptId, headSha: admission.headSha, bytes: admission.bytes, digest: admission.digest });
+  const progress = beginProgress();
+  const sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
+  const fields = attemptFields(payload, level, attemptId, summary.headSha, summary.budget);
+  const taken =
+    read ??
+    (await sandbox
+      .takeRun?.(attemptMarker(attemptId), attemptId)
+      .catch(() => ({ kind: "absent" as const }))) ?? { kind: "absent" as const };
+  const readValue: MarkedRun | "absent" =
+    taken === "absent" || taken.kind === "absent" ? "absent" : taken;
+  try {
+    await settleReviewRunner({
+      deps,
+      sandbox,
+      token: "",
+      level,
+      appCfg: { keys: {}, modelChain: null },
+      fields,
+      modelOverrides: undefined,
+      customProviders: undefined,
+      summary,
+      artifact: artifactRef,
+      ...legacyInputOf(preparedOnly),
+      runnerAnchor: runnerAnchorOf(summary),
+      progress,
+      attemptId,
+      targetId: payload.targetId,
+      usageWorkspaceId: ref.usageWorkspaceId,
+      launch,
+      read: readValue,
+    });
+  } catch (err) {
+    return classifyReviewFailure(ref, summary, progress, err);
+  }
+  return readPersistedLaunch(deps, attemptId);
+}
+
 export async function reviewAttempt(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -5549,35 +5780,7 @@ export async function reviewAttempt(
       usageWorkspaceId: ref.usageWorkspaceId,
     });
   } catch (err) {
-    const failure = phaseFailureRecord(
-      {
-        phase: "review",
-        stage: progress.failureStage,
-        headSha: summary.headSha,
-        runnerReturned: progress.runnerReturned,
-        ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
-        tier: ref.level,
-        budgetMs: summary.runnerEffectiveMs,
-        limitedBy: summary.runnerLimitedBy,
-        changedLines: summary.observedChangedLines,
-        sendAttemptPublicationId: null,
-      },
-      err,
-    );
-    if (failure === null) {
-      throw new PhaseTransientError(
-        {
-          stage: progress.failureStage,
-          headSha: summary.headSha,
-          runnerReturned: progress.runnerReturned,
-          sendAttemptPublicationId: null,
-          rateLimited: classifyGithubRateLimit(err),
-          ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
-        },
-        err,
-      );
-    }
-    return { kind: "failed", failure };
+    return classifyReviewFailure(ref, summary, progress, err);
   }
   return readPersistedLaunch(deps, attemptId);
 }

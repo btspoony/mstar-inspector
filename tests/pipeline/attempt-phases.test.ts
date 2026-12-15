@@ -84,6 +84,7 @@ import { parseReviewInputManifest } from "../../src/store/review-input-manifest"
 import { CHECK_NAME, attachCheckRunId, attemptKey, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
 import { acquireInflight } from "../../src/store/inflight-store";
 import type { WorkflowStep } from "cloudflare:workers";
+import type { ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { TestD1 } from "../store/helpers";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
@@ -98,7 +99,9 @@ import type {
 } from "../../src/pipeline/review-attempt-execution";
 
 const { phaseFailureRecord } = await import("../../src/pipeline/review-attempt-execution");
-const { AttemptUnknownError } = await import("../../src/pipeline/review-attempt");
+const { AttemptUnknownError, attemptMarker, launchReviewRunner, settleReviewRunner } = await import(
+  "../../src/pipeline/review-attempt"
+);
 const {
   adoptStoredResult,
   cleanupAttempt,
@@ -1064,6 +1067,133 @@ describe("cleanupAttempt", () => {
 
     expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
     expect(h.sandbox.destroyCalls).toBe(1);
+  });
+});
+
+describe("the detached paid runner split", () => {
+  function runnerInput(sandbox: ReviewSandbox, db: TestD1) {
+    const now = Date.now();
+    return {
+      deps: { log: h.testLog, env: { DB: db, DASHBOARD_ENCRYPTION_KEY: TEST_KEY } },
+      sandbox,
+      token: "ghs_sandbox_read",
+      level: "default" as const,
+      appCfg: { keys: { opencode: ["sk-test"] }, modelChain: "opencode/deepseek-v4.1-flash" },
+      fields: {},
+      modelOverrides: undefined,
+      customProviders: undefined,
+      runnerAnchor: {
+        kind: "allocated" as const,
+        requestedBudgetMs: 600_000,
+        effectiveBudgetMs: 600_000,
+        execDeadlineMs: now + 600_000,
+        limitedBy: "tier-ceiling" as const,
+      },
+      progress: {
+        failureStage: "pipeline" as const,
+        secretValues: [] as string[],
+        runnerStartedAt: undefined,
+        runnerReturned: false,
+      },
+      attemptId: ATTEMPT_ID,
+      deadlineMs: now + 600_000,
+      headSha: SHA,
+      reconFacts: [] as string[],
+      recheckInput: undefined,
+      recheckAssignmentMaxBytes: undefined,
+      prContext: undefined,
+      observedChangedLines: null,
+    };
+  }
+
+  test("launchReviewRunner opens the paid exec detached and settleReviewRunner completes it from the drained run", async () => {
+    const db = await createSeededTestD1();
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    registerGitOpsCommands(h.sandbox, makePayload());
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const sandbox = h.fakeSandbox as unknown as ReviewSandbox;
+    const input = runnerInput(sandbox, db);
+
+    const launch = await launchReviewRunner(input);
+
+    expect(launch).toMatchObject({ kind: "launched" });
+    expect(h.sandbox.observeCalls).toBe(0);
+    const read = await sandbox.takeRun!(attemptMarker(ATTEMPT_ID), ATTEMPT_ID);
+    expect(read.kind).toBe("ran");
+    if (!("kind" in launch)) throw new Error("the paid exec did not launch");
+    const execution = await settleReviewRunner({
+      ...input,
+      launch,
+      read: read.kind === "absent" ? "absent" : read,
+    });
+    expect(execution.run.exitCode).toBe(0);
+    expect(execution.run.stdout).toBe(JSON.stringify(VALID_OUTPUT));
+    expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
+  });
+
+  test("a lost drained run settles through the evidence lane", async () => {
+    registerGitOpsCommands(h.sandbox, makePayload());
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const liveDb = await createSeededTestD1();
+    await claimReviewAttempt(liveDb as never, ATTEMPT_ID, Date.now(), null);
+    const liveSandbox = h.fakeSandbox as unknown as ReviewSandbox;
+    const liveInput = runnerInput(liveSandbox, liveDb);
+    const liveLaunch = await launchReviewRunner(liveInput);
+    if (!("kind" in liveLaunch)) throw new Error("the live paid exec did not launch");
+    const liveRead = await liveSandbox.takeRun!(attemptMarker(ATTEMPT_ID), ATTEMPT_ID);
+    const live = await settleReviewRunner({
+      ...liveInput,
+      launch: liveLaunch,
+      read: liveRead.kind === "absent" ? "absent" : liveRead,
+    });
+
+    const db = await createSeededTestD1();
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    const sandbox = h.fakeSandbox as unknown as ReviewSandbox;
+    const input = runnerInput(sandbox, db);
+    const launch = await launchReviewRunner(input);
+    if (!("kind" in launch)) throw new Error("the recovered paid exec did not launch");
+    h.sandbox.detachedRuns.clear();
+    h.sandbox.observations = [
+      {
+        state: "exited",
+        pid: 4242,
+        bootId: "boot-0001",
+        startedAt: 1_767_000_000_000,
+        exitCode: 0,
+        stdoutTail: null,
+        stderrTail: null,
+        complete: true,
+      },
+    ];
+    h.sandbox.processResult = { content: JSON.stringify(VALID_OUTPUT), flag: "0", exitCode: 0 };
+    const read = await sandbox.takeRun!(attemptMarker(ATTEMPT_ID), ATTEMPT_ID);
+    expect(read).toEqual({ kind: "absent" });
+
+    const recovered = await settleReviewRunner({ ...input, launch, read: "absent" });
+
+    expect(recovered.run.exitCode).toBe(live.run.exitCode);
+    expect(recovered.run.stdout).toBe(live.run.stdout);
+    expect(recovered.recheck).toEqual(live.recheck);
+    expect(recovered.report).toEqual(live.report);
+    expect(recovered.appliedProvider).toEqual(live.appliedProvider);
+    expect(recovered.observation).toMatchObject({ state: "exited", exitCode: 0 });
+    expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
+  });
+
+  test("an open-time reply-lost defers recovery to settle", async () => {
+    const db = await createSeededTestD1();
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    registerGitOpsCommands(h.sandbox, makePayload());
+    h.sandbox.runnerError = new Error("the exec's reply was lost");
+    const sandbox = h.fakeSandbox as unknown as ReviewSandbox;
+    const input = runnerInput(sandbox, db);
+
+    const launch = await launchReviewRunner(input);
+
+    expect(launch).toMatchObject({ kind: "launched" });
+    expect(h.sandbox.observeCalls).toBe(0);
+    expect(await sandbox.takeRun!(attemptMarker(ATTEMPT_ID), ATTEMPT_ID)).toEqual({ kind: "absent" });
   });
 });
 

@@ -85,6 +85,7 @@ import {
 } from "./sandbox-observation";
 import {
   type DestroyOutcome,
+  type DetachedStart,
   type ExecObserve,
   type MarkedRun,
   type RetentionProof,
@@ -2254,15 +2255,21 @@ async function runPreparedCommand(
 async function runPaidCommand(
   sandbox: ReviewSandbox,
   marker: string,
-  command: ShellCommand,
+  command: ShellCommand | undefined,
   opts:
     | { env?: Record<string, string>; cwd?: string; timeout?: number; deadlineEpochMs?: number; stdin?: string }
     | undefined,
   log: AttemptLog,
   fields: AttemptLogFields,
   observe: ExecObserve,
+  detached?: MarkedRun | "absent",
 ): Promise<PaidRun> {
-  const read = await markedCommand(sandbox, marker, command, opts, observe);
+  const read: MarkedRun =
+    detached === undefined
+      ? await markedCommand(sandbox, marker, command!, opts, observe)
+      : detached === "absent"
+        ? { kind: "reply-lost", cause: "the detached drain was lost before it was collected" }
+        : detached;
   switch (read.kind) {
     case "ran":
       return { stdout: read.stdout, stderr: read.stderr, exitCode: read.exitCode };
@@ -2919,7 +2926,7 @@ export function runnerProviderConfigDocumentBytes(
  * completion are written in ONE statement; a result that cannot be made durable
  * leaves the attempt `launched` and refuses to confirm completion.
  */
-export async function runReviewAttempt(input: {
+export type RunReviewAttemptInput = {
   deps: {
     log: AttemptLog;
     env: {
@@ -2969,24 +2976,19 @@ export async function runReviewAttempt(input: {
   decision?: { providerConfigDigest: string };
   targetId?: string;
   usageWorkspaceId?: string;
-}): Promise<ReviewAttemptExecution> {
-  const {
-    deps,
-    sandbox,
-    token,
-    level,
-    appCfg,
-    fields,
-    modelOverrides,
-    customProviders,
-    runnerAnchor,
-    progress,
-    attemptId,
-    legacy,
-    targetId,
-    usageWorkspaceId,
-  } = input;
-  const summary: ReviewExecutionSummary =
+};
+
+export type PaidLaunch = {
+  kind: "launched";
+  launchNonce: string;
+  gateSecretsEnc: string;
+  /** The open-time reply-lost cause, when the exec may still be running. */
+  cause?: string;
+};
+
+function reviewRunSummary(input: RunReviewAttemptInput): ReviewExecutionSummary {
+  const runnerAnchor = input.runnerAnchor;
+  return (
     input.summary ?? {
       headSha: input.headSha ?? "",
       runnerDeadlineMs: input.deadlineMs ?? Date.now(),
@@ -3008,9 +3010,13 @@ export async function runReviewAttempt(input: {
       ...(input.recheckAssignmentMaxBytes === undefined
         ? {}
         : { recheckAssignmentMaxBytes: input.recheckAssignmentMaxBytes }),
-    };
-  const legacyInput =
-    legacy ??
+    }
+  );
+}
+
+function reviewRunLegacyInput(input: RunReviewAttemptInput): RunReviewAttemptInput["legacy"] {
+  return (
+    input.legacy ??
     (input.summary === undefined
       ? {
           recheckInput: input.recheckInput,
@@ -3018,7 +3024,32 @@ export async function runReviewAttempt(input: {
           prContext: input.prContext,
           seats: input.seats,
         }
-      : undefined);
+      : undefined)
+  );
+}
+
+/** Everything the old `runReviewAttempt` did up to the paid exec OPEN. */
+export async function launchReviewRunner(
+  input: RunReviewAttemptInput,
+): Promise<PaidLaunch | ReviewAttemptExecution> {
+  const {
+    deps,
+    sandbox,
+    token,
+    level,
+    appCfg,
+    fields,
+    modelOverrides,
+    customProviders,
+    runnerAnchor,
+    progress,
+    attemptId,
+    legacy,
+    targetId,
+    usageWorkspaceId,
+  } = input;
+  const summary = reviewRunSummary(input);
+  const legacyInput = reviewRunLegacyInput(input);
   const { headSha, reconFacts, runnerDeadlineMs: deadlineMs } = summary;
   const observedChangedLines = summary.observedChangedLines;
   const recheckInput = legacyInput?.recheckInput;
@@ -3349,21 +3380,133 @@ export async function runReviewAttempt(input: {
     throw capStop("runner declined after the launch claim — the deadline was spent by the claim");
   }
   progress.runnerStartedAt = Date.now();
+  const marker = attemptMarker(attemptId);
+  const observe: ExecObserve = { attemptId, redact: progress.secretValues, launchNonce: tokenUsageNonce };
+  const paidOpts = {
+    cwd: CLONE_DIR,
+    env: runnerEnv,
+    ...(credentials.payload === undefined ? {} : { stdin: credentials.payload }),
+    deadlineEpochMs: deadlineMs,
+  };
+  const paidLaunch: PaidLaunch = {
+    kind: "launched",
+    launchNonce: tokenUsageNonce,
+    gateSecretsEnc,
+  };
+  if (sandbox.runDetached === undefined || sandbox.takeRun === undefined) {
+    // A sandbox double without the detached pair: the blocking call answers in place.
+    const read = await markedCommand(sandbox, marker, runnerCmd, paidOpts, observe);
+    if (read.kind === "deadline-spent") {
+      progress.runnerStartedAt = undefined;
+      await recordReviewFailure(deps.env.DB, attemptId, Date.now());
+      throw capStop(
+        `runner declined inside the container — the deadline was spent before the exec started (${read.remainingMs}ms left)`,
+      );
+    }
+    if (
+      read.kind === "not-running" ||
+      read.kind === "marker-mismatch" ||
+      read.kind === "marker-unreadable" ||
+      read.kind === "retired"
+    ) {
+      progress.runnerStartedAt = undefined;
+      await recordReviewFailure(deps.env.DB, attemptId, Date.now());
+      throw new ContainerLostAfterClaimError(
+        `the attempt container was lost after its launch was claimed (${read.kind}) — the paid exec was never sent`,
+      );
+    }
+    return settleReviewRunner({ ...input, launch: paidLaunch, read });
+  }
+  const openedAtMs = Date.now();
+  let started: DetachedStart;
+  try {
+    started = await sandbox.runDetached(marker, runnerCmd, paidOpts, observe);
+  } catch (err) {
+    started = {
+      kind: "reply-lost",
+      cause: execCause(err, openedAtMs, execSensitiveValues(runnerCmd, paidOpts)),
+    };
+  }
+  if (started.kind === "started") return paidLaunch;
+  if (started.kind === "reply-lost") {
+    deps.log.warn(
+      started.cause === undefined ? { ...fields } : { ...fields, exec_cause: started.cause },
+      "paid exec reply lost — the process may still be running",
+    );
+    return started.cause === undefined ? paidLaunch : { ...paidLaunch, cause: started.cause };
+  }
+  if (started.kind === "deadline-spent") {
+    progress.runnerStartedAt = undefined;
+    await recordReviewFailure(deps.env.DB, attemptId, Date.now());
+    throw capStop(
+      `runner declined inside the container — the deadline was spent before the exec started (${started.remainingMs}ms left)`,
+    );
+  }
+  progress.runnerStartedAt = undefined;
+  await recordReviewFailure(deps.env.DB, attemptId, Date.now());
+  throw new ContainerLostAfterClaimError(
+    `the attempt container was lost after its launch was claimed (${started.kind}) — the paid exec was never sent`,
+  );
+}
+
+/** The exit classification, side documents and `completeReviewLaunch` of `runReviewAttempt`. */
+export async function settleReviewRunner(
+  input: RunReviewAttemptInput & { launch: PaidLaunch; read: MarkedRun | "absent" },
+): Promise<ReviewAttemptExecution> {
+  const {
+    deps,
+    sandbox,
+    level,
+    fields,
+    runnerAnchor,
+    progress,
+    attemptId,
+    targetId,
+    usageWorkspaceId,
+    launch,
+    read,
+  } = input;
+  const summary = reviewRunSummary(input);
+  const legacyInput = reviewRunLegacyInput(input);
+  const { headSha, runnerDeadlineMs: deadlineMs } = summary;
+  const observedChangedLines = summary.observedChangedLines;
+  const recheckInput = legacyInput?.recheckInput;
+  const tokenUsageNonce = launch.launchNonce;
+  const gateSecretsEnc = launch.gateSecretsEnc;
+  progress.failureStage = "runner";
+  progress.secretValues = await openGateSecrets(
+    deps.env.DASHBOARD_ENCRYPTION_KEY,
+    attemptId,
+    launch.gateSecretsEnc,
+  );
+  const recheckExpectation: RecheckExpectation | null =
+    recheckInput !== undefined
+      ? {
+          headSha: recheckInput.headSha,
+          rowIds: new Set(recheckInput.targets.map((target) => target.rowId)),
+          full: recheckInput,
+        }
+      : summary.recheckPresent && summary.recheckHeadSha !== undefined && summary.recheckRowIds !== undefined
+        ? { headSha: summary.recheckHeadSha, rowIds: new Set(summary.recheckRowIds), full: null }
+        : null;
+  const runnerTimeout = Math.max(0, deadlineMs - Date.now());
+  progress.runnerStartedAt = Date.now();
+  const detachedRead: MarkedRun | "absent" =
+    launch.cause !== undefined &&
+    (read === "absent" || (read.kind === "reply-lost" && read.cause === undefined))
+      ? { kind: "reply-lost", cause: launch.cause }
+      : read;
   let run: PaidRun;
   try {
     run = await runPaidCommand(
       sandbox,
       attemptMarker(attemptId),
-      runnerCmd,
-      {
-        cwd: CLONE_DIR,
-        env: runnerEnv,
-        ...(credentials.payload === undefined ? {} : { stdin: credentials.payload }),
-        deadlineEpochMs: deadlineMs,
-      },
+      undefined,
+      { deadlineEpochMs: deadlineMs },
       deps.log,
       fields,
       { attemptId, redact: progress.secretValues, launchNonce: tokenUsageNonce },
+      detachedRead,
     );
   } catch (err) {
     if (err instanceof ContainerLostAfterClaimError) {
@@ -3374,7 +3517,18 @@ export async function runReviewAttempt(input: {
     if (!(err instanceof ExecDeadlineRefusedError)) throw err;
     progress.runnerStartedAt = undefined;
     await recordReviewFailure(deps.env.DB, attemptId, Date.now());
-    throw capStop(
+    throw new BudgetExhaustedError(
+      {
+        kind: "budget-exhausted",
+        cause: "consumer-deadline",
+        tier: level,
+        budgetWindow: "runner",
+        limitedBy: runnerAnchor.limitedBy,
+        budgetMs: runnerAnchor.effectiveBudgetMs,
+        seatsDispatched: 0,
+        seatsStopped: 0,
+        changedLines: observedChangedLines,
+      },
       `runner declined inside the container — the deadline was spent before the exec started (${err.remainingMs}ms left)`,
     );
   }
@@ -3598,4 +3752,15 @@ export async function runReviewAttempt(input: {
   // No diagnostic wait here: the buffered events are drained by the Workflow's
   // own post-review step, outside this step's timeout.
   return execution;
+}
+
+/** Direct-call composition of the detached pair; the Workflow drives the two steps itself. */
+export async function runReviewAttempt(input: RunReviewAttemptInput): Promise<ReviewAttemptExecution> {
+  const launched = await launchReviewRunner(input);
+  if (!("kind" in launched)) return launched;
+  const taken = await input.sandbox
+    .takeRun?.(attemptMarker(input.attemptId), input.attemptId)
+    .catch(() => ({ kind: "absent" as const }));
+  const read = taken === undefined || taken.kind === "absent" ? "absent" : taken;
+  return settleReviewRunner({ ...input, launch: launched, read });
 }
