@@ -278,31 +278,27 @@ describe("pull request detail (mounted)", () => {
     try {
       const text = () => container.textContent ?? "";
       const pagerButton = (label: string) =>
-        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="pager"] button')].find(
+        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
         );
+      const statusText = () =>
+        container.querySelector('[data-slot="long-list-status"]')?.textContent ?? "";
       expect(text()).toContain("Finding 00");
       expect(text()).not.toContain("Finding 10");
-      expect(container.querySelector('[data-slot="pager-range"]')?.textContent).toBe(
-        t("en", "pullRequests.pageRange", { from: 1, to: 10, total: 25 }),
-      );
-      expect(pagerButton(t("en", "pullRequests.pagePrev"))?.disabled).toBe(true);
+      expect(statusText()).toBe(t("en", "common.longList.range", { from: 1, to: 10, total: 25 }));
+      expect(pagerButton(t("en", "common.longList.previous"))?.disabled).toBe(true);
 
-      await press(win, pagerButton(t("en", "pullRequests.pageNext")));
+      await press(win, pagerButton(t("en", "common.longList.next")));
       const findingsReads = fetches.filter((url) => url.includes("/findings?"));
       expect(findingsReads.length).toBeLessThanOrEqual(2);
       expect(findingsReads.at(-1)).toContain("offset=10");
       expect(text()).toContain("Finding 10");
       expect(text()).not.toContain("Finding 00");
-      expect(container.querySelector('[data-slot="pager-range"]')?.textContent).toBe(
-        t("en", "pullRequests.pageRange", { from: 11, to: 20, total: 25 }),
-      );
+      expect(statusText()).toBe(t("en", "common.longList.range", { from: 11, to: 20, total: 25 }));
 
-      await press(win, pagerButton(t("en", "pullRequests.pagePrev")));
+      await press(win, pagerButton(t("en", "common.longList.previous")));
       expect(text()).toContain("Finding 00");
-      expect(container.querySelector('[data-slot="pager-range"]')?.textContent).toBe(
-        t("en", "pullRequests.pageRange", { from: 1, to: 10, total: 25 }),
-      );
+      expect(statusText()).toBe(t("en", "common.longList.range", { from: 1, to: 10, total: 25 }));
     } finally {
       await unmount();
     }
@@ -325,12 +321,77 @@ describe("pull request detail (mounted)", () => {
       expect(container.textContent ?? "").toContain("Finding 00");
       expect(container.textContent ?? "").not.toContain("Finding 03");
 
-      const next = [...container.querySelectorAll<HTMLButtonElement>('[data-slot="pager"] button')].find(
-        (button) => button.textContent === t("en", "pullRequests.pageNext"),
+      const next = [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
+        (button) => button.textContent === t("en", "common.longList.next"),
       );
       await press(win, next);
       expect(fetches.at(-1)).toContain("offset=3");
       expect(container.textContent ?? "").toContain("Finding 03");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a stale overrange page falls back to the valid last page and announces its actual rows", async () => {
+    const corpus: PullRequestFinding[] = Array.from({ length: 25 }, (_, index) => ({
+      finding_id: `f-${index}`,
+      severity: "must-fix",
+      title: `Finding ${String(index).padStart(2, "0")}`,
+      file_path: "",
+      line: null,
+      body: "",
+      review_round: null,
+    }));
+    const sceneValue = scene({ findings: page(corpus) });
+    const base = detailFetch(() => sceneValue);
+    let shrink = false;
+    const offsets: number[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/findings")) {
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        offsets.push(offset);
+        return jsonResponse({
+          items: corpus.slice(offset, offset + 10),
+          total: shrink ? 20 : corpus.length,
+          limit: 10,
+        });
+      }
+      return base.fetch(input, init);
+    }) as unknown as typeof fetch;
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: fetchImpl,
+    });
+    try {
+      const pagerButton = (label: string) =>
+        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
+          (button) => button.textContent === label,
+        );
+      const statusText = () =>
+        container.querySelector('[data-slot="long-list-status"]')?.textContent ?? "";
+      const pageText = () =>
+        container.querySelector('[data-slot="long-list-page"]')?.textContent ?? "";
+
+      await press(win, pagerButton(t("en", "common.longList.next")));
+      expect(offsets).toEqual([0, 10]);
+      expect(statusText()).toBe(
+        t("en", "common.longList.range", { from: 11, to: 20, total: 25 }),
+      );
+
+      shrink = true;
+      await press(win, pagerButton(t("en", "common.longList.next")));
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(offsets).toEqual([0, 10, 20, 10]);
+      expect(pageText()).toBe(t("en", "common.longList.page", { page: 2, pageCount: 2 }));
+      expect(statusText()).toBe(
+        t("en", "common.longList.range", { from: 11, to: 20, total: 20 }),
+      );
+      expect(container.querySelectorAll('[data-slot="finding"]')).toHaveLength(10);
+      expect(container.textContent ?? "").toContain("Finding 10");
+      expect(container.textContent ?? "").toContain("Finding 19");
+      expect(container.textContent ?? "").not.toContain("Finding 20");
+      expect(pagerButton(t("en", "common.longList.previous"))?.disabled).toBe(false);
+      expect(pagerButton(t("en", "common.longList.next"))?.disabled).toBe(true);
     } finally {
       await unmount();
     }
@@ -375,51 +436,54 @@ describe("pull request detail (mounted)", () => {
     );
     try {
       const pagerButton = (label: string) =>
-        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="pager"] button')].find(
+        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
         );
-      const rangeText = () => container.querySelector('[data-slot="pager-range"]')?.textContent ?? "";
+      const statusText = () =>
+        container.querySelector('[data-slot="long-list-status"]')?.textContent ?? "";
+      const pageText = () =>
+        container.querySelector('[data-slot="long-list-page"]')?.textContent ?? "";
       const severityControl = () => container.querySelector<HTMLButtonElement>('[role="combobox"]');
       const findingsReads = () => fetches.filter((url) => url.includes("/findings?"));
       const renderedRange = () => {
         const numbers = [...container.querySelectorAll<HTMLElement>('[data-slot="finding"]')].map((row) =>
           Number(/Finding (\d\d)/.exec(row.textContent ?? "")?.[1] ?? Number.NaN),
         );
-        return t("en", "pullRequests.pageRange", {
+        return t("en", "common.longList.range", {
           from: (numbers[0] ?? 0) + 1,
           to: (numbers.at(-1) ?? 0) + 1,
           total: corpus.length,
         });
       };
 
-      expect(rangeText()).toBe(renderedRange());
-      expect(pagerButton(t("en", "pullRequests.pageNext"))?.disabled).toBe(false);
+      expect(statusText()).toBe(renderedRange());
+      expect(pagerButton(t("en", "common.longList.next"))?.disabled).toBe(false);
 
-      await press(win, pagerButton(t("en", "pullRequests.pageNext")));
+      await press(win, pagerButton(t("en", "common.longList.next")));
       expect(pending.map((gate) => gate.offset)).toEqual(["offset=10"]);
-      expect(rangeText()).toBe(renderedRange());
-      expect(rangeText()).toBe(t("en", "pullRequests.pageRange", { from: 1, to: 10, total: 25 }));
-      expect(pagerButton(t("en", "pullRequests.pageNext"))?.disabled).toBe(true);
-      expect(pagerButton(t("en", "pullRequests.pagePrev"))?.disabled).toBe(true);
+      expect(statusText()).toBe(t("en", "common.loading"));
+      expect(pageText()).toBe(t("en", "common.longList.page", { page: 1, pageCount: 3 }));
+      expect(pagerButton(t("en", "common.longList.next"))?.disabled).toBe(true);
+      expect(pagerButton(t("en", "common.longList.previous"))?.disabled).toBe(true);
       expect(severityControl()?.disabled).toBe(true);
 
-      await press(win, pagerButton(t("en", "pullRequests.pageNext")));
+      await press(win, pagerButton(t("en", "common.longList.next")));
       expect(findingsReads()).toHaveLength(2);
 
       await act(async () => settle("offset=10"));
-      expect(rangeText()).toBe(renderedRange());
-      expect(rangeText()).toBe(t("en", "pullRequests.pageRange", { from: 11, to: 20, total: 25 }));
+      expect(statusText()).toBe(renderedRange());
+      expect(statusText()).toBe(t("en", "common.longList.range", { from: 11, to: 20, total: 25 }));
       expect(severityControl()?.disabled).toBe(false);
-      expect(pagerButton(t("en", "pullRequests.pagePrev"))?.disabled).toBe(false);
+      expect(pagerButton(t("en", "common.longList.previous"))?.disabled).toBe(false);
 
-      await press(win, pagerButton(t("en", "pullRequests.pageNext")));
+      await press(win, pagerButton(t("en", "common.longList.next")));
       expect(pending.map((gate) => gate.offset)).toEqual(["offset=20"]);
-      expect(rangeText()).toBe(renderedRange());
-      expect(rangeText()).toBe(t("en", "pullRequests.pageRange", { from: 11, to: 20, total: 25 }));
+      expect(statusText()).toBe(t("en", "common.loading"));
+      expect(pageText()).toBe(t("en", "common.longList.page", { page: 2, pageCount: 3 }));
       await act(async () => settle("offset=20"));
-      expect(rangeText()).toBe(renderedRange());
-      expect(rangeText()).toBe(t("en", "pullRequests.pageRange", { from: 21, to: 25, total: 25 }));
-      expect(pagerButton(t("en", "pullRequests.pageNext"))?.disabled).toBe(true);
+      expect(statusText()).toBe(renderedRange());
+      expect(statusText()).toBe(t("en", "common.longList.range", { from: 21, to: 25, total: 25 }));
+      expect(pagerButton(t("en", "common.longList.next"))?.disabled).toBe(true);
     } finally {
       await unmount();
     }
@@ -455,11 +519,11 @@ describe("pull request detail (mounted)", () => {
       const aside = activity();
       expect(aside.length).toBeGreaterThan(0);
       const pagerButton = (label: string) =>
-        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="pager"] button')].find(
+        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
         );
-      expect(pagerButton(t("en", "pullRequests.pageNext"))?.disabled).toBe(false);
-      await press(win, pagerButton(t("en", "pullRequests.pageNext")));
+      expect(pagerButton(t("en", "common.longList.next"))?.disabled).toBe(false);
+      await press(win, pagerButton(t("en", "common.longList.next")));
 
       expect(
         [...container.querySelectorAll('[data-slot="review-round"]')].map((chip) => chip.textContent),
@@ -505,10 +569,10 @@ describe("pull request detail (mounted)", () => {
 
       await press(win, tabs()[1]);
       const pagerButton = (label: string) =>
-        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="pager"] button')].find(
+        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
         );
-      await press(win, pagerButton(t("en", "pullRequests.pageNext")));
+      await press(win, pagerButton(t("en", "common.longList.next")));
       expect(text()).toContain("model-10");
       expect(activity()).toEqual(aside);
     } finally {
@@ -532,11 +596,11 @@ describe("pull request detail (mounted)", () => {
     const { container, win, fetches, unmount } = await mountDetailView(scene({ findings: page(corpus) }));
     try {
       const pagerButton = (label: string) =>
-        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="pager"] button')].find(
+        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
         );
       expect(container.textContent ?? "").not.toContain("Nit 1");
-      await press(win, pagerButton(t("en", "pullRequests.pageNext")));
+      await press(win, pagerButton(t("en", "common.longList.next")));
       expect(fetches.at(-1)).toContain("offset=10");
       expect(container.textContent ?? "").toContain("Nit 1");
 
@@ -551,8 +615,8 @@ describe("pull request detail (mounted)", () => {
       expect(last).toContain("severity=must-fix");
       expect(container.textContent ?? "").not.toContain("Nit 1");
       expect(container.textContent ?? "").toContain("Must 0");
-      expect(container.querySelector('[data-slot="pager-range"]')?.textContent).toBe(
-        t("en", "pullRequests.pageRange", { from: 1, to: 10, total: 12 }),
+      expect(container.querySelector('[data-slot="long-list-status"]')?.textContent).toBe(
+        t("en", "common.longList.range", { from: 1, to: 10, total: 12 }),
       );
 
       await press(win, container.querySelector('[role="combobox"]'));
@@ -566,7 +630,7 @@ describe("pull request detail (mounted)", () => {
       expect(reset).not.toContain("severity=");
       expect(container.textContent ?? "").toContain("Must 0");
       expect(container.textContent ?? "").toContain(
-        t("en", "pullRequests.pageRange", { from: 1, to: 10, total: 13 }),
+        t("en", "common.longList.range", { from: 1, to: 10, total: 13 }),
       );
     } finally {
       await unmount();
@@ -1102,11 +1166,11 @@ describe("pull request detail (mounted)", () => {
 
       expect(failuresReads).toBe(2);
       expect(container.querySelector('[data-slot="pending-settlements"]')).toBeNull();
-      expect(container.querySelector('[data-slot="error-state"]')?.textContent).toContain(
+      expect(container.querySelector('[data-slot="long-list-error"]')?.textContent).toContain(
         t("en", "common.loadFailed"),
       );
 
-      await press(win, container.querySelector('[data-slot="error-state"] button'));
+      await press(win, container.querySelector('[data-slot="long-list-error"] button'));
       expect(failuresReads).toBe(3);
       expect(container.querySelector('[data-slot="pending-settlements"]')).toBeNull();
 
@@ -1114,7 +1178,7 @@ describe("pull request detail (mounted)", () => {
       const restored = container.querySelector<HTMLElement>('[data-slot="pending-settlements"]');
       expect(restored).not.toBeNull();
       expect(restored?.textContent ?? "").toContain(FRESH.attempt_id);
-      expect(container.querySelector('[data-slot="error-state"]')).toBeNull();
+      expect(container.querySelector('[data-slot="long-list-error"]')).toBeNull();
     } finally {
       await unmount();
     }

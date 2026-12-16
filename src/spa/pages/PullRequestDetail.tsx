@@ -22,6 +22,7 @@ import { cachedApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
+import { LongListPagination } from "../components/LongListPagination";
 import { MetricBand, type Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageNotice } from "./PageNotice";
@@ -183,68 +184,21 @@ function useRecordSection<K extends RecordSection>(
   };
   return [state, load, ensure];
 }
-function SectionPager<K extends RecordSection>({
+function DroppedNote({
   locale,
-  section,
-  state,
-  onLoadPage,
+  page,
 }: {
   locale: SpaBoot["locale"];
-  section: K;
-  state: SectionState<K>;
-  onLoadPage: (section: RecordSection, page: Partial<PageRequest>) => void;
+  page: { dropped: number } | null;
 }) {
-  const page = state.page;
-  if (page === null || page.total === 0) return null;
-  const loading = state.status === "loading";
-  const stride = page.limit ?? RECORD_PAGE_SIZE;
-  const from = Math.min(state.offset + 1, page.total);
-  const to = Math.max(from, Math.min(state.offset + page.items.length, page.total));
+  if (page === null || page.dropped === 0) return null;
   return (
-    <div data-slot="pager" className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex flex-wrap items-baseline gap-2">
-        <span
-          data-slot="pager-range"
-          aria-live="polite"
-          className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-faint)"
-        >
-          {t(locale, "pullRequests.pageRange", { from, to, total: page.total })}
-        </span>
-        {page.dropped === 0 ? null : (
-          <span
-            data-slot="pager-dropped"
-            className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--tone-danger-fg)"
-          >
-            {t(locale, "pullRequests.pageDropped", { count: page.dropped })}
-          </span>
-        )}
-      </div>
-      <div className="flex items-center gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          disabled={loading || state.offset === 0}
-          onClick={() =>
-            onLoadPage(section, {
-              offset: Math.max(0, state.offset - stride),
-              severity: state.severity,
-            })
-          }
-        >
-          {t(locale, "pullRequests.pagePrev")}
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          disabled={loading || state.offset + stride >= page.total}
-          onClick={() => onLoadPage(section, { offset: state.offset + stride, severity: state.severity })}
-        >
-          {t(locale, "pullRequests.pageNext")}
-        </Button>
-      </div>
-    </div>
+    <span
+      data-slot="pager-dropped"
+      className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--tone-danger-fg)"
+    >
+      {t(locale, "pullRequests.pageDropped", { count: page.dropped })}
+    </span>
   );
 }
 /**
@@ -405,22 +359,6 @@ export function PullRequestDetail({
   );
 }
 
-/**
- * The record families' loading face — a few row shapes at the list's own
- * height, so switching families never collapses the panel to a text line.
- */
-function RecordSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
-  return (
-    <div data-slot="record-list-skeleton" role="status" className="flex flex-col gap-2">
-      <span className="sr-only">{t(locale, "common.loading")}</span>
-      <div aria-hidden="true" className="flex flex-col gap-2">
-        {Array.from({ length: 3 }, (_, row) => (
-          <Skeleton key={row} className="h-16 w-full rounded-md" />
-        ))}
-      </div>
-    </div>
-  );
-}
 const SEVERITY_RULE: Record<SeverityTone, string> = {
   danger: "border-l-(--tone-danger-fg)",
   warn: "border-l-(--tone-warn-fg)",
@@ -732,27 +670,18 @@ export function PullRequestDetailView({
         </div>
           <div data-slot="record-list" className="min-w-0 flex-1">
             <TabsContent value="findings">
-              {records.findings.status === "error" ? (
-                <ErrorState
-                  locale={locale}
-                  onRetry={() =>
-                    onLoadPage("findings", {
-                      offset: records.findings.offset,
-                      severity: records.findings.severity,
-                    })
-                  }
-                />
-              ) : findingsPage === null ? (
-                records.findings.status === "loading" ? (
-                  <RecordSkeleton locale={locale} />
-                ) : (
-                  <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFindings")}</p>
-                )
-              ) : findingsPage.total === 0 ? (
-                <p className="text-sm text-(--text-muted)">{emptyFindingsCopy}</p>
-              ) : (
-                <div className="flex flex-col gap-(--spacing-6)">
-                  {groups.map((group) => (
+              <DroppedNote locale={locale} page={findingsPage} />
+              <LongListPagination
+                mode="paged"
+                items={
+                  findingsPage !== null && (findingsPage.items.length > 0 || findingsPage.dropped > 0)
+                    ? [findingsPage]
+                    : []
+                }
+                getItemKey={() => "findings-page"}
+                renderItem={() => (
+                  <div className="flex flex-col gap-(--spacing-4)">
+                    {groups.map((group) => (
                     <section
                       key={group.key}
                       data-slot="severity-group"
@@ -833,35 +762,45 @@ export function PullRequestDetailView({
                       </ul>
                     </section>
                   ))}
-                  <SectionPager
-                    locale={locale}
-                    section="findings"
-                    state={records.findings}
-                    onLoadPage={onLoadPage}
-                  />
-                </div>
-              )}
+                  </div>
+                )}
+                loading={records.findings.status === "loading"}
+                error={records.findings.status === "error" ? t(locale, "common.loadFailed") : null}
+                onRetry={() =>
+                  onLoadPage("findings", {
+                    offset: records.findings.offset,
+                    severity: records.findings.severity,
+                  })
+                }
+                emptyState={<p className="text-sm text-(--text-muted)">{emptyFindingsCopy}</p>}
+                ariaLabel={t(locale, "common.longList.navLabel")}
+                loadedCount={findingsPage?.items.length ?? 0}
+                page={
+                  Math.floor(records.findings.offset / (findingsPage?.limit ?? RECORD_PAGE_SIZE)) + 1
+                }
+                pageSize={findingsPage?.limit ?? RECORD_PAGE_SIZE}
+                total={findingsPage?.total ?? 0}
+                onPageChange={(next) =>
+                  onLoadPage("findings", {
+                    offset: (next - 1) * (findingsPage?.limit ?? RECORD_PAGE_SIZE),
+                    severity: records.findings.severity,
+                  })
+                }
+              />
             </TabsContent>
             <TabsContent value="reviews">
-              {records.reviews.status === "error" ? (
-                <ErrorState
-                  locale={locale}
-                  onRetry={() =>
-                    onLoadPage("reviews", { offset: records.reviews.offset, severity: records.reviews.severity })
-                  }
-                />
-              ) : reviewsPage === null ? (
-                records.reviews.status === "loading" ? (
-                  <RecordSkeleton locale={locale} />
-                ) : (
-                  <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noReviews")}</p>
-                )
-              ) : reviewsPage.total === 0 ? (
-                <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noReviews")}</p>
-              ) : (
-                <div className="flex flex-col gap-(--spacing-4)">
+              <DroppedNote locale={locale} page={reviewsPage} />
+              <LongListPagination
+                mode="paged"
+                items={
+                  reviewsPage !== null && (reviewsPage.items.length > 0 || reviewsPage.dropped > 0)
+                    ? [reviewsPage]
+                    : []
+                }
+                getItemKey={() => "reviews-page"}
+                renderItem={(reviewPage) => (
                   <ul className="flex flex-col gap-2">
-                    {reviewsPage.items.map((review, index) => {
+                    {reviewPage.items.map((review, index) => {
                       const attribution = reviewAttribution(locale, review);
                       const durationLabel = t(locale, "pullRequests.reviewDurationLabel");
                       const countLine: ReactNode[] = [];
@@ -960,14 +899,32 @@ export function PullRequestDetailView({
                       );
                     })}
                   </ul>
-                  <SectionPager
-                    locale={locale}
-                    section="reviews"
-                    state={records.reviews}
-                    onLoadPage={onLoadPage}
-                  />
-                </div>
-              )}
+                )}
+                loading={records.reviews.status === "loading"}
+                error={records.reviews.status === "error" ? t(locale, "common.loadFailed") : null}
+                onRetry={() =>
+                  onLoadPage("reviews", {
+                    offset: records.reviews.offset,
+                    severity: records.reviews.severity,
+                  })
+                }
+                emptyState={
+                  <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noReviews")}</p>
+                }
+                ariaLabel={t(locale, "common.longList.navLabel")}
+                loadedCount={reviewsPage?.items.length ?? 0}
+                page={
+                  Math.floor(records.reviews.offset / (reviewsPage?.limit ?? RECORD_PAGE_SIZE)) + 1
+                }
+                pageSize={reviewsPage?.limit ?? RECORD_PAGE_SIZE}
+                total={reviewsPage?.total ?? 0}
+                onPageChange={(next) =>
+                  onLoadPage("reviews", {
+                    offset: (next - 1) * (reviewsPage?.limit ?? RECORD_PAGE_SIZE),
+                    severity: records.reviews.severity,
+                  })
+                }
+              />
             </TabsContent>
             <TabsContent value="failures">
               {records.failures.status !== "ok" || pendingSettlements.length === 0 ? null : (
@@ -1141,28 +1098,18 @@ export function PullRequestDetailView({
                   </Select>
                 </div>
               </div>
-              {records.failures.status === "error" ? (
-                <ErrorState
-                  locale={locale}
-                  onRetry={() =>
-                    onLoadPage("failures", {
-                      offset: records.failures.offset,
-                      severity: records.failures.severity,
-                    })
-                  }
-                />
-              ) : failuresPage === null ? (
-                records.failures.status === "loading" ? (
-                  <RecordSkeleton locale={locale} />
-                ) : (
-                  <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFailures")}</p>
-                )
-              ) : failuresPage.total === 0 ? (
-                <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFailures")}</p>
-              ) : (
-                <div className="flex flex-col gap-(--spacing-4)">
+              <DroppedNote locale={locale} page={failuresPage} />
+              <LongListPagination
+                mode="paged"
+                items={
+                  failuresPage !== null && (failuresPage.items.length > 0 || failuresPage.dropped > 0)
+                    ? [failuresPage]
+                    : []
+                }
+                getItemKey={() => "failures-page"}
+                renderItem={(failurePage) => (
                   <ul className="flex flex-col gap-2">
-                    {failuresPage.items.map((failure, index) => {
+                    {failurePage.items.map((failure, index) => {
                       const lines = failure.error.replace(/(\r?\n)+$/, "").split(/\r?\n/);
                       const summary = failure.message ?? lines[0] ?? "";
                       const code = failure.error_code;
@@ -1272,14 +1219,32 @@ export function PullRequestDetailView({
                       );
                     })}
                   </ul>
-                  <SectionPager
-                    locale={locale}
-                    section="failures"
-                    state={records.failures}
-                    onLoadPage={onLoadPage}
-                  />
-                </div>
-              )}
+                )}
+                loading={records.failures.status === "loading"}
+                error={records.failures.status === "error" ? t(locale, "common.loadFailed") : null}
+                onRetry={() =>
+                  onLoadPage("failures", {
+                    offset: records.failures.offset,
+                    severity: records.failures.severity,
+                  })
+                }
+                emptyState={
+                  <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFailures")}</p>
+                }
+                ariaLabel={t(locale, "common.longList.navLabel")}
+                loadedCount={failuresPage?.items.length ?? 0}
+                page={
+                  Math.floor(records.failures.offset / (failuresPage?.limit ?? RECORD_PAGE_SIZE)) + 1
+                }
+                pageSize={failuresPage?.limit ?? RECORD_PAGE_SIZE}
+                total={failuresPage?.total ?? 0}
+                onPageChange={(next) =>
+                  onLoadPage("failures", {
+                    offset: (next - 1) * (failuresPage?.limit ?? RECORD_PAGE_SIZE),
+                    severity: records.failures.severity,
+                  })
+                }
+              />
             </TabsContent>
           </div>
         </div>
