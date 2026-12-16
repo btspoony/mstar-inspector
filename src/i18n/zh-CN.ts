@@ -81,6 +81,16 @@ export const zhCN: WorkspaceDictionary = {
     cancel: "取消",
     edit: "修改",
     retry: "重试",
+    longList: {
+      loadMore: "加载更多",
+      loadingMore: "正在加载更多…",
+      noMore: "没有更多了",
+      loadedCount: "已加载 {count} 条",
+      previous: "上一页",
+      next: "下一页",
+      page: "第 {page} / {pageCount} 页",
+      range: "{from}–{to} / {total}",
+    },
   },
   login: {
     heading: "登录",

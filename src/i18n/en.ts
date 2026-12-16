@@ -105,6 +105,16 @@ export const en = {
     cancel: "Cancel",
     edit: "Edit",
     retry: "Retry",
+    longList: {
+      loadMore: "Load more",
+      loadingMore: "Loading more…",
+      noMore: "No more items",
+      loadedCount: "{count} loaded",
+      previous: "Previous",
+      next: "Next",
+      page: "Page {page} of {pageCount}",
+      range: "{from}–{to} / {total}",
+    },
   },
   login: {
     heading: "Sign in",
