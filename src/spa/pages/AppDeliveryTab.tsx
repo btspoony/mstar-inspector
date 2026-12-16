@@ -382,7 +382,7 @@ export function DeliveryStatusView({
           error={null}
           onRetry={onReload}
           emptyState={emptyState}
-          ariaLabel={t(locale, "admin.pagination.label")}
+          ariaLabel={t(locale, "common.longList.navLabel")}
           page={Math.floor(offset / DELIVERY_PAGE_SIZE) + 1}
           pageSize={DELIVERY_PAGE_SIZE}
           total={total}

@@ -769,7 +769,7 @@ export function PullRequestDetailView({
                   })
                 }
                 emptyState={<p className="text-sm text-(--text-muted)">{emptyFindingsCopy}</p>}
-                ariaLabel={t(locale, "admin.pagination.label")}
+                ariaLabel={t(locale, "common.longList.navLabel")}
                 page={
                   Math.floor(records.findings.offset / (findingsPage?.limit ?? RECORD_PAGE_SIZE)) + 1
                 }
@@ -902,7 +902,7 @@ export function PullRequestDetailView({
                 emptyState={
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noReviews")}</p>
                 }
-                ariaLabel={t(locale, "admin.pagination.label")}
+                ariaLabel={t(locale, "common.longList.navLabel")}
                 page={
                   Math.floor(records.reviews.offset / (reviewsPage?.limit ?? RECORD_PAGE_SIZE)) + 1
                 }
@@ -1217,7 +1217,7 @@ export function PullRequestDetailView({
                 emptyState={
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFailures")}</p>
                 }
-                ariaLabel={t(locale, "admin.pagination.label")}
+                ariaLabel={t(locale, "common.longList.navLabel")}
                 page={
                   Math.floor(records.failures.offset / (failuresPage?.limit ?? RECORD_PAGE_SIZE)) + 1
                 }

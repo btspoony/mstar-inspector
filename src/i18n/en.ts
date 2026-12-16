@@ -114,6 +114,7 @@ export const en = {
       next: "Next",
       page: "Page {page} of {pageCount}",
       range: "{from}–{to} / {total}",
+      navLabel: "List pagination",
     },
   },
   login: {

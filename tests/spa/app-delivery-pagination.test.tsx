@@ -68,6 +68,10 @@ describe("AppDeliveryTab paged controls", () => {
       expect(text()).toContain(t("en", "common.longList.range", { from: 1, to: 20, total: 45 }));
       expect(pageButton(t("en", "common.longList.previous"))?.disabled).toBe(true);
       expect(pageButton(t("en", "common.longList.next"))?.disabled).toBe(false);
+      const nav = container.querySelector('[data-slot="long-list-nav"]');
+      expect(nav?.getAttribute("aria-label")).toBe("List pagination");
+      expect(nav?.getAttribute("aria-label")).not.toBe("admin.pagination.label");
+      expect(t("zh_CN", "common.longList.navLabel")).toBe("列表分页");
 
       await press(t("en", "common.longList.next"));
       expect(urls.at(-1)).toContain("offset=20");

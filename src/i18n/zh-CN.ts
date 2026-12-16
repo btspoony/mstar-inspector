@@ -90,6 +90,7 @@ export const zhCN: WorkspaceDictionary = {
       next: "下一页",
       page: "第 {page} / {pageCount} 页",
       range: "{from}–{to} / {total}",
+      navLabel: "列表分页",
     },
   },
   login: {
