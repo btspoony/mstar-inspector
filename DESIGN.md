@@ -1039,6 +1039,53 @@ a width-only border would paint the hairline in the text colour. Tier wrappers
 (`SectionCard`) vary the hairline strength (emphasis vs standard) rather than
 the elevation, and never invent a third radius.
 
+### List page
+
+`PageHeader` carries the page title and description; an optional compact inline
+metric chip may sit beside the title, and the body is a list, table or Groups —
+never a stat panel. Long lists use Plan 1's shared `LongListPagination` and
+follow [Long lists and pagination](#long-lists-and-pagination); the billing
+ledger's rows follow [Ledger rows](#ledger-rows). A list page does not render
+`StatGrid`/`StatCard` and does not hand-spell a page title outside `PageHeader`.
+
+The confirmed prototype baseline for the list, settings-row and subscription
+faces is
+[`src/design-system/prototypes/console-ux-unification.html`](src/design-system/prototypes/console-ux-unification.html)
+(rev-5, tracked byte-identical to the retained baseline record); it is design
+context, not a shipped component.
+
+### Settings-row page
+
+`PageHeader` plus tabs or sections. Simple scalar values use `SettingsRow`;
+complex forms use one dirty-state primary `保存`/`Save` per section and viewport
+with `取消`/`Cancel`, disabled until the draft changes and preserving the draft
+on cancel or failed save. Allowed save-button values are exactly `保存`,
+`保存中…`, `Save` and `Saving…`. Danger actions stay isolated in their own
+bordered section with the existing typed confirmation. The row states and the
+separate admin Runtime cards are specified in
+[Settings rows and commercial faces](#settings-rows-and-commercial-faces).
+
+### Subscription and usage page
+
+Plan 2's one adaptive commercial view: the plan hero/status, allowance progress,
+shared/own breakdown and records grammar (`WorkspacePlanUsage`, see
+[Settings rows and commercial faces](#settings-rows-and-commercial-faces)).
+Metered plans keep the billing records section always visible as a standard
+section card — never a collapsed panel — and long ledger history follows
+[Ledger rows](#ledger-rows) and
+[Long lists and pagination](#long-lists-and-pagination). Copy never exposes
+internal terms (RP, quota versions, raw enum identifiers); Unlimited omits
+Credits, allowance, period, records and subscription controls, and self-hosted
+renders only the own-bot review count.
+
+### Entity-detail page
+
+`PageHeader` plus a summary or `MetricBand` where appropriate, then tabs,
+sections and related lists. Related lists follow the
+[List page](#list-page) grammar and use `LongListPagination` when long; the
+detail header never grows a duplicate navigation header. The pull-request
+detail face keeps its `record-detail` pattern face below.
+
 ### Composition primitives
 
 Three presentational primitives are the sanctioned spelling for a dashboard
@@ -1047,9 +1094,12 @@ page's header, table and status pill: `PageHeader`, `DataTable` and
 no copy: the page passes its `t()` results in.
 
 **Rule.** Pages compose from these primitives (plus `SectionCard` /
-`SectionCardTitle`). Re-spelling a primitive's class chain in a page is the
-duplication this layer exists to prevent; a page whose shape genuinely
-differs is reported, not absorbed by a page-specific prop.
+`SectionCardTitle`) and one of the four page prototypes — List page,
+Settings-row page, Subscription and usage page or Entity-detail page — so every
+page starts from a `PageHeader` and never re-introduces a stat panel.
+Re-spelling a primitive's class chain in a page is the duplication this layer
+exists to prevent; a page whose shape genuinely differs is reported, not
+absorbed by a page-specific prop.
 
 **The fixed type scale** — `heading-24` (page title), `heading-16` (section
 and card titles), `label-12` (uppercase muted labels, table headers); no
@@ -1066,17 +1116,13 @@ tone's bg/fg pair, `brand` = `tone-accent-solid` with the `on-brand` label.
 Shape is the pill radius at 20px. The caller passes the label and owns what
 a status means; `brand` is an accent surface, never an alert.
 
-**Documented gaps.** Two remain, and this iteration closed neither: the
-outside-card section heading was closed before it, by the r3 shell pass.
-`FlowSection` owns that heading — it stacks the `heading-16` title and its
-optional `label-12` subtitle vertically (`flex-col gap-1`) above the section
-body — and `WorkspaceSetupPage` composes it, spelling no heading typography of
-its own (`tests/spa/workspace-setup-page.test.ts` pins it), so the entry
-claiming the page spells the chain by hand is gone. `MembersPage` still
-spells its own pending-invitations section heading by hand, but not on the
-`heading-16` chain: `font-medium
-text-base` is the same 16px size at weight 500 and Tailwind's 1.5 line
-height, where the chain is 600 at 1.4. `LoginPage` keeps its centred
+**Documented gaps.** One remains: the outside-card section heading was closed
+before it, by the r3 shell pass. `FlowSection` owns that heading — it stacks
+the `heading-16` title and its optional `label-12` subtitle vertically
+(`flex-col gap-1`) above the section body — and `WorkspaceSetupPage` composes
+it, spelling no heading typography of its own
+(`tests/spa/workspace-setup-page.test.ts` pins it), so the entry claiming the
+page spells the chain by hand is gone. `LoginPage` keeps its centred
 `heading-32` hero, hand-spelled on `CardTitle`: the rare hero step, not a page
 title, and no primitive owns it.
 
@@ -1121,8 +1167,13 @@ nothing.
 
 ### Pattern faces
 
-Faces composed from the vocabulary above; they own no component tokens of
-their own beyond what the component layer already declares:
+Faces composed from the vocabulary above and the four page prototypes; they
+own no component tokens of their own beyond what the component layer already
+declares. List and paging faces live in
+[Long lists and pagination](#long-lists-and-pagination) and
+[Ledger rows](#ledger-rows) — the list and subscription prototypes link there
+instead of restating them — and the settings/commercial faces live in
+[Settings rows and commercial faces](#settings-rows-and-commercial-faces):
 
 - **Table** — container radius + hairline shell; header band on
   `surface-raised` at `label-12`; cells `copy-14`; row hairline

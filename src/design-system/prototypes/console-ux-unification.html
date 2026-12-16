@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工作区控制台 · rev-5</title>
+<!-- Proposal only. All accounts, events and effects are local simulations. -->
+<script>
+const params = new URLSearchParams(location.search);
+const root = document.documentElement;
+if (params.get('theme') === 'light') root.dataset.theme = 'light';
+const tokens = document.createElement('link');
+tokens.rel = 'stylesheet';
+tokens.href = location.pathname.includes('/.mstar/') ? '../../../../src/spa/styles/tokens.css' : '../../spa/styles/tokens.css';
+document.head.append(tokens);
+</script>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:var(--surface-page); color:var(--text-primary); font:var(--typo-copy-14-size)/var(--typo-copy-14-line) var(--font-sans); font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+header, .row, nav, footer { display:flex; align-items:center; flex-wrap:wrap; gap:var(--spacing-3) }
+header { background:var(--surface-inset); padding:var(--spacing-3) var(--spacing-6); border-bottom:1px solid var(--border-default) }
+.workspace { background:var(--surface-shell); padding:var(--spacing-3) var(--spacing-6); border-bottom:1px solid var(--border-subtle) }
+.workspace .row { width:fit-content; max-width:100%; border:1px solid var(--border-default); border-radius:var(--button-radius); padding:var(--button-padding-sm); min-height:var(--control-h-sm) }
+.workspace .chip { color:var(--tone-accent-fg); background:var(--tone-accent-bg) }
+.help { position:relative }
+[role=tooltip] { position:absolute; right:0; bottom:100%; width:min(20rem,75vw); padding:var(--spacing-3); background:var(--surface-overlay); color:var(--text-primary); border:1px solid var(--border-default); border-radius:var(--card-radius); box-shadow:var(--shadow-pop); z-index:1 }
+main { max-width:1200px; padding:var(--spacing-6); margin:auto }
+main.settings { max-width:960px }
+.page-header { background:var(--surface-shell); border-bottom:1px solid var(--border-subtle); padding:var(--spacing-6) var(--spacing-6) var(--spacing-4) }
+.page-header p { margin-top:var(--spacing-2); line-height:var(--typo-label-12-line); font-weight:var(--typo-label-12-weight); letter-spacing:var(--typo-label-12-tracking) }
+.page-header h1 { letter-spacing:var(--typo-heading-24-tracking) }
+main, form { display:grid; gap:var(--spacing-4) }
+[hidden] { display:none }
+#name { max-width:45% }
+main > *, .grow { min-width:0 }
+.grow { flex:1 1 40% }
+h1,h2,p { margin:0 }
+h1 { font-size:var(--typo-heading-24-size); line-height:var(--typo-heading-24-line); font-weight:var(--typo-heading-24-weight) }
+h2 { font-size:var(--typo-heading-16-size); font-weight:var(--typo-heading-16-weight) }
+small, p, header, .chip { font-size:var(--typo-label-12-size); color:var(--text-muted) }
+button,input,select { font:inherit; background:var(--field-bg); color:var(--field-fg); border:1px solid var(--field-border); border-radius:var(--field-radius); min-height:var(--control-h-sm); padding:var(--button-padding-sm); max-width:100% }
+button, select { cursor:pointer }
+button { color:var(--button-secondary-fg); background:var(--button-secondary-bg); border-color:var(--button-secondary-border); border-radius:var(--button-radius); transition:background var(--duration-fast) }
+button:hover { background:var(--surface-inset) }
+.primary { background:var(--button-primary-bg); color:var(--button-primary-fg); border-color:var(--button-primary-border) }
+.primary:hover { background:var(--button-primary-hover-bg) }
+button:disabled { cursor:not-allowed; color:var(--button-disabled-fg); background:var(--button-disabled-bg); border-color:var(--button-disabled-border) }
+:focus-visible { outline:2px solid var(--focus-ring); outline-offset:var(--spacing-1) }
+input { width:100%; display:block; margin-top:var(--spacing-2); min-height:var(--field-height) }
+a, [aria-current] { color:var(--tone-accent-fg) }
+nav { border-bottom:1px solid var(--border-default); gap:var(--spacing-6) }
+nav button, .quiet { background:none; border:0; padding:0; color:var(--text-secondary) }
+nav button { border-radius:0; min-height:var(--row-h-comfort) }
+[aria-current] { border-bottom:2px solid var(--tone-accent-solid) }
+section,dialog,.notice { background:var(--card-bg); border:1px solid var(--card-border); border-radius:var(--card-radius); padding:0 var(--spacing-4) }
+section > * { padding-block:var(--spacing-4) }
+section > * + * { border-top:1px solid var(--border-subtle) }
+.chip { background:var(--tone-neutral-bg); border-radius:var(--radius-pill); padding:var(--spacing-1) var(--spacing-3); white-space:nowrap }
+.ok,[role=status] { color:var(--tone-success-fg) }
+.chip.ok { background:var(--tone-success-bg) }
+.notice { padding:var(--spacing-3); background:var(--tone-warn-bg); border-color:var(--tone-warn-border); color:var(--tone-warn-fg) }
+.danger,[role=alert] { color:var(--tone-danger-fg); border-color:var(--tone-danger-border) }
+section.danger { margin-top:var(--spacing-8) }
+.amount { font-size:var(--typo-heading-32-size); line-height:var(--typo-heading-32-line); margin-right:var(--spacing-2) }
+.track { height:var(--spacing-2); margin-block:var(--spacing-3); border-radius:var(--radius-pill); background:var(--surface-inset); overflow:hidden; display:flex }
+.track span { background:var(--tone-accent-solid) }
+.track .hold { background:var(--tone-warn-solid) }
+.records p, .records .row + .row { margin-top:var(--spacing-3) }
+footer { justify-content:flex-end }
+dialog { color:var(--text-primary); padding:var(--spacing-6); width:min(92%,440px); box-shadow:var(--shadow-pop) }
+dialog::backdrop { background:var(--surface-scrim) }
+#result:not(:empty) { margin:var(--spacing-3) auto; text-align:center }
+@media(max-width:640px) { main,header { padding:var(--spacing-3) } .setting .grow { flex-basis:100% } .setting > :last-child { margin-left:auto } }
+@media(prefers-reduced-motion:reduce) { button { transition:none } }
+</style>
+</head>
+<body>
+<header><strong>原型 · rev-5</strong><label for="scenario">场景</label>
+<select id="scenario">
+<option value="members">成员</option><option value="usage-free">用量 · Free</option><option value="usage-pro">用量 · Pro</option><option value="usage-pro-not-designated">用量 · Pro 未指定共享机器人</option><option value="usage-pro-exception">用量 · Pro 异常</option><option value="usage-unlimited">用量 · Unlimited</option><option value="usage-selfhosted">用量 · 自托管</option><option value="config">配置</option>
+</select><span class="grow">仅本地演示</span><button id="theme"></button></header>
+<div class="workspace"><div class="row"><strong id="workspaceName"></strong><span class="chip" id="workspacePlan"></span><span aria-hidden="true">▾</span></div></div>
+<div role="status" id="result"></div>
+<main></main>
+<dialog aria-labelledby="title"><form method="dialog"><h2 id="title"></h2><div id="content"></div><footer><button type="button" id="cancel">取消</button><button id="confirm"></button></footer></form></dialog>
+<script>
+const $ = selector => document.querySelector(selector);
+const picker = $('#scenario'), main = $('main'), modal = $('dialog'), result = $('#result');
+let workspace = 'Northstar', usage = 'usage-pro';
+const invites = ['lin-dev'];
+function themeLabel() { $('#theme').textContent = root.dataset.theme === 'dark' ? '切换浅色' : '切换深色' }
+$('#theme').onclick = () => { root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark'; themeLabel() };
+themeLabel();
+function ask(title, content, action, effect, tone = '') {
+  $('#title').textContent = title;
+  $('#content').innerHTML = content;
+  $('#confirm').disabled = false;
+  $('#confirm').textContent = action;
+  $('#confirm').className = tone;
+  $('#cancel').onclick = () => modal.close();
+  $('dialog form').onsubmit = event => {
+    event.preventDefault();
+    modal.close();
+    effect();
+  };
+  modal.showModal();
+}
+function pageHeader(isMembers) {
+  return `<div class="page-header"><div class="row"><h1>${isMembers ? '成员' : '工作区设置'}</h1>
+    ${isMembers ? '<span class="chip">1 / 5 席位</span><span class="grow"></span><button class="primary" id="invite">邀请成员</button>' : ''}</div>
+    ${isMembers ? '<p>本工作区的所有成员都能看到成员名单。</p>' : ''}</div>`;
+}
+function members() {
+  main.innerHTML = `${pageHeader(true)}
+  <section><h2>成员名单</h2><div class="row"><strong class="grow">bibi <small>（你）</small></strong><span class="chip">所有者</span><small>2026 年 9 月 1 日加入</small></div></section>`;
+  if (invites.length) {
+    main.insertAdjacentHTML('beforeend', '<section id="pending"><h2>待接受的邀请</h2></section>');
+    invites.forEach((login, i) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.innerHTML = '<strong class="grow"></strong><span>成员</span><small>12 月 23 日过期</small><button>撤销邀请</button>';
+      row.firstChild.textContent = login;
+      row.lastChild.onclick = () => { invites.splice(i,1); members(); $('#invite').focus(); result.textContent = `已撤销对 ${login} 的邀请。` };
+      $('#pending').append(row);
+    });
+  }
+  $('#invite').onclick = () => {
+    ask('邀请成员','<label>GitHub 登录名<input autofocus required pattern="[a-zA-Z0-9\\-]+" placeholder="例如 octocat"></label>', '发送邀请', () => {
+      const login = $('#content input').value;
+      invites.push(login); members(); $('#invite').focus(); result.textContent = `已模拟邀请 ${login}。`;
+    }, 'primary');
+    $('#content input').oninput = e => e.target.setCustomValidity(['bibi',...invites].some(x => x.toLowerCase() === e.target.value.toLowerCase()) ? '该用户已加入或已收到邀请。' : '');
+  };
+}
+function plan(id) {
+  const self = id === 'usage-selfhosted', unlimited = id === 'usage-unlimited';
+  const free = id === 'usage-free', exception = id === 'usage-pro-exception';
+  const metered = !self && !unlimited, pro = metered && !free;
+  if (self) return '<section><h2>本月审查用量</h2><div class="row"><div class="grow">自有机器人</div><span>80 次</span></div></section>';
+  const missing = id === 'usage-pro-not-designated';
+  const ownOnly = free || missing;
+  const total = free ? 100 : 1000, held = free ? 0 : 20;
+  const sharedRate = 0.25, ownRate = 0.05;
+  const sharedCount = ownOnly ? 0 : exception ? 3912 : 1512;
+  const ownCount = free ? 640 : missing ? 760 : 40;
+  const sharedCost = sharedCount * sharedRate, ownCost = ownCount * ownRate;
+  const used = sharedCost + ownCost, remaining = total - held - used;
+  const shared = ownOnly
+    ? `<div>共享机器人　<strong>${free ? '当前套餐不含' : '暂不可用'}</strong>
+       <p>${free ? '当前套餐不包含共享机器人。请使用工作区自有的 GitHub App，或迁移到包含共享机器人的套餐。' : '平台运营者尚未指定共享机器人。在此之前，工作区自有的 GitHub App 会继续审查拉取请求。'}</p></div>`
+    : `<div class="row"><div class="grow">共享机器人 <small class="ok">可用</small></div><span>${sharedCount} 次</span>${metered ? `<strong>${sharedCost} Credits</strong>` : ''}</div>`;
+  const help = `<div class="help"><button class="quiet" id="help" aria-describedby="accounting">统计说明</button>
+    <div role="tooltip" id="accounting" hidden>额度在审查开始时预留，完成后按实际用量结算。${ownOnly ? '' : `共享机器人每次消耗 ${sharedRate} Credits，`}自有密钥每次消耗 ${ownRate} Credits。</div></div>`;
+  const breakdown = `<section><div class="row"><h2 class="grow">本月审查用量</h2>${metered ? help : ''}</div>
+    ${shared}
+    <div class="row"><div class="grow">自有密钥（BYOK）</div><span>${ownCount} 次</span>${metered ? `<strong>${ownCost} Credits</strong>` : ''}</div></section>`;
+  const hero = `<div class="row"><div class="grow"><div class="row"><h1>${free ? 'Free' : unlimited ? 'Unlimited' : 'Pro'}</h1><span class="chip ${exception ? 'danger' : 'ok'}">${exception ? '付款逾期' : '使用中'}</span></div>
+    <p>${unlimited ? '每月额度无上限' : free ? '下次重置：2027 年 1 月 1 日' : '账单周期：2026 年 12 月 1 日至 12 月 31 日'}</p></div>
+    ${pro ? '<button id="manage">管理订阅</button><button aria-label="更多订阅操作" id="more">•••</button>' : ''}</div>`;
+  if (unlimited) return `<section>${hero}</section>${breakdown}`;
+  const alerts = exception ? `<div class="notice">付款逾期，宽限期至 12 月 19 日。请在「管理订阅」中更新付款方式。</div>
+    <div class="notice">已安排到期后取消。12 月 31 日结束后不再续订。</div>
+    <div class="notice danger">可用额度已用尽。需要额度的新审查已暂停。</div>` : '';
+  return `<section>${hero}</section>${alerts}<section><div><div class="row"><h2 class="grow">本月可用额度</h2><span><strong class="amount">${remaining}</strong>Credits</span></div>
+    <div class="track" aria-hidden="true"><span style="width:${used/total*100}%"></span><span class="hold" style="width:${held/total*100}%"></span></div>
+    <div class="row"><span class="grow">已用 ${used} / ${total} Credits</span>${held ? `<small>进行中的审查已预留 ${held} Credits，未计入可用额度</small>` : ''}</div></div></section>
+    ${breakdown}<section class="records"><h2>账单与额度记录</h2>
+    <div><div class="row"><strong class="grow">额度批次</strong>12 月 1 日发放 ${total} Credits</div><p>2027 年 1 月 1 日 00:00 到期（UTC）</p></div>
+    <div><div class="row"><strong class="grow">近期变动</strong><small>2026 年 12 月</small></div><div class="row"><span class="grow">16 日 · ${ownOnly ? '自有密钥' : '共享机器人'}审查</span>−${ownOnly ? ownRate : sharedRate} Credits</div><div class="row"><span class="grow">15 日 · 自有密钥审查</span>−${ownRate} Credits</div></div></section>`;
+}
+function configuration() {
+  return `<section><div class="row setting"><div class="grow"><h2>工作区名称</h2><p>成员在工作区切换器中看到的名称。</p></div><strong id="name"></strong><button id="edit">修改</button></div>
+    <form id="editor" hidden><label>新名称<input required maxlength="64"></label><p>演示：输入 Atlas 可模拟名称冲突。</p><span role="alert"></span><footer><button type="button" id="discard">取消</button><button class="primary" disabled>保存</button></footer></form>
+    <div class="row setting"><div class="grow"><h2>工作区默认审查策略</h2><p>未单独配置的仓库沿用此策略。</p></div><span>所有仓库</span><a href="/dashboard/northstar/repos/all?tab=settings">查看所有仓库设置 →</a></div></section>
+    <section class="danger"><div class="row"><div class="grow"><h2>危险操作</h2><p>删除工作区后，所有成员都将失去访问权限。此操作无法撤销。</p></div><button class="danger" id="remove">删除工作区</button></div></section>`;
+}
+function bindConfig() {
+  const editor = $('#editor'), field = $('#editor input'), edit = $('#edit');
+  $('#name').textContent = workspace;
+  edit.onclick = () => {
+    result.textContent = '';
+    editor.hidden = false; edit.hidden = true; $('#remove').disabled = true;
+    field.value = workspace; field.oninput(); field.select();
+  };
+  field.oninput = () => {
+    $('#editor .primary').disabled = !field.value.trim() || field.value.trim() === workspace;
+    $('[role=alert]').textContent = '';
+    field.removeAttribute('aria-invalid');
+  };
+  $('#discard').onclick = () => {
+    editor.hidden = true; edit.hidden = false; $('#remove').disabled = false; edit.focus();
+  };
+  editor.onsubmit = e => {
+    e.preventDefault();
+    if (field.value.trim() === 'Atlas') {
+      $('[role=alert]').textContent = '该名称已被使用，请换一个名称。'; field.setAttribute('aria-invalid','true'); field.focus(); return;
+    }
+    workspace = field.value.trim(); $('#workspaceName').textContent = $('#name').textContent = workspace; $('#discard').click(); result.textContent = '工作区名称已更新。';
+  };
+  $('#remove').onclick = () => {
+    ask('删除工作区？','<label>输入工作区名称 <strong></strong> 确认删除。<input required></label>', '确认删除', () => result.textContent = '已模拟删除，未更改实际数据。', 'danger');
+    $('#content strong').textContent = workspace;
+    $('#confirm').disabled = true;
+    $('#content input').oninput = e => $('#confirm').disabled = e.target.value !== workspace;
+  };
+  $('a').onclick = e => { e.preventDefault(); result.textContent = `演示目标：仓库 → 所有仓库 → 设置（${e.currentTarget.getAttribute('href')}）`; };
+}
+function bindHelp() {
+  const trigger = $('#help'), tip = $('#accounting');
+  const show = () => tip.hidden = false;
+  trigger.onfocus = trigger.onclick = trigger.parentElement.onmouseenter = show;
+  trigger.onblur = () => tip.hidden = true;
+  trigger.parentElement.onmouseleave = () => { if (document.activeElement !== trigger) tip.hidden = true };
+}
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('#accounting')) $('#accounting').hidden = true;
+});
+document.addEventListener('click', e => {
+  if (!e.target.closest('.help') && $('#accounting')) $('#accounting').hidden = true;
+});
+function render(id) {
+  picker.value = id;
+  if (!picker.value) picker.value = id = 'members';
+  result.textContent = '';
+  $('#workspaceName').textContent = workspace;
+  const pill = $('#workspacePlan');
+  pill.hidden = id === 'usage-selfhosted';
+  pill.textContent = pill.hidden ? '' : id === 'usage-free' ? 'Free' : id === 'usage-unlimited' ? 'Unlimited' : 'Pro';
+  main.className = id === 'members' ? '' : 'settings';
+  if (id === 'members') return members();
+  const config = id === 'config';
+  if (!config) usage = id;
+  main.innerHTML = `${pageHeader(false)}<nav aria-label="工作区设置"><button id="usage">${usage === 'usage-selfhosted' ? '审查用量' : '套餐与用量'}</button><button id="config">配置</button></nav>${config ? configuration() : plan(id)}`;
+  const current = config ? '#config' : '#usage';
+  $(current).setAttribute('aria-current','page');
+  for (const button of document.querySelectorAll('nav button')) button.onclick = () => {
+    if (button.hasAttribute('aria-current')) return;
+    render(button.id === 'config' ? 'config' : usage); $('#'+button.id).focus();
+  };
+  if (config) return bindConfig();
+  if ($('#help')) bindHelp();
+  if ($('#manage')) {
+    $('#manage').onclick = () => result.textContent = '演示：前往订阅管理页面，可更新付款方式。';
+    $('#more').onclick = () => ask('更多订阅操作','当前套餐将保留至 12 月 31 日。',id === 'usage-pro-exception' ? '已安排到期后取消' : '到期后取消', () => result.textContent = '演示：未向订阅服务提交变更。');
+  }
+}
+picker.onchange = () => render(picker.value);
+render(params.get('scenario') || 'members');
+</script>
+</body>
+</html>
