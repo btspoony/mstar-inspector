@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-16
+
+### Removed
+
+- 删除 `tests/spa/apps-page-faces.test.tsx` 中因 installation-only App 改造（`ae2326ed`）遗留的 claim 候选测试脚手架：已清空的 `pending account candidates ride on their card` describe 块、文件头注释中过时的 pending 候选描述、从未传入的 `claimWorkspaceId` 视图覆盖项，以及本地 `mountCards` 辅助函数中未使用的 `sent` / `text()` / `click()` 成员（连同其记录写请求的 fetch 桩）。测试断言、运行时行为与公开导出均不变，文件内其余 24 个测试全部通过。
+- 删除 inspector 的失效绑定（由包内 `tsc --noEmit --noUnusedLocals --noUnusedParameters` 发现）：`packages/runner/src/recheck.ts` 未使用的 `EvidenceSlice` 类型导入，以及 `tests/review/runtime-omp.test.ts` 中未使用的 `remainingOuterMs` / `remainingSoftMinutes` 导入。同时删除 `parseApps — a pending row without can_bind is shown, not dropped` describe 块：其三个测试与所测的 `pending_installations` 字段已在 `ae2326ed` 的 installation-only App 改造中移除，只剩两个未使用 fixture 和过时注释。因改动 runner 源码，`sandbox-image/Dockerfile` 中生成的 `# image-inputs:` 指纹已同步更新，镜像输入本身无其他变化。运行时行为、测试期望与公开导出均不变。
+- 删除 inspector 测试与 pipeline 中的失效声明（由包内 `tsc --noEmit --noUnusedLocals --noUnusedParameters` 发现）：`settleAttemptFailureCore` 从未读取的 `prepared` 参数（两处调用点已同步），以及 SPA token 测试中零断言循环里的 `source`。该测试唯一断言是 `52773e0b` 已刻意移除的散文锚点，故整个空测试删除；未使用的 `cause` 回调参数改名为 `_cause` 以符合未用参数惯例。运行时行为、测试期望与公开导出均不变。
+- 移除 dashboard、review、store 测试套件中未使用的局部变量：仅为副作用保留的绑定改为裸 await、一个未被调用的 claim 造数 helper、未使用的 store 构造与预算常量、一个失效的迁移 helper 导入，以及四处未使用的 run-input 捕获。
+- 移除 pipeline、workflow、worker、store、design-system 与 spa 测试套件中未使用的测试局部量：失效的导入与本地夹具、一个未使用的 payload 辅助函数，以及以 `_` 前缀标记的未用回调/辅助参数。不改生产代码与行为。
+
 ## [1.5.2] - 2026-12-13
 
 ### Removed
