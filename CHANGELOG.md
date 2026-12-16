@@ -8,6 +8,16 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-16
+
+### Removed
+
+- Removed the claim-candidate test scaffolding left behind in `tests/spa/apps-page-faces.test.tsx` by the installation-only App surfaces (`ae2326ed`): the now-empty `pending account candidates ride on their card` describe block, the stale header-comment clause about pending account candidates, the never-passed `claimWorkspaceId` view override, and the unused `sent` / `text()` / `click()` members of the local `mountCards` helper (with its write-tracking fetch stub). No test assertion, runtime behaviour or public export changes; the remaining 24 tests in the file pass unchanged.
+- Removed dead inspector bindings found with the package `tsc --noEmit --noUnusedLocals --noUnusedParameters` runs: the unused `EvidenceSlice` type import in `packages/runner/src/recheck.ts`, and the unused `remainingOuterMs` / `remainingSoftMinutes` imports in `tests/review/runtime-omp.test.ts`. Also deleted the `parseApps — a pending row without can_bind is shown, not dropped` describe block: its three tests and the `pending_installations` field they exercised were removed with the installation-only App surfaces in `ae2326ed`, leaving only two unused fixtures and an obsolete comment. `sandbox-image/Dockerfile`'s generated `# image-inputs:` fingerprint moved with the runner source edit; the image inputs themselves are otherwise unchanged. No runtime behaviour, test expectation or public export changes.
+- Removed dead declarations from the inspector tests and pipeline, found with the package `tsc --noEmit --noUnusedLocals --noUnusedParameters` runs: the never-read `prepared` parameter of `settleAttemptFailureCore` (both call sites updated) and the `source` binding inside a zero-assertion SPA token test. That test's only assertion was the prose pin deliberately retired in `52773e0b`, so the empty test is deleted. The unused `cause` callback parameter is renamed `_cause` to satisfy the unused-parameter convention. No runtime behaviour, test expectation or public export changes.
+- Removed unused locals from the dashboard, review, and store test suites: dead bindings kept only for their side effects (now bare awaits), an unused claim-seeding helper, an unused store constructor and budget constant, a dead migration helper import, and four unused run-input captures.
+- Removed unused test-only bindings across the pipeline, workflow, worker, store, design-system and spa suites: dead imports and local fixtures, an unused payload helper, and unused callback/helper parameters now marked with a leading underscore. No production code or behaviour changes.
+
 ## [1.5.2] - 2026-12-13
 
 ### Removed
