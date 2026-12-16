@@ -1231,7 +1231,7 @@ The billing ledger ("Plan & Usage") is the first load-more consumer of
 `src/spa/components/SettingsRow.tsx` is the workspace Configuration inline-edit
 row for the workspace name and the read-only policy link. It owns no component
 tokens: title, description, current value and a quiet ghost
-`编辑`/`Edit` action on the resting face; an inline `Input` on the editing face
+`修改`/`Edit` action on the resting face; an inline `Input` on the editing face
 with dirty-only primary `保存`/`Save`, `取消`/`Cancel`, Escape-to-cancel and
 focus restoration; validation on the trimmed draft; a persistent `role="alert"`
 with `aria-invalid` and the preserved draft on an error or conflict; and a

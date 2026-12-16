@@ -120,7 +120,7 @@ describe("the maintenance gate", () => {
     const page = await get(db, "/dashboard/acme/apps", MEMBER, true);
     expect(page.status).toBe(200);
     expect(await page.text()).not.toContain("Under maintenance");
-    expect((await get(db, "/dashboard/acme/api/settings/concurrency", MEMBER)).status).toBe(200);
+    expect((await get(db, "/dashboard/acme/api/members", MEMBER)).status).toBe(200);
   });
 
   test("the window is read once per request despite the two mounts", async () => {
