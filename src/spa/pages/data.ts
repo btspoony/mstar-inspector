@@ -3179,17 +3179,24 @@ export type ReviewUsageQuota = {
   profileFrom: string;
   resetOn: string;
 };
+export type ReviewUsagePlan = { id: string; name: string };
+export type ReviewUsageBreakdown = {
+  sharedCreditsMicros: number;
+  ownCreditsMicros: number;
+};
 /**
- * The settings usage card's payload: the UTC month, the two published-review
- * counts, the shared-bot row's state and the credit block. A drifted field
- * fails the parse into the card's error face instead of rendering an undefined
- * number.
+ * The Plan & Usage payload: the UTC month, the two published-review counts,
+ * the shared-bot row's state, the live plan, the month's actual consumed
+ * debits by source, and the legacy RP quota block. A drifted field fails the
+ * parse instead of rendering an undefined number.
  */
 export type ReviewUsage = {
   month: string;
   sharedReviews: number;
   ownReviews: number;
   sharedBot: "available" | "not-in-plan" | "not-designated";
+  plan: ReviewUsagePlan;
+  usageBreakdown: ReviewUsageBreakdown;
   quota: ReviewUsageQuota | null;
 };
 function parseReviewUsageQuota(value: unknown): ReviewUsageQuota | null {
@@ -3211,13 +3218,26 @@ function parseReviewUsageQuota(value: unknown): ReviewUsageQuota | null {
 }
 export function parseReviewUsage(data: unknown): ReviewUsage | null {
   if (!isRecord(data)) return null;
-  const { month, sharedReviews, ownReviews, sharedBot, quota } = data;
+  const { month, sharedReviews, ownReviews, sharedBot, plan, usageBreakdown, quota } = data;
   if (typeof month !== "string") return null;
   if (typeof sharedReviews !== "number" || typeof ownReviews !== "number") return null;
   if (sharedBot !== "available" && sharedBot !== "not-in-plan" && sharedBot !== "not-designated") return null;
+  if (!isRecord(plan) || typeof plan.id !== "string" || typeof plan.name !== "string") return null;
+  if (plan.id.length === 0 || plan.name.length === 0) return null;
+  if (!isRecord(usageBreakdown)) return null;
+  const { sharedCreditsMicros, ownCreditsMicros } = usageBreakdown;
+  if (!isCreditMicros(sharedCreditsMicros) || !isCreditMicros(ownCreditsMicros)) return null;
   const parsedQuota = quota === undefined || quota === null ? null : parseReviewUsageQuota(quota);
   if (quota !== undefined && quota !== null && parsedQuota === null) return null;
-  return { month, sharedReviews, ownReviews, sharedBot, quota: parsedQuota };
+  return {
+    month,
+    sharedReviews,
+    ownReviews,
+    sharedBot,
+    plan: { id: plan.id, name: plan.name },
+    usageBreakdown: { sharedCreditsMicros, ownCreditsMicros },
+    quota: parsedQuota,
+  };
 }
 export function splitModelChain(raw: string | null | undefined): string[] {
   if (!raw) return [];

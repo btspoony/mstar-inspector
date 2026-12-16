@@ -21,7 +21,7 @@ import { PullRequestsListView } from "../../src/spa/pages/AppPullRequestsTab";
 import type { AppsPayload, InsightsSummary, SettingsManagePayload, TokenUsagePayload } from "../../src/spa/pages/data";
 import { AppsView } from "../../src/spa/pages/AppsPage";
 import { LoginPage } from "../../src/spa/pages/LoginPage";
-import { MembersList, WorkspacePanel } from "../../src/spa/pages/MembersPage";
+import { MembersList, SeatChip } from "../../src/spa/pages/MembersPage";
 import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
 import {
   SettingsView,
@@ -292,12 +292,6 @@ const MEMBER = {
   created_at: "2026-01-02T03:04:05.678Z",
 };
 
-const WORKSPACE = {
-  plan: { id: "free", name: "Free" },
-  memberLimit: 5,
-  reviewAttemptsThisMonth: 12,
-  pendingInvites: 0,
-};
 
 const SUPPORT_VIEW = {
   workspace: { id: "ws_1", name: "Acme", slug: "acme", created_at: "2026-01-01 00:00:00" },
@@ -516,17 +510,17 @@ const SURFACES: readonly Surface[] = [
   },
   {
     name: "Members",
-    marker: t("en", "members.workspaceHeading"),
+    marker: t("en", "members.membersLabel"),
     render: () =>
       renderLight(
         createElement(
           "div",
           null,
-          createElement(WorkspacePanel, {
+          createElement(SeatChip, {
             locale: "en",
-            workspace: WORKSPACE,
             memberCount: 1,
-            deploymentMode: "self-hosted",
+            memberLimit: 5,
+            deploymentMode: "saas",
           }),
           createElement(MembersList, {
             locale: "en",

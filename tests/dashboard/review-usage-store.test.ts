@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { readReviewUsage, reviewUsageMonth } from "../../src/dashboard/review-usage-store";
+import {
+  readReviewUsage,
+  readReviewUsageBreakdown,
+  reviewUsageMonth,
+} from "../../src/dashboard/review-usage-store";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1, syncReviewBotColumn } from "../store/helpers";
 
 const NOVEMBER = reviewUsageMonth(new Date("2026-11-16T05:00:00Z"));
@@ -32,6 +36,49 @@ function seedReview(
     )
     .run(row.id, row.prNumber, row.id, row.reviewedAt, row.botId, row.targetId);
   syncReviewBotColumn(db);
+}
+
+function seedLot(db: TestD1, id: string, workspaceId: string): void {
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_lots (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence, catalog_version_id, source_ref, created_at)
+       VALUES (?, ?, 'free', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+    )
+    .run(id, workspaceId, "2026-11-01 00:00:00");
+}
+
+function seedConsume(
+  db: TestD1,
+  row: {
+    id: string;
+    workspaceId: string;
+    lotId: string | null;
+    amountMicros: number;
+    reviewId: string;
+    seq?: number;
+  },
+): void {
+  const seq = row.seq ?? 1;
+  db.raw
+    .prepare(
+      `INSERT OR IGNORE INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+       VALUES (?, ?, ?, ?, '2026-11-01 00:00:00')`,
+    )
+    .run(row.reviewId, seq, `usage-${row.id}`, row.workspaceId);
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, review_id, seq, execution_token, catalog_version_id, created_at)
+       VALUES (?, ?, ?, 'consume', ?, ?, ?, ?, NULL, '2026-11-02 09:00:00')`,
+    )
+    .run(
+      row.id,
+      row.workspaceId,
+      row.lotId,
+      row.amountMicros,
+      row.reviewId,
+      seq,
+      `token-${row.id}`,
+    );
 }
 
 function fixture(): TestD1 {
@@ -89,6 +136,62 @@ describe("reviewUsageMonth", () => {
       start: "2026-12-01 00:00:00",
       end: "2027-01-01 00:00:00",
     });
+  });
+});
+
+describe("readReviewUsageBreakdown", () => {
+  test("sums actual consume debits by target bot scope inside the UTC window only", async () => {
+    const db = fixture();
+    seedLot(db, "lot-alpha", "ws-alpha");
+    seedLot(db, "lot-gamma", "ws-gamma");
+    seedConsume(db, { id: "c-r1", workspaceId: "ws-alpha", lotId: "lot-alpha", amountMicros: -1_500_000, reviewId: "r1" });
+    seedConsume(db, { id: "c-r2", workspaceId: "ws-alpha", lotId: "lot-alpha", amountMicros: -250_000, reviewId: "r2" });
+    seedConsume(db, { id: "c-r5", workspaceId: "ws-alpha", lotId: "lot-alpha", amountMicros: -50_000, reviewId: "r5" });
+    seedConsume(db, { id: "c-r6", workspaceId: "ws-alpha", lotId: "lot-alpha", amountMicros: -20_000, reviewId: "r6" });
+    seedConsume(db, { id: "c-r3", workspaceId: "ws-alpha", lotId: "lot-alpha", amountMicros: -910_000, reviewId: "r3" });
+    seedConsume(db, { id: "c-r4", workspaceId: "ws-alpha", lotId: "lot-alpha", amountMicros: -920_000, reviewId: "r4" });
+    seedConsume(db, { id: "c-r7", workspaceId: "ws-alpha", lotId: "lot-alpha", amountMicros: -10_000, reviewId: "r7" });
+    seedConsume(db, { id: "c-r8", workspaceId: "ws-gamma", lotId: "lot-gamma", amountMicros: -30_000, reviewId: "r8" });
+    seedConsume(db, { id: "c-zero", workspaceId: "ws-alpha", lotId: null, amountMicros: 0, reviewId: "r5", seq: 2 });
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+         VALUES ('grant-lot-alpha', 'ws-alpha', 'lot-alpha', 'grant', 100000000, '2026-11-01 00:00:00')`,
+      )
+      .run();
+
+    expect(await readReviewUsageBreakdown(db, NOVEMBER, "ws-alpha")).toEqual({
+      sharedCreditsMicros: 1_750_000,
+      ownCreditsMicros: 70_000,
+    });
+    expect(await readReviewUsageBreakdown(db, NOVEMBER, "ws-gamma")).toEqual({
+      sharedCreditsMicros: 0,
+      ownCreditsMicros: 30_000,
+    });
+    expect(await readReviewUsageBreakdown(db, NOVEMBER, "ws-beta")).toEqual({
+      sharedCreditsMicros: 0,
+      ownCreditsMicros: 0,
+    });
+  });
+
+  test("a summed debit outside the safe integer domain is refused", async () => {
+    const db = fixture();
+    seedLot(db, "lot-alpha", "ws-alpha");
+    db.raw
+      .prepare(
+        "UPDATE billing_credit_lots SET granted_micros = 9223372036854775807, remaining_micros = 9223372036854775807 WHERE id = 'lot-alpha'",
+      )
+      .run();
+    seedConsume(db, {
+      id: "c-huge",
+      workspaceId: "ws-alpha",
+      lotId: "lot-alpha",
+      amountMicros: -9_007_199_254_740_992,
+      reviewId: "r1",
+    });
+    await expect(readReviewUsageBreakdown(db, NOVEMBER, "ws-alpha")).rejects.toThrow(
+      /safe integer micro-Credit domain/,
+    );
   });
 });
 

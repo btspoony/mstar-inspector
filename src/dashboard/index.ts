@@ -172,7 +172,12 @@ import {
   workspacePlanStatement,
   type PlanLimits,
 } from "./entitlement";
-import { readReviewUsage, reviewUsageMonth } from "./review-usage-store";
+import {
+  readReviewUsage,
+  readReviewUsageBreakdown,
+  reviewUsageMonth,
+  type ReviewUsageBreakdown,
+} from "./review-usage-store";
 import { readWorkspaceQuota } from "./quota-faces";
 import {
   decodeWorkspaceQuotaProfileWithPlans,
@@ -2495,10 +2500,14 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
   // Only the usage aggregates ride the caller's replica bookmark. The plan,
   // the shared-bot designation, and the quota profile/ceiling are LIVE
   // configuration: a replica may still answer the previous plan.
-  const [rows, plan, sharedBots] = await Promise.all([
+  const emptyBreakdown: ReviewUsageBreakdown = { sharedCreditsMicros: 0, ownCreditsMicros: 0 };
+  const [rows, plan, sharedBots, usageBreakdown] = await Promise.all([
     readReviewUsage(readDb, window, scope.workspaceId),
     resolveWorkspacePlan(db, scope.workspaceId, mode, { includeAppCaps: false }),
     createReviewBotsStore(db).listSharedBots(scope.workspaceId),
+    mode === "saas"
+      ? readReviewUsageBreakdown(readDb, window, scope.workspaceId)
+      : Promise.resolve(emptyBreakdown),
   ]);
   const row = rows[0];
   if (!row) return await tenantNotFound(c);
@@ -2509,6 +2518,8 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
     sharedReviews: row.sharedReviews,
     ownReviews: row.ownReviews,
     sharedBot: sharedBotAvailability(plan, sharedBots.length > 0),
+    plan: { id: plan.id, name: plan.name },
+    usageBreakdown,
     quota,
   });
 };

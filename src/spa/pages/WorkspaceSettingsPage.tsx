@@ -8,8 +8,7 @@ import { usePathname } from "../router";
 import { workspaceRefOf } from "../routes";
 import { workspaceMembershipForRef } from "../shell";
 import { useLiveMemberships } from "../workspace-memberships";
-import { ReviewUsageCard } from "./ReviewUsageCard";
-import { WorkspaceBillingCard } from "./WorkspaceBillingCard";
+import { WorkspacePlanUsage } from "./WorkspacePlanUsage";
 import {
   WorkspaceCheckMinScoreCard,
   WorkspaceConcurrencyCard,
@@ -40,23 +39,18 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
           variant="line"
           className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"
         >
-          <TabsTrigger value="quota">{t(boot.locale, "workspace.tabQuota")}</TabsTrigger>
+          <TabsTrigger value="quota">
+            {t(boot.locale, boot.deploymentMode === "self-hosted" ? "workspace.usageHeading" : "workspace.tabPlanUsage")}
+          </TabsTrigger>
           <TabsTrigger value="configuration">{t(boot.locale, "workspace.tabConfiguration")}</TabsTrigger>
         </TabsList>
         <TabsContent value="quota" forceMount>
-          <ReviewUsageCard
+          <WorkspacePlanUsage
             key={ref ?? ""}
             locale={boot.locale}
             deploymentMode={boot.deploymentMode}
+            canManage={canManage}
           />
-          {boot.deploymentMode === "self-hosted" ? null : (
-            <WorkspaceBillingCard
-              key={`billing-${ref ?? ""}`}
-              locale={boot.locale}
-              deploymentMode={boot.deploymentMode}
-              canManage={canManage}
-            />
-          )}
         </TabsContent>
         <TabsContent value="configuration" forceMount>
           {isActivated("configuration") ? (

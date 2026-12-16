@@ -32,18 +32,51 @@ const boot: SpaBoot = {
   memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 
+const usage = (beta = false) => ({
+  month: "2026-11",
+  sharedReviews: beta ? 3 : 12,
+  ownReviews: 0,
+  sharedBot: "available",
+  plan: { id: beta ? "free" : "pro", name: beta ? "Free" : "Pro" },
+  usageBreakdown: beta
+    ? { sharedCreditsMicros: 0, ownCreditsMicros: 10_000_000 }
+    : { sharedCreditsMicros: 15_000_000, ownCreditsMicros: 1_500_000 },
+  quota: QUOTA,
+});
+
+const billing = (beta = false) => ({
+  workspaceId: beta ? "ws_beta" : "ws_acme",
+  plan: { id: beta ? "free" : "pro", name: beta ? "Free" : "Pro" },
+  subscription: {
+    status: "active",
+    paymentStatus: "current",
+    currentPeriodStart: "2026-11-15T00:00:00.000Z",
+    currentPeriodEnd: "2026-12-15T00:00:00.000Z",
+    cancelAtPeriodEnd: false,
+    graceUntil: null,
+  },
+  credits: {
+    balanceMicros: beta ? 40_000_000 : 83_500_000,
+    reservedMicros: 0,
+    includedRemainingMicros: beta ? 40_000_000 : 83_500_000,
+  },
+  lots: [],
+  ledger: [],
+  updatedAt: "2026-11-16T00:00:00.000Z",
+});
+
 function stubPageFetch(): typeof fetch {
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) => {
     const url = String(input);
     if (url.endsWith("/api/settings/review-usage")) {
-      return json({
-        month: "2026-11",
-        sharedReviews: 12,
-        ownReviews: 0,
-        sharedBot: "available",
-        quota: QUOTA,
-      });
+      return json(usage(url.startsWith("/dashboard/ws_beta/")));
+    }
+    if (url.endsWith("/api/billing")) {
+      return json(billing(url.startsWith("/dashboard/ws_beta/")));
+    }
+    if (url.includes("/api/billing/ledger")) {
+      return json({ items: [], nextCursor: null });
     }
     if (url.endsWith("/api/settings/concurrency")) {
       return json({ concurrency: 8, min: 1, max: 32, degraded: false });
@@ -70,6 +103,12 @@ async function click(win: Window, node: DomElement | null | undefined): Promise<
   await act(async () => {});
 }
 
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) {
+    await act(async () => {});
+  }
+}
+
 const pageTabs = (container: DomElement): DomElement[] => [
   ...container.querySelectorAll('[role="tab"]'),
 ];
@@ -83,7 +122,7 @@ async function mountPage(locale: SpaBoot["locale"]) {
   await act(async () =>
     root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, locale } })),
   );
-  await act(async () => {});
+  await flush();
   return {
     win,
     container: container as unknown as DomElement,
@@ -96,15 +135,20 @@ async function mountPage(locale: SpaBoot["locale"]) {
 }
 
 describe("workspace settings tabs", () => {
-  test("both faces are in the bar, quota first, and neither ever prints the wire's unit", async () => {
+  test("both faces are in the bar, plan usage first, and neither ever prints the wire's unit", async () => {
     for (const locale of ["en", "zh_CN"] as const) {
       const page = await mountPage(locale);
       expect(pageTabs(page.container).map((tab) => tab.textContent)).toEqual([
-        t(locale, "workspace.tabQuota"),
+        t(locale, "workspace.tabPlanUsage"),
         t(locale, "workspace.tabConfiguration"),
       ]);
-      expect(page.container.textContent).toContain("37.50 / 100.00");
-      expect(page.container.textContent ?? "").not.toMatch(/\bRP\b/);
+      expect(page.container.textContent).toContain("Pro");
+      expect(page.container.textContent).toContain(
+        t(locale, "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }),
+      );
+      const content = page.container.textContent ?? "";
+      expect(content).not.toMatch(/\bRP\b/);
+      expect(content).not.toMatch(/quota version|v2/i);
       await page.close();
     }
   });
@@ -114,10 +158,10 @@ describe("workspace settings tabs", () => {
     const [quotaTab, configurationTab] = pageTabs(page.container);
     const panels = () => [...page.container.querySelectorAll('[data-slot="tabs-content"]')];
 
-    // Opening the page fills the quota face alone: the configuration cards
+    // Opening the page fills the plan/usage face alone: the configuration cards
     // (and their reads) wait for the tab.
     expect(panels().map((node) => node.getAttribute("data-state"))).toEqual(["active", "inactive"]);
-    expect(panels()[0]!.textContent).toContain(t("en", "workspace.quotaCreditsLabel"));
+    expect(panels()[0]!.textContent).toContain(t("en", "workspace.planUsageAllowanceHeading"));
     expect(panels()[1]!.textContent).toBe("");
     expect(page.container.textContent ?? "").not.toContain(t("en", "workspace.concurrencyHeading"));
 
@@ -126,7 +170,7 @@ describe("workspace settings tabs", () => {
     const configuration = panels()[1]!;
     expect(configuration.textContent).toContain(t("en", "workspace.concurrencyHeading"));
     expect(configuration.textContent).toContain(t("en", "workspace.nameHeading"));
-    expect(panels()[0]!.textContent).toContain("37.50 / 100.00");
+    expect(panels()[0]!.textContent).toContain("83.50 Credits");
 
     await click(page.win, quotaTab);
     expect(panels().map((node) => node.getAttribute("data-state"))).toEqual(["active", "inactive"]);
@@ -143,9 +187,9 @@ describe("workspace settings tabs", () => {
     globalThis.fetch = (async (input: unknown) => {
       const url = String(input);
       calls.push(url);
-      if (url.endsWith("/api/settings/review-usage")) {
-        return json({ month: "2026-11", sharedReviews: 12, ownReviews: 0, sharedBot: "available", quota: QUOTA });
-      }
+      if (url.endsWith("/api/settings/review-usage")) return json(usage());
+      if (url.endsWith("/api/billing")) return json(billing());
+      if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
       if (url.endsWith("/api/settings/concurrency")) {
         return json({ concurrency: 8, min: 1, max: 32, degraded: false });
       }
@@ -159,12 +203,13 @@ describe("workspace settings tabs", () => {
     const root = createRoot(container as unknown as Element);
     try {
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
-      await act(async () => {});
-      // The quota face owns two reads at first paint: the review usage and the
-      // SaaS Credits/subscription card.
+      await flush();
+      // The first paint owns the plan/usage face's review usage, billing and
+      // ledger reads.
       expect(calls).toEqual([
         "/dashboard/ws_acme/api/settings/review-usage",
         "/dashboard/ws_acme/api/billing",
+        "/dashboard/ws_acme/api/billing/ledger",
       ]);
 
       const tabs = () => [...container.querySelectorAll('[role="tab"]')];
@@ -183,38 +228,14 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("switching the workspace reloads the quota face with the new workspace's spend", async () => {
-    const betaQuota = {
-      ...QUOTA,
-      usedRp: 400,
-      limitRp: 1000,
-      sharedRp: 300,
-      byokRp: 100,
-      rpPerCredit: 10,
-    };
+  test("switching the workspace reloads the plan usage face with the new workspace's data", async () => {
     const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const realFetch = globalThis.fetch;
+    const realFetch = stubPageFetch();
     const calls: string[] = [];
-    globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      calls.push(url);
-      if (url.endsWith("/api/settings/review-usage")) {
-        const beta = url.startsWith("/dashboard/ws_beta/");
-        return json({
-          month: "2026-11",
-          sharedReviews: beta ? 3 : 12,
-          ownReviews: 0,
-          sharedBot: "available",
-          quota: beta ? betaQuota : QUOTA,
-        });
-      }
-      if (url.endsWith("/api/settings/concurrency")) {
-        return json({ concurrency: 8, min: 1, max: 32, degraded: false });
-      }
-      if (url.endsWith("/api/settings/check-min-score")) {
-        return json({ min_score: 60, min: 3, max: 100, degraded: false });
-      }
-      return json({ grants: [] });
+    const wrapped = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      calls.push(String(input));
+      return wrapped(input as RequestInfo, init);
     }) as unknown as typeof fetch;
 
     const container = win.document.createElement("div");
@@ -235,23 +256,29 @@ describe("workspace settings tabs", () => {
           }),
         ),
       );
-      await act(async () => {});
-      expect(text()).toContain("37.50 / 100.00");
-      expect(text()).toContain("31.00");
+      await flush();
+      expect(text()).toContain("83.50 Credits");
+      expect(text()).toContain(
+        t("en", "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }),
+      );
 
       await act(async () => {
         win.history.pushState(null, "", "/dashboard/ws_beta/settings");
         win.dispatchEvent(new win.Event("popstate"));
       });
-      await act(async () => {});
+      await flush();
 
       expect(calls).toContain("/dashboard/ws_beta/api/settings/review-usage");
       expect(calls).toContain("/dashboard/ws_beta/api/billing");
       expect(calls.filter((url) => url === "/dashboard/ws_beta/api/billing")).toHaveLength(1);
-      expect(text()).toContain("40.00 / 100.00");
-      expect(text()).toContain("30.00");
-      expect(text()).not.toContain("37.50 / 100.00");
-      expect(text()).not.toContain("31.00");
+      expect(text()).toContain("40.00 Credits");
+      expect(text()).toContain(
+        t("en", "workspace.planUsageUsedOfTotal", { used: "10.00", total: "50.00" }),
+      );
+      expect(text()).not.toContain("83.50 Credits");
+      expect(text()).not.toContain(
+        t("en", "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }),
+      );
 
       await act(async () => root.unmount());
     } finally {
@@ -260,7 +287,7 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("the billing card rides the quota face only in SaaS, and self-hosted starts no billing read", async () => {
+  test("the plan usage face rides the quota tab only in SaaS, and self-hosted starts no billing read", async () => {
     for (const [deploymentMode, present] of [
       ["saas", true],
       ["self-hosted", false],
@@ -269,7 +296,11 @@ describe("workspace settings tabs", () => {
       const realFetch = globalThis.fetch;
       const calls: string[] = [];
       globalThis.fetch = (async (input: unknown) => {
-        calls.push(String(input));
+        const url = String(input);
+        calls.push(url);
+        if (url.endsWith("/api/settings/review-usage")) return json(usage());
+        if (url.endsWith("/api/billing")) return json(billing());
+        if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
         return json({ grants: [] });
       }) as unknown as typeof fetch;
       const container = win.document.createElement("div");
@@ -279,10 +310,16 @@ describe("workspace settings tabs", () => {
         await act(async () =>
           root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, deploymentMode } })),
         );
-        await act(async () => {});
+        await flush();
         const text = container.textContent ?? "";
-        expect(text.includes(t("en", "workspace.billingHeading")), deploymentMode).toBe(present);
+        expect(text.includes(t("en", "workspace.planUsageRecordsHeading")), deploymentMode).toBe(present);
         expect(calls.includes("/dashboard/ws_acme/api/billing"), deploymentMode).toBe(present);
+        expect(calls.includes("/dashboard/ws_acme/api/billing/ledger"), deploymentMode).toBe(present);
+        expect(
+          text.includes(
+            t("en", deploymentMode === "self-hosted" ? "workspace.usageHeading" : "workspace.tabPlanUsage"),
+          ),
+        ).toBe(true);
       } finally {
         await act(async () => root.unmount());
         globalThis.fetch = realFetch;
@@ -305,6 +342,7 @@ describe("workspace settings tabs", () => {
           }),
         ),
       );
+      await flush();
       await click(win, pageTabs(container)[1]);
       expect(container.textContent).toContain(t("en", "workspace.settingsOwnerOnly"));
     } finally {

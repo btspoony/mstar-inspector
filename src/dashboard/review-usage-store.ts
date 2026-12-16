@@ -69,6 +69,64 @@ const REVIEW_USAGE_COUNT_SQL = `
     FROM workspaces w
    WHERE w.deleted_at IS NULL AND ${usageSearchSql("?1")}`;
 
+const REVIEW_USAGE_BREAKDOWN_SQL = `
+  SELECT
+    CAST(COALESCE(SUM(CASE WHEN b.scope =  'shared' THEN -e.amount_micros ELSE 0 END), 0) AS TEXT) AS shared_credits,
+    CAST(COALESCE(SUM(CASE WHEN b.scope <> 'shared' THEN -e.amount_micros ELSE 0 END), 0) AS TEXT) AS own_credits
+    FROM billing_credit_entries e
+    JOIN reviews r ON r.id = e.review_id
+    LEFT JOIN review_targets t ON t.id = r.target_id
+    LEFT JOIN review_bots b ON b.id = t.app_id
+   WHERE e.workspace_id = ?3
+     AND e.kind = 'consume'
+     AND r.reviewed_at >= ?1 AND r.reviewed_at < ?2`;
+
+const MAX_SAFE_MICROS = BigInt(Number.MAX_SAFE_INTEGER);
+
+function exactUsageMicros(value: string, label: string): number {
+  let micros: bigint;
+  try {
+    micros = BigInt(value);
+  } catch {
+    throw new Error(`review usage ${label} '${value}' is not an exact integer`);
+  }
+  if (micros < 0n || micros > MAX_SAFE_MICROS) {
+    throw new Error(`review usage ${label} ${value} is outside the safe integer micro-Credit domain`);
+  }
+  return Number(micros);
+}
+
+/** One workspace's actual consumed ledger debits for the UTC review window. */
+export type ReviewUsageBreakdown = {
+  sharedCreditsMicros: number;
+  ownCreditsMicros: number;
+};
+
+type ReviewUsageBreakdownRow = {
+  shared_credits: string;
+  own_credits: string;
+};
+
+/**
+ * The month's consumed Credits, attributed by each review's target bot scope.
+ * The statement sums signed ledger debits as text so a sum past the safe
+ * integer domain is refused instead of rounded; values are never count × rate.
+ */
+export async function readReviewUsageBreakdown(
+  db: DashboardD1,
+  window: ReviewUsageMonth,
+  workspaceId: string,
+): Promise<ReviewUsageBreakdown> {
+  const row = await db
+    .prepare(REVIEW_USAGE_BREAKDOWN_SQL)
+    .bind(window.start, window.end, workspaceId)
+    .first<ReviewUsageBreakdownRow>();
+  return {
+    sharedCreditsMicros: exactUsageMicros(row?.shared_credits ?? "0", "sharedCreditsMicros"),
+    ownCreditsMicros: exactUsageMicros(row?.own_credits ?? "0", "ownCreditsMicros"),
+  };
+}
+
 type ReviewUsageRow = {
   workspace_id: string;
   workspace_name: string;

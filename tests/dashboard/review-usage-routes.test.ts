@@ -116,6 +116,11 @@ function fixture(): TestD1 {
   const ownTarget = seedTarget(db, "bot-own", { workspaceId: "ws-acme" });
   const otherTarget = seedTarget(db, "bot-other", { workspaceId: "ws-other" });
 
+  seed(
+    db,
+    `INSERT INTO billing_credit_lots (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence, catalog_version_id, source_ref, created_at)
+     VALUES ('lot-acme', 'ws-acme', 'free', 50000000, 50000000, NULL, 1, NULL, NULL, '2026-10-01 00:00:00')`,
+  );
   seedReviewNow(db, "r-acme-shared-1", 1, sharedTarget, "bot-shared");
   seedReviewNow(db, "r-acme-shared-2", 2, sharedTarget, "bot-shared");
   seedReviewNow(db, "r-acme-own", 3, ownTarget, "bot-own");
@@ -137,6 +142,8 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
       sharedReviews: 2,
       ownReviews: 1,
       sharedBot: "available",
+      plan: { id: "pro", name: "Pro" },
+      usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
       quota: {
         usedRp: 0,
         limitRp: 20000,
@@ -149,6 +156,41 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
       },
     });
     expect(JSON.stringify(body)).not.toContain("ws-other");
+  });
+
+  test("usageBreakdown sums this workspace's actual consume debits by target bot scope", async () => {
+    const db = fixture();
+    for (const [reviewId, seq, amount, token] of [
+      ["r-acme-shared-1", 1, -250000, "token-shared-1"],
+      ["r-acme-shared-2", 1, -750000, "token-shared-2"],
+      ["r-acme-own", 1, -50000, "token-own"],
+    ] as const) {
+      seed(
+        db,
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES (?, ?, ?, 'ws-acme', ?)`,
+        reviewId,
+        seq,
+        token,
+        new Date().toISOString(),
+      );
+      seed(
+        db,
+        `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, review_id, seq, execution_token, catalog_version_id, created_at)
+         VALUES (?, 'ws-acme', 'lot-acme', 'consume', ?, ?, ?, ?, NULL, ?)`,
+        `consume-${token}`,
+        amount,
+        reviewId,
+        seq,
+        token,
+        new Date().toISOString(),
+      );
+    }
+    const res = await getUsage(db, "ws-acme", "frank");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { usageBreakdown: unknown; plan: unknown };
+    expect(body.usageBreakdown).toEqual({ sharedCreditsMicros: 1_000_000, ownCreditsMicros: 50_000 });
+    expect(body.plan).toEqual({ id: "pro", name: "Pro" });
   });
 
   test("the credit block reads the month's RP, its source split and the judging profile", async () => {
@@ -208,7 +250,13 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
       withSpaAssets(envFor(db, { DEPLOYMENT_MODE: "self-hosted" })),
     );
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ quota: null, sharedReviews: 2, ownReviews: 1 });
+    expect(await res.json()).toMatchObject({
+      quota: null,
+      sharedReviews: 2,
+      ownReviews: 1,
+      plan: { id: "unlimited", name: "Unlimited" },
+      usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+    });
   });
 
   test("a caller who is not a member of the addressed workspace gets the tenant 404", async () => {

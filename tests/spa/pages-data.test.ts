@@ -590,6 +590,8 @@ describe("members/apps/settings parsers", () => {
       sharedReviews: 12,
       ownReviews: 3,
       sharedBot: "available",
+      plan: { id: "pro", name: "Pro" },
+      usageBreakdown: { sharedCreditsMicros: 1_750_000, ownCreditsMicros: 70_000 },
       quota: {
         usedRp: 750,
         limitRp: 2000,
@@ -602,8 +604,22 @@ describe("members/apps/settings parsers", () => {
       },
     };
     expect(parseReviewUsage(usage)?.quota).toEqual(usage.quota);
+    expect(parseReviewUsage(usage)?.plan).toEqual(usage.plan);
+    expect(parseReviewUsage(usage)?.usageBreakdown).toEqual(usage.usageBreakdown);
     expect(parseReviewUsage({ ...usage, quota: { ...usage.quota, limitRp: null } })?.quota?.limitRp).toBeNull();
     expect(parseReviewUsage({ ...usage, quota: { ...usage.quota, resetOn: undefined } })).toBeNull();
+    const { plan: _plan, ...withoutPlan } = usage;
+    const { usageBreakdown: _breakdown, ...withoutBreakdown } = usage;
+    expect(parseReviewUsage(withoutPlan)).toBeNull();
+    expect(parseReviewUsage(withoutBreakdown)).toBeNull();
+    expect(parseReviewUsage({ ...usage, plan: { id: "", name: "Pro" } })).toBeNull();
+    for (const usageBreakdown of [
+      { sharedCreditsMicros: -1, ownCreditsMicros: 0 },
+      { sharedCreditsMicros: 0, ownCreditsMicros: 1.5 },
+      { sharedCreditsMicros: 2 ** 53, ownCreditsMicros: 0 },
+    ]) {
+      expect(parseReviewUsage({ ...usage, usageBreakdown })).toBeNull();
+    }
   });
 
   test("parseSettings (identity-only face) requires the D4 identity set — created_at joins the required keys", () => {

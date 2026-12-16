@@ -1,0 +1,597 @@
+import { describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import type { Element as DomElement, Window } from "happy-dom";
+import { t, type Locale } from "../../src/i18n";
+import type { SpaBoot } from "../../src/spa/boot";
+import { WorkspacePlanUsage } from "../../src/spa/pages/WorkspacePlanUsage";
+import { installDom } from "./dom";
+
+const PATH = "http://localhost/dashboard/ws_acme/settings";
+const BASE = "/dashboard/ws_acme";
+
+type Call = { url: string; method: string; body: string };
+type Handler = (call: Call) => Response | undefined;
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+const usagePayload = (overrides: Record<string, unknown> = {}) => ({
+  month: "2026-11",
+  sharedReviews: 12,
+  ownReviews: 3,
+  sharedBot: "available",
+  plan: { id: "pro", name: "Pro" },
+  usageBreakdown: { sharedCreditsMicros: 15_000_000, ownCreditsMicros: 1_500_000 },
+  quota: null,
+  ...overrides,
+});
+
+const billingPayload = (overrides: Record<string, unknown> = {}) => ({
+  workspaceId: "ws_acme",
+  plan: { id: "pro", name: "Pro" },
+  subscription: {
+    status: "active",
+    paymentStatus: "current",
+    currentPeriodStart: "2026-11-15T00:00:00.000Z",
+    currentPeriodEnd: "2026-12-15T00:00:00.000Z",
+    cancelAtPeriodEnd: false,
+    graceUntil: null,
+  },
+  credits: {
+    balanceMicros: 83_500_000,
+    reservedMicros: 5_000_000,
+    includedRemainingMicros: 83_500_000,
+  },
+  lots: [
+    {
+      id: "lot-1",
+      source: "subscription",
+      grantedMicros: 100_000_000,
+      remainingMicros: 83_500_000,
+      expiresAt: "2026-12-15T00:00:00.000Z",
+      createdAt: "2026-11-15T00:00:00.000Z",
+    },
+  ],
+  ledger: [],
+  updatedAt: "2026-11-16T00:00:00.000Z",
+  ...overrides,
+});
+
+const LEDGER_PAGE_1 = {
+  items: [
+    {
+      id: "e1",
+      lotId: "lot-1",
+      lotSource: "subscription",
+      kind: "consume",
+      amountMicros: -1_250_000,
+      createdAt: "2026-11-16T08:00:00.000Z",
+    },
+    {
+      id: "e2",
+      lotId: null,
+      lotSource: null,
+      kind: "grant",
+      amountMicros: 10_000_000,
+      createdAt: "2026-11-15T00:00:00.000Z",
+    },
+  ],
+  nextCursor: "v1.cursor-1",
+};
+
+const LEDGER_PAGE_2 = {
+  items: [
+    {
+      id: "e3",
+      lotId: "lot-1",
+      lotSource: "subscription",
+      kind: "consume",
+      amountMicros: -50_000,
+      createdAt: "2026-11-14T00:00:00.000Z",
+    },
+  ],
+  nextCursor: null,
+};
+
+function defaultHandler(
+  options: {
+    usage?: Record<string, unknown>;
+    billing?: Record<string, unknown>;
+    ledger?: (call: Call, count: number) => Response | undefined;
+  } = {},
+): (call: Call) => Response | undefined {
+  let ledgerCalls = 0;
+  return (call) => {
+    if (call.url.endsWith("/api/settings/review-usage")) {
+      return json(options.usage ?? usagePayload());
+    }
+    if (call.url.endsWith("/api/billing")) {
+      return json(options.billing ?? billingPayload());
+    }
+    if (call.url.includes("/api/billing/ledger")) {
+      ledgerCalls += 1;
+      const custom = options.ledger?.(call, ledgerCalls);
+      if (custom !== undefined) return custom;
+      return json(LEDGER_PAGE_1);
+    }
+    return undefined;
+  };
+}
+
+async function click(win: Window, node: unknown): Promise<void> {
+  if (node === null || typeof node !== "object" || !("dispatchEvent" in node)) return;
+  const target = node as DomElement;
+  await act(async () => {
+    target.dispatchEvent(
+      new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }) as never,
+    );
+  });
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) {
+    await act(async () => {});
+  }
+}
+
+async function mount(options: {
+  locale?: Locale;
+  deploymentMode?: SpaBoot["deploymentMode"];
+  canManage?: boolean;
+  respond?: Handler;
+}) {
+  const locale = options.locale ?? "en";
+  const deploymentMode = options.deploymentMode ?? "saas";
+  const { win, cleanup } = installDom(PATH);
+  (win as unknown as { __BOOT__?: SpaBoot }).__BOOT__ = {
+    locale,
+    login: "dana",
+    name: "Dana",
+    workspaceRef: "ws_acme",
+    deploymentMode,
+    memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+  };
+  const calls: Call[] = [];
+  const assigned: string[] = [];
+  const realFetch = globalThis.fetch;
+  const realAssign = win.location.assign.bind(win.location);
+  win.location.assign = (url: string | URL) => void assigned.push(String(url));
+  const handler = options.respond ?? defaultHandler();
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const call: Call = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: String(init?.body ?? ""),
+    };
+    calls.push(call);
+    const response = handler(call);
+    if (response !== undefined) return response;
+    return json({ error: "unhandled" }, 404);
+  }) as unknown as typeof fetch;
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  await act(async () =>
+    root.render(
+      createElement(WorkspacePlanUsage, {
+        locale,
+        deploymentMode,
+        canManage: options.canManage ?? true,
+      }),
+    ),
+  );
+  await flush();
+  const node = container as unknown as DomElement;
+  return {
+    win,
+    calls,
+    assigned,
+    node,
+    text: () => node.textContent ?? "",
+    buttonByText(label: string) {
+      return [...node.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === label) ?? null;
+    },
+    async close() {
+      await act(async () => root.unmount());
+      win.location.assign = realAssign;
+      globalThis.fetch = realFetch;
+      cleanup();
+    },
+  };
+}
+
+describe("WorkspacePlanUsage — commercial states", () => {
+  test("Free shows plan/reset/allowance, shared-bot guidance, own-key credits and visible records", async () => {
+    const view = await mount({
+      locale: "zh_CN",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "free", name: "Free" },
+          sharedBot: "not-in-plan",
+          sharedReviews: 0,
+          ownReviews: 640,
+          usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 32_000_000 },
+        }),
+        billing: billingPayload({
+          plan: { id: "free", name: "Free" },
+          credits: { balanceMicros: 68_000_000, reservedMicros: 0, includedRemainingMicros: 68_000_000 },
+          lots: [
+            {
+              id: "free-lot",
+              source: "free",
+              grantedMicros: 100_000_000,
+              remainingMicros: 68_000_000,
+              expiresAt: "2026-12-01T00:00:00.000Z",
+              createdAt: "2026-11-01T00:00:00.000Z",
+            },
+          ],
+        }),
+        ledger: () => json({ items: LEDGER_PAGE_1.items.slice(0, 1), nextCursor: null }),
+      }),
+    });
+    try {
+      const text = view.text();
+      expect(text).toContain("Free");
+      expect(text).toContain(t("zh_CN", "workspace.billingStatusActive"));
+      expect(text).toContain(t("zh_CN", "workspace.planUsageResetOn", { date: "2026-12-01" }));
+      expect(text).toContain(t("zh_CN", "workspace.planUsageAllowanceHeading"));
+      expect(text).toContain("68.00 Credits");
+      expect(text).toContain(t("zh_CN", "workspace.planUsageUsedOfTotal", { used: "32.00", total: "100.00" }));
+      expect(text).toContain(t("zh_CN", "workspace.usageNotInPlan"));
+      expect(text).toContain(t("zh_CN", "workspace.usageNotInPlanHint"));
+      expect(text).toContain(t("zh_CN", "workspace.planUsageOwnLabel"));
+      expect(text).toContain("640");
+      expect(text).toContain("32.00 Credits");
+      expect(text).toContain(t("zh_CN", "workspace.planUsageRecordsHeading"));
+      expect(text).toContain(t("zh_CN", "workspace.billingLotSourceFree"));
+      expect(text).toContain(t("zh_CN", "workspace.billingLedgerKindConsume"));
+      expect(text).toContain("-1.25 Credits");
+      expect(text).not.toContain(t("zh_CN", "workspace.billingManage"));
+      expect(text).not.toContain(t("zh_CN", "workspace.billingCancel"));
+      expect(text).not.toMatch(/\bRP\b/);
+      expect(view.node.querySelector("details")).toBeNull();
+      expect(view.calls.some((call) => call.url === `${BASE}/api/billing/ledger`)).toBe(true);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("Pro shows plan/status/period, manage + overflow, allowance, reserved note, both usage rows and records", async () => {
+    const view = await mount({ locale: "en" });
+    try {
+      const text = view.text();
+      expect(text).toContain("Pro");
+      expect(text).toContain(t("en", "workspace.billingStatusActive"));
+      expect(text).toContain(
+        t("en", "workspace.billingPeriodValue", { start: "2026-11-15", end: "2026-12-15" }),
+      );
+      expect(view.buttonByText(t("en", "workspace.billingManage"))).not.toBeNull();
+      expect(view.node.querySelector('[data-slot="dropdown-menu-trigger"]')).not.toBeNull();
+      expect(text).toContain("78.50 Credits");
+      expect(text).toContain(t("en", "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }));
+      expect(text).toContain(
+        t("en", "workspace.planUsageReservedNote", { amount: "5.00 Credits" }),
+      );
+      expect(text).toContain(t("en", "workspace.usageAvailable"));
+      expect(text).toContain(t("en", "workspace.planUsageReviewCount", { count: 12 }));
+      expect(text).toContain("15.00 Credits");
+      expect(text).toContain(t("en", "workspace.planUsageReviewCount", { count: 3 }));
+      expect(text).toContain("1.50 Credits");
+      expect(text).toContain(t("en", "workspace.planUsageRecordsHeading"));
+      expect(text).toContain(t("en", "workspace.billingLotSourceSubscription"));
+      expect(text).toContain(
+        t("en", "workspace.billingLotAmounts", { remaining: "83.50 Credits", granted: "100.00 Credits" }),
+      );
+      expect(text).toContain(t("en", "workspace.billingLedgerKindConsume"));
+      expect(text).toContain(t("en", "workspace.billingLedgerKindGrant"));
+      expect(text).toContain("2026-11-16 08:00 UTC");
+      expect(text).toContain("-1.25 Credits");
+      expect(text).toContain("+10.00 Credits");
+      expect(text).not.toMatch(/\bRP\b/);
+      expect(text).not.toMatch(/quota version|v2/i);
+      expect(text).not.toMatch(/started reviews|published reviews/i);
+      expect(view.node.querySelector("details")).toBeNull();
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("Pro exceptions are all visible without expanding anything", async () => {
+    const view = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        billing: billingPayload({
+          subscription: {
+            status: "active",
+            paymentStatus: "past_due",
+            currentPeriodStart: "2026-11-15T00:00:00.000Z",
+            currentPeriodEnd: "2026-12-31T00:00:00.000Z",
+            cancelAtPeriodEnd: true,
+            graceUntil: "2026-12-19T00:00:00.000Z",
+          },
+          credits: { balanceMicros: 0, reservedMicros: 500_000, includedRemainingMicros: 0 },
+        }),
+      }),
+    });
+    try {
+      const text = view.text();
+      expect(text).toContain(t("en", "workspace.billingPastDue", { date: "2026-12-19" }));
+      expect(text).toContain(t("en", "workspace.billingCancelsAt", { date: "2026-12-31" }));
+      expect(text).toContain(t("en", "workspace.planUsageExhausted"));
+      expect(text).toContain(t("en", "workspace.planUsageReservedNote", { amount: "0.50 Credits" }));
+      expect(text).toContain("0.00 Credits");
+      expect(view.node.querySelector("details")).toBeNull();
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("Pro not-designated marks the shared row unavailable and keeps real own-key Credits", async () => {
+    const view = await mount({
+      locale: "zh_CN",
+      respond: defaultHandler({
+        usage: usagePayload({
+          sharedBot: "not-designated",
+          sharedReviews: 99,
+          ownReviews: 4,
+          usageBreakdown: { sharedCreditsMicros: 9_990_000, ownCreditsMicros: 700_000 },
+        }),
+      }),
+    });
+    try {
+      const text = view.text();
+      expect(text).toContain(t("zh_CN", "workspace.usageNotDesignated"));
+      expect(text).toContain(t("zh_CN", "workspace.usageNotDesignatedHint"));
+      expect(text).toContain("4");
+      expect(text).toContain("0.70 Credits");
+      expect(text).not.toContain("99");
+      expect(text).not.toContain("9.99 Credits");
+      expect(text).toContain(t("zh_CN", "workspace.billingManage"));
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("Unlimited shows counts and status only — no Credits, allowance, period, controls or records", async () => {
+    const view = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "unlimited", name: "Unlimited" },
+          sharedReviews: 12,
+          ownReviews: 3,
+          usageBreakdown: { sharedCreditsMicros: 15_000_000, ownCreditsMicros: 1_500_000 },
+        }),
+        billing: billingPayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+      }),
+    });
+    try {
+      const text = view.text();
+      expect(text).toContain("Unlimited");
+      expect(text).toContain(t("en", "workspace.billingStatusActive"));
+      expect(text).toContain(t("en", "workspace.planUsageNoLimit"));
+      expect(text).toContain(t("en", "workspace.planUsageReviewCount", { count: 12 }));
+      expect(text).toContain(t("en", "workspace.planUsageReviewCount", { count: 3 }));
+      expect(text).not.toContain("Credits");
+      expect(text).not.toContain("0.00");
+      expect(text).not.toContain(t("en", "workspace.billingPeriodNone"));
+      expect(text).not.toContain(t("en", "workspace.planUsageRecordsHeading"));
+      expect(text).not.toContain(t("en", "workspace.billingLedgerHeading"));
+      expect(text).not.toContain(t("en", "workspace.billingManage"));
+      expect(view.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+      expect(view.node.querySelector('[role="progressbar"]')).toBeNull();
+      expect(view.calls.some((call) => call.url.includes("/api/billing/ledger"))).toBe(false);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("Self-hosted shows the own-bot count only and requests neither billing nor ledger", async () => {
+    const view = await mount({
+      locale: "zh_CN",
+      deploymentMode: "self-hosted",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "unlimited", name: "Unlimited" },
+          ownReviews: 80,
+          sharedReviews: 3,
+          sharedBot: "available",
+        }),
+      }),
+    });
+    try {
+      const text = view.text();
+      expect(text).toContain(t("zh_CN", "workspace.usageHeading"));
+      expect(text).toContain(t("zh_CN", "workspace.usageOwnReviews"));
+      expect(text).toContain("80");
+      expect(text).not.toContain("Unlimited");
+      expect(text).not.toContain(t("zh_CN", "workspace.planUsageSharedLabel"));
+      expect(text).not.toContain("Credits");
+      expect(text).not.toContain(t("zh_CN", "workspace.planUsageRecordsHeading"));
+      expect(view.calls.map((call) => call.url)).toEqual([`${BASE}/api/settings/review-usage`]);
+    } finally {
+      await view.close();
+    }
+  });
+});
+
+describe("WorkspacePlanUsage — tooltip and ledger", () => {
+  test("the accounting tooltip opens on hover/focus/click, closes on Escape/blur/outside and avoids banned terms", async () => {
+    const view = await mount({ locale: "en" });
+    try {
+      const trigger = () => view.buttonByText(t("en", "workspace.planUsageAccountingButton"));
+      const tooltip = () => view.win.document.querySelector('[role="tooltip"]');
+      expect(tooltip()).toBeNull();
+
+      await act(async () => {
+        trigger()?.dispatchEvent(new view.win.MouseEvent("mouseover", { bubbles: true }));
+      });
+      expect(tooltip()).not.toBeNull();
+      expect(tooltip()?.textContent).toContain("reserved");
+      expect(tooltip()?.textContent).not.toMatch(/\bRP\b/);
+      expect(tooltip()?.textContent).not.toMatch(/quota version|v2|started reviews|published reviews/i);
+      await act(async () => {
+        trigger()?.parentElement?.dispatchEvent(new view.win.MouseEvent("mouseout", { bubbles: true }));
+      });
+      expect(tooltip()).toBeNull();
+
+      await act(async () => {
+        trigger()?.dispatchEvent(new view.win.FocusEvent("focusin", { bubbles: true }));
+      });
+      expect(tooltip()).not.toBeNull();
+      await act(async () => {
+        trigger()?.dispatchEvent(new view.win.FocusEvent("focusout", { bubbles: true }));
+      });
+      expect(tooltip()).toBeNull();
+
+      await click(view.win, trigger());
+      expect(tooltip()).not.toBeNull();
+      await act(async () => {
+        view.win.document.dispatchEvent(
+          new view.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        );
+      });
+      expect(tooltip()).toBeNull();
+
+      await click(view.win, trigger());
+      expect(tooltip()).not.toBeNull();
+      await act(async () => {
+        view.win.document.body.dispatchEvent(new view.win.MouseEvent("mousedown", { bubbles: true }));
+      });
+      expect(tooltip()).toBeNull();
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("load-more appends the next ledger page, and a failure keeps rows and retries the same cursor", async () => {
+    let ledgerCalls = 0;
+    const view = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        ledger: (call) => {
+          ledgerCalls += 1;
+          if (call.url === `${BASE}/api/billing/ledger`) return json(LEDGER_PAGE_1);
+          if (ledgerCalls === 2) return json({ error: "boom" }, 500);
+          return json(LEDGER_PAGE_2);
+        },
+      }),
+    });
+    try {
+      expect(view.text()).toContain("-1.25 Credits");
+      expect(view.text()).toContain("+10.00 Credits");
+      const loadMore = () => view.buttonByText(t("en", "common.longList.loadMore"));
+      await click(view.win, loadMore());
+      await flush();
+      expect(ledgerCalls).toBe(2);
+      expect(view.calls.filter((call) => call.url.includes("/api/billing/ledger")).at(-1)?.url).toBe(
+        `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
+      );
+      expect(view.text()).toContain("-1.25 Credits");
+      expect(view.text()).toContain(t("en", "common.loadFailed"));
+
+      const retry = () => view.buttonByText(t("en", "common.retry"));
+      await click(view.win, retry());
+      await flush();
+      expect(ledgerCalls).toBe(3);
+      expect(view.calls.filter((call) => call.url.includes("/api/billing/ledger")).at(-1)?.url).toBe(
+        `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
+      );
+      expect(view.text()).toContain("-0.05 Credits");
+      expect(view.text()).toContain(t("en", "common.longList.noMore"));
+      expect(loadMore()).toBeNull();
+      expect(view.text()).not.toContain(t("en", "common.loadFailed"));
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("initial ledger failure retries, and an empty ledger shows its empty state", async () => {
+    let attempts = 0;
+    const failing = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        ledger: () => {
+          attempts += 1;
+          return attempts === 1
+            ? json({ error: "boom" }, 500)
+            : json({ items: [], nextCursor: null });
+        },
+      }),
+    });
+    try {
+      expect(failing.text()).toContain(t("en", "common.loadFailed"));
+      await click(failing.win, failing.buttonByText(t("en", "common.retry")));
+      await flush();
+      expect(failing.text()).toContain(t("en", "workspace.billingLedgerEmpty"));
+    } finally {
+      await failing.close();
+    }
+  });
+});
+
+describe("WorkspacePlanUsage — subscription commands", () => {
+  test("manage opens the portal with an intent key, and cancel posts at period end", async () => {
+    let reads = 0;
+    const view = await mount({
+      locale: "en",
+      respond: (call) => {
+        if (call.url.endsWith("/api/billing/subscription/portal")) {
+          return json({ url: "https://billing.example/portal/abc" });
+        }
+        if (call.url.endsWith("/api/billing/subscription/cancel")) return json({ commandId: "cmd" });
+        if (call.url.endsWith("/api/settings/review-usage")) return json(usagePayload());
+        if (call.url.endsWith("/api/billing")) {
+          reads += 1;
+          return json(billingPayload());
+        }
+        if (call.url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
+        return undefined;
+      },
+    });
+    try {
+      await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
+      const posts = view.calls.filter((call) => call.method === "POST");
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.url).toBe(`${BASE}/api/billing/subscription/portal`);
+      expect(Object.keys(JSON.parse(posts[0]!.body) as Record<string, unknown>)).toEqual(["intentKey"]);
+      expect(view.assigned).toEqual(["https://billing.example/portal/abc"]);
+
+      const trigger = view.node.querySelector('[data-slot="dropdown-menu-trigger"]') as DomElement;
+      await act(async () => {
+        trigger.dispatchEvent(
+          new view.win.PointerEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            pointerType: "mouse",
+          }) as never,
+        );
+      });
+      const item = view.win.document.querySelector('[data-slot="dropdown-menu-item"]');
+      expect(item?.textContent).toContain(t("en", "workspace.billingCancel"));
+      await click(view.win, item);
+      await flush();
+      const cancel = view.calls.find((call) => call.url.endsWith("/api/billing/subscription/cancel"));
+      expect(cancel).toBeDefined();
+      expect(JSON.parse(cancel!.body)).toEqual({ atPeriodEnd: true, intentKey: expect.any(String) });
+      expect(view.text()).toContain(t("en", "workspace.billingCommandSent"));
+      expect(reads).toBe(2);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("a plain member reads the Pro surface with no subscription controls", async () => {
+    const view = await mount({ locale: "en", canManage: false });
+    try {
+      expect(view.text()).toContain("Pro");
+      expect(view.text()).toContain("78.50 Credits");
+      expect(view.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
+      expect(view.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+    } finally {
+      await view.close();
+    }
+  });
+});
