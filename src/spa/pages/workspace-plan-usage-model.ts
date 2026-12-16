@@ -1,0 +1,113 @@
+import type { SpaBoot } from "../boot";
+import type { BillingRead, ReviewUsage } from "./data";
+
+/** The commercial face one workspace's Plan & Usage view renders. */
+export type CommercialView =
+  | { kind: "self-hosted" }
+  | { kind: "unlimited"; planName: string }
+  | { kind: "free"; planName: string }
+  | { kind: "metered"; planName: string };
+
+export function derivePlanUsageView(input: {
+  deploymentMode: SpaBoot["deploymentMode"];
+  usage: ReviewUsage;
+  billing: BillingRead | null;
+}): CommercialView {
+  const { deploymentMode, usage } = input;
+  if (deploymentMode === "self-hosted") return { kind: "self-hosted" };
+  if (usage.plan.id === "unlimited") return { kind: "unlimited", planName: usage.plan.name };
+  if (usage.plan.id === "free") return { kind: "free", planName: usage.plan.name };
+  return { kind: "metered", planName: usage.plan.name };
+}
+
+export type AllowanceSummary = {
+  /** Available Credits after active reservations. */
+  availableMicros: number;
+  usedMicros: number;
+  reservedMicros: number;
+  totalMicros: number;
+  usedFraction: number;
+  reservedFraction: number;
+  exhausted: boolean;
+};
+
+/**
+ * The allowance read is the canonical balance minus active holds, with the
+ * month's actual consumed debits as the used slice and those three as the
+ * displayed total. No count is multiplied by a rate.
+ */
+export function deriveAllowanceSummary(
+  usage: ReviewUsage,
+  billing: BillingRead,
+): AllowanceSummary {
+  const usedMicros =
+    usage.usageBreakdown.sharedCreditsMicros + usage.usageBreakdown.ownCreditsMicros;
+  const reservedMicros = billing.credits.reservedMicros;
+  const availableMicros = Math.max(0, billing.credits.balanceMicros - reservedMicros);
+  const totalMicros = availableMicros + reservedMicros + usedMicros;
+  const usedFraction = totalMicros > 0 ? Math.min(1, usedMicros / totalMicros) : 0;
+  const reservedFraction =
+    totalMicros > 0 ? Math.min(1 - usedFraction, reservedMicros / totalMicros) : 0;
+  return {
+    availableMicros,
+    usedMicros,
+    reservedMicros,
+    totalMicros,
+    usedFraction,
+    reservedFraction,
+    exhausted: availableMicros === 0,
+  };
+}
+
+export type UsageBreakdownModel = {
+  showCredits: boolean;
+  showTooltip: boolean;
+  shared: {
+    status: ReviewUsage["sharedBot"];
+    available: boolean;
+    count: number | null;
+    creditsMicros: number | null;
+    showHint: boolean;
+  };
+  own: {
+    count: number;
+    creditsMicros: number | null;
+  };
+};
+
+export function deriveUsageBreakdown(
+  view: CommercialView,
+  usage: ReviewUsage,
+): UsageBreakdownModel {
+  const selfHosted = view.kind === "self-hosted";
+  const unlimited = view.kind === "unlimited";
+  const sharedAvailable = usage.sharedBot === "available";
+  const showCredits = !selfHosted && !unlimited;
+  const metered = view.kind === "metered";
+  return {
+    showCredits,
+    showTooltip: metered,
+    shared: {
+      status: usage.sharedBot,
+      available: sharedAvailable,
+      count: selfHosted || !sharedAvailable ? null : usage.sharedReviews,
+      creditsMicros:
+        metered && sharedAvailable ? usage.usageBreakdown.sharedCreditsMicros : null,
+      showHint: !selfHosted && !sharedAvailable,
+    },
+    own: {
+      count: usage.ownReviews,
+      creditsMicros: showCredits ? usage.usageBreakdown.ownCreditsMicros : null,
+    },
+  };
+}
+
+/** The UTC month after `YYYY-MM`, as the reset day the Free face states. */
+export function nextUtcMonthStart(month: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(month);
+  if (match === null) return month;
+  const year = Number(match[1]);
+  const monthNumber = Number(match[2]);
+  if (monthNumber === 12) return `${year + 1}-01-01`;
+  return `${year}-${String(monthNumber + 1).padStart(2, "0")}-01`;
+}

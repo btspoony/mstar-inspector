@@ -24,6 +24,10 @@ import type { SandboxObservation } from "../../src/pipeline/sandbox-observation"
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { attemptMarker, claimReviewAttempt, claimReviewLaunch } from "../../src/pipeline/review-attempt";
 import { attachCheckRunId, claimAttempt, setCheckCreateState } from "../../src/store/review-checks";
+import {
+  MULTI_PUSH_STRATEGY_KEY,
+  RAPID_PUSH_DEBOUNCE_KEY,
+} from "../../src/dashboard/runtime-config-store";
 
 // The workerd shim must be installed before modules linking cloudflare:workers load.
 const { PrReviewCoordinator, coordinatorName, coordinatorOf } = await import("../../src/pipeline/pr-coordinator");
@@ -149,19 +153,13 @@ async function makeCoordinator(options: MakeCoordinatorOptions = {}) {
   return { coordinator, ctx: testCtx, db, env, queueSends, workflowEvents };
 }
 
-function setRuntimeSetting(db: TestD1, key: string, value: number): void {
+function setRuntimeSetting(db: TestD1, key: string, value: string | number): void {
   db.raw
     .prepare(
       `INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     )
     .run(key, String(value), new Date().toISOString());
-}
-
-function setWorkspaceMultiPush(db: TestD1, strategy: string, debounceMs: number): void {
-  db.raw
-    .prepare(`UPDATE workspaces SET multi_push_strategy = ?, rapid_push_debounce_ms = ? WHERE id = 'default'`)
-    .run(strategy, debounceMs);
 }
 
 async function activateAttempt(db: TestD1, attemptId: string, now: number): Promise<void> {
@@ -428,7 +426,8 @@ describe("PrReviewCoordinator", () => {
     await withFrozenClock(async (clock) => {
       clock.now = BASE;
       const db = await createSeededTestD1();
-      setWorkspaceMultiPush(db, "coalesce_wait", 8_000);
+      setRuntimeSetting(db, MULTI_PUSH_STRATEGY_KEY, "coalesce_wait");
+      setRuntimeSetting(db, RAPID_PUSH_DEBOUNCE_KEY, 8_000);
       const { coordinator, ctx, queueSends } = await makeCoordinator({ db });
       const first = makePayload({ head_sha: OLD_SHA });
 
@@ -980,7 +979,8 @@ describe("PrReviewCoordinator", () => {
     await withFrozenClock(async (clock) => {
       clock.now = BASE;
       const db = await createSeededTestD1();
-      setWorkspaceMultiPush(db, "coalesce_wait", 8_000);
+      setRuntimeSetting(db, MULTI_PUSH_STRATEGY_KEY, "coalesce_wait");
+      setRuntimeSetting(db, RAPID_PUSH_DEBOUNCE_KEY, 8_000);
       await activateAttempt(db, OLD_ATTEMPT, BASE);
       const selectCalls: Array<{ targetId: string; owner: string; repo: string; prNumber: number }> = [];
       const liveHead = { headSha: OLD_SHA, headAt: "2026-12-15T00:00:00.000Z" };

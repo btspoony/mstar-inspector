@@ -4,6 +4,11 @@ import {
   CardContent,
   CardHeader,
   Input,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   Toggle,
 } from "@design-system";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
@@ -38,6 +43,8 @@ import {
   setReviewSignalSettings,
   setSeatSettings,
   setSystemConcurrency,
+  setMultiPushSettings,
+  setWorkspaceDefaultConcurrency,
   useLoaded,
   type AdmissionDropCounts,
   type AttemptCapConfig,
@@ -52,6 +59,8 @@ import {
   type Loaded,
   type LostReplySettleConfig,
   type MaintenanceConfig,
+  type MultiPushConfig,
+  type MultiPushStrategy,
   type PreemptionGraceConfig,
   type ProAppLimitConfig,
   type QueueBacklog,
@@ -61,6 +70,7 @@ import {
   type ReviewSignalConfig,
   type RouteWorkflowConfig,
   type SeatSettingsConfig,
+  type WorkspaceConcurrencyConfig,
 } from "./api";
 import { ConsolePath, Screen, withDetail } from "./screen";
 const ADMISSION_DROP_FIELDS = [
@@ -101,6 +111,13 @@ const REVIEWS_ANSWER_KEYS: Record<ReviewsRunningAnswer, DictionaryKey> = {
   "paused-maintenance": "admin.runtime.reviewsAnswerPausedMaintenance",
   "unreadable-state": "admin.runtime.reviewsAnswerUnreadableState",
 };
+const MULTI_PUSH_STRATEGY_KEYS: Record<MultiPushStrategy, DictionaryKey> = {
+  preempt: "admin.runtime.multiPushStrategyPreempt",
+  coalesce_wait: "admin.runtime.multiPushStrategyCoalesceWait",
+};
+function multiPushStrategyLabel(locale: Locale, strategy: MultiPushStrategy): string {
+  return t(locale, MULTI_PUSH_STRATEGY_KEYS[strategy]);
+}
 const REVIEWS_UNREADABLE_KEYS: Record<string, DictionaryKey> = {
   maintenance: "admin.runtime.reviewsAnswerUnreadableMaintenance",
   platform: "admin.runtime.reviewsAnswerUnreadablePlatform",
@@ -399,6 +416,9 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const durationRead = useMemo(() => () => readDurationReport(durationCapMs), [durationCapMs]);
   const duration = useLoaded(durationRead);
   const [draft, setDraft] = useState<string | null>(null);
+  const [workspaceConcurrencyDraft, setWorkspaceConcurrencyDraft] = useState<string | null>(null);
+  const [multiPushStrategyDraft, setMultiPushStrategyDraft] = useState<MultiPushStrategy | null>(null);
+  const [multiPushDebounceDraft, setMultiPushDebounceDraft] = useState<string | null>(null);
   const [terminalizeDraft, setTerminalizeDraft] = useState<string | null>(null);
   const [updateDraft, setUpdateDraft] = useState<string | null>(null);
   const [retryDraft, setRetryDraft] = useState<string | null>(null);
@@ -430,6 +450,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [reasonDraft, setReasonDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const concurrencySignal = useSaveSignal();
+  const workspaceConcurrencySignal = useSaveSignal();
+  const multiPushSignal = useSaveSignal();
   const checkBudgetsSignal = useSaveSignal();
   const commentClaimSignal = useSaveSignal();
   const reviewSignalSignal = useSaveSignal();
@@ -451,6 +473,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
     message: string;
     source:
       | "concurrency"
+      | "workspaceConcurrency"
+      | "multiPush"
       | "checkBudgets"
       | "commentClaim"
       | "reviewSignal"
@@ -501,6 +525,104 @@ export function RuntimePage({ locale }: { locale: Locale }) {
         source: "concurrency",
       });
       concurrencySignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onSaveWorkspaceConcurrency(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: WorkspaceConcurrencyConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    const storedText = stored.degraded ? "" : String(stored.value);
+    if (workspaceConcurrencyDraft === null || workspaceConcurrencyDraft === storedText) return;
+    const trimmed = workspaceConcurrencyDraft.trim();
+    const value = Number(trimmed);
+    if (
+      trimmed === "" ||
+      !Number.isInteger(value) ||
+      value < stored.min ||
+      value > stored.max
+    ) {
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    workspaceConcurrencySignal.start();
+    try {
+      const saved = await setWorkspaceDefaultConcurrency(value, stored);
+      update((data) => ({ ...data, workspaceConcurrency: saved }));
+      setWorkspaceConcurrencyDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.workspaceConcurrencySaved"),
+        source: "workspaceConcurrency",
+      });
+      workspaceConcurrencySignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.workspaceConcurrencyFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "workspaceConcurrency",
+      });
+      workspaceConcurrencySignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onSaveMultiPush(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: MultiPushConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    const storedDebounce = stored.degraded ? "" : String(stored.debounceMs);
+    const strategy = multiPushStrategyDraft ?? stored.strategy;
+    const debounceText = multiPushDebounceDraft ?? storedDebounce;
+    const dirty =
+      (multiPushStrategyDraft !== null && multiPushStrategyDraft !== stored.strategy) ||
+      (multiPushDebounceDraft !== null && multiPushDebounceDraft !== storedDebounce);
+    if (!dirty) return;
+    const trimmed = debounceText.trim();
+    const debounceMs = Number(trimmed);
+    if (
+      trimmed === "" ||
+      !Number.isInteger(debounceMs) ||
+      debounceMs < stored.debounceMin ||
+      debounceMs > stored.debounceMax
+    ) {
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    multiPushSignal.start();
+    try {
+      const saved = await setMultiPushSettings({ strategy, debounceMs }, stored);
+      update((data) => ({ ...data, multiPush: saved }));
+      setMultiPushStrategyDraft(null);
+      setMultiPushDebounceDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.multiPushSaved"),
+        source: "multiPush",
+      });
+      multiPushSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.multiPushFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "multiPush",
+      });
+      multiPushSignal.fail();
     } finally {
       setBusy(false);
     }
@@ -1166,6 +1288,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       >
         {(data) => {
           const budgets = data.checkBudgets;
+          const workspaceConcurrency = data.workspaceConcurrency;
+          const multiPush = data.multiPush;
           const claim = data.commentClaim;
           const signal = data.reviewSignal;
           const sweep = data.sweep;
@@ -1186,6 +1310,37 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const reviewsRunning = data.reviewsRunning;
           const maintenance = data.maintenance;
           const maintenanceOn = maintenanceTarget ?? maintenance?.enabled ?? false;
+          const workspaceStoredText = workspaceConcurrency?.degraded
+            ? ""
+            : workspaceConcurrency === null
+              ? ""
+              : String(workspaceConcurrency.value);
+          const workspaceValue = workspaceConcurrencyDraft ?? workspaceStoredText;
+          const workspaceTrimmed = workspaceValue.trim();
+          const workspaceNumber = Number(workspaceTrimmed);
+          const workspaceValid =
+            workspaceConcurrency !== null &&
+            workspaceTrimmed !== "" &&
+            Number.isInteger(workspaceNumber) &&
+            workspaceNumber >= workspaceConcurrency.min &&
+            workspaceNumber <= workspaceConcurrency.max;
+          const workspaceDirty =
+            workspaceConcurrencyDraft !== null && workspaceConcurrencyDraft !== workspaceStoredText;
+          const storedStrategy = multiPush?.strategy ?? "preempt";
+          const storedDebounceText = multiPush?.degraded ? "" : (multiPush === null ? "" : String(multiPush.debounceMs));
+          const selectedStrategy = multiPushStrategyDraft ?? storedStrategy;
+          const debounceValue = multiPushDebounceDraft ?? storedDebounceText;
+          const debounceTrimmed = debounceValue.trim();
+          const debounceNumber = Number(debounceTrimmed);
+          const debounceValid =
+            multiPush !== null &&
+            debounceTrimmed !== "" &&
+            Number.isInteger(debounceNumber) &&
+            debounceNumber >= multiPush.debounceMin &&
+            debounceNumber <= multiPush.debounceMax;
+          const multiPushDirty =
+            (multiPushStrategyDraft !== null && multiPushStrategyDraft !== storedStrategy) ||
+            (multiPushDebounceDraft !== null && multiPushDebounceDraft !== storedDebounceText);
           return (
           <div className="flex flex-col gap-4">
             {reviewsRunning === null ? null : (
@@ -1285,6 +1440,219 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                   </Button>
                   <SaveInFlight show={maintenanceSignal.status === "loading"} locale={locale} />
                 </form>
+              </CardContent>
+            </SectionCard>
+            )}
+            {workspaceConcurrency === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.workspaceConcurrencyTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.workspaceConcurrencyDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-workspace-concurrency="range">
+                  {t(locale, "admin.runtime.workspaceConcurrencyRange", {
+                    min: workspaceConcurrency.min,
+                    max: workspaceConcurrency.max,
+                  })}
+                </p>
+                {notice?.source === "workspaceConcurrency" ? (
+                  <CardOutcome notice={notice} status={workspaceConcurrencySignal.status} />
+                ) : null}
+                {workspaceConcurrency.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.workspaceConcurrencyUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveWorkspaceConcurrency(event, workspaceConcurrency)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="workspace-concurrency">
+                      {t(locale, "admin.runtime.workspaceConcurrencyLabel")}
+                    </label>
+                    <Input
+                      id="workspace-concurrency"
+                      type="number"
+                      min={workspaceConcurrency.min}
+                      max={workspaceConcurrency.max}
+                      className="w-32"
+                      autoComplete="off"
+                      required
+                      aria-invalid={
+                        workspaceConcurrencyDraft !== null && !workspaceValid ? true : undefined
+                      }
+                      value={workspaceValue}
+                      onChange={(event) => setWorkspaceConcurrencyDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => setWorkspaceConcurrencyDraft(null)}
+                  >
+                    {t(locale, "common.cancel")}
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={busy || !workspaceDirty || !workspaceValid}
+                    status={
+                      workspaceConcurrencySignal.status === "idle"
+                        ? undefined
+                        : workspaceConcurrencySignal.status
+                    }
+                  >
+                    {t(locale, "common.save")}
+                  </Button>
+                  <SaveInFlight
+                    show={workspaceConcurrencySignal.status === "loading"}
+                    locale={locale}
+                  />
+                  {workspaceConcurrency.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {workspaceConcurrencyDraft !== null && !workspaceValid ? (
+                  <p role="alert" className="mt-2 text-xs text-destructive">
+                    {t(locale, "admin.runtime.workspaceConcurrencyInvalid", {
+                      min: workspaceConcurrency.min,
+                      max: workspaceConcurrency.max,
+                    })}
+                  </p>
+                ) : null}
+                {workspaceConcurrency.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-workspace-concurrency="current">
+                    {t(locale, "admin.runtime.workspaceConcurrencyCurrent", {
+                      value: workspaceConcurrency.value,
+                    })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {multiPush === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.multiPushTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.multiPushDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-multi-push="range">
+                  {t(locale, "admin.runtime.multiPushDebounceRange", {
+                    min: multiPush.debounceMin,
+                    max: multiPush.debounceMax,
+                  })}
+                </p>
+                {notice?.source === "multiPush" ? (
+                  <CardOutcome notice={notice} status={multiPushSignal.status} />
+                ) : null}
+                {multiPush.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.multiPushUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveMultiPush(event, multiPush)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="multi-push-strategy">
+                      {t(locale, "admin.runtime.multiPushStrategyLabel")}
+                    </label>
+                    <Select
+                      value={selectedStrategy}
+                      onValueChange={(next) => {
+                        if (next === "preempt" || next === "coalesce_wait") {
+                          setMultiPushStrategyDraft(next);
+                        }
+                      }}
+                    >
+                      <SelectTrigger id="multi-push-strategy" className="w-56">
+                        <SelectValue>{multiPushStrategyLabel(locale, selectedStrategy)}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {multiPush.strategies.map((strategy) => (
+                          <SelectItem key={strategy} value={strategy}>
+                            {multiPushStrategyLabel(locale, strategy)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="multi-push-debounce-ms">
+                      {t(locale, "admin.runtime.multiPushDebounceLabel")}
+                    </label>
+                    <Input
+                      id="multi-push-debounce-ms"
+                      type="number"
+                      min={multiPush.debounceMin}
+                      max={multiPush.debounceMax}
+                      className="w-40"
+                      autoComplete="off"
+                      required
+                      aria-invalid={
+                        multiPushDebounceDraft !== null && !debounceValid ? true : undefined
+                      }
+                      value={debounceValue}
+                      onChange={(event) => setMultiPushDebounceDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      setMultiPushStrategyDraft(null);
+                      setMultiPushDebounceDraft(null);
+                    }}
+                  >
+                    {t(locale, "common.cancel")}
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={busy || !multiPushDirty || !debounceValid}
+                    status={multiPushSignal.status === "idle" ? undefined : multiPushSignal.status}
+                  >
+                    {t(locale, "common.save")}
+                  </Button>
+                  <SaveInFlight show={multiPushSignal.status === "loading"} locale={locale} />
+                  {multiPush.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {multiPushDebounceDraft !== null && !debounceValid ? (
+                  <p role="alert" className="mt-2 text-xs text-destructive">
+                    {t(locale, "admin.runtime.multiPushDebounceInvalid", {
+                      min: multiPush.debounceMin,
+                      max: multiPush.debounceMax,
+                    })}
+                  </p>
+                ) : null}
+                {multiPush.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-multi-push="current">
+                    {t(locale, "admin.runtime.multiPushCurrent", {
+                      strategy: multiPushStrategyLabel(locale, multiPush.strategy),
+                      debounceMs: multiPush.debounceMs,
+                    })}
+                  </p>
+                )}
               </CardContent>
             </SectionCard>
             )}

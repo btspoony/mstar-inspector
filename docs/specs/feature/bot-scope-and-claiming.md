@@ -271,8 +271,8 @@ keeps passing the write fallback — and the section keeps its call.
 - `src/dashboard/apps-store.ts` (`canUseRepo` — the admission predicate; `createAdmittedTarget`; `setAppClientCredentials`), `src/dashboard/index.ts` (`appClientSecretRoute`, `appClientSecretFacts`, `appUserOAuthCallback`, `mintAppUserState`, `readAppUserState`, `addRepositories`, `repositoryAuthorizationResultPage`), `src/dashboard/oauth.ts` (`buildAppAuthorizeUrl`), `src/dashboard/github-app-metadata.ts` (`fetchUserInstallationRepositories`, `fetchUserInstallations`, `fetchAppClientId`)
 - `src/dashboard/manifest.ts` (`buildManifest` — `setup_url`, `callback_urls`), `src/dashboard/session.ts` (`safeReturnPath`), `src/dashboard/index.ts` (`installationSetupRoute`, `installationSetupConfirmRoute`, `setupConfirmPage`, `mintSetupIntent`, `readSetupIntent`, `mintBindState`, `completeInstallationBind`), `src/worker/index.ts` (the `/setup/:appId` GET and POST mounts)
 - `src/dashboard/targets-store.ts` (`selectByRepo`, `bindRepoIdentity`, `createTargetStatements`), `src/admin/index.ts` (`GET /api/usage`)
-- `src/dashboard/review-usage-store.ts` (`readReviewUsage`, `reviewUsageMonth`), `src/dashboard/index.ts` (`GET /dashboard/<ref>/api/settings/review-usage`)
-- `src/spa/pages/ReviewUsageCard.tsx`, `src/spa/admin/UsagePage.tsx`
+- `src/dashboard/review-usage-store.ts` (`readReviewUsage`, `readReviewUsageBreakdown`, `reviewUsageMonth`), `src/dashboard/index.ts` (`GET /dashboard/<ref>/api/settings/review-usage`)
+- `src/spa/pages/WorkspacePlanUsage.tsx`, `src/spa/pages/workspace-plan-usage-model.ts`, `src/spa/admin/UsagePage.tsx`
 - `src/spa/pages/SettingsPage.tsx`, `src/spa/pages/data.ts`, `src/i18n/*`
 
 ## Change obligations
@@ -357,13 +357,14 @@ A row's `target_id` is set when it is first recorded and never rewritten; retiri
 
 ### Review usage
 
-The workspace settings card (`/dashboard/<ref>/settings`) carries two counters
-for one UTC month — the credit block above, the published-review counts below —
-and the operator console has a face per counter: `/_internal_admin/usage` for
-the review counts and `/_internal_admin/quota-versions` for the quota profiles
-that price the credits. The published-review counts on both faces read one
-statement (`src/dashboard/review-usage-store.ts#readReviewUsage`) parameterized
-by workspace.
+The workspace settings view (`/dashboard/<ref>/settings`, `WorkspacePlanUsage`)
+carries the published-review counts for one UTC month and the actual consumed
+Credits by source from `GET /api/settings/review-usage`; the operator console
+has a face per counter: `/_internal_admin/usage` for the review counts and
+`/_internal_admin/quota-versions` for the quota profiles that price the credits.
+The published-review counts on both faces read one statement
+(`src/dashboard/review-usage-store.ts#readReviewUsage`) parameterized by
+workspace.
 
 | Rule | Contract |
 |---|---|
@@ -372,7 +373,7 @@ by workspace.
 | Split | `review_bots.scope` decides the column, never which workspace owns the bot: `shared` counts as a shared-bot review **even in the shared bot's own workspace**, every other scope counts as own-bot. The scope is read at query time, so a month's split reflects the bot's scope *now*; it is not a snapshot of the scope at review time. |
 | No target | A review with no `target_id` has no bot either (migration `0057_review_targets.sql` attributes history only where `bot_id` is NOT NULL), so it names no workspace and is **excluded from both counts**. This sentence is the rule; the row is not dropped silently. |
 | Soft deletion | `workspaces.deleted_at` filters the row (a retired tenant has no face). `review_targets.deleted_at` and `review_bots.deleted_at` do **not**: the count is what happened, and a soft-deleted target keeps its month. |
-| Visibility | `?3` is the caller's workspace id on the settings card and `NULL` (every live workspace) on the operator face — one shape, two bindings. The workspace face cannot read another tenant's row, and the operator face lists live workspaces with zero reviews as well. |
+| Visibility | `?3` is the caller's workspace id on the tenant Plan & Usage view and `NULL` (every live workspace) on the operator face — one shape, two bindings. The workspace face cannot read another tenant's row, and the operator face lists live workspaces with zero reviews as well. |
 | Order | Shared-bot reviews descending, then own-bot reviews descending, then the workspace name ascending, then the workspace id ascending — `workspaces.name` is not unique, so the id closes the last key and two same-named workspaces cannot swap places between reloads. |
 | Paging | None, by design. The operator face answers **every** live workspace with both counts in one statement — the bound is the deployment's live workspace count (three numbers per row, a few hundred at the scale this platform runs) — and the page filters the loaded rows client-side. If a measured read ever exceeds that bound, server paging is a new stated contract — never a silent cap that hides rows the counter still counts. |
 
@@ -392,30 +393,38 @@ Three counters exist and the surfaces never present them as one number:
 
 | Counter | Read by | What it counts |
 |---|---|---|
-| `usage_events.rp` | the card's credit block; the enqueue's ceiling | Integer RP charged per **started** review, priced by the profile judging the month. |
-| `usage_events` rows | the members page's "this workspace" meter | Started review **attempts**. One review can contribute several rows (a retry after a runner failure mints the next `seq`). |
-| `reviews` | the card's published-review rows; `/_internal_admin/usage` | **Published** reviews — a row exists only once a review finished and was stored. |
+| `usage_events.rp` | the enqueue's ceiling; internal metering | Integer RP charged per **started** review, priced by the profile judging the month. RP stays internal and is never rendered by a tenant surface. |
+| `usage_events` rows | no tenant surface; metering history | Started review **attempts**. One review can contribute several rows (a retry after a runner failure mints the next `seq`). |
+| `reviews` | the Plan & Usage view's shared/own review counts; `/_internal_admin/usage` | **Published** reviews — a row exists only once a review finished and was stored. |
 
 They differ by construction, and the differences are the rule rather than noise:
 an attempt that fails after being charged spends RP and writes no review row; a
 retry charges again; a review that never publishes is never counted as one. So
-the credits and the review counts are never equal and no copy may imply they
-are. The card states this on the surface (`workspace.quotaBasis`) and the labels
-keep the words apart: the review rows say `reviews`, the members meter says
-attempts, and the credit block speaks credits throughout — the internal unit
-never reaches an operator-visible string.
+the Credit figures and the review counts are never equal and no copy may imply
+they are. The tenant view counts published reviews and sources its Credit
+figures from actual consumed ledger debits (`usageBreakdown`), never from
+`count × rate`; the labels keep the words apart: the review rows say `reviews`,
+the Credits speak credits, and RP, quota-version and started-vs-published terms
+never reach a tenant-visible string.
 
 Counters are not unified, and no report may substitute one for another: a
-workspace at its ceiling is refused by the credits (the RP ceiling), not by the
-published-review count.
+workspace at its ceiling is refused by the RP ceiling (the credits it counts),
+not by the published-review count.
 
-#### The credit block
+#### Credits and the RP ceiling
 
-Credits are **presentation over integer RP**. Every stored and compared value is
-RP (`usage_events.rp`, `quota_profile_plans.monthly_rp`); the card divides by
-`rp_per_credit` from the profile that judges the month and shows two decimals.
-No float reaches storage, and the ratio is a column rather than a constant so a
-later profile can re-denominate credits without a code change.
+The tenant Plan & Usage view renders Credits only from canonical commercial
+data. `GET /api/billing` supplies subscription state, Credits balances and lots;
+`GET /api/settings/review-usage` supplies the live `plan: { id, name }` and
+`usageBreakdown: { sharedCreditsMicros, ownCreditsMicros }`, summed from actual
+`billing_credit_entries.consume` debits in the UTC review window and attributed
+by target bot scope (`shared` vs own). The sums are cast to TEXT in SQL and
+validated as non-negative safe-integer micro-Credits, never `count × illustrative
+rate`; the view formats them with two decimals and renders no RP field. Legacy
+`quota`, `sharedReviews`, `ownReviews` and `sharedBot` remain on the payload for
+compatibility; the tenant view never renders the RP `quota` block. Self-hosted
+returns a zero breakdown without reading billing data and renders only the
+own-bot review count.
 
 The profile that judges a month is the one `workspace_quota_binding` pinned for
 that workspace and month — `resolveWorkspaceMonthlyQuota`, over
@@ -423,28 +432,21 @@ that workspace and month — `resolveWorkspaceMonthlyQuota`, over
 its month opened under, even after a newer one is published (that version shows
 as current only for workspaces with no binding); a workspace with no binding for
 the month reads the version in force now, so a newly created workspace adopts
-the latest at its first review. The card names the judging profile, never "the
-profile current at render time".
+the latest at its first review.
 
-At or past the ceiling (`usedRp >= monthlyRp`) the used/limit pair stays — the
-measurement is never hidden — and one banner states the consequence and the
-reset: the next review is refused, a review that already started still finishes,
-and an operator moving the workspace to a larger plan restores it sooner. The
-enqueue's own comparison is `used + cost > monthlyRp`; because a charged review
-costs at least 1 RP it refuses exactly the months the card banners, plus the ones
-one review would tip over. `self-hosted` resolves no ceiling and renders no
-credit block at all.
+At or past the ceiling (`usedRp >= monthlyRp`) the next review is refused, a
+review that already started still finishes, and an operator moving the
+workspace to a larger plan restores it sooner. The enqueue's own comparison is
+`used + cost > monthlyRp`; because a charged review costs at least 1 RP it
+refuses exactly the months at or past the ceiling, plus the ones one review
+would tip over. `self-hosted` resolves no ceiling and renders no credit/quota
+surface at all.
 
-The block's "where it went" rows split the month's spend into the shared bot's and
-the workspace's own Apps', each rendered on the same credit scale as the pair
-above (the same `rp_per_credit` division, so no second unit appears).
-`usage_events.source` records which one paid, written
-in the same statement that records the price (migration
-`0065_usage_events_source.sql`) — the price alone is not invertible, because
-`rp = ceil(base × multiplier)` and each bot chooses its own multiplier. Rows written
-before that column exist have a NULL source: they count in the month's total and
-in **neither** split, so the split may total less than the overall figure. That
-is the honest reading and nothing is attributed by default.
+`usage_events.source` records which category paid at charge time, written in the
+same statement that records the price (migration `0065_usage_events_source.sql`);
+the tenant view's count and Credit splits instead attribute each review through
+its target's current bot `scope` and its ledger debit, so neither split is a
+snapshot of the charge-time source.
 
 The operator's create form must show an impact preview before publishing: the
 number of live `saas` workspaces with no binding for the current month whose

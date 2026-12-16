@@ -187,7 +187,7 @@ All tenant handlers sit behind the workspace tenant gate; reads require membersh
 
 `intentKey` is client-owned, 8–128 characters of `[A-Za-z0-9._:-]`. `command_id` is derived from `(workspace, kind, intentKey)` and is the primary key of `billing_gateway_commands`, so the claim itself is the concurrency control. An identical retry with the same client payload replays the recorded answer; a different payload under the same key answers 409 `billing_intent_conflict`; a live lease answers 409 `billing_command_in_progress`. A failed or lease-expired claim is reclaimed by compare-and-set and resends the original persisted command, so a retry cannot present the gateway new terms under an id it has already seen.
 
-The tenant SPA card reads only `GET /api/billing`, parses it strictly (rejecting negative or fractional micro-Credits and any RP key), renders Credits with two decimals, and is not mounted in self-hosted mode.
+The tenant Plan & Usage view (`WorkspacePlanUsage` in `src/spa/pages/WorkspacePlanUsage.tsx`) is the one adaptive commercial view, composed from `derivePlanUsageView` (`src/spa/pages/workspace-plan-usage-model.ts`), the boot deployment mode, `GET /api/settings/review-usage` (live plan, counts and actual-debit `usageBreakdown`) and `GET /api/billing` (subscription state, Credits and lots). Its parsers reject negative or fractional micro-Credits and any RP key, and render Credits with two decimals. Free and metered views render always-visible lots and an append-only ledger page fetched through `GET /api/billing/ledger` and `LongListPagination`; the Unlimited view renders no Credit amount, allowance, period, records, ledger or subscription control; self-hosted mounts no billing component and requests neither `/api/billing` nor `/api/billing/ledger`.
 
 ### Operator API
 
@@ -266,7 +266,7 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `src/dashboard/runtime-config-store.ts`: `BILLING_PAST_DUE_GRACE_KEY`, `parseBillingPastDueGrace`, `setBillingPastDueGrace`.
 - `src/admin/quota-versions.ts` and `src/contracts/rp-limits.ts`: the quota-version `byokRateBps` field and `isByokRateBps`.
 - `src/admin/index.ts`: the runtime grace branch, the comp-grant route, and the plan-override route.
-- `src/spa/pages/WorkspaceBillingCard.tsx`, `src/spa/pages/data.ts`: the tenant card and its strict response parser and Credits formatter.
+- `src/spa/pages/WorkspacePlanUsage.tsx`, `src/spa/pages/workspace-plan-usage-model.ts`, `src/spa/pages/data.ts`: the adaptive Plan & Usage view, its pure commercial-state discriminator, and the strict billing/review-usage response parsers and Credits formatters.
 - `src/spa/components/LongListPagination.tsx`: the shared presentational long-list shell (load-more and paged modes) used for ledger history pages.
 - `tests/integration/billing-gateway-roundtrip.test.ts`, `tests/integration/peer-server.ts`, `tests/fixtures/billing-wire/request-response.json`, `tests/fixtures/billing-wire/semantic-vector.json` and `scripts/billing-wire-fixture.ts`: the local signed command/feed/intake round trip on Miniflare D1, the real local Worker it serves to the private suite's paired run, the synthetic wire vectors shared with the private adapter's own copy, their semantic SHA-256 pin and the generator/checker that proves parity.
 - `migrations/0142_billing_catalog_inbox_ledger.sql`: catalog, inbox, deferral, lots, ledger, holds, command journal, projection and the additive subscription period columns, with their immutability and allocation triggers.

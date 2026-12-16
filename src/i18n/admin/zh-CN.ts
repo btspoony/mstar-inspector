@@ -58,6 +58,31 @@ export const zhCNAdmin: AdminDictionary = {
       concurrencyCurrent: "下一次审查生效值：{value}。",
       concurrencyUnreadable:
         "无法读取已存储的系统并发数，因此每个工作区都在逐个运行审查。输入范围内的值可保存为新的并发数，重新读取会重新检查该行。",
+      workspaceConcurrencyTitle: "工作区默认并发",
+      workspaceConcurrencyDescription:
+        "每个工作区最多同时运行的审查数量。生效上限取该值与系统并发数中的较小值。",
+      workspaceConcurrencyLabel: "每个工作区并发审查数",
+      workspaceConcurrencyRange: "允许范围：{min}–{max}。超出范围的值会被拒绝。",
+      workspaceConcurrencySaved: "已保存。",
+      workspaceConcurrencyFailed: "修改工作区默认并发失败。",
+      workspaceConcurrencyCurrent: "每个工作区生效值：{value}。",
+      workspaceConcurrencyUnreadable:
+        "无法读取已存储的工作区默认并发，因此每个工作区都在逐个运行审查。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      workspaceConcurrencyInvalid: "请输入 {min} 到 {max} 之间的整数。",
+      multiPushTitle: "多推送策略",
+      multiPushDescription:
+        "新的推送是抢占正在运行的审查还是等待其结束，以及连续快速推送合并前的等待时长。",
+      multiPushStrategyLabel: "策略",
+      multiPushStrategyPreempt: "抢占正在运行的审查",
+      multiPushStrategyCoalesceWait: "等待正在运行的审查",
+      multiPushDebounceLabel: "快速推送防抖（毫秒）",
+      multiPushDebounceRange: "允许范围：{min}–{max} 毫秒。超出范围的值会被拒绝。",
+      multiPushSaved: "已保存。",
+      multiPushFailed: "修改多推送设置失败。",
+      multiPushCurrent: "下一次推送生效值：{strategy}，防抖 {debounceMs} 毫秒。",
+      multiPushUnreadable:
+        "无法读取已存储的多推送设置，因此正在使用文档默认值。选择新值并保存即可写入，重新读取会重新检查这些行。",
+      multiPushDebounceInvalid: "请输入 {min} 到 {max} 之间的整数。",
       proAppLimitTitle: "Pro 套餐 App 上限",
       proAppLimitDescription: "Pro 套餐的工作区最多可以拥有多少个 App。修改保存在此处，无需部署即可生效。",
       proAppLimitLabel: "Pro 套餐 App 数",

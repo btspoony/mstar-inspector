@@ -16,9 +16,11 @@ export { CHECK_UPDATE_MIN } from "../contracts/check-budgets";
 
 /** PK of the system row in `review_runtime_settings`. */
 export const SYSTEM_CONCURRENCY_KEY = "review.concurrency.system";
+/** PK of the platform-owned per-workspace default row. */
+export const WORKSPACE_CONCURRENCY_KEY = "review.concurrency.workspace_default";
 /** Absent system row: the platform-wide quota. */
 export const SYSTEM_CONCURRENCY_DEFAULT = 256;
-/** NULL / absent workspace column: the per-workspace maximum. */
+/** Absent workspace-default row: the per-workspace admission share. */
 export const WORKSPACE_CONCURRENCY_DEFAULT = 32;
 /** Lower bound of a stored value; also the degraded read fallback. */
 export const CONCURRENCY_MIN = 1;
@@ -28,8 +30,12 @@ export const CONCURRENCY_MIN = 1;
  * to 250 (Cloudflare's delivery limit), which the operator console states.
  */
 export const SYSTEM_CONCURRENCY_MAX = 256;
-/** Upper bound of the workspace value: the per-workspace maximum. */
+/** Upper bound of the workspace-default value: the per-workspace maximum. */
 export const WORKSPACE_CONCURRENCY_MAX = 32;
+/** PK of the platform multi-push strategy row. */
+export const MULTI_PUSH_STRATEGY_KEY = "review.multi_push.strategy";
+/** PK of the platform rapid-push debounce row. */
+export const RAPID_PUSH_DEBOUNCE_KEY = "review.multi_push.rapid_push_debounce_ms";
 
 /** PK of the terminalize-hook budget row (spec §7.10). */
 export const CHECK_TERMINALIZE_KEY = "review.check.terminalize_timeout_ms";
@@ -198,13 +204,6 @@ function parseInRange(value: unknown, min: number, max: number): number | undefi
   return isIntegerIn(parsed, min, max) ? parsed : Number.NaN;
 }
 
-function parseWorkspaceStored(value: unknown): number | undefined {
-  if (value === null || value === undefined) return undefined;
-  if (typeof value !== "string" && typeof value !== "number") return Number.NaN;
-  const parsed = typeof value === "number" ? value : Number(value);
-  if (!Number.isInteger(parsed) || parsed < CONCURRENCY_MIN) return Number.NaN;
-  return Math.min(parsed, WORKSPACE_CONCURRENCY_MAX);
-}
 
 /**
  * Every setting of one read, keyed by its PK. The parsers below take this map,
@@ -245,21 +244,6 @@ export type ConcurrencyRead = {
   reason?: DegradedReason;
 };
 
-function resolveRow(
-  row: { value?: unknown } | null,
-  fallback: number,
-  parse: (value: unknown) => number | undefined,
-): ConcurrencyRead {
-  if (row === null) return { concurrency: fallback, degraded: false };
-  if (row.value === undefined) {
-    return { concurrency: CONCURRENCY_MIN, degraded: true, reason: "malformed" };
-  }
-  const parsed = parse(row.value);
-  if (parsed === undefined) return { concurrency: fallback, degraded: false };
-  return Number.isNaN(parsed)
-    ? { concurrency: CONCURRENCY_MIN, degraded: true, reason: "untrusted" }
-    : { concurrency: parsed, degraded: false };
-}
 
 /** Why an official-workspace SET was refused: the target is on Free, holds no
  * live stored default App, holds one it only installs, holds a disabled one, or
@@ -354,28 +338,32 @@ export async function getSystemConcurrency(db: DashboardD1): Promise<Concurrency
   }
 }
 
-/**
- * The workspace cap on its own — the tenant face's read. It never touches the
- * system row: a corrupt platform value must not blank a workspace whose own
- * column is perfectly readable (the tenant cannot see or repair that row).
- * An absent column is the default; an untrusted one or a read failure answers
- * 1 with `degraded: true`.
- */
-export async function getWorkspaceConcurrency(
-  db: DashboardD1,
-  workspaceId: string,
-): Promise<ConcurrencyRead> {
-  try {
-    const row = await db
-      .prepare(
-        "SELECT max_concurrent_reviews AS value FROM workspaces WHERE id = ? AND deleted_at IS NULL",
-      )
-      .bind(workspaceId)
-      .first<RuntimeSettingRow>();
-    return resolveRow(row, WORKSPACE_CONCURRENCY_DEFAULT, parseWorkspaceStored);
-  } catch {
-    return { concurrency: CONCURRENCY_MIN, degraded: true, reason: "read-failed" };
+/** The platform workspace-default cap and whether its stored row could be trusted. */
+export type WorkspaceConcurrencyRead = {
+  value: number;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+/** Parse `review.concurrency.workspace_default` from one settings read; invalid values fail closed to 1. */
+export function parseWorkspaceConcurrency(
+  settings: RuntimeSettings | null,
+): WorkspaceConcurrencyRead {
+  if (settings === null) {
+    return { value: CONCURRENCY_MIN, degraded: true, reason: "read-failed" };
   }
+  if (!settings.has(WORKSPACE_CONCURRENCY_KEY)) {
+    return { value: WORKSPACE_CONCURRENCY_DEFAULT, degraded: false };
+  }
+  const raw = settings.get(WORKSPACE_CONCURRENCY_KEY);
+  if (raw === undefined) {
+    return { value: CONCURRENCY_MIN, degraded: true, reason: "malformed" };
+  }
+  const parsed = parseInRange(raw, CONCURRENCY_MIN, WORKSPACE_CONCURRENCY_MAX);
+  if (parsed === undefined || Number.isNaN(parsed)) {
+    return { value: CONCURRENCY_MIN, degraded: true, reason: "untrusted" };
+  }
+  return { value: parsed, degraded: false };
 }
 
 function degradedConcurrency(reason: DegradedReason): EffectiveConcurrency {
@@ -389,41 +377,57 @@ function degradedConcurrency(reason: DegradedReason): EffectiveConcurrency {
 }
 
 /**
- * Both caps in ONE statement (one read per decision point), resolved to the
- * effective value. Any read failure — thrown, no result row, or a present
- * value the parse cannot trust — answers the conservative cap with
- * `degraded: true`; it never throws and never fails open to unlimited.
- * A retired workspace (`deleted_at IS NOT NULL`) is absent, not untrusted: its
- * subquery yields NULL and the workspace cap takes the default.
+ * Both platform caps in ONE statement (one read per decision point), resolved
+ * to the effective value `min(system, workspace_default)`. Workspace columns
+ * are read/write-dead historical schema and are never consulted. Any system
+ * read failure or untrusted value answers the conservative cap for both levels
+ * (`degraded: true`), unchanged from the system behavior; an invalid workspace
+ * default fails closed to 1 while keeping the readable system cap. It never
+ * throws and never fails open to unlimited.
  */
 export async function getEffectiveConcurrency(
   db: DashboardD1,
-  workspaceId: string,
+  _workspaceId?: string,
 ): Promise<EffectiveConcurrency> {
   try {
     const row = await db
       .prepare(
         `SELECT (SELECT value FROM review_runtime_settings WHERE key = ?1) AS system_value,
-                (SELECT max_concurrent_reviews FROM workspaces WHERE id = ?2 AND deleted_at IS NULL) AS workspace_value`,
+                (SELECT value FROM review_runtime_settings WHERE key = ?2) AS workspace_value`,
       )
-      .bind(SYSTEM_CONCURRENCY_KEY, workspaceId)
+      .bind(SYSTEM_CONCURRENCY_KEY, WORKSPACE_CONCURRENCY_KEY)
       .first<{ system_value?: unknown; workspace_value?: unknown }>();
     if (row === null) return degradedConcurrency("malformed");
     if (row.system_value === undefined || row.workspace_value === undefined) {
       return degradedConcurrency("malformed");
     }
     const storedSystem = parseInRange(row.system_value, CONCURRENCY_MIN, SYSTEM_CONCURRENCY_MAX);
-    const storedWorkspace = parseWorkspaceStored(row.workspace_value);
-    if (Number.isNaN(storedSystem) || Number.isNaN(storedWorkspace)) {
-      return degradedConcurrency("untrusted");
-    }
+    if (Number.isNaN(storedSystem)) return degradedConcurrency("untrusted");
     const system = storedSystem ?? SYSTEM_CONCURRENCY_DEFAULT;
-    const workspace = storedWorkspace ?? WORKSPACE_CONCURRENCY_DEFAULT;
+    let workspace = WORKSPACE_CONCURRENCY_DEFAULT;
+    if (row.workspace_value !== null) {
+      const parsedWorkspace = parseInRange(
+        row.workspace_value,
+        CONCURRENCY_MIN,
+        WORKSPACE_CONCURRENCY_MAX,
+      );
+      if (parsedWorkspace === undefined || Number.isNaN(parsedWorkspace)) {
+        return {
+          system,
+          workspace: CONCURRENCY_MIN,
+          effective: CONCURRENCY_MIN,
+          degraded: true,
+          reason: "untrusted",
+        };
+      }
+      workspace = parsedWorkspace;
+    }
     return { system, workspace, effective: Math.min(system, workspace), degraded: false };
   } catch {
     return degradedConcurrency("read-failed");
   }
 }
+
 
 /**
  * One stored integer as SQL, under the audit ledger's trust rule: a canonical
@@ -463,26 +467,6 @@ const SYSTEM_UPSERT_SQL = `
     updated_at = excluded.updated_at,
     updated_by = excluded.updated_by`;
 
-const workspaceAuditCapSql = (value: string) => `CASE
-      WHEN ${value} NOT GLOB '*[^0-9]*' AND CAST(${value} AS INTEGER) > ${WORKSPACE_CONCURRENCY_MAX}
-        THEN ${WORKSPACE_CONCURRENCY_MAX}
-      WHEN ${value} NOT GLOB '*[^0-9]*' AND CAST(${value} AS INTEGER) BETWEEN ${CONCURRENCY_MIN} AND ${WORKSPACE_CONCURRENCY_MAX}
-        THEN CAST(${value} AS INTEGER)
-      ELSE NULL END`;
-
-const WORKSPACE_AUDIT_SQL = `
-  INSERT INTO platform_audit_events
-    (id, actor_login, action, target_type, target_id, detail_json, created_at)
-  SELECT ?1, ?2, 'workspace.concurrency.set', 'workspace', ?3,
-         json_object('before', (SELECT ${workspaceAuditCapSql("max_concurrent_reviews")}
-                                  FROM workspaces WHERE id = ?3),
-                     'after', ?4),
-         ?5
-   WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?3 AND deleted_at IS NULL)`;
-
-const WORKSPACE_UPDATE_SQL = `
-  UPDATE workspaces SET max_concurrent_reviews = ?2
-   WHERE id = ?1 AND deleted_at IS NULL`;
 
 /** Set the system cap. Audited with the actor; returns the stored value. */
 export async function setSystemConcurrency(
@@ -506,15 +490,22 @@ export async function setSystemConcurrency(
   return value;
 }
 
+const WORKSPACE_CONCURRENCY_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.concurrency.workspace_default.set', 'runtime', ?3,
+          json_object('before', ${storedBudgetSql("?6", "NULL", CONCURRENCY_MIN, WORKSPACE_CONCURRENCY_MAX)},
+                      'after', ?4),
+          ?5)`;
+
 /**
- * Set the workspace cap. The value is validated against the workspace maximum
- * only; an unknown workspace is `unknown_workspace`. Accepted writes are
- * audited and return the stored value. The system quota is never compared
- * here — it applies at admission and stays out of the tenant's answers.
+ * Set the platform workspace-default cap. An out-of-range value refuses the
+ * write (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned. Workspace columns are
+ * never written.
  */
-export async function setWorkspaceConcurrency(
+export async function setWorkspaceDefaultConcurrency(
   db: DashboardD1,
-  workspaceId: string,
   value: number,
   actor: string,
 ): Promise<number> {
@@ -525,30 +516,36 @@ export async function setWorkspaceConcurrency(
     );
   }
   const now = new Date().toISOString();
-  const [, update] = await db.batch([
+  await db.batch([
     db
-      .prepare(WORKSPACE_AUDIT_SQL)
-      .bind(crypto.randomUUID(), actor, workspaceId, value, now),
-    db.prepare(WORKSPACE_UPDATE_SQL).bind(workspaceId, value),
+      .prepare(WORKSPACE_CONCURRENCY_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        WORKSPACE_CONCURRENCY_KEY,
+        value,
+        now,
+        WORKSPACE_CONCURRENCY_KEY,
+      ),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(WORKSPACE_CONCURRENCY_KEY, String(value), now, actor),
   ]);
-  if (update?.meta.changes === 1) return value;
-
-  throw new UnknownWorkspaceError(workspaceId);
+  return value;
 }
 
 /**
- * The per-workspace multi-push policy: whether a newer push preempts the
- * running attempt or waits for it, and the debounce window for rapid pushes.
- * NULL on either column reads as its documented default (no backfill).
+ * The platform multi-push policy: whether a newer push preempts the running
+ * attempt or waits for it, and the debounce window for rapid pushes. Absent
+ * rows read as their documented defaults.
  */
 export const MULTI_PUSH_STRATEGIES = ["preempt", "coalesce_wait"] as const;
+
 export type MultiPushStrategy = (typeof MULTI_PUSH_STRATEGIES)[number];
 export const RAPID_PUSH_DEBOUNCE_DEFAULT_MS = 8_000;
 export const RAPID_PUSH_DEBOUNCE_MIN_MS = 0;
 export const RAPID_PUSH_DEBOUNCE_MAX_MS = 60_000;
 const MULTI_PUSH_STRATEGY_DEFAULT: MultiPushStrategy = "preempt";
 
-/** The workspace's multi-push policy and whether its stored row could be trusted. */
+/** The platform multi-push policy and whether its stored rows could be trusted. */
 export type MultiPushSettingsRead = {
   strategy: MultiPushStrategy;
   debounceMs: number;
@@ -569,119 +566,114 @@ function degradedMultiPush(reason: DegradedReason): MultiPushSettingsRead {
   };
 }
 
-/** ONE row read; an absent column answers its default; a deleted workspace answers the defaults with `degraded: true`. */
+/** Parse the two platform multi-push keys from one settings read; invalid values answer the defaults with `degraded: true`. */
+export function parseMultiPushSettings(settings: RuntimeSettings | null): MultiPushSettingsRead {
+  if (settings === null) return degradedMultiPush("read-failed");
+  const strategyStored = settings.has(MULTI_PUSH_STRATEGY_KEY);
+  const debounceStored = settings.has(RAPID_PUSH_DEBOUNCE_KEY);
+  if (
+    (strategyStored && settings.get(MULTI_PUSH_STRATEGY_KEY) === undefined) ||
+    (debounceStored && settings.get(RAPID_PUSH_DEBOUNCE_KEY) === undefined)
+  ) {
+    return degradedMultiPush("malformed");
+  }
+  let strategy = MULTI_PUSH_STRATEGY_DEFAULT;
+  if (strategyStored) {
+    const raw = settings.get(MULTI_PUSH_STRATEGY_KEY);
+    if (!isMultiPushStrategy(raw)) return degradedMultiPush("untrusted");
+    strategy = raw;
+  }
+  let debounceMs = RAPID_PUSH_DEBOUNCE_DEFAULT_MS;
+  if (debounceStored) {
+    const parsed = parseInRange(
+      settings.get(RAPID_PUSH_DEBOUNCE_KEY),
+      RAPID_PUSH_DEBOUNCE_MIN_MS,
+      RAPID_PUSH_DEBOUNCE_MAX_MS,
+    );
+    if (parsed === undefined || Number.isNaN(parsed)) return degradedMultiPush("untrusted");
+    debounceMs = parsed;
+  }
+  return { strategy, debounceMs, degraded: false };
+}
+
+/** Both platform keys in ONE statement; absent rows answer their defaults; a failed read answers defaults with `degraded: true`. */
 export async function readWorkspaceMultiPush(
   db: DashboardD1,
-  workspaceId: string,
+  _workspaceId?: string,
 ): Promise<MultiPushSettingsRead> {
   try {
-    const row = await db
-      .prepare(
-        `SELECT multi_push_strategy AS strategy, rapid_push_debounce_ms AS debounce_ms
-           FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`,
-      )
-      .bind(workspaceId)
-      .first<{ strategy?: unknown; debounce_ms?: unknown }>();
-    if (row === null) return degradedMultiPush("malformed");
-    if (row.strategy === undefined || row.debounce_ms === undefined) {
-      return degradedMultiPush("malformed");
-    }
-    let strategy = MULTI_PUSH_STRATEGY_DEFAULT;
-    if (row.strategy !== null) {
-      if (!isMultiPushStrategy(row.strategy)) return degradedMultiPush("untrusted");
-      strategy = row.strategy;
-    }
-    let debounceMs = RAPID_PUSH_DEBOUNCE_DEFAULT_MS;
-    if (row.debounce_ms !== null) {
-      if (!isIntegerIn(row.debounce_ms, RAPID_PUSH_DEBOUNCE_MIN_MS, RAPID_PUSH_DEBOUNCE_MAX_MS)) {
-        return degradedMultiPush("untrusted");
-      }
-      debounceMs = row.debounce_ms;
-    }
-    return { strategy, debounceMs, degraded: false };
+    const { results } = await db
+      .prepare("SELECT key, value FROM review_runtime_settings WHERE key IN (?1, ?2)")
+      .bind(MULTI_PUSH_STRATEGY_KEY, RAPID_PUSH_DEBOUNCE_KEY)
+      .all<{ key: string; value: unknown }>();
+    return parseMultiPushSettings(runtimeSettingsMap(results));
   } catch {
-    return degradedMultiPush("read-failed");
+    return parseMultiPushSettings(null);
   }
 }
 
-/** The workspace multi-push columns a caller names; an unnamed column is left untouched. */
-export type WorkspaceMultiPushPatch = { strategy?: MultiPushStrategy; debounceMs?: number };
+/** The pair one platform multi-push write carries. */
+export type MultiPushSettingsWrite = { strategy: MultiPushStrategy; debounceMs: number };
 
-const WORKSPACE_MULTI_PUSH_AUDIT_SQL = `
+const MULTI_PUSH_TARGET = "review.multi_push";
+
+const MULTI_PUSH_AUDIT_SQL = `
   INSERT INTO platform_audit_events
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
-  SELECT ?1, ?2, 'workspace.multi_push.set', 'workspace', ?3,
-         json_object(
-           'before', json_object(
-             'multiPushStrategy', CASE WHEN multi_push_strategy IN ('preempt', 'coalesce_wait')
-                                       THEN multi_push_strategy ELSE NULL END,
-             'rapidPushDebounceMs', CASE
-               WHEN typeof(rapid_push_debounce_ms) = 'integer'
-                AND rapid_push_debounce_ms BETWEEN ${RAPID_PUSH_DEBOUNCE_MIN_MS} AND ${RAPID_PUSH_DEBOUNCE_MAX_MS}
-               THEN rapid_push_debounce_ms ELSE NULL END),
-           'after', json_object(
-             'multiPushStrategy', COALESCE(?4, CASE WHEN multi_push_strategy IN ('preempt', 'coalesce_wait')
-                                                    THEN multi_push_strategy ELSE 'preempt' END),
-             'rapidPushDebounceMs', COALESCE(?5, CASE
-               WHEN typeof(rapid_push_debounce_ms) = 'integer'
-                AND rapid_push_debounce_ms BETWEEN ${RAPID_PUSH_DEBOUNCE_MIN_MS} AND ${RAPID_PUSH_DEBOUNCE_MAX_MS}
-               THEN rapid_push_debounce_ms ELSE ${RAPID_PUSH_DEBOUNCE_DEFAULT_MS} END))),
-         ?6
-    FROM workspaces
-   WHERE id = ?3 AND deleted_at IS NULL`;
+  VALUES (?1, ?2, 'runtime.multi_push.set', 'runtime', '${MULTI_PUSH_TARGET}',
+          json_object('before', json_object(
+                      'strategy', (SELECT CASE WHEN value IN ('preempt', 'coalesce_wait')
+                                              THEN value ELSE NULL END
+                                    FROM review_runtime_settings WHERE key = ?6),
+                      'debounceMs', (SELECT ${trustedIntSql("value", "NULL", RAPID_PUSH_DEBOUNCE_MIN_MS, RAPID_PUSH_DEBOUNCE_MAX_MS)}
+                                           FROM review_runtime_settings WHERE key = ?7)),
+                      'after', json_object('strategy', ?3, 'debounceMs', ?4)),
+          ?5)`;
 
-/** Validates before the first write; an off-vocabulary value throws with zero rows written. Audited as 'workspace.multi_push.set' in the same batch. Returns the stored pair. */
-export async function setWorkspaceMultiPush(
+/**
+ * Write both platform multi-push keys. An off-vocabulary strategy or
+ * out-of-range debounce refuses the whole write (`invalid_value`) with no row
+ * and no audit entry; an accepted pair is audited with the actor in ONE batch
+ * and returned. Workspace columns are never written.
+ */
+export async function setMultiPushSettings(
   db: DashboardD1,
-  workspaceId: string,
-  patch: WorkspaceMultiPushPatch,
+  value: MultiPushSettingsWrite,
   actor: string,
-): Promise<MultiPushSettingsRead> {
-  if (patch.strategy !== undefined && !isMultiPushStrategy(patch.strategy)) {
+): Promise<MultiPushSettingsWrite> {
+  if (!isMultiPushStrategy(value.strategy)) {
     throw new RuntimeConfigError(
       "invalid_value",
       `multi-push strategy must be one of ${MULTI_PUSH_STRATEGIES.join(" | ")}`,
     );
   }
-  if (
-    patch.debounceMs !== undefined &&
-    !isIntegerIn(patch.debounceMs, RAPID_PUSH_DEBOUNCE_MIN_MS, RAPID_PUSH_DEBOUNCE_MAX_MS)
-  ) {
+  if (!isIntegerIn(value.debounceMs, RAPID_PUSH_DEBOUNCE_MIN_MS, RAPID_PUSH_DEBOUNCE_MAX_MS)) {
     throw new RuntimeConfigError(
       "invalid_value",
       `rapid push debounce must be an integer in ${RAPID_PUSH_DEBOUNCE_MIN_MS}..${RAPID_PUSH_DEBOUNCE_MAX_MS}`,
     );
   }
-  const assignments: string[] = [];
-  const values: unknown[] = [];
-  if (patch.strategy !== undefined) {
-    assignments.push(`multi_push_strategy = ?${values.length + 2}`);
-    values.push(patch.strategy);
-  }
-  if (patch.debounceMs !== undefined) {
-    assignments.push(`rapid_push_debounce_ms = ?${values.length + 2}`);
-    values.push(patch.debounceMs);
-  }
-  if (assignments.length === 0) return readWorkspaceMultiPush(db, workspaceId);
-
   const now = new Date().toISOString();
-  const [, update] = await db.batch([
+  await db.batch([
     db
-      .prepare(WORKSPACE_MULTI_PUSH_AUDIT_SQL)
+      .prepare(MULTI_PUSH_AUDIT_SQL)
       .bind(
         crypto.randomUUID(),
         actor,
-        workspaceId,
-        patch.strategy ?? null,
-        patch.debounceMs ?? null,
+        value.strategy,
+        value.debounceMs,
         now,
+        MULTI_PUSH_STRATEGY_KEY,
+        RAPID_PUSH_DEBOUNCE_KEY,
       ),
     db
-      .prepare(`UPDATE workspaces SET ${assignments.join(", ")} WHERE id = ?1 AND deleted_at IS NULL`)
-      .bind(workspaceId, ...values),
+      .prepare(SYSTEM_UPSERT_SQL)
+      .bind(MULTI_PUSH_STRATEGY_KEY, value.strategy, now, actor),
+    db
+      .prepare(SYSTEM_UPSERT_SQL)
+      .bind(RAPID_PUSH_DEBOUNCE_KEY, String(value.debounceMs), now, actor),
   ]);
-  if (update?.meta.changes !== 1) throw new UnknownWorkspaceError(workspaceId);
-  return readWorkspaceMultiPush(db, workspaceId);
+  return { strategy: value.strategy, debounceMs: value.debounceMs };
 }
 
 /**

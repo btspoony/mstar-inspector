@@ -306,33 +306,16 @@ function stubWorkspaceSettingsFetch(put: (body: string) => Response) {
     const url = String(input);
     const method = init?.method ?? "GET";
     if (method === "PUT") return put(String(init?.body ?? ""));
-    if (url.endsWith("/api/settings/concurrency")) {
-      return new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-    if (url.endsWith("/api/settings/check-min-score")) {
-      return new Response(JSON.stringify({ min_score: 60, min: 3, max: 100, degraded: false }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-    if (url.endsWith("/api/settings/multi-push")) {
-      return new Response(
-        JSON.stringify({
-          multiPushStrategy: "preempt",
-          rapidPushDebounceMs: 8000,
-          min: 0,
-          max: 60000,
-          degraded: false,
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
     if (url.endsWith("/api/settings/review-usage")) {
       return new Response(
-        JSON.stringify({ month: "2026-11", sharedReviews: 4, ownReviews: 1, sharedBot: "available" }),
+        JSON.stringify({
+          month: "2026-11",
+          sharedReviews: 4,
+          ownReviews: 1,
+          sharedBot: "available",
+          plan: { id: "free", name: "Free" },
+          usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+        }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
     }
@@ -345,24 +328,41 @@ function stubWorkspaceSettingsFetch(put: (body: string) => Response) {
 }
 
 async function submitName(win: Window, container: Element, value: string) {
-  const input = win.document.querySelector("#workspace-name") as unknown as HTMLInputElement;
+  let input = container.querySelector("#workspace-name") as unknown as HTMLInputElement | null;
+  if (input === null) {
+    const edit = [...container.querySelectorAll("button")].find(
+      (node) => node.textContent?.trim() === t("en", "common.edit"),
+    );
+    const pointer = (type: string) =>
+      new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+    const mouse = (type: string) =>
+      new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => {
+      if (!edit) return;
+      edit.dispatchEvent(pointer("pointerdown") as unknown as Event);
+      edit.dispatchEvent(mouse("mousedown") as unknown as Event);
+      edit.dispatchEvent(pointer("pointerup") as unknown as Event);
+      edit.dispatchEvent(mouse("mouseup") as unknown as Event);
+      edit.dispatchEvent(mouse("click") as unknown as Event);
+    });
+    await act(async () => {});
+    input = container.querySelector("#workspace-name") as unknown as HTMLInputElement | null;
+  }
   const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
   await act(async () => {
     setValue?.call(input, value);
-    input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+    input?.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
   });
   await act(async () => {
     input
-      .closest("form")
+      ?.closest("form")
       ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
   });
-  const button = container.querySelector("form button[type=\"submit\"]") as unknown as HTMLButtonElement;
-  return { input, button };
+  return input;
 }
 
 describe("workspace name card end to end", () => {
-  test("a saved name shows the check, no notice box, and the copy as assistive text; the face reverts after ~2s", async () => {
-    jest.useFakeTimers();
+  test("a saved name closes the editor, updates the value, announces the dictionary copy and leaves no alert", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
     const realFetch = stubWorkspaceSettingsFetch(
       () =>
@@ -376,33 +376,25 @@ describe("workspace name card end to end", () => {
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await openConfiguration(win, container as unknown as ParentNode);
 
-      const { button } = await submitName(win, container as unknown as Element, "Acme Labs");
-      expect(button.getAttribute("data-status")).toBe("success");
-      expect(button.querySelector("svg.lucide-circle-check")).not.toBeNull();
-      expect(container.querySelector("p[role=\"status\"]")).toBeNull();
+      await submitName(win, container as unknown as Element, "Acme Labs");
+      expect(container.querySelector("#workspace-name")).toBeNull();
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme Labs");
       expect(container.textContent).toContain(t("en", "workspace.nameSaved"));
-      const live = container.querySelector("span[role=\"status\"]") as unknown as HTMLSpanElement;
-      expect(live.className).toContain("sr-only");
-      expect(live.textContent).toContain(t("en", "workspace.nameSaved"));
-
-      await act(async () => {
-        jest.advanceTimersByTime(2000);
-      });
-      expect(button.getAttribute("data-status")).toBeNull();
-      expect(container.textContent).not.toContain(t("en", "workspace.nameSaved"));
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(
+        t("en", "workspace.nameSaved"),
+      );
+      expect(container.querySelector('[role="alert"]')).toBeNull();
 
       await act(async () => root.unmount());
     } finally {
       globalThis.fetch = realFetch;
-      jest.useRealTimers();
       cleanup();
     }
   });
 
-  test("a refused save keeps the button's error face and the persistent role=alert notice", async () => {
-    jest.useFakeTimers();
+  test("a refused save keeps the editor open with the persistent role=alert notice and no server prose", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
-    // The name route's real refusal is a keyed 400; the card renders the key's
+    // The name route's real refusal is a keyed 400; the row renders the key's
     // copy, never the `message` the server sends beside it.
     const refusalCopy = t("en", "workspace.nameTooLong", { max: 80 });
     const realFetch = stubWorkspaceSettingsFetch(
@@ -417,99 +409,59 @@ describe("workspace name card end to end", () => {
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await openConfiguration(win, container as unknown as ParentNode);
 
-      const { button } = await submitName(win, container as unknown as Element, "Taken Name");
-      expect(button.getAttribute("data-status")).toBe("error");
-      expect(button.querySelector("svg.lucide-circle-alert")).not.toBeNull();
-      const alerts = [...container.querySelectorAll("p[role=\"alert\"]")].map((node) =>
-        node.textContent ?? "",
+      const input = await submitName(win, container as unknown as Element, "Taken Name");
+      expect(input?.value).toBe("Taken Name");
+      expect(container.querySelector("#workspace-name")).not.toBeNull();
+      const alerts = [...container.querySelectorAll('[role="alert"]')].map(
+        (node) => node.textContent ?? "",
       );
       expect(alerts.some((text) => text.includes(refusalCopy))).toBe(true);
       expect(alerts.some((text) => text.includes("name taken"))).toBe(false);
 
-      await act(async () => {
-        jest.advanceTimersByTime(10_000);
-      });
-      expect(button.getAttribute("data-status")).toBe("error");
-      const later = [...container.querySelectorAll("p[role=\"alert\"]")].map(
-        (node) => node.textContent ?? "",
-      );
-      expect(later.some((text) => text.includes(refusalCopy))).toBe(true);
-
       await act(async () => root.unmount());
     } finally {
       globalThis.fetch = realFetch;
-      jest.useRealTimers();
       cleanup();
     }
   });
 });
 
 describe("stale error replacement", () => {
-  test("a failed save followed by a successful retry clears the stale error and leaves a sibling cluster's notice untouched", async () => {
-    jest.useFakeTimers();
+  test("a failed name save followed by a successful retry clears the stale error and announces success", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
-    // Both refusing routes answer keyed 400s: the score floor's own key, and the
-    // name's length key. Neither sends a `message` the SPA may render.
-    const floorCopy = t("en", "settings.error.checkScoreInvalid", { min: 0, max: 100 });
     const nameCopy = t("en", "workspace.nameTooLong", { max: 80 });
     let refuseName = true;
-    const realFetch = stubWorkspaceSettingsFetch((body) =>
-      body.includes("min_score")
+    const realFetch = stubWorkspaceSettingsFetch(() =>
+      refuseName
         ? new Response(
-            JSON.stringify({ key: "settings.error.checkScoreInvalid", params: { min: 0, max: 100 } }),
+            JSON.stringify({ key: "workspace.nameTooLong", params: { max: 80 } }),
             { status: 400, headers: { "Content-Type": "application/json" } },
           )
-        : refuseName
-          ? new Response(
-              JSON.stringify({ key: "workspace.nameTooLong", params: { max: 80 } }),
-              { status: 400, headers: { "Content-Type": "application/json" } },
-            )
-          : new Response(JSON.stringify({ name: "Acme Labs" }), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
+        : new Response(JSON.stringify({ name: "Acme Labs" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
     );
     try {
       const { container, root } = mount(win);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await openConfiguration(win, container as unknown as ParentNode);
 
-      const floor = win.document.querySelector(
-        "#workspace-check-min-score",
-      ) as unknown as HTMLInputElement;
-      const setFloor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setFloor?.call(floor, "45");
-        floor.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-      await act(async () => {
-        floor
-          .closest("form")
-          ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
-      });
-      expect(container.textContent).toContain(floorCopy);
-
       await submitName(win, container as unknown as Element, "Taken Name");
-      expect(container.textContent).toContain(nameCopy);
-      expect(container.querySelectorAll("p[role=\"alert\"]")).toHaveLength(2);
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(nameCopy);
 
       refuseName = false;
       await submitName(win, container as unknown as Element, "Acme Labs");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(container.textContent).not.toContain(nameCopy);
-      expect(container.textContent).toContain(t("en", "workspace.nameSaved"));
-      const retried = container.querySelector("form button[type=\"submit\"]") as unknown as HTMLButtonElement;
-      expect(retried.getAttribute("data-status")).toBe("success");
-
-      const alerts = [...container.querySelectorAll("p[role=\"alert\"]")].map(
-        (node) => node.textContent ?? "",
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(
+        t("en", "workspace.nameSaved"),
       );
-      expect(alerts).toHaveLength(1);
-      expect(alerts[0]).toContain(floorCopy);
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme Labs");
 
       await act(async () => root.unmount());
     } finally {
       globalThis.fetch = realFetch;
-      jest.useRealTimers();
       cleanup();
     }
   });
@@ -619,43 +571,15 @@ const savingRegions = (container: Element, copy: string): Element[] =>
   );
 
 describe("in-flight save announcement", () => {
-  test("the workspace-name card in flight mounts exactly one polite live region with the Saving copy; success replaces it with no stale copy", async () => {
+  test("the workspace-name row in flight mounts exactly one polite live region with the Saving copy; success replaces it with no stale copy", async () => {
     jest.useFakeTimers();
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
-    let resolveNamePut: ((response: Response) => void) | null = null;
+    const putGate = Promise.withResolvers<Response>();
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
-      if (method === "PUT" && url.endsWith("/api/settings/name")) {
-        return new Promise<Response>((resolve) => {
-          resolveNamePut = resolve;
-        });
-      }
-      if (url.endsWith("/api/settings/concurrency")) {
-        return new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.endsWith("/api/settings/check-min-score")) {
-        return new Response(JSON.stringify({ min_score: 60, min: 3, max: 100, degraded: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.endsWith("/api/settings/multi-push")) {
-        return new Response(
-          JSON.stringify({
-            multiPushStrategy: "preempt",
-            rapidPushDebounceMs: 8000,
-            min: 0,
-            max: 60000,
-            degraded: false,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
+      if (method === "PUT" && url.endsWith("/api/settings/name")) return putGate.promise;
       return new Response(JSON.stringify({ grants: [] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -668,11 +592,10 @@ describe("in-flight save announcement", () => {
       const savingCopy = t("en", "common.saving");
 
       await submitName(win, container as unknown as Element, "Acme Labs");
-      expect(resolveNamePut).not.toBeNull();
       expect(savingRegions(container as unknown as Element, savingCopy)).toHaveLength(1);
 
       await act(async () => {
-        resolveNamePut?.(
+        putGate.resolve(
           new Response(JSON.stringify({ name: "Acme Labs" }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
@@ -693,43 +616,15 @@ describe("in-flight save announcement", () => {
     }
   });
 
-  test("a NumberSettingCard in flight mounts exactly one polite live region with the Saving copy; a refusal keeps the error announcement instead", async () => {
+  test("a workspace-name refusal in flight mounts exactly one polite live region with the Saving copy; the refusal keeps the alert announcement instead", async () => {
     jest.useFakeTimers();
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
-    let resolveConcurrencyPut: ((response: Response) => void) | null = null;
+    const putGate = Promise.withResolvers<Response>();
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
-      if (method === "PUT" && url.endsWith("/api/settings/concurrency")) {
-        return new Promise<Response>((resolve) => {
-          resolveConcurrencyPut = resolve;
-        });
-      }
-      if (url.endsWith("/api/settings/concurrency")) {
-        return new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.endsWith("/api/settings/check-min-score")) {
-        return new Response(JSON.stringify({ min_score: 60, min: 3, max: 100, degraded: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.endsWith("/api/settings/multi-push")) {
-        return new Response(
-          JSON.stringify({
-            multiPushStrategy: "preempt",
-            rapidPushDebounceMs: 8000,
-            min: 0,
-            max: 60000,
-            degraded: false,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
+      if (method === "PUT" && url.endsWith("/api/settings/name")) return putGate.promise;
       return new Response(JSON.stringify({ grants: [] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -740,36 +635,22 @@ describe("in-flight save announcement", () => {
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await openConfiguration(win, container as unknown as ParentNode);
       const savingCopy = t("en", "common.saving");
-      const form = (
-        container.querySelector("#workspace-concurrency") as unknown as HTMLInputElement
-      ).closest("form") as unknown as HTMLFormElement;
-      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setValue?.call(form.querySelector("#workspace-concurrency"), "12");
-        form
-          .querySelector("#workspace-concurrency")
-          ?.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-      await act(async () => {
-        form.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
-      });
-      expect(resolveConcurrencyPut).not.toBeNull();
+      await submitName(win, container as unknown as Element, "Acme Labs");
       expect(savingRegions(container as unknown as Element, savingCopy)).toHaveLength(1);
 
-      const refusalCopy = t("en", "settings.error.concurrencyInvalid", { min: 1, max: 32 });
+      const refusalCopy = t("en", "workspace.nameTooLong", { max: 80 });
       await act(async () => {
-        resolveConcurrencyPut?.(
+        putGate.resolve(
           new Response(
-            JSON.stringify({ key: "settings.error.concurrencyInvalid", params: { min: 1, max: 32 } }),
+            JSON.stringify({ key: "workspace.nameTooLong", params: { max: 80 } }),
             { status: 400, headers: { "Content-Type": "application/json" } },
           ),
         );
       });
       expect(savingRegions(container as unknown as Element, savingCopy)).toHaveLength(0);
-      const alerts = [...container.querySelectorAll('p[role="alert"]')].map((node) => node.textContent ?? "");
+      const alerts = [...container.querySelectorAll('[role="alert"]')].map((node) => node.textContent ?? "");
       expect(alerts.some((text) => text.includes(refusalCopy))).toBe(true);
-      expect(alerts.some((text) => text.includes("outside the accepted range"))).toBe(false);
-      expect(container.textContent).not.toContain(t("en", "workspace.concurrencySaved"));
+      expect(container.textContent).not.toContain(t("en", "workspace.nameSaved"));
 
       await act(async () => root.unmount());
     } finally {

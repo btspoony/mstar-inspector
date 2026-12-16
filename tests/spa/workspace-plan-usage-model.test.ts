@@ -1,0 +1,206 @@
+import { describe, expect, test } from "bun:test";
+import type { BillingRead, ReviewUsage } from "../../src/spa/pages/data";
+import {
+  deriveAllowanceSummary,
+  derivePlanUsageView,
+  deriveUsageBreakdown,
+  nextUtcMonthStart,
+} from "../../src/spa/pages/workspace-plan-usage-model";
+
+const usage = (overrides: Partial<ReviewUsage> = {}): ReviewUsage => ({
+  month: "2026-11",
+  sharedReviews: 12,
+  ownReviews: 3,
+  sharedBot: "available",
+  plan: { id: "pro", name: "Pro" },
+  usageBreakdown: { sharedCreditsMicros: 1_500_000, ownCreditsMicros: 150_000 },
+  quota: null,
+  ...overrides,
+});
+
+const billing = (overrides: Partial<BillingRead> = {}): BillingRead => ({
+  plan: { id: "pro", name: "Pro" },
+  subscription: {
+    status: "active",
+    paymentStatus: "current",
+    currentPeriodStart: "2026-11-15T00:00:00.000Z",
+    currentPeriodEnd: "2026-12-15T00:00:00.000Z",
+    cancelAtPeriodEnd: false,
+    graceUntil: null,
+  },
+  credits: {
+    balanceMicros: 6_850_000,
+    reservedMicros: 200_000,
+    includedRemainingMicros: 6_850_000,
+  },
+  lots: [],
+  ledger: [],
+  ...overrides,
+});
+
+describe("derivePlanUsageView", () => {
+  test("self-hosted wins first even with a commercial plan and billing read", () => {
+    expect(
+      derivePlanUsageView({
+        deploymentMode: "self-hosted",
+        usage: usage({ plan: { id: "pro", name: "Pro" } }),
+        billing: billing(),
+      }),
+    ).toEqual({ kind: "self-hosted" });
+  });
+
+  test("SaaS branches on the live plan id, never the display name", () => {
+    expect(
+      derivePlanUsageView({
+        deploymentMode: "saas",
+        usage: usage({ plan: { id: "free", name: "Free" } }),
+        billing: null,
+      }),
+    ).toEqual({ kind: "free", planName: "Free" });
+    expect(
+      derivePlanUsageView({
+        deploymentMode: "saas",
+        usage: usage({ plan: { id: "unlimited", name: "Unlimited" } }),
+        billing: null,
+      }),
+    ).toEqual({ kind: "unlimited", planName: "Unlimited" });
+    expect(
+      derivePlanUsageView({
+        deploymentMode: "saas",
+        usage: usage({ plan: { id: "pro", name: "Pro" } }),
+        billing: null,
+      }),
+    ).toEqual({ kind: "metered", planName: "Pro" });
+    expect(
+      derivePlanUsageView({
+        deploymentMode: "saas",
+        usage: usage({ plan: { id: "studio", name: "Free" } }),
+        billing: null,
+      }),
+    ).toEqual({ kind: "metered", planName: "Free" });
+    expect(
+      derivePlanUsageView({
+        deploymentMode: "saas",
+        usage: usage({ plan: { id: "custom", name: "Unlimited" } }),
+        billing: null,
+      }),
+    ).toEqual({ kind: "metered", planName: "Unlimited" });
+  });
+});
+
+describe("deriveAllowanceSummary", () => {
+  test("splits available, reserved and actual used debits into one total", () => {
+    const summary = deriveAllowanceSummary(usage(), billing());
+    expect(summary).toEqual({
+      availableMicros: 6_650_000,
+      usedMicros: 1_650_000,
+      reservedMicros: 200_000,
+      totalMicros: 8_500_000,
+      usedFraction: 1_650_000 / 8_500_000,
+      reservedFraction: 200_000 / 8_500_000,
+      exhausted: false,
+    });
+  });
+
+  test("reservations cannot push available below zero or fractions past one", () => {
+    const summary = deriveAllowanceSummary(
+      usage({ usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 } }),
+      billing({
+        credits: { balanceMicros: 0, reservedMicros: 500_000, includedRemainingMicros: 0 },
+      }),
+    );
+    expect(summary.availableMicros).toBe(0);
+    expect(summary.totalMicros).toBe(500_000);
+    expect(summary.usedFraction).toBe(0);
+    expect(summary.reservedFraction).toBe(1);
+    expect(summary.exhausted).toBe(true);
+  });
+
+  test("zero available Credits is exhausted even before any activity", () => {
+    const summary = deriveAllowanceSummary(
+      usage({ usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 } }),
+      billing({
+        credits: { balanceMicros: 0, reservedMicros: 0, includedRemainingMicros: 0 },
+      }),
+    );
+    expect(summary.totalMicros).toBe(0);
+    expect(summary.exhausted).toBe(true);
+  });
+});
+
+describe("deriveUsageBreakdown", () => {
+  test("Free shows own count and real own credits, never shared credits", () => {
+    const model = deriveUsageBreakdown(
+      { kind: "free", planName: "Free" },
+      usage({ sharedBot: "not-in-plan", usageBreakdown: { sharedCreditsMicros: 9_000_000, ownCreditsMicros: 40_000 } }),
+    );
+    expect(model.showCredits).toBe(true);
+    expect(model.showTooltip).toBe(false);
+    expect(model.shared).toEqual({
+      status: "not-in-plan",
+      available: false,
+      count: null,
+      creditsMicros: null,
+      showHint: true,
+    });
+    expect(model.own).toEqual({ count: 3, creditsMicros: 40_000 });
+  });
+
+  test("Pro shows both rows and the accounting tooltip; not-designated hides only shared", () => {
+    const available = deriveUsageBreakdown({ kind: "metered", planName: "Pro" }, usage());
+    expect(available.showCredits).toBe(true);
+    expect(available.showTooltip).toBe(true);
+    expect(available.shared).toEqual({
+      status: "available",
+      available: true,
+      count: 12,
+      creditsMicros: 1_500_000,
+      showHint: false,
+    });
+    expect(available.own).toEqual({ count: 3, creditsMicros: 150_000 });
+
+    const notDesignated = deriveUsageBreakdown(
+      { kind: "metered", planName: "Pro" },
+      usage({
+        sharedBot: "not-designated",
+        usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 150_000 },
+      }),
+    );
+    expect(notDesignated.shared).toEqual({
+      status: "not-designated",
+      available: false,
+      count: null,
+      creditsMicros: null,
+      showHint: true,
+    });
+    expect(notDesignated.own).toEqual({ count: 3, creditsMicros: 150_000 });
+  });
+
+  test("Unlimited keeps counts and drops every Credit amount", () => {
+    const model = deriveUsageBreakdown(
+      { kind: "unlimited", planName: "Unlimited" },
+      usage(),
+    );
+    expect(model.showCredits).toBe(false);
+    expect(model.showTooltip).toBe(false);
+    expect(model.shared.count).toBe(12);
+    expect(model.shared.creditsMicros).toBeNull();
+    expect(model.own).toEqual({ count: 3, creditsMicros: null });
+  });
+
+  test("self-hosted carries no shared row and no credits", () => {
+    const model = deriveUsageBreakdown({ kind: "self-hosted" }, usage());
+    expect(model.showCredits).toBe(false);
+    expect(model.shared.count).toBeNull();
+    expect(model.shared.creditsMicros).toBeNull();
+    expect(model.own).toEqual({ count: 3, creditsMicros: null });
+  });
+});
+
+describe("nextUtcMonthStart", () => {
+  test("advances within the year and rolls December over", () => {
+    expect(nextUtcMonthStart("2026-11")).toBe("2026-12-01");
+    expect(nextUtcMonthStart("2026-12")).toBe("2027-01-01");
+    expect(nextUtcMonthStart("not-a-month")).toBe("not-a-month");
+  });
+});

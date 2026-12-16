@@ -2,7 +2,7 @@
 
 ## Scope
 
-The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment, quota versions, bot scope, platform settings, billing grace and Credits grants, read lists, support grants and audit ledgers.
+The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment, quota versions, bot scope, scheduling and platform runtime settings, billing grace and Credits grants, read lists, support grants and audit ledgers.
 
 ## Current state
 ### 1. Identity and authorization
@@ -100,7 +100,8 @@ resolved in SQL, not N+1; the bot read is a single name-ordered join.
   maintenance window as read once per request (the card's answer and its
   `maintenance` block name the same read), the sweep and reconcile settings with
   their bounds, the attempt cap, the lost-reply grace, the seat settings with
-  theirs (the same PATCH's `seatSettings` body owns those writes), the paused-App
+  theirs (the same PATCH's `seatSettings` body owns those writes), the platform
+  scheduling groups `workspaceConcurrency` and `multiPush` (§ 3.9), the paused-App
   count, an `appsHref`, and the shared review-run derivation its card renders —
   `unreadableSource` names which read failed. `pausedApps` counts live Apps with
   `review_enabled = 0`; a per-repository pause lives on the target and is not
@@ -371,6 +372,55 @@ subscription allowance; a paid plan then refuses commercial review
 authorization until a canonical `subscription.started` or `subscription.renewed`
 event pins a period. The route keeps its existing response and validation.
 
+### 3.9 Scheduling runtime settings
+
+Concurrency admission and multi-push scheduling are platform-owned runtime
+settings in `review_runtime_settings`, not workspace settings. The four keys are
+`review.concurrency.system` (default `256`, integer `1..256`),
+`review.concurrency.workspace_default` (default `32`, integer `1..32`),
+`review.multi_push.strategy` (default `preempt`, `preempt` | `coalesce_wait`) and
+`review.multi_push.rapid_push_debounce_ms` (default `8000`, integer
+`0..60000`). Admission applies `min(system, workspace_default)`
+(`getEffectiveConcurrency`); `readWorkspaceMultiPush` reads the two multi-push
+keys. `readReviewConcurrency` and `readMultiPushSettings` keep their arguments
+and log payloads but the workspace id resolves no value.
+
+`GET /_internal_admin/api/runtime` adds `workspaceConcurrency: { value, min: 1,
+max: 32, degraded }` and `multiPush: { strategy, debounceMs, strategies:
+["preempt", "coalesce_wait"], debounceMin: 0, debounceMax: 60000, degraded }`.
+An invalid `review.concurrency.workspace_default` fails closed to `1` with
+`degraded: true` while a readable system cap is kept; an invalid multi-push key
+answers the documented default with `degraded: true`; absent rows read their
+defaults silently. The existing system-cap behavior and its
+`review.concurrency.system` reader are unchanged.
+
+`PATCH /_internal_admin/api/runtime` keeps the exactly-one-group rule and adds
+`{ workspaceConcurrency: { value } }` and `{ multiPush: { strategy, debounceMs } }`.
+A wrong group count, wrong JSON type, non-integer or out-of-range value, or an
+unknown strategy is `400` before any write. A successful write returns the same
+group shape as GET. Each accepted write appends one `platform_audit_events` row
+and upserts its `review_runtime_settings` row(s) in one batch: actions
+`runtime.concurrency.workspace_default.set` and `runtime.multi_push.set`, both
+with `target_type: "runtime"` and `target_id` equal to the setting key or group
+(`review.concurrency.workspace_default` and `review.multi_push`). Both GET and
+PATCH keep the operator authorization and `adminMutationDb`; there is no tenant
+fallback.
+
+The Runtime page (`src/spa/admin/RuntimePage.tsx`) renders one workspace-default
+concurrency card and one multi-push card with localized strategy labels, dirty
+state, single primary save, cancel, and validation/error feedback. The existing
+system-cap card is unchanged.
+
+The workspace columns `max_concurrent_reviews`, `multi_push_strategy` and
+`rapid_push_debounce_ms` remain read/write-dead historical schema (migrations
+`0040`, `0043`, `0162`, `0164`, `0169` and table rebuilds reproduce them); there
+is no backfill, dual read or compatibility copy. The tenant routes
+`GET`/`PUT /api/settings/concurrency`, `/api/settings/multi-push` and
+`/api/settings/check-min-score`, their handlers/client helpers and cards are
+removed; `/api/targets/defaults`, `/repos/all?tab=settings` and
+`/api/settings/review-usage` remain. Decision record:
+[platform scheduling runtime](../../../.agents/adr/implemented/architecture/2026-12-17-platform-scheduling-runtime.md).
+
 ### 4. Platform audit
 
 Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COLLATE NOCASE, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, detail_json TEXT, created_at TEXT NOT NULL)` with an index on `(created_at)`.
@@ -379,9 +429,13 @@ Written for: flag toggles, workspace plan changes
 (`workspace.plan.set`, §3.8), quota publication
 (`quota.profile.create`, §3.7), Credits grants
 (`workspace.credit.grant`, §3.8), the billing grace setting
-(`runtime.billing_past_due_grace.set`, §3.8), and the two runtime
-decisions — `runtime.official_workspace.set` (`target_type` `runtime`,
-`target_id` `platform.official_workspace_id`, `detail_json`
+(`runtime.billing_past_due_grace.set`, §3.8), the scheduling runtime writes
+(`runtime.concurrency.workspace_default.set` with `target_type` `runtime` and
+`target_id` `review.concurrency.workspace_default`, §3.9; and
+`runtime.multi_push.set` with `target_type` `runtime` and `target_id`
+`review.multi_push`, §3.9), and the two runtime decisions —
+`runtime.official_workspace.set` (`target_type` `runtime`, `target_id`
+`platform.official_workspace_id`, `detail_json`
 `{"before":<id>|null,"after":<id>|null}`) and `runtime.bot_scope.set`
 (`target_type` `bot`, `target_id` the bot id, `detail_json`
 `{"before":{"scope","shared_at"},"after":{"scope","shared_at"}}`). Each of those
@@ -470,10 +524,16 @@ string — the mode is a separate conjunct.
 - `migrations/0033_platform_admin.sql`: flags and platform audit.
 - `migrations/0058_review_bot_scope.sql`: `review_bots.scope` / `shared_at`.
 - `src/dashboard/runtime-config-store.ts`: the platform parameter store —
-  `platform.official_workspace_id` and the key-domain registry.
+  `platform.official_workspace_id`, the scheduling keys
+  (`review.concurrency.system`, `review.concurrency.workspace_default`,
+  `review.multi_push.strategy`, `review.multi_push.rapid_push_debounce_ms`), their
+  parsers/readers/writers and the key-domain registry.
 - `src/dashboard/apps-store.ts`: the bot-scope transition and its audit row.
 - `src/admin/quota-versions.ts`: quota version snapshot, impact preview, publication validation and atomic audit write.
 - `src/admin/index.ts` billing branches: the `billingPastDueGraceHours` runtime setting and the `POST /api/workspaces/:id/credit-grants` comp-grant writer.
+- `src/admin/index.ts` runtime branches: the `workspaceConcurrency` and `multiPush` GET/PATCH groups (§3.9).
+- `src/pipeline/concurrency-reader.ts` and `src/pipeline/multi-push-settings-reader.ts`: the admission readers over the platform scheduling keys.
+- `src/spa/admin/RuntimePage.tsx`: the Runtime console workspace-default concurrency and multi-push cards (§3.9).
 - `src/store/billing-events.ts`: `applyOperatorPlanOverride` and `applyOperatorCreditGrant` (the two operator billing writers, each one audited canonical event).
 - `src/dashboard/runtime-config-store.ts`: `billing.past_due_grace_hours`, `parseBillingPastDueGrace`, `setBillingPastDueGrace`.
 - `src/store/quota-store.ts`: profile projection/decoding, judging selection and shared quota arithmetic.
