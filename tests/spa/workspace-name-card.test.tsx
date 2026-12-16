@@ -275,6 +275,46 @@ describe("workspace configuration", () => {
     }
   });
 
+  test("a 409 name conflict enters the conflict state with localized copy, keeps the draft and retries", async () => {
+    let conflict = true;
+    const fetchStub = stubFetch((call) =>
+      call.method === "PUT"
+        ? conflict
+          ? json({ error: "workspace_name_conflict" }, 409)
+          : json({ name: "Acme Labs" })
+        : undefined,
+    );
+    const page = await mountPage({ withLayout: true });
+    try {
+      const { container, win } = page;
+      await openConfiguration(win, container);
+      await click(win, button(container, t("en", "common.edit")));
+      await type(win, nameInput(container), "Atlas");
+      await submit(win, nameInput(container)?.closest("form") ?? null);
+
+      const row = container.querySelector('[data-setting="workspace-name"]');
+      expect(row?.getAttribute("data-state")).toBe("conflict");
+      expect(nameInput(container)?.value).toBe("Atlas");
+      expect(nameInput(container)?.getAttribute("aria-invalid")).toBe("true");
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+        t("en", "workspace.nameConflict"),
+      );
+      expect(t("zh_CN", "workspace.nameConflict")).toBe("该名称已被使用，请换一个名称。");
+      expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).toContain("Acme");
+      expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).not.toContain("Atlas");
+
+      conflict = false;
+      await type(win, nameInput(container), "Acme Labs");
+      await submit(win, nameInput(container)?.closest("form") ?? null);
+      expect(row?.getAttribute("data-state")).toBe("view");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(t("en", "workspace.nameSaved"));
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
   test("a network failure surfaces the dictionary's nameFailed copy and keeps the draft", async () => {
     const fetchStub = stubFetch((call) => {
       if (call.method !== "PUT") return undefined;

@@ -958,6 +958,7 @@ export const en = {
     nameDescription: "Shown in the workspace switcher; does not change the workspace URL.",
     nameSaved: "Workspace name updated.",
     nameFailed: "Could not change the workspace name — try again.",
+    nameConflict: "That name is already in use. Choose another.",
     defaultPolicyHeading: "Workspace default review policy",
     defaultPolicyDescription: "Repositories without their own overrides use this policy.",
     defaultPolicyLink: "View all repository settings →",

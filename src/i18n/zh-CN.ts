@@ -901,6 +901,7 @@ export const zhCN: WorkspaceDictionary = {
     nameDescription: "显示在工作区切换器中，修改不影响工作区 URL。",
     nameSaved: "工作区名称已更新。",
     nameFailed: "修改工作区名称失败，请重试。",
+    nameConflict: "该名称已被使用，请换一个名称。",
     defaultPolicyHeading: "工作区默认审查策略",
     defaultPolicyDescription: "未单独配置的仓库沿用此策略。",
     defaultPolicyLink: "查看所有仓库设置 →",

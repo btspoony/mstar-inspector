@@ -787,6 +787,20 @@ export function OpsSection({
   );
 }
 const NAME_MAX_LENGTH = 80;
+function isWorkspaceNameConflict(status: number, body: string): boolean {
+  if (status !== 409) return false;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "error" in parsed &&
+      parsed.error === "workspace_name_conflict"
+    );
+  } catch {
+    return false;
+  }
+}
 /**
  * The rename's ONE save pipeline: PUT the name and, on success, patch the live
  * membership list the top-bar switcher reads (`option.name`), so the label
@@ -797,13 +811,16 @@ export async function submitWorkspaceName(
   name: string,
   locale: SpaBoot["locale"],
   rename: (ref: string | null, name: string) => void,
-): Promise<OpNotice> {
+): Promise<OpNotice & { conflict?: boolean }> {
   let status: number;
   let body: string;
   try {
     ({ status, body } = await putJson(`${apiBase()}/api/settings/name`, { name }));
   } catch {
     return { kind: "error", message: t(locale, "workspace.nameFailed") };
+  }
+  if (isWorkspaceNameConflict(status, body)) {
+    return { kind: "error", conflict: true, message: t(locale, "workspace.nameConflict") };
   }
   const outcome = settingsOpOutcome(locale, status, body, t(locale, "workspace.nameSaved"));
   if (outcome.kind === "success") rename(workspaceRefOf(window.location.pathname), name);
@@ -837,7 +854,7 @@ export function WorkspaceNameCard({ locale, storedName }: { locale: SpaBoot["loc
         const outcome = await submitWorkspaceName(next, locale, renameMembership);
         return outcome.kind === "success"
           ? { ok: true, message: outcome.message }
-          : { ok: false, message: outcome.message };
+          : { ok: false, message: outcome.message, conflict: outcome.conflict === true };
       }}
     />
   );
