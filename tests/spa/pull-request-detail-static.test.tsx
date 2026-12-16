@@ -1425,7 +1425,7 @@ describe("pull request detail face (static SSR)", () => {
     expect(droppedAll).toEqual({
       note: t("en", "pullRequests.pageDropped", { count: 2 }),
       state: "ready",
-      status: t("en", "common.longList.range", { from: 1, to: 1, total: 3 }),
+      status: t("en", "common.longList.range", { from: 0, to: 0, total: 3 }),
     });
   });
 

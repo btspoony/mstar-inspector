@@ -107,10 +107,8 @@ export function AppDeliveryTab({
     const firstPage =
       offset === 0 && filters.repo === "" && filters.since === "" && filters.type === "";
     const includeFacets = freshFacets || facets.current === null || firstPage;
-    const cached = cachedApiJson<unknown>(
-      appDeliveriesUrl(apiBase(), appId, filters, offset, includeFacets),
-      { force },
-    );
+    const url = appDeliveriesUrl(apiBase(), appId, filters, offset, includeFacets);
+    const cached = cachedApiJson<unknown>(url, { force });
     const settle = (parsed: DeliveryStatusPage): DeliveryStatusPage => {
       if (includeFacets) {
         // A facet read replaces the vocabulary verbatim, empty lists included.
@@ -119,34 +117,33 @@ export function AppDeliveryTab({
       }
       return withDeliveryFacets(parsed, facets.current);
     };
+    const isOverrange = (parsed: DeliveryStatusPage): boolean =>
+      parsed.rows.length === 0 && parsed.total > 0 && offset >= parsed.total;
     const lastValidOffset = (parsed: DeliveryStatusPage): number | null => {
-      if (parsed.rows.length > 0 || parsed.total === 0 || offset < parsed.total) return null;
+      if (!isOverrange(parsed)) return null;
       const last = Math.floor((parsed.total - 1) / DELIVERY_PAGE_SIZE) * DELIVERY_PAGE_SIZE;
       return last === offset ? null : last;
     };
-    const parsedSnapshot = cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
-    const snapshotRecovery = parsedSnapshot === null ? null : lastValidOffset(parsedSnapshot);
-    if (snapshotRecovery !== null) {
-      forceNextRead.current = true;
-      setRefreshing(false);
-      setState("loading");
-      setOffset(snapshotRecovery);
-      return () => {
-        cancelled = true;
-      };
-    }
+    const parsedSnapshotCandidate =
+      cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
+    const snapshotOverrange =
+      parsedSnapshotCandidate !== null && isOverrange(parsedSnapshotCandidate);
+    const read =
+      snapshotOverrange && !force ? cachedApiJson<unknown>(url, { force: true }) : cached;
+    const parsedSnapshot = snapshotOverrange ? null : parsedSnapshotCandidate;
     const snapshot = parsedSnapshot === null ? null : settle(parsedSnapshot);
-    const warm = snapshot ?? (force ? latestPage.current : null);
+    const warm = snapshot ?? (!snapshotOverrange && force ? latestPage.current : null);
     setRefreshing(force);
-    if (!force) setNotice(null);
-    if (!force) {
+    if (!force || snapshotOverrange) setNotice(null);
+    if (snapshotOverrange) setState("loading");
+    else if (!force) {
       if (snapshot === null) setState("loading");
       else {
         setPage(snapshot);
         setState("ok");
       }
     }
-    cached.promise
+    read.promise
       .then((raw) => {
         if (cancelled) return;
         setRefreshing(false);

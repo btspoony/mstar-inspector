@@ -68,8 +68,11 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
     const loadedCount = Number.isFinite(countSource) ? Math.max(0, Math.trunc(countSource)) : 0;
     const windowStart = (currentPage - 1) * pageSize;
     if (total > 0 && !overrange) {
-      from = Math.min(total, windowStart + 1);
-      to = Math.max(from, Math.min(total, windowStart + Math.min(pageSize, loadedCount)));
+      const visible = Math.min(pageSize, loadedCount);
+      if (visible > 0) {
+        from = Math.min(total, windowStart + 1);
+        to = Math.min(total, windowStart + visible);
+      }
     }
   }
 

@@ -163,6 +163,35 @@ describe("AppDeliveryTab paged controls", () => {
       expect(container.querySelectorAll("tbody tr")).toHaveLength(5);
       expect(pageButton(t("en", "common.longList.previous"))?.disabled).toBe(false);
       expect(pageButton(t("en", "common.longList.next"))?.disabled).toBe(true);
+
+      shrink = false;
+      const refresh = [...container.querySelectorAll("button")].find(
+        (button) => button.getAttribute("aria-label") === t("en", "appDetail.delivery.refreshAria"),
+      );
+      await act(async () => {
+        refresh?.dispatchEvent(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+      for (let turn = 0; turn < 3; turn += 1) await settle();
+      expect(offsets).toEqual([0, 20, 40, 20, 20]);
+      expect(text()).toContain(t("en", "common.longList.page", { page: 2, pageCount: 3 }));
+      expect(text()).toContain(t("en", "common.longList.range", { from: 21, to: 40, total: 45 }));
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(20);
+      expect(pageButton(t("en", "common.longList.next"))?.disabled).toBe(false);
+
+      await press(t("en", "common.longList.next"));
+      for (let turn = 0; turn < 3; turn += 1) await settle();
+      expect(offsets).toEqual([0, 20, 40, 20, 20, 40]);
+      expect(text()).toContain(t("en", "common.longList.page", { page: 3, pageCount: 3 }));
+      expect(text()).toContain(t("en", "common.longList.range", { from: 41, to: 45, total: 45 }));
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(5);
+      expect(
+        [...container.querySelectorAll("tbody tr span[title]")].map((node) => node.getAttribute("title")),
+      ).toEqual([40, 41, 42, 43, 44].map((index) => `2026-01-01 00:00:${index}`));
+      expect(pageButton(t("en", "common.longList.previous"))?.disabled).toBe(false);
+      expect(pageButton(t("en", "common.longList.next"))?.disabled).toBe(true);
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
