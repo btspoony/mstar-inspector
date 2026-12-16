@@ -1119,9 +1119,9 @@ describe("投递状态 tab", () => {
         t("en", "appDetail.delivery.filterType"),
       ]),
     );
-    expect(markup).toContain(t("en", "appDetail.delivery.pageRange", { from: 1, to: 20, total: 42 }));
-    expect(markup).toContain(t("en", "appDetail.delivery.pagePrev"));
-    expect(markup).toContain(t("en", "appDetail.delivery.pageNext"));
+    expect(markup).toContain(t("en", "common.longList.range", { from: 1, to: 2, total: 42 }));
+    expect(markup).toContain(t("en", "common.longList.previous"));
+    expect(markup).toContain(t("en", "common.longList.next"));
   });
 
   test("an empty page states it rather than rendering a bare header band", () => {
