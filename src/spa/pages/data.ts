@@ -3080,13 +3080,6 @@ export function parseModels(data: unknown): ModelsPayload | null {
   }
   return { groups };
 }
-/** The workspace concurrency face: the stored cap plus its own range. */
-export type ConcurrencySettings = {
-  concurrency: number;
-  min: number;
-  max: number;
-  degraded: boolean;
-};
 /**
  * Whether a concurrency form must not submit: a degraded read's conservative
  * fallback is never a value anyone stored, and an empty draft cannot be a
@@ -3095,73 +3088,6 @@ export type ConcurrencySettings = {
 export function concurrencySubmitBlocked(degraded: boolean, draft: string | null): boolean {
   if (draft === null) return degraded;
   return draft.trim() === "";
-}
-export function parseConcurrencySettings(data: unknown): ConcurrencySettings | null {
-  if (!isRecord(data)) return null;
-  const { concurrency, min, max, degraded } = data;
-  if (typeof concurrency !== "number") return null;
-  if (typeof min !== "number" || typeof max !== "number") return null;
-  if (typeof degraded !== "boolean") return null;
-  return { concurrency, min, max, degraded };
-}
-/** The workspace multi-push policy: preempt the running attempt or wait for it. */
-export type MultiPushStrategy = "preempt" | "coalesce_wait";
-export type MultiPushSettings = {
-  strategy: MultiPushStrategy;
-  debounceMs: number;
-  min: number;
-  max: number;
-  degraded: boolean;
-};
-export function parseMultiPushSettings(data: unknown): MultiPushSettings | null {
-  if (!isRecord(data)) return null;
-  const { multiPushStrategy, rapidPushDebounceMs, min, max, degraded } = data;
-  if (multiPushStrategy !== "preempt" && multiPushStrategy !== "coalesce_wait") return null;
-  if (typeof rapidPushDebounceMs !== "number") return null;
-  if (typeof min !== "number" || typeof max !== "number") return null;
-  if (typeof degraded !== "boolean") return null;
-  return { strategy: multiPushStrategy, debounceMs: rapidPushDebounceMs, min, max, degraded };
-}
-/**
- * A write's answer: the value the server actually stored, or null on a body
- * that is not JSON or carries no number. The parse is guarded here — a 2xx
- * whose body is not JSON is still a landed write (the status said so), and
- * letting `JSON.parse` throw would report that save as a failure.
- */
-export function parseStoredConcurrency(body: string): number | null {
-  try {
-    const data: unknown = JSON.parse(body);
-    return isRecord(data) && typeof data.concurrency === "number" ? data.concurrency : null;
-  } catch {
-    return null;
-  }
-}
-/**
- * The workspace's default review-gate floor for new Apps. `degraded` means the
- * stored value could not be read, so `minScore` is the platform fallback and
- * the card must not offer it as if someone had stored it.
- */
-export type CheckMinScoreSettings = {
-  minScore: number;
-  min: number;
-  max: number;
-  degraded: boolean;
-};
-export function parseCheckMinScoreSettings(data: unknown): CheckMinScoreSettings | null {
-  if (!isRecord(data)) return null;
-  const { min_score, min, max, degraded } = data;
-  if (typeof min_score !== "number" || typeof min !== "number" || typeof max !== "number") return null;
-  if (typeof degraded !== "boolean") return null;
-  return { minScore: min_score, min, max, degraded };
-}
-/** A write's answer: the stored floor, or null on a body that is not JSON. */
-export function parseStoredCheckMinScore(body: string): number | null {
-  try {
-    const data: unknown = JSON.parse(body);
-    return isRecord(data) && typeof data.min_score === "number" ? data.min_score : null;
-  } catch {
-    return null;
-  }
 }
 /**
  * The card's credit block, all integer RP: the month's spend, the ceiling the

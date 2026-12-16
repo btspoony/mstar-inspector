@@ -839,18 +839,20 @@ describe("POST /dashboard/:workspaceRef/api/targets/defaults", () => {
     expect(((await read.json()) as { defaults: { trigger_mode: string } }).defaults.trigger_mode).toBe("open");
   });
 
-  test("the legacy check-min-score address writes through the same store function", async () => {
+  test("the removed legacy check-min-score address answers 404 and leaves defaults untouched", async () => {
     const { db } = await seededWorld();
 
+    const readRes = await get(db, "/dashboard/default/api/settings/check-min-score", "mallory");
+    expect(readRes.status).toBe(404);
     const res = await put(db, "/dashboard/default/api/settings/check-min-score", "mallory", { min_score: 70 });
 
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ min_score: 70 });
+    expect(res.status).toBe(404);
     const read = await get(db, "/dashboard/default/api/targets/all", "trudy");
-    expect(((await read.json()) as { defaults: { check_min_score: number } }).defaults.check_min_score).toBe(70);
+    const body = (await read.json()) as { defaults: { check_min_score: number } };
+    expect(body.defaults.check_min_score).toBe(45);
     const audits = db.raw
       .query("SELECT COUNT(*) AS n FROM platform_audit_events WHERE action = 'workspace.check_min_score.set'")
       .get() as { n: number };
-    expect(audits.n).toBe(1);
+    expect(audits.n).toBe(0);
   });
 });

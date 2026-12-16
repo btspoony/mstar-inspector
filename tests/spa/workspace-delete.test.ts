@@ -318,11 +318,25 @@ describe("workspace settings configuration tab", () => {
   async function renderSettings(role: "owner" | "admin" | "member") {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
     const realFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })) as unknown as typeof fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      const usage = url.endsWith("/api/settings/review-usage");
+      return new Response(
+        JSON.stringify(
+          usage
+            ? {
+                month: "2026-11",
+                sharedReviews: 0,
+                ownReviews: 0,
+                sharedBot: "available",
+                plan: { id: "free", name: "Free" },
+                usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+              }
+            : { grants: [] },
+        ),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
     const container = win.document.createElement("div");
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
@@ -362,6 +376,7 @@ describe("workspace settings configuration tab", () => {
     await act(async () => {});
     return {
       text: container.textContent ?? "",
+      container,
       async close() {
         await act(async () => root.unmount());
         globalThis.fetch = realFetch;
@@ -376,6 +391,17 @@ describe("workspace settings configuration tab", () => {
       expect(owner.text).toContain(t("en", "workspace.deleteHeading"));
       expect(owner.text).toContain(t("en", "workspace.deleteButton"));
       expect(owner.text).not.toContain(t("en", "workspace.deleteOwnerOnly"));
+      expect(owner.text).toContain(t("en", "workspace.nameHeading"));
+      expect(owner.text).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(owner.text).not.toContain("Review concurrency");
+      expect(owner.text).not.toContain("Review gate default");
+      expect(owner.text).not.toContain("Multi-push strategy");
+      const rows = owner.container.querySelector('[data-slot="workspace-configuration-rows"]');
+      const danger = owner.container.querySelector('[data-slot="workspace-danger-zone"]');
+      expect(rows).not.toBeNull();
+      expect(danger).not.toBeNull();
+      if (rows === null || danger === null) throw new Error("configuration sections missing");
+      expect(rows.contains(danger)).toBe(false);
     } finally {
       await owner.close();
     }
@@ -384,6 +410,8 @@ describe("workspace settings configuration tab", () => {
     try {
       expect(admin.text).not.toContain(t("en", "workspace.deleteButton"));
       expect(admin.text).toContain(t("en", "workspace.deleteOwnerOnly"));
+      expect(admin.text).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(admin.text).not.toContain(t("en", "workspace.nameHeading"));
     } finally {
       await admin.close();
     }

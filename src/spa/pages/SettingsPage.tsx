@@ -21,6 +21,7 @@ import { AppAvatar } from "../components/AppAvatar";
 import { AppInstallIdentity, appInstallHref } from "../components/AppInstallIdentity";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { SectionCardTitle } from "../components/SectionCard";
+import { SettingsRow } from "../components/SettingsRow";
 import { fetchJson, postForm, postJson, putJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
 import { workspaceRefOf } from "../routes";
@@ -32,13 +33,7 @@ import {
   appDisplayName,
   DEFAULT_CHAIN_NAME,
   isPaused,
-  concurrencySubmitBlocked,
   modelChainTabs,
-  parseCheckMinScoreSettings,
-  parseConcurrencySettings,
-  parseMultiPushSettings,
-  parseStoredCheckMinScore,
-  parseStoredConcurrency,
   REVIEW_LEVELS,
   seatRoleValues,
   seatSelectValue,
@@ -48,7 +43,6 @@ import {
   type ChainTab,
   type BotConfigSections,
   type ModelOptionGroup,
-  type MultiPushStrategy,
   type ReviewLevel,
   type AppIdentityCardApp,
   type AppInstallApp,
@@ -60,7 +54,7 @@ import {
   type TargetReviewSlice,
 } from "./data";
 import { useSaveSignal } from "../components/save-signal";
-import { LoadingNotice, LoadFailedNotice, NoticeRegion, PageNotice, SaveInFlight, type OpNotice } from "./PageNotice";
+import { NoticeRegion, PageNotice, SaveInFlight, type OpNotice } from "./PageNotice";
 import { settingsErrorMessage, settingsOpOutcome } from "./settings-helpers";
 export type PendingAction =
   | { kind: "pause" | "resume" | "disable" | "enable" | "delete" }
@@ -822,453 +816,29 @@ export async function submitWorkspaceName(
  * cannot go stale. The control has no path to rewrite: the URL is the id.
  */
 export function WorkspaceNameCard({ locale, storedName }: { locale: SpaBoot["locale"]; storedName: string }) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const name = draft ?? storedName;
-  const [nameNotice, setNameNotice] = useState<OpNotice | null>(null);
-  const [busy, setBusy] = useState(false);
-  const signal = useSaveSignal();
-  const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const renameMembership = useRenameMembership();
-  async function onSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (busy) return;
-    const next = name.trim();
-    if (next.length === 0) {
-      setNameNotice({ kind: "error", message: t(locale, "workspace.nameRequired") });
-      return;
-    }
-    if (next.length > NAME_MAX_LENGTH) {
-      setNameNotice({ kind: "error", message: t(locale, "workspace.nameTooLong", { max: NAME_MAX_LENGTH }) });
-      return;
-    }
-    setBusy(true);
-    signal.start();
-    setNameNotice(null);
-    try {
-      const outcome = await submitWorkspaceName(next, locale, renameMembership);
-      if (outcome.kind === "success") {
-        setDraft(null);
-        setSavedCopy(outcome.message);
-        signal.succeed();
-      } else {
-        setNameNotice(outcome);
-        if (outcome.kind === "error") signal.fail();
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
   return (
-    <FlowSection
+    <SettingsRow
+      locale={locale}
+      id="workspace-name"
       title={t(locale, "workspace.nameHeading")}
-      subtitle={t(locale, "workspace.nameDescription")}
-    >
-      <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onSubmit(event)}>
-        <div className="flex flex-col gap-1.5">
-          <label className="text-sm font-medium" htmlFor="workspace-name">
-            {t(locale, "workspace.nameLabel")}
-          </label>
-          <Input
-            id="workspace-name"
-            className="w-64"
-            autoComplete="off"
-            value={name}
-            onChange={(event) => setDraft(event.target.value)}
-          />
-        </div>
-        <Button type="submit" disabled={busy} status={signal.status === "idle" ? undefined : signal.status}>
-          {t(locale, "workspace.nameSave")}
-        </Button>
-        <SaveInFlight show={signal.status === "loading"} locale={locale} />
-        {signal.status === "success" && savedCopy !== null ? (
-          <span role="status" className="sr-only">
-            {savedCopy}
-          </span>
-        ) : null}
-      </form>
-      <NoticeRegion notice={nameNotice} />
-    </FlowSection>
-  );
-}
-type NumberSettingCopy = {
-  heading: DictionaryKey;
-  description: DictionaryKey;
-  /** True when the description interpolates the loaded range and must wait for GET. */
-  descriptionUsesRange?: boolean;
-  label: DictionaryKey;
-  save: DictionaryKey;
-  saved: DictionaryKey;
-  failed: DictionaryKey;
-  range: DictionaryKey;
-  unreadable: DictionaryKey;
-};
-type NumberSettingValue = { value: number; min: number; max: number; degraded: boolean };
-function NumberSettingCard({
-  locale,
-  getPath,
-  putPath,
-  payloadKey,
-  inputId,
-  copy,
-  parse,
-  parseStored,
-  extraPayload,
-}: {
-  locale: SpaBoot["locale"];
-  getPath: string;
-  putPath: string;
-  payloadKey: string;
-  inputId: string;
-  copy: NumberSettingCopy;
-  parse: (data: unknown) => NumberSettingValue | null;
-  parseStored: (body: string) => number | null;
-  extraPayload?: () => Record<string, unknown>;
-}) {
-  const [loaded, setLoaded] = useState<NumberSettingValue | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [draft, setDraft] = useState<string | null>(null);
-  const [cardNotice, setCardNotice] = useState<OpNotice | null>(null);
-  const [busy, setBusy] = useState(false);
-  const signal = useSaveSignal();
-  const [savedCopy, setSavedCopy] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let live = true;
-    fetchJson(`${apiBase()}${getPath}`).then(
-      (data) => {
-        if (!live) return;
-        const parsed = parse(data);
-        if (parsed === null) setFailed(true);
-        else {
-          setFailed(false);
-          setLoaded(parsed);
+      description={t(locale, "workspace.nameDescription")}
+      inputLabel={t(locale, "workspace.nameLabel")}
+      value={storedName}
+      maxLength={NAME_MAX_LENGTH}
+      validate={(next) => {
+        if (next.length === 0) return t(locale, "workspace.nameRequired");
+        if (next.length > NAME_MAX_LENGTH) {
+          return t(locale, "workspace.nameTooLong", { max: NAME_MAX_LENGTH });
         }
-      },
-      () => {
-        if (live) setFailed(true);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [attempt]);
-  async function onSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (busy || loaded === null) return;
-    if (concurrencySubmitBlocked(loaded.degraded, draft)) return;
-    setBusy(true);
-    signal.start();
-    setCardNotice(null);
-    const submitted = Number((draft ?? String(loaded.value)).trim());
-    try {
-      const { status, body } = await putJson(`${apiBase()}${putPath}`, {
-        [payloadKey]: submitted,
-        ...extraPayload?.(),
-      });
-      const outcome = settingsOpOutcome(locale, status, body, t(locale, copy.saved));
-      if (outcome.kind === "success") {
-        const stored = parseStored(body) ?? submitted;
-        setLoaded((previous) => previous && { ...previous, value: stored, degraded: false });
-        setDraft(null);
-        setSavedCopy(outcome.message);
-        signal.succeed();
-      } else {
-        setCardNotice(outcome);
-        if (outcome.kind === "error") signal.fail();
-      }
-    } catch {
-      setCardNotice({ kind: "error", message: t(locale, copy.failed) });
-      signal.fail();
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <FlowSection
-      title={t(locale, copy.heading)}
-      subtitle={
-        copy.descriptionUsesRange
-          ? loaded
-            ? t(locale, copy.description, { min: loaded.min, max: loaded.max })
-            : undefined
-          : t(locale, copy.description)
-      }
-    >
-      {failed ? (
-        <LoadFailedNotice locale={locale} />
-      ) : loaded === null ? (
-        <LoadingNotice locale={locale} />
-      ) : (
-        <div className="flex flex-col gap-3">
-          {loaded.degraded ? (
-            <PageNotice
-              kind="warn"
-              message={t(locale, copy.unreadable, { min: loaded.min, max: loaded.max })}
-            />
-          ) : null}
-          <div className="flex flex-col gap-1.5">
-            <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onSubmit(event)}>
-              <div className="flex flex-col gap-1.5">
-                <label className="text-sm font-medium" htmlFor={inputId}>
-                  {t(locale, copy.label)}
-                </label>
-                <Input
-                  id={inputId}
-                  type="number"
-                  min={loaded.min}
-                  max={loaded.max}
-                  className="w-32"
-                  autoComplete="off"
-                  required
-                  value={draft ?? (loaded.degraded ? "" : String(loaded.value))}
-                  onChange={(event) => setDraft(event.target.value)}
-                />
-              </div>
-              <Button type="submit" disabled={busy} status={signal.status === "idle" ? undefined : signal.status}>
-                {t(locale, copy.save)}
-              </Button>
-              <SaveInFlight show={signal.status === "loading"} locale={locale} />
-              {signal.status === "success" && savedCopy !== null ? (
-                <span role="status" className="sr-only">
-                  {savedCopy}
-                </span>
-              ) : null}
-              {loaded.degraded ? (
-                <Button type="button" variant="secondary" onClick={() => setAttempt((count) => count + 1)}>
-                  {t(locale, "common.retry")}
-                </Button>
-              ) : null}
-            </form>
-            <span className="text-xs text-muted-foreground">
-              {t(locale, copy.range, { min: loaded.min, max: loaded.max })}
-            </span>
-          </div>
-        </div>
-      )}
-      <NoticeRegion notice={cardNotice} />
-    </FlowSection>
-  );
-}
-/**
- * The workspace review-concurrency cap — the tenant half of the runtime
- * configuration (iteration spec §1.1). Owner/admin only; the server re-checks
- * the role and validates the value against the workspace's own range only, so
- * this card renders the `min`/`max` the payload carried and never sees the
- * platform quota.
- */
-export function WorkspaceConcurrencyCard({ locale }: { locale: SpaBoot["locale"] }) {
-  return (
-    <NumberSettingCard
-      locale={locale}
-      getPath="/api/settings/concurrency"
-      putPath="/api/settings/concurrency"
-      payloadKey="concurrency"
-      inputId="workspace-concurrency"
-      copy={{
-        heading: "workspace.concurrencyHeading",
-        description: "workspace.concurrencyDescription",
-        label: "workspace.concurrencyLabel",
-        save: "workspace.concurrencySave",
-        saved: "workspace.concurrencySaved",
-        failed: "workspace.concurrencyFailed",
-        range: "workspace.concurrencyRange",
-        unreadable: "workspace.concurrencyUnreadable",
+        return null;
       }}
-      parse={(data) => {
-        const parsed = parseConcurrencySettings(data);
-        return parsed === null
-          ? null
-          : { value: parsed.concurrency, min: parsed.min, max: parsed.max, degraded: parsed.degraded };
+      onSave={async (next) => {
+        const outcome = await submitWorkspaceName(next, locale, renameMembership);
+        return outcome.kind === "success"
+          ? { ok: true, message: outcome.message }
+          : { ok: false, message: outcome.message };
       }}
-      parseStored={parseStoredConcurrency}
-    />
-  );
-}
-/**
- * The default review-gate floor for Apps connected later. Owner/admin only,
- * same server gate as the concurrency card. Existing Apps are untouched: this
- * is the value `createApp` seeds, not a backfill.
- */
-export function WorkspaceMultiPushCards({ locale }: { locale: SpaBoot["locale"] }) {
-  const [strategy, setStrategy] = useState<MultiPushStrategy | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const [notice, setNotice] = useState<OpNotice | null>(null);
-  const [busy, setBusy] = useState(false);
-  const signal = useSaveSignal();
-  const [savedCopy, setSavedCopy] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    fetchJson(`${apiBase()}/api/settings/multi-push`).then(
-      (data) => {
-        if (!live) return;
-        const parsed = parseMultiPushSettings(data);
-        if (parsed === null) setFailed(true);
-        else {
-          setFailed(false);
-          setStrategy(parsed.strategy);
-        }
-      },
-      () => {
-        if (live) setFailed(true);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [attempt]);
-  async function saveStrategy(): Promise<void> {
-    if (busy || strategy === null) return;
-    setBusy(true);
-    signal.start();
-    setNotice(null);
-    try {
-      const { status, body } = await putJson(`${apiBase()}/api/settings/multi-push`, {
-        multiPushStrategy: strategy,
-      });
-      const outcome = settingsOpOutcome(
-        locale,
-        status,
-        body,
-        t(locale, "workspace.multiPushStrategySaved"),
-      );
-      if (outcome.kind === "success") {
-        setSavedCopy(outcome.message);
-        signal.succeed();
-      } else {
-        setNotice(outcome);
-        if (outcome.kind === "error") signal.fail();
-      }
-    } catch {
-      setNotice({ kind: "error", message: t(locale, "workspace.multiPushStrategyFailed") });
-      signal.fail();
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <div className="flex flex-col">
-      <FlowSection
-        title={t(locale, "workspace.multiPushStrategyHeading")}
-        subtitle={t(locale, "workspace.multiPushStrategyDescription")}
-      >
-        {failed ? (
-          <LoadFailedNotice locale={locale} />
-        ) : strategy === null ? (
-          <LoadingNotice locale={locale} />
-        ) : (
-          <div className="flex flex-wrap items-end gap-2">
-            <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-medium" htmlFor="workspace-multi-push-strategy">
-                {t(locale, "workspace.multiPushStrategyLabel")}
-              </label>
-              <Select
-                value={strategy}
-                onValueChange={(next) => {
-                  if (next === "preempt" || next === "coalesce_wait") setStrategy(next);
-                }}
-              >
-                <SelectTrigger
-                  id="workspace-multi-push-strategy"
-                  aria-label={t(locale, "workspace.multiPushStrategyLabel")}
-                  className="w-48"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="preempt">preempt</SelectItem>
-                  <SelectItem value="coalesce_wait">coalesce_wait</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <Button
-              type="button"
-              disabled={busy}
-              onClick={() => void saveStrategy()}
-              status={signal.status === "idle" ? undefined : signal.status}
-            >
-              {t(locale, "workspace.multiPushStrategySave")}
-            </Button>
-            <SaveInFlight show={signal.status === "loading"} locale={locale} />
-            {signal.status === "success" && savedCopy !== null ? (
-              <span role="status" className="sr-only">
-                {savedCopy}
-              </span>
-            ) : null}
-          </div>
-        )}
-        {failed ? (
-          <Button type="button" variant="secondary" onClick={() => setAttempt((count) => count + 1)}>
-            {t(locale, "common.retry")}
-          </Button>
-        ) : null}
-        <NoticeRegion notice={notice} />
-      </FlowSection>
-      <NumberSettingCard
-        locale={locale}
-        getPath="/api/settings/multi-push"
-        putPath="/api/settings/multi-push"
-        payloadKey="rapidPushDebounceMs"
-        inputId="workspace-rapid-push-debounce"
-        extraPayload={() => (strategy === null ? {} : { multiPushStrategy: strategy })}
-        copy={{
-          heading: "workspace.rapidPushDebounceHeading",
-          description: "workspace.rapidPushDebounceDescription",
-          label: "workspace.rapidPushDebounceLabel",
-          save: "workspace.rapidPushDebounceSave",
-          saved: "workspace.rapidPushDebounceSaved",
-          failed: "workspace.rapidPushDebounceFailed",
-          range: "workspace.rapidPushDebounceRange",
-          unreadable: "workspace.rapidPushDebounceUnreadable",
-        }}
-        parse={(data) => {
-          const parsed = parseMultiPushSettings(data);
-          return parsed === null
-            ? null
-            : { value: parsed.debounceMs, min: parsed.min, max: parsed.max, degraded: parsed.degraded };
-        }}
-        parseStored={(body) => {
-          try {
-            const parsed = parseMultiPushSettings(JSON.parse(body) as unknown);
-            return parsed === null ? null : parsed.debounceMs;
-          } catch {
-            return null;
-          }
-        }}
-      />
-    </div>
-  );
-}
-/**
- * The default review-gate floor for Apps connected later. Owner/admin only,
- * same server gate as the concurrency card. Existing Apps are untouched: this
- * is the value `createApp` seeds, not a backfill.
- */
-export function WorkspaceCheckMinScoreCard({ locale }: { locale: SpaBoot["locale"] }) {
-  return (
-    <NumberSettingCard
-      locale={locale}
-      getPath="/api/settings/check-min-score"
-      putPath="/api/settings/check-min-score"
-      payloadKey="min_score"
-      inputId="workspace-check-min-score"
-      copy={{
-        heading: "workspace.checkMinScoreHeading",
-        description: "workspace.checkMinScoreDescription",
-        label: "workspace.checkMinScoreLabel",
-        save: "workspace.checkMinScoreSave",
-        saved: "workspace.checkMinScoreSaved",
-        failed: "workspace.checkMinScoreFailed",
-        range: "workspace.checkMinScoreRange",
-        unreadable: "workspace.checkMinScoreUnreadable",
-      }}
-      parse={(data) => {
-        const parsed = parseCheckMinScoreSettings(data);
-        return parsed === null
-          ? null
-          : { value: parsed.minScore, min: parsed.min, max: parsed.max, degraded: parsed.degraded };
-      }}
-      parseStored={parseStoredCheckMinScore}
     />
   );
 }

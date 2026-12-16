@@ -13,6 +13,7 @@ import { UsersPage as AdminUsersPage } from "../../src/spa/admin/UsersPage";
 import { WorkspacesPage as AdminWorkspacesPage } from "../../src/spa/admin/WorkspacesPage";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppSidebar } from "../../src/spa/components/AppSidebar";
+import { SettingsRow } from "../../src/spa/components/SettingsRow";
 import type { ThemeName } from "../../src/design-system/tokens";
 import { resolveTheme, tokenNames } from "../../src/design-system/tokens";
 import { t } from "../../src/i18n";
@@ -23,11 +24,7 @@ import { AppsView } from "../../src/spa/pages/AppsPage";
 import { LoginPage } from "../../src/spa/pages/LoginPage";
 import { MembersList, SeatChip } from "../../src/spa/pages/MembersPage";
 import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
-import {
-  SettingsView,
-  WorkspaceConcurrencyCard,
-  WorkspaceNameCard,
-} from "../../src/spa/pages/SettingsPage";
+import { SettingsView, WorkspaceNameCard } from "../../src/spa/pages/SettingsPage";
 import { SupportPage } from "../../src/spa/pages/SupportPage";
 import { WorkspaceSetupPage } from "../../src/spa/pages/WorkspaceSetupPage";
 import { withLocation } from "./browser-stub";
@@ -543,7 +540,13 @@ const SURFACES: readonly Surface[] = [
             "div",
             { className: "flex flex-col gap-6" },
             createElement(WorkspaceNameCard, { locale: "en", storedName: "Acme" }),
-            createElement(WorkspaceConcurrencyCard, { locale: "en" }),
+            createElement(SettingsRow, {
+              locale: "en",
+              id: "workspace-default-policy",
+              title: t("en", "workspace.defaultPolicyHeading"),
+              description: t("en", "workspace.defaultPolicyDescription"),
+              value: t("en", "targets.allRepositories"),
+            }),
           ),
         ),
       ),

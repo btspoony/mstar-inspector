@@ -822,10 +822,8 @@ const CHECK_MIN_SCORE_AUDIT_SQL = `
    WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?3 AND deleted_at IS NULL)`;
 
 /**
- * THE writer of the workspace's review defaults (`/api/targets/defaults`) and
- * of its gate floor — the floor is `workspaces.check_min_score`, and the
- * legacy `PUT /api/settings/check-min-score` delegates here, so exactly one
- * statement stores it.
+ * THE writer of the workspace's review defaults (`/api/targets/defaults`),
+ * including the gate floor stored in `workspaces.check_min_score`.
  *
  * Every value is validated before the first write, so an off-vocabulary value
  * leaves every column untouched. A named floor rides a `batch`: its audit row

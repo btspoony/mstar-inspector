@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { createElement } from "react";
-import { act } from "react";
+import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
@@ -19,596 +19,448 @@ const boot: SpaBoot = {
 
 const PATH = "/dashboard/ws_acme/settings";
 
+const USAGE = {
+  month: "2026-11",
+  sharedReviews: 0,
+  ownReviews: 2,
+  sharedBot: "available",
+  plan: { id: "free", name: "Free" },
+  usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+};
+
 type Call = { url: string; method: string; body: string };
 
-type FixtureWindow = ReturnType<typeof installDom>["win"];
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
 
-/** Activate the configuration face the page mounts on first visit. */
-async function openConfiguration(win: FixtureWindow, scope: ParentNode): Promise<void> {
-  const tab = [...scope.querySelectorAll('[role="tab"]')].find(
-    (node) =>
-      node.textContent === t("en", "workspace.tabConfiguration") ||
-      node.textContent === t("zh_CN", "workspace.tabConfiguration"),
-  );
-  if (tab === undefined) return;
-  const pointer = (type: string) => new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+function stubFetch(
+  handler?: (call: Call) => Response | Promise<Response | undefined> | undefined,
+): { calls: Call[]; restore: () => void } {
+  const calls: Call[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const call: Call = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: String(init?.body ?? ""),
+    };
+    calls.push(call);
+    const handled = await handler?.(call);
+    if (handled !== undefined) return handled;
+    if (call.url.endsWith("/api/settings/review-usage")) return json(USAGE);
+    if (call.method === "PUT") return json({ name: "Acme Labs" });
+    return json({ grants: [] });
+  }) as unknown as typeof fetch;
+  return {
+    calls,
+    restore: () => {
+      globalThis.fetch = realFetch;
+    },
+  };
+}
+
+async function click(win: Window, node: Element | null | undefined): Promise<void> {
+  const pointer = (type: string) =>
+    new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
   const mouse = (type: string) => new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
-  const events = [pointer("pointerdown"), mouse("mousedown"), pointer("pointerup"), mouse("mouseup"), mouse("click")] as unknown as Event[];
   await act(async () => {
-    for (const event of events) tab.dispatchEvent(event);
+    if (!node) return;
+    node.dispatchEvent(pointer("pointerdown") as unknown as Event);
+    node.dispatchEvent(mouse("mousedown") as unknown as Event);
+    node.dispatchEvent(pointer("pointerup") as unknown as Event);
+    node.dispatchEvent(mouse("mouseup") as unknown as Event);
+    node.dispatchEvent(mouse("click") as unknown as Event);
   });
   await act(async () => {});
 }
 
-describe("workspace name card", () => {
-  test("submit renames the workspace and relabels the switcher without touching the path", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const calls: Call[] = [];
+async function type(win: Window, input: HTMLInputElement | null, value: string): Promise<void> {
+  const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setValue?.call(input, value);
+    input?.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+}
+
+async function submit(win: Window, form: Element | null): Promise<void> {
+  await act(async () => {
+    form?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+  });
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await act(async () => {});
+}
+
+async function openConfiguration(win: Window, container: Element): Promise<void> {
+  const tab = [...container.querySelectorAll('[role="tab"]')].find(
+    (node) =>
+      node.textContent === t("en", "workspace.tabConfiguration") ||
+      node.textContent === t("zh_CN", "workspace.tabConfiguration"),
+  );
+  await click(win, tab);
+}
+
+const button = (container: Element, label: string): HTMLButtonElement | undefined =>
+  [...container.querySelectorAll("button")].find((node) => node.textContent?.trim() === label);
+
+const nameInput = (container: Element): HTMLInputElement | null =>
+  container.querySelector("#workspace-name") as unknown as HTMLInputElement | null;
+
+async function mountPage(options: {
+  locale?: SpaBoot["locale"];
+  memberships?: NonNullable<SpaBoot["memberships"]>;
+  withLayout?: boolean;
+} = {}) {
+  const { locale = "en", memberships = boot.memberships, withLayout = false } = options;
+  const activeBoot: SpaBoot = { ...boot, locale, memberships };
+  const { win, cleanup } = installDom(`http://localhost${PATH}`);
+  const raw = win.document.createElement("div");
+  win.document.body.appendChild(raw);
+  const container = raw as unknown as Element;
+  const root = createRoot(raw as unknown as Element);
+  await act(async () =>
+    root.render(
+      withLayout
+        ? createElement(Layout, {
+            boot: activeBoot,
+            pathname: PATH,
+            flash: null,
+            children: createElement(WorkspaceSettingsPage, { boot: activeBoot }),
+          })
+        : createElement(WorkspaceSettingsPage, { boot: activeBoot }),
+    ),
+  );
+  await flush();
+  return {
+    win,
+    container,
+    async close() {
+      await act(async () => root.unmount());
+      cleanup();
+    },
+  };
+}
+
+describe("workspace configuration", () => {
+  test("owner edits the name inline, saves the trimmed value, updates the switcher and announces success", async () => {
     const replaces: unknown[][] = [];
     const pushes: unknown[][] = [];
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const call: Call = {
-        url: String(input),
-        method: init?.method ?? "GET",
-        body: String(init?.body ?? ""),
-      };
-      calls.push(call);
-      if (call.method === "PUT") {
-        return new Response(JSON.stringify({ name: "Acme Labs" }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (call.url.endsWith("/api/settings/review-usage")) {
-        return new Response(
-          JSON.stringify({ month: "2026-11", sharedReviews: 2, ownReviews: 0, sharedBot: "available" }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ grants: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
-    (win.history as unknown as Record<string, unknown>).replaceState = (...args: unknown[]) => {
+    const fetchStub = stubFetch((call) =>
+      call.method === "PUT" && call.body === JSON.stringify({ name: "Acme Labs" })
+        ? json({ name: "Acme Labs" })
+        : undefined,
+    );
+    const page = await mountPage({ withLayout: true });
+    (page.win.history as unknown as Record<string, unknown>).replaceState = (...args: unknown[]) => {
       replaces.push(args);
     };
-    (win.history as unknown as Record<string, unknown>).pushState = (...args: unknown[]) => {
+    (page.win.history as unknown as Record<string, unknown>).pushState = (...args: unknown[]) => {
       pushes.push(args);
     };
     try {
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      await act(async () =>
-        root.render(
-          createElement(Layout, {
-            boot,
-            pathname: PATH,
-            flash: null,
-            children: createElement(WorkspaceSettingsPage, { boot }),
-          }),
-        ),
-      );
+      const { container, win } = page;
+      await openConfiguration(win, container);
 
-      await openConfiguration(win, win.document as unknown as ParentNode);
+      expect(container.textContent).toContain(t("en", "workspace.nameHeading"));
+      expect(container.textContent).toContain(t("en", "workspace.nameDescription"));
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
+      expect(nameInput(container)).toBeNull();
+      expect(button(container, t("en", "common.edit"))).toBeDefined();
 
-      expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).toContain("Acme");
+      await click(win, button(container, t("en", "common.edit")));
+      const input = nameInput(container);
+      expect(input?.value).toBe("Acme");
+      expect(button(container, t("en", "common.save"))?.disabled).toBe(true);
 
-      const input = win.document.querySelector("#workspace-name") as unknown as HTMLInputElement;
-      expect(input.value).toBe("Acme");
-      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setValue?.call(input, "Acme Labs");
-        input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
-      });
+      await type(win, input, "  Acme Labs  ");
+      expect(button(container, t("en", "common.save"))?.disabled).toBe(false);
+      await submit(win, input?.closest("form") ?? null);
 
-      const form = input.closest("form");
-      await act(async () => {
-        form?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
-      });
-
-      expect(calls.filter((call) => call.method === "PUT")).toEqual([
-        { url: "/dashboard/ws_acme/api/settings/name", method: "PUT", body: JSON.stringify({ name: "Acme Labs" }) },
+      expect(fetchStub.calls.filter((call) => call.method === "PUT")).toEqual([
+        {
+          url: "/dashboard/ws_acme/api/settings/name",
+          method: "PUT",
+          body: JSON.stringify({ name: "Acme Labs" }),
+        },
       ]);
       expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).toContain("Acme Labs");
-      expect(container.textContent).toContain(t("en", "workspace.nameSaved"));
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme Labs");
+      expect(nameInput(container)).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(t("en", "workspace.nameSaved"));
+      expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(win.location.pathname).toBe(PATH);
       expect(replaces).toEqual([]);
       expect(pushes).toEqual([]);
-
-      await act(async () => root.unmount());
+      expect(
+        fetchStub.calls
+          .filter((call) => !call.url.endsWith("/api/support/grants"))
+          .map((call) => `${call.method} ${call.url}`),
+      ).toEqual([
+        "GET /dashboard/ws_acme/api/settings/review-usage",
+        "PUT /dashboard/ws_acme/api/settings/name",
+      ]);
     } finally {
-      globalThis.fetch = realFetch;
-      cleanup();
+      await page.close();
+      fetchStub.restore();
     }
   });
 
-  test("a refused rename leaves the switcher at the stored name and writes no history entry", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const replaces: unknown[][] = [];
-    const pushes: unknown[][] = [];
-    const realFetch = globalThis.fetch;
-    // The route has no "name taken" refusal — a slug is the unique column, and the
-    // name is free to repeat. Its real refusals are the keyed 400s it validates
-    // with; a body the SPA cannot map would render the write fallback instead.
-    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-      if ((init?.method ?? "GET") === "PUT") {
-        return new Response(
-          JSON.stringify({
-            key: "workspace.nameTooLong",
-            params: { max: 80 },
-            message: t("en", "workspace.nameTooLong", { max: 80 }),
-          }),
-          { status: 400, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ grants: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
-    (win.history as unknown as Record<string, unknown>).replaceState = (...args: unknown[]) => {
-      replaces.push(args);
-    };
-    (win.history as unknown as Record<string, unknown>).pushState = (...args: unknown[]) => {
-      pushes.push(args);
-    };
+  test("cancel restores the stored name without writing", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountPage();
     try {
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      await act(async () =>
-        root.render(
-          createElement(Layout, {
-            boot,
-            pathname: PATH,
-            flash: null,
-            children: createElement(WorkspaceSettingsPage, { boot }),
-          }),
-        ),
-      );
+      const { container, win } = page;
+      await openConfiguration(win, container);
+      await click(win, button(container, t("en", "common.edit")));
+      await type(win, nameInput(container), "Temporary");
+      await click(win, button(container, t("en", "common.cancel")));
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
+      expect(nameInput(container)).toBeNull();
+      expect(fetchStub.calls.filter((call) => call.method === "PUT")).toEqual([]);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
 
-      await openConfiguration(win, win.document as unknown as ParentNode);
-
-      const input = win.document.querySelector("#workspace-name") as unknown as HTMLInputElement;
-      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setValue?.call(input, "Taken Name");
-        input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-      const form = input.closest("form");
-      await act(async () => {
-        form?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
-      });
+  test("a refused rename keeps the edit open with dictionary copy, then a corrected retry succeeds", async () => {
+    let refuse = true;
+    const fetchStub = stubFetch((call) =>
+      call.method === "PUT"
+        ? refuse
+          ? json(
+              {
+                key: "workspace.nameTooLong",
+                params: { max: 80 },
+                message: "server prose that must not render",
+              },
+              400,
+            )
+          : json({ name: "Acme Labs" })
+        : undefined,
+    );
+    const page = await mountPage({ withLayout: true });
+    try {
+      const { container, win } = page;
+      await openConfiguration(win, container);
+      await click(win, button(container, t("en", "common.edit")));
+      await type(win, nameInput(container), "Taken Name");
+      await submit(win, nameInput(container)?.closest("form") ?? null);
 
       expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).toContain("Acme");
-      expect(container.textContent).not.toContain("Taken Name");
-      // The reader sees the dictionary's copy for the key, never the server prose.
-      expect(container.textContent).toContain(t("en", "workspace.nameTooLong", { max: 80 }));
+      expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).not.toContain("Taken Name");
+      expect(nameInput(container)?.value).toBe("Taken Name");
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+        t("en", "workspace.nameTooLong", { max: 80 }),
+      );
+      expect(container.textContent).not.toContain("server prose that must not render");
       expect(win.location.pathname).toBe(PATH);
-      expect(replaces).toEqual([]);
-      expect(pushes).toEqual([]);
 
-      await act(async () => root.unmount());
+      refuse = false;
+      await type(win, nameInput(container), "Acme Labs");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      await submit(win, nameInput(container)?.closest("form") ?? null);
+
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(t("en", "workspace.nameSaved"));
+      expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).toContain("Acme Labs");
+      expect(fetchStub.calls.filter((call) => call.method === "PUT")).toHaveLength(2);
     } finally {
-      globalThis.fetch = realFetch;
-      cleanup();
+      await page.close();
+      fetchStub.restore();
     }
   });
 
-  test("zh-CN renders the card in Chinese", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ grants: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })) as unknown as typeof fetch;
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
+  test("a network failure surfaces the dictionary's nameFailed copy and keeps the draft", async () => {
+    const fetchStub = stubFetch((call) => {
+      if (call.method !== "PUT") return undefined;
+      throw new Error("offline");
+    });
+    const page = await mountPage();
     try {
-      await act(async () =>
-        root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, locale: "zh_CN" } })),
-      );
-      await openConfiguration(win, win.document as unknown as ParentNode);
+      const { container, win } = page;
+      await openConfiguration(win, container);
+      await click(win, button(container, t("en", "common.edit")));
+      await type(win, nameInput(container), "Acme Labs");
+      await submit(win, nameInput(container)?.closest("form") ?? null);
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(t("en", "workspace.nameFailed"));
+      expect(nameInput(container)?.value).toBe("Acme Labs");
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("zh-CN renders the inline edit with common 修改/取消/保存 labels and no verb+noun save label", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountPage({ locale: "zh_CN" });
+    try {
+      const { container, win } = page;
+      await openConfiguration(win, container);
       const text = container.textContent ?? "";
       expect(text).toContain(t("zh_CN", "workspace.nameHeading"));
-      expect(text).toContain(t("zh_CN", "workspace.nameSave"));
-      expect((win.document.querySelector("#workspace-name") as HTMLInputElement | null)?.value).toBe("Acme");
+      expect(text).toContain(t("zh_CN", "workspace.defaultPolicyHeading"));
+      expect(text).not.toContain("保存名称");
+      expect(text).not.toContain("审查门禁默认值");
+      expect(text).not.toContain("审查并发");
+      expect(text).not.toContain("多推策略");
+      expect(text).not.toContain("连推防抖");
+      await click(win, button(container, "修改"));
+      expect(nameInput(container)?.value).toBe("Acme");
+      expect(button(container, "取消")).toBeDefined();
+      expect(button(container, "保存")).toBeDefined();
+      expect(container.textContent).not.toContain("保存名称");
     } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
+      await page.close();
+      fetchStub.restore();
     }
   });
 
-  test("the concurrency card reads the stored cap and submits it", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const calls: { method: string; url: string; body: string }[] = [];
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const method = init?.method ?? "GET";
-      const url = String(input);
-      calls.push({ method, url, body: String(init?.body ?? "") });
-      if (method === "PUT") {
-        return new Response(JSON.stringify({ concurrency: 4 }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.endsWith("/api/settings/concurrency")) {
-        return new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ grants: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
+  test("the read-only default-policy row links to workspace-scoped all-repositories settings and legacy cards are gone", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountPage();
     try {
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      await act(async () =>
-        root.render(
-          createElement(Layout, {
-            boot,
-            pathname: PATH,
-            flash: null,
-            children: createElement(WorkspaceSettingsPage, { boot }),
-          }),
+      const { container, win } = page;
+      await openConfiguration(win, container);
+      const policy = container.querySelector('[data-setting="workspace-default-policy"]');
+      expect(policy).not.toBeNull();
+      expect(policy?.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(policy?.textContent).toContain(t("en", "workspace.defaultPolicyDescription"));
+      expect(policy?.textContent).toContain(t("en", "targets.allRepositories"));
+      const link = policy?.querySelector("a");
+      expect(link?.getAttribute("href")).toBe("/dashboard/ws_acme/repos/all?tab=settings");
+      expect(link?.textContent).toBe(t("en", "workspace.defaultPolicyLink"));
+      expect(policy?.querySelector("input")).toBeNull();
+      expect(button(policy as Element, t("en", "common.edit"))).toBeUndefined();
+
+      const text = container.textContent ?? "";
+      for (const legacy of [
+        "Review concurrency",
+        "Review gate default",
+        "Multi-push strategy",
+        "Rapid push debounce",
+      ]) {
+        expect(text).not.toContain(legacy);
+      }
+      for (const id of [
+        "workspace-concurrency",
+        "workspace-check-min-score",
+        "workspace-multi-push-strategy",
+        "workspace-rapid-push-debounce",
+      ]) {
+        expect(container.querySelector(`#${id}`)).toBeNull();
+      }
+      expect(
+        fetchStub.calls.some((call) =>
+          /api\/settings\/(concurrency|multi-push|check-min-score)/.test(call.url),
         ),
-      );
-      await openConfiguration(win, win.document as unknown as ParentNode);
-
-      const input = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
-      expect(input.value).toBe("8");
-      expect(container.textContent).toContain(t("en", "workspace.concurrencyRange", { min: 1, max: 32 }));
-
-      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setValue?.call(input, "4");
-        input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-      await act(async () => {
-        input
-          .closest("form")
-          ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
-      });
-
-      expect(calls.filter((call) => call.method === "PUT")).toEqual([
-        {
-          method: "PUT",
-          url: "/dashboard/ws_acme/api/settings/concurrency",
-          body: JSON.stringify({ concurrency: 4 }),
-        },
-      ]);
-      expect(container.textContent).toContain(t("en", "workspace.concurrencySaved"));
-
-      await act(async () => root.unmount());
+      ).toBe(false);
     } finally {
-      globalThis.fetch = realFetch;
-      cleanup();
+      await page.close();
+      fetchStub.restore();
     }
   });
 
-  test("an untouched Save submits the stored value, not the system cap", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const calls: Call[] = [];
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const method = init?.method ?? "GET";
-      const url = String(input);
-      calls.push({ method, url, body: String(init?.body ?? "") });
-      if (method === "PUT") {
-        return new Response(JSON.stringify({ concurrency: 6 }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.endsWith("/api/settings/concurrency")) {
-        return new Response(JSON.stringify({ concurrency: 6, min: 1, max: 32, degraded: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ grants: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
+  test("owner sees a separate danger zone; admin sees the policy row and owner-only delete line; member sees the refusal", async () => {
+    const ownerFetch = stubFetch();
+    const owner = await mountPage();
     try {
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
-      await openConfiguration(win, win.document as unknown as ParentNode);
-
-      const input = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
-      expect(input.value).toBe("6");
-      await act(async () =>
-        input
-          .closest("form")
-          ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event),
-      );
-
-      expect(calls.filter((call) => call.method === "PUT")).toEqual([
-        {
-          method: "PUT",
-          url: "/dashboard/ws_acme/api/settings/concurrency",
-          body: JSON.stringify({ concurrency: 6 }),
-        },
-      ]);
-
-      await act(async () => root.unmount());
+      await openConfiguration(owner.win, owner.container);
+      const rows = owner.container.querySelector('[data-slot="workspace-configuration-rows"]');
+      const danger = owner.container.querySelector('[data-slot="workspace-danger-zone"]');
+      expect(rows).not.toBeNull();
+      expect(danger).not.toBeNull();
+      expect(rows?.contains(danger as unknown as Node)).toBe(false);
+      expect(danger?.textContent).toContain(t("en", "workspace.deleteHeading"));
+      expect(danger?.textContent).toContain(t("en", "workspace.deleteButton"));
+      expect(rows?.textContent).toContain(t("en", "workspace.nameHeading"));
+      expect(rows?.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
     } finally {
-      globalThis.fetch = realFetch;
-      cleanup();
+      await owner.close();
+      ownerFetch.restore();
     }
-  });
 
-  test("a non-JSON 2xx is a successful save with a cleared draft", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const calls: Call[] = [];
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const method = init?.method ?? "GET";
-      const url = String(input);
-      calls.push({ method, url, body: String(init?.body ?? "") });
-      if (method === "PUT") {
-        return new Response("<html>ok</html>", {
-          status: 200,
-          headers: { "Content-Type": "text/html" },
-        });
-      }
-      return new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
+    const adminFetch = stubFetch();
+    const admin = await mountPage({
+      memberships: [{ ...boot.memberships![0]!, role: "admin" }],
+    });
     try {
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
-      await openConfiguration(win, win.document as unknown as ParentNode);
-
-      const input = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
-      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setValue?.call(input, "5");
-        input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-      await act(async () => {
-        input
-          .closest("form")
-          ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
-      });
-
-      expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
-      expect(container.textContent).toContain(t("en", "workspace.concurrencySaved"));
-      expect(container.textContent).not.toContain(t("en", "workspace.concurrencyFailed"));
-      expect(input.value).toBe("5");
-
-      await act(async () => root.unmount());
+      await openConfiguration(admin.win, admin.container);
+      const text = admin.container.textContent ?? "";
+      expect(text).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(text).toContain(t("en", "workspace.deleteOwnerOnly"));
+      expect(text).not.toContain(t("en", "workspace.nameHeading"));
+      expect(nameInput(admin.container)).toBeNull();
+      expect(button(admin.container, t("en", "common.edit"))).toBeUndefined();
+      expect(button(admin.container, t("en", "workspace.deleteButton"))).toBeUndefined();
     } finally {
-      globalThis.fetch = realFetch;
-      cleanup();
+      await admin.close();
+      adminFetch.restore();
+    }
+
+    const memberFetch = stubFetch();
+    const member = await mountPage({
+      memberships: [{ ...boot.memberships![0]!, role: "member" }],
+    });
+    try {
+      await openConfiguration(member.win, member.container);
+      const text = member.container.textContent ?? "";
+      expect(text).toContain(t("en", "workspace.settingsOwnerOnly"));
+      expect(text).not.toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(text).not.toContain(t("en", "workspace.nameHeading"));
+      expect(button(member.container, t("en", "workspace.deleteButton"))).toBeUndefined();
+    } finally {
+      await member.close();
+      memberFetch.restore();
     }
   });
 
-  test("switching the workspace reloads the card, and the save lands on the new workspace's URL", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const calls: Call[] = [];
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const method = init?.method ?? "GET";
-      const url = String(input);
-      calls.push({ method, url, body: String(init?.body ?? "") });
-      if (method === "PUT") {
-        return new Response(JSON.stringify({ concurrency: 5 }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url === "/dashboard/ws_beta/api/settings/concurrency") {
-        return new Response(JSON.stringify({ concurrency: 5, min: 1, max: 32, degraded: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
-    const twoWorkspaces: SpaBoot = {
-      ...boot,
+  test("switching the workspace reloads the name row and the save lands on the new workspace URL", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountPage({
       memberships: [
         ...(boot.memberships ?? []),
         { id: "ws_beta", slug: "beta", name: "Beta", role: "owner", plan: "Free", planId: "free" },
       ],
-    };
+    });
     try {
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot: twoWorkspaces })));
-      await openConfiguration(win, win.document as unknown as ParentNode);
-
-      const input = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
-      expect(input.value).toBe("8");
-      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setValue?.call(input, "9");
-        input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-      expect(input.value).toBe("9");
+      const { container, win } = page;
+      await openConfiguration(win, container);
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
+      await click(win, button(container, t("en", "common.edit")));
+      await type(win, nameInput(container), "Acme Draft");
+      expect(nameInput(container)?.value).toBe("Acme Draft");
 
       await act(async () => {
         win.history.pushState(null, "", "/dashboard/ws_beta/settings");
-        win.dispatchEvent(new win.Event("popstate"));
+        win.dispatchEvent(new win.Event("popstate") as never);
       });
+      await flush();
 
-      const reloaded = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
-      expect(reloaded.value).toBe("5");
-      expect(calls.map((call) => call.url)).toContain("/dashboard/ws_beta/api/settings/concurrency");
+      expect(nameInput(container)).toBeNull();
+      const values = [...container.querySelectorAll('[data-slot="settings-row-value"]')].map(
+        (node) => node.textContent,
+      );
+      expect(values).toContain("Beta");
+      await click(win, button(container, t("en", "common.edit")));
+      await type(win, nameInput(container), "Beta Labs");
+      await submit(win, nameInput(container)?.closest("form") ?? null);
 
-      await act(async () => {
-        reloaded
-          .closest("form")
-          ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
-      });
-      expect(calls.filter((call) => call.method === "PUT")).toEqual([
+      expect(fetchStub.calls.filter((call) => call.method === "PUT")).toEqual([
         {
+          url: "/dashboard/ws_beta/api/settings/name",
           method: "PUT",
-          url: "/dashboard/ws_beta/api/settings/concurrency",
-          body: JSON.stringify({ concurrency: 5 }),
+          body: JSON.stringify({ name: "Beta Labs" }),
         },
       ]);
-
-      await act(async () => root.unmount());
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(t("en", "workspace.nameSaved"));
     } finally {
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  });
-
-  test("a degraded read starts empty, and a typed value repairs it", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const calls: Call[] = [];
-    const realFetch = globalThis.fetch;
-    let degraded = true;
-    let storedValue = 1;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const method = init?.method ?? "GET";
-      const url = String(input);
-      calls.push({ method, url, body: String(init?.body ?? "") });
-      if (method === "PUT") {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { concurrency?: number };
-        storedValue = body.concurrency ?? storedValue;
-        degraded = false;
-        return new Response(JSON.stringify({ concurrency: storedValue }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response(
-        JSON.stringify({ concurrency: storedValue, min: 1, max: 32, degraded }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
-    try {
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
-      await openConfiguration(win, win.document as unknown as ParentNode);
-
-      expect(container.textContent).toContain(
-        t("en", "workspace.concurrencyUnreadable", { min: 1, max: 32 }),
-      );
-      const field = win.document.querySelector(
-        "#workspace-concurrency",
-      ) as unknown as HTMLInputElement;
-      expect(field).not.toBeNull();
-      expect(field.value).toBe("");
-      expect(field.required).toBe(true);
-      expect(container.textContent).toContain(t("en", "workspace.concurrencyRange", { min: 1, max: 32 }));
-      const save = [...container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "workspace.concurrencySave"),
-      ) as unknown as HTMLButtonElement;
-      expect(save.disabled).toBe(false);
-      expect(
-        [...container.querySelectorAll("button")].some(
-          (button) => button.textContent === t("en", "common.retry"),
-        ),
-      ).toBe(true);
-
-      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setValue?.call(field, "6");
-        field.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-      await act(async () =>
-        field
-          .closest("form")
-          ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event),
-      );
-
-      expect(calls.filter((call) => call.method === "PUT")).toEqual([
-        {
-          method: "PUT",
-          url: "/dashboard/ws_acme/api/settings/concurrency",
-          body: JSON.stringify({ concurrency: 6 }),
-        },
-      ]);
-      expect(container.textContent).not.toContain(t("en", "workspace.concurrencyUnreadable", { min: 1, max: 32 }));
-      expect(
-        (win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement).value,
-      ).toBe("6");
-
-      await act(async () => root.unmount());
-    } finally {
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  });
-
-  test("an admin gets the concurrency card but no name form; a plain member gets the refusal copy", async () => {
-    const mountAs = async (role: "admin" | "member") => {
-      const { win, cleanup } = installDom(`http://localhost${PATH}`);
-      const realFetch = globalThis.fetch;
-      globalThis.fetch = (async () =>
-        new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        })) as unknown as typeof fetch;
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      await act(async () =>
-        root.render(
-          createElement(WorkspaceSettingsPage, {
-            boot: {
-              ...boot,
-              memberships: boot.memberships?.map((m) => ({ ...m, role })),
-            },
-          }),
-        ),
-      );
-      await openConfiguration(win, win.document as unknown as ParentNode);
-      return {
-        text: () => container.textContent ?? "",
-        html: () => container.innerHTML,
-        async close() {
-          await act(async () => root.unmount());
-          globalThis.fetch = realFetch;
-          cleanup();
-        },
-      };
-    };
-
-    const admin = await mountAs("admin");
-    try {
-      expect(admin.text()).toContain(t("en", "workspace.concurrencyHeading"));
-      expect(admin.html()).not.toContain('id="workspace-name"');
-    } finally {
-      await admin.close();
-    }
-
-    const member = await mountAs("member");
-    try {
-      expect(member.text()).toContain(t("en", "workspace.settingsOwnerOnly"));
-      expect(member.html()).not.toContain('id="workspace-name"');
-      expect(member.html()).not.toContain('id="workspace-concurrency"');
-    } finally {
-      await member.close();
+      await page.close();
+      fetchStub.restore();
     }
   });
 });

@@ -104,6 +104,7 @@ export const en = {
     save: "Save",
     cancel: "Cancel",
     edit: "Edit",
+    required: "Enter a value.",
     retry: "Retry",
     longList: {
       loadMore: "Load more",
@@ -955,44 +956,11 @@ export const en = {
     billingLedgerKindAdjust: "Adjusted",
     nameHeading: "Workspace name",
     nameDescription: "Shown in the workspace switcher; does not change the workspace URL.",
-    nameSave: "Save name",
     nameSaved: "Workspace name updated.",
     nameFailed: "Could not change the workspace name — try again.",
-    concurrencyHeading: "Review concurrency",
-    concurrencyDescription: "Max simultaneous reviews (subject to platform limits).",
-    concurrencyLabel: "Concurrent reviews",
-    multiPushStrategyHeading: "Multi-push strategy",
-    multiPushStrategyDescription:
-      "What happens when a newer push arrives while a review is still running.",
-    multiPushStrategyLabel: "Strategy",
-    multiPushStrategySave: "Save strategy",
-    multiPushStrategySaved: "Multi-push strategy updated.",
-    multiPushStrategyFailed: "Could not change the multi-push strategy — try again.",
-    rapidPushDebounceHeading: "Rapid push debounce",
-    rapidPushDebounceDescription:
-      "How long rapid consecutive pushes wait before a review starts; the first push is never delayed.",
-    rapidPushDebounceLabel: "Debounce window (ms)",
-    rapidPushDebounceRange: "Accepts {min}–{max} ms.",
-    rapidPushDebounceSave: "Save debounce",
-    rapidPushDebounceSaved: "Rapid push debounce updated.",
-    rapidPushDebounceFailed: "Could not change the rapid push debounce — try again.",
-    rapidPushDebounceUnreadable:
-      "The stored multi-push settings could not be read, so the documented defaults are in use. Saving a value from {min} to {max} sets this workspace's value, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
-    concurrencySave: "Save concurrency",
-    concurrencySaved: "Review concurrency updated.",
-    concurrencyFailed: "Could not change the review concurrency — try again.",
-    concurrencyRange: "Accepts {min}–{max}.",
-    checkMinScoreHeading: "Review gate default",
-    checkMinScoreDescription: "Initial score floor for newly connected Apps (existing Apps unchanged).",
-    checkMinScoreLabel: "Default score floor",
-    checkMinScoreSave: "Save default",
-    checkMinScoreSaved: "Review gate default updated.",
-    checkMinScoreFailed: "Could not change the review gate default — try again.",
-    checkMinScoreRange: "Accepts {min}–{max}.",
-    checkMinScoreUnreadable:
-      "The stored default could not be read, so new Apps use the platform default. Saving a value from {min} to {max} sets this workspace's default, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
-    concurrencyUnreadable:
-      "The stored review concurrency could not be read, so reviews may be running one at a time. The numbers shown are a fallback. Saving a value from {min} to {max} sets this workspace's value, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
+    defaultPolicyHeading: "Workspace default review policy",
+    defaultPolicyDescription: "Repositories without their own overrides use this policy.",
+    defaultPolicyLink: "View all repository settings →",
     deleteHeading: "Delete workspace",
     deleteDescription: "Permanently removes this workspace and all its data (owner only).",
     deleteButton: "Delete workspace",
@@ -1174,7 +1142,6 @@ export const en = {
       botArchived: "This robot is archived — restore it before changing its configuration.",
       githubMetadataRefreshFailed:
         "GitHub did not return the App's metadata — nothing was refreshed. Check the App still exists, then retry.",
-      concurrencyInvalid: "Concurrency must be a whole number from {min} to {max}. Nothing was stored.",
       usageProbeOffVendorHost:
         "The usage probe for {provider} only calls the vendor's own quota host; this declaration points at {host}.",
       usageProbeUnreadableEndpoint:
