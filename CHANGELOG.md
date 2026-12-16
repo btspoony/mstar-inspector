@@ -8,6 +8,13 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-16
+
+### Fixed
+
+- Fixed normal review supersessions being emitted as error-level logs, which made Cloudflare's error-log collector open an Ops Alert for every preemption; halt-code settlements now log at warn level while real failures stay error-level.
+- Fixed Ops Console labeling `review.superseded.preempted` and `review.runner.unresponsive` signals as "unknown review failure"; both now map to their own causes, display titles and operator sentences.
+
 ## [1.6.0] - 2026-12-16
 
 ### Removed

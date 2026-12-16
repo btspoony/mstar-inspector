@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-16
+
+### Fixed
+
+- 修复正常评审被新提交取代（preemption）被按 error 级日志输出、导致 Cloudflare error-log 采集器对每次取代都生成 Ops Alert 的问题；halt 码结算现在记录为 warn 级，真实失败仍为 error 级。
+- 修复 Ops Console 把 `review.superseded.preempted` 与 `review.runner.unresponsive` 信号标为 "unknown review failure" 的问题；两者现在映射到各自的 cause、展示标题与面向运维的说明。
+
 ## [1.6.0] - 2026-12-16
 
 ### Removed
