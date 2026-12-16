@@ -174,14 +174,13 @@ describe("SettingsRow", () => {
     }
   });
 
-  test("a conflict alert keeps the draft open and a retry recovers", async () => {
+  test("a pending conflict restores focus after busy clears without replacing the draft", async () => {
+    const first = Promise.withResolvers<SettingsRowSaveResult>();
     let attempt = 0;
     const row = await mountRow({
-      onSave: async () => {
+      onSave: () => {
         attempt += 1;
-        return attempt === 1
-          ? { ok: false, message: "This name was changed elsewhere.", conflict: true }
-          : { ok: true, message: "Saved." };
+        return attempt === 1 ? first.promise : Promise.resolve({ ok: true, message: "Saved." });
       },
     });
     try {
@@ -189,12 +188,26 @@ describe("SettingsRow", () => {
       await click(win, button(container, t("en", "common.edit")));
       const input = inputOf(container);
       await type(win, input, "Atlas");
+      const focusDisabled: boolean[] = [];
+      const focus = input?.focus.bind(input);
+      if (input) input.focus = () => {
+        focusDisabled.push(input.disabled);
+        if (!input.disabled) focus?.();
+      };
       await submit(win, input?.closest("form") ?? null);
+
+      expect(inputOf(container)?.disabled).toBe(true);
+      await act(async () => {
+        first.resolve({ ok: false, message: "This name was changed elsewhere.", conflict: true });
+      });
 
       const rowNode = container.querySelector('[data-slot="settings-row"]');
       expect(rowNode?.getAttribute("data-state")).toBe("conflict");
+      expect(inputOf(container)?.disabled).toBe(false);
       expect(inputOf(container)?.value).toBe("Atlas");
       expect(inputOf(container)?.getAttribute("aria-invalid")).toBe("true");
+      expect(win.document.activeElement as unknown).toBe(inputOf(container));
+      expect(focusDisabled).toEqual([false]);
       expect(container.querySelector('[role="alert"]')?.textContent).toBe(
         "This name was changed elsewhere.",
       );
@@ -209,20 +222,32 @@ describe("SettingsRow", () => {
     }
   });
 
-  test("a rejected save surfaces common.saveFailed and keeps edit open", async () => {
+  test("a pending network failure restores focus after busy clears without replacing the draft", async () => {
+    const first = Promise.withResolvers<SettingsRowSaveResult>();
     const row = await mountRow({
-      onSave: async () => {
-        throw new Error("offline");
-      },
+      onSave: () => first.promise,
     });
     try {
       const { container, win } = row;
       await click(win, button(container, t("en", "common.edit")));
       const input = inputOf(container);
       await type(win, input, "Acme Labs");
+      const focusDisabled: boolean[] = [];
+      const focus = input?.focus.bind(input);
+      if (input) input.focus = () => {
+        focusDisabled.push(input.disabled);
+        if (!input.disabled) focus?.();
+      };
       await submit(win, input?.closest("form") ?? null);
+      expect(inputOf(container)?.disabled).toBe(true);
+      await act(async () => {
+        first.reject(new Error("offline"));
+      });
       expect(container.querySelector('[role="alert"]')?.textContent).toBe(t("en", "common.saveFailed"));
-      expect(inputOf(container)).not.toBeNull();
+      expect(inputOf(container)?.disabled).toBe(false);
+      expect(inputOf(container)?.value).toBe("Acme Labs");
+      expect(win.document.activeElement as unknown).toBe(inputOf(container));
+      expect(focusDisabled).toEqual([false]);
     } finally {
       await row.close();
     }

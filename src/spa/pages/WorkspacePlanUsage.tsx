@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { MoreHorizontal } from "lucide-react";
 import {
   Button,
@@ -100,6 +100,11 @@ export function WorkspacePlanUsage({
   const [usage, setUsage] = useState<ReviewUsage | null>(null);
   const [usageFailed, setUsageFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const refreshAfterPortal = useCallback(() => {
+    setUsage(null);
+    setUsageFailed(false);
+    setAttempt((previous) => previous + 1);
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -124,17 +129,20 @@ export function WorkspacePlanUsage({
     return (
       <ErrorState
         locale={locale}
-        onRetry={() => {
-          setUsage(null);
-          setUsageFailed(false);
-          setAttempt((previous) => previous + 1);
-        }}
+        onRetry={refreshAfterPortal}
       />
     );
   }
   if (usage === null) return <LoadingNotice locale={locale} />;
   if (deploymentMode === "self-hosted") return <SelfHostedUsage locale={locale} usage={usage} />;
-  return <SaasPlanUsage locale={locale} usage={usage} canManage={canManage} />;
+  return (
+    <SaasPlanUsage
+      locale={locale}
+      usage={usage}
+      canManage={canManage}
+      onRefreshAfterPortal={refreshAfterPortal}
+    />
+  );
 }
 
 function SelfHostedUsage({ locale, usage }: { locale: Locale; usage: ReviewUsage }) {
@@ -164,10 +172,12 @@ function SaasPlanUsage({
   locale,
   usage,
   canManage,
+  onRefreshAfterPortal,
 }: {
   locale: Locale;
   usage: ReviewUsage;
   canManage: boolean;
+  onRefreshAfterPortal: () => void;
 }) {
   const [billing, setBilling] = useState<BillingRead | null>(null);
   const [readFailed, setReadFailed] = useState(false);
@@ -200,8 +210,7 @@ function SaasPlanUsage({
     const refreshAfterPortal = () => {
       if (!portalReturn.current) return;
       portalReturn.current = false;
-      setBilling(null);
-      setAttempt((previous) => previous + 1);
+      onRefreshAfterPortal();
     };
     const onVisibility = () => {
       if (document.visibilityState === "visible") refreshAfterPortal();
@@ -212,7 +221,7 @@ function SaasPlanUsage({
       window.removeEventListener("pageshow", refreshAfterPortal);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, []);
+  }, [onRefreshAfterPortal]);
 
   async function send(action: BillingAction): Promise<void> {
     if (busy !== null) return;

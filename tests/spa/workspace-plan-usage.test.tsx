@@ -531,7 +531,189 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
   });
 });
 
+describe("WorkspacePlanUsage — portal return", () => {
+  test("refreshes usage and billing into one Unlimited view without remounting the ledger", async () => {
+    let plan: "pro" | "unlimited" = "pro";
+    const reads = { usage: 0, billing: 0, ledger: 0 };
+    const view = await mount({
+      locale: "en",
+      respond: (call) => {
+        if (call.url.endsWith("/api/billing/subscription/portal")) {
+          return json({ url: "https://billing.example/portal/abc" });
+        }
+        if (call.url.endsWith("/api/settings/review-usage")) {
+          reads.usage += 1;
+          return json(
+            usagePayload(plan === "pro" ? {} : { plan: { id: "unlimited", name: "Unlimited" } }),
+          );
+        }
+        if (call.url.endsWith("/api/billing")) {
+          reads.billing += 1;
+          return json(
+            billingPayload(plan === "pro" ? {} : { plan: { id: "unlimited", name: "Unlimited" } }),
+          );
+        }
+        if (call.url.includes("/api/billing/ledger")) {
+          reads.ledger += 1;
+          return json({ items: [], nextCursor: null });
+        }
+        return undefined;
+      },
+    });
+    try {
+      expect(reads).toEqual({ usage: 1, billing: 1, ledger: 1 });
+      await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
+      expect(view.assigned).toEqual(["https://billing.example/portal/abc"]);
+
+      plan = "unlimited";
+      await act(async () => {
+        view.win.dispatchEvent(new view.win.Event("pageshow"));
+      });
+      await flush();
+
+      expect(reads).toEqual({ usage: 2, billing: 2, ledger: 1 });
+      const text = view.text();
+      expect(text).toContain("Unlimited");
+      expect(text).toContain(t("en", "workspace.planUsageNoLimit"));
+      expect(text).not.toContain("Credits");
+      expect(text).not.toContain(t("en", "workspace.planUsageRecordsHeading"));
+      expect(text).not.toContain(t("en", "workspace.billingManage"));
+      expect(view.node.querySelector('[data-slot="plan-usage-records"]')).toBeNull();
+      expect(view.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("refreshes Pro to Free before rendering subscription controls", async () => {
+    let plan: "pro" | "free" = "pro";
+    const reads = { usage: 0, billing: 0, ledger: 0 };
+    const view = await mount({
+      locale: "en",
+      respond: (call) => {
+        if (call.url.endsWith("/api/billing/subscription/portal")) {
+          return json({ url: "https://billing.example/portal/abc" });
+        }
+        if (call.url.endsWith("/api/settings/review-usage")) {
+          reads.usage += 1;
+          return json(
+            usagePayload(
+              plan === "pro"
+                ? {}
+                : {
+                    plan: { id: "free", name: "Free" },
+                    sharedBot: "not-in-plan",
+                    sharedReviews: 0,
+                  },
+            ),
+          );
+        }
+        if (call.url.endsWith("/api/billing")) {
+          reads.billing += 1;
+          return json(
+            billingPayload(
+              plan === "pro"
+                ? {}
+                : {
+                    plan: { id: "free", name: "Free" },
+                    subscription: {
+                      status: "active",
+                      paymentStatus: "current",
+                      currentPeriodStart: null,
+                      currentPeriodEnd: null,
+                      cancelAtPeriodEnd: false,
+                      graceUntil: null,
+                    },
+                  },
+            ),
+          );
+        }
+        if (call.url.includes("/api/billing/ledger")) {
+          reads.ledger += 1;
+          return json({ items: [], nextCursor: null });
+        }
+        return undefined;
+      },
+    });
+    try {
+      expect(view.buttonByText(t("en", "workspace.billingManage"))).not.toBeNull();
+      await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
+
+      plan = "free";
+      await act(async () => {
+        view.win.dispatchEvent(new view.win.Event("pageshow"));
+      });
+      await flush();
+
+      expect(reads).toEqual({ usage: 2, billing: 2, ledger: 2 });
+      const text = view.text();
+      expect(text).toContain("Free");
+      expect(text).toContain(t("en", "workspace.planUsageResetOn", { date: "2026-12-01" }));
+      expect(text).not.toContain(t("en", "workspace.billingManage"));
+      expect(text).toContain(t("en", "workspace.planUsageRecordsHeading"));
+      expect(view.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
+      expect(view.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+    } finally {
+      await view.close();
+    }
+  });
+});
+
 describe("WorkspacePlanUsage — subscription commands", () => {
+  test("an unsafe portal URL never navigates, and its retry reuses the same intent key", async () => {
+    let portalAttempts = 0;
+    const view = await mount({
+      locale: "en",
+      respond: (call) => {
+        if (call.url.endsWith("/api/billing/subscription/portal")) {
+          portalAttempts += 1;
+          return portalAttempts === 1
+            ? json({ url: "javascript:alert(1)" })
+            : json({ url: "https://billing.example/portal/abc" });
+        }
+        if (call.url.endsWith("/api/billing/subscription/cancel")) return json({ commandId: "cmd" });
+        if (call.url.endsWith("/api/settings/review-usage")) return json(usagePayload());
+        if (call.url.endsWith("/api/billing")) return json(billingPayload());
+        if (call.url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
+        return undefined;
+      },
+    });
+    try {
+      await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
+      await flush();
+      expect(view.assigned).toEqual([]);
+      expect(view.text()).toContain(t("en", "workspace.billingCommandFailed"));
+
+      await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
+      await flush();
+      const posts = view.calls.filter((call) => call.method === "POST");
+      expect(posts).toHaveLength(2);
+      const [first, retry] = posts.map((call) => JSON.parse(call.body).intentKey);
+      expect(retry).toBe(first as string);
+      expect(view.assigned).toEqual(["https://billing.example/portal/abc"]);
+
+      const trigger = view.node.querySelector('[data-slot="dropdown-menu-trigger"]') as DomElement;
+      await act(async () => {
+        trigger.dispatchEvent(
+          new view.win.PointerEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            pointerType: "mouse",
+          }) as never,
+        );
+      });
+      await click(view.win, view.win.document.querySelector('[data-slot="dropdown-menu-item"]'));
+      await flush();
+      const cancel = view.calls.find((call) => call.url.endsWith("/api/billing/subscription/cancel"));
+      expect(cancel).toBeDefined();
+      const cancelBody = JSON.parse(cancel!.body) as { intentKey: string };
+      expect(cancelBody.intentKey).not.toBe(first as string);
+    } finally {
+      await view.close();
+    }
+  });
+
   test("manage opens the portal with an intent key, and cancel posts at period end", async () => {
     let reads = 0;
     const view = await mount({

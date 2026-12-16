@@ -1228,9 +1228,9 @@ The billing ledger ("Plan & Usage") is the first load-more consumer of
 
 ### Settings rows and commercial faces
 
-`src/spa/components/SettingsRow.tsx` is the shared inline-edit settings row
-used by workspace Configuration and the admin Runtime scheduling cards. It owns
-no component tokens: title, description, current value and a quiet ghost
+`src/spa/components/SettingsRow.tsx` is the workspace Configuration inline-edit
+row for the workspace name and the read-only policy link. It owns no component
+tokens: title, description, current value and a quiet ghost
 `编辑`/`Edit` action on the resting face; an inline `Input` on the editing face
 with dirty-only primary `保存`/`Save`, `取消`/`Cancel`, Escape-to-cancel and
 focus restoration; validation on the trimmed draft; a persistent `role="alert"`
@@ -1238,7 +1238,10 @@ with `aria-invalid` and the preserved draft on an error or conflict; and a
 polite live-region confirmation on success. A read-only row omits the edit
 control and carries its trailing link as `action`. Destructive workspace
 actions stay in a separate danger-bordered section with their existing typed
-confirmation.
+confirmation. The admin Runtime scheduling cards are separate, always-visible
+section forms: `RuntimePage.tsx` renders `SectionCard`, `Input` and `Select`
+directly with their own dirty state and save/cancel controls; they do not use
+`SettingsRow`.
 
 The commercial surfaces share the existing vocabulary and add no tokens:
 

@@ -57,6 +57,7 @@ export function SettingsRow({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const editRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocus = useRef(false);
+  const restoreInputFocus = useRef(false);
 
   useEffect(() => {
     setCurrent(value);
@@ -70,9 +71,15 @@ export function SettingsRow({
       }
       return;
     }
+    if (busy) return;
+    if (restoreInputFocus.current) {
+      restoreInputFocus.current = false;
+      inputRef.current?.focus();
+      return;
+    }
     inputRef.current?.focus();
     inputRef.current?.select();
-  }, [editing]);
+  }, [editing, busy]);
 
   const editable = onSave !== undefined;
   const trimmed = draft.trim();
@@ -121,11 +128,11 @@ export function SettingsRow({
         setEditing(false);
       } else {
         setError({ message: result.message, conflict: result.conflict === true });
-        inputRef.current?.focus();
+        restoreInputFocus.current = true;
       }
     } catch {
       setError({ message: t(locale, "common.saveFailed"), conflict: false });
-      inputRef.current?.focus();
+      restoreInputFocus.current = true;
     } finally {
       setBusy(false);
     }

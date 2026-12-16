@@ -277,10 +277,11 @@ describe("workspace configuration", () => {
 
   test("a 409 name conflict enters the conflict state with localized copy, keeps the draft and retries", async () => {
     let conflict = true;
+    const conflictResponse = Promise.withResolvers<Response>();
     const fetchStub = stubFetch((call) =>
       call.method === "PUT"
         ? conflict
-          ? json({ error: "workspace_name_conflict" }, 409)
+          ? conflictResponse.promise
           : json({ name: "Acme Labs" })
         : undefined,
     );
@@ -292,8 +293,15 @@ describe("workspace configuration", () => {
       await type(win, nameInput(container), "Atlas");
       await submit(win, nameInput(container)?.closest("form") ?? null);
 
-      const row = container.querySelector('[data-setting="workspace-name"]');
-      expect(row?.getAttribute("data-state")).toBe("conflict");
+       expect(nameInput(container)?.disabled).toBe(true);
+       await act(async () => {
+         conflictResponse.resolve(json({ error: "workspace_name_conflict" }, 409));
+       });
+
+       const row = container.querySelector('[data-setting="workspace-name"]');
+       expect(row?.getAttribute("data-state")).toBe("conflict");
+      expect(nameInput(container)?.disabled).toBe(false);
+      expect(win.document.activeElement as unknown).toBe(nameInput(container));
       expect(nameInput(container)?.value).toBe("Atlas");
       expect(nameInput(container)?.getAttribute("aria-invalid")).toBe("true");
       expect(container.querySelector('[role="alert"]')?.textContent).toBe(
@@ -316,10 +324,10 @@ describe("workspace configuration", () => {
   });
 
   test("a network failure surfaces the dictionary's nameFailed copy and keeps the draft", async () => {
-    const fetchStub = stubFetch((call) => {
-      if (call.method !== "PUT") return undefined;
-      throw new Error("offline");
-    });
+    const failure = Promise.withResolvers<Response>();
+    const fetchStub = stubFetch((call) =>
+      call.method === "PUT" ? failure.promise : undefined,
+    );
     const page = await mountPage();
     try {
       const { container, win } = page;
@@ -327,8 +335,14 @@ describe("workspace configuration", () => {
       await click(win, button(container, t("en", "common.edit")));
       await type(win, nameInput(container), "Acme Labs");
       await submit(win, nameInput(container)?.closest("form") ?? null);
+      expect(nameInput(container)?.disabled).toBe(true);
+      await act(async () => {
+        failure.reject(new Error("offline"));
+      });
       expect(container.querySelector('[role="alert"]')?.textContent).toBe(t("en", "workspace.nameFailed"));
+      expect(nameInput(container)?.disabled).toBe(false);
       expect(nameInput(container)?.value).toBe("Acme Labs");
+      expect(win.document.activeElement as unknown).toBe(nameInput(container));
     } finally {
       await page.close();
       fetchStub.restore();

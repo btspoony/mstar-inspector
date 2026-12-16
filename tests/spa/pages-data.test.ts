@@ -17,6 +17,8 @@ import {
   parseApps,
   parseAppInstallationSetup,
   parseAppChainSave,
+  parseBillingRead,
+  parseSubscriptionActionUrl,
   parseInsights,
   parseInvites,
   parseInsightsSearch,
@@ -620,6 +622,82 @@ describe("members/apps/settings parsers", () => {
     ]) {
       expect(parseReviewUsage({ ...usage, usageBreakdown })).toBeNull();
     }
+  });
+
+  describe("billing parsers", () => {
+    const lot = {
+      id: "lot-1",
+      source: "subscription",
+      grantedMicros: 100_000_000,
+      remainingMicros: 83_500_000,
+      expiresAt: "2026-12-15T00:00:00.000Z",
+      createdAt: "2026-11-15T00:00:00.000Z",
+    };
+    const ledgerRow = {
+      id: "entry-1",
+      kind: "consume",
+      amountMicros: -1_250_000,
+      createdAt: "2026-11-16T08:00:00.000Z",
+    };
+    const billing = {
+      plan: { id: "pro", name: "Pro" },
+      subscription: {
+        status: "active",
+        paymentStatus: "current",
+        currentPeriodStart: "2026-11-15T00:00:00.000Z",
+        currentPeriodEnd: "2026-12-15T00:00:00.000Z",
+        cancelAtPeriodEnd: false,
+        graceUntil: null,
+      },
+      credits: {
+        balanceMicros: 83_500_000,
+        reservedMicros: 5_000_000,
+        includedRemainingMicros: 83_500_000,
+      },
+      lots: [lot],
+      ledger: [ledgerRow],
+    };
+
+    test("parseBillingRead accepts the served shape", () => {
+      expect(parseBillingRead(billing)).not.toBeNull();
+    });
+
+    test("parseBillingRead refuses negative, fractional and unsafe amounts", () => {
+      for (const credits of [
+        { balanceMicros: -1, reservedMicros: 0, includedRemainingMicros: 0 },
+        { balanceMicros: 1.5, reservedMicros: 0, includedRemainingMicros: 0 },
+        { balanceMicros: 0, reservedMicros: 0, includedRemainingMicros: 2 ** 53 },
+      ]) {
+        expect(parseBillingRead({ ...billing, credits }), JSON.stringify(credits)).toBeNull();
+      }
+      expect(
+        parseBillingRead({ ...billing, ledger: [{ ...ledgerRow, amountMicros: -1.5 }] }),
+      ).toBeNull();
+      expect(
+        parseBillingRead({ ...billing, lots: [{ ...lot, remainingMicros: 0.5 }] }),
+      ).toBeNull();
+      expect(parseBillingRead({ ...billing, lots: [{ ...lot, grantedMicros: -1 }] })).toBeNull();
+    });
+
+    test("parseSubscriptionActionUrl accepts only absolute HTTP(S) URLs", () => {
+      expect(parseSubscriptionActionUrl(JSON.stringify({ url: "https://billing.example/x" }))).toBe(
+        "https://billing.example/x",
+      );
+      expect(parseSubscriptionActionUrl(JSON.stringify({ url: "http://billing.example/x" }))).toBe(
+        "http://billing.example/x",
+      );
+      for (const url of [
+        "javascript:alert(1)",
+        "https://",
+        "http://",
+        "ftp://billing.example/x",
+        "/dashboard/ws_acme/settings",
+      ]) {
+        expect(parseSubscriptionActionUrl(JSON.stringify({ url })), url).toBeNull();
+      }
+      expect(parseSubscriptionActionUrl(JSON.stringify({ commandId: "cmd" }))).toBeNull();
+      expect(parseSubscriptionActionUrl("not json")).toBeNull();
+    });
   });
 
   test("parseSettings (identity-only face) requires the D4 identity set — created_at joins the required keys", () => {
