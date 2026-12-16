@@ -70,8 +70,6 @@ describe("AppDeliveryTab paged controls", () => {
       expect(pageButton(t("en", "common.longList.next"))?.disabled).toBe(false);
       const nav = container.querySelector('[data-slot="long-list-nav"]');
       expect(nav?.getAttribute("aria-label")).toBe("List pagination");
-      expect(nav?.getAttribute("aria-label")).not.toBe("admin.pagination.label");
-      expect(t("zh_CN", "common.longList.navLabel")).toBe("列表分页");
 
       await press(t("en", "common.longList.next"));
       expect(urls.at(-1)).toContain("offset=20");
@@ -89,6 +87,20 @@ describe("AppDeliveryTab paged controls", () => {
       await press(t("en", "common.longList.previous"));
       expect(text()).toContain(t("en", "common.longList.page", { page: 2, pageCount: 3 }));
       expect(text()).toContain(t("en", "common.longList.range", { from: 21, to: 40, total: 45 }));
+
+      await act(async () =>
+        root.render(
+          createElement(AppDeliveryTab, {
+            locale: "zh_CN",
+            appId: "1",
+            summary: { last_webhook_at: null },
+          }),
+        ),
+      );
+      await settle();
+      expect(container.querySelector('[data-slot="long-list-nav"]')?.getAttribute("aria-label")).toBe(
+        t("zh_CN", "common.longList.navLabel"),
+      );
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
