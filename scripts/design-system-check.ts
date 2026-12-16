@@ -1,6 +1,6 @@
 /**
- * why: The design-system gate: one entry point, six links of one chain. CI runs this
- * and nothing else of the chain.
+ * why: The design-system gate: one entry point, six token links of one chain
+ * plus the static UX grammar gate. CI runs this and nothing else of the chain.
  *
  *   source → stylesheet   `scripts/build-tokens.ts --check` (also emits the
  *                         SSR face's token table, checked in the same run)
@@ -15,6 +15,10 @@
  *   fills → surfaces      `chartFillContrast()` below — every chart fill clears
  *                         WCAG 1.4.11's 3:1 on the surfaces it paints on
  *                         (`I-000254`)
+ *   UX grammar            the four pure rules and six-page drift report in
+ *                         `src/design-system/ux-rules.ts`; this file walks the
+ *                         source as text, prints findings/residuals and exits
+ *                         non-zero on findings or drift above threshold
  *
  * Every link is checked even when an earlier one is broken, so one run reports
  * the whole picture instead of the first failure. Exit 1 when any link is.
@@ -58,6 +62,19 @@ import path from "node:path";
 
 import type { ThemeName } from "../src/design-system/tokens";
 import { THEMES, resolveTheme } from "../src/design-system/tokens";
+import {
+  DRIFT_THRESHOLDS,
+  UX_ALLOWLIST,
+  buildDriftReport,
+  driftThresholdViolations,
+  matchCoreAdminNoise,
+  scanConfigOwnership,
+  scanRawEnumOptions,
+  scanRetiredPrimitives,
+  scanSaveLabels,
+  scanSoftDrift,
+  type UxSourceFile,
+} from "../src/design-system/ux-rules";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const FIXTURE_PATH = path.join(ROOT, "src/design-system/fixture.json");
@@ -150,6 +167,35 @@ function walkConsumers(dir: string, failures: string[] = []): string[] {
     }
   }
   return out;
+}
+
+function walkUxFiles(dir: string, files: string[]): void {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      walkUxFiles(full, files);
+      continue;
+    }
+    const rel = path.relative(ROOT, full).split(path.sep).join("/");
+    if (
+      (rel.startsWith("src/i18n/") && rel.endsWith(".ts")) ||
+      (rel.startsWith("src/spa/") && rel.endsWith(".tsx"))
+    ) {
+      files.push(rel);
+    }
+  }
+}
+
+function readUxSources(): UxSourceFile[] {
+  const files: string[] = [];
+  walkUxFiles(path.join(ROOT, "src/i18n"), files);
+  walkUxFiles(path.join(ROOT, "src/spa"), files);
+  const routeFile = "src/dashboard/index.ts";
+  if (existsSync(path.join(ROOT, routeFile))) files.push(routeFile);
+  return [...new Set(files)]
+    .sort()
+    .map((file) => ({ file, text: readFileSync(path.join(ROOT, file), "utf8") }));
 }
 
 function readdirEntries(dir: string, failures: string[]): string[] {
@@ -701,6 +747,66 @@ if (import.meta.main) {
   } catch (error) {
     console.error(`fail  chart fill contrast: ${error instanceof Error ? error.message : String(error)}`);
     brokenLinks.push("chart fill contrast");
+  }
+
+  try {
+    const sources = readUxSources();
+    const reports = [
+      { label: "save labels", report: scanSaveLabels(sources) },
+      { label: "raw enum options", report: scanRawEnumOptions(sources) },
+      { label: "retired primitives", report: scanRetiredPrimitives(sources) },
+      { label: "config ownership", report: scanConfigOwnership(sources) },
+    ];
+    const findings = reports
+      .flatMap(({ report }) => report.findings)
+      .sort((a, b) => {
+        if (a.rule !== b.rule) return a.rule < b.rule ? -1 : 1;
+        if (a.file !== b.file) return a.file < b.file ? -1 : 1;
+        if (a.line !== b.line) return a.line - b.line;
+        return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+      });
+    const rulesOk = findings.length === 0;
+    console.log(`${rulesOk ? "ok  " : "fail"}  ux grammar rules`);
+    for (const { label, report } of reports) {
+      console.log(
+        `        ${label}: ${report.findings.length} finding(s), ${report.checkedFiles} file(s) checked`,
+      );
+    }
+    console.log(`        allowlist: ${UX_ALLOWLIST.length} entry(ies)`);
+    for (const finding of findings) {
+      console.log(
+        `        ${finding.rule} ${finding.file}:${finding.line} [${finding.key}] ${finding.message}`,
+      );
+    }
+    if (!rulesOk) brokenLinks.push("ux grammar rules");
+
+    const drift = buildDriftReport(sources);
+    const violations = driftThresholdViolations(drift);
+    const driftOk = violations.length === 0;
+    console.log(`${driftOk ? "ok  " : "fail"}  ux drift report`);
+    for (const page of drift.pages) {
+      console.log(`        ${page.page}: hard=${page.hard} soft=${page.soft} total=${page.total}`);
+    }
+    console.log(
+      `        core admin noise: ${drift.coreAdminNoise} (target ${DRIFT_THRESHOLDS.targetCoreAdminNoise}, gate <= ${DRIFT_THRESHOLDS.maxCoreAdminNoise})`,
+    );
+    for (const residual of matchCoreAdminNoise(sources)) {
+      console.log(
+        `        pattern ${residual.id} ${residual.file}:${residual.line} (${residual.token}) — residual; fix before acceptance (target ${DRIFT_THRESHOLDS.targetCoreAdminNoise})`,
+      );
+    }
+    for (const residual of scanSoftDrift(sources)) {
+      console.log(
+        `        soft pattern ${residual.pattern} ${residual.page} ${residual.file}:${residual.line} (${residual.detail}) — named residual within the per-page ceiling; record disposition`,
+      );
+    }
+    for (const violation of violations) {
+      console.log(`        threshold violation: ${violation}`);
+    }
+    if (!driftOk) brokenLinks.push("ux drift report");
+  } catch (error) {
+    console.error(`fail  ux grammar rules: ${error instanceof Error ? error.message : String(error)}`);
+    brokenLinks.push("ux grammar rules");
   }
 
   if (brokenLinks.length > 0) {
