@@ -2040,10 +2040,10 @@ describe("Workspaces screen", () => {
 
     await surface.type(listSearch(surface), "co");
     expect(rowContaining(surface, "Acme")).not.toBeNull();
-    expect(surface.text()).toContain("Page 1 / 2");
+    expect(surface.text()).toContain("Page 1 of 2");
     await surface.click(button("Next"));
     expect(rowContaining(surface, "Guild")).not.toBeNull();
-    expect(surface.text()).toContain("Page 2 / 2");
+    expect(surface.text()).toContain("Page 2 of 2");
 
     // The only row on page 2 stops matching the active query, so page 2 no
     // longer exists: the screen must land on a page that still has rows.
@@ -2056,7 +2056,7 @@ describe("Workspaces screen", () => {
     });
     await act(async () => {});
 
-    expect(surface.text()).toContain("Page 1 / 1");
+    expect(surface.text()).toContain("Page 1 of 1");
     expect(rowContaining(surface, "Acme")).not.toBeNull();
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     const last = surface.sent.filter((request) => request.method === "GET").at(-1)?.url ?? "";
@@ -2098,7 +2098,7 @@ describe("Workspaces screen", () => {
     const disabled = (label: string): boolean | undefined =>
       (navButton(label) as unknown as HTMLButtonElement | null)?.disabled;
 
-    expect(surface.text()).toContain("Page 1 / 2");
+    expect(surface.text()).toContain("Page 1 of 2");
     expect(surface.text()).toContain("1 / 2");
     expect(rowContaining(surface, "Acme")).not.toBeNull();
     expect(disabled("Previous")).toBe(true);
@@ -2109,7 +2109,7 @@ describe("Workspaces screen", () => {
     );
     expect(rowContaining(surface, "Guild")).not.toBeNull();
     expect(rowContaining(surface, "Acme")).toBeNull();
-    expect(surface.text()).toContain("Page 2 / 2");
+    expect(surface.text()).toContain("Page 2 of 2");
     expect(disabled("Previous")).toBe(false);
     expect(disabled("Next")).toBe(true);
     await surface.close();
@@ -2722,13 +2722,13 @@ describe("Bots screen", () => {
     const disabled = (label: string): boolean | undefined =>
       (navButton(label) as unknown as HTMLButtonElement | null)?.disabled;
 
-    expect(surface.text()).toContain("Page 1 / 2");
+    expect(surface.text()).toContain("Page 1 of 2");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(2);
     expect(disabled("Next")).toBe(false);
     await surface.click(navButton("Next"));
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(rowContaining(surface, "acme-bot")).not.toBeNull();
-    expect(surface.text()).toContain("Page 2 / 2");
+    expect(surface.text()).toContain("Page 2 of 2");
     expect(disabled("Next")).toBe(true);
     await surface.close();
   });
@@ -3055,7 +3055,7 @@ describe("Support access screen", () => {
       });
     });
 
-    expect(surface.text()).toContain("Page 1 / 5");
+    expect(surface.text()).toContain("Page 1 of 5");
     await surface.type('input[type="search"]', "Workspace 205");
     expect(surface.sent.some((request) => request.url.includes("q=Workspace%20205"))).toBe(true);
 
@@ -3096,7 +3096,7 @@ describe("Support access screen", () => {
       });
     });
 
-    expect(surface.text()).toContain("Page 1 / 3");
+    expect(surface.text()).toContain("Page 1 of 3");
     failing = true;
     const next = [...surface.container.querySelectorAll("button")].find(
       (button) => button.textContent === "Next",
@@ -3109,7 +3109,7 @@ describe("Support access screen", () => {
       "Could not load the workspace list.",
     );
     // The stale page stays labelled as page 1, not as the requested page 2.
-    expect(surface.text()).toContain("Page 1 / 3");
+    expect(surface.text()).toContain("Page 1 of 3");
     expect(next?.disabled).toBe(true);
 
     failing = false;
@@ -3119,7 +3119,7 @@ describe("Support access screen", () => {
     await surface.click(retry ?? null);
 
     expect(surface.container.querySelector('[role="alert"]')).toBeNull();
-    expect(surface.text()).toContain("Page 2 / 3");
+    expect(surface.text()).toContain("Page 2 of 3");
     const nextAfterRetry = [...surface.container.querySelectorAll("button")].find(
       (button) => button.textContent === "Next",
     );
@@ -3182,7 +3182,7 @@ describe("Support access screen", () => {
       (node) => node.textContent === "Next",
     );
     await surface.click(nextButton ?? null);
-    expect(surface.text()).toContain("Page 2 / 2");
+    expect(surface.text()).toContain("Page 2 of 2");
     expect(trigger()?.textContent).toContain("Workspace 1");
     expect(trigger()?.hasAttribute("data-placeholder")).toBe(false);
 

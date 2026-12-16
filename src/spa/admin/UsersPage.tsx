@@ -3,11 +3,11 @@ import { t } from "../../i18n";
 import type { Locale } from "../../i18n";
 import { StatusBadge } from "@design-system";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
+import { LongListPagination } from "../components/LongListPagination";
 import { PageHeader } from "../components/PageHeader";
 import { EmptyState } from "../components/state/EmptyState";
 import { readUsers, useLoaded, type UserRow } from "./api";
 import { ConsolePath, Screen } from "./screen";
-import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 
 export function UsersPage({ locale }: { locale: Locale }) {
@@ -70,11 +70,17 @@ export function UsersPage({ locale }: { locale: Locale }) {
               placeholderKey="admin.search.placeholder"
               pending={deferredSearch !== search || data.pagination.page !== page}
             />
-            <DataTable
-              columns={columns}
-              rows={data.users}
-              rowKey={(row) => row.login}
-              empty={
+            <LongListPagination
+              mode="paged"
+              items={data.users.length === 0 ? [] : [data.users]}
+              getItemKey={() => "users-table"}
+              renderItem={(rows) => (
+                <DataTable columns={columns} rows={rows} rowKey={(row) => row.login} />
+              )}
+              loading={data.pagination.page !== page}
+              error={null}
+              onRetry={reload}
+              emptyState={
                 query !== "" ? (
                   <EmptyState
                     title={t(locale, "admin.search.emptyTitle")}
@@ -87,12 +93,11 @@ export function UsersPage({ locale }: { locale: Locale }) {
                   />
                 )
               }
-            />
-            <Pagination
-              locale={locale}
-              pagination={data.pagination}
-              pending={data.pagination.page !== page}
-              onPage={setPage}
+              ariaLabel={t(locale, "admin.pagination.label")}
+              page={data.pagination.page}
+              pageSize={data.pagination.limit}
+              total={data.pagination.total}
+              onPageChange={setPage}
             />
           </div>
         )}

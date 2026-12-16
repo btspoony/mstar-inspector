@@ -2,11 +2,11 @@ import { useCallback, useDeferredValue, useState } from "react";
 import { t } from "../../i18n";
 import type { Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
+import { LongListPagination } from "../components/LongListPagination";
 import { PageHeader } from "../components/PageHeader";
 import { EmptyState } from "../components/state/EmptyState";
 import { readUsage, useLoaded, type UsageRow } from "./api";
 import { ConsolePath, Screen } from "./screen";
-import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 
 export function UsagePage({ locale }: { locale: Locale }) {
@@ -61,11 +61,17 @@ export function UsagePage({ locale }: { locale: Locale }) {
               placeholderKey="admin.search.placeholder"
               pending={deferredSearch !== search || data.pagination.page !== page}
             />
-            <DataTable
-              columns={columns}
-              rows={data.workspaces}
-              rowKey={(row) => row.workspaceId}
-              empty={
+            <LongListPagination
+              mode="paged"
+              items={data.workspaces.length === 0 ? [] : [data.workspaces]}
+              getItemKey={() => "usage-table"}
+              renderItem={(rows) => (
+                <DataTable columns={columns} rows={rows} rowKey={(row) => row.workspaceId} />
+              )}
+              loading={data.pagination.page !== page}
+              error={null}
+              onRetry={reload}
+              emptyState={
                 query !== "" ? (
                   <EmptyState
                     title={t(locale, "admin.search.emptyTitle")}
@@ -78,12 +84,11 @@ export function UsagePage({ locale }: { locale: Locale }) {
                   />
                 )
               }
-            />
-            <Pagination
-              locale={locale}
-              pagination={data.pagination}
-              pending={data.pagination.page !== page}
-              onPage={setPage}
+              ariaLabel={t(locale, "admin.pagination.label")}
+              page={data.pagination.page}
+              pageSize={data.pagination.limit}
+              total={data.pagination.total}
+              onPageChange={setPage}
             />
           </div>
         )}

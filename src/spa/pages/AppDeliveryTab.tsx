@@ -13,6 +13,7 @@ import {
 import { cachedApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
+import { LongListPagination } from "../components/LongListPagination";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageNotice } from "./PageNotice";
@@ -267,8 +268,12 @@ export function DeliveryStatusView({
   const typeOptions = page?.types ?? [];
   const resolved = page !== null;
   const total = page?.total ?? 0;
-  const from = total === 0 ? 0 : Math.min(offset + 1, total);
-  const to = Math.min(offset + DELIVERY_PAGE_SIZE, total);
+  const emptyState = (
+    <EmptyState
+      title={t(locale, "appDetail.delivery.emptyTitle")}
+      description={t(locale, "appDetail.delivery.emptyDescription")}
+    />
+  );
 
   return (
     <div className="flex flex-col gap-4">
@@ -341,65 +346,48 @@ export function DeliveryStatusView({
             ))}
           </SelectContent>
         </Select>
-        {loading ? (
+        {resolved ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={t(locale, "appDetail.delivery.refreshAria")}
+            disabled={loading}
+            onClick={onReload}
+          >
+            <RefreshCw aria-hidden="true" />
+          </Button>
+        ) : null}
+        {loading && !resolved ? (
           <span role="status" className="text-sm text-muted-foreground">
             {t(locale, "common.loading")}
           </span>
         ) : null}
       </div>
       {resolved ? (
-        <>
-          <DataTable
-            columns={columns}
-            rows={page.rows}
-            rowKey={(row) => `${row.created_at}-${row.event_name ?? ""}-${row.repository_full_name ?? ""}`}
-            empty={
-              <EmptyState
-                title={t(locale, "appDetail.delivery.emptyTitle")}
-                description={t(locale, "appDetail.delivery.emptyDescription")}
-              />
-            }
-          />
-          <div data-slot="pager" className="flex flex-wrap items-center justify-between gap-2">
-            <span
-              data-slot="pager-range"
-              aria-live="polite"
-              className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-faint)"
-            >
-              {t(locale, "appDetail.delivery.pageRange", { from, to, total })}
-            </span>
-            <div className="flex items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={loading || offset === 0}
-                onClick={() => onPage(Math.max(0, offset - DELIVERY_PAGE_SIZE))}
-              >
-                {t(locale, "appDetail.delivery.pagePrev")}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={loading || to >= total}
-                onClick={() => onPage(offset + DELIVERY_PAGE_SIZE)}
-              >
-                {t(locale, "appDetail.delivery.pageNext")}
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={t(locale, "appDetail.delivery.refreshAria")}
-                disabled={loading}
-                onClick={onReload}
-              >
-                <RefreshCw aria-hidden="true" />
-              </Button>
-            </div>
-          </div>
-        </>
+        <LongListPagination
+          mode="paged"
+          items={page.rows.length === 0 ? [] : [page.rows]}
+          getItemKey={() => "delivery-table"}
+          renderItem={(rows) => (
+            <DataTable
+              columns={columns}
+              rows={rows}
+              rowKey={(row) =>
+                `${row.created_at}-${row.event_name ?? ""}-${row.repository_full_name ?? ""}`
+              }
+            />
+          )}
+          loading={loading}
+          error={null}
+          onRetry={onReload}
+          emptyState={emptyState}
+          ariaLabel={t(locale, "admin.pagination.label")}
+          page={Math.floor(offset / DELIVERY_PAGE_SIZE) + 1}
+          pageSize={DELIVERY_PAGE_SIZE}
+          total={total}
+          onPageChange={(next) => onPage((next - 1) * DELIVERY_PAGE_SIZE)}
+        />
       ) : null}
     </div>
   );

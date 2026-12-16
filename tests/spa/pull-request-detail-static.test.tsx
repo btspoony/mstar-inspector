@@ -939,7 +939,7 @@ describe("pull request detail face (static SSR)", () => {
         };
       }),
       foldControls: container.querySelectorAll('[role="tabpanel"] button[aria-expanded][aria-controls]').length,
-      bodies: [...container.querySelectorAll('[role="tabpanel"] p')].map((body) => body.textContent ?? ""),
+      bodies: [...container.querySelectorAll('[role="tabpanel"] p[id]')].map((body) => body.textContent ?? ""),
       latestHead: reviewHead(container, 2),
       olderHead: reviewHead(container, 1),
     }));
@@ -1372,9 +1372,11 @@ describe("pull request detail face (static SSR)", () => {
       findings: page(FINDINGS, 25),
     };
     const range = (container: HTMLElement) =>
-      container.querySelector('[data-slot="pager-range"]')?.textContent ?? "";
+      container.querySelector('[data-slot="long-list-status"]')?.textContent ?? "";
     const controls = (container: HTMLElement) =>
-      [...container.querySelectorAll<HTMLButtonElement>('[data-slot="pager"] button')].map((button) => ({
+      [
+        ...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button'),
+      ].map((button) => ({
         label: button.textContent ?? "",
         disabled: button.disabled,
       }));
@@ -1383,20 +1385,20 @@ describe("pull request detail face (static SSR)", () => {
       range: range(container),
       controls: controls(container),
     }));
-    expect(first.range).toBe(t("en", "pullRequests.pageRange", { from: 1, to: 3, total: 25 }));
+    expect(first.range).toBe(t("en", "common.longList.range", { from: 1, to: 10, total: 25 }));
     expect(first.controls).toEqual([
-      { label: t("en", "pullRequests.pagePrev"), disabled: true },
-      { label: t("en", "pullRequests.pageNext"), disabled: false },
+      { label: t("en", "common.longList.previous"), disabled: true },
+      { label: t("en", "common.longList.next"), disabled: false },
     ]);
 
     const last = await withMarkup(
-      render(built.detail, recordsOf(built.pages, 22)),
+      render(built.detail, recordsOf(built.pages, 20)),
       (container) => ({ range: range(container), controls: controls(container) }),
     );
-    expect(last.range).toBe(t("en", "pullRequests.pageRange", { from: 23, to: 25, total: 25 }));
+    expect(last.range).toBe(t("en", "common.longList.range", { from: 21, to: 25, total: 25 }));
     expect(last.controls).toEqual([
-      { label: t("en", "pullRequests.pagePrev"), disabled: false },
-      { label: t("en", "pullRequests.pageNext"), disabled: true },
+      { label: t("en", "common.longList.previous"), disabled: false },
+      { label: t("en", "common.longList.next"), disabled: true },
     ]);
   });
 
@@ -1416,14 +1418,16 @@ describe("pull request detail face (static SSR)", () => {
     const built = scene({ ...RECORDS, findings: page([], 20) }, {}, DETAIL.latest_review, MUST_FIX);
     const read = (offset: number) =>
       withMarkup(render(built.detail, recordsOf(built.pages, offset)), (container) => {
-        const label = container.querySelector('[data-slot="pager-range"]');
+        const label = container.querySelector('[data-slot="long-list-status"]');
         return { range: label?.textContent ?? "", live: label?.getAttribute("aria-live") ?? null };
       });
     expect(await read(20)).toEqual({
-      range: t("en", "pullRequests.pageRange", { from: 20, to: 20, total: 20 }),
+      range: t("en", "common.longList.range", { from: 11, to: 20, total: 20 }),
       live: "polite",
     });
-    expect((await read(30)).range).toBe(t("en", "pullRequests.pageRange", { from: 20, to: 20, total: 20 }));
+    expect((await read(30)).range).toBe(
+      t("en", "common.longList.range", { from: 11, to: 20, total: 20 }),
+    );
   });
 
   test("the findings filter lives in the toolbar row, only while the PR has findings", async () => {
@@ -1482,7 +1486,7 @@ describe("pull request detail face (static SSR)", () => {
         [section]: { offset: 0, severity: "", status: "error" as const, page: null, newest: null },
       });
       const read = await withMarkup(markup, (container) => {
-        const alert = container.querySelector('[data-slot="error-state"]');
+        const alert = container.querySelector('[data-slot="long-list-error"]');
         return {
           retry: [...(alert?.querySelectorAll("button") ?? [])].map((button) => button.textContent),
           text: container.textContent ?? "",
