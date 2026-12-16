@@ -673,7 +673,11 @@ export function PullRequestDetailView({
               <DroppedNote locale={locale} page={findingsPage} />
               <LongListPagination
                 mode="paged"
-                items={findingsPage !== null && findingsPage.total > 0 ? [findingsPage] : []}
+                items={
+                  findingsPage !== null && (findingsPage.items.length > 0 || findingsPage.dropped > 0)
+                    ? [findingsPage]
+                    : []
+                }
                 getItemKey={() => "findings-page"}
                 renderItem={() => (
                   <div className="flex flex-col gap-(--spacing-4)">
@@ -770,6 +774,7 @@ export function PullRequestDetailView({
                 }
                 emptyState={<p className="text-sm text-(--text-muted)">{emptyFindingsCopy}</p>}
                 ariaLabel={t(locale, "common.longList.navLabel")}
+                loadedCount={findingsPage?.items.length ?? 0}
                 page={
                   Math.floor(records.findings.offset / (findingsPage?.limit ?? RECORD_PAGE_SIZE)) + 1
                 }
@@ -787,7 +792,11 @@ export function PullRequestDetailView({
               <DroppedNote locale={locale} page={reviewsPage} />
               <LongListPagination
                 mode="paged"
-                items={reviewsPage !== null && reviewsPage.total > 0 ? [reviewsPage] : []}
+                items={
+                  reviewsPage !== null && (reviewsPage.items.length > 0 || reviewsPage.dropped > 0)
+                    ? [reviewsPage]
+                    : []
+                }
                 getItemKey={() => "reviews-page"}
                 renderItem={(reviewPage) => (
                   <ul className="flex flex-col gap-2">
@@ -903,6 +912,7 @@ export function PullRequestDetailView({
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noReviews")}</p>
                 }
                 ariaLabel={t(locale, "common.longList.navLabel")}
+                loadedCount={reviewsPage?.items.length ?? 0}
                 page={
                   Math.floor(records.reviews.offset / (reviewsPage?.limit ?? RECORD_PAGE_SIZE)) + 1
                 }
@@ -1091,7 +1101,11 @@ export function PullRequestDetailView({
               <DroppedNote locale={locale} page={failuresPage} />
               <LongListPagination
                 mode="paged"
-                items={failuresPage !== null && failuresPage.total > 0 ? [failuresPage] : []}
+                items={
+                  failuresPage !== null && (failuresPage.items.length > 0 || failuresPage.dropped > 0)
+                    ? [failuresPage]
+                    : []
+                }
                 getItemKey={() => "failures-page"}
                 renderItem={(failurePage) => (
                   <ul className="flex flex-col gap-2">
@@ -1218,6 +1232,7 @@ export function PullRequestDetailView({
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFailures")}</p>
                 }
                 ariaLabel={t(locale, "common.longList.navLabel")}
+                loadedCount={failuresPage?.items.length ?? 0}
                 page={
                   Math.floor(records.failures.offset / (failuresPage?.limit ?? RECORD_PAGE_SIZE)) + 1
                 }

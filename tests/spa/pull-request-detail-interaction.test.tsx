@@ -332,6 +332,71 @@ describe("pull request detail (mounted)", () => {
     }
   });
 
+  test("a stale overrange page falls back to the valid last page and announces its actual rows", async () => {
+    const corpus: PullRequestFinding[] = Array.from({ length: 25 }, (_, index) => ({
+      finding_id: `f-${index}`,
+      severity: "must-fix",
+      title: `Finding ${String(index).padStart(2, "0")}`,
+      file_path: "",
+      line: null,
+      body: "",
+      review_round: null,
+    }));
+    const sceneValue = scene({ findings: page(corpus) });
+    const base = detailFetch(() => sceneValue);
+    let shrink = false;
+    const offsets: number[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/findings")) {
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        offsets.push(offset);
+        return jsonResponse({
+          items: corpus.slice(offset, offset + 10),
+          total: shrink ? 20 : corpus.length,
+          limit: 10,
+        });
+      }
+      return base.fetch(input, init);
+    }) as unknown as typeof fetch;
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: fetchImpl,
+    });
+    try {
+      const pagerButton = (label: string) =>
+        [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
+          (button) => button.textContent === label,
+        );
+      const statusText = () =>
+        container.querySelector('[data-slot="long-list-status"]')?.textContent ?? "";
+      const pageText = () =>
+        container.querySelector('[data-slot="long-list-page"]')?.textContent ?? "";
+
+      await press(win, pagerButton(t("en", "common.longList.next")));
+      expect(offsets).toEqual([0, 10]);
+      expect(statusText()).toBe(
+        t("en", "common.longList.range", { from: 11, to: 20, total: 25 }),
+      );
+
+      shrink = true;
+      await press(win, pagerButton(t("en", "common.longList.next")));
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(offsets).toEqual([0, 10, 20, 10]);
+      expect(pageText()).toBe(t("en", "common.longList.page", { page: 2, pageCount: 2 }));
+      expect(statusText()).toBe(
+        t("en", "common.longList.range", { from: 11, to: 20, total: 20 }),
+      );
+      expect(container.querySelectorAll('[data-slot="finding"]')).toHaveLength(10);
+      expect(container.textContent ?? "").toContain("Finding 10");
+      expect(container.textContent ?? "").toContain("Finding 19");
+      expect(container.textContent ?? "").not.toContain("Finding 20");
+      expect(pagerButton(t("en", "common.longList.previous"))?.disabled).toBe(false);
+      expect(pagerButton(t("en", "common.longList.next"))?.disabled).toBe(true);
+    } finally {
+      await unmount();
+    }
+  });
+
   test("a pager press commits only with its page: no skipped page, no range that outruns the rows", async () => {
     const corpus: PullRequestFinding[] = Array.from({ length: 25 }, (_, index) => ({
       finding_id: `f-${index}`,

@@ -95,4 +95,78 @@ describe("AppDeliveryTab paged controls", () => {
       cleanup();
     }
   });
+
+  test("a stale overrange response recovers with a fresh request for the valid last page", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1");
+    const realFetch = globalThis.fetch;
+    const offsets: number[] = [];
+    let shrink = false;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      offsets.push(offset);
+      const dataset = shrink ? rows.slice(0, 25) : rows;
+      return new Response(
+        JSON.stringify({
+          deliveries: dataset.slice(offset, offset + 20),
+          total: dataset.length,
+          repos: ["acme/web"],
+          types: ["push"],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    };
+    const text = () => container.textContent ?? "";
+    const pageButton = (label: string) =>
+      [...container.querySelectorAll('[data-slot="long-list-nav"] button')].find(
+        (button) => button.textContent === label,
+      ) as unknown as HTMLButtonElement | undefined;
+    const press = async (label: string) => {
+      await act(async () => {
+        pageButton(label)?.dispatchEvent(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }) as unknown as Event,
+        );
+      });
+      await settle();
+    };
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppDeliveryTab, {
+            locale: "en",
+            appId: "1",
+            summary: { last_webhook_at: null },
+          }),
+        ),
+      );
+      await settle();
+      expect(offsets).toEqual([0]);
+      expect(text()).toContain(t("en", "common.longList.page", { page: 1, pageCount: 3 }));
+      expect(text()).toContain(t("en", "common.longList.range", { from: 1, to: 20, total: 45 }));
+
+      await press(t("en", "common.longList.next"));
+      expect(offsets).toEqual([0, 20]);
+      expect(text()).toContain(t("en", "common.longList.range", { from: 21, to: 40, total: 45 }));
+
+      shrink = true;
+      await press(t("en", "common.longList.next"));
+      for (let turn = 0; turn < 3; turn += 1) await settle();
+      expect(offsets).toEqual([0, 20, 40, 20]);
+      expect(text()).toContain(t("en", "common.longList.page", { page: 2, pageCount: 2 }));
+      expect(text()).toContain(t("en", "common.longList.range", { from: 21, to: 25, total: 25 }));
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(5);
+      expect(pageButton(t("en", "common.longList.previous"))?.disabled).toBe(false);
+      expect(pageButton(t("en", "common.longList.next"))?.disabled).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
 });

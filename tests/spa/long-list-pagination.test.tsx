@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import { act, createElement } from "react";
+import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Locale } from "../../src/i18n";
 import {
@@ -97,6 +97,51 @@ const rootSlot = (container: Element): HTMLElement =>
 
 const rowIds = (container: Element): string[] =>
   [...container.querySelectorAll("[data-row]")].map((node) => node.getAttribute("data-row") ?? "");
+
+type AppendReply = { rows: readonly Row[]; nextCursor: string | null };
+
+function LoadMoreCaller({ request }: { request: (cursor: string) => Promise<AppendReply> }) {
+  const [rows, setRows] = useState<readonly Row[]>(ROWS.slice(0, 2));
+  const [cursor, setCursor] = useState("cursor-1");
+  const [hasMore, setHasMore] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const load = () => {
+    setError(null);
+    setLoadingMore(true);
+    const at = cursor;
+    request(at).then(
+      (reply) => {
+        setRows((previous) => {
+          const seen = new Set(previous.map((row) => row.id));
+          return [...previous, ...reply.rows.filter((row) => !seen.has(row.id))];
+        });
+        setCursor(reply.nextCursor ?? "");
+        setHasMore(reply.nextCursor !== null);
+        setLoadingMore(false);
+      },
+      () => {
+        setLoadingMore(false);
+        setError("Load failed");
+      },
+    );
+  };
+  const props: LoadMoreProps = {
+    mode: "load-more",
+    items: rows,
+    getItemKey: (row) => row.id,
+    renderItem: (row) => createElement("div", { "data-row": row.id }, row.label),
+    loading: false,
+    error,
+    onRetry: load,
+    emptyState: null,
+    ariaLabel: "Ledger rows",
+    hasMore,
+    loadingMore,
+    onLoadMore: load,
+  };
+  return createElement(LongListPagination<Row>, props);
+}
 
 describe("LongListPagination load-more mode", () => {
   test("ready renders rows, a native Load more button, nav label and polite status", async () => {
@@ -280,7 +325,7 @@ describe("LongListPagination paged mode", () => {
         "Page 2 of 3",
       );
       expect(status(view.container)?.getAttribute("aria-live")).toBe("polite");
-      expect(status(view.container)?.textContent).toBe("11–20 / 25");
+      expect(status(view.container)?.textContent).toBe("11–12 / 25");
       const nav = view.container.querySelectorAll("nav");
       expect(nav).toHaveLength(1);
       expect(nav[0]?.getAttribute("aria-label")).toBe("Ledger rows");
@@ -307,7 +352,7 @@ describe("LongListPagination paged mode", () => {
       expect(view.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe(
         "Page 1 of 1",
       );
-      expect(status(view.container)?.textContent).toBe("1–10 / 10");
+      expect(status(view.container)?.textContent).toBe("1–3 / 10");
       expect(buttonNamed(view.container, "Previous")!.disabled).toBe(true);
       expect(buttonNamed(view.container, "Next")!.disabled).toBe(true);
 
@@ -330,7 +375,7 @@ describe("LongListPagination paged mode", () => {
     }
   });
 
-  test("clamps emitted pages into 1..pageCount", async () => {
+  test("recovers an overrange page and clamps emitted pages into 1..pageCount", async () => {
     const onPageChange = mock((_page: number) => {});
     const view = await mount(
       pagedProps({ items: ROWS.slice(0, 2), page: 0, pageSize: 10, total: 25, onPageChange }),
@@ -344,8 +389,70 @@ describe("LongListPagination paged mode", () => {
       expect(view.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe(
         "Page 3 of 3",
       );
+      expect(onPageChange.mock.calls).toEqual([[2], [3]]);
+      expect(buttonNamed(view.container, "Previous")!.disabled).toBe(true);
       await view.click(buttonNamed(view.container, "Previous"));
-      expect(onPageChange.mock.calls).toEqual([[2], [2]]);
+      expect(onPageChange.mock.calls).toEqual([[2], [3]]);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("uses loadedCount for the announced range when items wrap a page", async () => {
+    const view = await mount(
+      pagedProps({
+        items: [ROWS[1]!],
+        loadedCount: 2,
+        page: 2,
+        pageSize: 10,
+        total: 25,
+      }),
+    );
+    try {
+      expect(view.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe(
+        "Page 2 of 3",
+      );
+      expect(status(view.container)?.textContent).toBe("11–12 / 25");
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("an overrange page asks for the valid last page without announcing a false range", async () => {
+    const onPageChange = mock((_page: number) => {});
+    const view = await mount(
+      pagedProps({
+        items: [],
+        page: 3,
+        pageSize: 10,
+        total: 20,
+        onPageChange,
+        emptyState: createElement("p", null, "Nothing here"),
+      }),
+    );
+    try {
+      expect(onPageChange.mock.calls).toEqual([[2]]);
+      expect(rootSlot(view.container).getAttribute("data-state")).toBe("initial-loading");
+      expect(status(view.container)?.textContent).toBe("Loading…");
+      expect(view.container.textContent).not.toContain("11–20");
+      expect(view.container.textContent).not.toContain("Nothing here");
+
+      await view.rerender(
+        pagedProps({
+          items: ROWS.slice(0, 2),
+          loadedCount: 2,
+          page: 2,
+          pageSize: 10,
+          total: 20,
+          onPageChange,
+        }),
+      );
+      expect(onPageChange.mock.calls).toEqual([[2]]);
+      expect(view.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe(
+        "Page 2 of 2",
+      );
+      expect(status(view.container)?.textContent).toBe("11–12 / 20");
+      expect(buttonNamed(view.container, "Next")!.disabled).toBe(true);
     } finally {
       await view.cleanup();
     }
@@ -451,6 +558,79 @@ describe("LongListPagination paged mode", () => {
     }
   });
 
+  test("initial-error retry moves focus to a stable control after success and to the new Retry after failure", async () => {
+    const onRetry = mock(() => {});
+    const view = await mount(
+      pagedProps({
+        items: [],
+        total: 0,
+        error: "Initial read failed",
+        onRetry,
+        emptyState: createElement("p", null, "Nothing here"),
+      }),
+    );
+    try {
+      const first = buttonNamed(view.container, "Retry")!;
+      first.focus();
+      expect(view.win.document.activeElement as unknown).toBe(first);
+      await view.click(first);
+      expect(onRetry).toHaveBeenCalledTimes(1);
+
+      await view.rerender(
+        pagedProps({
+          items: [],
+          total: 0,
+          loading: true,
+          error: "Initial read failed",
+          onRetry,
+          emptyState: createElement("p", null, "Nothing here"),
+        }),
+      );
+      expect(buttonNamed(view.container, "Retry")).toBeNull();
+
+      await view.rerender(
+        pagedProps({
+          items: [],
+          total: 0,
+          error: "Still failed",
+          onRetry,
+          emptyState: createElement("p", null, "Nothing here"),
+        }),
+      );
+      const second = buttonNamed(view.container, "Retry")!;
+      expect(second).not.toBe(first);
+      expect(view.win.document.activeElement as unknown).toBe(second);
+      await view.click(second);
+      expect(onRetry).toHaveBeenCalledTimes(2);
+
+      await view.rerender(
+        pagedProps({
+          items: [],
+          total: 0,
+          loading: true,
+          error: "Still failed",
+          onRetry,
+          emptyState: createElement("p", null, "Nothing here"),
+        }),
+      );
+      await view.rerender(
+        pagedProps({
+          items: ROWS.slice(0, 2),
+          page: 1,
+          pageSize: 10,
+          total: 2,
+          onRetry,
+          emptyState: createElement("p", null, "Nothing here"),
+        }),
+      );
+      expect(view.win.document.activeElement as unknown).toBe(
+        view.container.querySelector('[data-slot="long-list-status"]'),
+      );
+    } finally {
+      await view.cleanup();
+    }
+  });
+
   test("focus returns to the paging control after the next page resolves", async () => {
     const view = await mount(
       pagedProps({ items: ROWS.slice(0, 2), page: 1, pageSize: 10, total: 25 }),
@@ -502,9 +682,143 @@ describe("LongListPagination copy and boundaries", () => {
       expect(paged.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe(
         "第 1 / 3 页",
       );
-      expect(status(paged.container)?.textContent).toBe("1–10 / 25");
+      expect(status(paged.container)?.textContent).toBe("1–2 / 25");
     } finally {
       await paged.cleanup();
+    }
+  });
+
+  test("load-more initial-error retry focuses the new Retry after repeat failure and Load more after success", async () => {
+    const onRetry = mock(() => {});
+    const view = await mount(
+      loadMoreProps({
+        items: [],
+        error: "Initial read failed",
+        onRetry,
+        emptyState: createElement("p", null, "Nothing here"),
+      }),
+    );
+    try {
+      const first = buttonNamed(view.container, "Retry")!;
+      first.focus();
+      expect(view.win.document.activeElement as unknown).toBe(first);
+      await view.click(first);
+      expect(onRetry).toHaveBeenCalledTimes(1);
+
+      await view.rerender(
+        loadMoreProps({
+          items: [],
+          loading: true,
+          error: "Initial read failed",
+          onRetry,
+          emptyState: createElement("p", null, "Nothing here"),
+        }),
+      );
+      expect(buttonNamed(view.container, "Retry")).toBeNull();
+
+      await view.rerender(
+        loadMoreProps({
+          items: [],
+          error: "Still failed",
+          onRetry,
+          emptyState: createElement("p", null, "Nothing here"),
+        }),
+      );
+      const second = buttonNamed(view.container, "Retry")!;
+      expect(second).not.toBe(first);
+      expect(view.win.document.activeElement as unknown).toBe(second);
+      await view.click(second);
+      expect(onRetry).toHaveBeenCalledTimes(2);
+
+      await view.rerender(
+        loadMoreProps({
+          items: [],
+          loading: true,
+          error: "Still failed",
+          onRetry,
+          emptyState: createElement("p", null, "Nothing here"),
+        }),
+      );
+      await view.rerender(
+        loadMoreProps({
+          items: ROWS,
+          error: null,
+          onRetry,
+          emptyState: createElement("p", null, "Nothing here"),
+        }),
+      );
+      expect(rowIds(view.container)).toEqual(["a", "b", "c"]);
+      expect(view.win.document.activeElement as unknown).toBe(
+        buttonNamed(view.container, "Load more"),
+      );
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("stateful caller retries load-more on the same cursor and appends without duplicates or gaps", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard");
+    const host = win.document.createElement("div");
+    win.document.body.appendChild(host);
+    const container = host as unknown as Element;
+    const root = createRoot(host as unknown as Element);
+    const pending: Array<{
+      cursor: string;
+      resolve: (reply: AppendReply) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    const flush = async () => {
+      for (let turn = 0; turn < 4; turn += 1) await act(async () => {});
+    };
+    try {
+      await act(async () =>
+        root.render(
+          createElement(LoadMoreCaller, {
+            request: (cursor: string) => {
+              const gate = Promise.withResolvers<AppendReply>();
+              pending.push({ cursor, resolve: gate.resolve, reject: gate.reject });
+              return gate.promise;
+            },
+          }),
+        ),
+      );
+      expect(rowIds(container)).toEqual(["a", "b"]);
+      const click = async (label: string) => {
+        const button = buttonNamed(container, label)!;
+        await act(async () => {
+          button.dispatchEvent(
+            new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }) as unknown as Event,
+          );
+        });
+        await flush();
+      };
+
+      await click("Load more");
+      expect(pending.map((entry) => entry.cursor)).toEqual(["cursor-1"]);
+      expect(rootSlot(container).getAttribute("data-state")).toBe("loading-more");
+
+      await act(async () => pending[0]!.reject(new Error("network down")));
+      await flush();
+      expect(rowIds(container)).toEqual(["a", "b"]);
+      expect(status(container)?.textContent).toBe("Load failed");
+      expect(rowIds(container)).toHaveLength(2);
+
+      await click("Retry");
+      expect(pending.map((entry) => entry.cursor)).toEqual(["cursor-1", "cursor-1"]);
+      expect(rowIds(container)).toEqual(["a", "b"]);
+      expect(rootSlot(container).getAttribute("data-state")).toBe("loading-more");
+
+      await act(async () => pending[1]!.resolve({ rows: [ROWS[2]!], nextCursor: null }));
+      await flush();
+      expect(pending.map((entry) => entry.cursor)).toEqual(["cursor-1", "cursor-1"]);
+      expect(rowIds(container)).toEqual(["a", "b", "c"]);
+      expect(new Set(rowIds(container)).size).toBe(3);
+      expect(rootSlot(container).getAttribute("data-state")).toBe("end");
+      expect(status(container)?.textContent).toBe("No more items");
+      expect(buttonNamed(container, "Load more")).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
     }
   });
 

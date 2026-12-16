@@ -373,7 +373,7 @@ describe("delivery warm remount keeps one first-page identity", () => {
       await flush();
       expect(container.textContent).not.toContain(t("en", "common.loading"));
       expect(container.textContent).toContain(
-        t("en", "common.longList.range", { from: 1, to: 20, total: 40 }),
+        t("en", "common.longList.range", { from: 1, to: 1, total: 40 }),
       );
       expect(urls).toHaveLength(1);
       await act(async () => second.unmount());
@@ -408,7 +408,7 @@ describe("delivery warm remount keeps one first-page identity", () => {
       expect(urls).toHaveLength(2);
       expect(container.textContent).toContain(t("en", "common.loadFailed"));
       expect(container.textContent).toContain(
-        t("en", "common.longList.range", { from: 1, to: 20, total: 40 }),
+        t("en", "common.longList.range", { from: 1, to: 1, total: 40 }),
       );
       expect(container.textContent).not.toContain(t("en", "common.loading"));
       await act(async () => second.unmount());

@@ -119,7 +119,22 @@ export function AppDeliveryTab({
       }
       return withDeliveryFacets(parsed, facets.current);
     };
+    const lastValidOffset = (parsed: DeliveryStatusPage): number | null => {
+      if (parsed.rows.length > 0 || parsed.total === 0 || offset < parsed.total) return null;
+      const last = Math.floor((parsed.total - 1) / DELIVERY_PAGE_SIZE) * DELIVERY_PAGE_SIZE;
+      return last === offset ? null : last;
+    };
     const parsedSnapshot = cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
+    const snapshotRecovery = parsedSnapshot === null ? null : lastValidOffset(parsedSnapshot);
+    if (snapshotRecovery !== null) {
+      forceNextRead.current = true;
+      setRefreshing(false);
+      setState("loading");
+      setOffset(snapshotRecovery);
+      return () => {
+        cancelled = true;
+      };
+    }
     const snapshot = parsedSnapshot === null ? null : settle(parsedSnapshot);
     const warm = snapshot ?? (force ? latestPage.current : null);
     setRefreshing(force);
@@ -143,6 +158,15 @@ export function AppDeliveryTab({
             setState("ok");
             setNotice(t(locale, "common.loadFailed"));
           }
+          return;
+        }
+        const recoveryOffset = lastValidOffset(parsed);
+        if (recoveryOffset !== null) {
+          settle(parsed);
+          forceNextRead.current = true;
+          setNotice(null);
+          setState("loading");
+          setOffset(recoveryOffset);
           return;
         }
         setPage(settle(parsed));
@@ -383,6 +407,7 @@ export function DeliveryStatusView({
           onRetry={onReload}
           emptyState={emptyState}
           ariaLabel={t(locale, "common.longList.navLabel")}
+          loadedCount={page.rows.length}
           page={Math.floor(offset / DELIVERY_PAGE_SIZE) + 1}
           pageSize={DELIVERY_PAGE_SIZE}
           total={total}

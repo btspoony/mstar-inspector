@@ -1381,21 +1381,22 @@ describe("pull request detail face (static SSR)", () => {
         disabled: button.disabled,
       }));
     const built = scene(pages, {}, DETAIL.latest_review, MUST_FIX);
-    const first = await withMarkup(render(built.detail, recordsOf(built.pages)), (container) => ({
+    const read = (container: HTMLElement) => ({
       range: range(container),
       controls: controls(container),
-    }));
-    expect(first.range).toBe(t("en", "common.longList.range", { from: 1, to: 10, total: 25 }));
+      rows: container.querySelectorAll('[data-slot="finding"]').length,
+    });
+    const first = await withMarkup(render(built.detail, recordsOf(built.pages)), read);
+    expect(first.range).toBe(t("en", "common.longList.range", { from: 1, to: 3, total: 25 }));
+    expect(first.rows).toBe(3);
     expect(first.controls).toEqual([
       { label: t("en", "common.longList.previous"), disabled: true },
       { label: t("en", "common.longList.next"), disabled: false },
     ]);
 
-    const last = await withMarkup(
-      render(built.detail, recordsOf(built.pages, 20)),
-      (container) => ({ range: range(container), controls: controls(container) }),
-    );
-    expect(last.range).toBe(t("en", "common.longList.range", { from: 21, to: 25, total: 25 }));
+    const last = await withMarkup(render(built.detail, recordsOf(built.pages, 20)), read);
+    expect(last.range).toBe(t("en", "common.longList.range", { from: 21, to: 23, total: 25 }));
+    expect(last.rows).toBe(3);
     expect(last.controls).toEqual([
       { label: t("en", "common.longList.previous"), disabled: false },
       { label: t("en", "common.longList.next"), disabled: true },
@@ -1412,22 +1413,40 @@ describe("pull request detail face (static SSR)", () => {
       await note({ ...built.pages, findings: { ...built.pages.findings, dropped: 1 } }),
     ).toEqual({ note: t("en", "pullRequests.pageDropped", { count: 1 }) });
     expect(await note(built.pages)).toEqual({ note: null });
+
+    const droppedAll = await withMarkup(
+      render(built.detail, recordsOf({ ...built.pages, findings: { items: [], total: 3, dropped: 2 } })),
+      (container) => ({
+        note: container.querySelector('[data-slot="pager-dropped"]')?.textContent ?? null,
+        state: container.querySelector('[data-slot="long-list-pagination"]')?.getAttribute("data-state"),
+        status: container.querySelector('[data-slot="long-list-status"]')?.textContent ?? "",
+      }),
+    );
+    expect(droppedAll).toEqual({
+      note: t("en", "pullRequests.pageDropped", { count: 2 }),
+      state: "ready",
+      status: t("en", "common.longList.range", { from: 1, to: 1, total: 3 }),
+    });
   });
 
-  test("a page that shrank under a stale offset renders a clamped range, and the range is a live region", async () => {
+  test("a page that shrank under a stale offset is not announced as loaded rows and keeps a polite live status", async () => {
     const built = scene({ ...RECORDS, findings: page([], 20) }, {}, DETAIL.latest_review, MUST_FIX);
     const read = (offset: number) =>
       withMarkup(render(built.detail, recordsOf(built.pages, offset)), (container) => {
         const label = container.querySelector('[data-slot="long-list-status"]');
-        return { range: label?.textContent ?? "", live: label?.getAttribute("aria-live") ?? null };
+        return {
+          status: label?.textContent ?? "",
+          live: label?.getAttribute("aria-live") ?? null,
+          rows: container.querySelectorAll('[data-slot="finding"]').length,
+        };
       });
-    expect(await read(20)).toEqual({
-      range: t("en", "common.longList.range", { from: 11, to: 20, total: 20 }),
-      live: "polite",
-    });
-    expect((await read(30)).range).toBe(
-      t("en", "common.longList.range", { from: 11, to: 20, total: 20 }),
-    );
+    for (const offset of [20, 30]) {
+      const view = await read(offset);
+      expect(view.status).toBe(t("en", "common.loading"));
+      expect(view.live).toBe("polite");
+      expect(view.rows).toBe(0);
+      expect(view.status).not.toContain("11–20");
+    }
   });
 
   test("the findings filter lives in the toolbar row, only while the PR has findings", async () => {

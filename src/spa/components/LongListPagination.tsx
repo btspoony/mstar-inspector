@@ -20,10 +20,18 @@ type CommonProps<T> = {
 
 export type LongListPaginationProps<T> = CommonProps<T> & (
   | { mode: "load-more"; hasMore: boolean; loadingMore: boolean; onLoadMore: () => void }
-  | { mode: "paged"; page: number; pageSize: number; total: number; onPageChange: (page: number) => void }
+  | {
+      mode: "paged";
+      page: number;
+      pageSize: number;
+      total: number;
+      /** Rows actually loaded for this page when `items` wraps semantic markup rather than one item per row. */
+      loadedCount?: number;
+      onPageChange: (page: number) => void;
+    }
 );
 
-type FocusTrigger = "load-more" | "prev" | "next";
+type FocusTrigger = "load-more" | "prev" | "next" | "retry";
 
 /**
  * Shared presentational long-list shell. The caller owns request state and
@@ -36,24 +44,33 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
   const hasItems = items.length > 0;
 
   const loadingMore = props.mode === "load-more" && props.loadingMore;
-  const busy = loading || loadingMore;
 
   let hasMore = false;
   let pageCount = 1;
+  let requestedPage = 1;
   let currentPage = 1;
+  let pageSize = 1;
   let from = 0;
   let to = 0;
   let total = 0;
+  let overrange = false;
   if (props.mode === "load-more") {
     hasMore = props.hasMore;
   } else {
-    const pageSize = Number.isFinite(props.pageSize) ? Math.max(1, Math.floor(props.pageSize)) : 1;
+    pageSize = Number.isFinite(props.pageSize) ? Math.max(1, Math.floor(props.pageSize)) : 1;
     total = Number.isFinite(props.total) ? Math.max(0, Math.trunc(props.total)) : 0;
     pageCount = Math.max(1, Math.ceil(total / pageSize));
     const rawPage = Number.isFinite(props.page) ? Math.trunc(props.page) : 1;
-    currentPage = Math.min(Math.max(1, rawPage), pageCount);
-    from = total === 0 ? 0 : Math.min(total, (currentPage - 1) * pageSize + 1);
-    to = total === 0 ? 0 : Math.min(total, currentPage * pageSize);
+    requestedPage = Math.max(1, rawPage);
+    overrange = requestedPage > pageCount;
+    currentPage = Math.min(requestedPage, pageCount);
+    const countSource = props.loadedCount !== undefined ? props.loadedCount : items.length;
+    const loadedCount = Number.isFinite(countSource) ? Math.max(0, Math.trunc(countSource)) : 0;
+    const windowStart = (currentPage - 1) * pageSize;
+    if (total > 0 && !overrange) {
+      from = Math.min(total, windowStart + 1);
+      to = Math.max(from, Math.min(total, windowStart + Math.min(pageSize, loadedCount)));
+    }
   }
 
   const info: LongListPageInfo =
@@ -68,12 +85,15 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
         : error
       : null;
 
+  const recovering = overrange && !loading && !loadingMore && errorMessage === null;
+  const busy = loading || loadingMore || recovering;
+
   const state =
-    loading && !hasItems
+    (loading || recovering) && !hasItems
       ? "initial-loading"
       : loadingMore
         ? "loading-more"
-        : loading
+        : loading || recovering
           ? info.mode === "paged"
             ? "page-loading"
             : "loading-more"
@@ -86,7 +106,7 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
                 : "ready";
 
   let statusText = "";
-  if (loading) statusText = t(locale, "common.loading");
+  if (loading || recovering) statusText = t(locale, "common.loading");
   else if (loadingMore) statusText = t(locale, "common.longList.loadingMore");
   else if (errorMessage !== null) statusText = errorMessage;
   else if (info.mode === "load-more") {
@@ -106,6 +126,34 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
   const rootRef = useRef<HTMLDivElement>(null);
   const pendingFocus = useRef<FocusTrigger | null>(null);
   const focusedError = useRef(false);
+  const recoveryKey = useRef<string | null>(null);
+  const pagedOnPageChange = props.mode === "paged" ? props.onPageChange : null;
+
+  useEffect(() => {
+    if (pagedOnPageChange === null) {
+      recoveryKey.current = null;
+      return;
+    }
+    if (loading || loadingMore || errorMessage !== null) return;
+    if (!overrange) {
+      recoveryKey.current = null;
+      return;
+    }
+    const key = `${requestedPage}:${pageCount}:${pageSize}:${total}`;
+    if (recoveryKey.current === key) return;
+    recoveryKey.current = key;
+    pagedOnPageChange(pageCount);
+  }, [
+    pagedOnPageChange,
+    loading,
+    loadingMore,
+    errorMessage,
+    overrange,
+    requestedPage,
+    pageCount,
+    pageSize,
+    total,
+  ]);
 
   useEffect(() => {
     if (errorMessage === null) focusedError.current = false;
@@ -123,7 +171,22 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
     const root = rootRef.current;
     if (root === null) return;
     let target: HTMLElement | null | undefined;
-    if (trigger === "load-more") {
+    if (trigger === "retry") {
+      if (info.mode === "load-more") {
+        const button = root.querySelector<HTMLButtonElement>('[data-slot="long-list-nav"] button');
+        target =
+          button !== null && !button.disabled
+            ? button
+            : root.querySelector<HTMLElement>('[data-slot="long-list-status"]');
+      } else {
+        const navButtons = [
+          ...root.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button'),
+        ];
+        target =
+          navButtons.find((button) => !button.disabled) ??
+          root.querySelector<HTMLElement>('[data-slot="long-list-status"]');
+      }
+    } else if (trigger === "load-more") {
       const button = root.querySelector<HTMLButtonElement>('[data-slot="long-list-nav"] button');
       target =
         button !== null && !button.disabled
@@ -149,10 +212,15 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
     props.onLoadMore();
   };
 
+  const handleRetry = () => {
+    pendingFocus.current = "retry";
+    onRetry();
+  };
+
   const handlePage = (direction: -1 | 1) => {
     if (props.mode !== "paged") return;
     pendingFocus.current = direction < 0 ? "prev" : "next";
-    const next = Math.min(Math.max(currentPage + direction, 1), pageCount);
+    const next = Math.min(Math.max(requestedPage + direction, 1), pageCount);
     if (next === currentPage) {
       pendingFocus.current = null;
       return;
@@ -182,7 +250,7 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
       {errorMessage !== null ? (
         <div data-slot="long-list-error" className="flex flex-wrap items-center gap-(--spacing-3)">
           <p className="m-0 text-sm text-destructive">{errorMessage}</p>
-          <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          <Button type="button" variant="outline" size="sm" onClick={handleRetry}>
             {t(locale, "common.retry")}
           </Button>
         </div>

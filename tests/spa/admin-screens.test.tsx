@@ -60,6 +60,16 @@ function listSearch(surface: Surface): DomElement | null {
   return [...surface.container.querySelectorAll('input[type="search"]')].at(-1) ?? null;
 }
 
+function requestedPages(surface: Surface, path: string): string[] {
+  return surface.sent
+    .filter((request) => request.method === "GET" && request.url.includes(path))
+    .map((request) => new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+}
+
+function buttonNamed(surface: Surface, label: string): DomElement | null {
+  return [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ?? null;
+}
+
 async function mount(element: ReactElement, respond: Respond): Promise<Surface> {
   const { win, cleanup } = installDom("http://localhost/_internal_admin");
   const sent: Sent[] = [];
@@ -3285,5 +3295,185 @@ describe("Usage screen", () => {
     const empty = await usageScreen(() => json({ month: "2026-11", workspaces: [] }));
     expect(empty.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("No workspaces");
     await empty.close();
+  });
+});
+
+describe("Pager stale-page recovery", () => {
+  const flush = async () => {
+    for (let turn = 0; turn < 8; turn += 1) await act(async () => {});
+  };
+
+  test("workspaces table recovers an overrange page to the valid last page", async () => {
+    let stale = false;
+    const surface = await workspacesScreen((request) => {
+      if (request.method !== "GET" || !request.url.includes("/api/workspaces")) return json({});
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      if (page === 3) {
+        stale = true;
+        return json({
+          workspaces: [],
+          officialWorkspaceId: null,
+          officialWorkspaceName: null,
+          pagination: { page: 3, limit: 1, total: 2, totalPages: 2 },
+        });
+      }
+      const total = stale ? 2 : 3;
+      return json({
+        workspaces: [page === 2 ? WORKSPACES[1]! : WORKSPACES[0]!],
+        officialWorkspaceId: null,
+        officialWorkspaceName: null,
+        pagination: { page, limit: 1, total, totalPages: total },
+      });
+    });
+    try {
+      const next = () =>
+        [...surface.container.querySelectorAll("button")].filter((button) => button.textContent === "Next").at(-1) ??
+        null;
+      expect(rowContaining(surface, "Acme")).not.toBeNull();
+      await surface.click(next());
+      expect(rowContaining(surface, "Guild")).not.toBeNull();
+      await surface.click(next());
+      await flush();
+      expect(requestedPages(surface, "/api/workspaces").slice(-3)).toEqual(["2", "3", "2"]);
+      const pager = [...surface.container.querySelectorAll('[data-slot="long-list-pagination"]')].at(-1)!;
+      expect(pager.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
+      expect(pager.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
+      expect(rowContaining(surface, "Guild")).not.toBeNull();
+      expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("bots table recovers an overrange page to the valid last page", async () => {
+    let stale = false;
+    const surface = await botsScreen((request) => {
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      if (page === 3) {
+        stale = true;
+        return json({ bots: [], pagination: { page: 3, limit: 1, total: 2, totalPages: 2 } });
+      }
+      const total = stale ? 2 : 3;
+      return json({
+        bots: [page === 2 ? BOTS[1]! : BOTS[0]!],
+        pagination: { page, limit: 1, total, totalPages: total },
+      });
+    });
+    try {
+      const next = () => buttonNamed(surface, "Next");
+      await surface.click(next());
+      await surface.click(next());
+      await flush();
+      expect(requestedPages(surface, "/api/bots")).toEqual(["1", "2", "3", "2"]);
+      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
+      expect(surface.container.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
+      expect(rowContaining(surface, "team-a-reviewer")).not.toBeNull();
+      expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("users table recovers an overrange page to the valid last page", async () => {
+    let stale = false;
+    const surface = await usersScreen((request) => {
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      if (page === 3) {
+        stale = true;
+        return json({ users: [], pagination: { page: 3, limit: 1, total: 2, totalPages: 2 } });
+      }
+      const total = stale ? 2 : 3;
+      return json({
+        users: [page === 2 ? USERS[1]! : USERS[0]!],
+        pagination: { page, limit: 1, total, totalPages: total },
+      });
+    });
+    try {
+      const next = () => buttonNamed(surface, "Next");
+      await surface.click(next());
+      await surface.click(next());
+      await flush();
+      expect(requestedPages(surface, "/api/users")).toEqual(["1", "2", "3", "2"]);
+      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
+      expect(surface.container.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
+      expect(rowContaining(surface, "ops")).not.toBeNull();
+      expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("usage table recovers an overrange page to the valid last page", async () => {
+    let stale = false;
+    const surface = await usageScreen((request) => {
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      if (page === 3) {
+        stale = true;
+        return json({
+          month: USAGE.month,
+          workspaces: [],
+          pagination: { page: 3, limit: 1, total: 2, totalPages: 2 },
+        });
+      }
+      const total = stale ? 2 : 3;
+      return json({
+        month: USAGE.month,
+        workspaces: [page === 2 ? USAGE.workspaces[1]! : USAGE.workspaces[0]!],
+        pagination: { page, limit: 1, total, totalPages: total },
+      });
+    });
+    try {
+      const next = () => buttonNamed(surface, "Next");
+      await surface.click(next());
+      await surface.click(next());
+      await flush();
+      expect(requestedPages(surface, "/api/usage")).toEqual(["1", "2", "3", "2"]);
+      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
+      expect(surface.container.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
+      expect(rowContaining(surface, "Gamma")).not.toBeNull();
+      expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("workspace picker recovers an overrange page to the valid last page", async () => {
+    let stale = false;
+    const surface = await supportScreen((request) => {
+      if (request.method !== "GET") return json({ grants: [] });
+      if (request.url.endsWith("/support-grants")) return json({ grants: [] });
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      if (page === 3) {
+        stale = true;
+        return json({ workspaces: [], pagination: { page: 3, limit: 1, total: 2, totalPages: 2 } });
+      }
+      const total = stale ? 2 : 3;
+      return json({
+        workspaces: [page === 2 ? WORKSPACES[1]! : WORKSPACES[0]!],
+        pagination: { page, limit: 1, total, totalPages: total },
+      });
+    });
+    try {
+      const next = () =>
+        [...surface.container.querySelectorAll('[data-slot="long-list-nav"] button')].find(
+          (button) => button.textContent === "Next",
+        ) ?? null;
+      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 1 of 3");
+      await surface.click(next());
+      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 3");
+      await surface.click(next());
+      await flush();
+      expect(requestedPages(surface, "/api/workspaces")).toEqual(["1", "2", "3", "2"]);
+      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
+      expect(surface.container.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
+      await surface.openSelect(surface.container.querySelector("#grant-workspace"));
+      const options = [...surface.win.document.querySelectorAll('[role="option"]')].map(
+        (option) => option.textContent,
+      );
+      expect(options).toContain("Guild");
+      expect(options).not.toContain("Acme");
+    } finally {
+      await surface.close();
+    }
   });
 });

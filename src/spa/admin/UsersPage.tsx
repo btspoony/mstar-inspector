@@ -94,6 +94,7 @@ export function UsersPage({ locale }: { locale: Locale }) {
                 )
               }
               ariaLabel={t(locale, "admin.pagination.label")}
+              loadedCount={data.users.length}
               page={data.pagination.page}
               pageSize={data.pagination.limit}
               total={data.pagination.total}

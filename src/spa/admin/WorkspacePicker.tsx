@@ -118,6 +118,7 @@ export function WorkspacePicker({
               onRetry={reload}
               emptyState={null}
               ariaLabel={t(locale, "admin.pagination.label")}
+              loadedCount={loaded.workspaces.length}
               page={loaded.pagination.page}
               pageSize={loaded.pagination.limit}
               total={loaded.pagination.total}
