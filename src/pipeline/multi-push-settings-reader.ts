@@ -24,10 +24,11 @@ export type MultiPushSettingsLog = {
 };
 
 /**
- * The workspace's multi-push policy: ONE row read, no cache. A read failure or
- * an untrusted stored value answers the documented defaults with
- * `degraded: true`, never throws, and logs one structured warn; an absent
- * column answers its default silently.
+ * The platform multi-push policy: ONE settings read, no cache; `workspaceId`
+ * stays in the signature and log payload but never resolves the values. A read
+ * failure or an untrusted stored value answers the documented defaults with
+ * `degraded: true`, never throws, and logs one structured warn; absent rows
+ * answer their defaults silently.
  */
 export async function readMultiPushSettings(
   db: DashboardD1,

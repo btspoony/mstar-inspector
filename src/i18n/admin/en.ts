@@ -61,6 +61,31 @@ export const enAdmin = {
       concurrencyCurrent: "Effective on the next review: {value}.",
       concurrencyUnreadable:
         "The stored system concurrency could not be read, so every workspace is running one review at a time. Entering a value in range saves a new one, and retrying the read re-checks the stored row.",
+      workspaceConcurrencyTitle: "Workspace default concurrency",
+      workspaceConcurrencyDescription:
+        "How many reviews each workspace may run at once. The effective cap is the smaller of this value and the system concurrency.",
+      workspaceConcurrencyLabel: "Concurrent reviews per workspace",
+      workspaceConcurrencyRange: "Accepted range: {min}–{max}. A value outside it is refused.",
+      workspaceConcurrencySaved: "Saved.",
+      workspaceConcurrencyFailed: "Could not change the workspace default concurrency.",
+      workspaceConcurrencyCurrent: "Effective for each workspace: {value}.",
+      workspaceConcurrencyUnreadable:
+        "The stored workspace default concurrency could not be read, so every workspace is running one review at a time. Entering a value in range saves a new one, and retrying the read re-checks the stored row.",
+      workspaceConcurrencyInvalid: "Enter a whole number from {min} to {max}.",
+      multiPushTitle: "Multi-push strategy",
+      multiPushDescription:
+        "Whether a newer push takes over from the running review or waits for it, and how long a rapid push waits before it is coalesced.",
+      multiPushStrategyLabel: "Strategy",
+      multiPushStrategyPreempt: "Take over running review",
+      multiPushStrategyCoalesceWait: "Wait for running review",
+      multiPushDebounceLabel: "Rapid-push debounce (ms)",
+      multiPushDebounceRange: "Accepted range: {min}–{max} ms. A value outside it is refused.",
+      multiPushSaved: "Saved.",
+      multiPushFailed: "Could not change the multi-push settings.",
+      multiPushCurrent: "Effective on the next push: {strategy}, debounce {debounceMs} ms.",
+      multiPushUnreadable:
+        "The stored multi-push settings could not be read, so the documented defaults are in use. Choosing values and saving stores new ones, and retrying the read re-checks the stored rows.",
+      multiPushDebounceInvalid: "Enter a whole number from {min} to {max}.",
       proAppLimitTitle: "Pro App cap",
       proAppLimitDescription:
         "How many Apps a workspace on the Pro plan may own. A change is stored here and applies without a deploy.",

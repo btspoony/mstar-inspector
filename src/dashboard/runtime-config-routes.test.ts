@@ -5,7 +5,6 @@ import { SESSION_COOKIE, createSessionValue } from "./session";
 import type { Env } from "../worker/env";
 import { createMigratedTestD1, type TestD1 } from "../../tests/store/helpers";
 import { withSpaAssets } from "../../tests/helpers/spa";
-import { t } from "../i18n";
 import { SWEEP_LIMITS, getProAppLimit, getReviewRouteWorkflowGate } from "./runtime-config-store";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 
@@ -83,13 +82,6 @@ function fixture() {
   return { db };
 }
 
-function storedWorkspace(db: TestD1): number | null {
-  const row = db.raw
-    .prepare("SELECT max_concurrent_reviews AS value FROM workspaces WHERE id = 'ws-acme'")
-    .get() as { value: number | null } | null;
-  return row?.value ?? null;
-}
-
 function storedSystem(db: TestD1): string | null {
   const row = db.raw
     .prepare("SELECT value FROM review_runtime_settings WHERE key = 'review.concurrency.system'")
@@ -116,15 +108,16 @@ function auditDetails(db: TestD1): Array<Record<string, unknown>> {
   ).map((row) => JSON.parse(row.detail_json) as Record<string, unknown>);
 }
 
-function seedSystemCap(db: TestD1, value: number): void {
-  seed(
-    db,
-    `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
-     VALUES ('review.concurrency.system', ?, ?, 'fixture')`,
-    String(value),
-    new Date().toISOString(),
-  );
-}
+
+const DEFAULT_WORKSPACE_CONCURRENCY = { value: 32, min: 1, max: 32, degraded: false };
+const DEFAULT_MULTI_PUSH = {
+  strategy: "preempt",
+  debounceMs: 8_000,
+  strategies: ["preempt", "coalesce_wait"],
+  debounceMin: 0,
+  debounceMax: 60_000,
+  degraded: false,
+};
 
 const DEFAULT_CHECK_BUDGETS = {
   terminalizeMs: 10_000,
@@ -364,62 +357,24 @@ function throwingProLimitRead(db: TestD1): TestD1 {
   };
 }
 
-async function putConcurrency(
+async function tenantSettingsCall(
   db: TestD1,
-  ref: string,
-  login: string | null,
-  body: unknown,
+  method: "GET" | "PUT",
+  path: string,
+  login: string,
+  body?: unknown,
 ): Promise<Response> {
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
     Accept: "application/json",
+    Cookie: `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`,
   };
-  if (login !== null) headers.Cookie = `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   return worker.fetch(
-    new Request(`https://worker.local/dashboard/${ref}/api/settings/concurrency`, {
-      method: "PUT",
+    new Request(`https://worker.local${path}`, {
+      method,
       headers,
-      body: typeof body === "string" ? body : JSON.stringify(body),
+      body: body === undefined ? undefined : JSON.stringify(body),
     }),
-    withSpaAssets(envFor(db)),
-  );
-}
-
-async function getConcurrency(db: TestD1, ref: string, login: string | null): Promise<Response> {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (login !== null) headers.Cookie = `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
-  return worker.fetch(
-    new Request(`https://worker.local/dashboard/${ref}/api/settings/concurrency`, { headers }),
-    withSpaAssets(envFor(db)),
-  );
-}
-
-async function putCheckMinScore(
-  db: TestD1,
-  ref: string,
-  login: string | null,
-  body: unknown,
-): Promise<Response> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
-  if (login !== null) headers.Cookie = `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
-  return worker.fetch(
-    new Request(`https://worker.local/dashboard/${ref}/api/settings/check-min-score`, {
-      method: "PUT",
-      headers,
-      body: typeof body === "string" ? body : JSON.stringify(body),
-    }),
-    withSpaAssets(envFor(db)),
-  );
-}
-
-async function getCheckMinScore(db: TestD1, ref: string, login: string | null): Promise<Response> {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (login !== null) headers.Cookie = `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
-  return worker.fetch(
-    new Request(`https://worker.local/dashboard/${ref}/api/settings/check-min-score`, { headers }),
     withSpaAssets(envFor(db)),
   );
 }
@@ -451,142 +406,40 @@ async function runtimeApi(
   );
 }
 
-describe("PUT /dashboard/<ref>/api/settings/concurrency", () => {
-  test("the owner and an admin both write the value; the row and one audit row land", async () => {
+describe("removed tenant scheduling settings routes", () => {
+  test("concurrency, multi-push and check-min-score GET/PUT answer 404 and write nothing", async () => {
     const { db } = fixture();
-    for (const [login, value] of [
-      ["dana", 8],
-      ["erin", 12],
+    for (const [method, path, body] of [
+      ["GET", "/dashboard/ws-acme/api/settings/concurrency", undefined],
+      ["PUT", "/dashboard/ws-acme/api/settings/concurrency", { concurrency: 4 }],
+      ["GET", "/dashboard/ws-acme/api/settings/multi-push", undefined],
+      [
+        "PUT",
+        "/dashboard/ws-acme/api/settings/multi-push",
+        { multiPushStrategy: "coalesce_wait", rapidPushDebounceMs: 4000 },
+      ],
+      ["GET", "/dashboard/ws-acme/api/settings/check-min-score", undefined],
+      ["PUT", "/dashboard/ws-acme/api/settings/check-min-score", { min_score: 70 }],
     ] as const) {
-      const res = await putConcurrency(db, "ws-acme", login, { concurrency: value });
-      expect(res.status, login).toBe(200);
-      expect(await res.json()).toEqual({ concurrency: value });
-      expect(storedWorkspace(db)).toBe(value);
+      const res = await tenantSettingsCall(db, method, path, "dana", body);
+      expect(res.status, `${method} ${path}`).toBe(404);
     }
-    expect(auditRows(db)).toEqual([
-      { action: "workspace.concurrency.set", actor_login: "dana", target_type: "workspace", target_id: "ws-acme" },
-      { action: "workspace.concurrency.set", actor_login: "erin", target_type: "workspace", target_id: "ws-acme" },
-    ]);
-  });
-
-  test("a plain member, an outsider and an unknown ref all answer the same 404", async () => {
-    const { db } = fixture();
-    const member = await putConcurrency(db, "ws-acme", "frank", { concurrency: 4 });
-    expect(member.status).toBe(404);
-    const anonymous = await putConcurrency(db, "ws-acme", null, { concurrency: 4 });
-    expect(anonymous.status).toBe(302);
-    expect((await putConcurrency(db, "ws-missing", "erin", { concurrency: 4 })).status).toBe(404);
-    expect(storedWorkspace(db)).toBeNull();
+    expect(
+      db.raw
+        .query(
+          "SELECT max_concurrent_reviews, multi_push_strategy, rapid_push_debounce_ms FROM workspaces WHERE id = 'ws-acme'",
+        )
+        .get(),
+    ).toEqual({
+      max_concurrent_reviews: null,
+      multi_push_strategy: null,
+      rapid_push_debounce_ms: null,
+    });
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM review_runtime_settings").get(),
+    ).toEqual({ n: 0 });
     expect(auditRows(db)).toEqual([]);
   });
-
-  test("a value above the system quota is still accepted, with no system data exposed", async () => {
-    const { db } = fixture();
-    seedSystemCap(db, 8);
-    const res = await putConcurrency(db, "ws-acme", "dana", { concurrency: 20 });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ concurrency: 20 });
-    expect(storedWorkspace(db)).toBe(20);
-  });
-
-  test("a corrupt platform row degrades the admin face but not the tenant's own value", async () => {
-    const { db } = fixture();
-    seed(db, "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)",
-      "review.concurrency.system", "not-a-number", new Date().toISOString());
-    expect(await (await getConcurrency(db, "ws-acme", "dana")).json()).toEqual({
-      concurrency: 32,
-      min: 1,
-      max: 32,
-      degraded: false,
-    });
-    expect(await (await runtimeApi(db, { method: "GET" })).json()).toEqual({
-      concurrency: 1,
-      min: 1,
-      max: 256,
-      degraded: true,
-      officialWorkspaceId: null,
-      proAppLimit: DEFAULT_PRO_APP_LIMIT,
-      billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
-      checkBudgets: DEFAULT_CHECK_BUDGETS,
-      commentClaim: DEFAULT_COMMENT_CLAIM,
-      reviewSignal: DEFAULT_REVIEW_SIGNAL,
-      sweep: DEFAULT_SWEEP,
-      reconcile: { values: RECONCILE_DEFAULTS, limits: RECONCILE_LIMITS, degraded: false },
-      reviewLevel: DEFAULT_REVIEW_LEVEL,
-      recheckAssignment: DEFAULT_RECHECK_ASSIGNMENT,
-      attemptCap: DEFAULT_ATTEMPT_CAP,
-      seatSettings: DEFAULT_SEAT_SETTINGS,
-      routeWorkflow: DEFAULT_ROUTE_WORKFLOW,
-      reviewsRunning: DEFAULT_REVIEWS_RUNNING,
-      lostReplySettle: DEFAULT_LOST_REPLY_SETTLE,
-      preemptionGrace: DEFAULT_PREEMPTION_GRACE,
-      livenessHeartbeat: DEFAULT_LIVENESS_HEARTBEAT,
-      drainCushion: DEFAULT_DRAIN_CUSHION,
-      checkProgress: DEFAULT_CHECK_PROGRESS,
-      admissionDrops24h: DEFAULT_ADMISSION_DROPS,
-      githubRateLimited24h: 0,
-      queue: DEFAULT_QUEUE,
-      maintenance: DEFAULT_MAINTENANCE,
-    });
-  });
-
-  test("a corrupt workspace column degrades the tenant read, not a normal number", async () => {
-    const { db } = fixture();
-    seed(db, "UPDATE workspaces SET max_concurrent_reviews = 'abc' WHERE id = ?", "ws-acme");
-    expect(await (await getConcurrency(db, "ws-acme", "dana")).json()).toEqual({
-      concurrency: 1,
-      min: 1,
-      max: 32,
-      degraded: true,
-    });
-  });
-
-  test("an out-of-range, non-integer or non-numeric value is a keyed 400", async () => {
-    const { db } = fixture();
-    for (const body of [
-      { concurrency: 0 },
-      { concurrency: 33 },
-      { concurrency: 2.5 },
-      { concurrency: "8" },
-      { concurrency: null },
-      {},
-      "not json",
-    ]) {
-      const res = await putConcurrency(db, "ws-acme", "dana", body);
-      expect(res.status, JSON.stringify(body)).toBe(400);
-      expect(await res.json()).toMatchObject({ key: "settings.error.concurrencyInvalid" });
-    }
-    expect(storedWorkspace(db)).toBeNull();
-    expect(auditRows(db)).toEqual([]);
-  });
-
-  test("GET reports only the workspace value and its own range to a manager", async () => {
-    const { db } = fixture();
-    seedSystemCap(db, 20);
-    await putConcurrency(db, "ws-acme", "dana", { concurrency: 8 });
-    for (const login of ["dana", "erin"]) {
-      const res = await getConcurrency(db, "ws-acme", login);
-      expect(res.status, login).toBe(200);
-      expect(await res.json()).toEqual({
-        concurrency: 8,
-        min: 1,
-        max: 32,
-        degraded: false,
-      });
-    }
-  });
-
-  test("GET answers the documented default before any write, and the 404 for a member", async () => {
-    const { db } = fixture();
-    expect(await (await getConcurrency(db, "ws-acme", "dana")).json()).toEqual({
-      concurrency: 32,
-      min: 1,
-      max: 32,
-      degraded: false,
-    });
-    expect((await getConcurrency(db, "ws-acme", "frank")).status).toBe(404);
-  });
-
 });
 
 describe("GET/PATCH /_internal_admin/api/runtime", () => {
@@ -613,6 +466,8 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       min: 1,
       max: 256,
       degraded: false,
+      workspaceConcurrency: DEFAULT_WORKSPACE_CONCURRENCY,
+      multiPush: DEFAULT_MULTI_PUSH,
       officialWorkspaceId: null,
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
@@ -643,6 +498,8 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       min: 1,
       max: 256,
       degraded: false,
+      workspaceConcurrency: DEFAULT_WORKSPACE_CONCURRENCY,
+      multiPush: DEFAULT_MULTI_PUSH,
       officialWorkspaceId: null,
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
@@ -772,6 +629,214 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       expect(await res.json()).toHaveProperty("error");
     }
     expect(storedSystem(db)).toBeNull();
+    expect(auditRows(db)).toEqual([]);
+  });
+
+  test("GET degrades invalid stored scheduling rows instead of presenting them as values", async () => {
+    const { db } = fixture();
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)",
+      "review.concurrency.system",
+      "not-a-number",
+      new Date().toISOString(),
+    );
+    let body = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
+    expect(body.concurrency).toBe(1);
+    expect(body.degraded).toBe(true);
+    expect(body.workspaceConcurrency).toEqual(DEFAULT_WORKSPACE_CONCURRENCY);
+    expect(body.multiPush).toEqual(DEFAULT_MULTI_PUSH);
+
+    const second = fixture().db;
+    for (const [key, value] of [
+      ["review.concurrency.workspace_default", "abc"],
+      ["review.multi_push.strategy", "immediate"],
+      ["review.multi_push.rapid_push_debounce_ms", "60001"],
+    ] as const) {
+      seed(
+        second,
+        "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)",
+        key,
+        value,
+        new Date().toISOString(),
+      );
+    }
+    body = (await (await runtimeApi(second, { method: "GET" })).json()) as Record<string, unknown>;
+    expect(body.workspaceConcurrency).toEqual({
+      value: 1,
+      min: 1,
+      max: 32,
+      degraded: true,
+    });
+    expect(body.multiPush).toEqual({ ...DEFAULT_MULTI_PUSH, degraded: true });
+  });
+});
+
+describe("PATCH /_internal_admin/api/runtime workspaceConcurrency and multiPush", () => {
+  test("workspaceConcurrency writes one platform row and one audit row, never workspace columns", async () => {
+    const { db } = fixture();
+    const before = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(before.workspaceConcurrency).toEqual(DEFAULT_WORKSPACE_CONCURRENCY);
+    const res = await runtimeApi(db, {
+      method: "PATCH",
+      body: JSON.stringify({ workspaceConcurrency: { value: 16 } }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      workspaceConcurrency: { value: 16, min: 1, max: 32, degraded: false },
+    });
+    expect(storedBudgets(db)).toEqual({ "review.concurrency.workspace_default": "16" });
+    expect(
+      db.raw
+        .query("SELECT max_concurrent_reviews FROM workspaces WHERE id = 'ws-acme'")
+        .get(),
+    ).toEqual({ max_concurrent_reviews: null });
+    expect(auditRows(db)).toEqual([
+      {
+        action: "runtime.concurrency.workspace_default.set",
+        actor_login: OPERATOR,
+        target_type: "runtime",
+        target_id: "review.concurrency.workspace_default",
+      },
+    ]);
+    expect(auditDetails(db)).toEqual([{ before: null, after: 16 }]);
+    const body = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
+    expect(body.workspaceConcurrency).toEqual({
+      value: 16,
+      min: 1,
+      max: 32,
+      degraded: false,
+    });
+
+    for (const body of [
+      JSON.stringify({ workspaceConcurrency: { value: 0 } }),
+      JSON.stringify({ workspaceConcurrency: { value: 33 } }),
+      JSON.stringify({ workspaceConcurrency: { value: 2.5 } }),
+      JSON.stringify({ workspaceConcurrency: { value: "16" } }),
+      JSON.stringify({ workspaceConcurrency: { value: null } }),
+      JSON.stringify({ workspaceConcurrency: {} }),
+      JSON.stringify({ workspaceConcurrency: null }),
+      JSON.stringify({ concurrency: 8, workspaceConcurrency: { value: 16 } }),
+      JSON.stringify({
+        workspaceConcurrency: { value: 16 },
+        multiPush: { strategy: "preempt", debounceMs: 8000 },
+      }),
+    ]) {
+      const refused = await runtimeApi(db, { method: "PATCH", body });
+      expect(refused.status, body).toBe(400);
+      expect(await refused.json()).toHaveProperty("error");
+    }
+    expect(storedBudgets(db)).toEqual({ "review.concurrency.workspace_default": "16" });
+    expect(auditRows(db)).toHaveLength(1);
+  });
+
+  test("multiPush writes both platform rows and one before/after audit row, never workspace columns", async () => {
+    const { db } = fixture();
+    const before = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(before.multiPush).toEqual(DEFAULT_MULTI_PUSH);
+    const res = await runtimeApi(db, {
+      method: "PATCH",
+      body: JSON.stringify({ multiPush: { strategy: "coalesce_wait", debounceMs: 0 } }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      multiPush: {
+        strategy: "coalesce_wait",
+        debounceMs: 0,
+        strategies: ["preempt", "coalesce_wait"],
+        debounceMin: 0,
+        debounceMax: 60_000,
+        degraded: false,
+      },
+    });
+    expect(storedBudgets(db)).toEqual({
+      "review.multi_push.strategy": "coalesce_wait",
+      "review.multi_push.rapid_push_debounce_ms": "0",
+    });
+    expect(
+      db.raw
+        .query(
+          "SELECT multi_push_strategy, rapid_push_debounce_ms FROM workspaces WHERE id = 'ws-acme'",
+        )
+        .get(),
+    ).toEqual({ multi_push_strategy: null, rapid_push_debounce_ms: null });
+    expect(auditRows(db)).toEqual([
+      {
+        action: "runtime.multi_push.set",
+        actor_login: OPERATOR,
+        target_type: "runtime",
+        target_id: "review.multi_push",
+      },
+    ]);
+    expect(auditDetails(db)).toEqual([
+      {
+        before: { strategy: null, debounceMs: null },
+        after: { strategy: "coalesce_wait", debounceMs: 0 },
+      },
+    ]);
+    const body = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
+    expect(body.multiPush).toEqual({
+      strategy: "coalesce_wait",
+      debounceMs: 0,
+      strategies: ["preempt", "coalesce_wait"],
+      debounceMin: 0,
+      debounceMax: 60_000,
+      degraded: false,
+    });
+
+    for (const body of [
+      JSON.stringify({ multiPush: { strategy: "immediate", debounceMs: 8000 } }),
+      JSON.stringify({ multiPush: { strategy: "preempt", debounceMs: -1 } }),
+      JSON.stringify({ multiPush: { strategy: "preempt", debounceMs: 60_001 } }),
+      JSON.stringify({ multiPush: { strategy: "preempt", debounceMs: 2.5 } }),
+      JSON.stringify({ multiPush: { strategy: "preempt", debounceMs: "8000" } }),
+      JSON.stringify({ multiPush: { strategy: "preempt" } }),
+      JSON.stringify({ multiPush: { debounceMs: 8000 } }),
+      JSON.stringify({ multiPush: null }),
+      JSON.stringify({ multiPush: "preempt" }),
+      JSON.stringify({ concurrency: 8, multiPush: { strategy: "preempt", debounceMs: 8000 } }),
+    ]) {
+      const refused = await runtimeApi(db, { method: "PATCH", body });
+      expect(refused.status, body).toBe(400);
+      expect(await refused.json()).toHaveProperty("error");
+    }
+    expect(storedBudgets(db)).toEqual({
+      "review.multi_push.strategy": "coalesce_wait",
+      "review.multi_push.rapid_push_debounce_ms": "0",
+    });
+    expect(auditRows(db)).toHaveLength(1);
+  });
+
+  test("new groups keep operator auth, self-hosted 404 and write nothing for rejected callers", async () => {
+    const { db } = fixture();
+    for (const login of ["dana", null]) {
+      expect(
+        (
+          await runtimeApi(db, {
+            method: "PATCH",
+            body: JSON.stringify({ workspaceConcurrency: { value: 16 } }),
+            login,
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await runtimeApi(db, {
+            method: "PATCH",
+            body: JSON.stringify({ multiPush: { strategy: "preempt", debounceMs: 8000 } }),
+            login,
+          })
+        ).status,
+      ).toBe(404);
+    }
+    expect((await runtimeApi(db, { method: "GET", mode: "self-hosted" })).status).toBe(404);
+    expect(storedBudgets(db)).toEqual({});
     expect(auditRows(db)).toEqual([]);
   });
 });
@@ -1424,79 +1489,6 @@ describe("PATCH /_internal_admin/api/runtime maintenance", () => {
       expect(await res.json()).toHaveProperty("error");
     }
     expect(storedBudgets(db)).toEqual({});
-    expect(auditRows(db)).toEqual([]);
-  });
-});
-
-describe("workspace default review-gate floor", () => {
-  const storedFloor = (db: TestD1): number | null =>
-    (
-      db.raw
-        .prepare("SELECT check_min_score AS value FROM workspaces WHERE id = 'ws-acme'")
-        .get() as { value: number | null } | null
-    )?.value ?? null;
-
-  test("an untouched workspace reads the platform default 60", async () => {
-    const { db } = fixture();
-    const res = await getCheckMinScore(db, "acme", "dana");
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ min_score: 60, min: 0, max: 100, degraded: false });
-  });
-
-  test("owner and admin may set it; the accepted value is stored and audited", async () => {
-    const { db } = fixture();
-    const written = await putCheckMinScore(db, "acme", "dana", { min_score: 45 });
-    expect(written.status).toBe(200);
-    expect(await written.json()).toEqual({ min_score: 45 });
-    expect(storedFloor(db)).toBe(45);
-    expect(auditRows(db)).toEqual([
-      {
-        action: "workspace.check_min_score.set",
-        actor_login: "dana",
-        target_type: "workspace",
-        target_id: "ws-acme",
-      },
-    ]);
-
-    const viaAdmin = await putCheckMinScore(db, "acme", "erin", { min_score: 0 });
-    expect(viaAdmin.status).toBe(200);
-    const read = await getCheckMinScore(db, "acme", "dana");
-    expect(await read.json()).toMatchObject({ min_score: 0, degraded: false });
-  });
-
-  test("a plain member, an outsider and an unknown ref get the same 404 with no write", async () => {
-    const { db } = fixture();
-    for (const [ref, login, expected] of [
-      ["acme", "frank", 404],
-      ["acme", null, 302],
-      ["missing", "dana", 404],
-    ] as const) {
-      const res = await putCheckMinScore(db, ref, login, { min_score: 45 });
-      expect(res.status, `${ref}/${login}`).toBe(expected);
-    }
-    expect(storedFloor(db)).toBeNull();
-    expect(auditRows(db)).toEqual([]);
-  });
-
-  test("an out-of-range or malformed value is a keyed 400 that writes nothing", async () => {
-    const { db } = fixture();
-    for (const body of [
-      { min_score: -1 },
-      { min_score: 101 },
-      { min_score: 60.5 },
-      { min_score: "60" },
-      { min_score: null },
-      {},
-    ]) {
-      const res = await putCheckMinScore(db, "acme", "dana", body);
-      expect(res.status, JSON.stringify(body)).toBe(400);
-      const refusal = (await res.json()) as { key: string; message: string };
-      expect(refusal.key).toBe("settings.error.checkScoreInvalid");
-      expect(refusal.message).toBe(
-        t("en", "settings.error.checkScoreInvalid", { min: 0, max: 100 }),
-      );
-    }
-    expect(storedFloor(db)).toBeNull();
     expect(auditRows(db)).toEqual([]);
   });
 });

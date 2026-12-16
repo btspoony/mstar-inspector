@@ -931,6 +931,109 @@ describe("Runtime screen", () => {
     await surface.close();
   });
 
+  test("platform scheduling cards keep localized strategy labels, dirty saves and read back after remount", async () => {
+    let workspace = { value: 16, min: 1, max: 32, degraded: false };
+    let multi = {
+      strategy: "preempt",
+      debounceMs: 8000,
+      strategies: ["preempt", "coalesce_wait"],
+      debounceMin: 0,
+      debounceMax: 60000,
+      degraded: false,
+    };
+    const respond: Respond = (request) => {
+      if (request.method !== "PATCH") {
+        return json({ ...RUNTIME, workspaceConcurrency: workspace, multiPush: multi });
+      }
+      const body = request.body;
+      if (typeof body === "object" && body !== null && "workspaceConcurrency" in body) {
+        const group = body.workspaceConcurrency;
+        const value =
+          typeof group === "object" && group !== null && "value" in group && typeof group.value === "number"
+            ? group.value
+            : null;
+        if (value === null) return json({ error: "workspaceConcurrency is missing" }, 400);
+        workspace = { ...workspace, value, degraded: false };
+        return json({ workspaceConcurrency: workspace });
+      }
+      if (typeof body === "object" && body !== null && "multiPush" in body) {
+        const group = body.multiPush;
+        const strategy =
+          typeof group === "object" &&
+          group !== null &&
+          "strategy" in group &&
+          (group.strategy === "preempt" || group.strategy === "coalesce_wait")
+            ? group.strategy
+            : null;
+        const debounceMs =
+          typeof group === "object" &&
+          group !== null &&
+          "debounceMs" in group &&
+          typeof group.debounceMs === "number"
+            ? group.debounceMs
+            : null;
+        if (strategy === null || debounceMs === null) {
+          return json({ error: "multiPush is missing" }, 400);
+        }
+        multi = { ...multi, strategy, debounceMs, degraded: false };
+        return json({ multiPush: multi });
+      }
+      return json({ error: "unexpected group" }, 400);
+    };
+    const saveIn = (surface: Surface, selector: string): DomElement | null => {
+      const form = surface.container.querySelector(selector)?.closest("form");
+      return (
+        [...(form?.querySelectorAll("button") ?? [])].find((node) => node.textContent === "Save") ??
+        null
+      );
+    };
+
+    const surface = await runtimeScreen(respond);
+    expect(
+      (surface.container.querySelector("#workspace-concurrency") as unknown as HTMLInputElement).value,
+    ).toBe("16");
+    expect(saveIn(surface, "#workspace-concurrency")?.hasAttribute("disabled")).toBe(true);
+    await surface.type("#workspace-concurrency", "20");
+    await surface.click(saveIn(surface, "#workspace-concurrency"));
+    expect(surface.text()).toContain("Effective for each workspace: 20.");
+
+    const trigger = surface.container.querySelector("#multi-push-strategy");
+    expect(trigger?.textContent).toContain("Take over running review");
+    expect(surface.text()).not.toContain("preempt");
+    expect(surface.text()).not.toContain("coalesce_wait");
+    await surface.openSelect(trigger);
+    await surface.pickOption("Wait for running review");
+    await surface.type("#multi-push-debounce-ms", "500");
+    await surface.click(saveIn(surface, "#multi-push-debounce-ms"));
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: { workspaceConcurrency: { value: 20 } },
+      },
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: { multiPush: { strategy: "coalesce_wait", debounceMs: 500 } },
+      },
+    ]);
+    expect(surface.text()).toContain("Effective on the next push: Wait for running review, debounce 500 ms.");
+    expect(surface.text()).not.toContain("coalesce_wait");
+    await surface.close();
+
+    const refreshed = await runtimeScreen(respond);
+    expect(
+      (refreshed.container.querySelector("#workspace-concurrency") as unknown as HTMLInputElement).value,
+    ).toBe("20");
+    expect(
+      (refreshed.container.querySelector("#multi-push-debounce-ms") as unknown as HTMLInputElement).value,
+    ).toBe("500");
+    expect(refreshed.container.querySelector("#multi-push-strategy")?.textContent).toContain(
+      "Wait for running review",
+    );
+    await refreshed.close();
+  });
+
   test("the Check budgets card shows both stored values and one save fires exactly one PATCH", async () => {
     const surface = await runtimeScreen((request) =>
       request.method === "PATCH"

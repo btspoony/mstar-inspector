@@ -213,6 +213,23 @@ export type ProAppLimitConfig = {
   max: number;
   degraded: boolean;
 };
+export type MultiPushStrategy = "preempt" | "coalesce_wait";
+/** The platform per-workspace concurrency default as the operator API reports it. */
+export type WorkspaceConcurrencyConfig = {
+  value: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
+/** The platform multi-push policy as the operator API reports it. */
+export type MultiPushConfig = {
+  strategy: MultiPushStrategy;
+  debounceMs: number;
+  strategies: readonly MultiPushStrategy[];
+  debounceMin: number;
+  debounceMax: number;
+  degraded: boolean;
+};
 /**
  * The small-diff seat rule as the operator API reports it: a diff at or under
  * `smallDiffMaxLines` changed lines fans out to `smallDiffSeats` seats instead
@@ -288,6 +305,8 @@ export type RuntimeConfig = {
   min: number;
   max: number;
   degraded: boolean;
+  workspaceConcurrency: WorkspaceConcurrencyConfig | null;
+  multiPush: MultiPushConfig | null;
   proAppLimit: ProAppLimitConfig | null;
   billingPastDueGraceHours: BillingPastDueGraceConfig | null;
   checkBudgets: CheckBudgetConfig | null;
@@ -353,6 +372,41 @@ function parseProAppLimit(row: Json): ProAppLimitConfig | null {
     min: num(limit, "min"),
     max: num(limit, "max"),
     degraded: bool(limit, "degraded"),
+  };
+}
+function parseWorkspaceConcurrency(row: Json): WorkspaceConcurrencyConfig | null {
+  const raw = row.workspaceConcurrency;
+  if (raw === undefined) return null;
+  const group = map(raw, "runtime workspaceConcurrency");
+  return {
+    value: num(group, "value"),
+    min: num(group, "min"),
+    max: num(group, "max"),
+    degraded: bool(group, "degraded"),
+  };
+}
+function parseMultiPush(row: Json): MultiPushConfig | null {
+  const raw = row.multiPush;
+  if (raw === undefined) return null;
+  const group = map(raw, "runtime multiPush");
+  const strategy = text(group, "strategy");
+  if (strategy !== "preempt" && strategy !== "coalesce_wait") {
+    throw new Error("admin API: runtime multiPush strategy is not recognised");
+  }
+  const strategies = group.strategies;
+  if (
+    !Array.isArray(strategies) ||
+    !strategies.every((entry) => entry === "preempt" || entry === "coalesce_wait")
+  ) {
+    throw new Error("admin API: runtime multiPush strategies is not a valid list");
+  }
+  return {
+    strategy,
+    debounceMs: num(group, "debounceMs"),
+    strategies: strategies as MultiPushStrategy[],
+    debounceMin: num(group, "debounceMin"),
+    debounceMax: num(group, "debounceMax"),
+    degraded: bool(group, "degraded"),
   };
 }
 function parseCheckBudgets(row: Json): CheckBudgetConfig | null {
@@ -610,6 +664,8 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     min: num(body, "min"),
     max: num(body, "max"),
     degraded: bool(body, "degraded"),
+    workspaceConcurrency: parseWorkspaceConcurrency(body),
+    multiPush: parseMultiPush(body),
     proAppLimit: parseProAppLimit(body),
     checkBudgets: parseCheckBudgets(body),
     commentClaim: parseCommentClaim(body),
@@ -747,6 +803,49 @@ function storedConcurrency(answer: unknown): number | null {
  */
 export async function setSystemConcurrency(concurrency: number): Promise<number> {
   return storedConcurrency(await write("PATCH", "/runtime", { concurrency })) ?? concurrency;
+}
+/**
+ * Save the platform per-workspace concurrency default, answering the stored
+ * group. A 2xx whose body is unreadable still landed the write, so the accepted
+ * request value stands in for the missing echo.
+ */
+export async function setWorkspaceDefaultConcurrency(
+  value: number,
+  stored: WorkspaceConcurrencyConfig,
+): Promise<WorkspaceConcurrencyConfig> {
+  const answer = await write("PATCH", "/runtime", { workspaceConcurrency: { value } });
+  if (typeof answer === "object" && answer !== null && "workspaceConcurrency" in answer) {
+    const saved = answer.workspaceConcurrency;
+    if (typeof saved === "object" && saved !== null && "value" in saved && typeof saved.value === "number") {
+      return { ...stored, value: saved.value, degraded: false };
+    }
+  }
+  return { ...stored, value, degraded: false };
+}
+/**
+ * Save the platform multi-push policy, answering the stored group. A 2xx whose
+ * body is unreadable still landed the write, so the request pair stands in for
+ * the missing echo.
+ */
+export async function setMultiPushSettings(
+  value: { strategy: MultiPushStrategy; debounceMs: number },
+  stored: MultiPushConfig,
+): Promise<MultiPushConfig> {
+  const answer = await write("PATCH", "/runtime", { multiPush: value });
+  if (typeof answer === "object" && answer !== null && "multiPush" in answer) {
+    const saved = answer.multiPush;
+    if (
+      typeof saved === "object" &&
+      saved !== null &&
+      "strategy" in saved &&
+      "debounceMs" in saved &&
+      (saved.strategy === "preempt" || saved.strategy === "coalesce_wait") &&
+      typeof saved.debounceMs === "number"
+    ) {
+      return { ...stored, strategy: saved.strategy, debounceMs: saved.debounceMs, degraded: false };
+    }
+  }
+  return { ...stored, ...value, degraded: false };
 }
 /**
  * Save the Pro App cap, answering the value the server stored. A 2xx whose body
