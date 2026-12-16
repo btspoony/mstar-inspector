@@ -53,16 +53,14 @@ describe("I-000649: the delivery tab has a real loading face", () => {
       expect(tab.text()).not.toContain(t("en", "appDetail.delivery.emptyTitle"));
       expect(tab.text()).not.toContain(t("en", "appDetail.delivery.emptyDescription"));
       expect(tab.text()).not.toContain(
-        t("en", "appDetail.delivery.pageRange", { from: 0, to: 0, total: 0 }),
+        t("en", "common.longList.range", { from: 0, to: 0, total: 0 }),
       );
 
       await tab.resolve(EMPTY_PAGE);
       expect(tab.text()).not.toContain(t("en", "common.loading"));
       expect(tab.text()).toContain(t("en", "appDetail.delivery.emptyTitle"));
       expect(tab.text()).toContain(t("en", "appDetail.delivery.emptyDescription"));
-      expect(tab.text()).toContain(
-        t("en", "appDetail.delivery.pageRange", { from: 0, to: 0, total: 0 }),
-      );
+      expect(tab.text()).not.toContain(t("en", "common.longList.previous"));
     } finally {
       await tab.unmount();
     }
@@ -176,7 +174,15 @@ describe("delivery refresh bypasses freshness", () => {
 
 
 describe("delivery facets are read once and reused", () => {
-  const FACETED = { deliveries: [], total: 40, repos: ["acme/web"], types: ["pull_request"] };
+  const ROW = {
+    event_name: "push",
+    outcome: "ok",
+    status_code: 200,
+    repository_full_name: "acme/web",
+    reason: null,
+    created_at: "2026-01-01 00:00:00",
+  };
+  const FACETED = { deliveries: [ROW], total: 40, repos: ["acme/web"], types: ["pull_request"] };
   const ROWS_ONLY = { deliveries: [], total: 40, repos: [], types: [] };
   const EMPTY_VOCAB = { deliveries: [], total: 0, repos: [], types: [] };
   const json = (body: unknown) =>
@@ -252,7 +258,7 @@ describe("delivery facets are read once and reused", () => {
     const tab = await mountPages(() => json(call++ === 0 ? FACETED : ROWS_ONLY));
     try {
       expect(tab.urls[0]).not.toContain("include_facets");
-      await tab.click(t("en", "appDetail.delivery.pageNext"));
+      await tab.click(t("en", "common.longList.next"));
       expect(tab.urls[1]).toContain("include_facets=0");
       expect(tab.urls[1]).toContain("offset=20");
     } finally {
@@ -315,7 +321,21 @@ describe("delivery facets are read once and reused", () => {
 });
 
 describe("delivery warm remount keeps one first-page identity", () => {
-  const FACETED = { deliveries: [], total: 40, repos: ["acme/web"], types: ["pull_request"] };
+  const FACETED = {
+    deliveries: [
+      {
+        event_name: "push",
+        outcome: "ok",
+        status_code: 200,
+        repository_full_name: "acme/web",
+        reason: null,
+        created_at: "2026-01-01 00:00:00",
+      },
+    ],
+    total: 40,
+    repos: ["acme/web"],
+    types: ["pull_request"],
+  };
   const json = (body: unknown) =>
     new Response(JSON.stringify(body), {
       status: 200,
@@ -353,7 +373,7 @@ describe("delivery warm remount keeps one first-page identity", () => {
       await flush();
       expect(container.textContent).not.toContain(t("en", "common.loading"));
       expect(container.textContent).toContain(
-        t("en", "appDetail.delivery.pageRange", { from: 1, to: 20, total: 40 }),
+        t("en", "common.longList.range", { from: 1, to: 1, total: 40 }),
       );
       expect(urls).toHaveLength(1);
       await act(async () => second.unmount());
@@ -388,7 +408,7 @@ describe("delivery warm remount keeps one first-page identity", () => {
       expect(urls).toHaveLength(2);
       expect(container.textContent).toContain(t("en", "common.loadFailed"));
       expect(container.textContent).toContain(
-        t("en", "appDetail.delivery.pageRange", { from: 1, to: 20, total: 40 }),
+        t("en", "common.longList.range", { from: 1, to: 1, total: 40 }),
       );
       expect(container.textContent).not.toContain(t("en", "common.loading"));
       await act(async () => second.unmount());

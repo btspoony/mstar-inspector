@@ -3427,6 +3427,52 @@ export function parseBillingRead(data: unknown): BillingRead | null {
     ledger,
   };
 }
+export type BillingLedgerPageRow = {
+  id: string;
+  lotId: string | null;
+  lotSource: (typeof BILLING_LOT_SOURCES)[number] | null;
+  kind: (typeof BILLING_ENTRY_KINDS)[number];
+  amountMicros: number;
+  createdAt: string;
+};
+export type BillingLedgerPage = {
+  items: BillingLedgerPageRow[];
+  nextCursor: string | null;
+};
+function hasExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
+  const keys = Object.keys(value);
+  return (
+    keys.length === expected.length &&
+    expected.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+  );
+}
+function parseBillingLedgerPageRow(value: unknown): BillingLedgerPageRow | null {
+  if (!isRecord(value)) return null;
+  if (!hasExactKeys(value, ["id", "lotId", "lotSource", "kind", "amountMicros", "createdAt"])) {
+    return null;
+  }
+  const { id, lotId, lotSource, kind, amountMicros, createdAt } = value;
+  if (typeof id !== "string" || id.length === 0) return null;
+  if (!isNullableString(lotId)) return null;
+  if (lotSource !== null && !isOneOf(BILLING_LOT_SOURCES, lotSource)) return null;
+  if (!isOneOf(BILLING_ENTRY_KINDS, kind)) return null;
+  if (!isSignedCreditMicros(amountMicros) || typeof createdAt !== "string") return null;
+  return { id, lotId, lotSource, kind, amountMicros, createdAt };
+}
+export function parseBillingLedgerPage(data: unknown): BillingLedgerPage | null {
+  if (!isRecord(data) || hasRpKey(data)) return null;
+  if (!hasExactKeys(data, ["items", "nextCursor"])) return null;
+  if (!Array.isArray(data.items)) return null;
+  const nextCursor = data.nextCursor;
+  if (nextCursor !== null && (typeof nextCursor !== "string" || nextCursor.length === 0)) return null;
+  const items: BillingLedgerPageRow[] = [];
+  for (const entry of data.items) {
+    const row = parseBillingLedgerPageRow(entry);
+    if (row === null) return null;
+    items.push(row);
+  }
+  return { items, nextCursor };
+}
 /**
  * The gateway URL a subscription command answered with.
  *

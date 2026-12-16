@@ -19,6 +19,7 @@ import {
 import { t, type DictionaryKey } from "../../i18n";
 import type { Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
+import { LongListPagination } from "../components/LongListPagination";
 import { PageHeader } from "../components/PageHeader";
 import { SectionCard, SectionCardTitle } from "../components/SectionCard";
 import { EmptyState } from "../components/state/EmptyState";
@@ -33,7 +34,6 @@ import {
   type WorkspaceRow,
 } from "./api";
 import { ConsolePath, Screen } from "./screen";
-import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 import { WorkspacePicker } from "./WorkspacePicker";
 
@@ -62,6 +62,20 @@ function planOptions(row: WorkspaceRow, locale: Locale): readonly { id: string; 
 
 function seatHeadroom(row: WorkspaceRow): string {
   return row.includedMembers === null ? "—" : `${row.memberCount} / ${row.includedMembers}`;
+}
+
+function workspacesEmptyState(locale: Locale, query: string) {
+  return query !== "" ? (
+    <EmptyState
+      title={t(locale, "admin.search.emptyTitle")}
+      description={t(locale, "admin.search.emptyDescription")}
+    />
+  ) : (
+    <EmptyState
+      title={t(locale, "admin.workspaces.emptyTitle")}
+      description={t(locale, "admin.workspaces.emptyDescription")}
+    />
+  );
 }
 
 function OfficialWorkspaceCard({
@@ -271,19 +285,7 @@ export const WorkspacesTable = memo(function WorkspacesTable({
       columns={columns}
       rows={rows}
       rowKey={(row) => row.id}
-      empty={
-        query !== "" ? (
-          <EmptyState
-            title={t(locale, "admin.search.emptyTitle")}
-            description={t(locale, "admin.search.emptyDescription")}
-          />
-        ) : (
-          <EmptyState
-            title={t(locale, "admin.workspaces.emptyTitle")}
-            description={t(locale, "admin.workspaces.emptyDescription")}
-          />
-        )
-      }
+      empty={workspacesEmptyState(locale, query)}
     />
   );
 });
@@ -399,19 +401,30 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
               pending={deferredSearch !== search || loaded.pagination.page !== page}
             />
             {refusal ? <PageNotice kind="error" message={refusal} /> : null}
-            <WorkspacesTable
-              locale={locale}
-              rows={loaded.workspaces}
-              query={query}
-              busy={busy !== null}
-              onPlanChange={changePlan}
-              onEditSlug={editSlug}
-            />
-            <Pagination
-              locale={locale}
-              pagination={loaded.pagination}
-              pending={loaded.pagination.page !== page}
-              onPage={setPage}
+            <LongListPagination
+              mode="paged"
+              items={loaded.workspaces.length === 0 ? [] : [loaded.workspaces]}
+              getItemKey={() => "workspaces-table"}
+              renderItem={(rows) => (
+                <WorkspacesTable
+                  locale={locale}
+                  rows={rows}
+                  query={query}
+                  busy={busy !== null}
+                  onPlanChange={changePlan}
+                  onEditSlug={editSlug}
+                />
+              )}
+              loading={loaded.pagination.page !== page}
+              error={null}
+              onRetry={reload}
+              emptyState={workspacesEmptyState(locale, query)}
+              ariaLabel={t(locale, "admin.pagination.label")}
+              loadedCount={loaded.workspaces.length}
+              page={loaded.pagination.page}
+              pageSize={loaded.pagination.limit}
+              total={loaded.pagination.total}
+              onPageChange={setPage}
             />
           </div>
         )}

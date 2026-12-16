@@ -1079,6 +1079,45 @@ height, where the chain is 600 at 1.4. `LoginPage` keeps its centred
 `heading-32` hero, hand-spelled on `CardTitle`: the rare hero step, not a page
 title, and no primitive owns it.
 
+### Long lists and pagination
+
+`src/spa/components/LongListPagination.tsx` is the single shared long-list
+shell and the only pager in the SPA: no second pager, no infinite-scroll
+listener, no hook that owns request or cursor state. The caller owns the
+request state and passes the active mode's props; the component fetches
+nothing.
+
+- **Header outside the list.** The page header and toolbar (filters, search,
+  actions) sit outside the list container, never inside the scrolling rows.
+- **Mode choice.** Load-more is for append-oriented activity feeds — the
+  billing ledger — where the user keeps their place in a growing history.
+  Paged previous/next is for navigable server tables with a known total.
+  A page picks one mode per list; a mode switch is not a per-row affordance.
+- **One control cluster.** Controls sit in one `nav` below the rows, never
+  above them and never duplicated top and bottom. Controls are native
+  `<button>` elements: load-more is a single `加载更多` / `Load more`
+  button; paged mode is previous/next buttons around a clamped
+  `page / pageCount` indicator with `pageCount = max(1, ceil(total / pageSize))`.
+- **Six states.** Initial loading, ready, loading-more (or page-loading),
+  empty, error with retry, and end. Initial loading and empty replace the
+  rows; loading-more keeps the loaded rows and disables only the append
+  action; end reads `没有更多了` / `No more items`; a paged navigation
+  failure keeps the current page and disables navigation until retry or
+  success; an error keeps already-loaded items, shows the message plus a
+  retry action, and a load-more retry repeats the same cursor. There is no
+  automatic fetch and no failure that silently drops rows.
+- **Row rhythm and tokens.** Row hairlines and the existing vocabulary only:
+  `spacing-3` inside a row, `spacing-4` between groups, existing type and
+  color tokens. No new component tokens; reduced motion is respected through
+  the existing motion tokens.
+- **Keyboard, focus and live region.** The caller retains semantic
+  list/table markup (`ul`/`ol`/`table`) around the rendered rows. The
+  container carries `aria-busy` for the active load; a polite live
+  `role="status"` announces loading, the loaded count or page range, the end
+  state and errors. Focus stays on the triggering control after a response;
+  on failure it moves to the retry control. Controls are reachable and
+  operable by keyboard with the existing `focus-ring`.
+
 ### Pattern faces
 
 Faces composed from the vocabulary above; they own no component tokens of
@@ -1158,6 +1197,33 @@ their own beyond what the component layer already declares:
   is the approved static prototype (it reads this document's tokens), while the
   shipped detail face is `src/spa/pages/PullRequestDetail.tsx` (its list face
   lives in `src/spa/pages/AppPullRequestsTab.tsx`).
+
+### Ledger rows
+
+The billing ledger ("Plan & Usage") is the first load-more consumer of
+`LongListPagination`, and its rows are real projected `billing_credit_entries`
+— never invented events, merged entries or a collapsed-records section.
+
+- **One row per entry.** Every ledger entry renders as its own row; a
+  "collapsed records" or summary-only disclosure never replaces the entries.
+  History is append-only and immutable, so a row is never edited in place.
+- **Hierarchy.** Each row leads with the localized entry type and an
+  absolute date/time; then the signed Credit amount with an explicit `+` for
+  positive entries and tabular figures; then a muted lot source when the
+  entry has one. Missing lot context is omitted, never replaced by a
+  placeholder label or a fabricated source.
+- **Localized vocabulary.** Render `BILLING_ENTRY_KINDS` and
+  `BILLING_LOT_SOURCES` only through typed dictionary-key maps; no raw enum
+  identifier reaches the screen. Amounts use the existing micro-Credit
+  formatter (`1 Credit = 1_000_000` micro-Credits). No balance-after field,
+  pricing derivation or running total is invented.
+- **Long labels.** Long type or source labels wrap or truncate with an
+  accessible full-text title; truncation never hides the only readable form
+  of the label from assistive technology.
+- **Rhythm.** Row hairlines, `spacing-3` inside a row and `spacing-4`
+  between groups, with existing type and color tokens only; the surrounding
+  list states, keyboard, focus and live-region rules are those of
+  Long lists and pagination.
 
 ## Voice & content
 

@@ -8,9 +8,9 @@ import {
 } from "@design-system";
 import { t, type DictionaryKey } from "../../i18n";
 import type { Locale } from "../../i18n";
+import { LongListPagination } from "../components/LongListPagination";
 import { readWorkspaces, useLoaded, type WorkspaceRow } from "./api";
 import { Screen } from "./screen";
-import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 
 /**
@@ -87,31 +87,42 @@ export function WorkspacePicker({
               placeholderKey="admin.search.placeholder"
               pending={deferredSearch !== search || loaded.pagination.page !== page}
             />
-            <Select
-              value={value}
-              onValueChange={(next) => {
-                const row = loaded.workspaces.find((candidate) => candidate.id === next);
-                if (!row) return;
-                setRemembered({ id: row.id, name: row.name });
-                onChange(row);
-              }}
-            >
-              <SelectTrigger id={id} aria-label={t(locale, ariaLabelKey)}>
-                <SelectValue placeholder={t(locale, placeholderKey)}>{displayLabel}</SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {loaded.workspaces.map((row) => (
-                  <SelectItem key={row.id} value={row.id}>
-                    {row.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Pagination
-              locale={locale}
-              pagination={loaded.pagination}
-              pending={loaded.pagination.page !== page}
-              onPage={setPage}
+            <LongListPagination
+              mode="paged"
+              items={[loaded.workspaces]}
+              getItemKey={() => "workspace-select"}
+              renderItem={(rows) => (
+                <Select
+                  value={value}
+                  onValueChange={(next) => {
+                    const row = rows.find((candidate) => candidate.id === next);
+                    if (!row) return;
+                    setRemembered({ id: row.id, name: row.name });
+                    onChange(row);
+                  }}
+                >
+                  <SelectTrigger id={id} aria-label={t(locale, ariaLabelKey)}>
+                    <SelectValue placeholder={t(locale, placeholderKey)}>{displayLabel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {rows.map((row) => (
+                      <SelectItem key={row.id} value={row.id}>
+                        {row.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+              loading={loaded.pagination.page !== page}
+              error={null}
+              onRetry={reload}
+              emptyState={null}
+              ariaLabel={t(locale, "admin.pagination.label")}
+              loadedCount={loaded.workspaces.length}
+              page={loaded.pagination.page}
+              pageSize={loaded.pagination.limit}
+              total={loaded.pagination.total}
+              onPageChange={setPage}
             />
           </div>
         );
