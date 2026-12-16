@@ -1041,10 +1041,10 @@ the elevation, and never invent a third radius.
 
 ### Composition primitives
 
-Four presentational primitives are the sanctioned spelling for a dashboard
-page's header, stat panel, table and status pill: `PageHeader`, `StatCard` /
-`StatGrid`, `DataTable` and `StatusBadge`. They render from props only — no
-hooks, no fetch — and resolve no copy: the page passes its `t()` results in.
+Three presentational primitives are the sanctioned spelling for a dashboard
+page's header, table and status pill: `PageHeader`, `DataTable` and
+`StatusBadge`. They render from props only — no hooks, no fetch — and resolve
+no copy: the page passes its `t()` results in.
 
 **Rule.** Pages compose from these primitives (plus `SectionCard` /
 `SectionCardTitle`). Re-spelling a primitive's class chain in a page is the
@@ -1052,13 +1052,13 @@ duplication this layer exists to prevent; a page whose shape genuinely
 differs is reported, not absorbed by a page-specific prop.
 
 **The fixed type scale** — `heading-24` (page title), `heading-16` (section
-and card titles, the stat figure), `label-12` (uppercase muted labels, table
-headers); no other step, and none smaller.
+and card titles), `label-12` (uppercase muted labels, table headers); no
+other step, and none smaller.
 
 **The three spacing steps** — `spacing-6` (24px) between a page's blocks,
-`spacing-4` (16px) between the cards of a `StatGrid`, `spacing-3` (12px)
-inside a header column. Tighter gaps inside one primitive are that
-primitive's own micro-rhythm, not a page-level choice.
+`spacing-4` (16px) between related groups, `spacing-3` (12px) inside a header
+column. Tighter gaps inside one primitive are that primitive's own
+micro-rhythm, not a page-level choice.
 
 **StatusBadge** maps its `tone` prop onto the tone system — `neutral` =
 `tone-neutral-bg`/`-fg`, `success` / `warning` / `error` = the matching
@@ -1072,8 +1072,9 @@ outside-card section heading was closed before it, by the r3 shell pass.
 optional `label-12` subtitle vertically (`flex-col gap-1`) above the section
 body — and `WorkspaceSetupPage` composes it, spelling no heading typography of
 its own (`tests/spa/workspace-setup-page.test.ts` pins it), so the entry
-claiming the page spells the chain by hand is gone. `MembersPage` still spells its own two
-section headings by hand, but not on the `heading-16` chain: `font-medium
+claiming the page spells the chain by hand is gone. `MembersPage` still
+spells its own pending-invitations section heading by hand, but not on the
+`heading-16` chain: `font-medium
 text-base` is the same 16px size at weight 500 and Tailwind's 1.5 line
 height, where the chain is 600 at 1.4. `LoginPage` keeps its centred
 `heading-32` hero, hand-spelled on `CardTitle`: the rare hero step, not a page

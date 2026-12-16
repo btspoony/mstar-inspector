@@ -27,7 +27,6 @@ import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { GroupCard, GroupCardBody, GroupCardHeader } from "@/components/GroupCard";
 import { ListRow, ListRowGroup } from "@/components/ListRow";
 import { PageHeader } from "@/components/PageHeader";
-import { StatCard, StatGrid } from "@/components/StatCard";
 import { fetchJson, postForm } from "../api";
 import type { SpaBoot } from "../boot";
 import { EmptyState } from "../components/state/EmptyState";
@@ -155,77 +154,37 @@ export function postMemberWrite(
   }
 }
 
+const SEAT_CHIP =
+  "inline-flex items-center rounded-(--radius-pill) bg-(--tone-neutral-bg) px-(--spacing-3) py-(--spacing-1) text-(length:--typo-label-12-size) leading-(--typo-label-12-line) font-(weight:--typo-label-12-weight) tabular-nums text-(--text-muted) whitespace-nowrap";
+
 /**
- * The "This workspace" block — plan, seats and this month's metered review
- * attempts. `self-hosted` drops the plan card and shows seats as a plain count
- * (spec §2: every workspace resolves `unlimited` there), and `memberLimit:
- * null` reads the same way in `saas` — never `0`, never interpolated as
- * "null". The upgrade position stays empty by product decision: no price, no
- * purchase control, no billing link. Split out of the stateful page so the
- * copy is assertable under static render (the `MembersTable` precedent).
+ * Compact accepted-member chip beside the page title. The seat ratio renders
+ * only when SaaS reports a finite positive member limit; self-hosted and
+ * unlimited or invalid limits read as the count alone. Split out of the
+ * stateful page so each state is assertable under static render.
  */
-export function WorkspacePanel({
+export function SeatChip({
   locale,
-  workspace,
   memberCount,
+  memberLimit,
   deploymentMode,
 }: {
   locale: Locale;
-  workspace: WorkspaceSummary;
   memberCount: number;
+  memberLimit: number | null;
   deploymentMode: SpaBoot["deploymentMode"];
 }) {
-  const memberLimit = deploymentMode === "self-hosted" ? null : workspace.memberLimit;
-  const slots =
-    memberLimit === null ? null : memberLimit - (memberCount + workspace.pendingInvites);
+  const label =
+    deploymentMode === "saas" &&
+    memberLimit !== null &&
+    Number.isInteger(memberLimit) &&
+    memberLimit > 0
+      ? t(locale, "members.memberSeats", { count: memberCount, limit: memberLimit })
+      : String(memberCount);
   return (
-    <section className="flex flex-col gap-2">
-      <h2 className="font-medium text-base">{t(locale, "members.workspaceHeading")}</h2>
-      <StatGrid>
-        {deploymentMode === "self-hosted" ? null : (
-          <StatCard
-            label={t(locale, "members.planLabel")}
-            value={workspace.plan.name}
-            hint={workspace.plan.id === "free" ? t(locale, "members.planFreeHint") : undefined}
-          />
-        )}
-        <StatCard
-          label={t(locale, "members.membersLabel")}
-          value={
-            memberLimit === null
-              ? memberCount
-              : t(locale, "members.memberSeats", { count: memberCount, limit: memberLimit })
-          }
-          hint={
-            <span className="flex flex-col gap-1">
-              {workspace.pendingInvites > 0 ? (
-                <span>
-                  {t(
-                    locale,
-                    workspace.pendingInvites === 1 ? "members.pendingInviteOne" : "members.pendingInvites",
-                    { count: workspace.pendingInvites },
-                  )}
-                </span>
-              ) : null}
-              <span>
-                {slots === null
-                  ? t(locale, "members.noMemberLimit")
-                  : slots > 0
-                    ? t(locale, slots === 1 ? "members.slotsLeftOne" : "members.slotsLeft", {
-                        count: slots,
-                      })
-                    : t(locale, "members.noSeatsLeft")}
-              </span>
-            </span>
-          }
-        />
-        <StatCard
-          label={t(locale, "members.reviewAttemptsLabel")}
-          value={workspace.reviewAttemptsThisMonth}
-          hint={t(locale, "members.reviewAttemptsHint")}
-        />
-      </StatGrid>
-    </section>
+    <span data-slot="seat-chip" className={SEAT_CHIP}>
+      {label}
+    </span>
   );
 }
 
@@ -492,7 +451,19 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        title={t(locale, "members.heading")}
+        title={
+          <span className="inline-flex flex-wrap items-center gap-(--spacing-3)">
+            {t(locale, "members.heading")}
+            {state === "ok" && members && workspace ? (
+              <SeatChip
+                locale={locale}
+                memberCount={members.length}
+                memberLimit={workspace.memberLimit}
+                deploymentMode={boot.deploymentMode}
+              />
+            ) : null}
+          </span>
+        }
         description={t(locale, "members.visibleToMembers")}
       />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
@@ -501,12 +472,6 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
       {state === "error" ? <ErrorState locale={locale} onRetry={() => void load()} /> : null}
       {state === "ok" && members && workspace ? (
         <>
-          <WorkspacePanel
-            locale={locale}
-            workspace={workspace}
-            memberCount={members.length}
-            deploymentMode={boot.deploymentMode}
-          />
           {canInvite ? (
             <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onInvite(event)}>
               <div className="flex flex-col gap-1.5">
