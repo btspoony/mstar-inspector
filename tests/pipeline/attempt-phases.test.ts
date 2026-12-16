@@ -12778,6 +12778,15 @@ describe("the adoption-input inspection and its typed refusal", () => {
     // The keyed head is stamped as superseded, never as a failed delivery.
     const key = kvClaimKey(payload, SHA);
     expect(h.kvPuts.filter((put) => put.key === key).map((put) => put.value)).toEqual([IDEM_SUPERSEDED]);
+    // A deliberate supersession is a halt, not an error-level log: the
+    // Observability error-log collector opens an alert for every error line.
+    const preemptLog = h.logLines.find(
+      (line) => line.msg.startsWith("review failed:") && line.fields.error_code === "review.superseded.preempted",
+    );
+    expect(preemptLog?.level).toBe("warn");
+    expect(
+      h.logLines.some((line) => line.level === "error" && line.fields.error_code === "review.superseded.preempted"),
+    ).toBe(false);
   });
 
   test("a preempted failure with no resolved head writes no owed-head row: the newer commit's review already carries the obligation", async () => {

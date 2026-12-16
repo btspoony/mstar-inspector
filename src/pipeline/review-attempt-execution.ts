@@ -240,6 +240,7 @@ import {
 } from "../../packages/shared/src/report-wire";
 import {
   FAILURE_SUMMARIES,
+  REVIEW_HALT_CODES,
   type FailureCode,
 } from "../contracts/failure-codes";
 import {
@@ -9568,7 +9569,12 @@ async function settleAttemptFailureCore(
     });
     return done({ kind: "unknown" });
   }
-  deps.log.error(
+  // Halt codes are deliberate stops, not incidents: an error-level line would
+  // let the Cloudflare error-log Issue collector open a new alert per preemption.
+  const logSettlement = (REVIEW_HALT_CODES as readonly string[]).includes(code)
+    ? deps.log.warn
+    : deps.log.error;
+  logSettlement(
     {
       ...(fields ?? { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId }),
       ...(level === undefined
