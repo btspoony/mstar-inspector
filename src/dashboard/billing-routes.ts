@@ -13,7 +13,12 @@
  * Subscription, payment, cancellation and refund state arrives only through
  * canonical events (Tasks 5/10), never from this module.
  */
-import type { BillingGatewayCommandPayload } from "../contracts/billing";
+import type {
+  BillingEntryKind,
+  BillingGatewayCommandPayload,
+  BillingLotSource,
+} from "../contracts/billing";
+import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { quoteBillingCatalog, quoteBillingPlan } from "../store/billing-catalog";
 import { readWorkspaceBillingProjection } from "../store/billing-projection";
 import { readD1Bookmark, sessionForRead } from "../store/d1-session";
@@ -23,6 +28,7 @@ import { deploymentModeOf } from "../worker/env";
 import { effectiveAppCap, PRO_PLAN_ID, resolveWorkspacePlan } from "./entitlement";
 import { canManageRole, requireMember, tenantNotFound, type DashboardContext } from "./index";
 import { getProAppLimit } from "./runtime-config-store";
+import { base64urlDecode, base64urlEncode } from "./session";
 
 /** How many lot summaries and ledger entries one read returns. */
 const LOT_SUMMARY_LIMIT = 25;
@@ -37,6 +43,153 @@ export const LEDGER_HISTORY_SQL = `SELECT id, lot_id, kind, amount_micros, creat
           WHERE workspace_id = ?1
           ORDER BY created_at DESC, id DESC
           LIMIT ?2`;
+
+/** Default and maximum `limit` of the keyset-paginated tenant ledger. */
+export const BILLING_LEDGER_DEFAULT_LIMIT = 50;
+export const BILLING_LEDGER_MAX_LIMIT = 100;
+
+/**
+ * First page of the tenant's ledger, newest first. Exported with the cursor
+ * variant so the index-shape test explains the exact statement the route runs.
+ */
+export const BILLING_LEDGER_PAGE_SQL = `SELECT e.id, e.lot_id, l.source AS lot_source, e.kind, e.amount_micros, e.created_at
+           FROM billing_credit_entries e
+           LEFT JOIN billing_credit_lots l ON l.id = e.lot_id AND l.workspace_id = e.workspace_id
+          WHERE e.workspace_id = ?1
+          ORDER BY e.created_at DESC, e.id DESC
+          LIMIT ?2`;
+
+/** One page after `(createdAt, id)`: the keyset predicate replaces OFFSET. */
+export const BILLING_LEDGER_PAGE_CURSOR_SQL = `SELECT e.id, e.lot_id, l.source AS lot_source, e.kind, e.amount_micros, e.created_at
+           FROM billing_credit_entries e
+           LEFT JOIN billing_credit_lots l ON l.id = e.lot_id AND l.workspace_id = e.workspace_id
+          WHERE e.workspace_id = ?1
+            AND (e.created_at < ?2 OR (e.created_at = ?2 AND e.id < ?3))
+          ORDER BY e.created_at DESC, e.id DESC
+          LIMIT ?4`;
+
+export type BillingLedgerCursor = { createdAt: string; id: string };
+export type BillingLedgerPageRow = {
+  id: string;
+  lotId: string | null;
+  lotSource: BillingLotSource | null;
+  kind: BillingEntryKind;
+  amountMicros: number;
+  createdAt: string;
+};
+export type BillingLedgerPage = {
+  items: BillingLedgerPageRow[];
+  nextCursor: string | null;
+};
+
+type LedgerPageDbRow = {
+  id: string;
+  lot_id: string | null;
+  lot_source: BillingLotSource | null;
+  kind: BillingEntryKind;
+  amount_micros: number;
+  created_at: string;
+};
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function encodeBillingLedgerCursor(cursor: BillingLedgerCursor): string {
+  return `v1.${base64urlEncode(textEncoder.encode(JSON.stringify(cursor)))}`;
+}
+
+/** `v1.base64url({createdAt,id})` with an RFC3339 instant and a non-empty id, or null. */
+function decodeBillingLedgerCursor(value: string): BillingLedgerCursor | null {
+  if (!value.startsWith("v1.")) return null;
+  const bytes = base64urlDecode(value.slice(3));
+  if (bytes === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(textDecoder.decode(bytes));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const { createdAt, id, ...rest } = parsed as Record<string, unknown>;
+  if (Object.keys(rest).length !== 0) return null;
+  if (typeof createdAt !== "string" || typeof id !== "string" || id.length === 0) return null;
+  const normalized = normalizeRfc3339(createdAt);
+  if (normalized === undefined) return null;
+  return { createdAt: normalized, id };
+}
+
+type LedgerQueryResult =
+  | { ok: true; limit: number; cursor: BillingLedgerCursor | null }
+  | { ok: false; error: "unknown_query" | "invalid_query" | "invalid_limit" | "invalid_cursor" };
+
+function parseBillingLedgerQuery(url: URL): LedgerQueryResult {
+  let limit = BILLING_LEDGER_DEFAULT_LIMIT;
+  let cursor: BillingLedgerCursor | null = null;
+  const seen = new Set<string>();
+  for (const [key, value] of url.searchParams) {
+    if (key !== "cursor" && key !== "limit") return { ok: false, error: "unknown_query" };
+    if (seen.has(key)) return { ok: false, error: "invalid_query" };
+    seen.add(key);
+    if (key === "limit") {
+      if (!/^\d+$/.test(value)) return { ok: false, error: "invalid_limit" };
+      const parsed = Number(value);
+      if (parsed < 1 || parsed > BILLING_LEDGER_MAX_LIMIT) return { ok: false, error: "invalid_limit" };
+      limit = parsed;
+    } else {
+      const parsed = decodeBillingLedgerCursor(value);
+      if (parsed === null) return { ok: false, error: "invalid_cursor" };
+      cursor = parsed;
+    }
+  }
+  return { ok: true, limit, cursor };
+}
+
+/**
+ * One bounded keyset page of the tenant's ledger. Fetches `limit + 1` rows so
+ * `nextCursor` reflects only a real following row, and returns no total.
+ */
+export async function listBillingLedgerPage(
+  db: D1Like,
+  workspaceId: string,
+  query: { limit: number; cursor: BillingLedgerCursor | null },
+): Promise<BillingLedgerPage> {
+  const fetchLimit = query.limit + 1;
+  const statement =
+    query.cursor === null
+      ? db.prepare(BILLING_LEDGER_PAGE_SQL).bind(workspaceId, fetchLimit)
+      : db
+          .prepare(BILLING_LEDGER_PAGE_CURSOR_SQL)
+          .bind(workspaceId, query.cursor.createdAt, query.cursor.id, fetchLimit);
+  const { results } = await statement.all<LedgerPageDbRow>();
+  const items = results.slice(0, query.limit).map((row) => ({
+    id: row.id,
+    lotId: row.lot_id,
+    lotSource: row.lot_source,
+    kind: row.kind,
+    amountMicros: row.amount_micros,
+    createdAt: row.created_at,
+  }));
+  const last = items.at(-1);
+  const nextCursor =
+    results.length > query.limit && last !== undefined
+      ? encodeBillingLedgerCursor({ createdAt: last.createdAt, id: last.id })
+      : null;
+  return { items, nextCursor };
+}
+
+/**
+ * The tenant's ledger page. Same member and SaaS-only guards as
+ * `/api/billing`, with malformed query input refused before any read.
+ */
+export async function billingLedgerReadRoute(c: DashboardContext): Promise<Response> {
+  if (deploymentModeOf(c.env.DEPLOYMENT_MODE) !== "saas") return await tenantNotFound(c);
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  const query = parseBillingLedgerQuery(new URL(c.req.url));
+  if (!query.ok) return c.json({ error: query.error }, 400);
+  const readDb = sessionForRead(member.db, readD1Bookmark(c));
+  return c.json(await listBillingLedgerPage(readDb, member.scope.workspaceId, query));
+}
 
 type LotSummaryRow = {
   id: string;

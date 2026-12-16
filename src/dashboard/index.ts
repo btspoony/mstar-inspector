@@ -6,6 +6,7 @@ import {
   billingCancelRoute,
   billingCatalogRoute,
   billingCheckoutRoute,
+  billingLedgerReadRoute,
   billingPortalRoute,
   billingReadRoute,
 } from "./billing-routes";
@@ -9211,6 +9212,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number/failures", handler: (c) => pullRequestRecordsRoute(c, () => requireWorkspaceManagerJson(c), "failures"), access: "write" },
   { method: "get", path: "/api/members", handler: memberListRoute, access: "read" },
   { method: "get", path: "/api/billing", handler: billingReadRoute, access: "read" },
+  { method: "get", path: "/api/billing/ledger", handler: billingLedgerReadRoute, access: "read" },
   { method: "get", path: "/api/billing/catalog", handler: billingCatalogRoute, access: "read" },
   {
     method: "post",
