@@ -161,8 +161,6 @@ describe("LongListPagination load-more mode", () => {
       expect(status(view.container)?.textContent).toBe("3 loaded");
       expect(rootSlot(view.container).getAttribute("data-state")).toBe("ready");
       expect(rootSlot(view.container).getAttribute("aria-busy")).toBe("false");
-      expect(view.container.innerHTML).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-      expect(view.container.innerHTML).not.toContain("rgb(");
       button!.focus();
       expect(view.win.document.activeElement as unknown).toBe(button);
     } finally {

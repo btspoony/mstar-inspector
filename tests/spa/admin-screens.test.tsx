@@ -3334,7 +3334,7 @@ describe("Pager stale-page recovery", () => {
       expect(rowContaining(surface, "Guild")).not.toBeNull();
       await surface.click(next());
       await flush();
-      expect(requestedPages(surface, "/api/workspaces").slice(-3)).toEqual(["2", "3", "2"]);
+      expect(requestedPages(surface, "/api/workspaces")).toEqual(["1", "1", "2", "3", "2"]);
       const pager = [...surface.container.querySelectorAll('[data-slot="long-list-pagination"]')].at(-1)!;
       expect(pager.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
       expect(pager.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
