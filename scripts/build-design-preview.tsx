@@ -3,28 +3,32 @@
  *
  * One static HTML file showing the whole system — every token in all three
  * layers, every tone × strength, every control height, the type roles, the
- * operator-surface remap, and a rendered specimen of every exported component
- * (both tiers the barrel re-exports: primitives and patterns) in both themes —
- * built from `src/design-system/` alone. There is no template
- * beside this file: the generator holds the layout, and the content is derived,
- * so the page cannot describe a system the source has moved past.
+ * operator-surface remap, a rendered specimen of every exported component
+ * (both tiers the barrel re-exports: primitives and patterns) in both themes,
+ * and the 4 × 4 × 2 prototype × plan-state × theme preview matrix — built from
+ * `src/design-system/` and static fixture data. There is no template beside
+ * this file: the generator holds the layout, and the content is derived, so the
+ * page cannot describe a system the source has moved past.
  *
  * Derivation alone cannot fail, so `--check` reads the page back and asserts
- * four separate things: one entry per declared token in each theme; the value
+ * five separate things: one entry per declared token in each theme; the value
  * that entry prints is what the theme resolves to; every token has a specimen
- * family the page can actually draw; and every exported component of either
- * tier is accounted for — either its own `data-slot` appears in the markup (a
- * specimen painted it) or it is declared unpaintable with a reason
- * (`UNPAINTED`: a Radix portal, or a context root that renders no host node).
- * The token-family rule catches a *new* token; the export rule catches a *new*
- * component, in `primitives/` or in `patterns/`.
+ * family the page can actually draw; every exported component of either tier is
+ * accounted for — either its own `data-slot` appears in the markup (a specimen
+ * painted it) or it is declared unpaintable with a reason (`UNPAINTED`: a Radix
+ * portal, or a context root that renders no host node); and the preview matrix
+ * carries the exact expected id/label set with no missing, duplicate or extra
+ * cells. The token-family rule catches a *new* token; the export rule catches a
+ * *new* component, in `primitives/` or in `patterns/`; the matrix rule catches
+ * a dropped or duplicated prototype/plan-state/theme cell.
  *
  * The page carries no compiled Tailwind — the classes in the markup are inert
  * here — so the component section is a structural proof (every export renders
  * and is accounted for in both themes), not a pixel reference.
  *
  * The output is build material, not shipped code: `dist/` is untracked and
- * only `dist/spa/` is served.
+ * only `dist/spa/` is served. Output is byte-stable across runs: fixed fixture
+ * data only, and the copied skeleton's random placeholder width is pinned.
  *
  * Usage:
  *   bun run build:spa                              # the build — runs this generator, then vite
@@ -39,6 +43,16 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import * as patterns from "../src/design-system/patterns/index";
 import * as primitives from "../src/design-system/primitives/index";
+import {
+  PREVIEW_MATRIX_CELLS,
+  PREVIEW_PLAN_STATES,
+  PREVIEW_PROTOTYPES,
+  PREVIEW_RENDERERS,
+  PREVIEW_THEMES,
+  previewCellId,
+  previewCellLabel,
+  type PreviewCell,
+} from "../src/design-system/preview-matrix";
 
 import {
   OPS_SURFACE_ATTR,
@@ -521,8 +535,16 @@ const exportedComponents = (): string[] =>
       .map(([name]) => name),
   );
 
+// SidebarMenuSkeleton picks a random placeholder width at render; pin it so the
+// whole preview stays byte-identical across generator runs.
+const stableSpecimenHtml = (html: string): string =>
+  html.replace(/style="--skeleton-width:\d+%"/g, 'style="--skeleton-width:64%"');
+
 const SPECIMEN_HTML: Readonly<Record<string, string>> = Object.fromEntries(
-  Object.entries(SPECIMENS).map(([name, element]) => [name, renderToStaticMarkup(element)]),
+  Object.entries(SPECIMENS).map(([name, element]) => [
+    name,
+    stableSpecimenHtml(renderToStaticMarkup(element)),
+  ]),
 );
 
 const paintedComponents = (markup: string): string[] =>
@@ -690,6 +712,52 @@ code { color: var(--text-secondary); font-family: var(--font-mono); font-size: 1
   color: var(--text-faint);
   font-family: var(--font-mono);
   font-size: 11px;
+}
+.preview-matrix {
+  padding: 32px 40px 48px;
+  background: var(--surface-page);
+  color: var(--text-primary);
+  font-family: var(--typo-copy-14-family);
+  font-size: var(--typo-copy-14-size);
+  font-weight: var(--typo-copy-14-weight);
+  line-height: var(--typo-copy-14-line);
+}
+.preview-matrix h1 {
+  margin: 0 0 8px;
+  font-family: var(--typo-heading-24-family);
+  font-size: var(--typo-heading-24-size);
+  font-weight: var(--typo-heading-24-weight);
+  line-height: var(--typo-heading-24-line);
+  letter-spacing: var(--typo-heading-24-tracking);
+}
+.preview-matrix > p {
+  margin: 0 0 24px;
+  color: var(--text-muted);
+  font-size: var(--typo-label-12-size);
+  line-height: var(--typo-label-12-line);
+  letter-spacing: var(--typo-label-12-tracking);
+  font-weight: var(--typo-label-12-weight);
+}
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.preview-cell {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-container);
+  background: var(--surface-page);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+.preview-cell-label {
+  margin: 0 0 12px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
 }`;
 
 function themeStyle(theme: ThemeName): string {
@@ -741,6 +809,23 @@ function sharedSection(): string[] {
   ];
 }
 
+function matrixSection(): string[] {
+  const cells = PREVIEW_MATRIX_CELLS.map((cell) =>
+    renderToStaticMarkup(PREVIEW_RENDERERS[cell.prototype](cell)),
+  );
+  return [
+    "<!-- preview-matrix -->",
+    '<section class="preview-matrix" data-theme="dark">',
+    "<h1>Prototype × plan-state × theme matrix</h1>",
+    `<p>${PREVIEW_MATRIX_CELLS.length} static fixture cells — ${PREVIEW_PROTOTYPES.length} prototypes × ${PREVIEW_PLAN_STATES.length} plan states × ${PREVIEW_THEMES.length} themes, fixed data only.</p>`,
+    '<div class="preview-grid">',
+    ...cells,
+    "</div>",
+    "</section>",
+    "<!-- /preview-matrix -->",
+  ];
+}
+
 /** The page, as a pure function of the token source. */
 export function buildPreview(): string {
   return [
@@ -759,6 +844,7 @@ export function buildPreview(): string {
     "</head>",
     "<body>",
     ...THEMES.flatMap((theme) => themeSection(theme)),
+    ...matrixSection(),
     ...sharedSection(),
     "</body>",
     "</html>",
@@ -786,6 +872,55 @@ function entryValues(section: string): Map<string, { value: string; specimen: st
   return entries;
 }
 
+type RenderedMatrixCell = {
+  readonly id: string;
+  readonly prototype: string | undefined;
+  readonly planState: string | undefined;
+  readonly theme: string | undefined;
+  readonly label: string | undefined;
+  readonly labelText: string | undefined;
+};
+
+function expectedMatrixCells(): PreviewCell[] {
+  return PREVIEW_PROTOTYPES.flatMap((prototype) =>
+    PREVIEW_PLAN_STATES.flatMap((planState) =>
+      PREVIEW_THEMES.map((theme) => ({
+        id: previewCellId(prototype, planState, theme),
+        prototype,
+        planState,
+        theme,
+        label: previewCellLabel(prototype, planState, theme),
+      })),
+    ),
+  );
+}
+
+function matrixAttr(tag: string, name: string): string | undefined {
+  const match = new RegExp(`\\b${name}="([^"]*)"`).exec(tag);
+  return match === null ? undefined : decodeHtml(match[1] as string);
+}
+
+function readMatrixCells(html: string): RenderedMatrixCell[] {
+  const cells: RenderedMatrixCell[] = [];
+  const CELL_TAG = /<[a-zA-Z][^>]*\bdata-preview-cell="[^"]*"[^>]*>/g;
+  for (let match = CELL_TAG.exec(html); match !== null; match = CELL_TAG.exec(html)) {
+    const tag = match[0];
+    const after = html.slice(match.index + tag.length);
+    const labelMatch = /^\s*<p\b[^>]*\bdata-preview-label-text="([^"]*)"[^>]*>([\s\S]*?)<\/p>/.exec(
+      after,
+    );
+    cells.push({
+      id: matrixAttr(tag, "data-preview-cell") ?? "",
+      prototype: matrixAttr(tag, "data-prototype"),
+      planState: matrixAttr(tag, "data-plan-state"),
+      theme: matrixAttr(tag, "data-theme"),
+      label: matrixAttr(tag, "data-preview-label"),
+      labelText: labelMatch === null ? undefined : decodeHtml(labelMatch[2] ?? ""),
+    });
+  }
+  return cells;
+}
+
 export interface PreviewCoverage {
   readonly ok: boolean;
   readonly entries: number;
@@ -804,6 +939,10 @@ export interface PreviewCoverage {
   readonly expectedUnpainted: number;
   readonly reducedMotion: number;
   readonly expectedReducedMotion: number;
+  readonly matrixCells: number;
+  readonly expectedMatrixCells: number;
+  readonly duplicateCells: readonly string[];
+  readonly extraCells: readonly string[];
   readonly missing: readonly string[];
   readonly wrong: readonly { readonly entry: string; readonly page: string; readonly source: string }[];
 }
@@ -826,6 +965,7 @@ export function previewCoverage(html: string): PreviewCoverage {
     painted: 0,
     unpainted: 0,
     reducedMotion: 0,
+    matrixCells: 0,
   };
   const exported = exportedComponents();
   const unpaintedFaces = Object.keys(UNPAINTED);
@@ -848,6 +988,65 @@ export function previewCoverage(html: string): PreviewCoverage {
     if (sharedHtml.includes(`data-unpainted-face="${name}" data-reason="${escapeHtml(reason)}"`)) {
       counts.unpainted += 1;
     } else missing.push(`no unpainted-ledger entry for ${name} (${reason})`);
+  }
+
+  const expectedMatrix = expectedMatrixCells();
+  const expectedMatrixById = new Map(expectedMatrix.map((cell) => [cell.id, cell]));
+  const actualMatrix = readMatrixCells(html);
+  const matrixSeen = new Map<string, number>();
+  const duplicateCells: string[] = [];
+  const extraCells: string[] = [];
+  for (const actual of actualMatrix) {
+    const id = actual.id;
+    if (id.length === 0) {
+      extraCells.push("<empty>");
+      continue;
+    }
+    const seen = (matrixSeen.get(id) ?? 0) + 1;
+    matrixSeen.set(id, seen);
+    if (seen === 2) duplicateCells.push(id);
+    const expectedCell = expectedMatrixById.get(id);
+    if (expectedCell === undefined) {
+      extraCells.push(id);
+      continue;
+    }
+    if (
+      actual.prototype !== expectedCell.prototype ||
+      actual.planState !== expectedCell.planState ||
+      actual.theme !== expectedCell.theme ||
+      actual.label !== expectedCell.label ||
+      actual.labelText !== expectedCell.label
+    ) {
+      wrong.push({
+        entry: `preview matrix/${id}`,
+        page: JSON.stringify({
+          prototype: actual.prototype,
+          planState: actual.planState,
+          theme: actual.theme,
+          label: actual.label,
+          labelText: actual.labelText,
+        }),
+        source: JSON.stringify({
+          prototype: expectedCell.prototype,
+          planState: expectedCell.planState,
+          theme: expectedCell.theme,
+          label: expectedCell.label,
+        }),
+      });
+      continue;
+    }
+    counts.matrixCells += 1;
+  }
+  for (const expectedCell of expectedMatrix) {
+    if (!matrixSeen.has(expectedCell.id)) {
+      missing.push(`preview matrix: no cell for ${expectedCell.id}`);
+    }
+  }
+  const matrixAttrCount = (html.match(/\bdata-preview-cell=/g) ?? []).length;
+  if (matrixAttrCount !== actualMatrix.length) {
+    missing.push(
+      `preview matrix: ${matrixAttrCount} cell attributes but ${actualMatrix.length} readable cell tags`,
+    );
   }
 
   for (const theme of THEMES) {
@@ -918,6 +1117,7 @@ export function previewCoverage(html: string): PreviewCoverage {
     painted: (exported.length - unpaintedFaces.length) * THEMES.length,
     unpainted: unpaintedFaces.length,
     reducedMotion: Object.keys(reducedMotionDurations).length,
+    matrixCells: expectedMatrix.length,
   };
 
   return {
@@ -931,7 +1131,10 @@ export function previewCoverage(html: string): PreviewCoverage {
       counts.specimens === expected.specimens &&
       counts.painted === expected.painted &&
       counts.unpainted === expected.unpainted &&
-      counts.reducedMotion === expected.reducedMotion,
+      counts.reducedMotion === expected.reducedMotion &&
+      counts.matrixCells === expected.matrixCells &&
+      duplicateCells.length === 0 &&
+      extraCells.length === 0,
     entries: counts.entries,
     expectedEntries: expected.entries,
     tonePairs: counts.tonePairs,
@@ -948,6 +1151,10 @@ export function previewCoverage(html: string): PreviewCoverage {
     expectedUnpainted: expected.unpainted,
     reducedMotion: counts.reducedMotion,
     expectedReducedMotion: expected.reducedMotion,
+    matrixCells: counts.matrixCells,
+    expectedMatrixCells: expected.matrixCells,
+    duplicateCells,
+    extraCells,
     missing,
     wrong,
   };
@@ -965,15 +1172,19 @@ if (import.meta.main) {
       console.error(`           page:   ${JSON.stringify(entry.page)}`);
       console.error(`           source: ${JSON.stringify(entry.source)}`);
     }
+    for (const entry of coverage.duplicateCells) console.error(`  duplicate preview cell  ${entry}`);
+    for (const entry of coverage.extraCells) console.error(`  extra preview cell      ${entry}`);
     console.error(
-      `design-preview: ${coverage.missing.length} missing, ${coverage.wrong.length} stale ` +
+      `design-preview: ${coverage.missing.length} missing, ${coverage.wrong.length} stale, ` +
+        `${coverage.duplicateCells.length} duplicate cells, ${coverage.extraCells.length} extra cells ` +
         `(${coverage.entries}/${coverage.expectedEntries} token entries, ` +
         `${coverage.tonePairs}/${coverage.expectedTonePairs} tone × strength, ` +
         `${coverage.controlHeights}/${coverage.expectedControlHeights} control heights, ` +
         `${coverage.remaps}/${coverage.expectedRemaps} operator-surface remaps, ` +
         `${coverage.specimens}/${coverage.expectedSpecimens} component specimens, ` +
         `${coverage.painted}/${coverage.expectedPainted} painted component exports, ` +
-        `${coverage.unpainted}/${coverage.expectedUnpainted} declared unpainted)`,
+        `${coverage.unpainted}/${coverage.expectedUnpainted} declared unpainted, ` +
+        `${coverage.matrixCells}/${coverage.expectedMatrixCells} preview matrix cells)`,
     );
     console.error("The page is derived from the source: a gap here is a gap in this generator.");
     process.exit(1);
@@ -984,7 +1195,8 @@ if (import.meta.main) {
       `${coverage.tonePairs} tone × strength, ${coverage.controlHeights} control heights, ` +
       `${coverage.remaps} operator-surface remaps, ` +
       `${coverage.specimens} component specimens ` +
-      `(${coverage.painted} painted exports, ${coverage.unpainted} portal/context-bound and listed)`,
+      `(${coverage.painted} painted exports, ${coverage.unpainted} portal/context-bound and listed), ` +
+      `${coverage.matrixCells}/${coverage.expectedMatrixCells} preview matrix cells`,
   );
 
   if (!process.argv.includes("--check")) {
