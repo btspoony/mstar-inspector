@@ -445,7 +445,7 @@ describe("AddProviderDialog — a merged provider's protocol is a choice on add"
     try {
       await view.pick("Merged Vendor");
       expect(endpoint(view)).toBe("https://api.merged.test/v1");
-      await chooseProtocol(view, "anthropic-messages");
+      await chooseProtocol(view, t(locale, "settings.providers.api.anthropicMessages"));
       expect(endpoint(view)).toBe("https://api.merged.test/anthropic");
       await view.type(view.dialog()?.querySelector('input[type="password"]') ?? null, "sk-merged-key");
       await view.submit();
@@ -736,7 +736,7 @@ describe("CustomProviderDialog (AC-8, AC-19)", () => {
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({ op: "add-custom-provider", provider_id: "my-gateway" });
       expect(view.submitButton()?.disabled).toBe(true);
-      expect(view.submitButton()?.textContent).toBe(t(locale, "settings.providers.saving"));
+      expect(view.submitButton()?.textContent).toBe(t(locale, "common.saving"));
       await act(async () => {
         pending.settle(notice("success", "declared"));
       });

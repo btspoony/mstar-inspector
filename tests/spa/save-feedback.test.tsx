@@ -795,7 +795,7 @@ describe("in-flight save announcement", () => {
         form?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
       });
       expect(resolveSettings).not.toBeNull();
-      const savingCopy = t("en", "settings.providers.saving");
+      const savingCopy = t("en", "common.saving");
       const doc = win.document as unknown as Element;
       expect(savingRegions(doc, savingCopy)).toHaveLength(1);
       expect(doc.querySelectorAll('[role="status"]')).toHaveLength(1);

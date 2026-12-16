@@ -528,6 +528,13 @@ export function BotQuotaOverridesEditor({
   const [ceiling, setCeiling] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const dirty = workspaceId.trim().length > 0;
+  function cancel(): void {
+    if (busy) return;
+    setWorkspaceId("");
+    setCeiling("");
+    setNotice(null);
+  }
   async function write(target: string, monthlyRp: number | null): Promise<void> {
     setBusy(true);
     try {
@@ -551,6 +558,7 @@ export function BotQuotaOverridesEditor({
     }
   }
   function submit(): void {
+    if (busy) return;
     const target = workspaceId.trim();
     if (target.length === 0) return;
     const parsed = parseCreditsInput(ceiling, rate);
@@ -600,9 +608,12 @@ export function BotQuotaOverridesEditor({
           value={ceiling}
           onChange={(event) => setCeiling(event.target.value)}
         />
-        <button type="button" className="rounded-md border border-(--border-default) px-3 py-1 text-sm" disabled={busy} onClick={submit}>
-          {t(locale, "bots.overrideSave")}
-        </button>
+        <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+          {t(locale, "common.cancel")}
+        </Button>
+        <Button type="button" disabled={busy || !dirty} onClick={submit}>
+          {t(locale, "common.save")}
+        </Button>
       </div>
     </div>
   );

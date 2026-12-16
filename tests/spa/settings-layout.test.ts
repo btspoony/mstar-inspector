@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { type Element as DomElement } from "happy-dom";
 import { appAvatarUrl } from "../../src/contracts/app-avatar";
-import { t, type DictionaryKey } from "../../src/i18n";
+import { isDictionaryKey, t, type DictionaryKey } from "../../src/i18n";
 import { composeModelOptions } from "../../src/dashboard/model-membership";
 import { PROVIDER_CATALOG, PROVIDER_IDS_COMMON } from "../../src/contracts/provider-catalog.generated";
 import { parseModels, modelChainTabs, seatRoleValues, seatSelectValue, splitModelChain, type CatalogProvider, type ProviderManagementPayload, type SettingsAppMeta, type SettingsManagePayload } from "../../src/spa/pages/data";
@@ -17,6 +17,7 @@ import {
   groupCatalogProviders,
 } from "../../src/spa/components/provider-combobox";
 import {
+  AppCredentialsTable,
   AppInfoSection,
   DraftChainPanel,
   OpsSection,
@@ -28,7 +29,7 @@ import {
   reviewDepthOptions,
 } from "../../src/spa/pages/SettingsPage";
 import { refreshAppMetadata } from "../../src/spa/api";
-import { ProviderConfigForm } from "../../src/spa/pages/providers-dialogs";
+import { ProviderConfigForm, providerApiLabel } from "../../src/spa/pages/providers-dialogs";
 import { LoadedProvidersSection } from "../../src/spa/pages/settings-providers";
 import type { OpNotice } from "../../src/spa/pages/PageNotice";
 import type { SpaBoot } from "../../src/spa/boot";
@@ -177,8 +178,9 @@ describe("runtime harness selector", () => {
     expect(t("zh_CN", "settings.runtimeHarnessCopy")).toContain("运行时");
     expect(t("en", "settings.runtimeHarnessValue", { id: "omp" })).toContain("omp");
     expect(t("zh_CN", "settings.runtimeHarnessValue", { id: "omp" })).toContain("omp");
-    expect(t("en", "settings.saveRuntimeHarness")).toBe("Save runtime harness");
-    expect(t("zh_CN", "settings.saveRuntimeHarness")).toBe("保存运行时 harness");
+    expect(t("en", "common.save")).toBe("Save");
+    expect(t("zh_CN", "common.save")).toBe("保存");
+    expect(isDictionaryKey("settings.saveRuntimeHarness")).toBe(false);
   });
 });
 
@@ -762,7 +764,7 @@ describe("discard inline with the save row (A4/A5 / AD-552)", () => {
         [...doc.querySelectorAll("button")].find((node) => node.textContent === t("en", key)) ?? null;
       const picker = doc.querySelector('[role="combobox"]');
       const add = button("settings.addToChain");
-      const save = button("settings.saveChain");
+      const save = button("common.save");
       const discard = button("settings.discardChain");
       expect(picker?.getAttribute("aria-label")).toBe(t("en", "settings.modelChainField"));
       expect(add).not.toBeNull();
@@ -812,7 +814,7 @@ describe("discard inline with the save row (A4/A5 / AD-552)", () => {
         }),
       ),
     );
-    expect(manage).toContain(t("en", "settings.saveChain"));
+    expect(manage).toContain(t("en", "common.save"));
     expect(manage).not.toContain(t("en", "settings.discardChain"));
   });
 });
@@ -863,13 +865,57 @@ describe("seat assignment section", () => {
           }),
         ),
       );
-      const saveButton = [...container.querySelectorAll("button")].find(
-        (node) => node.textContent === t("en", "settings.saveRoleModels"),
+      const saveButton = () =>
+        [...container.querySelectorAll("button")].find(
+          (node) => node.textContent === t("en", "common.save"),
+        ) as HTMLButtonElement | undefined;
+      expect(saveButton()?.disabled).toBe(true);
+      const trigger = container.querySelectorAll('[role="combobox"]')[0]!;
+      await act(async () => {
+        trigger.dispatchEvent(
+          new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
+        );
+        trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      const option = [...win.document.querySelectorAll('[role="option"]')].find(
+        (node) => node.textContent === "fast",
+      );
+      expect(option).toBeDefined();
+      await act(async () => {
+        option!.dispatchEvent(
+          new win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
+        );
+        option!.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      expect(saveButton()?.disabled).toBe(false);
+      const cancel = [...container.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "common.cancel"),
+      );
+      expect(cancel).toBeDefined();
+      await act(async () => {
+        cancel?.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+      });
+      expect(saveButton()?.disabled).toBe(true);
+      await act(async () => {
+        const nextTrigger = container.querySelectorAll('[role="combobox"]')[0]!;
+        nextTrigger.dispatchEvent(
+          new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
+        );
+        nextTrigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      const nextOption = [...win.document.querySelectorAll('[role="option"]')].find(
+        (node) => node.textContent === "fast",
       );
       await act(async () => {
-        saveButton?.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+        nextOption!.dispatchEvent(
+          new win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
+        );
+        nextOption!.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
       });
-      expect(saved).toEqual([{ op: "save-roles", role_review: "default", role_deep: "fast" }]);
+      await act(async () => {
+        saveButton()?.dispatchEvent(new win.MouseEvent("click", { bubbles: true }) as unknown as Event);
+      });
+      expect(saved).toEqual([{ op: "save-roles", role_review: "fast", role_deep: "fast" }]);
       await act(async () => root.unmount());
     } finally {
       cleanup();
@@ -900,8 +946,9 @@ describe("seat assignment section", () => {
     expect(t("zh_CN", "settings.seatsCopy")).toContain("回退到 Default");
     expect(t("en", "settings.useDefaultChain")).toBe("Default chain");
     expect(t("zh_CN", "settings.useDefaultChain")).toBe("Default 链");
-    expect(t("en", "settings.saveRoleModels")).toBe("Save seat chains");
-    expect(t("zh_CN", "settings.saveRoleModels")).toBe("保存席位链");
+    expect(t("en", "common.save")).toBe("Save");
+    expect(t("zh_CN", "common.save")).toBe("保存");
+    expect(isDictionaryKey("settings.saveRoleModels")).toBe(false);
   });
 });
 
@@ -1156,7 +1203,11 @@ describe("section-scoped op feedback", () => {
       );
       const save = (): HTMLButtonElement =>
         [...container.querySelectorAll("button")].find(
-          (node) => node.textContent === t("en", "settings.saveRuntimeHarness"),
+          (node) => node.textContent === t("en", "common.save"),
+        ) as unknown as HTMLButtonElement;
+      const cancel = (): HTMLButtonElement =>
+        [...container.querySelectorAll("button")].find(
+          (node) => node.textContent === t("en", "common.cancel"),
         ) as unknown as HTMLButtonElement;
       const alert = (): string | undefined =>
         container.querySelector('[role="alert"]')?.textContent ?? undefined;
@@ -1164,10 +1215,37 @@ describe("section-scoped op feedback", () => {
         act(async () => {
           save().dispatchEvent(new win.MouseEvent("click", { bubbles: true }) as unknown as Event);
         });
+      const pick = async (label: string) => {
+        const trigger = container.querySelector('[role="combobox"]')!;
+        await act(async () => {
+          trigger.dispatchEvent(
+            new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
+          );
+          trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+        });
+        const option = [...win.document.querySelectorAll('[role="option"]')].find(
+          (node) => node.textContent === label,
+        );
+        expect(option).toBeDefined();
+        await act(async () => {
+          option!.dispatchEvent(
+            new win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
+          );
+          option!.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+        });
+      };
 
+      expect(save().disabled).toBe(true);
+      await pick("omp");
+      expect(save().disabled).toBe(false);
+      await act(async () => {
+        cancel().dispatchEvent(new win.MouseEvent("click", { bubbles: true }) as unknown as Event);
+      });
+      expect(save().disabled).toBe(true);
+      await pick("omp");
       expect(save().disabled).toBe(false);
       await click();
-      expect(sent).toEqual([{ op: "save-sandbox-image", sandbox_image_id: "legacy" }]);
+      expect(sent).toEqual([{ op: "save-sandbox-image", sandbox_image_id: "omp" }]);
       expect(save().disabled).toBe(true);
       expect(save().getAttribute("data-status")).toBe("loading");
 
@@ -1538,7 +1616,8 @@ describe("runtime harness row tightness", () => {
       source.indexOf("function OpsSection"),
     );
     expect(runtimeBody).not.toContain("min-w-64");
-    expect(runtimeBody).toContain("settings.saveRuntimeHarness");
+    expect(runtimeBody).toContain("common.save");
+    expect(runtimeBody).toContain("common.cancel");
   });
 });
 
@@ -1598,6 +1677,106 @@ describe("bot-scoped sections left the target detail", () => {
     );
     for (const op of ["save-sandbox-image", "add-key", "add-chain", "save-roles", "add-custom-provider"]) {
       expect(viewBody, op).not.toContain(op);
+    }
+  });
+});
+
+describe("app credentials dirty form", () => {
+  test("save is disabled for an empty draft, a refused save keeps the draft with its error, and cancel clears it", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps/1/settings");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response("{}", { status: 403 })) as unknown as typeof fetch;
+    try {
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () =>
+        root.render(
+          createElement(AppCredentialsTable, {
+            locale: "en",
+            githubAppId: 123456,
+            configured: false,
+            settable: true,
+          }),
+        ),
+      );
+      const slot = () => container.querySelector('[data-slot="app-client-secret"]') as unknown as HTMLElement;
+      const save = () =>
+        [...slot().querySelectorAll("button")].find(
+          (node) => node.textContent === t("en", "common.save"),
+        ) as unknown as HTMLButtonElement;
+      const cancel = () =>
+        [...slot().querySelectorAll("button")].find(
+          (node) => node.textContent === t("en", "common.cancel"),
+        ) as unknown as HTMLButtonElement;
+      const field = () => slot().querySelector('input[type="password"]') as unknown as HTMLInputElement;
+      expect(save().disabled).toBe(true);
+
+      const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setter?.call(field(), "  sk-new  ");
+        field().dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      expect(save().disabled).toBe(false);
+
+      await act(async () => {
+        slot()
+          .querySelector("form")!
+          .dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      await act(async () => {});
+      expect(slot().querySelector('[role="alert"]')?.textContent).toBe(
+        t("en", "settings.clientSecretCreatorOnly"),
+      );
+      expect(field().value).toBe("  sk-new  ");
+
+      await act(async () => {
+        cancel().dispatchEvent(new win.MouseEvent("click", { bubbles: true }) as unknown as Event);
+      });
+      expect(field().value).toBe("");
+      expect(save().disabled).toBe(true);
+      await act(async () => root.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
+describe("provider API enum labels", () => {
+  test("protocol options resolve through a typed dictionary map and keep unknown ids readable", () => {
+    expect(providerApiLabel("en", "openai-completions")).toBe("OpenAI Completions API");
+    expect(providerApiLabel("zh_CN", "openai-completions")).toBe("OpenAI Completions 协议");
+    expect(providerApiLabel("en", "anthropic-messages")).toBe("Anthropic Messages API");
+    expect(providerApiLabel("en", "unknown-future-api")).toBe("unknown-future-api");
+    const source = readFileSync(join(import.meta.dir, "../../src/spa/pages/providers-dialogs.tsx"), "utf8");
+    expect(source).toContain("providerApiLabel(locale, id)");
+    expect(source).toContain("providerApiLabel(locale, option.api)");
+    expect(source).not.toContain("<SelectItem key={id} value={id}>{id}</SelectItem>");
+    expect(source).not.toContain("<SelectItem key={option.api} value={option.api}>{option.api}</SelectItem>");
+  });
+});
+
+describe("save label vocabulary", () => {
+  test("retired noun-bearing save keys are gone and save actions use verb-only copy in both locales", () => {
+    for (const key of [
+      "bots.overrideSave",
+      "settings.saveChain",
+      "settings.saveRoleModels",
+      "settings.saveRuntimeHarness",
+      "settings.providers.models.save",
+      "settings.providers.saving",
+    ]) {
+      expect(isDictionaryKey(key), key).toBe(false);
+    }
+    for (const locale of ["en", "zh_CN"] as const) {
+      expect(t(locale, "common.save")).toBe(locale === "en" ? "Save" : "保存");
+      expect(t(locale, "common.saving")).toBe(locale === "en" ? "Saving…" : "保存中…");
+    }
+    for (const [locale, expected] of [["en", "Save"], ["zh_CN", "保存"]] as const) {
+      expect(t(locale, "admin.runtime.reconcileSave")).toBe(expected);
+      expect(t(locale, "admin.runtime.sweepSave")).toBe(expected);
+      expect(t(locale, "admin.workspaces.slugSave")).toBe(expected);
     }
   });
 });

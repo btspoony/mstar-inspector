@@ -602,6 +602,25 @@ describe("ProviderModelsDialog", () => {
       await view.cleanup();
     }
   });
+
+  test("the single primary save is verb-only and swaps to the saving face in flight", async () => {
+    const gate = Promise.withResolvers<OpNotice>();
+    const view = await mount({
+      catalogModelIds: CATALOG,
+      storedModelIds: ["m-1"],
+      onSettings: () => gate.promise,
+    });
+    try {
+      expect(view.saveButton()?.textContent).toBe(t(locale, "common.save"));
+      await view.click(view.saveButton());
+      expect(view.saveButton()?.textContent).toBe(t(locale, "common.saving"));
+      expect(view.saveButton()?.disabled).toBe(true);
+      await act(async () => gate.resolve(notice("success", "stored")));
+      await act(async () => {});
+    } finally {
+      await view.cleanup();
+    }
+  });
 });
 
 describe("ProviderModelsDialog — sizes no catalogue states", () => {

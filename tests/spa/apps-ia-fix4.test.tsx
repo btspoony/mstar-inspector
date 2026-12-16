@@ -106,7 +106,7 @@ const BOT_PAYLOAD = {
   provider_eligibility: {},
   model_role_ids: [],
   custom_provider_api_ids: [],
-  sandbox_images: [{ id: "omp", enabled: true }],
+  sandbox_images: [{ id: "omp", enabled: true }, { id: "legacy", enabled: true }],
   overview: {
     provider_workspace: "Other",
     month_used_rp: 42,
@@ -237,13 +237,32 @@ describe("reload race — a landed write survives a failed follow-up read", () =
       // only because `can_manage` is true.
       expect(container.textContent).toContain("Shared bot");
       const buttons = [...container.querySelectorAll("button")].map((b) => b.textContent ?? "");
-      expect(buttons).toContain(t("en", "settings.saveRuntimeHarness"));
+      expect(buttons).toContain(t("en", "common.save"));
+
+      const trigger = container.querySelector(
+        `[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`,
+      ) as unknown as DomElement | null;
+      expect(trigger).not.toBeNull();
+      await act(async () => {
+        trigger!.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
+        trigger!.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      const option = [...win.document.querySelectorAll('[role="option"]')].find(
+        (node) => node.textContent === "legacy",
+      ) as unknown as DomElement | undefined;
+      expect(option).toBeDefined();
+      await act(async () => {
+        option!.dispatchEvent(new win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
+        option!.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
 
       const modelsBeforeWrite = modelsReads;
-      const save = [...container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "settings.saveRuntimeHarness"),
+      const row = trigger!.parentElement?.parentElement ?? container;
+      const save = [...row.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "common.save"),
       );
       expect(save).toBeDefined();
+      expect((save as unknown as HTMLButtonElement).disabled).toBe(false);
 
       await act(async () => {
         (save as unknown as DomElement).dispatchEvent(

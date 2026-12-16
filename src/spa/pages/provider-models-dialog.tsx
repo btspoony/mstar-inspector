@@ -234,7 +234,7 @@ export function ProviderModelsDialog({
             {t(locale, "common.cancel")}
           </Button>
           <Button type="submit" form="provider-models-form" disabled={busy || selected.size === 0}>
-            {busy ? t(locale, "settings.providers.saving") : t(locale, "settings.providers.models.save")}
+            {busy ? t(locale, "common.saving") : t(locale, "common.save")}
           </Button>
         </>
       }

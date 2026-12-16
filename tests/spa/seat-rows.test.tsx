@@ -69,10 +69,11 @@ describe("I-000648: a seat and its chain are one scannable row", () => {
     const save = await withMarkup(seatsHtml(), (container) => {
       const button =
         [...container.querySelectorAll("button")].find(
-          (node) => node.textContent === t("en", "settings.saveRoleModels"),
+          (node) => node.textContent === t("en", "common.save"),
         ) ?? null;
       return {
         exists: button !== null,
+        disabled: (button as HTMLButtonElement | null)?.disabled ?? false,
         insideSeatRow: button?.closest("label") !== null,
         classes: [...(button?.parentElement?.classList ?? [])],
         rows: container.querySelectorAll("label").length,
@@ -80,6 +81,7 @@ describe("I-000648: a seat and its chain are one scannable row", () => {
     });
 
     expect(save.exists).toBe(true);
+    expect(save.disabled).toBe(true);
     expect(save.insideSeatRow).toBe(false);
     expect(save.classes).toContain("justify-end");
     expect(save.rows).toBe(ROLES.length);

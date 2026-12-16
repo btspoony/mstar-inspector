@@ -88,7 +88,7 @@ describe("the per-workspace ceiling editor", () => {
     surface.setReply([{ workspaceId: "ws-b", monthlyRp: 900 }]);
     await surface.type(t("en", "bots.overrideWorkspace"), "ws -b".replace(" ", ""));
     await surface.type(CEILING_LABEL, "0.9");
-    await surface.click(surface.button(t("en", "bots.overrideSave"))!);
+    await surface.click(surface.button(t("en", "common.save"))!);
     expect(surface.sent.at(-1)).toEqual({ method: "PATCH", body: { workspaceId: "ws-b", monthlyRp: 900 } });
     expect(surface.text()).toContain("ws-b");
     expect(surface.text()).toContain(formatCredits(900));
@@ -98,20 +98,35 @@ describe("the per-workspace ceiling editor", () => {
   test("a blank ceiling clears, and a zero or non-numeric one is refused before any request", async () => {
     const surface = await mount([{ workspaceId: "ws-c", monthlyRp: 100 }]);
     await surface.type(t("en", "bots.overrideWorkspace"), "ws-c");
-    await surface.click(surface.button(t("en", "bots.overrideSave"))!);
+    await surface.click(surface.button(t("en", "common.save"))!);
     expect(surface.sent.at(-1)).toEqual({ method: "PATCH", body: { workspaceId: "ws-c", monthlyRp: null } });
 
     const before = surface.sent.length;
     await surface.type(t("en", "bots.overrideWorkspace"), "ws-d");
     await surface.type(CEILING_LABEL, "0");
-    await surface.click(surface.button(t("en", "bots.overrideSave"))!);
+    await surface.click(surface.button(t("en", "common.save"))!);
     expect(surface.sent.length).toBe(before);
     expect(surface.text()).toContain(t("en", "bots.overrideInvalid"));
 
     await surface.type(CEILING_LABEL, "not-a-number");
-    await surface.click(surface.button(t("en", "bots.overrideSave"))!);
+    await surface.click(surface.button(t("en", "common.save"))!);
     expect(surface.sent.length).toBe(before);
     expect(surface.text()).toContain(t("en", "bots.overrideInvalid"));
+    await surface.close();
+  });
+
+  test("save stays disabled until a workspace id is entered; cancel clears the draft", async () => {
+    const surface = await mount([]);
+    const save = () => surface.button(t("en", "common.save")) as HTMLButtonElement | null;
+    expect(save()?.disabled).toBe(true);
+    await surface.type(t("en", "bots.overrideWorkspace"), "ws-e");
+    await surface.type(CEILING_LABEL, "1");
+    expect(save()?.disabled).toBe(false);
+    await surface.click(surface.button(t("en", "common.cancel"))!);
+    expect(surface.input(t("en", "bots.overrideWorkspace"))?.value).toBe("");
+    expect(surface.input(CEILING_LABEL)?.value).toBe("");
+    expect(save()?.disabled).toBe(true);
+    expect(surface.sent).toHaveLength(0);
     await surface.close();
   });
 });

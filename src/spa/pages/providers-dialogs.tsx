@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { t } from "../../i18n";
+import { t, type DictionaryKey, type Locale } from "../../i18n";
 import {
   Button,
   Input,
@@ -23,6 +23,19 @@ import {
 import { NoticeRegion, SaveInFlight, type OpNotice } from "./PageNotice";
 
 const KEY_LIMIT = 8;
+
+type ProviderApiId = "anthropic-messages" | "openai-completions" | "openai-responses" | "typesafe";
+
+const PROVIDER_API_COPY: Record<ProviderApiId, DictionaryKey> = {
+  "anthropic-messages": "settings.providers.api.anthropicMessages",
+  "openai-completions": "settings.providers.api.openaiCompletions",
+  "openai-responses": "settings.providers.api.openaiResponses",
+  typesafe: "settings.providers.api.typesafe",
+};
+
+export function providerApiLabel(locale: Locale, api: string): string {
+  return api in PROVIDER_API_COPY ? t(locale, PROVIDER_API_COPY[api as ProviderApiId]) : api;
+}
 
 function submitFailed(locale: SpaBoot["locale"]): OpNotice {
   return { kind: "error", message: t(locale, "settings.providers.submitFailed") };
@@ -425,7 +438,7 @@ export function CustomProviderDialog({
             <SelectContent>
               {payload.custom_provider_api_ids.map((id) => (
                 <SelectItem key={id} value={id}>
-                  {id}
+                  {providerApiLabel(locale, id)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -450,9 +463,9 @@ export function CustomProviderDialog({
           disabled={busy}
           status={busy ? "loading" : notice ? "error" : undefined}
         >
-          {busy ? t(locale, "settings.providers.saving") : t(locale, "settings.addCustomProvider")}
+          {busy ? t(locale, "common.saving") : t(locale, "settings.addCustomProvider")}
         </Button>
-        <SaveInFlight show={busy} locale={locale} message={t(locale, "settings.providers.saving")} />
+        <SaveInFlight show={busy} locale={locale} message={t(locale, "common.saving")} />
       </form>
     </StepDialog>
   );
@@ -600,7 +613,7 @@ export function ProviderConfigForm({
               <SelectContent>
                 {protocolOptions.map((option) => (
                   <SelectItem key={option.api} value={option.api}>
-                    {option.api}
+                    {providerApiLabel(locale, option.api)}
                   </SelectItem>
                 ))}
               </SelectContent>
