@@ -44,9 +44,14 @@ describe("readReviewConcurrency", () => {
     expect(warns).toEqual([]);
   });
 
-  test("a workspace cap below the system cap stays separate from it", async () => {
+  test("a platform workspace default below the system cap stays separate from it", async () => {
     const db = fixture();
-    db.raw.prepare(`UPDATE workspaces SET max_concurrent_reviews = 2 WHERE id = ?1`).run(WS);
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at)
+         VALUES ('review.concurrency.workspace_default', '2', '2026-11-03T00:00:00.000Z')`,
+      )
+      .run();
     const { warns, log } = capture();
     expect(await readReviewConcurrency(db, WS, log)).toEqual({
       system: 256,
@@ -55,6 +60,44 @@ describe("readReviewConcurrency", () => {
       degraded: false,
     });
     expect(warns).toEqual([]);
+  });
+
+  test("workspace columns are ignored by the platform reader", async () => {
+    const db = fixture();
+    db.raw.prepare(`UPDATE workspaces SET max_concurrent_reviews = 2 WHERE id = ?1`).run(WS);
+    const { warns, log } = capture();
+    expect(await readReviewConcurrency(db, WS, log)).toEqual({
+      system: 256,
+      workspace: 32,
+      effective: 32,
+      degraded: false,
+    });
+    expect(warns).toEqual([]);
+  });
+
+  test("an invalid platform workspace default fails closed to 1 and logs one warn", async () => {
+    const db = fixture();
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at)
+         VALUES ('review.concurrency.workspace_default', '33', '2026-11-03T00:00:00.000Z')`,
+      )
+      .run();
+    const { warns, log } = capture();
+    expect(await readReviewConcurrency(db, WS, log)).toEqual({
+      system: 256,
+      workspace: 1,
+      effective: 1,
+      degraded: true,
+      reason: "untrusted",
+    });
+    expect(warns).toHaveLength(1);
+    expect(warns[0]?.fields).toEqual({
+      event: "review_concurrency_degraded",
+      workspace_id: WS,
+      effective: 1,
+      degraded_reason: "untrusted",
+    });
   });
 
   test("a failed read answers the conservative cap and logs exactly one warn", async () => {

@@ -22,14 +22,16 @@ export type ReviewConcurrencyLog = {
 };
 
 /**
- * Both caps for one workspace: ONE D1 read, no cache. A read failure or an
- * untrusted stored value answers the conservative cap (1, i.e. serial) for both
- * levels with `degraded: true`, never throws, and logs one structured warn; an
- * absent setting answers its documented default silently.
+ * The platform caps: ONE D1 read, no cache; `workspaceId` stays in the
+ * signature and log payload but never resolves the values. A read failure or
+ * an untrusted system value answers the conservative cap (1, i.e. serial) for
+ * both levels with `degraded: true`, never throws, and logs one structured
+ * warn; invalid workspace defaults fail closed to 1; absent rows answer their
+ * documented defaults silently.
  *
  * The two caps stay separate through this boundary — the admission gate binds
- * `system` to the global count and `workspace` to the tenant's own, so neither
- * may be collapsed into `effective` here.
+ * `system` to the global count and `workspace` to the platform per-workspace
+ * default, so neither may be collapsed into `effective` here.
  */
 export async function readReviewConcurrency(
   db: DashboardD1,

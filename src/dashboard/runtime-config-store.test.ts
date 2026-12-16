@@ -24,10 +24,15 @@ import {
   LIVENESS_HEARTBEAT_TIMEOUT_KEY,
   LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
   LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
+  MULTI_PUSH_STRATEGY_KEY,
+  MULTI_PUSH_STRATEGIES,
   PREEMPTION_GRACE_DEFAULT_MS,
   PREEMPTION_GRACE_KEY,
   PREEMPTION_GRACE_MAX_MS,
   PREEMPTION_GRACE_MIN_MS,
+  RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+  RAPID_PUSH_DEBOUNCE_KEY,
+  RAPID_PUSH_DEBOUNCE_MAX_MS,
   RECHECK_ASSIGNMENT_DEFAULT,
   RECHECK_ASSIGNMENT_KEY,
   RECHECK_ASSIGNMENT_MAX,
@@ -39,6 +44,7 @@ import {
   SYSTEM_CONCURRENCY_KEY,
   SYSTEM_CONCURRENCY_MAX,
   WORKSPACE_CONCURRENCY_DEFAULT,
+  WORKSPACE_CONCURRENCY_KEY,
   WORKSPACE_CONCURRENCY_MAX,
   type EffectiveConcurrency,
   type RuntimeSettings,
@@ -50,18 +56,22 @@ import {
   getRecheckAssignmentMaxBytes,
   getSystemConcurrency,
   getWorkspaceCheckMinScore,
-  getWorkspaceConcurrency,
   parseCheckProgress,
   parseDrainCushion,
   parseLivenessHeartbeatTimeout,
+  parseMultiPushSettings,
   parsePreemptionGrace,
+  parseWorkspaceConcurrency,
   readDefaultReviewLevel,
+  readWorkspaceMultiPush,
+  runtimeSettingsMap,
   setCheckBudgets,
   setCommentClaimSettings,
   setDefaultReviewLevel,
+  setMultiPushSettings,
   setRecheckAssignmentMaxBytes,
   setSystemConcurrency,
-  setWorkspaceConcurrency,
+  setWorkspaceDefaultConcurrency,
 } from "./runtime-config-store";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import type { DashboardD1, DashboardD1Statement } from "./users";
@@ -85,6 +95,23 @@ function storedWorkspace(db: TestD1): number | null {
     .prepare("SELECT max_concurrent_reviews AS value FROM workspaces WHERE id = ?")
     .get(WS) as { value: number | null } | null;
   return row?.value ?? null;
+}
+
+function seedRuntimeSetting(db: TestD1, key: string, value: string): void {
+  db.raw
+    .prepare(
+      `INSERT INTO review_runtime_settings (key, value, updated_at)
+       VALUES (?1, ?2, '2026-11-03T00:00:00.000Z')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+    .run(key, value);
+}
+
+function settingsFromDb(db: TestD1): RuntimeSettings {
+  const rows = db.raw
+    .prepare("SELECT key, value FROM review_runtime_settings")
+    .all() as Array<{ key: string; value: unknown }>;
+  return runtimeSettingsMap(rows);
 }
 
 function storedSystemRows(db: TestD1): Array<{ value: string }> {
@@ -146,11 +173,13 @@ function dbWithValues(setting: { system: unknown; workspace: unknown }): Dashboa
 }
 
 describe("runtime-config-store", () => {
-  test("absent system row falls back to 256, with no degraded reason", async () => {
-    const read = await getSystemConcurrency(fixture());
-    expect(read).toEqual({ concurrency: SYSTEM_CONCURRENCY_DEFAULT, degraded: false });
-    expect(Object.hasOwn(read, "reason")).toBe(false);
-    const effective = await getEffectiveConcurrency(fixture(), WS);
+  test("absent rows fall back to 256/32 and effective 32, with no degraded reason", async () => {
+    const db = fixture();
+    expect(await getSystemConcurrency(db)).toEqual({
+      concurrency: SYSTEM_CONCURRENCY_DEFAULT,
+      degraded: false,
+    });
+    const effective = await getEffectiveConcurrency(db, WS);
     expect(effective).toEqual({
       system: SYSTEM_CONCURRENCY_DEFAULT,
       workspace: WORKSPACE_CONCURRENCY_DEFAULT,
@@ -160,14 +189,8 @@ describe("runtime-config-store", () => {
     expect(Object.hasOwn(effective, "reason")).toBe(false);
   });
 
-  test("effective is the smaller of the two caps", async () => {
+  test("effective is min(system, workspace_default) across both directions", async () => {
     const db = fixture();
-    expect(await getEffectiveConcurrency(db, WS)).toEqual({
-      system: SYSTEM_CONCURRENCY_DEFAULT,
-      workspace: WORKSPACE_CONCURRENCY_DEFAULT,
-      effective: WORKSPACE_CONCURRENCY_DEFAULT,
-      degraded: false,
-    });
     await setSystemConcurrency(db, 8, ACTOR);
     expect(await getEffectiveConcurrency(db, WS)).toEqual({
       system: 8,
@@ -175,9 +198,36 @@ describe("runtime-config-store", () => {
       effective: 8,
       degraded: false,
     });
+    await setSystemConcurrency(db, 20, ACTOR);
+    expect(await setWorkspaceDefaultConcurrency(db, 12, ACTOR)).toBe(12);
+    expect(await getEffectiveConcurrency(db, WS)).toEqual({
+      system: 20,
+      workspace: 12,
+      effective: 12,
+      degraded: false,
+    });
   });
 
-  test("a present but unparseable value degrades to the conservative cap", async () => {
+  test("workspace columns are read/write-dead; the platform rows resolve every workspace", async () => {
+    const db = fixture();
+    db.raw.prepare("UPDATE workspaces SET max_concurrent_reviews = 2 WHERE id = ?").run(WS);
+    expect(await getEffectiveConcurrency(db, WS)).toEqual({
+      system: SYSTEM_CONCURRENCY_DEFAULT,
+      workspace: WORKSPACE_CONCURRENCY_DEFAULT,
+      effective: WORKSPACE_CONCURRENCY_DEFAULT,
+      degraded: false,
+    });
+    await setWorkspaceDefaultConcurrency(db, 12, ACTOR);
+    expect(await getEffectiveConcurrency(db, "ws_another")).toEqual({
+      system: SYSTEM_CONCURRENCY_DEFAULT,
+      workspace: 12,
+      effective: 12,
+      degraded: false,
+    });
+    expect(storedWorkspace(db)).toBe(2);
+  });
+
+  test("an untrusted system value degrades both caps to the conservative 1", async () => {
     const db = fixture();
     db.raw
       .prepare(
@@ -199,19 +249,7 @@ describe("runtime-config-store", () => {
     });
   });
 
-  test("a present but unparseable workspace value degrades to the conservative cap", async () => {
-    const db = fixture();
-    db.raw.prepare("UPDATE workspaces SET max_concurrent_reviews = 'abc' WHERE id = ?").run(WS);
-    expect(await getEffectiveConcurrency(db, WS)).toEqual({
-      system: CONCURRENCY_MIN,
-      workspace: CONCURRENCY_MIN,
-      effective: CONCURRENCY_MIN,
-      degraded: true,
-      reason: "untrusted",
-    });
-  });
-
-  test("an out-of-range stored value is untrusted, not a default", async () => {
+  test("an out-of-range stored system value is untrusted, not a default", async () => {
     const db = fixture();
     await setSystemConcurrency(db, SYSTEM_CONCURRENCY_MAX, ACTOR);
     db.raw
@@ -224,31 +262,52 @@ describe("runtime-config-store", () => {
     });
   });
 
-  test("a workspace value above its maximum reads as the maximum, not degraded", async () => {
-    const db = fixture();
-    db.raw
-      .prepare("UPDATE workspaces SET max_concurrent_reviews = ?1 WHERE id = ?2")
-      .run(WORKSPACE_CONCURRENCY_MAX + 8, WS);
-    expect(await getWorkspaceConcurrency(db, WS)).toEqual({
-      concurrency: WORKSPACE_CONCURRENCY_MAX,
+  test("an invalid workspace_default fails closed to 1 while keeping the readable system cap", async () => {
+    for (const invalid of ["abc", "0", "33", "2.5", "-1"]) {
+      const db = fixture();
+      seedRuntimeSetting(db, WORKSPACE_CONCURRENCY_KEY, invalid);
+      expect(parseWorkspaceConcurrency(settingsFromDb(db))).toEqual({
+        value: CONCURRENCY_MIN,
+        degraded: true,
+        reason: "untrusted",
+      });
+      expect(await getEffectiveConcurrency(db, WS)).toEqual({
+        system: SYSTEM_CONCURRENCY_DEFAULT,
+        workspace: CONCURRENCY_MIN,
+        effective: CONCURRENCY_MIN,
+        degraded: true,
+        reason: "untrusted",
+      });
+    }
+  });
+
+  test("parseWorkspaceConcurrency handles absent, null, undefined and valid rows", () => {
+    expect(parseWorkspaceConcurrency(null)).toEqual({
+      value: CONCURRENCY_MIN,
+      degraded: true,
+      reason: "read-failed",
+    });
+    expect(parseWorkspaceConcurrency(new Map())).toEqual({
+      value: WORKSPACE_CONCURRENCY_DEFAULT,
       degraded: false,
     });
-    expect(await getEffectiveConcurrency(db, WS)).toEqual({
-      system: SYSTEM_CONCURRENCY_DEFAULT,
-      workspace: WORKSPACE_CONCURRENCY_MAX,
-      effective: WORKSPACE_CONCURRENCY_MAX,
+    expect(parseWorkspaceConcurrency(new Map([[WORKSPACE_CONCURRENCY_KEY, undefined]]))).toEqual({
+      value: CONCURRENCY_MIN,
+      degraded: true,
+      reason: "malformed",
+    });
+    expect(parseWorkspaceConcurrency(new Map([[WORKSPACE_CONCURRENCY_KEY, null]]))).toEqual({
+      value: CONCURRENCY_MIN,
+      degraded: true,
+      reason: "untrusted",
+    });
+    expect(parseWorkspaceConcurrency(new Map([[WORKSPACE_CONCURRENCY_KEY, "12"]]))).toEqual({
+      value: 12,
       degraded: false,
     });
   });
 
-  test("a D1 failure on the workspace reader answers the conservative cap", async () =>
-    expect(await getWorkspaceConcurrency(failingDb, WS)).toEqual({
-      concurrency: CONCURRENCY_MIN,
-      degraded: true,
-      reason: "read-failed",
-    }));
-
-  test("an unreadable result row degrades instead of guessing defaults", async () => {
+  test("an unreadable result row or missing field degrades as malformed", async () => {
     const rowlessDb: DashboardD1 = {
       prepare() {
         const statement: DashboardD1Statement = {
@@ -268,9 +327,6 @@ describe("runtime-config-store", () => {
       degraded: true,
       reason: "malformed",
     });
-  });
-
-  test("a present row with a missing field degrades instead of defaulting", async () => {
     const degraded: EffectiveConcurrency = {
       system: CONCURRENCY_MIN,
       workspace: CONCURRENCY_MIN,
@@ -289,31 +345,24 @@ describe("runtime-config-store", () => {
     }
   });
 
-  test("a present array, boolean or object value degrades instead of being coerced", async () => {
-    const untrusted = [["16"], true, { nested: "16" }, new Uint8Array([8])];
-    for (const bad of untrusted) {
+  test("non-scalar stored values are untrusted instead of coerced", async () => {
+    for (const bad of [["16"], true, { nested: "16" }, new Uint8Array([8])]) {
       const db = dbWithValues({ system: bad, workspace: bad });
-      const degraded: EffectiveConcurrency = {
+      expect(await getEffectiveConcurrency(db, WS)).toEqual({
         system: CONCURRENCY_MIN,
         workspace: CONCURRENCY_MIN,
         effective: CONCURRENCY_MIN,
         degraded: true,
         reason: "untrusted",
-      };
-      expect(await getSystemConcurrency(db)).toEqual({
-        concurrency: CONCURRENCY_MIN,
-        degraded: true,
-        reason: "untrusted",
       });
-      expect(await getEffectiveConcurrency(db, WS)).toEqual(degraded);
     }
     expect(
       await getEffectiveConcurrency(
-        dbWithValues({ system: ["8"], workspace: WORKSPACE_CONCURRENCY_DEFAULT }),
+        dbWithValues({ system: SYSTEM_CONCURRENCY_DEFAULT, workspace: ["8"] }),
         WS,
       ),
     ).toEqual({
-      system: CONCURRENCY_MIN,
+      system: SYSTEM_CONCURRENCY_DEFAULT,
       workspace: CONCURRENCY_MIN,
       effective: CONCURRENCY_MIN,
       degraded: true,
@@ -321,15 +370,10 @@ describe("runtime-config-store", () => {
     });
   });
 
-  test("a stored numeric string in range still reads as its value", async () => {
+  test("stored numeric strings in range read as their values", async () => {
     const db = fixture();
-    db.raw
-      .prepare(
-        `INSERT INTO review_runtime_settings (key, value, updated_at)
-         VALUES (?1, '8', '2026-11-03T00:00:00.000Z')`,
-      )
-      .run(SYSTEM_CONCURRENCY_KEY);
-    db.raw.prepare("UPDATE workspaces SET max_concurrent_reviews = '12' WHERE id = ?").run(WS);
+    seedRuntimeSetting(db, SYSTEM_CONCURRENCY_KEY, "8");
+    seedRuntimeSetting(db, WORKSPACE_CONCURRENCY_KEY, "12");
     expect(await getSystemConcurrency(db)).toEqual({ concurrency: 8, degraded: false });
     expect(await getEffectiveConcurrency(db, WS)).toEqual({
       system: 8,
@@ -339,63 +383,61 @@ describe("runtime-config-store", () => {
     });
   });
 
-  test("a D1 read failure returns the conservative cap and degraded:true", async () =>
+  test("a D1 read failure returns the conservative cap and degraded:true", async () => {
     expect(await getEffectiveConcurrency(failingDb, WS)).toEqual({
       system: CONCURRENCY_MIN,
       workspace: CONCURRENCY_MIN,
       effective: CONCURRENCY_MIN,
       degraded: true,
       reason: "read-failed",
-    }));
+    });
+    expect(parseWorkspaceConcurrency(null)).toEqual({
+      value: CONCURRENCY_MIN,
+      degraded: true,
+      reason: "read-failed",
+    });
+  });
 
-  test("a workspace value above its own maximum is refused and writes nothing", async () => {
+  test("refused workspace-default values write nothing", async () => {
     const db = fixture();
-    await expect(
-      setWorkspaceConcurrency(db, WS, WORKSPACE_CONCURRENCY_MAX + 1, ACTOR),
-    ).rejects.toThrow();
+    for (const invalid of [0, WORKSPACE_CONCURRENCY_MAX + 1, 2.5, "8"]) {
+      await expect(
+        setWorkspaceDefaultConcurrency(db, invalid as number, ACTOR),
+      ).rejects.toThrow(RuntimeConfigError);
+    }
+    expect(storedSystemRows(db)).toEqual([]);
     expect(storedWorkspace(db)).toBeNull();
     expect(auditRows(db)).toEqual([]);
   });
 
-  test("a workspace write is never refused for the system quota's sake", async () => {
+  test("an accepted workspace-default write stores one row, audits before/after and leaves workspace columns dead", async () => {
     const db = fixture();
-    await setSystemConcurrency(db, 8, ACTOR);
-    expect(await setWorkspaceConcurrency(db, WS, 16, ACTOR)).toBe(16);
-    expect(storedWorkspace(db)).toBe(16);
-    expect(await getEffectiveConcurrency(db, WS)).toEqual({
-      system: 8,
-      workspace: 16,
-      effective: 8,
-      degraded: false,
+    expect(await setWorkspaceDefaultConcurrency(db, 16, ACTOR)).toBe(16);
+    expect(storedSystemRows(db)).toEqual([{ value: "16" }]);
+    expect(storedWorkspace(db)).toBeNull();
+    expect(auditRows(db)).toEqual([
+      { action: "runtime.concurrency.workspace_default.set", target_id: WORKSPACE_CONCURRENCY_KEY },
+    ]);
+    expect(auditDetails(db, "runtime.concurrency.workspace_default.set")).toEqual([
+      { before: null, after: 16 },
+    ]);
+    await setWorkspaceDefaultConcurrency(db, 12, ACTOR);
+    expect(auditDetails(db, "runtime.concurrency.workspace_default.set").at(-1)).toEqual({
+      before: 16,
+      after: 12,
     });
   });
 
-  test("a refused workspace write leaves an existing value untouched", async () => {
+  test("a corrupt workspace-default row audits before: null and the write repairs it", async () => {
     const db = fixture();
-    await setWorkspaceConcurrency(db, WS, 12, ACTOR);
-    await expect(
-      setWorkspaceConcurrency(db, WS, WORKSPACE_CONCURRENCY_MAX + 1, ACTOR),
-    ).rejects.toThrow();
-    expect(storedWorkspace(db)).toBe(12);
-    expect(auditRows(db)).toEqual([{ action: "workspace.concurrency.set", target_id: WS }]);
-  });
-
-  test("an unknown workspace write is refused and appends no audit row", async () => {
-    const db = fixture();
-    await expect(setWorkspaceConcurrency(db, "ws_missing", 4, ACTOR)).rejects.toThrow();
-    expect(auditRows(db)).toEqual([]);
-  });
-
-  test("a retired workspace reads as the default on both reads, never its pinned value", async () => {
-    const db = fixture();
-    await setWorkspaceConcurrency(db, WS, 12, ACTOR);
-    db.raw.prepare("UPDATE workspaces SET deleted_at = '2026-11-04T00:00:00.000Z' WHERE id = ?").run(WS);
-    expect(await getEffectiveConcurrency(db, WS)).toEqual({
-      system: SYSTEM_CONCURRENCY_DEFAULT,
-      workspace: WORKSPACE_CONCURRENCY_DEFAULT,
-      effective: WORKSPACE_CONCURRENCY_DEFAULT,
-      degraded: false,
-    });
+    for (const corrupt of ["abc", " 8", String(WORKSPACE_CONCURRENCY_MAX + 1)]) {
+      seedRuntimeSetting(db, WORKSPACE_CONCURRENCY_KEY, corrupt);
+      expect(await setWorkspaceDefaultConcurrency(db, 20, ACTOR)).toBe(20);
+      expect(auditDetails(db, "runtime.concurrency.workspace_default.set").at(-1)).toEqual({
+        before: null,
+        after: 20,
+      });
+    }
   });
 
   test("non-integer and out-of-range system values are refused and write nothing", async () => {
@@ -405,13 +447,6 @@ describe("runtime-config-store", () => {
     await expect(setSystemConcurrency(db, SYSTEM_CONCURRENCY_MAX + 1, ACTOR)).rejects.toThrow();
     expect(storedSystemRows(db)).toEqual([]);
     expect(auditRows(db)).toEqual([]);
-  });
-
-  test("a refused system value leaves an existing value untouched", async () => {
-    const db = fixture();
-    await setSystemConcurrency(db, 8, ACTOR);
-    await expect(setSystemConcurrency(db, SYSTEM_CONCURRENCY_MAX + 1, ACTOR)).rejects.toThrow();
-    expect(storedSystemRows(db)).toEqual([{ value: "8" }]);
   });
 
   test("a corrupt system row audits before: null and the write repairs it", async () => {
@@ -431,64 +466,14 @@ describe("runtime-config-store", () => {
     }
   });
 
-  test("a readable system row audits its stored value as before", async () => {
+  test("system writes keep the existing action, target and actor", async () => {
     const db = fixture();
     await setSystemConcurrency(db, 20, ACTOR);
-    await setSystemConcurrency(db, 24, ACTOR);
+    expect(await setSystemConcurrency(db, 24, ACTOR)).toBe(24);
     expect(auditDetails(db, "runtime.concurrency.system.set")).toEqual([
       { before: null, after: 20 },
       { before: 20, after: 24 },
     ]);
-  });
-
-  test("a corrupt workspace row audits what the reader applied and the write repairs it", async () => {
-    const db = fixture();
-    const seed = db.raw.prepare(
-      "UPDATE workspaces SET max_concurrent_reviews = ?1 WHERE id = ?2",
-    );
-    for (const [corrupt, before] of [
-      ["abc", null],
-      [WORKSPACE_CONCURRENCY_MAX + 1, WORKSPACE_CONCURRENCY_MAX],
-    ] as const) {
-      seed.run(corrupt, WS);
-      expect(await setWorkspaceConcurrency(db, WS, 12, ACTOR)).toBe(12);
-      expect(storedWorkspace(db)).toBe(12);
-      expect(auditDetails(db, "workspace.concurrency.set").at(-1)).toEqual({
-        before,
-        after: 12,
-      });
-    }
-    expect(await setWorkspaceConcurrency(db, WS, 8, ACTOR)).toBe(8);
-    expect(auditDetails(db, "workspace.concurrency.set").at(-1)).toEqual({
-      before: 12,
-      after: 8,
-    });
-  });
-
-  test("a refused workspace value below 1 writes nothing", async () => {
-    const db = fixture();
-    await expect(setWorkspaceConcurrency(db, WS, 0, ACTOR)).rejects.toThrow();
-    expect(storedWorkspace(db)).toBeNull();
-    expect(auditRows(db)).toEqual([]);
-  });
-
-  test("a corrupt system row does not affect workspace writes", async () => {
-    const db = fixture();
-    db.raw
-      .prepare(
-        `INSERT INTO review_runtime_settings (key, value, updated_at)
-         VALUES (?1, ' 8', '2026-11-03T00:00:00.000Z')`,
-      )
-      .run(SYSTEM_CONCURRENCY_KEY);
-    expect(await setWorkspaceConcurrency(db, WS, 20, ACTOR)).toBe(20);
-    expect(storedWorkspace(db)).toBe(20);
-  });
-
-  test("an accepted write is stored and audited with its actor", async () => {
-    const db = fixture();
-    expect(await setWorkspaceConcurrency(db, WS, 12, ACTOR)).toBe(12);
-    expect(await setSystemConcurrency(db, 20, ACTOR)).toBe(20);
-    expect(await getSystemConcurrency(db)).toEqual({ concurrency: 20, degraded: false });
     const rows = db.raw
       .prepare(`SELECT actor_login, action, target_id FROM platform_audit_events ORDER BY action`)
       .all() as Array<{ actor_login: string; action: string; target_id: string }>;
@@ -496,10 +481,146 @@ describe("runtime-config-store", () => {
       {
         actor_login: ACTOR,
         action: "runtime.concurrency.system.set",
-        target_id: "review.concurrency.system",
+        target_id: SYSTEM_CONCURRENCY_KEY,
       },
-      { actor_login: ACTOR, action: "workspace.concurrency.set", target_id: WS },
+      {
+        actor_login: ACTOR,
+        action: "runtime.concurrency.system.set",
+        target_id: SYSTEM_CONCURRENCY_KEY,
+      },
     ]);
+  });
+
+  test("multi-push absent rows use defaults and ignore the dead workspace columns", async () => {
+    const db = fixture();
+    db.raw
+      .prepare(
+        "UPDATE workspaces SET multi_push_strategy = 'coalesce_wait', rapid_push_debounce_ms = 0 WHERE id = ?",
+      )
+      .run(WS);
+    expect(await readWorkspaceMultiPush(db, WS)).toEqual({
+      strategy: "preempt",
+      debounceMs: RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+      degraded: false,
+    });
+    expect(await parseMultiPushSettings(new Map())).toEqual({
+      strategy: "preempt",
+      debounceMs: RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+      degraded: false,
+    });
+  });
+
+  test("multi-push stored rows round-trip", async () => {
+    const db = fixture();
+    seedRuntimeSetting(db, MULTI_PUSH_STRATEGY_KEY, "coalesce_wait");
+    seedRuntimeSetting(db, RAPID_PUSH_DEBOUNCE_KEY, "0");
+    expect(await readWorkspaceMultiPush(db, WS)).toEqual({
+      strategy: "coalesce_wait",
+      debounceMs: 0,
+      degraded: false,
+    });
+  });
+
+  test("invalid multi-push rows answer the defaults with degraded:true", async () => {
+    for (const [key, value] of [
+      [MULTI_PUSH_STRATEGY_KEY, "immediate"],
+      [RAPID_PUSH_DEBOUNCE_KEY, "-1"],
+      [RAPID_PUSH_DEBOUNCE_KEY, "60001"],
+      [RAPID_PUSH_DEBOUNCE_KEY, "2.5"],
+    ] as const) {
+      const db = fixture();
+      seedRuntimeSetting(db, key, value);
+      expect(parseMultiPushSettings(settingsFromDb(db))).toEqual({
+        strategy: "preempt",
+        debounceMs: RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+        degraded: true,
+        reason: "untrusted",
+      });
+    }
+    expect(parseMultiPushSettings(new Map([[MULTI_PUSH_STRATEGY_KEY, undefined]]))).toEqual({
+      strategy: "preempt",
+      debounceMs: RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+      degraded: true,
+      reason: "malformed",
+    });
+    expect(parseMultiPushSettings(null)).toEqual({
+      strategy: "preempt",
+      debounceMs: RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+      degraded: true,
+      reason: "read-failed",
+    });
+  });
+
+  test("a D1 failure on the multi-push read answers defaults degraded", async () =>
+    expect(await readWorkspaceMultiPush(failingDb, WS)).toEqual({
+      strategy: "preempt",
+      debounceMs: RAPID_PUSH_DEBOUNCE_DEFAULT_MS,
+      degraded: true,
+      reason: "read-failed",
+    }));
+
+  test("multi-push writes validate both keys before writing and audit one before/after row", async () => {
+    const db = fixture();
+    for (const invalid of [
+      { strategy: "immediate" as never, debounceMs: 4000 },
+      { strategy: "preempt" as const, debounceMs: -1 },
+      { strategy: "preempt" as const, debounceMs: RAPID_PUSH_DEBOUNCE_MAX_MS + 1 },
+      { strategy: "preempt" as const, debounceMs: 2.5 },
+    ]) {
+      await expect(setMultiPushSettings(db, invalid, ACTOR)).rejects.toThrow(RuntimeConfigError);
+    }
+    expect(storedSystemRows(db)).toEqual([]);
+    expect(auditRows(db)).toEqual([]);
+
+    expect(
+      await setMultiPushSettings(
+        db,
+        { strategy: "coalesce_wait", debounceMs: 4000 },
+        ACTOR,
+      ),
+    ).toEqual({ strategy: "coalesce_wait", debounceMs: 4000 });
+    expect(
+      Object.fromEntries(
+        (db.raw.prepare("SELECT key, value FROM review_runtime_settings ORDER BY key").all() as Array<{
+          key: string;
+          value: string;
+        }>).map((row) => [row.key, row.value]),
+      ),
+    ).toEqual({
+      [MULTI_PUSH_STRATEGY_KEY]: "coalesce_wait",
+      [RAPID_PUSH_DEBOUNCE_KEY]: "4000",
+    });
+    expect(await readWorkspaceMultiPush(db, WS)).toEqual({
+      strategy: "coalesce_wait",
+      debounceMs: 4000,
+      degraded: false,
+    });
+    expect(auditRows(db)).toEqual([
+      { action: "runtime.multi_push.set", target_id: "review.multi_push" },
+    ]);
+    expect(auditDetails(db, "runtime.multi_push.set")).toEqual([
+      {
+        before: { strategy: null, debounceMs: null },
+        after: { strategy: "coalesce_wait", debounceMs: 4000 },
+      },
+    ]);
+    await setMultiPushSettings(db, { strategy: "preempt", debounceMs: 8000 }, ACTOR);
+    expect(auditDetails(db, "runtime.multi_push.set").at(-1)).toEqual({
+      before: { strategy: "coalesce_wait", debounceMs: 4000 },
+      after: { strategy: "preempt", debounceMs: 8000 },
+    });
+    expect(MULTI_PUSH_STRATEGIES).toEqual(["preempt", "coalesce_wait"]);
+  });
+
+  test("a corrupt multi-push row audits null before fields and the write repairs both rows", async () => {
+    const db = fixture();
+    seedRuntimeSetting(db, MULTI_PUSH_STRATEGY_KEY, "immediate");
+    seedRuntimeSetting(db, RAPID_PUSH_DEBOUNCE_KEY, "60001");
+    await setMultiPushSettings(db, { strategy: "preempt", debounceMs: 8000 }, ACTOR);
+    expect(auditDetails(db, "runtime.multi_push.set").at(-1)).toEqual({
+      before: { strategy: null, debounceMs: null },
+      after: { strategy: "preempt", debounceMs: 8000 },
+    });
   });
 });
 

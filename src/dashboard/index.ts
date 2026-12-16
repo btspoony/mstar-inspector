@@ -172,7 +172,12 @@ import {
   workspacePlanStatement,
   type PlanLimits,
 } from "./entitlement";
-import { readReviewUsage, reviewUsageMonth } from "./review-usage-store";
+import {
+  readReviewUsage,
+  readReviewUsageBreakdown,
+  reviewUsageMonth,
+  type ReviewUsageBreakdown,
+} from "./review-usage-store";
 import { readWorkspaceQuota } from "./quota-faces";
 import {
   decodeWorkspaceQuotaProfileWithPlans,
@@ -296,30 +301,18 @@ import {
 } from "./views";
 import { clampWindow, createInsightsStore } from "./insights-store";
 import {
-  CONCURRENCY_MIN,
-  MULTI_PUSH_STRATEGIES,
-  RAPID_PUSH_DEBOUNCE_MAX_MS,
-  RAPID_PUSH_DEBOUNCE_MIN_MS,
-  RuntimeConfigError,
   UnknownWorkspaceError,
-  WORKSPACE_CONCURRENCY_MAX,
   defaultReviewLevelStatement,
   getLostReplySettleMs,
   getMaintenanceMode,
   getWorkspaceCheckMinScore,
-  getWorkspaceConcurrency,
-  isConcurrencyValue,
   maintenanceClosed,
   maintenanceModeStatement,
   officialWorkspaceIdStatement,
   parseDefaultReviewLevelRows,
   parseMaintenanceModeRows,
-  readWorkspaceMultiPush,
-  setWorkspaceConcurrency,
-  setWorkspaceMultiPush,
   type DegradedReason,
   type MaintenanceMode,
-  type WorkspaceMultiPushPatch,
 } from "./runtime-config-store";
 import { readTokenUsage } from "./token-usage-store";
 
@@ -2317,173 +2310,6 @@ const workspaceNameRoute = async (c: DashboardContext) => {
   return c.json({ name: row.name });
 };
 
-const workspaceSettingsManagerGate = async (c: DashboardContext) => {
-  const member = await requireMember(c);
-  if (!member.ok) return { ok: false as const, response: member.response };
-  if (!canManageRole(member.scope.role)) {
-    return { ok: false as const, response: await tenantNotFound(c) };
-  }
-  return { ok: true as const, member };
-};
-
-const workspaceConcurrencyReadRoute = async (c: DashboardContext) => {
-  const gate = await workspaceSettingsManagerGate(c);
-  if (!gate.ok) return gate.response;
-  const caps = await getWorkspaceConcurrency(gate.member.db, gate.member.scope.workspaceId);
-  return c.json({
-    concurrency: caps.concurrency,
-    min: CONCURRENCY_MIN,
-    max: WORKSPACE_CONCURRENCY_MAX,
-    degraded: caps.degraded,
-  });
-};
-
-const workspaceConcurrencyWriteRoute = async (c: DashboardContext) => {
-  const gate = await workspaceSettingsManagerGate(c);
-  if (!gate.ok) return gate.response;
-  const { db, user, scope } = gate.member;
-  let value: unknown;
-  try {
-    const body = (await c.req.json()) as { concurrency?: unknown };
-    value = body.concurrency;
-  } catch {
-  }
-  if (!isConcurrencyValue(value, WORKSPACE_CONCURRENCY_MAX)) {
-    return keyed400(c, SETTINGS_400_KEYS.concurrencyInvalid, {
-      min: CONCURRENCY_MIN,
-      max: WORKSPACE_CONCURRENCY_MAX,
-    });
-  }
-  try {
-    return c.json({ concurrency: await setWorkspaceConcurrency(db, scope.workspaceId, value, user.github_login) });
-  } catch (err) {
-    if (!(err instanceof RuntimeConfigError)) throw err;
-    if (err.reason === "unknown_workspace") return await tenantNotFound(c);
-    return keyed400(c, SETTINGS_400_KEYS.concurrencyInvalid, {
-      min: CONCURRENCY_MIN,
-      max: WORKSPACE_CONCURRENCY_MAX,
-    });
-  }
-};
-
-const workspaceMultiPushReadRoute = async (c: DashboardContext) => {
-  const member = await requireMember(c);
-  if (!member.ok) return member.response;
-  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
-  const read = await readWorkspaceMultiPush(member.db, member.scope.workspaceId);
-  return c.json({
-    multiPushStrategy: read.strategy,
-    rapidPushDebounceMs: read.debounceMs,
-    min: RAPID_PUSH_DEBOUNCE_MIN_MS,
-    max: RAPID_PUSH_DEBOUNCE_MAX_MS,
-    degraded: read.degraded,
-  });
-};
-
-const workspaceMultiPushWriteRoute = async (c: DashboardContext) => {
-  const member = await requireMember(c);
-  if (!member.ok) return member.response;
-  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
-  const { db, user, scope } = member;
-
-  let strategyValue: unknown;
-  let debounceValue: unknown;
-  try {
-    const body: unknown = await c.req.json();
-    if (body === null || typeof body !== "object" || Array.isArray(body)) {
-      return c.json({ error: "body must be { multiPushStrategy?, rapidPushDebounceMs? }" }, 400);
-    }
-    strategyValue = "multiPushStrategy" in body ? body.multiPushStrategy : undefined;
-    debounceValue = "rapidPushDebounceMs" in body ? body.rapidPushDebounceMs : undefined;
-  } catch {
-    return c.json({ error: "body must be { multiPushStrategy?, rapidPushDebounceMs? }" }, 400);
-  }
-
-  const patch: WorkspaceMultiPushPatch = {};
-  if (strategyValue !== undefined) {
-    const strategy = MULTI_PUSH_STRATEGIES.find((value) => value === strategyValue);
-    if (strategy === undefined) {
-      return c.json(
-        { error: `multiPushStrategy must be one of ${MULTI_PUSH_STRATEGIES.join(" | ")}` },
-        400,
-      );
-    }
-    patch.strategy = strategy;
-  }
-  if (debounceValue !== undefined) {
-    if (
-      typeof debounceValue !== "number" ||
-      !Number.isInteger(debounceValue) ||
-      debounceValue < RAPID_PUSH_DEBOUNCE_MIN_MS ||
-      debounceValue > RAPID_PUSH_DEBOUNCE_MAX_MS
-    ) {
-      return c.json(
-        {
-          error: `rapidPushDebounceMs must be an integer in ${RAPID_PUSH_DEBOUNCE_MIN_MS}..${RAPID_PUSH_DEBOUNCE_MAX_MS}`,
-        },
-        400,
-      );
-    }
-    patch.debounceMs = debounceValue;
-  }
-
-  try {
-    const read = await setWorkspaceMultiPush(db, scope.workspaceId, patch, user.github_login);
-    return c.json({
-      multiPushStrategy: read.strategy,
-      rapidPushDebounceMs: read.debounceMs,
-      min: RAPID_PUSH_DEBOUNCE_MIN_MS,
-      max: RAPID_PUSH_DEBOUNCE_MAX_MS,
-      degraded: read.degraded,
-    });
-  } catch (err) {
-    if (!(err instanceof RuntimeConfigError)) throw err;
-    if (err.reason === "unknown_workspace") return await tenantNotFound(c);
-    return c.json({ error: err.message }, 400);
-  }
-};
-
-const workspaceCheckMinScoreReadRoute = async (c: DashboardContext) => {
-  const gate = await workspaceSettingsManagerGate(c);
-  if (!gate.ok) return gate.response;
-  const read = await getWorkspaceCheckMinScore(gate.member.db, gate.member.scope.workspaceId);
-  return c.json({
-    min_score: read.minScore,
-    min: CHECK_MIN_SCORE_MIN,
-    max: CHECK_MIN_SCORE_MAX,
-    degraded: read.degraded,
-  });
-};
-
-const workspaceCheckMinScoreWriteRoute = async (c: DashboardContext) => {
-  const gate = await workspaceSettingsManagerGate(c);
-  if (!gate.ok) return gate.response;
-  const { db, user, scope } = gate.member;
-  let value: unknown;
-  try {
-    const body = (await c.req.json()) as { min_score?: unknown };
-    value = body.min_score;
-  } catch {
-  }
-  if (!isCheckMinScoreValue(value)) {
-    return keyed400(c, SETTINGS_400_KEYS.checkScoreInvalid, {
-      min: CHECK_MIN_SCORE_MIN,
-      max: CHECK_MIN_SCORE_MAX,
-    });
-  }
-  try {
-    await setWorkspaceReviewDefaults(db, scope.workspaceId, { checkMinScore: value }, user.github_login);
-    return c.json({ min_score: value });
-  } catch (err) {
-    if (!(err instanceof RuntimeConfigError)) throw err;
-    if (err.reason === "unknown_workspace") return await tenantNotFound(c);
-    return keyed400(c, SETTINGS_400_KEYS.checkScoreInvalid, {
-      min: CHECK_MIN_SCORE_MIN,
-      max: CHECK_MIN_SCORE_MAX,
-    });
-  }
-};
-
 const reviewUsageReadRoute = async (c: DashboardContext) => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -2495,10 +2321,14 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
   // Only the usage aggregates ride the caller's replica bookmark. The plan,
   // the shared-bot designation, and the quota profile/ceiling are LIVE
   // configuration: a replica may still answer the previous plan.
-  const [rows, plan, sharedBots] = await Promise.all([
+  const emptyBreakdown: ReviewUsageBreakdown = { sharedCreditsMicros: 0, ownCreditsMicros: 0 };
+  const [rows, plan, sharedBots, usageBreakdown] = await Promise.all([
     readReviewUsage(readDb, window, scope.workspaceId),
     resolveWorkspacePlan(db, scope.workspaceId, mode, { includeAppCaps: false }),
     createReviewBotsStore(db).listSharedBots(scope.workspaceId),
+    mode === "saas"
+      ? readReviewUsageBreakdown(readDb, window, scope.workspaceId)
+      : Promise.resolve(emptyBreakdown),
   ]);
   const row = rows[0];
   if (!row) return await tenantNotFound(c);
@@ -2509,6 +2339,8 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
     sharedReviews: row.sharedReviews,
     ownReviews: row.ownReviews,
     sharedBot: sharedBotAvailability(plan, sharedBots.length > 0),
+    plan: { id: plan.id, name: plan.name },
+    usageBreakdown,
     quota,
   });
 };
@@ -3794,7 +3626,6 @@ const SETTINGS_400_KEYS = {
   fieldDuplicated: "settings.error.fieldDuplicated",
   unknownOperation: "settings.error.unknownOperation",
   githubMetadataRefreshFailed: "settings.error.githubMetadataRefreshFailed",
-  concurrencyInvalid: "settings.error.concurrencyInvalid",
   usageProbeOffVendorHost: "settings.error.usageProbeOffVendorHost",
   usageProbeUnreadableEndpoint: "settings.error.usageProbeUnreadableEndpoint",
 } as const satisfies Record<string, DictionaryKey>;
@@ -9260,32 +9091,8 @@ for (const route of APP_ROUTES) {
 
 dashboardApp.put("/:workspaceRef/api/settings/name", workspaceOnly(workspaceNameRoute));
 dashboardApp.get(
-  "/:workspaceRef/api/settings/concurrency",
-  workspaceOnly(workspaceConcurrencyReadRoute),
-);
-dashboardApp.put(
-  "/:workspaceRef/api/settings/concurrency",
-  workspaceOnly(workspaceConcurrencyWriteRoute),
-);
-dashboardApp.get(
-  "/:workspaceRef/api/settings/multi-push",
-  workspaceOnly(workspaceMultiPushReadRoute),
-);
-dashboardApp.put(
-  "/:workspaceRef/api/settings/multi-push",
-  workspaceOnly(workspaceMultiPushWriteRoute),
-);
-dashboardApp.get(
-  "/:workspaceRef/api/settings/check-min-score",
-  workspaceOnly(workspaceCheckMinScoreReadRoute),
-);
-dashboardApp.get(
   "/:workspaceRef/api/settings/review-usage",
   workspaceOnly(reviewUsageReadRoute),
-);
-dashboardApp.put(
-  "/:workspaceRef/api/settings/check-min-score",
-  workspaceOnly(workspaceCheckMinScoreWriteRoute),
 );
 const DELETED_BOT_CONFIG_PATH =
   /^\/[^/]+\/(?:api\/apps\/[^/]+\/(?:settings|models|keys\/(?:verify|usage)|provider-models\/preview|bot(?:\/scope)?)|apps\/[^/]+\/settings(?:\/key\/delete)?)\/?$/;

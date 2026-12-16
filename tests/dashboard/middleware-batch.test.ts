@@ -109,7 +109,7 @@ describe("dashboard middleware D1 batching", () => {
     const { observed, events } = observeD1(db);
     const session = await createSessionValue(MEMBER, null, SESSION_SECRET);
     const res = await worker.fetch(
-      new Request("https://worker.local/dashboard/acme/api/settings/concurrency", {
+      new Request("https://worker.local/dashboard/acme/api/members", {
         headers: {
           Cookie: `${SESSION_COOKIE}=${session}`,
           Accept: "application/json",
@@ -118,9 +118,9 @@ describe("dashboard middleware D1 batching", () => {
       envFor(observed),
     );
     expect(res.status).toBe(200);
-    // Route handler runs after middleware and queries max_concurrent_reviews.
+    // Route handler runs after middleware and batches the member list with monthly usage.
     const routeIndex = events.findIndex((e) =>
-      e.sqls.some((sql) => sql.includes("max_concurrent_reviews")),
+      e.sqls.some((sql) => sql.includes("FROM usage_events")),
     );
     expect(routeIndex).toBeGreaterThan(0);
     const middlewareEvents = events.slice(0, routeIndex);
@@ -136,7 +136,7 @@ describe("dashboard middleware D1 batching", () => {
     const { observed, events } = observeD1(db);
     const session = await createSessionValue(MEMBER, null, SESSION_SECRET);
     const res = await worker.fetch(
-      new Request("https://worker.local/dashboard/acme/api/settings/concurrency", {
+      new Request("https://worker.local/dashboard/acme/api/members", {
         headers: {
           Cookie: `${SESSION_COOKIE}=${session}`,
           Accept: "application/json",
@@ -160,7 +160,7 @@ describe("dashboard middleware D1 batching", () => {
 
     const { observed: openDb, events: openEvents } = observeD1(db);
     const openRes = await worker.fetch(
-      new Request("https://worker.local/dashboard/acme/api/settings/concurrency", {
+      new Request("https://worker.local/dashboard/acme/api/members", {
         headers: {
           Cookie: `${SESSION_COOKIE}=${session}`,
           Accept: "application/json",
@@ -178,7 +178,7 @@ describe("dashboard middleware D1 batching", () => {
     await setMaintenanceMode(db, { enabled: true, reason: "backfill", actor: OPERATOR }, "2026-11-17T09:00:00.000Z");
     const { observed: closedDb, events: closedEvents } = observeD1(db);
     const closedRes = await worker.fetch(
-      new Request("https://worker.local/dashboard/acme/api/settings/concurrency", {
+      new Request("https://worker.local/dashboard/acme/api/members", {
         headers: {
           Cookie: `${SESSION_COOKIE}=${session}`,
           Accept: "application/json",
@@ -194,7 +194,7 @@ describe("dashboard middleware D1 batching", () => {
     const { db } = await seedFixture();
     const { observed: openDb, events: openEvents } = observeD1(db);
     const openRes = await worker.fetch(
-      new Request("https://worker.local/dashboard/acme/api/settings/concurrency", {
+      new Request("https://worker.local/dashboard/acme/api/members", {
         headers: { Accept: "application/json" },
       }),
       envFor(openDb),
@@ -207,7 +207,7 @@ describe("dashboard middleware D1 batching", () => {
 
     await setMaintenanceMode(db, { enabled: true, reason: "backfill", actor: OPERATOR }, "2026-11-17T09:00:00.000Z");
     const closedRes = await worker.fetch(
-      new Request("https://worker.local/dashboard/acme/api/settings/concurrency", {
+      new Request("https://worker.local/dashboard/acme/api/members", {
         headers: { Accept: "application/json" },
       }),
       envFor(db),

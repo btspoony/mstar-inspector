@@ -72,151 +72,78 @@ function fixture(): TestD1 {
   return db;
 }
 
-async function get(db: TestD1, ref: string, login: string): Promise<Response> {
-  return worker.fetch(
-    new Request(`https://worker.local/dashboard/${ref}/api/settings/multi-push`, {
-      headers: {
-        Accept: "application/json",
-        Cookie: `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`,
-      },
-    }),
-    withSpaAssets(envFor(db)),
-  );
-}
-
-async function put(
+async function call(
   db: TestD1,
-  ref: string,
+  method: "GET" | "PUT",
+  path: string,
   login: string,
-  body: unknown,
+  body?: unknown,
 ): Promise<Response> {
   return worker.fetch(
-    new Request(`https://worker.local/dashboard/${ref}/api/settings/multi-push`, {
-      method: "PUT",
+    new Request(`https://worker.local${path}`, {
+      method,
       headers: {
         Accept: "application/json",
-        "Content-Type": "application/json",
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         Cookie: `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`,
       },
-      body: JSON.stringify(body),
+      body: body === undefined ? undefined : JSON.stringify(body),
     }),
     withSpaAssets(envFor(db)),
   );
 }
 
-function storedPair(db: TestD1): unknown {
+const REMOVED_ROUTES = [
+  { method: "GET", path: "/dashboard/ws-acme/api/settings/concurrency" },
+  { method: "PUT", path: "/dashboard/ws-acme/api/settings/concurrency", body: { concurrency: 4 } },
+  { method: "GET", path: "/dashboard/ws-acme/api/settings/multi-push" },
+  {
+    method: "PUT",
+    path: "/dashboard/ws-acme/api/settings/multi-push",
+    body: { multiPushStrategy: "coalesce_wait", rapidPushDebounceMs: 4000 },
+  },
+  { method: "GET", path: "/dashboard/ws-acme/api/settings/check-min-score" },
+  {
+    method: "PUT",
+    path: "/dashboard/ws-acme/api/settings/check-min-score",
+    body: { min_score: 70 },
+  },
+] as const;
+
+function workspaceRow(db: TestD1): unknown {
   return db.raw
     .query(
-      "SELECT multi_push_strategy, rapid_push_debounce_ms FROM workspaces WHERE id = 'ws-acme'",
+      "SELECT max_concurrent_reviews, multi_push_strategy, rapid_push_debounce_ms, check_min_score FROM workspaces WHERE id = 'ws-acme'",
     )
     .get();
 }
 
-describe("multi-push workspace settings routes", () => {
-  test("multi-push GET answers the defaults and debounce range for an owner and an admin", async () => {
+describe("removed tenant settings routes", () => {
+  test("concurrency, multi-push and check-min-score GET/PUT answer 404 and write nothing", async () => {
     const db = fixture();
-    for (const login of ["dana", "erin"]) {
-      const res = await get(db, "ws-acme", login);
-      expect(res.status, login).toBe(200);
-      expect(await res.json(), login).toEqual({
-        multiPushStrategy: "preempt",
-        rapidPushDebounceMs: 8000,
-        min: 0,
-        max: 60000,
-        degraded: false,
-      });
+    const before = workspaceRow(db);
+    for (const route of REMOVED_ROUTES) {
+      for (const login of ["dana", "erin", "frank"]) {
+        const res = await call(db, route.method, route.path, login, "body" in route ? route.body : undefined);
+        expect(res.status, `${route.method} ${route.path} as ${login}`).toBe(404);
+      }
     }
+    expect(workspaceRow(db)).toEqual(before);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
   });
 
-  test("multi-push PUT round-trips the stored pair and GET reflects it", async () => {
+  test("the workspace name route and review-usage read remain", async () => {
     const db = fixture();
-    const res = await put(db, "ws-acme", "dana", {
-      multiPushStrategy: "coalesce_wait",
-      rapidPushDebounceMs: 4000,
+    const rename = await call(db, "PUT", "/dashboard/ws-acme/api/settings/name", "dana", {
+      name: "Acme Labs",
     });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({
-      multiPushStrategy: "coalesce_wait",
-      rapidPushDebounceMs: 4000,
-      min: 0,
-      max: 60000,
-      degraded: false,
-    });
-    expect(storedPair(db)).toEqual({
-      multi_push_strategy: "coalesce_wait",
-      rapid_push_debounce_ms: 4000,
-    });
-    expect(
-      db.raw
-        .query(
-          "SELECT action, target_type, target_id FROM platform_audit_events WHERE action = 'workspace.multi_push.set'",
-        )
-        .all(),
-    ).toEqual([
-      {
-        action: "workspace.multi_push.set",
-        target_type: "workspace",
-        target_id: "ws-acme",
-      },
-    ]);
+    expect(rename.status).toBe(200);
+    expect(await rename.json()).toEqual({ name: "Acme Labs" });
 
-    const read = await get(db, "ws-acme", "dana");
-    expect(read.status).toBe(200);
-    expect(await read.json()).toEqual({
-      multiPushStrategy: "coalesce_wait",
-      rapidPushDebounceMs: 4000,
-      min: 0,
-      max: 60000,
-      degraded: false,
-    });
-  });
-
-  test("multi-push PUT by an admin leaves the unnamed column untouched", async () => {
-    const db = fixture();
-    const res = await put(db, "ws-acme", "erin", { rapidPushDebounceMs: 0 });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({
-      multiPushStrategy: "preempt",
-      rapidPushDebounceMs: 0,
-      min: 0,
-      max: 60000,
-      degraded: false,
-    });
-    expect(storedPair(db)).toEqual({
-      multi_push_strategy: null,
-      rapid_push_debounce_ms: 0,
-    });
-  });
-
-  test("multi-push routes refuse a plain member with 403 and write nothing", async () => {
-    const db = fixture();
-    const read = await get(db, "ws-acme", "frank");
-    expect(read.status).toBe(403);
-    expect(await read.json()).toEqual({ error: "forbidden" });
-
-    const write = await put(db, "ws-acme", "frank", { multiPushStrategy: "coalesce_wait" });
-    expect(write.status).toBe(403);
-    expect(await write.json()).toEqual({ error: "forbidden" });
-    expect(storedPair(db)).toEqual({ multi_push_strategy: null, rapid_push_debounce_ms: null });
-    expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({
-      n: 0,
-    });
-  });
-
-  test("multi-push PUT rejects off-vocabulary values with 400 and writes nothing", async () => {
-    const db = fixture();
-    for (const body of [
-      { multiPushStrategy: "cancel" },
-      { rapidPushDebounceMs: 60001 },
-      { rapidPushDebounceMs: -1 },
-      { rapidPushDebounceMs: 1.5 },
-    ]) {
-      const res = await put(db, "ws-acme", "dana", body);
-      expect(res.status, JSON.stringify(body)).toBe(400);
-    }
-    expect(storedPair(db)).toEqual({ multi_push_strategy: null, rapid_push_debounce_ms: null });
-    expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({
-      n: 0,
-    });
+    const usage = await call(db, "GET", "/dashboard/ws-acme/api/settings/review-usage", "dana");
+    expect(usage.status).toBe(200);
+    const payload = (await usage.json()) as { ownReviews: number; sharedReviews: number };
+    expect(typeof payload.ownReviews).toBe("number");
+    expect(typeof payload.sharedReviews).toBe("number");
   });
 });

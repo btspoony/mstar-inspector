@@ -120,7 +120,11 @@ async function mountMembersPage(
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
     await act(async () => {
-      root.render(createElement(MembersPage, { boot: { locale: "en", login: "mallory", name: null } }));
+      root.render(
+        createElement(MembersPage, {
+          boot: { locale: "en", login: "mallory", name: null, deploymentMode: "saas" },
+        }),
+      );
     });
     const html = container.innerHTML;
     await act(async () => root.unmount());
@@ -144,12 +148,22 @@ function expectFullPageRegions(name: string, html: string): void {
   }
   for (const marker of [
     t("en", "members.heading"),
-    t("en", "members.workspaceHeading"),
+    t("en", "members.memberSeats", { count: 1, limit: 5 }),
     t("en", "members.inviteButton"),
     t("en", "members.tableLogin"),
     t("en", "members.pendingHeading"),
   ]) {
     expect(html, `${name} ${marker}`).toContain(marker);
+  }
+  for (const retired of [
+    "This workspace",
+    "Plan",
+    "Free",
+    "BYOK only",
+    "Review attempts this month",
+    "Counted, not limited.",
+  ]) {
+    expect(html, `${name} ${retired}`).not.toContain(retired);
   }
 }
 
@@ -270,7 +284,7 @@ describe("v0.3 page face (A4/A5)", () => {
     ] as const) {
       expect(html.match(/<h1/g), name).toHaveLength(1);
       expect(html, name).toContain('<h1 data-slot="page-header-title"');
-      expect(html, name).toContain(`>${heading}</h1>`);
+      expect(html, name).toContain(`>${heading}<`);
       expect(PAGE_FACE_SOURCES[name], name).not.toContain("--typo-heading-24");
     }
   });
@@ -402,6 +416,21 @@ describe("empty-state copy (A6)", () => {
     expect(isDictionaryKey("members.empty")).toBe(false);
     expect(isDictionaryKey("apps.installed.emptyTitle")).toBe(false);
     expect(isDictionaryKey("apps.emptyTitle")).toBe(false);
+    for (const key of [
+      "members.workspaceHeading",
+      "members.planLabel",
+      "members.planFreeHint",
+      "members.slotsLeft",
+      "members.slotsLeftOne",
+      "members.noSeatsLeft",
+      "members.noMemberLimit",
+      "members.pendingInviteOne",
+      "members.pendingInvites",
+      "members.reviewAttemptsLabel",
+      "members.reviewAttemptsHint",
+    ] as const) {
+      expect(isDictionaryKey(key), key).toBe(false);
+    }
   });
 
   test("the empty member list renders the guidance, never the retired key", async () => {

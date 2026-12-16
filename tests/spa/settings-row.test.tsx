@@ -1,0 +1,333 @@
+import { describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import type { Window } from "happy-dom";
+import { t } from "../../src/i18n";
+import { SettingsRow, type SettingsRowSaveResult } from "../../src/spa/components/SettingsRow";
+import { installDom } from "./dom";
+
+async function click(win: Window, node: Element | null | undefined): Promise<void> {
+  const pointer = (type: string) =>
+    new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const mouse = (type: string) => new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  await act(async () => {
+    node?.dispatchEvent(pointer("pointerdown") as unknown as Event);
+    node?.dispatchEvent(mouse("mousedown") as unknown as Event);
+    node?.dispatchEvent(pointer("pointerup") as unknown as Event);
+    node?.dispatchEvent(mouse("mouseup") as unknown as Event);
+    node?.dispatchEvent(mouse("click") as unknown as Event);
+  });
+  await act(async () => {});
+}
+
+async function type(win: Window, input: HTMLInputElement | null, value: string): Promise<void> {
+  const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setValue?.call(input, value);
+    input?.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+}
+
+async function submit(win: Window, form: Element | null): Promise<void> {
+  await act(async () => {
+    form?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+  });
+}
+
+const button = (container: Element, label: string): HTMLButtonElement | undefined =>
+  [...container.querySelectorAll("button")].find(
+    (node) => node.textContent?.trim() === label,
+  );
+
+async function mountRow(
+  overrides: Partial<Parameters<typeof SettingsRow>[0]> = {},
+  locale: "en" | "zh_CN" = "en",
+) {
+  const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
+  const raw = win.document.createElement("div");
+  win.document.body.appendChild(raw);
+  const container = raw as unknown as Element;
+  const root = createRoot(raw as unknown as Element);
+  await act(async () =>
+    root.render(
+      createElement(SettingsRow, {
+        locale,
+        id: "workspace-name",
+        title: "Workspace name",
+        description: "Shown in the workspace switcher.",
+        value: "Acme",
+        ...overrides,
+      }),
+    ),
+  );
+  return {
+    win,
+    container,
+    async close() {
+      await act(async () => root.unmount());
+      cleanup();
+    },
+  };
+}
+
+const inputOf = (container: Element): HTMLInputElement | null =>
+  container.querySelector("#workspace-name") as unknown as HTMLInputElement | null;
+
+describe("SettingsRow", () => {
+  test("view shows the value and quiet edit; edit starts at the stored value with Save disabled until trimmed and changed", async () => {
+    const saved: string[] = [];
+    const row = await mountRow({
+      onSave: async (next) => {
+        saved.push(next);
+        return { ok: true, message: "Workspace name updated." };
+      },
+    });
+    try {
+      const { container, win } = row;
+      expect(container.textContent).toContain("Workspace name");
+      expect(container.textContent).toContain("Shown in the workspace switcher.");
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
+      expect(inputOf(container)).toBeNull();
+      expect(button(container, t("en", "common.save"))).toBeUndefined();
+
+      await click(win, button(container, t("en", "common.edit")));
+      const input = inputOf(container);
+      expect(input?.value).toBe("Acme");
+      expect(win.document.activeElement?.getAttribute("id")).toBe("workspace-name");
+      const save = button(container, t("en", "common.save"));
+      expect(save?.disabled).toBe(true);
+      expect(button(container, t("en", "common.cancel"))).toBeDefined();
+
+      await type(win, input, "  Acme  ");
+      expect(button(container, t("en", "common.save"))?.disabled).toBe(true);
+      await type(win, input, "Acme Labs");
+      expect(button(container, t("en", "common.save"))?.disabled).toBe(false);
+
+      await submit(win, input?.closest("form") ?? null);
+      expect(saved).toEqual(["Acme Labs"]);
+      expect(inputOf(container)).toBeNull();
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme Labs");
+      expect(container.querySelector('[role="status"]')?.textContent).toBe("Workspace name updated.");
+      expect(win.document.activeElement?.textContent?.trim()).toBe(t("en", "common.edit"));
+    } finally {
+      await row.close();
+    }
+  });
+
+  test("invalid drafts keep Save disabled and surface validation or required copy", async () => {
+    const saved: string[] = [];
+    const row = await mountRow({
+      onSave: async (next) => {
+        saved.push(next);
+        return { ok: true, message: "Saved." };
+      },
+      validate: (next) => (next.length > 5 ? "Too long." : null),
+    });
+    try {
+      const { container, win } = row;
+      await click(win, button(container, t("en", "common.edit")));
+      const input = inputOf(container);
+      await type(win, input, "Abcdef");
+      expect(button(container, t("en", "common.save"))?.disabled).toBe(true);
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe("Too long.");
+
+      await type(win, input, "   ");
+      expect(button(container, t("en", "common.save"))?.disabled).toBe(true);
+      await submit(win, input?.closest("form") ?? null);
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(t("en", "common.required"));
+      expect(saved).toEqual([]);
+    } finally {
+      await row.close();
+    }
+  });
+
+  test("cancel and Escape restore the stored value without saving", async () => {
+    const saved: string[] = [];
+    const row = await mountRow({
+      onSave: async (next) => {
+        saved.push(next);
+        return { ok: true, message: "Saved." };
+      },
+    });
+    try {
+      const { container, win } = row;
+      await click(win, button(container, t("en", "common.edit")));
+      await type(win, inputOf(container), "Draft");
+      await click(win, button(container, t("en", "common.cancel")));
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
+
+      await click(win, button(container, t("en", "common.edit")));
+      const reopened = inputOf(container);
+      expect(reopened?.value).toBe("Acme");
+      await type(win, reopened, "Draft");
+      await act(async () => {
+        reopened?.dispatchEvent(
+          new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event,
+        );
+      });
+      expect(inputOf(container)).toBeNull();
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
+      expect(saved).toEqual([]);
+      expect(win.document.activeElement?.textContent?.trim()).toBe(t("en", "common.edit"));
+    } finally {
+      await row.close();
+    }
+  });
+
+  test("a pending conflict restores focus after busy clears without replacing the draft", async () => {
+    const first = Promise.withResolvers<SettingsRowSaveResult>();
+    let attempt = 0;
+    const row = await mountRow({
+      onSave: () => {
+        attempt += 1;
+        return attempt === 1 ? first.promise : Promise.resolve({ ok: true, message: "Saved." });
+      },
+    });
+    try {
+      const { container, win } = row;
+      await click(win, button(container, t("en", "common.edit")));
+      const input = inputOf(container);
+      await type(win, input, "Atlas");
+      const focusDisabled: boolean[] = [];
+      const focus = input?.focus.bind(input);
+      if (input) input.focus = () => {
+        focusDisabled.push(input.disabled);
+        if (!input.disabled) focus?.();
+      };
+      await submit(win, input?.closest("form") ?? null);
+
+      expect(inputOf(container)?.disabled).toBe(true);
+      await act(async () => {
+        first.resolve({ ok: false, message: "This name was changed elsewhere.", conflict: true });
+      });
+
+      const rowNode = container.querySelector('[data-slot="settings-row"]');
+      expect(rowNode?.getAttribute("data-state")).toBe("conflict");
+      expect(inputOf(container)?.disabled).toBe(false);
+      expect(inputOf(container)?.value).toBe("Atlas");
+      expect(inputOf(container)?.getAttribute("aria-invalid")).toBe("true");
+      expect(win.document.activeElement as unknown).toBe(inputOf(container));
+      expect(focusDisabled).toEqual([false]);
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+        "This name was changed elsewhere.",
+      );
+
+      await submit(win, input?.closest("form") ?? null);
+      expect(rowNode?.getAttribute("data-state")).toBe("view");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Atlas");
+      expect(container.querySelector('[role="status"]')?.textContent).toBe("Saved.");
+    } finally {
+      await row.close();
+    }
+  });
+
+  test("a pending network failure restores focus after busy clears without replacing the draft", async () => {
+    const first = Promise.withResolvers<SettingsRowSaveResult>();
+    const row = await mountRow({
+      onSave: () => first.promise,
+    });
+    try {
+      const { container, win } = row;
+      await click(win, button(container, t("en", "common.edit")));
+      const input = inputOf(container);
+      await type(win, input, "Acme Labs");
+      const focusDisabled: boolean[] = [];
+      const focus = input?.focus.bind(input);
+      if (input) input.focus = () => {
+        focusDisabled.push(input.disabled);
+        if (!input.disabled) focus?.();
+      };
+      await submit(win, input?.closest("form") ?? null);
+      expect(inputOf(container)?.disabled).toBe(true);
+      await act(async () => {
+        first.reject(new Error("offline"));
+      });
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(t("en", "common.saveFailed"));
+      expect(inputOf(container)?.disabled).toBe(false);
+      expect(inputOf(container)?.value).toBe("Acme Labs");
+      expect(win.document.activeElement as unknown).toBe(inputOf(container));
+      expect(focusDisabled).toEqual([false]);
+    } finally {
+      await row.close();
+    }
+  });
+
+  test("busy disables controls and announces Saving once; success replaces it with the live status", async () => {
+    const gate = Promise.withResolvers<SettingsRowSaveResult>();
+    const row = await mountRow({ onSave: () => gate.promise });
+    try {
+      const { container, win } = row;
+      await click(win, button(container, t("en", "common.edit")));
+      const input = inputOf(container);
+      await type(win, input, "Acme Labs");
+      await submit(win, input?.closest("form") ?? null);
+
+      expect(inputOf(container)?.disabled).toBe(true);
+      expect(button(container, t("en", "common.cancel"))?.disabled).toBe(true);
+      const saving = [...container.querySelectorAll('[role="status"]')].filter(
+        (node) => node.textContent?.trim() === t("en", "common.saving"),
+      );
+      expect(saving).toHaveLength(1);
+
+      await act(async () => {
+        gate.resolve({ ok: true, message: "Saved." });
+      });
+      expect(
+        [...container.querySelectorAll('[role="status"]')].filter(
+          (node) => node.textContent?.trim() === t("en", "common.saving"),
+        ),
+      ).toHaveLength(0);
+      expect(container.querySelector('[role="status"]')?.textContent).toBe("Saved.");
+    } finally {
+      await row.close();
+    }
+  });
+
+  test("read-only rows render the action link and no edit affordance; disabled rows lock editing", async () => {
+    const readOnly = await mountRow({
+      id: "workspace-default-policy",
+      title: "Workspace default review policy",
+      value: "All repositories",
+      action: createElement("a", { href: "/dashboard/ws_acme/repos/all?tab=settings" }, "View all"),
+    });
+    try {
+      expect(readOnly.container.querySelector("a")?.getAttribute("href")).toBe(
+        "/dashboard/ws_acme/repos/all?tab=settings",
+      );
+      expect(button(readOnly.container, t("en", "common.edit"))).toBeUndefined();
+      expect(readOnly.container.querySelector("input")).toBeNull();
+    } finally {
+      await readOnly.close();
+    }
+
+    const locked = await mountRow({
+      disabled: true,
+      onSave: async () => ({ ok: true, message: "Saved." }),
+    });
+    try {
+      expect(button(locked.container, t("en", "common.edit"))?.disabled).toBe(true);
+    } finally {
+      await locked.close();
+    }
+  });
+
+  test("zh-CN uses the common 修改/取消/保存 labels", async () => {
+    const row = await mountRow(
+      {
+        onSave: async () => ({ ok: true, message: "工作区名称已更新。" }),
+      },
+      "zh_CN",
+    );
+    try {
+      const { container, win } = row;
+      expect(button(container, "修改")).toBeDefined();
+      await click(win, button(container, "修改"));
+      expect(button(container, "取消")).toBeDefined();
+      expect(button(container, "保存")).toBeDefined();
+      expect(container.textContent).not.toContain("保存名称");
+    } finally {
+      await row.close();
+    }
+  });
+});

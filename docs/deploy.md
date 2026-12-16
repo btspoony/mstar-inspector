@@ -524,8 +524,9 @@ effective level falls through to `review.level.default`. The runtime image is
 operational pause the webhook and the consumer still honor; the dashboard
 pause writes the target (or `workspaces.default_review_enabled` when the
 target follows the workspace). `0067` dropped the owner allowlist. The
-`review_global` server flag and the system/workspace concurrency caps are
-unchanged. `docs/runtime-configuration.md` is the inventory. There is no
+`review_global` server flag and the platform scheduling keys (system cap,
+workspace default, multi-push strategy and rapid-push debounce) are D1 rows.
+`docs/runtime-configuration.md` is the inventory. There is no
 deployment-wide review depth and no deployment-level brake *var* — do not
 introduce one (`.env.example`).
 
@@ -2504,8 +2505,9 @@ Operationally that means:
   control is D1 rows — the target's effective depth (with the operator default
   `review.level.default`), the target's effective pause and trigger mode, the
   target's effective Check gate, `review_bots.sandbox_image_id`, the
-  `review_global` server flag, and the system/workspace concurrency caps — so
-  no deploy-time variable changes how a review runs
+  `review_global` server flag, and the platform scheduling keys (system cap,
+  workspace default, multi-push strategy, rapid-push debounce) — so no
+  deploy-time variable changes how a review runs
   (`docs/runtime-configuration.md`).
 
 ## Rollback
@@ -2989,7 +2991,7 @@ places. Keep them apart when reasoning about throughput:
 | Bound | Where it lives | Value | What it means |
 |---|---|---|---|
 | Deploy-time **ceiling** | `wrangler.jsonc → queues.consumers[…].max_concurrency` (top level **and** `env.production`) | `250` | The most queue messages the platform may run at once. Ships with the Worker; changing it is a deploy. |
-| Runtime **caps** | D1 — `review_runtime_settings` + `workspaces.max_concurrent_reviews` | system `256`, workspace `32` | The business quota: `min(system, workspace)`. Read per message; changing it needs no deploy (see § Review concurrency caps). |
+| Runtime **caps** | D1 — `review_runtime_settings` platform keys (`review.concurrency.system`, `review.concurrency.workspace_default`) | system `256`, workspace default `32` | The business quota: `min(system, workspace_default)`, one platform default for every workspace. Read per message; changing it needs no deploy (see § Review scheduling runtime). |
 | Per-PR **lock** | `review_inflight` primary key | 1 | One review per PR, always. |
 
 The contract the deployment ships is therefore **per-PR serial, cross-PR
@@ -3078,83 +3080,72 @@ Two more fields ride that same runtime read, and the same page renders both:
   workspace, which is a platform-wide ceiling fault and pages (§ Cron failure
   sweep).
 
-### Review concurrency caps (runtime configuration)
+### Review scheduling runtime (runtime configuration)
 
-The queue consumer holds at most `min(system cap, workspace cap)` reviews at
-once, and never two attempts for the same PR (the per-PR `review_inflight`
-row). With both levels absent the admission is `min(256, 32) = 32` per
+The queue consumer holds at most `min(system cap, workspace-default cap)` reviews
+at once, and never two attempts for the same PR (the per-PR `review_inflight`
+row). With both platform keys absent the admission is `min(256, 32) = 32` per
 workspace — the delivery ceiling of 250 is only reachable as the aggregate of
-at least eight workspaces running at their own maximum. Both caps are read from D1 on **every** queue message — no KV, no
-request cache — so a change applies to the **next** message without a
+at least eight workspaces running at the platform default. Both concurrency keys
+and the two multi-push keys are read from D1 on **every** deciding queue message —
+no KV, no request cache — so a change applies to the **next** message without a
 redeploy; reviews already running keep their slot until their `review_inflight`
 row expires.
 
-`docs/runtime-configuration.md` lists these two caps, their ranges, the
+`docs/runtime-configuration.md` lists these four platform keys, their ranges, the
 per-PR lock and every other non-secret parameter; this section states how they
 behave.
 
-| Cap | Default and maximum | Stored in | Changed by |
+| Bound | Default and maximum | Stored in | Changed by |
 |---|---|---|---|
-| System | `256` (absent row = default) | `review_runtime_settings`, key `review.concurrency.system` (migration `0040`) | platform operator — admin console `PATCH /_internal_admin/api/runtime` with `{"concurrency": <1..256>}` |
-| Workspace | `32` (NULL column = default) | `workspaces.max_concurrent_reviews` (migration `0040`) | workspace owner/admin — dashboard Settings, `PUT /<workspaceRef>/api/settings/concurrency` |
+| System admission | `256` (absent row = default) | `review_runtime_settings`, key `review.concurrency.system` (migration `0040`) | platform operator — admin console `PATCH /_internal_admin/api/runtime` with `{"concurrency": <1..256>}` |
+| Workspace default | `32` (absent row = default) | `review_runtime_settings`, key `review.concurrency.workspace_default` | platform operator — admin console `PATCH /_internal_admin/api/runtime` with `{"workspaceConcurrency": {"value": <1..32>}}` |
+| Multi-push policy | strategy `preempt` (`preempt` \| `coalesce_wait`); debounce `8000` ms (`0..60000`) | `review_runtime_settings`, keys `review.multi_push.strategy` and `review.multi_push.rapid_push_debounce_ms` | platform operator — admin console `PATCH /_internal_admin/api/runtime` with `{"multiPush": {"strategy": "preempt", "debounceMs": <0..60000>}}` |
 | Per PR | 1 | `review_inflight` primary key | never configurable |
 
-- The two levels have their own ranges: system `1..256`, workspace `1..32`.
-  The system maximum is the platform-wide quota, not the queue ceiling: the
-  deploy-time `max_concurrency` is `250` (Cloudflare Queues' hard limit), so a
-  system quota between `251` and `256` is accepted and simply cannot be
-  saturated — at most `250` reviews run concurrently. The workspace maximum
-  (`WORKSPACE_CONCURRENCY_MAX`) is a tenant bound, so no workspace can ask for
-  more than `32` no matter how high the system quota goes.
+- The two concurrency levels have their own ranges: system `1..256`, workspace
+  default `1..32`, and admission applies `min(system, workspace_default)` for
+  every workspace. The system maximum is the platform-wide quota, not the queue
+  ceiling: the deploy-time `max_concurrency` is `250` (Cloudflare Queues' hard
+  limit), so a system quota between `251` and `256` is accepted and simply cannot
+  be saturated — at most `250` reviews run concurrently.
   `wrangler.jsonc` owns the two `250` literals, and
   `src/dashboard/runtime-config-store.test.ts` drives the accepted ranges
   through the real write predicates.
-- The tenant face never renders or returns the system value: its settings read
-  answers `{ concurrency, min, max, degraded }`, its write range is `1..32`, and
-  a workspace write is never compared with the system quota — that comparison
-  would let a tenant binary-search the platform number. The quota applies at
-  admission as `min(system, workspace)`.
-- A workspace value is accepted whenever it is inside `1..32`, regardless of
-  the current system quota. Lowering the quota below an existing workspace
-  value needs no workspace write — `min` applies the system value from the next
-  message on, and the tenant's card keeps showing its own stored value.
-- Migration `0043_workspace_concurrency_bound.sql` rewrites every stored
-  workspace value above `32` (legal under the previous `1..64` range) down to
-  `32` when it applies. This is a one-time, customer-visible lowering of an
-  existing setting, performed at deploy time; the tenant's card shows the
-  clamped value afterwards. The migration records each previous value in
-  `workspace_concurrency_clamp_0043` (one row per affected workspace) — that
-  table is the per-row answer. For the pre-apply evidence, run this BEFORE
-  the deploy and keep the output with the deploy evidence; restoring the
-  whole database follows § Rollback (production), which is an accepted
-  limitation on its own:
-
-  ```sql
-  SELECT id, max_concurrent_reviews FROM workspaces
-   WHERE max_concurrent_reviews > 32 ORDER BY id;
-  ```
-
-  Deploy-window caveat: migrations apply BEFORE the Worker cutover, so the
-  previously deployed API can still accept one more `33..64` value in that
-  window. Such a row is NOT in the record table, and
-  `0043_workspace_concurrency_bound.sql` never runs again; the reader clamps it
-  to `32` (so the workspace keeps a real cap) and the stored column matches the
-  card again after the owner's next save. Seeing a `>32` row after the deploy is
-  therefore expected self-healing state, not a failed migration.
+- The four keys are platform-owned: there is no tenant route, client helper,
+  card or fallback. Tenant `GET`/`PUT /api/settings/concurrency`,
+  `/api/settings/multi-push` and `/api/settings/check-min-score` are removed;
+  `/api/targets/defaults` and `/repos/all?tab=settings` remain the workspace
+  default-policy editor, and `/api/settings/review-usage` remains. The workspace
+  columns `max_concurrent_reviews`, `multi_push_strategy` and
+  `rapid_push_debounce_ms` are retained read/write-dead historical schema
+  (migrations `0040`, `0043`, `0162`, `0164`, `0169` and table rebuilds
+  reproduce them); nothing reads, writes or copies existing workspace values.
+- `GET /_internal_admin/api/runtime` reports `workspaceConcurrency: { value, min:
+  1, max: 32, degraded }` and `multiPush: { strategy, debounceMs, strategies:
+  ["preempt", "coalesce_wait"], debounceMin: 0, debounceMax: 60000, degraded }`.
+  `PATCH` keeps the exactly-one-group rule: wrong group count, wrong JSON type,
+  fractional or out-of-range values, or an unknown strategy return `400` before
+  any write. The Runtime page renders one workspace-default concurrency card and
+  one multi-push card with localized strategy labels, dirty-state single save,
+  cancel and validation feedback; the system-cap card is unchanged. The decision
+  record is
+  [platform scheduling runtime](../.agents/adr/implemented/architecture/2026-12-17-platform-scheduling-runtime.md).
 - Every accepted write lands with its `platform_audit_events` row (actor
-  included) in one D1 batch; a refused write changes no row and audits
-  nothing.
-- Each Worker reads **its own** D1, so a cap is set per environment. These are
-  business quotas with independent ranges: a workspace value is accepted whenever
-  it is inside `1..32`, whatever the system quota says, and admission applies
-  `min(system, workspace)` per message. The system quota may exceed the
-  deploy-time queue ceiling (§ Queue consumer concurrency) — in that case the
-  platform delivers at most the ceiling.
-- A read failure, or a stored value the reader cannot trust, answers the
-  conservative cap **1** (serial) and logs ONE `review_concurrency_degraded`
-  warn carrying `workspace_id` and `effective` — the gate degrades to serial,
-  never to unlimited. Absent settings are silent: they take the defaults
-  above.
+  included) in one D1 batch; a refused write changes no row and audits nothing.
+  Actions are `runtime.concurrency.system.set`,
+  `runtime.concurrency.workspace_default.set` and `runtime.multi_push.set`
+  (`target_type` `runtime`).
+- Each Worker reads **its own** D1, so a cap is set per environment. The system
+  quota may exceed the deploy-time queue ceiling (§ Queue consumer concurrency) —
+  in that case the platform delivers at most the ceiling.
+- A read failure or an untrusted system value answers the conservative cap **1**
+  (serial) for both levels and logs ONE `review_concurrency_degraded` warn
+  carrying `workspace_id` and `effective`; an invalid workspace-default value
+  fails closed to `1` while keeping a readable system cap, with the same warn. An
+  invalid multi-push key answers its documented default with a degraded read and
+  logs `review_multi_push_degraded`. Absent settings are silent: they take the
+  defaults above. The gate degrades to serial, never to unlimited.
 
 ### Cron failure sweep (architect verdict AL-6)
 

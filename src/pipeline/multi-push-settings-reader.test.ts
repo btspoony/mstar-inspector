@@ -36,7 +36,7 @@ const failingDb: DashboardD1 = {
 };
 
 describe("readMultiPushSettings", () => {
-  test("absent columns answer the defaults without degrading or warning", async () => {
+  test("absent platform rows answer the defaults without degrading or warning", async () => {
     const { warns, log } = capture();
     expect(await readMultiPushSettings(fixture(), WS, log)).toEqual({
       strategy: "preempt",
@@ -46,7 +46,25 @@ describe("readMultiPushSettings", () => {
     expect(warns).toEqual([]);
   });
 
-  test("a stored pair round-trips without degrading", async () => {
+  test("stored platform rows round-trip without degrading", async () => {
+    const db = fixture();
+    const seed = db.raw.prepare(
+      `INSERT INTO review_runtime_settings (key, value, updated_at)
+       VALUES (?, ?, '2026-11-03T00:00:00.000Z')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    );
+    seed.run("review.multi_push.strategy", "coalesce_wait");
+    seed.run("review.multi_push.rapid_push_debounce_ms", "0");
+    const { warns, log } = capture();
+    expect(await readMultiPushSettings(db, WS, log)).toEqual({
+      strategy: "coalesce_wait",
+      debounceMs: 0,
+      degraded: false,
+    });
+    expect(warns).toEqual([]);
+  });
+
+  test("workspace columns are ignored by the platform reader", async () => {
     const db = fixture();
     db.raw
       .prepare(
@@ -55,11 +73,36 @@ describe("readMultiPushSettings", () => {
       .run(WS);
     const { warns, log } = capture();
     expect(await readMultiPushSettings(db, WS, log)).toEqual({
-      strategy: "coalesce_wait",
-      debounceMs: 0,
+      strategy: "preempt",
+      debounceMs: 8000,
       degraded: false,
     });
     expect(warns).toEqual([]);
+  });
+
+  test("invalid stored platform rows answer the defaults, mark degraded and log one warn", async () => {
+    const db = fixture();
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at)
+         VALUES ('review.multi_push.strategy', 'immediate', '2026-11-03T00:00:00.000Z')`,
+      )
+      .run();
+    const { warns, log } = capture();
+    expect(await readMultiPushSettings(db, WS, log)).toEqual({
+      strategy: "preempt",
+      debounceMs: 8000,
+      degraded: true,
+      reason: "untrusted",
+    });
+    expect(warns).toHaveLength(1);
+    expect(warns[0]?.fields).toEqual({
+      event: "review_multi_push_degraded",
+      workspace_id: WS,
+      strategy: "preempt",
+      debounce_ms: 8000,
+      degraded_reason: "untrusted",
+    });
   });
 
   test("a failed read answers the defaults, marks degraded, and logs exactly one warn", async () => {
@@ -80,25 +123,4 @@ describe("readMultiPushSettings", () => {
     });
   });
 
-  test("a deleted workspace answers defaults degraded and logs one warn", async () => {
-    const db = fixture();
-    db.raw
-      .prepare("UPDATE workspaces SET deleted_at = '2026-11-04T00:00:00.000Z' WHERE id = ?")
-      .run(WS);
-    const { warns, log } = capture();
-    expect(await readMultiPushSettings(db, WS, log)).toEqual({
-      strategy: "preempt",
-      debounceMs: 8000,
-      degraded: true,
-      reason: "malformed",
-    });
-    expect(warns).toHaveLength(1);
-    expect(warns[0]?.fields).toEqual({
-      event: "review_multi_push_degraded",
-      workspace_id: WS,
-      strategy: "preempt",
-      debounce_ms: 8000,
-      degraded_reason: "malformed",
-    });
-  });
 });

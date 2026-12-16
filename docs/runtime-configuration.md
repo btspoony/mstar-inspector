@@ -24,12 +24,16 @@ One row per overridden key; the row is `(key, value, updated_at, updated_by)`,
 the value is TEXT and only `src/dashboard/runtime-config-store.ts` parses it.
 Read and written by the platform operator through the console
 (`/_internal_admin` → `GET` / `PATCH /_internal_admin/api/runtime`). One save
-writes one parameter, and every accepted write lands with its
-`platform_audit_events` row in the same D1 batch.
+writes one parameter (the `multiPush` group writes its two keys together), and
+every accepted write lands with its `platform_audit_events` row in the same D1
+batch.
 
 | Key | Absent-row default | Accepted values | Read by | Effect |
 |---|---|---|---|---|
-| `review.concurrency.system` | `256` | integer `1..256` | `getSystemConcurrency` / `getEffectiveConcurrency` (`src/dashboard/runtime-config-store.ts`, called from `src/pipeline/concurrency-reader.ts`) | Platform-wide admission quota; combined with the workspace cap as `min(system, workspace)` |
+| `review.concurrency.system` | `256` | integer `1..256` | `getSystemConcurrency` / `getEffectiveConcurrency` (`src/dashboard/runtime-config-store.ts`, called from `src/pipeline/concurrency-reader.ts`) | Platform-wide admission quota; effective admission is `min(system, workspace_default)` |
+| `review.concurrency.workspace_default` | `32` | integer `1..32` | `parseWorkspaceConcurrency` / `getEffectiveConcurrency` (`src/dashboard/runtime-config-store.ts`, called from `src/pipeline/concurrency-reader.ts`) | Platform-owned per-workspace admission share. Absent row reads `32`; an invalid stored value fails closed to `1` with `degraded: true` while a readable system cap is kept |
+| `review.multi_push.strategy` | `preempt` | `preempt` \| `coalesce_wait` (`MULTI_PUSH_STRATEGIES`) | `parseMultiPushSettings` / `readWorkspaceMultiPush` (`src/dashboard/runtime-config-store.ts`, called from `src/pipeline/multi-push-settings-reader.ts`) | Platform-owned multi-push policy: a newer push immediately preempts the active attempt (`preempt`) or waits for it to finish (`coalesce_wait`). An invalid stored value answers `preempt` with `degraded: true` |
+| `review.multi_push.rapid_push_debounce_ms` | `8000` | integer `0..60000` | `parseMultiPushSettings` / `readWorkspaceMultiPush` (`src/dashboard/runtime-config-store.ts`, called from `src/pipeline/multi-push-settings-reader.ts`) | Platform-owned rapid-push debounce window; the first push is never delayed. An invalid stored value answers `8000` with `degraded: true` |
 | `review.level.default` | `default` | `quick` \| `default` \| `deep` (`REVIEW_LEVELS`) | `readDefaultReviewLevel` (`src/pipeline/consumer.ts`, when the effective target level is null) and the enqueue-time bot picker (`src/worker/index.ts`, whenever a repository's raw `review_targets.review_level` is NULL — including a target that follows the workspace default) | The depth a target with no effective (consumer) or no stored repository (enqueue) level runs |
 | `review.check.terminalize_timeout_ms` | `10000` | integer `1000..30000` | `getCheckBudgets` (`src/pipeline/consumer.ts` terminalize wait) | Bound on the inline terminalize hook |
 | `review.check.update_timeout_ms` | `5000` | integer `500..15000` | `getCheckBudgets` (`src/pipeline/checks.ts`, `src/pipeline/comment.ts`, `src/worker/check-reconcile.ts`) | Bound on the one terminal `checks.update` |
@@ -81,8 +85,12 @@ writes one parameter, and every accepted write lands with its
 
 The comment-claim trio is one save (`commentClaim`), the two seat keys are one save (`seatSettings`), the five signal keys are one save (`reviewSignal`), the sweep keys are one save (`sweep`), and the reconcile keys are one save (`reconcile`). Reconcile floors are the request estimates in `src/contracts/reconcile-settings.ts` (`RECONCILE_RULES`): a value inside its own range still refuses the save when per-request exceeds the run budget, the publication lane plus the thread operation exceeds the lifecycle request total, or the Check row budget exceeds the Check request total. Maintenance is `{ enabled, reason? }`. `proAppLimit` is the integer itself. A `reviewSignal` save with an empty instant clears that row (that is how the backfill is turned off); an unreadable instant, a lone window end or a start after its end refuses the whole save.
 
-Degraded reads: an untrusted concurrency value answers `1` (serial) with
-`degraded: true`; an untrusted level answers `default` with `degraded: true`; an
+Degraded reads: an untrusted system concurrency value degrades both concurrency
+levels to `1` (serial) with `degraded: true`; an invalid
+`review.concurrency.workspace_default` fails closed to `1` with `degraded: true`
+while a readable system cap is kept; an invalid multi-push strategy or debounce
+answers its documented default (`preempt`, `8000`) with `degraded: true`; an
+untrusted level answers `default` with `degraded: true`; an
 untrusted Check budget answers its default with `degraded: true`; an untrusted
 recheck assignment budget answers the seat's documented default (`65536`) with
 `degraded: true`; an untrusted route switch (`ON`, `on `, `1`, …) answers `off`
@@ -117,22 +125,25 @@ in `docs/deploy.md` § Secrets and vars inventory).
 
 ## Workspace layer — `workspaces` columns
 
-The tenant cap, read together with the system cap in one statement, and the
-review defaults a following target inherits. Workspace reads filter
-`deleted_at IS NULL`, so a retired workspace falls back to the default instead
-of pinning a value nobody can change.
+The review defaults a following target inherits. Scheduling columns
+`max_concurrent_reviews`, `multi_push_strategy` and `rapid_push_debounce_ms`
+remain as retained read/write-dead historical schema: no runtime reader, writer,
+API or UI consults them, and no compatibility copy of their stored values is
+read or written. Workspace reads filter `deleted_at IS NULL`, so a retired
+workspace falls back to the default instead of pinning a value nobody can
+change.
 
 | Column | Absent (NULL) default | Accepted values | Changed by | Effect |
 |---|---|---|---|---|
-| `max_concurrent_reviews` (migration `0040`; bounded by `0043_workspace_concurrency_bound.sql`) | `32` | integer `1..32` (an above-maximum stored value is clamped to `32` on read) | workspace owner/admin — dashboard Settings, `PUT /<workspaceRef>/api/settings/concurrency` | This workspace's share of the admission quota; the tenant face never sees or writes the system value |
-| `check_min_score` (migration `0049_workspace_check_min_score.sql`) | `60` (`DEFAULT_CHECK_MIN_SCORE`, `src/contracts/review-gate.ts`) | integer `0..100` | workspace owner/admin — `POST /<workspaceRef>/api/targets/defaults`, and the legacy `PUT /<workspaceRef>/api/settings/check-min-score` (both call `setWorkspaceReviewDefaults`) | The Check floor a following target inherits. It does not seed a `github_apps` row |
+| `max_concurrent_reviews` (migration `0040`; bounded by `0043_workspace_concurrency_bound.sql`) | — | **Historical column only** | none — no runtime reader, writer, API or UI | The per-workspace concurrency cap is retired; platform key `review.concurrency.workspace_default` owns the share and admission applies `min(system, workspace_default)`. The column stays read/write-dead because table-rebuild migrations reproduce it, and existing values are deliberately not copied or consulted |
+| `check_min_score` (migration `0049_workspace_check_min_score.sql`) | `60` (`DEFAULT_CHECK_MIN_SCORE`, `src/contracts/review-gate.ts`) | integer `0..100` | workspace owner/admin — `POST /<workspaceRef>/api/targets/defaults` (and `/repos/all?tab=settings`); the legacy `/api/settings/check-min-score` route and card are removed | The Check floor a following target inherits. It does not seed a `github_apps` row |
 | `default_review_trigger_mode` (migration `0067_repo_target_identity.sql`) | `every_push` | `open` \| `every_push` \| `manual` | `POST /<workspaceRef>/api/targets/defaults` | Trigger mode a following target inherits |
 | `default_review_level` (migration `0067_repo_target_identity.sql`; NULLs backfilled to `'default'` by `0166`) | `'default'` on create and on a legacy NULL write/read | `quick` \| `default` \| `deep` | `POST /<workspaceRef>/api/targets/defaults` | Review depth a following target inherits |
 | `default_check_pass_verdicts` (migration `0067_repo_target_identity.sql`) | `["ship it"]` | JSON array of `PR_VERDICTS` spellings | `POST /<workspaceRef>/api/targets/defaults` | Passing verdicts a following target inherits. An empty set fails closed |
 | `default_review_drafts` (migration `0108_workspace_admission_defaults.sql`) | `1` | `0` \| `1` | `POST /<workspaceRef>/api/targets/defaults` | Whether a following target reviews draft pull requests |
 | `default_review_enabled` (migration `0108_workspace_admission_defaults.sql`) | `1` | `0` \| `1` | `POST /<workspaceRef>/api/targets/defaults` | Business pause a following target inherits. `0` pauses; queued work is untouched |
-| `multi_push_strategy` (migration `0169_workspace_multi_push.sql`) | `preempt` | `preempt` \| `coalesce_wait` | workspace owner/admin — dashboard Settings, `PUT /<workspaceRef>/api/settings/multi-push`; read by `readMultiPushSettings` (`src/pipeline/multi-push-settings-reader.ts`) | Whether a newer push immediately preempts the active attempt (`preempt`) or waits for it to finish (`coalesce_wait`). An absent, untrusted or unreadable column answers `preempt` with `degraded` |
-| `rapid_push_debounce_ms` (migration `0169_workspace_multi_push.sql`) | `8000` (8 seconds) | integer `0..60000` | workspace owner/admin — dashboard Settings, `PUT /<workspaceRef>/api/settings/multi-push`; read by `readMultiPushSettings` (`src/pipeline/multi-push-settings-reader.ts`) | Adaptive debounce window for rapid consecutive pushes; the first push is never delayed. An absent, untrusted or unreadable column answers `8000` with `degraded` |
+| `multi_push_strategy` (migration `0169_workspace_multi_push.sql`) | — | **Historical column only** | none — no runtime reader, writer, API or UI | The multi-push strategy is a platform key (`review.multi_push.strategy`); this column stays read/write-dead because table-rebuild migrations reproduce it and existing values are deliberately not copied or consulted |
+| `rapid_push_debounce_ms` (migration `0169_workspace_multi_push.sql`) | — | **Historical column only** | none — no runtime reader, writer, API or UI | The rapid-push debounce is a platform key (`review.multi_push.rapid_push_debounce_ms`); this column stays read/write-dead because table-rebuild migrations reproduce it and existing values are deliberately not copied or consulted |
 | `adoption_input_max_bytes` (migrations `0159`, `0162`, `0164`) | — | **Historical column only** | none — no runtime reader, writer, API or UI | The workspace-configured input limit is retired. The platform ceiling `WORKFLOW_INPUT_MAX_BYTES` (8,167,424 bytes), derived from the initial Worker preparation bound, is the only admission limit; a larger input is the terminal `review.input.oversized` refusal. The column stays for production schema compatibility and is never read. |
 
 ## Target layer — `review_targets`
@@ -141,7 +152,7 @@ of pinning a value nobody can change.
 business pause off the bot row. `0067_repo_target_identity.sql` then dropped
 `allowlist_enabled` and `target_owner_allowlist`; there is no owner allowlist
 to tune. A new target is inserted with `follow_workspace_defaults = 1`
-(`CREATE_TARGET_SQL`), so it answers the workspace columns above until a
+(`CREATE_TARGET_SQL`), so it answers the workspace review defaults above until a
 repository save sets the flag to `0`.
 
 `readEffectiveTargetSettings` (`src/dashboard/targets-store.ts`) is the read
@@ -245,9 +256,10 @@ business quota except as a hard upper bound.
 Three bounds, applied in this order:
 
 1. **Platform ceiling** — the deploy-time `max_concurrency` (`250`).
-2. **Business quota** — `min(system, workspace)`, read from D1 on every queue
-   message. Absent rows give `min(256, 32) = 32` per workspace; the ceiling is
-   only reachable as the aggregate of workspaces each at their own maximum.
+2. **Business quota** — `min(system, workspace_default)`, read from D1 on every
+   queue message from the two platform keys. Absent rows give
+   `min(256, 32) = 32` per workspace; the ceiling is only reachable as the
+   aggregate of workspaces each at the platform default/share.
 3. **Per-PR lock** — the `review_inflight` primary key holds one row per PR, so
    a second message for the same PR is refused at admission and retried on the
    guard-held delay schedule. Not configurable.
@@ -255,9 +267,10 @@ Three bounds, applied in this order:
 The shipped contract is therefore **per-PR serial, cross-PR parallel**: two
 different PRs may be reviewed in two containers at once, while two messages for
 the same PR never enter a sandbox concurrently. A read failure or an untrusted
-value answers the conservative serial cap `1` and logs one
-`review_concurrency_degraded` warn — the gate degrades toward serial, never
-toward unlimited.
+system value answers the conservative serial cap `1` for both levels and logs
+one `review_concurrency_degraded` warn (an invalid workspace default fails closed
+to `1` while keeping a readable system cap); the gate degrades toward serial,
+never toward unlimited.
 
 ## Secrets — these stay on the secret store
 

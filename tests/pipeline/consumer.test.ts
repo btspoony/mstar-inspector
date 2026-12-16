@@ -30,6 +30,7 @@ import {
   REVIEW_LEVEL_KEY,
   SYSTEM_CONCURRENCY_DEFAULT,
   WORKSPACE_CONCURRENCY_DEFAULT,
+  WORKSPACE_CONCURRENCY_KEY,
 } from "../../src/dashboard/runtime-config-store";
 import { REDACTED } from "../../src/pipeline/redact";
 import type { PipelineEnv } from "../../src/pipeline/consumer";
@@ -250,6 +251,16 @@ function seedDefaultReviewLevel(db: TestD1, level: string): void {
       "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, ?, datetime('now'), 'operator')",
     )
     .run(REVIEW_LEVEL_KEY, level);
+}
+
+function seedWorkspaceConcurrency(db: TestD1, value: number): void {
+  db.raw
+    .prepare(
+      `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+       VALUES (?, ?, datetime('now'), 'operator')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+    .run(WORKSPACE_CONCURRENCY_KEY, String(value));
 }
 
 const DEFAULT_LEVEL_SQL = "SELECT value FROM review_runtime_settings WHERE key = ?";
@@ -3461,7 +3472,7 @@ describe("createReviewConsumer", () => {
 
   test("a cap refusal has no live review to name, so the Check is not relabelled", async () => {
     const db = await createSeededTestD1();
-    db.raw.prepare(`UPDATE workspaces SET max_concurrent_reviews = 1 WHERE id = 'default'`).run();
+    seedWorkspaceConcurrency(db, 1);
     await seedInflight(db, { pr_number: 7 });
     const queued: unknown[] = [];
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
@@ -4206,7 +4217,7 @@ describe("createReviewConsumer", () => {
   test("a reached WORKSPACE cap refuses admission while the global count has headroom (spec §1.3)", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
-    db.raw.prepare(`UPDATE workspaces SET max_concurrent_reviews = 1 WHERE id = 'default'`).run();
+    seedWorkspaceConcurrency(db, 1);
     await seedInflight(db, { pr_number: 7 });
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
@@ -4226,7 +4237,7 @@ describe("createReviewConsumer", () => {
   test("a workspace cap below the system cap bounds only its own workspace — a foreign live review admits", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
-    db.raw.prepare(`UPDATE workspaces SET max_concurrent_reviews = 1 WHERE id = 'default'`).run();
+    seedWorkspaceConcurrency(db, 1);
     await seedInflight(db, { owner: "other", repo: "app", pr_number: 7, workspace_id: "other" });
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
@@ -11077,7 +11088,7 @@ describe("generation admission", () => {
 
   test("a workspace-cap refusal retries with the cap ladder's first rung", async () => {
     const db = await createSeededTestD1();
-    db.raw.prepare(`UPDATE workspaces SET max_concurrent_reviews = 1 WHERE id = 'default'`).run();
+    seedWorkspaceConcurrency(db, 1);
     await seedInflight(db, { pr_number: 7 });
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 

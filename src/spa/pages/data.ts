@@ -3080,13 +3080,6 @@ export function parseModels(data: unknown): ModelsPayload | null {
   }
   return { groups };
 }
-/** The workspace concurrency face: the stored cap plus its own range. */
-export type ConcurrencySettings = {
-  concurrency: number;
-  min: number;
-  max: number;
-  degraded: boolean;
-};
 /**
  * Whether a concurrency form must not submit: a degraded read's conservative
  * fallback is never a value anyone stored, and an empty draft cannot be a
@@ -3095,73 +3088,6 @@ export type ConcurrencySettings = {
 export function concurrencySubmitBlocked(degraded: boolean, draft: string | null): boolean {
   if (draft === null) return degraded;
   return draft.trim() === "";
-}
-export function parseConcurrencySettings(data: unknown): ConcurrencySettings | null {
-  if (!isRecord(data)) return null;
-  const { concurrency, min, max, degraded } = data;
-  if (typeof concurrency !== "number") return null;
-  if (typeof min !== "number" || typeof max !== "number") return null;
-  if (typeof degraded !== "boolean") return null;
-  return { concurrency, min, max, degraded };
-}
-/** The workspace multi-push policy: preempt the running attempt or wait for it. */
-export type MultiPushStrategy = "preempt" | "coalesce_wait";
-export type MultiPushSettings = {
-  strategy: MultiPushStrategy;
-  debounceMs: number;
-  min: number;
-  max: number;
-  degraded: boolean;
-};
-export function parseMultiPushSettings(data: unknown): MultiPushSettings | null {
-  if (!isRecord(data)) return null;
-  const { multiPushStrategy, rapidPushDebounceMs, min, max, degraded } = data;
-  if (multiPushStrategy !== "preempt" && multiPushStrategy !== "coalesce_wait") return null;
-  if (typeof rapidPushDebounceMs !== "number") return null;
-  if (typeof min !== "number" || typeof max !== "number") return null;
-  if (typeof degraded !== "boolean") return null;
-  return { strategy: multiPushStrategy, debounceMs: rapidPushDebounceMs, min, max, degraded };
-}
-/**
- * A write's answer: the value the server actually stored, or null on a body
- * that is not JSON or carries no number. The parse is guarded here — a 2xx
- * whose body is not JSON is still a landed write (the status said so), and
- * letting `JSON.parse` throw would report that save as a failure.
- */
-export function parseStoredConcurrency(body: string): number | null {
-  try {
-    const data: unknown = JSON.parse(body);
-    return isRecord(data) && typeof data.concurrency === "number" ? data.concurrency : null;
-  } catch {
-    return null;
-  }
-}
-/**
- * The workspace's default review-gate floor for new Apps. `degraded` means the
- * stored value could not be read, so `minScore` is the platform fallback and
- * the card must not offer it as if someone had stored it.
- */
-export type CheckMinScoreSettings = {
-  minScore: number;
-  min: number;
-  max: number;
-  degraded: boolean;
-};
-export function parseCheckMinScoreSettings(data: unknown): CheckMinScoreSettings | null {
-  if (!isRecord(data)) return null;
-  const { min_score, min, max, degraded } = data;
-  if (typeof min_score !== "number" || typeof min !== "number" || typeof max !== "number") return null;
-  if (typeof degraded !== "boolean") return null;
-  return { minScore: min_score, min, max, degraded };
-}
-/** A write's answer: the stored floor, or null on a body that is not JSON. */
-export function parseStoredCheckMinScore(body: string): number | null {
-  try {
-    const data: unknown = JSON.parse(body);
-    return isRecord(data) && typeof data.min_score === "number" ? data.min_score : null;
-  } catch {
-    return null;
-  }
 }
 /**
  * The card's credit block, all integer RP: the month's spend, the ceiling the
@@ -3179,17 +3105,24 @@ export type ReviewUsageQuota = {
   profileFrom: string;
   resetOn: string;
 };
+export type ReviewUsagePlan = { id: string; name: string };
+export type ReviewUsageBreakdown = {
+  sharedCreditsMicros: number;
+  ownCreditsMicros: number;
+};
 /**
- * The settings usage card's payload: the UTC month, the two published-review
- * counts, the shared-bot row's state and the credit block. A drifted field
- * fails the parse into the card's error face instead of rendering an undefined
- * number.
+ * The Plan & Usage payload: the UTC month, the two published-review counts,
+ * the shared-bot row's state, the live plan, the month's actual consumed
+ * debits by source, and the legacy RP quota block. A drifted field fails the
+ * parse instead of rendering an undefined number.
  */
 export type ReviewUsage = {
   month: string;
   sharedReviews: number;
   ownReviews: number;
   sharedBot: "available" | "not-in-plan" | "not-designated";
+  plan: ReviewUsagePlan;
+  usageBreakdown: ReviewUsageBreakdown;
   quota: ReviewUsageQuota | null;
 };
 function parseReviewUsageQuota(value: unknown): ReviewUsageQuota | null {
@@ -3211,13 +3144,26 @@ function parseReviewUsageQuota(value: unknown): ReviewUsageQuota | null {
 }
 export function parseReviewUsage(data: unknown): ReviewUsage | null {
   if (!isRecord(data)) return null;
-  const { month, sharedReviews, ownReviews, sharedBot, quota } = data;
+  const { month, sharedReviews, ownReviews, sharedBot, plan, usageBreakdown, quota } = data;
   if (typeof month !== "string") return null;
   if (typeof sharedReviews !== "number" || typeof ownReviews !== "number") return null;
   if (sharedBot !== "available" && sharedBot !== "not-in-plan" && sharedBot !== "not-designated") return null;
+  if (!isRecord(plan) || typeof plan.id !== "string" || typeof plan.name !== "string") return null;
+  if (plan.id.length === 0 || plan.name.length === 0) return null;
+  if (!isRecord(usageBreakdown)) return null;
+  const { sharedCreditsMicros, ownCreditsMicros } = usageBreakdown;
+  if (!isCreditMicros(sharedCreditsMicros) || !isCreditMicros(ownCreditsMicros)) return null;
   const parsedQuota = quota === undefined || quota === null ? null : parseReviewUsageQuota(quota);
   if (quota !== undefined && quota !== null && parsedQuota === null) return null;
-  return { month, sharedReviews, ownReviews, sharedBot, quota: parsedQuota };
+  return {
+    month,
+    sharedReviews,
+    ownReviews,
+    sharedBot,
+    plan: { id: plan.id, name: plan.name },
+    usageBreakdown: { sharedCreditsMicros, ownCreditsMicros },
+    quota: parsedQuota,
+  };
 }
 export function splitModelChain(raw: string | null | undefined): string[] {
   if (!raw) return [];

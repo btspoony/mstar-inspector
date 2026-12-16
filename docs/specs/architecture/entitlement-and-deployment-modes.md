@@ -127,12 +127,14 @@ switch. Invalid or unset values throw — do not add a default.
 
 | Surface | `saas` | `self-hosted` |
 |---------|--------|---------------|
-| Member page plan card | shown | not rendered |
+| Members seat chip | accepted-member count; `memberCount / memberLimit` when `/api/members` reports a positive integer limit | accepted-member count only, no ratio and no plan badge |
+| Top-bar plan pill (`WorkspaceSwitcher`) | shown | suppressed |
+| Plan & Usage tab | adaptive commercial view (`Free`, `Pro`/metered, or `Unlimited`) from the live plan, `/api/settings/review-usage`, `/api/billing` and `/api/billing/ledger`; Unlimited renders no Credits amount, allowance, period, records, ledger or subscription control | tab `审查用量` / `Review usage` shows the own-bot published-review count only; no plan hero/pill, billing, Credits, ledger, subscription or shared-bot row, and no `/api/billing` or `/api/billing/ledger` request |
 | Seat cap | plan-driven | unlimited (all workspaces `unlimited`) |
 | Invite refusal for seat cap | possible | unreachable |
 | "New workspace" menu item | disabled at the free-slot cap, or when the `workspace_creation_open` flag is off ([operator admin](operator-admin-surface.md), server flags); the reason under the label names which | always allowed |
 | Operator Admin (menu + routes) | present for a listed operator | absent; routes not registered |
-| `GET /api/members` `plan` field | present | still present in the payload (single data model), never rendered |
+| `GET /api/members` `plan` field | present | still present in the payload (single data model), never rendered on Members; the top-bar `WorkspaceSwitcher` owns the plan pill |
 
 Rationale for keeping the payload field: the same endpoint and the same
 `WorkspaceSummary` shape serve both modes; branching the wire shape would double
@@ -227,7 +229,7 @@ plan); a target's `bot_id` cannot — it is written once by an INSERT
 writer of that column must consult this same function rather than add a second
 guard.
 
-The usage card's shared-bot status row reads the capability through the same
+The Plan & Usage view's shared-bot row reads the capability through the same
 resolution: `resolveWorkspacePlan` answers `sharedBotAllowed`, and
 `sharedBotAvailability` turns that answer plus "does any live `shared` bot
 exist" into one of three states. `available` = the plan grants the capability
@@ -236,11 +238,20 @@ so the reader can still act: use an own App, or move plans. `not-designated` =
 the capability is granted but no operator has shared a bot yet, so the reader
 waits for a platform operator and has nothing to buy. The two unavailable
 states never share copy because they differ in who can fix them. A plan change
-or a designation therefore moves the card on the next read with no cache,
+or a designation therefore moves the view on the next read with no cache,
 exactly as both move `checkEntitlement`'s `shared-bot` branch; `self-hosted` renders no
 shared-bot row at all, because the console that designates one is not
 registered in that mode — the absence is a property of the deployment, not a
-fourth state of the workspace.
+fourth state of the workspace. The view's commercial face is derived first
+from `boot.deploymentMode` and then from the live plan id in
+`GET /api/settings/review-usage` (`unlimited`, `free`, else metered); the same
+response adds `plan: { id, name }` and `usageBreakdown: { sharedCreditsMicros,
+ownCreditsMicros }`, the sum of actual `billing_credit_entries.consume` debits in
+the UTC review window attributed by target bot scope (non-negative safe-integer
+micro-Credits, never count × illustrative rate). Legacy `quota`, counts and
+`sharedBot` fields stay on the payload for compatibility; the tenant view never
+renders the RP `quota` block, and self-hosted returns a zero breakdown without
+reading billing data.
 
 `entitlement` stays outside both `ATTRIBUTION_EXCLUDED_STAGES` and
 `PAGING_EXCLUDED_STAGES`: its rows remain visible on the dashboard and count
@@ -509,19 +520,21 @@ Credit authorization decides whether a SaaS review may start and what it costs.
   `src/dashboard/entitlement.ts`; `memberSlotAvailable`, `freeSlotAvailable` and
   `assertSharedBotAllowed` are its internals and have no caller outside that
   module. A second decision spelling in a route, a store or the SPA is a defect.
-  `resolveWorkspacePlan` keeps its display and audit readers (switcher label,
-  members plan card, usage card, operator audit detail) — the invariant is one
-  decision site, not one caller.
+  `resolveWorkspacePlan` keeps its display and audit readers (switcher plan
+  pill, Plan & Usage view, review-usage plan, operator audit detail) — the
+  invariant is one decision site, not one caller.
 
 ## Where it lives
 
 - `src/dashboard/entitlement.ts`: `checkEntitlement` (the one decision: `member-slot`, `free-workspace-slot`, `shared-bot`, `app-count`, `review-quota`), `resolveWorkspacePlan`, `resolveWorkspacePlans`, `sharedBotAvailability`.
-- `src/dashboard/review-usage-store.ts`: `readReviewUsage` (the counts the usage card and the console's usage page read).
+- `src/dashboard/review-usage-store.ts`: `readReviewUsage` (the counts the Plan & Usage view and the console's usage page read) and `readReviewUsageBreakdown` (the UTC window's actual consumed Credits by target bot scope).
 - `src/dashboard/runtime-config-store.ts`: `getProAppLimit` / `setProAppLimit` (the `platform.pro_app_limit` setting behind the Pro App cap, audited as `runtime.pro_app_limit.set`), and the Runtime console's form over them (`src/spa/admin/RuntimePage.tsx`).
 - `src/worker/index.ts` + `src/worker/handlers.ts`: the enqueue refusal (`deliveryOutcomeFromWebhook`, `handleReviewJob`, `DeliveryRefusal`).
 - `src/dashboard/invite-store.ts`: `createInvite`, `acceptInvite`, seat/free-slot SQL guards.
 - `src/dashboard/workspace-store.ts`: `createWorkspace` and subscription writes.
 - `src/dashboard/index.ts`: members/invite routes, the target creation refusal (`targetCreateRoute`) and plan rendering.
+- `src/spa/pages/WorkspacePlanUsage.tsx` and `src/spa/pages/workspace-plan-usage-model.ts`: the adaptive Plan & Usage view and its pure commercial-state discriminator.
+- `src/spa/components/SettingsRow.tsx` and `src/spa/pages/WorkspaceSettingsPage.tsx`: the shared inline-edit configuration row, the read-only default-policy row, and the separate danger section.
 - `src/worker/env.ts`: `deploymentModeOf`.
 - `src/store/usage-store.ts`: `chargeUsage` (the one batch: the month's binding plus the priced row), `sumMonthlyRp` (a month's RP, whole or per bot), `readMonthlyRp` and `readMonthlyRpByWorkspace` (the month aggregate and its shared/own split).
 - `src/store/review-credits.ts`: `authorizeReviewExecution` (the pre-start commercial reservation) and `releaseCreditAuthorization`.

@@ -13,6 +13,7 @@ import { UsersPage as AdminUsersPage } from "../../src/spa/admin/UsersPage";
 import { WorkspacesPage as AdminWorkspacesPage } from "../../src/spa/admin/WorkspacesPage";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppSidebar } from "../../src/spa/components/AppSidebar";
+import { SettingsRow } from "../../src/spa/components/SettingsRow";
 import type { ThemeName } from "../../src/design-system/tokens";
 import { resolveTheme, tokenNames } from "../../src/design-system/tokens";
 import { t } from "../../src/i18n";
@@ -21,13 +22,9 @@ import { PullRequestsListView } from "../../src/spa/pages/AppPullRequestsTab";
 import type { AppsPayload, InsightsSummary, SettingsManagePayload, TokenUsagePayload } from "../../src/spa/pages/data";
 import { AppsView } from "../../src/spa/pages/AppsPage";
 import { LoginPage } from "../../src/spa/pages/LoginPage";
-import { MembersList, WorkspacePanel } from "../../src/spa/pages/MembersPage";
+import { MembersList, SeatChip } from "../../src/spa/pages/MembersPage";
 import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
-import {
-  SettingsView,
-  WorkspaceConcurrencyCard,
-  WorkspaceNameCard,
-} from "../../src/spa/pages/SettingsPage";
+import { SettingsView, WorkspaceNameCard } from "../../src/spa/pages/SettingsPage";
 import { SupportPage } from "../../src/spa/pages/SupportPage";
 import { WorkspaceSetupPage } from "../../src/spa/pages/WorkspaceSetupPage";
 import { withLocation } from "./browser-stub";
@@ -292,12 +289,6 @@ const MEMBER = {
   created_at: "2026-01-02T03:04:05.678Z",
 };
 
-const WORKSPACE = {
-  plan: { id: "free", name: "Free" },
-  memberLimit: 5,
-  reviewAttemptsThisMonth: 12,
-  pendingInvites: 0,
-};
 
 const SUPPORT_VIEW = {
   workspace: { id: "ws_1", name: "Acme", slug: "acme", created_at: "2026-01-01 00:00:00" },
@@ -516,17 +507,17 @@ const SURFACES: readonly Surface[] = [
   },
   {
     name: "Members",
-    marker: t("en", "members.workspaceHeading"),
+    marker: t("en", "members.membersLabel"),
     render: () =>
       renderLight(
         createElement(
           "div",
           null,
-          createElement(WorkspacePanel, {
+          createElement(SeatChip, {
             locale: "en",
-            workspace: WORKSPACE,
             memberCount: 1,
-            deploymentMode: "self-hosted",
+            memberLimit: 5,
+            deploymentMode: "saas",
           }),
           createElement(MembersList, {
             locale: "en",
@@ -549,7 +540,13 @@ const SURFACES: readonly Surface[] = [
             "div",
             { className: "flex flex-col gap-6" },
             createElement(WorkspaceNameCard, { locale: "en", storedName: "Acme" }),
-            createElement(WorkspaceConcurrencyCard, { locale: "en" }),
+            createElement(SettingsRow, {
+              locale: "en",
+              id: "workspace-default-policy",
+              title: t("en", "workspace.defaultPolicyHeading"),
+              description: t("en", "workspace.defaultPolicyDescription"),
+              value: t("en", "targets.allRepositories"),
+            }),
           ),
         ),
       ),

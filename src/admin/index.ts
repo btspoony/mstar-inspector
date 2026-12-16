@@ -32,10 +32,13 @@ import {
   LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
   LOST_REPLY_SETTLE_MAX_MS,
   LOST_REPLY_SETTLE_MIN_MS,
+  MULTI_PUSH_STRATEGIES,
   PREEMPTION_GRACE_MAX_MS,
   PREEMPTION_GRACE_MIN_MS,
   PRO_APP_LIMIT_MAX,
   PRO_APP_LIMIT_MIN,
+  RAPID_PUSH_DEBOUNCE_MAX_MS,
+  RAPID_PUSH_DEBOUNCE_MIN_MS,
   RECHECK_ASSIGNMENT_MAX,
   RECHECK_ASSIGNMENT_MIN,
   REVIEW_ATTEMPT_CAP_MAX_MS,
@@ -55,6 +58,7 @@ import {
   SWEEP_LIMITS,
   SYSTEM_CONCURRENCY_MAX,
   UnknownWorkspaceError,
+  WORKSPACE_CONCURRENCY_MAX,
   getMaintenanceMode,
   isConcurrencyValue,
   parseBillingPastDueGrace,
@@ -66,6 +70,7 @@ import {
   parseLivenessHeartbeatTimeout,
   parseLostReplySettle,
   parseMaintenanceSettings,
+  parseMultiPushSettings,
   parsePreemptionGrace,
   parseProAppLimit,
   parseRecheckAssignmentMaxBytes,
@@ -77,6 +82,7 @@ import {
   parseRuntimeSettingsRows,
   parseSweepSettings,
   parseSystemConcurrency,
+  parseWorkspaceConcurrency,
   resolveReviewRunState,
   runtimeSettingsStatement,
   setBillingPastDueGrace,
@@ -88,6 +94,7 @@ import {
   setLivenessHeartbeatTimeoutMs,
   setLostReplySettleMs,
   setMaintenanceMode,
+  setMultiPushSettings,
   setOfficialWorkspace,
   setPreemptionGraceMs,
   setProAppLimit,
@@ -98,8 +105,10 @@ import {
   setReviewSignalSettings,
   setSweepSettings,
   setSystemConcurrency,
+  setWorkspaceDefaultConcurrency,
   type CheckBudgetValues,
   type CommentClaimValues,
+  type MultiPushStrategy,
   type ReviewPlatformRead,
   type ReviewSignalValues,
   type RuntimeSettings,
@@ -362,6 +371,8 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   ]);
   const settings = snapshot.settings;
   const system = parseSystemConcurrency(settings);
+  const workspaceConcurrency = parseWorkspaceConcurrency(settings);
+  const multiPush = parseMultiPushSettings(settings);
   const proLimit = parseProAppLimit(settings);
   const billingGrace = parseBillingPastDueGrace(settings);
   const budgets = parseCheckBudgets(settings);
@@ -389,6 +400,20 @@ async function readRuntime(c: AdminContext): Promise<Response> {
     min: CONCURRENCY_MIN,
     max: SYSTEM_CONCURRENCY_MAX,
     degraded: system.degraded,
+    workspaceConcurrency: {
+      value: workspaceConcurrency.value,
+      min: CONCURRENCY_MIN,
+      max: WORKSPACE_CONCURRENCY_MAX,
+      degraded: workspaceConcurrency.degraded,
+    },
+    multiPush: {
+      strategy: multiPush.strategy,
+      debounceMs: multiPush.debounceMs,
+      strategies: MULTI_PUSH_STRATEGIES,
+      debounceMin: RAPID_PUSH_DEBOUNCE_MIN_MS,
+      debounceMax: RAPID_PUSH_DEBOUNCE_MAX_MS,
+      degraded: multiPush.degraded,
+    },
     officialWorkspaceId: snapshot.officialWorkspaceId,
     proAppLimit: {
       value: proLimit.value,
@@ -597,6 +622,8 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let concurrency: unknown;
+  let rawWorkspaceConcurrency: unknown;
+  let rawMultiPush: unknown;
   let rawBudgets: unknown;
   let rawClaim: unknown;
   let rawSignal: unknown;
@@ -618,6 +645,8 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   try {
     const body = (await c.req.json()) as {
       concurrency?: unknown;
+      workspaceConcurrency?: unknown;
+      multiPush?: unknown;
       checkBudgets?: unknown;
       commentClaim?: unknown;
       reviewSignal?: unknown;
@@ -638,6 +667,8 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       billingPastDueGraceHours?: unknown;
     };
     concurrency = body.concurrency;
+    rawWorkspaceConcurrency = body.workspaceConcurrency;
+    rawMultiPush = body.multiPush;
     rawBudgets = body.checkBudgets;
     rawClaim = body.commentClaim;
     rawSignal = body.reviewSignal;
@@ -670,6 +701,8 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   if (
     [
       concurrency,
+      rawWorkspaceConcurrency,
+      rawMultiPush,
       rawBudgets,
       rawClaim,
       rawSignal,
@@ -692,10 +725,84 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
+          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
       },
       400,
     );
+  }
+  if (rawWorkspaceConcurrency !== undefined) {
+    const value =
+      typeof rawWorkspaceConcurrency === "object" &&
+      rawWorkspaceConcurrency !== null &&
+      !Array.isArray(rawWorkspaceConcurrency) &&
+      "value" in rawWorkspaceConcurrency
+        ? rawWorkspaceConcurrency.value
+        : undefined;
+    if (typeof value !== "number") {
+      return c.json(
+        {
+          error: `body must be { workspaceConcurrency: { value: <integer in ${CONCURRENCY_MIN}..${WORKSPACE_CONCURRENCY_MAX}> } }`,
+        },
+        400,
+      );
+    }
+    try {
+      const saved = await setWorkspaceDefaultConcurrency(db, value, login);
+      return c.json({
+        workspaceConcurrency: {
+          value: saved,
+          min: CONCURRENCY_MIN,
+          max: WORKSPACE_CONCURRENCY_MAX,
+          degraded: false,
+        },
+      });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawMultiPush !== undefined) {
+    const group =
+      typeof rawMultiPush === "object" &&
+      rawMultiPush !== null &&
+      !Array.isArray(rawMultiPush)
+        ? rawMultiPush
+        : null;
+    if (
+      group === null ||
+      !("strategy" in group) ||
+      !("debounceMs" in group) ||
+      typeof group.strategy !== "string" ||
+      typeof group.debounceMs !== "number"
+    ) {
+      return c.json(
+        {
+          error:
+            "body must be { multiPush: { strategy: 'preempt' | 'coalesce_wait', debounceMs: <integer in 0..60000> } }",
+        },
+        400,
+      );
+    }
+    try {
+      const saved = await setMultiPushSettings(
+        db,
+        { strategy: group.strategy as MultiPushStrategy, debounceMs: group.debounceMs },
+        login,
+      );
+      return c.json({
+        multiPush: {
+          strategy: saved.strategy,
+          debounceMs: saved.debounceMs,
+          strategies: MULTI_PUSH_STRATEGIES,
+          debounceMin: RAPID_PUSH_DEBOUNCE_MIN_MS,
+          debounceMax: RAPID_PUSH_DEBOUNCE_MAX_MS,
+          degraded: false,
+        },
+      });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
   }
   if (rawMaintenance !== undefined) {
     const mode = maintenanceBody(rawMaintenance);
