@@ -4,12 +4,12 @@
  * an explicit, reviewable regeneration commit.
  *
  * Source: pinned models.dev snapshot
- * `scripts/provider-catalog/inputs/models.dev-2026-12-16.json` (fetched 2026-12-16
+ * `scripts/provider-catalog/inputs/models.dev-2026-12-17.json` (fetched 2026-12-17
  * from https://models.dev/api.json; the `api` field carries the base URL)
  * + the omp-facing override table in the generator (labels / env-name
  * contract / workers-ai template) + the vendored omp provider snapshot
- * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.7.0,
- * extracted 2026-12-16). Runtime is fully static: zero network,
+ * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.7.1,
+ * extracted 2026-12-17). Runtime is fully static: zero network,
  * zero ai-sdk runtime dependencies — the Worker, the dashboard, and the
  * sandbox image only import this module. PURE DATA + pure derivations:
  * zero imports of any kind.
@@ -57,7 +57,7 @@
  *   - catalog-only omp rows (6) — the vendor's native protocols are
  *     outside the custom-declaration set, so the row is discoverable but never materializable:
  *     google, openrouter, cloudflare-ai-gateway, liquid, ollama-cloud, azure
- * omp provider union (omp 19.7.0, vendored 2026-12-16 — every omp
+ * omp provider union (omp 19.7.1, vendored 2026-12-17 — every omp
  * API-key provider id names its rule; 116 providers → 57 template rows):
  *   - (a) already in the catalog (builtin or template) (8): zai-coding-plan, perplexity, modal, siliconflow, siliconflow-cn, cloudflare-workers-ai, amazon-bedrock, google-vertex
  *   - (b) naming alias of an existing catalog row, including the builtin's runtime id
@@ -964,8 +964,12 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "anthropic/claude-sonnet-5-5",
       "deepseek/deepseek-flash",
       "deepseek/deepseek-v4-pro",
+      "gemini/gemini-3.5-flash-lite",
       "gemini/gemini-3.8-flash",
       "gemini/gemini-4-argon",
+      "gemini/gemini-4-carbon",
+      "gemini/gemini-4-hydrogen",
+      "gemini/gemini-4-neon",
       "openai/gpt-5.6-luna",
       "openai/gpt-5.6-sol",
       "openai/gpt-5.6-terra",
@@ -1135,6 +1139,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "vanchin/deepseek-v4-pro",
       "vanchin/deepseek-v4-pro-0813",
       "vanchin/deepseek-v4.1-flash",
+      "vanchin/deepseek-v4.1-flash-1214",
       "xiaomi/mimo-v2.6-pro-ultraspeed"
     ],
     "doc": "https://www.alibabacloud.com/help/en/model-studio/models"
@@ -1463,7 +1468,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "MiniCPM-V-4.7-35B-A3B",
       "MiniCPM5-2B",
       "Qwen3.8-27B",
-      "Qwen3.8-Flash-Next"
+      "Qwen3.8-Flash-Next",
+      "Qwen4-35B-A3B"
     ],
     "doc": "https://developer.amd.com.cn/radeon/tokenfactory"
   },
@@ -1714,6 +1720,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "gpt-6.1-terra",
       "gpt-6.2-astra",
       "gpt-6.2-sol",
+      "gpt-6.3-astra",
       "gpt-chat-latest",
       "gpt-image-1-mini",
       "gpt-image-1.5",
@@ -2011,7 +2018,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "baseUrl": "https://api-sherlock.cloudferro.com/openai/v1/",
     "api": "openai-completions",
     "models": [
-      "MiniMaxAI/MiniMax-M2.5",
       "meta-llama/Llama-3.3-70B-Instruct",
       "openai/gpt-oss-120b",
       "speakleash/Bielik-11B-v3.0-Instruct",
@@ -2304,6 +2310,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "gpt-6.1-terra",
       "gpt-6.2-astra",
       "gpt-6.2-sol",
+      "gpt-6.3-astra",
       "gpt-oss-120b",
       "gpt-oss-20b",
       "gpt-oss-safeguard-120b",
@@ -2560,6 +2567,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "databricks-llama-4-maverick",
       "databricks-meta-llama-3-1-8b-instruct",
       "databricks-meta-llama-3-3-70b-instruct",
+      "databricks-qwen3-next-80b-a3b-instruct",
+      "databricks-qwen35-122b-a10b",
       "system.ai.claude-fable-5-2",
       "system.ai.gemini-4-carbon",
       "system.ai.gemini-4-hydrogen",
@@ -2855,7 +2864,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "glm-5.1",
       "glm-5.2",
       "glm-5.3",
-      "glm-5.3-fast",
       "glm-5.3-flash",
       "glm-5.3-flashx",
       "glm-5.3-flashx-legal",
@@ -2935,7 +2943,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "kimi-k2.7-code",
       "kimi-k2.7-code-highspeed",
       "kimi-k3",
-      "kimi-k3-fast",
       "kimi-k3.1-pro",
       "kimi-k3.1-pro-highspeed",
       "llama-3.1-70b-instruct",
@@ -3066,6 +3073,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "deepseek-v4-pro",
       "deepseek-v4-pro-0813",
       "fugu-max",
+      "fugu-max-v2-0",
       "fugu-ultra-v1-0",
       "fugu-ultra-v1-1",
       "fugu-ultra-v2-0",
@@ -3313,6 +3321,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "accounts/fireworks/models/kimi-k3p1-pro",
       "accounts/fireworks/models/minimax-m3",
       "accounts/fireworks/models/minimax-m3p1-flash",
+      "accounts/fireworks/models/minimax-m4",
       "accounts/fireworks/models/muse-spark-open",
       "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
       "accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b",
@@ -3698,6 +3707,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "deepseek-v4-flash-0731",
       "deepseek-v4.1-flash",
       "deepseek-v4.1-flash-1017",
+      "deepseek-v4.1-flash-1214",
       "devstral-2-123b-instruct-2512",
       "gemma-3-27b-it",
       "gemma4",
@@ -4518,6 +4528,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "kimi-k2-7-code",
       "kimi-k3",
       "kimi-k3-1-pro",
+      "kimi-k3-1-pro-abliterated",
       "lyria-3-5",
       "mimo-v2-6-flash",
       "mimo-v2-6-pro",
@@ -4939,12 +4950,11 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "mistral-small-2506",
       "mistral-small-2603",
       "muse-ember-1.0",
+      "muse-ember-1.1",
       "muse-glimmer-30b",
       "muse-spark-1.1",
       "muse-spark-1.2",
-      "muse-spark-1.2-contributor",
       "muse-spark-1.3",
-      "muse-spark-1.3-contributor",
       "muse-spark-open",
       "muse-wonder-1.0",
       "nemotron-3-ultra-550b",
@@ -5160,6 +5170,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "canopywave/deepseek-v4-flash-0731",
       "canopywave/deepseek-v4-pro-0813",
       "canopywave/deepseek-v4.1-flash-1017",
+      "canopywave/deepseek-v4.1-flash-1214",
+      "canopywave/deepseek-v4.1-flash-latest",
       "canopywave/glm-5.2",
       "canopywave/glm-5.3",
       "canopywave/glm-5.3-flash",
@@ -5176,9 +5188,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "cloudflare/inkling-2-small",
       "consensusprotocol/deepseek-v4-flash",
       "consensusprotocol/deepseek-v4.1-flash",
-      "consensusprotocol/deepseek-v4.1-flash-1017",
-      "consensusprotocol/deepseek-v4.1-flash-1214",
-      "consensusprotocol/deepseek-v4.1-flash-latest",
       "consensusprotocol/deepseek-v4.1-flash-uncensored",
       "consensusprotocol/gemma-4-31b-it",
       "consensusprotocol/glm-5.3-flash",
@@ -5289,9 +5298,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "inference.net/kimi-k3.1-pro-cyber",
       "inference.net/minimax-m3.1-flash",
       "luminal/deepseek-v4.1-flash",
-      "meta-contributor/muse-spark-1.2-contributor",
-      "meta-contributor/muse-spark-1.3-contributor",
       "meta/muse-ember-1.0",
+      "meta/muse-ember-1.1",
       "meta/muse-spark-1.1",
       "meta/muse-spark-1.2",
       "meta/muse-spark-1.3",
@@ -5466,6 +5474,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "together-ai/beam-1.0-501b-a23b",
       "together-ai/deepseek-v4.1-flash",
       "together-ai/deepseek-v4.1-flash-1017",
+      "together-ai/deepseek-v4.1-flash-1214",
+      "together-ai/deepseek-v4.1-flash-latest",
       "together-ai/glm-4.7",
       "together-ai/glm-5.3",
       "together-ai/glm-5.3-flash",
@@ -5682,6 +5692,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "models": [
       "deepseek/deepseek-v4-flash-0731",
       "deepseek/deepseek-v4.1-flash",
+      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-1214",
       "minimax/minimax-m3.1-flash",
       "moonshotai/kimi-k2.7-code",
       "moonshotai/kimi-k3.1-pro",
@@ -5749,6 +5761,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "baseUrl": "https://api.melious.ai/v1",
     "api": "openai-completions",
     "models": [
+      "amazon-ergo",
       "deepseek-v4-flash-0731",
       "deepseek-v4.1-flash",
       "deepseek-v4.1-flash-1017",
@@ -5756,7 +5769,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "glm-5.3",
       "glm-5.3-flash",
       "kimi-k2.6",
-      "kimi-k2.7-code"
+      "kimi-k2.7-code",
+      "kimi-k3.1-pro"
     ],
     "doc": "https://melious.ai/docs/reference/models"
   },
@@ -6167,13 +6181,17 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "api": "openai-completions",
     "models": [
       "MiniMax-M2.7:web",
+      "bytedance-seed-2-0-code",
       "deepseek-v4-flash:web",
       "gemma-4-31b:web",
+      "glm-5.2:web",
+      "gpt-5-4-mini",
       "gpt-5-6-luna",
       "gpt-oss-120b",
       "kimi-k2.7-code:web",
       "qwen3-235b:web",
       "qwen3-coder-480b-a35b-instruct",
+      "venice-uncensored",
       "z-ai-glm-5-3-flash"
     ],
     "doc": "https://moneo.one/api.html"
@@ -6563,8 +6581,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "lyber/deepseek-v4.1-flash-1214-abliterated:thinking",
       "lyber/ergo-abliterated",
       "lyber/kimi-k3.1-pro-abliterated",
-      "lyber/ling-3.1-flash-abliterated",
-      "lyber/ling-3.2-flash-abliterated",
       "meganova-ai/manta-flash-1.0",
       "meganova-ai/manta-mini-1.0",
       "meganova-ai/manta-pro-1.0",
@@ -6581,9 +6597,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "meta/muse-glimmer-30b",
       "meta/muse-spark-1.1",
       "meta/muse-spark-1.2",
-      "meta/muse-spark-1.2-contributor",
       "meta/muse-spark-1.3",
-      "meta/muse-spark-1.3-contributor",
       "meta/muse-spark-open",
       "meta/muse-wonder",
       "microsoft/wizardlm-2-8x22b",
@@ -6934,6 +6948,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "black-forest-labs/FLUX.2-klein-4B",
       "deepseek-ai/DeepSeek-V4.1-Flash-1017",
       "deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated",
+      "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated",
       "deepseek/deepseek-v3.2",
       "deepseek/deepseek-v4.1-flash-1017",
       "google/gemini-2.5-flash-lite",
@@ -6945,7 +6961,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "google/gemini-4-neon",
       "moonshotai/kimi-k2.6",
       "moonshotai/kimi-k3",
-      "moonshotai/kimi-k3.1-pro",
       "openai/gpt-4.1",
       "openai/gpt-4.1-mini",
       "openai/gpt-5.1",
@@ -7239,7 +7254,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "zai-org/glm-5.2",
       "zai-org/glm-5.3",
       "zai-org/glm-5.3-flash",
-      "zai-org/glm-5.3-flashX"
+      "zai-org/glm-5.3-flashX",
+      "zai-org/glm-5.4"
     ],
     "doc": "https://novita.ai/docs/guides/introduction"
   },
@@ -8174,6 +8190,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "api": "openai-completions",
     "models": [
       "deepseek-ocr-2",
+      "deepseek-v4.1-flash",
       "glm-5.3",
       "glm-5.3-flash",
       "glm-flash-latest",
@@ -8495,6 +8512,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "gpt-6.2-sol@eu",
       "gpt-6.2-sol@us",
       "gpt-6.3-astra",
+      "gpt-6.3-astra@eu",
       "grok-4.2-beta",
       "grok-4.3",
       "grok-4.5",
@@ -8766,9 +8784,11 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "models": [
       "deepseekv4.1-flash-1017",
       "deepseekv4.1-flash-1017-interactive",
+      "deepseekv4.1-flash-1214",
       "gemma4",
       "glm5.3",
       "glm5.3-flash",
+      "qwen38-27b",
       "sarvam-105b",
       "sarvam-105b-conversations"
     ],
@@ -9534,6 +9554,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "deepseek/deepseek-v4-pro-0813",
       "deepseek/deepseek-v4.1-flash",
       "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-1214",
       "minimax/minimax-m2.5",
       "minimax/minimax-m3",
       "moonshotai/kimi-k2.5",
@@ -9605,6 +9626,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "baseUrl": "https://api.therouter.ai/v1",
     "api": "openai-completions",
     "models": [
+      "anthropic/claude-haiku-4.5",
       "openai/gpt-4o-mini"
     ],
     "doc": "https://therouter.ai/docs/quickstart/"
@@ -9669,6 +9691,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "api": "openai-completions",
     "models": [
       "deepseek-v4-1-flash",
+      "deepseek-v4-1-flash-1214",
       "gemma4-31b",
       "glm-5-3",
       "gpt-oss-120b",
@@ -10264,6 +10287,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "inference-net/schematron-v2-small",
       "inference-net/schematron-v2-turbo",
       "interfaze/interfaze-beta",
+      "juice/juice-1",
       "klingai/kling-v2.5-turbo-i2v",
       "klingai/kling-v2.5-turbo-t2v",
       "klingai/kling-v2.6-i2v",
@@ -10286,9 +10310,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "meta/muse-image-1.0",
       "meta/muse-spark-1.1",
       "meta/muse-spark-1.2",
-      "meta/muse-spark-1.2-contributor",
       "meta/muse-spark-1.3",
-      "meta/muse-spark-1.3-contributor",
       "meta/muse-spark-open",
       "meta/muse-wonder-1.0",
       "microsoft/mai-image-2.6",
@@ -10587,11 +10609,11 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "baseUrl": "https://ark.cn-beijing.volces.com/api/v3",
     "api": "openai-completions",
     "models": [
-      "deepseek-v4-1-flash-1214-261214",
-      "deepseek-v4-1-flash-1214-economy-261214",
       "deepseek-v4-1-flash-260910",
       "deepseek-v4-1-flash-261017",
+      "deepseek-v4-1-flash-261214",
       "deepseek-v4-1-flash-economy-261017",
+      "deepseek-v4-1-flash-economy-261214",
       "deepseek-v4-flash-ga-260731",
       "deepseek-v4-pro-ga-260813",
       "doubao-seed-2-0-lite-260428",
