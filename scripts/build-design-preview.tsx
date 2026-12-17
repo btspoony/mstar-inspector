@@ -22,9 +22,11 @@
  * *new* component, in `primitives/` or in `patterns/`; the matrix rule catches
  * a dropped or duplicated prototype/plan-state/theme cell.
  *
- * The page carries no compiled Tailwind — the classes in the markup are inert
- * here — so the component section is a structural proof (every export renders
- * and is accounted for in both themes), not a pixel reference.
+ * The matrix cells carry real compiled Tailwind utilities generated on the fly
+ * from the repo's `shadcn-theme.css` bridge onto the semantic token variables,
+ * so each cell renders like the console without a network asset or build
+ * dependency. The token/component gallery above remains a structural proof
+ * (every export renders and is accounted for in both themes).
  *
  * The output is build material, not shipped code: `dist/` is untracked and
  * only `dist/spa/` is served. Output is byte-stable across runs: fixed fixture
@@ -35,9 +37,10 @@
  *   bun scripts/build-design-preview.tsx            # write dist/design-preview.html
  *   bun scripts/build-design-preview.tsx --check    # exit 1 when an entry is missing
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { compile } from "@tailwindcss/node";
 import type { ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -809,17 +812,82 @@ function sharedSection(): string[] {
   ];
 }
 
+const MATRIX_HTML: readonly string[] = PREVIEW_MATRIX_CELLS.map((cell) =>
+  renderToStaticMarkup(PREVIEW_RENDERERS[cell.prototype](cell)),
+);
+
+const SHADCN_THEME_PATH = path.join(ROOT, "src/spa/styles/shadcn-theme.css");
+const CSS_COMMENT = /\/\*[\s\S]*?\*\//g;
+
+function cssDeclarations(block: string): Map<string, string> {
+  const declarations = new Map<string, string>();
+  for (const match of block.replace(CSS_COMMENT, "").matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    declarations.set(match[1] as string, (match[2] as string).trim());
+  }
+  return declarations;
+}
+
+/**
+ * Tailwind's `@theme inline` keys are declared by `shadcn-theme.css` against
+ * the `:root` bridge (`--primary: var(--button-primary-bg)`). Inline the bridge
+ * values so utilities reference the semantic tokens directly and keep
+ * resolving inside each cell's `data-theme` scope.
+ */
+function matrixThemeCss(): string {
+  const stylesheet = readFileSync(SHADCN_THEME_PATH, "utf8").replace(CSS_COMMENT, "");
+  const rootBlock = /:root\s*\{([\s\S]*?)\}/.exec(stylesheet)?.[1];
+  const themeBlock = /@theme\s+inline\s*\{([\s\S]*?)\}/.exec(stylesheet)?.[1];
+  if (rootBlock === undefined || themeBlock === undefined) {
+    throw new Error("src/spa/styles/shadcn-theme.css must declare :root and @theme inline blocks");
+  }
+  const bridge = cssDeclarations(rootBlock);
+  const theme = cssDeclarations(themeBlock);
+  const lines: string[] = [];
+  for (const [name, rawValue] of theme) {
+    const referenced = /^var\((--[a-z0-9-]+)\)$/i.exec(rawValue);
+    const value =
+      referenced !== null && bridge.has(referenced[1] as string)
+        ? (bridge.get(referenced[1] as string) as string)
+        : rawValue;
+    lines.push(`  ${name}: ${value};`);
+  }
+  const darkVariant = /@custom-variant\s+dark\s+\([^;]*\);/.exec(stylesheet)?.[0];
+  return [
+    '@import "tailwindcss/theme.css" layer(theme);',
+    '@import "tailwindcss/utilities.css" layer(utilities);',
+    ...(darkVariant === undefined ? [] : [darkVariant]),
+    "@theme inline {",
+    ...lines,
+    "}",
+  ].join("\n");
+}
+
+function matrixClassCandidates(markup: string): string[] {
+  const names = new Set<string>();
+  for (const match of markup.matchAll(/\bclass="([^"]*)"/g)) {
+    const value = decodeHtml(match[1] as string);
+    for (const name of value.split(/\s+/)) {
+      if (name.length > 0) names.add(name);
+    }
+  }
+  return [...names].sort();
+}
+
+async function compileMatrixCss(markup: string): Promise<string> {
+  const compiler = await compile(matrixThemeCss(), { base: ROOT, onDependency() {} });
+  return compiler.build(matrixClassCandidates(markup));
+}
+
+const MATRIX_CSS = await compileMatrixCss(MATRIX_HTML.join("\n"));
+
 function matrixSection(): string[] {
-  const cells = PREVIEW_MATRIX_CELLS.map((cell) =>
-    renderToStaticMarkup(PREVIEW_RENDERERS[cell.prototype](cell)),
-  );
   return [
     "<!-- preview-matrix -->",
     '<section class="preview-matrix" data-theme="dark">',
     "<h1>Prototype × plan-state × theme matrix</h1>",
     `<p>${PREVIEW_MATRIX_CELLS.length} static fixture cells — ${PREVIEW_PROTOTYPES.length} prototypes × ${PREVIEW_PLAN_STATES.length} plan states × ${PREVIEW_THEMES.length} themes, fixed data only.</p>`,
     '<div class="preview-grid">',
-    ...cells,
+    ...MATRIX_HTML,
     "</div>",
     "</section>",
     "<!-- /preview-matrix -->",
@@ -840,7 +908,7 @@ export function buildPreview(): string {
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     "<title>Design system preview</title>",
-    `<style>\n${PAGE_CSS}\n${THEMES.map(themeStyle).join("\n")}\n${operatorStyle()}\n</style>`,
+    `<style>\n${PAGE_CSS}\n${THEMES.map(themeStyle).join("\n")}\n${operatorStyle()}\n${MATRIX_CSS}\n</style>`,
     "</head>",
     "<body>",
     ...THEMES.flatMap((theme) => themeSection(theme)),
