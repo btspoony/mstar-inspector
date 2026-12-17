@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { t } from "../../src/i18n";
 import { App } from "../../src/spa/admin/main";
 import type { SpaBoot } from "../../src/spa/boot";
 import { installDom } from "./dom";
@@ -70,6 +71,17 @@ describe("admin App locale plumbing", () => {
     expect(localeInput(form).value).toBe("en");
     expect(form.querySelector("button")?.textContent).toBe("EN");
     await cleanup();
+  });
+
+  test("admin save labels use the shared verb-only copy in both locales", () => {
+    for (const key of [
+      "admin.runtime.reconcileSave",
+      "admin.runtime.sweepSave",
+      "admin.workspaces.slugSave",
+    ] as const) {
+      expect(t("en", key)).toBe("Save");
+      expect(t("zh_CN", key)).toBe("保存");
+    }
   });
 
   test("an en boot renders the shell in English", async () => {

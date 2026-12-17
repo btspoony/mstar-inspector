@@ -159,7 +159,61 @@ describe("ProviderModelsDialog", () => {
         ["m-3", true],
         ["m-4", false],
       ]);
+      expect(view.saveButton()?.disabled).toBe(true);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("save stays disabled while clean, enables on change, and disables again when reverted", async () => {
+    const view = await mount({ catalogModelIds: CATALOG, storedModelIds: ["m-1"] });
+    try {
+      expect(view.saveButton()?.disabled).toBe(true);
+      const form = view.dialog()?.querySelector("form");
+      await act(async () => {
+        form?.dispatchEvent(
+          new view.win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event,
+        );
+      });
+      expect(view.calls).toHaveLength(0);
+
+      await view.click(view.checkboxes()[1]);
       expect(view.saveButton()?.disabled).toBe(false);
+      await view.click(view.checkboxes()[1]);
+      expect(view.saveButton()?.disabled).toBe(true);
+
+      await view.click(view.detailsToggle());
+      await view.type(view.field("m-1", "name"), "Renamed");
+      expect(view.saveButton()?.disabled).toBe(false);
+      await view.type(view.field("m-1", "name"), "");
+      expect(view.saveButton()?.disabled).toBe(true);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("a draft edit on a model that is then deselected does not keep save enabled", async () => {
+    const view = await mount({ catalogModelIds: CATALOG, storedModelIds: ["m-1"] });
+    try {
+      await view.click(view.checkboxes()[1]);
+      await view.click(view.detailsToggle());
+      await view.choose(view.detailSelect(), "m-2");
+      await view.type(view.field("m-2", "name"), "Draft name");
+      expect(view.saveButton()?.disabled).toBe(false);
+
+      await view.click(view.checkboxes()[1]);
+      expect(view.saveButton()?.disabled).toBe(true);
+      const form = view.dialog()?.querySelector("form");
+      await act(async () => {
+        form?.dispatchEvent(
+          new view.win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event,
+        );
+      });
+      expect(view.calls).toHaveLength(0);
+
+      await view.click(view.checkboxes()[1]);
+      expect(view.saveButton()?.disabled).toBe(false);
+      expect(view.field("m-2", "name")?.value).toBe("Draft name");
     } finally {
       await view.cleanup();
     }
@@ -172,12 +226,13 @@ describe("ProviderModelsDialog", () => {
       expect(boxes).toHaveLength(5);
       const legacy = boxes.find((box) => box.nextElementSibling?.textContent === "legacy-model");
       expect(legacy?.checked).toBe(true);
+      await view.click(view.checkboxes()[1]);
       await view.click(view.saveButton());
       expect(view.calls).toEqual([
         {
           op: "update-provider-models",
           provider: "my-gateway",
-          model_ids: "m-1,legacy-model",
+          model_ids: "m-1,legacy-model,m-2",
           models_meta: JSON.stringify({}),
         },
       ]);
@@ -218,12 +273,13 @@ describe("ProviderModelsDialog", () => {
       expect(view.field("m-1", "maxTokens")?.value).toBe("8192");
       expect(view.field("m-1", "name")?.value).toBe("Model One");
       expect(view.dialog()?.textContent).not.toContain(t(locale, "settings.providers.models.sizesUnstated"));
+      await view.click(view.checkboxes()[1]);
       await view.click(view.saveButton());
       expect(view.calls).toEqual([
         {
           op: "update-provider-models",
           provider: "my-gateway",
-          model_ids: "m-1",
+          model_ids: "m-1,m-2",
           models_meta: JSON.stringify(stored),
         },
       ]);
@@ -247,12 +303,13 @@ describe("ProviderModelsDialog", () => {
         t(locale, "settings.providers.models.sizesFromCatalog", { snapshot: "2026-11-13" }),
       );
       expect(view.dialog()?.textContent).not.toContain(t(locale, "settings.providers.models.sizesUnstated"));
+      await view.click(view.checkboxes()[1]);
       await view.click(view.saveButton());
       expect(view.calls).toEqual([
         {
           op: "update-provider-models",
           provider: "my-gateway",
-          model_ids: "m-1",
+          model_ids: "m-1,m-2",
           models_meta: JSON.stringify({}),
         },
       ]);
@@ -318,12 +375,13 @@ describe("ProviderModelsDialog", () => {
       await view.click(view.detailsToggle());
       expect(view.field("m-1", "contextWindow")?.value).toBe("111");
       expect(view.field("m-1", "maxTokens")?.value).toBe("22");
+      await view.click(view.checkboxes()[1]);
       await view.click(view.saveButton());
       expect(view.calls).toEqual([
         {
           op: "update-provider-models",
           provider: "my-gateway",
-          model_ids: "m-1",
+          model_ids: "m-1,m-2",
           models_meta: JSON.stringify({ "m-1": { contextWindow: 111 } }),
         },
       ]);
@@ -539,6 +597,7 @@ describe("ProviderModelsDialog", () => {
       onSettings: async () => notice("error", "The provider rejected the rewrite."),
     });
     try {
+      await view.click(view.checkboxes()[1]);
       await view.click(view.saveButton());
       expect(view.dialog()).not.toBeNull();
       expect(view.dialog()?.textContent).toContain("The provider rejected the rewrite.");
@@ -602,6 +661,27 @@ describe("ProviderModelsDialog", () => {
       await view.cleanup();
     }
   });
+
+  test("the single primary save is verb-only and swaps to the saving face in flight", async () => {
+    const gate = Promise.withResolvers<OpNotice>();
+    const view = await mount({
+      catalogModelIds: CATALOG,
+      storedModelIds: ["m-1"],
+      onSettings: () => gate.promise,
+    });
+    try {
+      expect(view.saveButton()?.textContent).toBe(t(locale, "common.save"));
+      await view.click(view.checkboxes()[1]);
+      expect(view.saveButton()?.disabled).toBe(false);
+      await view.click(view.saveButton());
+      expect(view.saveButton()?.textContent).toBe(t(locale, "common.saving"));
+      expect(view.saveButton()?.disabled).toBe(true);
+      await act(async () => gate.resolve(notice("success", "stored")));
+      await act(async () => {});
+    } finally {
+      await view.cleanup();
+    }
+  });
 });
 
 describe("ProviderModelsDialog — sizes no catalogue states", () => {
@@ -622,11 +702,13 @@ describe("ProviderModelsDialog — sizes no catalogue states", () => {
   test("both size fields start blank and neither is a save precondition", async () => {
     const view = await mount({ catalogModelIds: CATALOG, storedModelIds: ["m-1"], catalogLimits: {} });
     try {
+      expect(view.saveButton()?.disabled).toBe(true);
       await view.click(view.detailsToggle());
       expect(view.field("m-1", "contextWindow")?.value).toBe("");
       expect(view.field("m-1", "maxTokens")?.value).toBe("");
       expect(view.field("m-1", "contextWindow")?.required).toBe(false);
       expect(view.field("m-1", "maxTokens")?.required).toBe(false);
+      await view.click(view.checkboxes()[1]);
       expect(view.saveButton()?.disabled).toBe(false);
     } finally {
       await view.cleanup();
@@ -637,12 +719,13 @@ describe("ProviderModelsDialog — sizes no catalogue states", () => {
     const view = await mount({ catalogModelIds: CATALOG, storedModelIds: ["m-1"], catalogLimits: {} });
     try {
       await view.click(view.detailsToggle());
+      await view.click(view.checkboxes()[1]);
       await view.click(view.saveButton());
       expect(view.calls).toEqual([
         {
           op: "update-provider-models",
           provider: "my-gateway",
-          model_ids: "m-1",
+          model_ids: "m-1,m-2",
           models_meta: JSON.stringify({}),
         },
       ]);
@@ -681,12 +764,13 @@ describe("ProviderModelsDialog — sizes no catalogue states", () => {
       await view.click(view.detailsToggle());
       expect(view.field("m-1", "contextWindow")?.value).toBe("200000");
       expect(view.field("m-1", "maxTokens")?.value).toBe("");
+      await view.click(view.checkboxes()[1]);
       await view.click(view.saveButton());
       expect(view.calls).toEqual([
         {
           op: "update-provider-models",
           provider: "my-gateway",
-          model_ids: "m-1",
+          model_ids: "m-1,m-2",
           models_meta: JSON.stringify({ "m-1": { contextWindow: 200000 } }),
         },
       ]);

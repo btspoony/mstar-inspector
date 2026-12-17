@@ -2321,7 +2321,7 @@ describe("Workspaces screen", () => {
 
     const save = () =>
       [...surface.win.document.querySelectorAll('[data-slot="dialog-content"] button')].find(
-        (button) => button.textContent === "Save slug",
+        (button) => button.textContent === "Save",
       ) as unknown as HTMLButtonElement | undefined;
     expect(save()?.disabled).toBe(true);
     await surface.type('[data-slot="dialog-content"] input', "acme-hq");

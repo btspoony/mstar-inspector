@@ -172,7 +172,6 @@ export const en = {
     overridesHint: "Leave blank to use the default ceiling.",
     overridesEmpty: "No per-workspace ceiling yet.",
     overrideWorkspace: "Workspace id",
-    overrideSave: "Save ceiling",
     overrideClearLabel: "Clear",
     overrideClear: "Clear the ceiling for {workspace}",
     overrideInvalid: "Enter a number of Credits greater than 0, or leave blank.",
@@ -1005,7 +1004,6 @@ export const en = {
     noProviderMatch: 'No providers match "{query}".',
     catalogTruncated: "{count} providers — showing the first {cap}. Keep typing to narrow.",
     modelChainField: "Model chain",
-    saveChain: "Save model chain",
     moveChainUp: "Move this selector up",
     moveChainDown: "Move this selector down",
     providerId: "Provider id",
@@ -1017,7 +1015,6 @@ export const en = {
     selectApi: "Select an API…",
     roleHintReviewSeat: "quick + default review seats",
     roleHintDeep: "deep review seat",
-    saveRoleModels: "Save seat chains",
     pauseReviews: "Pause reviews",
     resumeReviews: "Resume reviews",
     disconnected: "This App is disconnected — enable it to review.",
@@ -1189,6 +1186,12 @@ export const en = {
       "This App is the platform App every Free workspace reviews through. Choose another default App before disabling it.",
     providers: {
       title: "Providers",
+      api: {
+        anthropicMessages: "Anthropic Messages API",
+        openaiCompletions: "OpenAI Completions API",
+        openaiResponses: "OpenAI Responses API",
+        typesafe: "TypeSafe API",
+      },
       status: {
         ok: "Verified",
         reachable: "Endpoint reachable",
@@ -1227,7 +1230,6 @@ export const en = {
         counter: "{selected} / {max} selected — at most {max} model ids per provider.",
         capReached: "At the {max}-model cap — uncheck one to add another.",
         noMatch: 'No models match "{query}".',
-        save: "Save models",
         detailsToggle: "Edit model details",
         detailsSelectLabel: "Model to edit",
         requirements:
@@ -1260,7 +1262,6 @@ export const en = {
       stepConfigure: "Configure",
       back: "Back",
       verifying: "Verifying…",
-      saving: "Saving…",
       addKeyTo: "Add a key to {label}",
       keyUsage: "{count} of {limit} keys stored.",
       keyLimitReached: "This provider already holds {limit} keys — remove one before adding another.",
@@ -1361,7 +1362,6 @@ export const en = {
     runtimeHarnessCopy:
       "The {id} runtime harness mounted in the review sandbox; model config is loaded at run time.",
     runtimeHarnessValue: "Reviews for this App run under the {id} runtime harness.",
-    saveRuntimeHarness: "Save runtime harness",
     appInfo: "GitHub App",
     appInfoCopy: "GitHub identity and connection details.",
     appInfoAppId: "App ID: {id}",

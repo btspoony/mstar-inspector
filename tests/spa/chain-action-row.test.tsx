@@ -25,7 +25,7 @@ describe("I-000647: the chain editor's action row hangs off the trailing edge", 
     const row = await withMarkup(panelHtml(), (container) => {
       const find = (label: string) =>
         [...container.querySelectorAll("button")].find((node) => node.textContent === label) ?? null;
-      const save = find(t("en", "settings.saveChain"));
+      const save = find(t("en", "common.save"));
       const add = find(t("en", "settings.addToChain"));
       const picker = container.querySelector('[role="combobox"]');
       expect(save).not.toBeNull();
@@ -39,6 +39,6 @@ describe("I-000647: the chain editor's action row hangs off the trailing edge", 
 
     expect(row.classes).toContain("justify-end");
     expect(row.classes).toContain("flex-wrap");
-    expect(row.label).toBe(t("en", "settings.saveChain"));
+    expect(row.label).toBe(t("en", "common.save"));
   });
 });

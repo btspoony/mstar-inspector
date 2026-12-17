@@ -83,9 +83,11 @@ async function mount(stored: string) {
     saved,
     labelled,
     rowSelectors,
+    buttons,
     click,
+    saveButton: () => buttons().find((button) => button.textContent === t("en", "common.save")),
     save: async () => {
-      const save = buttons().find((button) => button.textContent === t("en", "settings.saveChain"));
+      const save = buttons().find((button) => button.textContent === t("en", "common.save"));
       if (save === undefined) throw new Error("save button is missing");
       await click(save);
     },
@@ -123,6 +125,24 @@ describe("chain row reordering (I-000645)", () => {
       expect(view.rowSelectors()).toEqual(["anthropic/b", "anthropic/a", "anthropic/c"]);
       await view.save();
       expect(view.saved).toEqual(["anthropic/b, anthropic/a, anthropic/c"]);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("save stays disabled until the chain changes; cancel restores the stored order", async () => {
+    const view = await mount("anthropic/a, anthropic/b");
+    try {
+      expect(view.saveButton()?.disabled).toBe(true);
+      await view.click(view.labelled(t("en", DOWN))[0]!);
+      expect(view.rowSelectors()).toEqual(["anthropic/b", "anthropic/a"]);
+      expect(view.saveButton()?.disabled).toBe(false);
+      const cancel = view.buttons().find((button) => button.textContent === t("en", "common.cancel"));
+      expect(cancel).toBeDefined();
+      await view.click(cancel!);
+      expect(view.rowSelectors()).toEqual(["anthropic/a", "anthropic/b"]);
+      expect(view.saveButton()?.disabled).toBe(true);
+      expect(view.saved).toEqual([]);
     } finally {
       await view.cleanup();
     }

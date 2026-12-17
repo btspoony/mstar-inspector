@@ -165,7 +165,7 @@ export const zhCNAdmin: AdminDictionary = {
         checkMaxAttempts: "Check 最大尝试次数",
         artifactsOrphanRetentionMs: "已存评审输入的孤儿保留时长（毫秒）",
       },
-      reconcileSave: "保存协调器设置",
+      reconcileSave: "保存",
       reconcileSaved: "已保存协调器设置。",
       reconcileFailed: "无法保存协调器设置。",
       reconcileUnreadable: "无法信任部分设置，恢复任务使用全部默认值继续执行。请重试读取，或填写并保存全部设置。",
@@ -183,7 +183,7 @@ export const zhCNAdmin: AdminDictionary = {
         pullRequestRetentionCap: "每次巡检最多删除的已关闭或已合并 PR",
         inflightPruneCap: "每次巡检最多清理的过期评审租约",
       },
-      sweepSave: "保存巡检设置",
+      sweepSave: "保存",
       sweepSaved: "已保存巡检设置。",
       sweepFailed: "无法保存巡检设置。",
       sweepUnreadable:
@@ -410,7 +410,7 @@ export const zhCNAdmin: AdminDictionary = {
       slugDialogDescription:
         "此工作区控制台 URL 的可读部分。2–39 个小写字母、数字或连字符，以字母或数字开头。所有者已无法修改此项。",
       slugLabel: "Slug",
-      slugSave: "保存 slug",
+      slugSave: "保存",
       cancelAction: "取消",
       slugChangeFailed: "无法更改 {name} 的 slug。",
       officialTitle: "官方工作区",
