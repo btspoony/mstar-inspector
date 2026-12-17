@@ -140,6 +140,7 @@ const WORKER_ENTRY_PATHS = [
   "/app-assets/main-abc.js",
   "/webhook/ws-id/app-id",
   "/setup/app-id",
+  "/api/billing/events",
 ] as const;
 
 describe("wrangler env.production parity (PR #63 should-fix)", () => {

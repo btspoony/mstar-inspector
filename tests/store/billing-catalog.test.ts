@@ -465,37 +465,49 @@ describe("a historical period resolves its own snapshot, never today's terms", (
 });
 
 describe("the sale boundary never freezes an unpriced plan", () => {
-  test("an unpriced plan is not quoted and writes no snapshot", async () => {
+  test("reads never create or freeze a snapshot; only published plans quote", async () => {
     const database = db();
-    // Pro ships unpriced; Free is priced at 0.
-    const quotes = await quoteBillingCatalog(database, AT, NOW);
+    // No snapshot exists yet: a read-only quote omits Free and Pro and writes nothing.
+    expect(await quoteBillingCatalog(database, AT)).toEqual([]);
+    expect(await quoteBillingPlan(database, "free", AT)).toBeNull();
+    expect(await quoteBillingPlan(database, "pro", AT)).toBeNull();
+    expect(catalogRows(database)).toHaveLength(0);
 
-    expect(quotes.map((quote) => quote.planId)).toEqual(["free"]);
-    expect(catalogRows(database).map((row) => row.id)).toEqual([`free:${AT}`]);
-    expect(await quoteBillingPlan(database, "pro", AT, NOW)).toBeNull();
+    // Operator publishes Free; the plan row freezes on its first snapshot.
+    const published = await ensureBillingCatalogSnapshot(database, "free", AT, NOW);
+    expect(await quoteBillingCatalog(database, AT)).toMatchObject([
+      { planId: "free", catalogVersion: published },
+    ]);
+    expect(await quoteBillingPlan(database, "free", AT)).toEqual(published);
+    expect(await quoteBillingPlan(database, "pro", AT)).toBeNull();
     expect(catalogRows(database)).toHaveLength(1);
   });
 
-  test("the plan row stays editable, so pricing it later quotes normally", async () => {
+  test("pricing an unpublished plan does not freeze it, and publishing then quotes it", async () => {
     const database = db();
-    await quoteBillingCatalog(database, AT, NOW);
-
-    // A freeze here would abort: the plan is still mutable because the read
-    // wrote no snapshot for it.
+    await ensureBillingCatalogSnapshot(database, "free", AT, NOW);
     database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run();
 
-    const quotes = await quoteBillingCatalog(database, AT, NOW);
+    // Priced but not yet published: a tenant read still omits Pro and never freezes it.
+    expect((await quoteBillingCatalog(database, AT)).map((quote) => quote.planId)).toEqual([
+      "free",
+    ]);
+    expect(await quoteBillingPlan(database, "pro", AT)).toBeNull();
+    expect(catalogRows(database)).toHaveLength(1);
+
+    const publishedPro = await ensureBillingCatalogSnapshot(database, "pro", AT, NOW);
+    const quotes = await quoteBillingCatalog(database, AT);
     expect(quotes.map((quote) => quote.planId)).toEqual(["free", "pro"]);
     expect(quotes.find((quote) => quote.planId === "pro")?.catalogVersion.priceCents).toBe(2900);
-    expect((await quoteBillingPlan(database, "pro", AT, NOW))?.priceCents).toBe(2900);
+    expect(await quoteBillingPlan(database, "pro", AT)).toEqual(publishedPro);
   });
 
   test("an unknown plan and the operator-only tier are never quoted", async () => {
     const database = db();
 
-    expect(await quoteBillingPlan(database, "nope", AT, NOW)).toBeNull();
+    expect(await quoteBillingPlan(database, "nope", AT)).toBeNull();
     // `unlimited` has NULL seats: not a sold plan, and not a snapshot either.
-    expect(await quoteBillingPlan(database, "unlimited", AT, NOW)).toBeNull();
+    expect(await quoteBillingPlan(database, "unlimited", AT)).toBeNull();
     expect(catalogRows(database)).toHaveLength(0);
   });
 

@@ -216,8 +216,9 @@
   },
   // Vite SPA assets. run_worker_first is ROUTE-SCOPED: the Worker is the
   // routing face only for the SPA and legacy entry points (SPA GET+HTML →
-  // index.html; /_internal_admin, /webhook, /healthz, /setup; the two document
-  // spellings). A hashed /app-assets/* request misses these patterns, is served
+  // index.html; /_internal_admin, /webhook, /healthz, /setup, /api/billing;
+  // the two document spellings). A hashed /app-assets/* request misses these
+  // patterns, is served
   // straight from the edge (immutable, dist/spa/_headers) without waking the
   // Worker, and only an asset miss falls back to the Worker for legacy Hono.
   // Do NOT set not_found_handling to single-page-application — that would
@@ -231,6 +232,7 @@
       "/webhook/*",
       "/healthz",
       "/setup/*",
+      "/api/billing/*",
       "/index.html",
       "/admin.html"
     ]
@@ -407,6 +409,7 @@
           "/webhook/*",
           "/healthz",
           "/setup/*",
+          "/api/billing/*",
           "/index.html",
           "/admin.html"
         ]
@@ -414,7 +417,7 @@
       // Workers Routes, not a Custom Domain: the marketing Worker owns
       // `inspector.mstar.page/*` (the landing page), and a Custom Domain would
       // claim that whole hostname so the second Worker could not exist. These
-      // six patterns are every path this Worker answers; Cloudflare resolves
+      // seven patterns are every path this Worker answers; Cloudflare resolves
       // the longest match, so each one wins over the marketing route. The
       // `mstar.page` zone must be active here, and a proxied DNS record for
       // `inspector.mstar.page` must exist — `zone_name` routes never create one.
@@ -432,6 +435,10 @@
         },
         {
           "pattern": "inspector.mstar.page/webhook/*",
+          "zone_name": "mstar.page"
+        },
+        {
+          "pattern": "inspector.mstar.page/api/billing/*",
           "zone_name": "mstar.page"
         },
         {

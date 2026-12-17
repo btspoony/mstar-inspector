@@ -19,10 +19,12 @@ import { apiBase } from "../workspace-base";
 import {
   formatCreditMicros,
   formatSignedCreditMicros,
+  parseBillingCatalog,
   parseBillingLedgerPage,
   parseBillingRead,
   parseReviewUsage,
   parseSubscriptionActionUrl,
+  type BillingCatalogPlan,
   type BillingLedgerPageRow,
   type BillingLotRow,
   type BillingRead,
@@ -31,6 +33,7 @@ import {
 import { LoadingNotice, NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
 import {
   deriveAllowanceSummary,
+  deriveBillingActions,
   derivePlanUsageView,
   deriveUsageBreakdown,
   nextUtcMonthStart,
@@ -38,7 +41,7 @@ import {
   type CommercialView,
 } from "./workspace-plan-usage-model";
 
-type BillingAction = "portal" | "cancel";
+type BillingAction = "portal" | "cancel" | "checkout";
 
 const STATUS_FACE: Record<BillingRead["subscription"]["status"], { tone: StatusTone; copy: DictionaryKey }> = {
   active: { tone: "success", copy: "workspace.billingStatusActive" },
@@ -184,8 +187,25 @@ function SaasPlanUsage({
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState<BillingAction | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-  const intentKeys = useRef(new Map<BillingAction, string>());
+  const [catalog, setCatalog] = useState<BillingCatalogPlan[]>([]);
+  const intentKeys = useRef(new Map<string, string>());
   const portalReturn = useRef(false);
+
+  useEffect(() => {
+    let live = true;
+    fetchJson(`${apiBase()}/api/billing/catalog`).then(
+      (data) => {
+        if (!live) return;
+        setCatalog(parseBillingCatalog(data) ?? []);
+      },
+      () => {
+        if (live) setCatalog([]);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -223,18 +243,25 @@ function SaasPlanUsage({
     };
   }, [onRefreshAfterPortal]);
 
-  async function send(action: BillingAction): Promise<void> {
+  async function send(action: BillingAction, planId?: string): Promise<void> {
     if (busy !== null) return;
-    const intentKey = intentKeys.current.get(action) ?? crypto.randomUUID();
-    intentKeys.current.set(action, intentKey);
+    const key = action === "checkout" ? `checkout:${planId ?? ""}` : action;
+    const intentKey = intentKeys.current.get(key) ?? crypto.randomUUID();
+    intentKeys.current.set(key, intentKey);
     setBusy(action);
     setNotice(null);
     const failedCopy = t(locale, "workspace.billingCommandFailed");
     const fail = () => setNotice({ kind: "error", message: failedCopy });
+    const payload =
+      action === "cancel"
+        ? { atPeriodEnd: true, intentKey }
+        : action === "checkout"
+          ? { planId, intentKey }
+          : { intentKey };
     try {
       const { status, body } = await postJson(
         `${apiBase()}/api/billing/subscription/${action}`,
-        action === "cancel" ? { atPeriodEnd: true, intentKey } : { intentKey },
+        payload,
       );
       if (status < 200 || status >= 300) {
         const pending = status === 409 && body.includes("billing_command_in_progress");
@@ -244,24 +271,24 @@ function SaasPlanUsage({
         });
         return;
       }
-      if (action === "portal") {
+      if (action === "portal" || action === "checkout") {
         const url = parseSubscriptionActionUrl(body);
         if (url === null) {
           fail();
           return;
         }
         portalReturn.current = true;
-        intentKeys.current.delete(action);
+        intentKeys.current.delete(key);
         try {
           window.location.assign(url);
         } catch {
           portalReturn.current = false;
-          intentKeys.current.set(action, intentKey);
+          intentKeys.current.set(key, intentKey);
           fail();
         }
         return;
       }
-      intentKeys.current.delete(action);
+      intentKeys.current.delete(key);
       setNotice({ kind: "success", message: t(locale, "workspace.billingCommandSent") });
       setBilling(null);
       setAttempt((previous) => previous + 1);
@@ -319,6 +346,8 @@ function SaasPlanUsage({
 
   const allowance = deriveAllowanceSummary(usage, billing);
   const metered = view.kind === "metered";
+  const actions = deriveBillingActions({ view, subscription, catalog, canManage });
+  const checkout = actions.checkout;
   const heroSubtitle =
     view.kind === "free"
       ? t(locale, "workspace.planUsageResetOn", { date: nextUtcMonthStart(usage.month) })
@@ -334,7 +363,7 @@ function SaasPlanUsage({
         status={subscription.status}
         subtitle={heroSubtitle}
         actions={
-          metered && canManage ? (
+          actions.portal ? (
             <div className="flex items-center gap-(--spacing-2)">
               <Button
                 type="button"
@@ -359,7 +388,7 @@ function SaasPlanUsage({
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem
-                    disabled={busy !== null || subscription.cancelAtPeriodEnd}
+                    disabled={busy !== null || !actions.cancel}
                     onSelect={() => void send("cancel")}
                   >
                     {t(locale, "workspace.billingCancel")}
@@ -367,6 +396,19 @@ function SaasPlanUsage({
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
+          ) : checkout !== null ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={busy !== null}
+              onClick={() => void send("checkout", checkout.planId)}
+            >
+              {t(locale, "workspace.billingSubscribeAction", {
+                plan: checkout.planName,
+                price: `$${(checkout.priceCents / 100).toFixed(2)}`,
+              })}
+            </Button>
           ) : undefined
         }
       />

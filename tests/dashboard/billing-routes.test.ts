@@ -3,6 +3,7 @@ import worker from "../../src/worker/index";
 import { APP_ROUTES } from "../../src/dashboard/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { rebuildWorkspaceBillingProjection } from "../../src/store/billing-projection";
+import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
@@ -85,6 +86,15 @@ function fixture(): TestD1 {
     TS,
   );
   return db;
+}
+
+/** Publish one plan's snapshot at the current clock; optional price update first. */
+async function publishPlan(db: TestD1, planId: string, priceCents?: number): Promise<void> {
+  if (priceCents !== undefined) {
+    seed(db, "UPDATE plans SET monthly_price_cents = ? WHERE id = ?", priceCents, planId);
+  }
+  const now = new Date();
+  await ensureBillingCatalogSnapshot(db, planId, now.toISOString(), now);
 }
 
 async function call(
@@ -206,10 +216,13 @@ describe("GET /dashboard/<ref>/api/billing", () => {
 describe("GET /dashboard/<ref>/api/billing/catalog", () => {
   test("prices every sold plan from its snapshot and hides no field behind RP", async () => {
     const db = fixture();
-    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
-    seed(db, "UPDATE plans SET monthly_price_cents = 900 WHERE id = 'free'");
+    await publishPlan(db, "free", 900);
+    await publishPlan(db, "pro", 2900);
 
-    const res = await call(db, "/ws-acme/api/billing/catalog", { login: "frank" });
+    const res = await call(db, "/ws-acme/api/billing/catalog", {
+      login: "frank",
+      env: commandEnv(),
+    });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       plans: Array<{ id: string; priceCents: number | null; includedCreditMicros: number | null }>;
@@ -228,9 +241,12 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
 
   test("Pro's App capability is the live operator limit, not the frozen catalogue column", async () => {
     const db = fixture();
-    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    await publishPlan(db, "free");
+    await publishPlan(db, "pro", 2900);
     const readCap = async (): Promise<{ free?: number | null; pro?: number | null }> => {
-      const body = (await (await call(db, "/ws-acme/api/billing/catalog", { login: "frank" })).json()) as {
+      const body = (await (
+        await call(db, "/ws-acme/api/billing/catalog", { login: "frank", env: commandEnv() })
+      ).json()) as {
         plans: Array<{ id: string; appsPerWorkspace: number | null }>;
       };
       return Object.fromEntries(body.plans.map((plan) => [plan.id, plan.appsPerWorkspace]));
@@ -251,25 +267,38 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     expect(await readCap()).toEqual({ free: 0, pro: 7 });
   });
 
-  test("an unpriced plan is omitted and never frozen, and prices once configured", async () => {
+  test("an unpublished or unpriced plan is omitted, never frozen by a read, and appears once published", async () => {
     const db = fixture();
-    // Pro ships with no configured price (migrations/0031_plans_usage.sql).
-    const before = (await (await call(db, "/ws-acme/api/billing/catalog", { login: "frank" })).json()) as {
-      plans: Array<{ id: string }>;
-    };
-    expect(before.plans.map((plan) => plan.id)).toEqual(["free"]);
-    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions").get()).toEqual({ n: 1 });
-    expect(
-      db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro'").get(),
-    ).toEqual({ n: 0 });
+    const read = async () =>
+      (await (
+        await call(db, "/ws-acme/api/billing/catalog", { login: "frank", env: commandEnv() })
+      ).json()) as { plans: Array<{ id: string; priceCents: number | null }> };
 
-    // The read did not freeze Pro, so the operator can still price it.
+    // Nothing published yet: the read returns no plan and writes no snapshot.
+    expect((await read()).plans.map((plan) => plan.id)).toEqual([]);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions").get()).toEqual({ n: 0 });
+
+    await publishPlan(db, "free");
+    expect((await read()).plans.map((plan) => plan.id)).toEqual(["free"]);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro'").get()).toEqual({ n: 0 });
+
+    // Pricing Pro without publishing still does not show it and never freezes it.
     seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
-    const after = (await (await call(db, "/ws-acme/api/billing/catalog", { login: "frank" })).json()) as {
-      plans: Array<{ id: string; priceCents: number | null }>;
-    };
+    expect((await read()).plans.map((plan) => plan.id)).toEqual(["free"]);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro'").get()).toEqual({ n: 0 });
+
+    await publishPlan(db, "pro");
+    const after = await read();
     expect(after.plans.map((plan) => plan.id)).toEqual(["free", "pro"]);
     expect(after.plans.find((plan) => plan.id === "pro")?.priceCents).toBe(2900);
+  });
+
+  test("an unconfigured gateway answers 503 for the catalog", async () => {
+    const db = fixture();
+    await publishPlan(db, "free");
+    const res = await call(db, "/ws-acme/api/billing/catalog", { login: "frank" });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: "billing_gateway_unconfigured" });
   });
 
   test("self-hosted answers the tenant 404", async () => {
@@ -332,7 +361,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     const db = fixture();
     const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
     stubGateway(seen);
-    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    await publishPlan(db, "pro", 2900);
 
     const res = await post(db, "checkout", { planId: "pro", intentKey: INTENT, priceCents: 1, catalogVersionId: "forged" });
     expect(res.status).toBe(200);
@@ -388,7 +417,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     expect(seen).toHaveLength(0);
   });
 
-  test("checkout of an unpriced plan writes no snapshot and succeeds once priced", async () => {
+  test("checkout of an unpublished or unpriced plan writes no snapshot and succeeds once published", async () => {
     const db = fixture();
     const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
     stubGateway(seen);
@@ -401,6 +430,13 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     ).toEqual({ n: 0 });
 
     seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    const unpublished = await post(db, "checkout", { planId: "pro", intentKey: INTENT });
+    expect(unpublished.status).toBe(409);
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro'").get(),
+    ).toEqual({ n: 0 });
+
+    await publishPlan(db, "pro");
     const res = await post(db, "checkout", { planId: "pro", intentKey: INTENT });
     expect(res.status).toBe(200);
     expect(seen).toHaveLength(1);
@@ -453,8 +489,8 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
     stubGateway(seen);
 
-    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
-    seed(db, "UPDATE plans SET monthly_price_cents = 900 WHERE id = 'free'");
+    await publishPlan(db, "free", 900);
+    await publishPlan(db, "pro", 2900);
     expect((await post(db, "checkout", { planId: "pro", intentKey: INTENT })).status).toBe(200);
 
     // Same action and key, different plan: a second financial command, refused.
@@ -986,7 +1022,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
 
   test("a failed checkout retry resends the original pinned command, never new terms", async () => {
     const db = fixture();
-    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    await publishPlan(db, "pro", 2900);
     const seen: Array<{ body: Record<string, unknown>; signature: string }> = [];
     stubGateway(seen);
     globalThis.fetch = (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch;

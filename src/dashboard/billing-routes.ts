@@ -296,9 +296,12 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
   if (deploymentModeOf(c.env.DEPLOYMENT_MODE) !== "saas") return await tenantNotFound(c);
   const member = await requireMember(c);
   if (!member.ok) return member.response;
+  if (billingGatewayConfig(c.env) === null) {
+    return c.json({ error: "billing_gateway_unconfigured" }, 503);
+  }
 
   const now = new Date();
-  const quotes = await quoteBillingCatalog(member.db, now.toISOString(), now);
+  const quotes = await quoteBillingCatalog(member.db, now.toISOString());
   // Pro's App capability is the live operator setting admission enforces; the
   // frozen catalogue column is deliberately not what this plan sells today.
   const proApps = quotes.some((quote) => quote.planId === PRO_PLAN_ID)
@@ -601,7 +604,7 @@ export async function billingCheckoutRoute(c: DashboardContext): Promise<Respons
     { planId },
     async () => {
       const now = new Date();
-      const version = await quoteBillingPlan(member.db, planId, now.toISOString(), now);
+      const version = await quoteBillingPlan(member.db, planId, now.toISOString());
       return version === null
         ? null
         : { kind: "subscription.checkout", planId: version.planId, catalogVersionId: version.id };

@@ -41,6 +41,9 @@ const UsagePage = lazy(() =>
 const QuotaVersionsPage = lazy(() =>
   import("./QuotaVersionsPage").then((module) => ({ default: module.QuotaVersionsPage })),
 );
+const BillingCatalogPage = lazy(() =>
+  import("./BillingCatalogPage").then((module) => ({ default: module.BillingCatalogPage })),
+);
 const UsersPage = lazy(() =>
   import("./UsersPage").then((module) => ({ default: module.UsersPage })),
 );
@@ -58,6 +61,7 @@ const SCREENS: Record<AdminPageId, ComponentType<{ locale: Locale }>> = {
   bots: BotsPage,
   usage: UsagePage,
   "quota-versions": QuotaVersionsPage,
+  "billing-catalog": BillingCatalogPage,
   users: UsersPage,
   "support-grants": SupportGrantsPage,
   "data-upgrades": DataUpgradePage,

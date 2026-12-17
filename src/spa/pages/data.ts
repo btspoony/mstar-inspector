@@ -3411,6 +3411,66 @@ export function parseBillingRead(data: unknown): BillingRead | null {
     ledger,
   };
 }
+/** One sellable plan as the tenant catalog quotes it (USD cents, no internal RP). */
+export type BillingCatalogPlan = {
+  id: string;
+  name: string;
+  priceCents: number;
+  includedMembers: number;
+  includedCreditMicros: number | null;
+  creditsUnlimited: boolean;
+  appsPerWorkspace: number | null;
+  sharedBotAllowed: boolean;
+};
+export function parseBillingCatalog(data: unknown): BillingCatalogPlan[] | null {
+  if (!isRecord(data) || hasRpKey(data) || !Array.isArray(data.plans)) return null;
+  const plans: BillingCatalogPlan[] = [];
+  for (const entry of data.plans) {
+    if (!isRecord(entry)) return null;
+    const {
+      id,
+      name,
+      priceCents,
+      includedMembers,
+      includedCreditMicros,
+      creditsUnlimited,
+      appsPerWorkspace,
+      sharedBotAllowed,
+    } = entry;
+    if (typeof id !== "string" || id.length === 0 || typeof name !== "string") return null;
+    if (typeof priceCents !== "number" || !Number.isSafeInteger(priceCents) || priceCents < 0) {
+      return null;
+    }
+    if (
+      typeof includedMembers !== "number" ||
+      !Number.isSafeInteger(includedMembers) ||
+      includedMembers < 0
+    ) {
+      return null;
+    }
+    if (includedCreditMicros !== null && !isCreditMicros(includedCreditMicros)) return null;
+    if (typeof creditsUnlimited !== "boolean" || typeof sharedBotAllowed !== "boolean") return null;
+    if (
+      appsPerWorkspace !== null &&
+      (typeof appsPerWorkspace !== "number" ||
+        !Number.isSafeInteger(appsPerWorkspace) ||
+        appsPerWorkspace < 0)
+    ) {
+      return null;
+    }
+    plans.push({
+      id,
+      name,
+      priceCents,
+      includedMembers,
+      includedCreditMicros,
+      creditsUnlimited,
+      appsPerWorkspace,
+      sharedBotAllowed,
+    });
+  }
+  return plans;
+}
 export type BillingLedgerPageRow = {
   id: string;
   lotId: string | null;

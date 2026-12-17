@@ -450,7 +450,7 @@ export const zhCN: WorkspaceDictionary = {
     shareSaved: "此机器人已对所有工作区共享。",
     unshareSaved: "此机器人已不再共享。",
     confirmShareTitle: "将 {name} 共享给所有工作区？",
-    confirmShareBody: "共享后，其他工作区可为自己的仓库创建 target 并触发审查，按该机器人的套餐计费。",
+    confirmShareBody: "共享后，其他工作区可为自己的仓库创建 target 并触发审查；用量计入发起审查的工作区，按该工作区自己的套餐与 Credits 计费。",
     confirmUnshareTitle: "取消共享 {name}？",
     confirmUnshareBody:
       "此后，正在使用此机器人的工作区会跳过它：投递落到链上的下一个机器人，没有可用机器人时被拒绝，直到重新共享。",
@@ -877,6 +877,7 @@ export const zhCN: WorkspaceDictionary = {
     billingPeriodValue: "{start} — {end}",
     billingPeriodNone: "无计费周期",
     billingManage: "管理订阅",
+    billingSubscribeAction: "订阅 {plan} · {price}",
     billingCancel: "到期后取消",
     billingCommandSent: "请求已发送。变更由服务商确认；变更生效后本页会显示。",
     billingCommandPending: "上一次请求仍在处理中——请稍后重试。",
