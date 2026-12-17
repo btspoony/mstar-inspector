@@ -234,7 +234,9 @@ describe("runtime page low-balance warning card", () => {
       "#billing-low-balance-percent",
     ) as unknown as HTMLInputElement;
     expect(input.value).toBe("20");
-    expect(surface.text()).toContain("Workspaces at or below 20% remaining credit are warned.");
+    expect(surface.text()).toContain(
+      "Workspaces whose used plus reserved Credits reach 20% of the total are warned.",
+    );
 
     await surface.type("#billing-low-balance-percent", "15");
     await surface.submit("#billing-low-balance-percent");
@@ -247,7 +249,9 @@ describe("runtime page low-balance warning card", () => {
       },
     ]);
     expect(surface.text()).toContain("Saved.");
-    expect(surface.text()).toContain("Workspaces at or below 15% remaining credit are warned.");
+    expect(surface.text()).toContain(
+      "Workspaces whose used plus reserved Credits reach 15% of the total are warned.",
+    );
     await surface.close();
   });
 
@@ -262,7 +266,9 @@ describe("runtime page low-balance warning card", () => {
 
     expect(surface.text()).toContain("Could not change the low-balance warning threshold.");
     expect(surface.text()).toContain("billingLowBalanceWarnPercent must be an integer in 1..100");
-    expect(surface.text()).toContain("Workspaces at or below 20% remaining credit are warned.");
+    expect(surface.text()).toContain(
+      "Workspaces whose used plus reserved Credits reach 20% of the total are warned.",
+    );
     await surface.close();
   });
 

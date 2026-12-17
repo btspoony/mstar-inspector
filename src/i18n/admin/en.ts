@@ -110,13 +110,13 @@ export const enAdmin = {
         "The stored past-due grace window could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       billingLowBalanceTitle: "Low-balance warning",
       billingLowBalanceDescription:
-        "The remaining-credit percentage at or below which a workspace is warned about low balance. A change applies to later threshold checks.",
+        "The share of total Credits a workspace has used or reserved, at or above which it is warned about low balance. A change applies to later threshold checks.",
       billingLowBalanceLabel: "Warning threshold (%)",
       billingLowBalanceRange: "Accepted range: {min}–{max}%. A value outside it is refused.",
       billingLowBalanceSave: "Save",
       billingLowBalanceSaved: "Saved.",
       billingLowBalanceFailed: "Could not change the low-balance warning threshold.",
-      billingLowBalanceCurrent: "Workspaces at or below {percent}% remaining credit are warned.",
+      billingLowBalanceCurrent: "Workspaces whose used plus reserved Credits reach {percent}% of the total are warned.",
       billingLowBalanceUnreadable:
         "The stored low-balance warning threshold could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       checkTitle: "Check budgets",
