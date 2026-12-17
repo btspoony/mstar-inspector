@@ -719,8 +719,8 @@ function RecordsCard({ locale, billing }: { locale: Locale; billing: BillingRead
                     </span>
                     <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
                       {t(locale, "workspace.billingLotAmounts", {
-                        remaining: formatCreditMicros(lot.remainingMicros),
-                        granted: formatCreditMicros(lot.grantedMicros),
+                        remaining: creditNumber(lot.remainingMicros),
+                        granted: creditNumber(lot.grantedMicros),
                       })}
                     </span>
                     <span className="ml-auto text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
@@ -793,6 +793,8 @@ function LedgerList({ locale }: { locale: Locale }) {
         const typeLabel = t(locale, LEDGER_KIND_COPY[row.kind]);
         const lotLabel =
           row.lotSource === null ? null : t(locale, LOT_SOURCE_COPY[row.lotSource]);
+        const signedLabel = formatSignedCreditMicros(row.amountMicros);
+        const signedAmount = signedLabel.slice(0, -" Credits".length);
         return (
           <div
             data-slot="ledger-row"
@@ -810,8 +812,11 @@ function LedgerList({ locale }: { locale: Locale }) {
             >
               {formatAbsoluteUtc(row.createdAt)}
             </time>
-            <span className="w-28 text-right text-sm font-medium tabular-nums text-(--text-primary)">
-              {formatSignedCreditMicros(row.amountMicros)}
+            <span
+              aria-label={signedLabel}
+              className="w-28 text-right text-sm font-medium tabular-nums text-(--text-primary)"
+            >
+              {signedAmount}
             </span>
             {lotLabel !== null ? (
               <span

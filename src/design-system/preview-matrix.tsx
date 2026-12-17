@@ -799,8 +799,8 @@ function RecordsCard({ fixture }: { readonly fixture: SubscriptionFixture }): Re
                     </span>
                     <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
                       {t(LOCALE, "workspace.billingLotAmounts", {
-                        remaining: formatCreditMicros(lot.remainingMicros),
-                        granted: formatCreditMicros(lot.grantedMicros),
+                        remaining: creditNumber(lot.remainingMicros),
+                        granted: creditNumber(lot.grantedMicros),
                       })}
                     </span>
                     <span className="ml-auto text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">

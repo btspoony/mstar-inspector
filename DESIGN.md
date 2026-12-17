@@ -1041,12 +1041,26 @@ the elevation, and never invent a third radius.
 
 ### List page
 
-`PageHeader` carries the page title and description; an optional compact inline
-metric chip may sit beside the title, and the body is a list, table or Groups —
-never a stat panel. Long lists use Plan 1's shared `LongListPagination` and
-follow [Long lists and pagination](#long-lists-and-pagination); the billing
-ledger's rows follow [Ledger rows](#ledger-rows). A list page does not render
-`StatGrid`/`StatCard` and does not hand-spell a page title outside `PageHeader`.
+`PageHeader` carries the page title. Descriptions are Default-Omit: a
+`description`, `subtitle` or `emptyDescription` is omitted unless it states one
+of five non-obvious facts — irreversible consequence, permission/read-only
+boundary, inheritance/activation rule, timezone/unit scope, or action
+prerequisite/URL stability — and copy never references hidden or retired
+controls or out-of-plan capabilities. An optional compact inline metric chip
+may sit beside the title, and the body is a list, table or Groups — never a
+stat panel. A list page does not render `StatGrid`/`StatCard` or `MetricBand`,
+and does not hand-spell a page title outside `PageHeader`.
+
+Grouped tables put each group count inline beside its group title with
+`TableGroupRow`; a count is never a trailing right-aligned span across value
+columns (`justify-between`). When a column or list heading states a uniform
+unit such as Credits, the header carries `(Credits)` once and cells show pure
+values; accessible labels (`title`, `sr-only`, `aria-label`) preserve the full
+unit and unlimited/own-bot semantics.
+
+Long lists use Plan 1's shared `LongListPagination` and follow
+[Long lists and pagination](#long-lists-and-pagination); the billing ledger's
+rows follow [Ledger rows](#ledger-rows).
 
 The confirmed prototype baseline for the list, settings-row and subscription
 faces is
@@ -1265,8 +1279,10 @@ The billing ledger ("Plan & Usage") is the first load-more consumer of
 - **Hierarchy.** Each row leads with the localized entry type and an
   absolute date/time; then the signed Credit amount with an explicit `+` for
   positive entries and tabular figures; then a muted lot source when the
-  entry has one. Missing lot context is omitted, never replaced by a
-  placeholder label or a fabricated source.
+  entry has one. The ledger heading carries `(Credits)` once and rows show
+  pure signed amounts with an accessible `"<signed> Credits"` label. Missing
+  lot context is omitted, never replaced by a placeholder label or a
+  fabricated source.
 - **Localized vocabulary.** Render `BILLING_ENTRY_KINDS` and
   `BILLING_LOT_SOURCES` only through typed dictionary-key maps; no raw enum
   identifier reaches the screen. Amounts use the existing micro-Credit

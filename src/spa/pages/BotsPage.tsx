@@ -22,8 +22,8 @@ import { t } from "../../i18n";
 import { postJson } from "../api";
 import type { SpaBoot } from "../boot";
 import type { DataTableColumn } from "@/components/DataTable";
-import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
+import { TableGroupRow } from "@/components/TableGroupRow";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { PageNotice } from "./PageNotice";
@@ -96,19 +96,15 @@ export function BotsView({
   onRetry?: () => void;
   onCreated: () => void;
 }) {
-  const metrics: Metric[] =
-    state.kind === "ok" ? botMetrics(locale, state.payload) : [];
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
         title={t(locale, "bots.list.title")}
-        description={t(locale, "bots.list.description")}
         actions={
           state.kind === "ok" && canCreate ? (
             <CreateBotDialog locale={locale} base={base} onCreated={onCreated} />
           ) : undefined
         }
-        metrics={<MetricBand metrics={metrics} />}
       />
       {notice ? <PageNotice kind="error" message={notice} /> : null}
       {state.kind === "loading" ? <PageSkeleton locale={locale} kind="table" /> : null}
@@ -120,18 +116,6 @@ export function BotsView({
       ) : null}
     </div>
   );
-}
-/** The list figures: every usable bot, the workspace's own, and the rest when shared bots are allowed. */
-function botMetrics(locale: SpaBoot["locale"], payload: UsableBotsPayload): Metric[] {
-  const owned = payload.bots.filter((bot) => bot.owned).length;
-  const metrics: Metric[] = [
-    { key: t(locale, "bots.list.metricBots"), value: payload.bots.length },
-    { key: t(locale, "bots.list.metricOwned"), value: owned },
-  ];
-  if (payload.shared_bot_allowed) {
-    metrics.push({ key: t(locale, "bots.list.metricShared"), value: payload.bots.length - owned });
-  }
-  return metrics;
 }
 function BotsSections({
   locale,
@@ -147,9 +131,7 @@ function BotsSections({
     {
       key: "owned",
       title: t(locale, "bots.list.ownedSection"),
-      hint: t(locale, "bots.list.ownedHint"),
       emptyTitle: t(locale, "apps.bots.emptyMineTitle"),
-      emptyDescription: t(locale, "apps.bots.emptyMineDescription"),
       rows: payload.bots.filter((bot) => bot.owned),
     },
     ...(payload.shared_bot_allowed
@@ -157,9 +139,7 @@ function BotsSections({
           {
             key: "shared",
             title: t(locale, "bots.list.sharedSection"),
-            hint: t(locale, "bots.list.sharedHint"),
             emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
-            emptyDescription: t(locale, "apps.bots.emptySharedDescription"),
             rows: payload.bots.filter((bot) => !bot.owned),
           },
         ]
@@ -185,22 +165,7 @@ function BotsSections({
         <TableBody>
           {groups.map((group) => (
             <Fragment key={group.key}>
-              <TableRow className="hover:bg-inherit">
-                <TableCell
-                  colSpan={columns.length}
-                  className="border-b border-(--border-subtle) bg-(--surface-shell) whitespace-normal"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-xs font-semibold text-(--text-secondary)">{group.title}</span>
-                      <span className="text-xs text-(--text-muted)">{group.hint}</span>
-                    </div>
-                    <span className="text-xs tabular-nums text-(--text-muted)">
-                      {group.rows.length}
-                    </span>
-                  </div>
-                </TableCell>
-              </TableRow>
+              <TableGroupRow colSpan={columns.length} title={group.title} count={group.rows.length} />
               {group.rows.length === 0 ? (
                 <TableRow className="hover:bg-inherit">
                   <TableCell
@@ -208,7 +173,6 @@ function BotsSections({
                     className="py-(--spacing-10) text-center whitespace-normal"
                   >
                     <p className="text-sm font-medium text-(--text-secondary)">{group.emptyTitle}</p>
-                    <p className="mt-1 text-xs text-(--text-faint)">{group.emptyDescription}</p>
                   </TableCell>
                 </TableRow>
               ) : (
@@ -292,7 +256,7 @@ function botColumns(
       ),
     },
     {
-      header: t(locale, "credits.usedThisMonth"),
+      header: t(locale, "credits.usedThisMonthColumn"),
       align: "right",
       cell: (bot) => {
         const display = usageCeilingDisplay(locale, { used_rp: bot.month_used_rp }, {
@@ -308,7 +272,7 @@ function botColumns(
             ) : (
               <span title={display.label}>
                 {display.used} /{" "}
-                <InfinityIcon aria-hidden="true" className="inline-block size-3.5 align-text-bottom" /> Credits
+                <InfinityIcon aria-hidden="true" className="inline-block size-3.5 align-text-bottom" />
                 <span className="sr-only">{display.label}</span>
               </span>
             )}

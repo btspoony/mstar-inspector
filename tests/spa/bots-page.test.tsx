@@ -129,32 +129,30 @@ describe("two sections, not a filter", () => {
     expect(html.indexOf(SHARED.name)).toBeGreaterThan(sharedAt);
   });
 
-  test("shared_bot_allowed false hides the shared section and metric, keeping owned", () => {
+  test("shared_bot_allowed false hides the shared section, keeping the owned group count inline", () => {
     const html = render({ ...payload([OWNED, SHARED]), shared_bot_allowed: false });
     expect(html).toContain(t("en", "bots.list.ownedSection"));
     expect(html).toContain(OWNED.name);
-    expect(html).toContain(t("en", "bots.list.metricOwned"));
     expect(html).not.toContain(t("en", "bots.list.sharedSection"));
     expect(html).not.toContain(SHARED.name);
-    expect(html).not.toContain(t("en", "bots.list.metricShared"));
+    expect(html).not.toContain('data-slot="metric-band"');
+    expect(html).toContain(t("en", "credits.usedThisMonthColumn"));
   });
 });
 
-describe("the metric band", () => {
-  const metricsOf = (html: string): Record<string, string> =>
-    Object.fromEntries(
-      [...html.matchAll(/data-slot="metric-key"[^>]*>([^<]*)<\/span>.*?data-slot="metric-value"[^>]*>([^<]*)<\/span>/gs)].map(
-        (match) => [match[1]!, match[2]!],
-      ),
-    );
-
-  test("three figures: every bot, mine, shared — and only when loaded", () => {
-    // Unequal counts (2 owned + 1 shared) so a swapped owned/shared label fails.
-    const metrics = metricsOf(render(payload([OWNED, OWNED_BOT, SHARED])));
-    expect(metrics).toEqual({
-      [t("en", "bots.list.metricBots")]: "3",
-      [t("en", "bots.list.metricOwned")]: "2",
-      [t("en", "bots.list.metricShared")]: "1",
+describe("inline group counts", () => {
+  test("each group row puts its count beside the title, and no metric band renders", async () => {
+    const html = render(payload([OWNED, OWNED_BOT, SHARED]));
+    expect(html).not.toContain('data-slot="metric-band"');
+    await withMarkup(html, (container) => {
+      const groupRows = [...container.querySelectorAll('[data-slot="table-group-row"]')];
+      expect(groupRows.map((row) => row.textContent)).toEqual([
+        `${t("en", "bots.list.ownedSection")}2`,
+        `${t("en", "bots.list.sharedSection")}1`,
+      ]);
+      for (const row of groupRows) {
+        expect(row.innerHTML).not.toContain("justify-between");
+      }
     });
     const loading = withLocation("/dashboard/acme/bots", () =>
       renderToStaticMarkup(
@@ -172,13 +170,15 @@ describe("the metric band", () => {
 });
 
 describe("row facts", () => {
-  test("sharing state pill, multiplier and Credits at the payload rate", () => {
+  test("sharing state pill, multiplier and pure Credits values under the unit-headed column", () => {
     const html = render(payload());
     expect(html).toContain(t("en", "bots.stateOwn"));
     expect(html).toContain(t("en", "bots.stateShared"));
     expect(html).toContain("×4");
+    expect(html).toContain(t("en", "credits.usedThisMonthColumn"));
     // SHARED: 90 RP used against a 5,000 RP ceiling at 1,000 RP/Credit.
-    expect(html).toContain("0.09 / 5.00 Credits");
+    expect(html).toContain("0.09 / 5.00");
+    expect(html).not.toContain("0.09 / 5.00 Credits");
     // OWNED: 1,240 RP used, unlimited (own bot).
     expect(html).toContain("1.24 /");
     expect(html).toContain(t("en", "credits.unboundedOwn"));
@@ -227,9 +227,9 @@ describe("row facts", () => {
         (cell) => cell.textContent?.includes(t("en", "apps.bots.emptySharedTitle")),
       );
       expect(emptyCell).toBeTruthy();
-      expect(emptyCell?.textContent).toContain(t("en", "apps.bots.emptySharedDescription"));
-      // One row only: title and description share the spanning cell.
-      expect(emptyCell?.querySelectorAll("p")).toHaveLength(2);
+      // One row only: the spanning cell carries the title alone.
+      expect(emptyCell?.textContent).toBe(t("en", "apps.bots.emptySharedTitle"));
+      expect(emptyCell?.querySelectorAll("p")).toHaveLength(1);
       expect(container.querySelectorAll('[data-slot="empty-state"]').length).toBe(0);
     });
   });

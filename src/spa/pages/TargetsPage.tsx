@@ -28,7 +28,6 @@ import {
   ToggleGroupItem,
   cn,
 } from "@design-system";
-import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { EmptyState } from "../components/state/EmptyState";
@@ -206,14 +205,6 @@ export function TargetsView({
         : latest,
     null,
   );
-  const metrics: Metric[] =
-    state === "ok"
-      ? [
-          { key: t(locale, "targets.metricRepositories"), value: all.length },
-          { key: t(locale, "targets.metricReviews"), value: reviewsTotal },
-          { key: t(locale, "targets.metricReviews7d"), value: reviews7d },
-        ]
-      : [];
   const columns: DataTableColumn<RepositoryTableRow>[] = [
     {
       header: t(locale, "targets.columnRepository"),
@@ -298,7 +289,6 @@ export function TargetsView({
         title={t(locale, "targets.heading")}
         description={t(locale, "targets.headingDescription")}
         actions={addControl}
-        metrics={<MetricBand metrics={metrics} />}
       />
       {state === "error" ? <ErrorState locale={locale} onRetry={onRetry} /> : null}
       {state === "ok" ? (

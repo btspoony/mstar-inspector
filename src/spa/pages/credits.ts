@@ -18,9 +18,9 @@ export type UsageCeilingDisplay =
   | { kind: "text"; text: string }
   | { kind: "unlimited"; used: string; label: string };
 /**
- * One month cell in Credits: `已用 / 上限 Credits` when a ceiling is known,
- * the unlimited form otherwise. `null` month means nothing is metered
- * (no chain mounted) and renders the bare dash.
+ * One month cell under a unit-headed column: the pure `已用 / 上限` value when
+ * a ceiling is known, the unlimited form otherwise. `null` month means nothing
+ * is metered (no chain mounted) and renders the bare dash.
  */
 export function usageCeilingDisplay(
   locale: Locale,
@@ -43,6 +43,6 @@ export function usageCeilingDisplay(
   }
   return {
     kind: "text",
-    text: `${used} / ${creditAmount(options.ceilingRp, options.rpPerCredit)} Credits`,
+    text: `${used} / ${creditAmount(options.ceilingRp, options.rpPerCredit)}`,
   };
 }

@@ -46,6 +46,7 @@ import { fetchJson, patchJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
 import { spaClick } from "../spa-click";
 import { loadUsableBots } from "./AppsPage";
+import { creditAmount } from "./credits";
 import { apiBase } from "../workspace-base";
 import { NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { ErrorState } from "../components/state/ErrorState";
@@ -424,7 +425,7 @@ export function InstalledChainSection({
           >
             <span>{t(locale, "apps.chain.columnBot")}</span>
             <span>{t(locale, "apps.chain.columnProvider")}</span>
-            <span className="text-right">{t(locale, "credits.usedThisMonth")}</span>
+            <span className="text-right">{t(locale, "credits.usedThisMonthColumn")}</span>
             {canEditChain ? <span aria-hidden="true" /> : null}
           </div>
           <ul>
@@ -435,7 +436,7 @@ export function InstalledChainSection({
                 ? t(locale, "credits.unboundedOwn")
                 : row.effective_monthly_rp === null
                   ? t(locale, "credits.unbounded")
-                  : formatCredits(row.effective_monthly_rp, rpPerCredit);
+                  : creditAmount(row.effective_monthly_rp, rpPerCredit);
               return (
                 <li key={`${row.position}:${row.bot_id}`} className="min-w-[30rem] border-b border-(--border-subtle) last:border-b-0">
                   <details className="group">
@@ -461,7 +462,7 @@ export function InstalledChainSection({
                         )}
                       </span>
                       <span className="truncate text-muted-foreground">{row.provider_workspace}</span>
-                      <span className="text-right tabular-nums">{formatCredits(row.month_used_rp, rpPerCredit)}</span>
+                      <span className="text-right tabular-nums">{creditAmount(row.month_used_rp, rpPerCredit)}</span>
                       {canEditChain ? (
                         <span className="flex items-center gap-1" onClick={(event) => event.preventDefault()}>
                           <Button

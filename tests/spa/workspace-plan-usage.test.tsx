@@ -275,7 +275,10 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("zh_CN", "workspace.planUsageRecordsHeading"));
       expect(text).toContain(t("zh_CN", "workspace.billingLotSourceFree"));
       expect(text).toContain(t("zh_CN", "workspace.billingLedgerKindConsume"));
-      expect(text).toContain("-1.25 Credits");
+      expect(text).toContain("-1.25");
+      expect(view.node.querySelector('[data-slot="ledger-row"] [aria-label="-1.25 Credits"]')?.textContent).toBe(
+        "-1.25",
+      );
       expect(text).not.toContain(t("zh_CN", "workspace.billingManage"));
       expect(text).not.toContain(t("zh_CN", "workspace.billingCancel"));
       expect(text).not.toMatch(/\bRP\b/);
@@ -422,13 +425,25 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("en", "workspace.planUsageRecordsHeading"));
       expect(text).toContain(t("en", "workspace.billingLotSourceSubscription"));
       expect(text).toContain(
-        t("en", "workspace.billingLotAmounts", { remaining: "83.50 Credits", granted: "100.00 Credits" }),
+        t("en", "workspace.billingLotAmounts", { remaining: "83.50", granted: "100.00" }),
       );
+      expect(text).toContain("83.50 / 100.00 Credits");
+      expect(text).toContain(t("en", "workspace.billingLedgerHeading"));
+      expect(text).toContain("(Credits)");
       expect(text).toContain(t("en", "workspace.billingLedgerKindConsume"));
       expect(text).toContain(t("en", "workspace.billingLedgerKindGrant"));
       expect(text).toContain("2026-11-16 08:00 UTC");
-      expect(text).toContain("-1.25 Credits");
-      expect(text).toContain("+10.00 Credits");
+      expect(text).toContain("-1.25");
+      expect(text).toContain("+10.00");
+      expect(
+        view.node.querySelector('[data-slot="ledger-row"] [aria-label="-1.25 Credits"]')?.textContent,
+      ).toBe("-1.25");
+      expect(
+        view.node.querySelector('[data-slot="ledger-row"] [aria-label="+10.00 Credits"]')?.textContent,
+      ).toBe("+10.00");
+      for (const row of view.node.querySelectorAll('[data-slot="ledger-row"]')) {
+        expect(row.textContent).not.toContain("Credits");
+      }
       expect(text).not.toMatch(/\bRP\b/);
       expect(text).not.toMatch(/quota version|v2/i);
       expect(text).not.toMatch(/started reviews|published reviews/i);
@@ -620,8 +635,14 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
       }),
     });
     try {
-      expect(view.text()).toContain("-1.25 Credits");
-      expect(view.text()).toContain("+10.00 Credits");
+      expect(view.text()).toContain("-1.25");
+      expect(view.text()).toContain("+10.00");
+      expect(
+        view.node.querySelector('[data-slot="ledger-row"] [aria-label="-1.25 Credits"]')?.textContent,
+      ).toBe("-1.25");
+      expect(
+        view.node.querySelector('[data-slot="ledger-row"] [aria-label="+10.00 Credits"]')?.textContent,
+      ).toBe("+10.00");
       const loadMore = () => view.buttonByText(t("en", "common.longList.loadMore"));
       await click(view.win, loadMore());
       await flush();
@@ -629,7 +650,7 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
       expect(view.calls.filter((call) => call.url.includes("/api/billing/ledger")).at(-1)?.url).toBe(
         `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
       );
-      expect(view.text()).toContain("-1.25 Credits");
+      expect(view.text()).toContain("-1.25");
       expect(view.text()).toContain(t("en", "common.loadFailed"));
 
       const retry = () => view.buttonByText(t("en", "common.retry"));
@@ -639,7 +660,10 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
       expect(view.calls.filter((call) => call.url.includes("/api/billing/ledger")).at(-1)?.url).toBe(
         `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
       );
-      expect(view.text()).toContain("-0.05 Credits");
+      expect(view.text()).toContain("-0.05");
+      expect(
+        view.node.querySelector('[data-slot="ledger-row"] [aria-label="-0.05 Credits"]')?.textContent,
+      ).toBe("-0.05");
       expect(view.text()).toContain(t("en", "common.longList.noMore"));
       expect(loadMore()).toBeNull();
       expect(view.text()).not.toContain(t("en", "common.loadFailed"));
