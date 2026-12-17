@@ -873,9 +873,61 @@ function matrixClassCandidates(markup: string): string[] {
   return [...names].sort();
 }
 
+/**
+ * Matrix-only preflight equivalent: reset UA button/input chrome and base
+ * document defaults inside `.preview-matrix` without touching the token and
+ * component specimen sections. Declared in the base layer so real utility
+ * classes in the utilities layer still win.
+ */
+const MATRIX_BASE_CSS = `@layer properties, base, theme, utilities;
+
+@layer base {
+  .preview-matrix *, .preview-matrix ::before, .preview-matrix ::after, .preview-matrix ::backdrop {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    border: 0 solid;
+  }
+  .preview-matrix h1, .preview-matrix h2, .preview-matrix h3, .preview-matrix h4, .preview-matrix h5, .preview-matrix h6 {
+    font-size: inherit;
+    font-weight: inherit;
+  }
+  .preview-matrix a {
+    color: inherit;
+    text-decoration: inherit;
+  }
+  .preview-matrix button, .preview-matrix input, .preview-matrix select, .preview-matrix optgroup, .preview-matrix textarea {
+    font: inherit;
+    font-feature-settings: inherit;
+    font-variation-settings: inherit;
+    letter-spacing: inherit;
+    color: inherit;
+    border-radius: 0;
+    background-color: transparent;
+    opacity: 1;
+    appearance: none;
+    -webkit-appearance: none;
+  }
+  .preview-matrix button {
+    cursor: pointer;
+  }
+  .preview-matrix ul, .preview-matrix ol {
+    list-style: none;
+  }
+  .preview-matrix table {
+    border-collapse: collapse;
+    border-color: inherit;
+    text-indent: 0;
+  }
+  .preview-matrix svg {
+    display: block;
+    vertical-align: middle;
+  }
+}`;
+
 async function compileMatrixCss(markup: string): Promise<string> {
   const compiler = await compile(matrixThemeCss(), { base: ROOT, onDependency() {} });
-  return compiler.build(matrixClassCandidates(markup));
+  return `${MATRIX_BASE_CSS}\n${compiler.build(matrixClassCandidates(markup))}`;
 }
 
 const MATRIX_CSS = await compileMatrixCss(MATRIX_HTML.join("\n"));
