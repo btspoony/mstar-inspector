@@ -146,6 +146,12 @@ SaaS review execution is financially fail-closed. `authorizeReviewExecution` run
 
 The final charge places the hold finalization, the FEFO ledger consumption and the `usage_events` row in the same `db.batch()`. The usage row prices RP directly from the authorization's pinned profile and never writes `workspace_quota_binding`. The ledger entry references the exact `(review_id, seq)` inserted in that batch, so the debit cannot point at another attempt. A replay of the same execution token appends no second entry. A FEFO conflict caused by a concurrent valid settlement is re-prepared within three attempts, each attempt atomic. Any other failure rolls usage and ledger back together.
 
+### Charging posture for started reviews
+
+The first canary keeps the current charging posture for a review that starts but produces no durable deliverable. Deterministic input admission runs before any financial effect, so a refused input costs nothing. After admission succeeds, the review is charged when the paid execution starts: `chargeUsage` consumes the reserved hold before the paid runner step launches. A started review that later ends without a deliverable — runner failure, container loss after claim, timeout or lost reply — remains charged; there is no automatic refund or Credit-back path.
+
+Remediation stays manual and auditable: an operator issues a `comp` Credit lot through the Comp Grant form (`POST /_internal_admin/api/workspaces/:id/credit-grants`). The form supplies a stable `intentKey`, so retrying a lost response replays the same grant instead of creating another. Automatic compensation for platform-fault outcomes without a deliverable is a later evolution; it is intentionally outside this first canary, which leaves the money path unchanged.
+
 ### Credit lots, FEFO and expiry
 
 `billing_credit_lots` is the spendable authority; `billing_credit_entries` is the append-only ledger. A lot is spendable only while `remaining_micros > 0` and `expires_at IS NULL OR expires_at > instant`.
