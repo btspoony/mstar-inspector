@@ -89,6 +89,39 @@ describe("save label rule", () => {
     ]);
   });
 
+  test("walks every const dictionary declaration in source order", () => {
+    const bad = scanSaveLabels([
+      {
+        file: "src/i18n/en.ts",
+        text: `const common = {
+  labels: { saveAll: "Save all" },
+  save: "Save",
+};
+export const en = {
+  settings: { saveModels: "Save models", saving: "Saving…" },
+};\n`,
+      },
+    ]);
+    expect(bad.findings.map(({ line, key }) => ({ line, key }))).toEqual([
+      { line: 2, key: "labels.saveAll" },
+      { line: 6, key: "settings.saveModels" },
+    ]);
+
+    const corrected = scanSaveLabels([
+      {
+        file: "src/i18n/en.ts",
+        text: `const common = {
+  save: "Save",
+  saving: "Saving…",
+};
+export const en = {
+  settings: { saveModels: "Save", saved: "Saved." },
+};\n`,
+      },
+    ]);
+    expect(corrected.findings).toEqual([]);
+  });
+
   test("accepts the four allowed labels, status copy, non-save keys and non-i18n files", () => {
     const files: UxSourceFile[] = [
       {
@@ -157,6 +190,43 @@ describe("raw enum option rule", () => {
     ];
     expect(scanRawEnumOptions(files).findings).toEqual([]);
     expect(scanRawEnumOptions(files).checkedFiles).toBe(1);
+  });
+
+  test("rejects direct literal text beside icons, expressions and mixed children", () => {
+    const files: UxSourceFile[] = [
+      {
+        file: "src/spa/pages/SettingsPage.tsx",
+        text: `export const A = () => (
+  <>
+    <SelectItem value="preempt"><Icon />preempt</SelectItem>
+    <SelectItem value="coalesce_wait">{icon}coalesce_wait{suffix}</SelectItem>
+    <SelectItem value="member">member <CheckIcon /></SelectItem>
+  </>
+);\n`,
+      },
+    ];
+    expect(scanRawEnumOptions(files).findings.map(({ line, key }) => ({ line, key }))).toEqual([
+      { line: 3, key: "preempt" },
+      { line: 4, key: "coalesce_wait" },
+      { line: 5, key: "member" },
+    ]);
+  });
+
+  test("accepts localized mixed children around icons and expressions", () => {
+    const files: UxSourceFile[] = [
+      {
+        file: "src/spa/pages/SettingsPage.tsx",
+        text: `export const A = () => (
+  <>
+    <SelectItem value="preempt"><Icon />{t(locale, "strategy.preempt")}</SelectItem>
+    <SelectItem value="coalesce_wait">{icon}{t(locale, "strategy.coalesceWait")}{suffix}</SelectItem>
+    <SelectItem value="member"><span>{t(locale, "members.role.member")}</span></SelectItem>
+    <SelectItem value="x" aria-label="preempt">{t(locale, "x")}</SelectItem>
+  </>
+);\n`,
+      },
+    ];
+    expect(scanRawEnumOptions(files).findings).toEqual([]);
   });
 
   test("deduplicates identical raw bodies in one file", () => {
@@ -283,11 +353,11 @@ describe("determinism, deduplication and registries", () => {
       },
       {
         file: "src/spa/pages/SettingsPage.tsx",
-        text: `${PAGE_HEADER}<SelectItem value="preempt">preempt</SelectItem>\n`,
+        text: `${PAGE_HEADER}export const P = () => <><PageHeader title="s" /><SelectItem value="preempt">preempt</SelectItem></>;\n`,
       },
       {
         file: "src/spa/pages/MembersPage.tsx",
-        text: `${PAGE_HEADER}import { StatCard } from "@/components/StatCard";\nexport const P = () => <StatCard />;\n`,
+        text: `${PAGE_HEADER}import { StatCard } from "@/components/StatCard";\nexport const P = () => <><PageHeader title="m" /><StatCard /></>;\n`,
       },
       {
         file: "src/dashboard/index.ts",
@@ -295,7 +365,7 @@ describe("determinism, deduplication and registries", () => {
       },
       {
         file: "src/spa/pages/WorkspaceSettingsPage.tsx",
-        text: `${PAGE_HEADER}const card = "WorkspaceConcurrencyCard";\n`,
+        text: `${PAGE_HEADER}export const P = () => <PageHeader title="w" />;\nconst card = "WorkspaceConcurrencyCard";\n`,
       },
     ];
     const first = {
@@ -410,7 +480,7 @@ describe("drift report and thresholds", () => {
       source.file === "src/spa/pages/MembersPage.tsx"
         ? {
             file: source.file,
-            text: `${PAGE_HEADER}<h2 className="font-medium text-base">Pending</h2>\n`,
+            text: `${PAGE_HEADER}export const P = () => <><PageHeader title="m" /><h2 className="font-medium text-base">Pending</h2></>;\n`,
           }
         : source,
     );
@@ -436,13 +506,47 @@ describe("drift report and thresholds", () => {
       source.file === "src/spa/pages/MembersPage.tsx"
         ? {
             file: source.file,
-            text: `${PAGE_HEADER}<h2 className="font-medium text-base">Pending</h2><h3 className="text-lg font-semibold">Other</h3>\n`,
+            text: `${PAGE_HEADER}export const P = () => <><PageHeader title="m" /><h2 className="font-medium text-base">Pending</h2><h3 className="text-lg font-semibold">Other</h3></>;\n`,
           }
         : source,
     );
     expect(driftThresholdViolations(buildDriftReport(softTwo))).toEqual([
       "members: total drift 2 > 1",
     ]);
+  });
+
+  test("requires a rendered PageHeader, not an import or mention", () => {
+    const importOnly = CLEAN_PAGES.map((source) =>
+      source.file === "src/spa/pages/AppsPage.tsx"
+        ? {
+            file: source.file,
+            text: `import { PageHeader } from "@/components/PageHeader";\nexport const P = () => <section />;\n`,
+          }
+        : source,
+    );
+    const importReport = buildDriftReport(importOnly);
+    expect(importReport.pages.find(({ page }) => page === "apps")).toEqual({
+      page: "apps",
+      hard: 1,
+      soft: 0,
+      total: 1,
+    });
+    expect(driftThresholdViolations(importReport)).toEqual(["apps: hard findings 1 > 0"]);
+
+    const mentionOnly = CLEAN_PAGES.map((source) =>
+      source.file === "src/spa/pages/AppsPage.tsx"
+        ? {
+            file: source.file,
+            text: `// PageHeader commentary\nconst label = "PageHeader";\nexport const P = () => <section />;\n`,
+          }
+        : source,
+    );
+    expect(buildDriftReport(mentionOnly).pages.find(({ page }) => page === "apps")).toEqual({
+      page: "apps",
+      hard: 1,
+      soft: 0,
+      total: 1,
+    });
   });
 
   test("core admin noise gate allows 2 and rejects 3 or more", () => {

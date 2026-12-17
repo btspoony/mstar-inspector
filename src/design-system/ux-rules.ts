@@ -486,11 +486,13 @@ function parseObjectEntries(
 
 function dictionaryEntries(text: string): DictionaryEntry[] {
   const source = stripTsComments(text);
-  const declaration = /\b(?:export\s+)?const\s+[A-Za-z0-9_$]+[^=]*=\s*\{/.exec(source);
-  const open = declaration === null ? source.indexOf("{") : declaration.index + declaration[0].length - 1;
-  if (open < 0) return [];
   const entries: DictionaryEntry[] = [];
-  parseObjectEntries(source, open, [], entries);
+  const declaration = /\b(?:export\s+)?const\s+[A-Za-z0-9_$]+[^=]*=\s*\{/g;
+  for (let match = declaration.exec(source); match !== null; match = declaration.exec(source)) {
+    const open = match.index + match[0].length - 1;
+    const end = parseObjectEntries(source, open, [], entries);
+    declaration.lastIndex = Math.max(declaration.lastIndex, end);
+  }
   return entries;
 }
 
@@ -600,20 +602,53 @@ export function scanRawEnumOptions(files: readonly UxSourceFile[]): UxRuleReport
       if (tag === null || tag.selfClosing) continue;
       const closeIndex = text.indexOf(SELECT_ITEM_CLOSE, tag.openEnd);
       if (closeIndex === -1) continue;
-      const body = text.slice(tag.openEnd, closeIndex);
-      const leading = body.length - body.trimStart().length;
-      const trimmed = body.trim();
-      if (trimmed.length === 0) continue;
-      if (trimmed.startsWith("{") && trimmed.endsWith("}")) continue;
-      if (trimmed.includes("<")) continue;
-      const key = trimmed.replace(/\s+/g, " ");
-      findings.push({
-        rule: "raw-enum-options",
-        file,
-        line: lineAt(text, tag.openEnd + leading),
-        key,
-        message: `<SelectItem> renders raw literal ${JSON.stringify(key)}; render localized copy through t(...)`,
-      });
+      let i = tag.openEnd;
+      let depth = 0;
+      let textStart = i;
+      const pushDirectText = (end: number): void => {
+        if (depth !== 0) return;
+        const raw = text.slice(textStart, end);
+        const trimmed = raw.trim();
+        if (trimmed.length === 0) return;
+        const leading = raw.length - raw.trimStart().length;
+        const key = trimmed.replace(/\s+/g, " ");
+        findings.push({
+          rule: "raw-enum-options",
+          file,
+          line: lineAt(text, textStart + leading),
+          key,
+          message: `<SelectItem> renders raw literal ${JSON.stringify(key)}; render localized copy through t(...)`,
+        });
+      };
+      while (i < closeIndex) {
+        const ch = text[i] ?? "";
+        if (ch === "<") {
+          pushDirectText(i);
+          if (text[i + 1] === "/") {
+            const close = text.indexOf(">", i + 2);
+            i = close === -1 ? closeIndex : close + 1;
+            if (depth > 0) depth -= 1;
+          } else {
+            const nested = scanOpeningTag(text, i + 1);
+            if (nested === null) {
+              i = closeIndex;
+              break;
+            }
+            if (!nested.selfClosing) depth += 1;
+            i = nested.openEnd;
+          }
+          textStart = i;
+          continue;
+        }
+        if (ch === "{") {
+          pushDirectText(i);
+          i = skipBalanced(text, i, "{", "}");
+          textStart = i;
+          continue;
+        }
+        i += 1;
+      }
+      pushDirectText(closeIndex);
     }
   }
   return reportOf(findings, checkedFiles);
@@ -767,7 +802,7 @@ function hasPageHeader(files: Map<string, string>, roots: readonly string[]): bo
   for (const root of roots) {
     const raw = files.get(normalizePath(root));
     if (raw === undefined) continue;
-    if (findToken(stripBlockComments(raw), "PageHeader") !== null) return true;
+    if (/<PageHeader(?=[\s/>])/.test(stripBlockComments(raw))) return true;
   }
   return false;
 }
