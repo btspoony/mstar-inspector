@@ -8,6 +8,18 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-17
+
+### Changed
+
+- **Unified console UX across Members, Plan & Usage, and Workspace Configuration.** Replaced the Members summary stat grid with an inline header seat chip (keeping plan status in the top-bar workspace switcher and removing review counts from Members); merged usage and billing cards into an adaptive `WorkspacePlanUsage` view (`Free`, `Pro`, `Unlimited`, `Self-hosted`) with an always-visible paginated billing/credit ledger; adopted inline `SettingsRow` editing, dirty-state save guards, verb-only save buttons, and localized enum labels across settings surfaces.
+- **Migrated platform scheduling knobs to operator runtime settings.** Moved review concurrency, multi-push strategy, and rapid-push debounce from tenant workspace settings to `/_internal_admin/runtime` (`review_runtime_settings`), and removed the legacy workspace `check-min-score` settings card.
+
+### Added
+
+- **Unified long-list pagination and keyset-paginated billing ledger.** Added the shared `LongListPagination` component and `GET /api/billing/ledger` keyset pagination endpoint, migrating existing delivery, pull request, and operator admin pagers onto one consistent pagination experience.
+- **Console UX grammar gate and 32-cell design preview matrix.** Codified the four console page prototypes in `DESIGN.md` with a tracked baseline prototype, added static UX grammar checks to `scripts/design-system-check.ts`, and added an exact-coverage 32-cell preview matrix verification in `scripts/build-design-preview.tsx`.
+
 ## [1.6.1] - 2026-12-16
 
 ### Fixed
