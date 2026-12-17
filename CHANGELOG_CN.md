@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-17
+
+### Changed
+
+- **统一成员、套餐与用量及工作区配置页面 UX。** 移除成员页冗余的统计卡片和审查次数，将成员数/席位收口至页头标签（套餐状态统一保留在顶栏工作区切换器）；将用量与计费卡片整合为按套餐自适应的 `WorkspacePlanUsage` 视图（支持 `Free`、`Pro`、`Unlimited`、`Self-hosted`），并将账单与额度记录改为默认常显的分页列表；在设置页面统一采用 `SettingsRow` 行内编辑、脏状态保存守卫、纯动词保存按钮与枚举文案本地化。
+- **平台调度参数迁移至运营运行时配置。** 将审查并发数、多推策略与连推防抖从租户工作区设置迁移至运营管理后台 `/_internal_admin/runtime`（`review_runtime_settings`），并移除旧版工作区 `check-min-score` 配置卡片。
+
+### Added
+
+- **统一长列表分页与账单流水游标分页。** 新增全站复用的 `LongListPagination` 组件与基于游标分页的 `GET /api/billing/ledger` 接口，并将现有的投递记录、PR 详情及运营管理后台分页器迁移至统一交互体验。
+- **控制台 UX 语法门禁与 32 格设计预览矩阵。** 在 `DESIGN.md` 中固化 4 类控制台页面原型及基线原型文件，在 `scripts/design-system-check.ts` 中新增静态 UX 语法检查，并在 `scripts/build-design-preview.tsx` 中新增 32 格全覆盖预览矩阵校验。
+
 ## [1.6.1] - 2026-12-16
 
 ### Fixed
