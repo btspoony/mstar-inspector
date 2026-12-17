@@ -28,6 +28,7 @@ import {
   readRuntime,
   saveSweepSettings,
   setAttemptCap,
+  setBillingLowBalanceWarnPercent,
   setBillingPastDueGrace,
   saveReconcileSettings,
   setCheckBudgets,
@@ -48,6 +49,7 @@ import {
   useLoaded,
   type AdmissionDropCounts,
   type AttemptCapConfig,
+  type BillingLowBalanceWarnConfig,
   type BillingPastDueGraceConfig,
   type CheckBudgetConfig,
   type CheckProgressConfig,
@@ -441,6 +443,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [checkProgressDraft, setCheckProgressDraft] = useState<string | null>(null);
   const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
   const [billingGraceDraft, setBillingGraceDraft] = useState<string | null>(null);
+  const [billingLowBalanceDraft, setBillingLowBalanceDraft] = useState<string | null>(null);
   const [attemptCapDraft, setAttemptCapDraft] = useState<string | null>(null);
   const [attemptCapConfirming, setAttemptCapConfirming] = useState(false);
   const [attemptCapSaveUnknown, setAttemptCapSaveUnknown] = useState(false);
@@ -466,6 +469,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const checkProgressSignal = useSaveSignal();
   const proLimitSignal = useSaveSignal();
   const billingGraceSignal = useSaveSignal();
+  const billingLowBalanceSignal = useSaveSignal();
   const attemptCapSignal = useSaveSignal();
   const maintenanceSignal = useSaveSignal();
   const [notice, setNotice] = useState<{
@@ -489,6 +493,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "checkProgress"
       | "proAppLimit"
       | "billingPastDueGraceHours"
+      | "billingLowBalanceWarnPercent"
       | "attemptCap"
       | "maintenance";
   } | null>(null);
@@ -1171,6 +1176,45 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSaveBillingLowBalance(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: BillingLowBalanceWarnConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, billingLowBalanceDraft)) return;
+    const percent = Number((billingLowBalanceDraft ?? String(stored.percent)).trim());
+    setBusy(true);
+    setNotice(null);
+    billingLowBalanceSignal.start();
+    try {
+      const saved = await setBillingLowBalanceWarnPercent(percent);
+      update((data) => ({
+        ...data,
+        billingLowBalanceWarnPercent: { ...stored, percent: saved, degraded: false },
+      }));
+      setBillingLowBalanceDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.billingLowBalanceSaved"),
+        source: "billingLowBalanceWarnPercent",
+      });
+      billingLowBalanceSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.billingLowBalanceFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "billingLowBalanceWarnPercent",
+      });
+      billingLowBalanceSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function confirmAttemptCap(echo: number | null): Promise<boolean> {
     const fresh = await readRuntime().catch(() => null);
     if (!fresh?.attemptCap) return false;
@@ -1304,6 +1348,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const checkProgress = data.checkProgress;
           const proAppLimit = data.proAppLimit;
           const billingGrace = data.billingPastDueGraceHours;
+          const billingLowBalance = data.billingLowBalanceWarnPercent;
           const routeWorkflow = data.routeWorkflow;
           const drops = data.admissionDrops24h;
           const queue = data.queue;
@@ -1838,6 +1883,86 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 {billingGrace.degraded ? null : (
                   <p className="mt-2 text-xs text-muted-foreground" data-billing-grace="current">
                     {t(locale, "admin.runtime.billingGraceCurrent", { hours: billingGrace.hours })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {billingLowBalance === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.billingLowBalanceTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.billingLowBalanceDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-billing-low-balance="range">
+                  {t(locale, "admin.runtime.billingLowBalanceRange", {
+                    min: billingLowBalance.min,
+                    max: billingLowBalance.max,
+                  })}
+                </p>
+                {notice?.source === "billingLowBalanceWarnPercent" ? (
+                  <CardOutcome notice={notice} status={billingLowBalanceSignal.status} />
+                ) : null}
+                {billingLowBalance.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.billingLowBalanceUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveBillingLowBalance(event, billingLowBalance)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="billing-low-balance-percent">
+                      {t(locale, "admin.runtime.billingLowBalanceLabel")}
+                    </label>
+                    <Input
+                      id="billing-low-balance-percent"
+                      type="number"
+                      min={billingLowBalance.min}
+                      max={billingLowBalance.max}
+                      className="w-32"
+                      autoComplete="off"
+                      required
+                      value={
+                        billingLowBalanceDraft ??
+                        (billingLowBalance.degraded ? "" : String(billingLowBalance.percent))
+                      }
+                      onChange={(event) => setBillingLowBalanceDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={
+                      billingLowBalanceSignal.status === "idle"
+                        ? undefined
+                        : billingLowBalanceSignal.status
+                    }
+                  >
+                    {t(locale, "admin.runtime.billingLowBalanceSave")}
+                  </Button>
+                  <SaveInFlight
+                    show={billingLowBalanceSignal.status === "loading"}
+                    locale={locale}
+                  />
+                  {billingLowBalance.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {billingLowBalance.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-billing-low-balance="current">
+                    {t(locale, "admin.runtime.billingLowBalanceCurrent", {
+                      percent: billingLowBalance.percent,
+                    })}
                   </p>
                 )}
               </CardContent>

@@ -29,6 +29,7 @@ const DURATION_REPORT = {
 };
 
 const GRACE = { hours: 72, min: 1, max: 720, degraded: false };
+const LOW_BALANCE = { percent: 20, min: 1, max: 100, degraded: false };
 
 type Surface = {
   win: Window;
@@ -217,6 +218,74 @@ describe("runtime page past-due grace card", () => {
       "zh_CN",
     );
     expect(surface.text()).toContain("逾期宽限期");
+    await surface.close();
+  });
+});
+
+describe("runtime page low-balance warning card", () => {
+  test("the field shows the stored threshold and one save fires exactly one PATCH", async () => {
+    const surface = await mountPage(
+      runtimeRespond(
+        { ...RUNTIME, billingLowBalanceWarnPercent: LOW_BALANCE },
+        () => json({ billingLowBalanceWarnPercent: 15 }),
+      ),
+    );
+    const input = surface.container.querySelector(
+      "#billing-low-balance-percent",
+    ) as unknown as HTMLInputElement;
+    expect(input.value).toBe("20");
+    expect(surface.text()).toContain("Workspaces at or below 20% remaining credit are warned.");
+
+    await surface.type("#billing-low-balance-percent", "15");
+    await surface.submit("#billing-low-balance-percent");
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: { billingLowBalanceWarnPercent: 15 },
+      },
+    ]);
+    expect(surface.text()).toContain("Saved.");
+    expect(surface.text()).toContain("Workspaces at or below 15% remaining credit are warned.");
+    await surface.close();
+  });
+
+  test("a refused threshold shows the server's detail and keeps the stored threshold", async () => {
+    const surface = await mountPage(
+      runtimeRespond({ ...RUNTIME, billingLowBalanceWarnPercent: LOW_BALANCE }, () =>
+        json({ error: "billingLowBalanceWarnPercent must be an integer in 1..100" }, 400),
+      ),
+    );
+    await surface.type("#billing-low-balance-percent", "101");
+    await surface.submit("#billing-low-balance-percent");
+
+    expect(surface.text()).toContain("Could not change the low-balance warning threshold.");
+    expect(surface.text()).toContain("billingLowBalanceWarnPercent must be an integer in 1..100");
+    expect(surface.text()).toContain("Workspaces at or below 20% remaining credit are warned.");
+    await surface.close();
+  });
+
+  test("a degraded read shows an empty input and a retry instead of claiming a threshold", async () => {
+    const surface = await mountPage(
+      runtimeRespond(
+        { ...RUNTIME, billingLowBalanceWarnPercent: { ...LOW_BALANCE, degraded: true } },
+        () => json({}),
+      ),
+    );
+    const input = surface.container.querySelector(
+      "#billing-low-balance-percent",
+    ) as unknown as HTMLInputElement;
+    expect(input.value).toBe("");
+    expect(surface.text()).toContain("The stored low-balance warning threshold could not be read");
+    expect(surface.container.querySelector('[data-billing-low-balance="current"]')).toBeNull();
+    await surface.close();
+  });
+
+  test("an older server without the field renders the page without the card", async () => {
+    const surface = await mountPage(runtimeRespond(RUNTIME, () => json({})));
+    expect(surface.container.querySelector("#billing-low-balance-percent")).toBeNull();
+    expect(surface.container.querySelector("#system-concurrency")).not.toBeNull();
     await surface.close();
   });
 });

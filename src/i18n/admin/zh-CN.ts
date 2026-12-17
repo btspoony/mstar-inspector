@@ -104,6 +104,17 @@ export const zhCNAdmin: AdminDictionary = {
       billingGraceCurrent: "下一次逾期事件生效值：{hours} 小时。",
       billingGraceUnreadable:
         "无法读取已存储的逾期宽限期，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      billingLowBalanceTitle: "低余额预警",
+      billingLowBalanceDescription:
+        "工作区剩余额度百分比低于或等于该值时会被提示余额不足。修改对之后的阈值检查生效。",
+      billingLowBalanceLabel: "预警阈值（%）",
+      billingLowBalanceRange: "允许范围：{min}–{max}%。超出范围的值会被拒绝。",
+      billingLowBalanceSave: "保存",
+      billingLowBalanceSaved: "已保存。",
+      billingLowBalanceFailed: "修改低余额预警阈值失败。",
+      billingLowBalanceCurrent: "剩余额度不高于 {percent}% 的工作区会收到预警。",
+      billingLowBalanceUnreadable:
+        "无法读取已存储的低余额预警阈值，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       checkTitle: "检查预算",
       checkDescription:
         "审查等待其 GitHub Check 的时长：terminalize hook 与唯一一次终态 update。审查不会被这两个上限阻塞。",

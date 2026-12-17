@@ -108,6 +108,17 @@ export const enAdmin = {
       billingGraceCurrent: "Pinned on the next past-due event: {hours} hours.",
       billingGraceUnreadable:
         "The stored past-due grace window could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      billingLowBalanceTitle: "Low-balance warning",
+      billingLowBalanceDescription:
+        "The remaining-credit percentage at or below which a workspace is warned about low balance. A change applies to later threshold checks.",
+      billingLowBalanceLabel: "Warning threshold (%)",
+      billingLowBalanceRange: "Accepted range: {min}–{max}%. A value outside it is refused.",
+      billingLowBalanceSave: "Save",
+      billingLowBalanceSaved: "Saved.",
+      billingLowBalanceFailed: "Could not change the low-balance warning threshold.",
+      billingLowBalanceCurrent: "Workspaces at or below {percent}% remaining credit are warned.",
+      billingLowBalanceUnreadable:
+        "The stored low-balance warning threshold could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       checkTitle: "Check budgets",
       checkDescription:
         "How long the review waits on its GitHub Check: the terminalize hook and the single terminal update. The review is never blocked past these bounds.",
