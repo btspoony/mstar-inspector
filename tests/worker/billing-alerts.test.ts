@@ -163,6 +163,7 @@ describe("billing AlertEventV2 contract", () => {
     expect(built.sequence).toBe(1);
     expect(built.counts).toEqual({ occurrences: 1, failures: 1 });
     expect(built.summary.length).toBeGreaterThan(0);
+    // Ops Console v2 contract caps summaries at 300 characters.
     expect(built.summary.length).toBeLessThanOrEqual(300);
     expect(built.summary).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
 
@@ -377,6 +378,33 @@ describe("POST /api/billing/events billing-failed alerts", () => {
     const failed = warnings.filter((line) => line.event === "ops_billing_alert_failed");
     expect(failed).toHaveLength(1);
     expect(failed[0]!.detail).toBe("http 302");
+  });
+
+  test("a timeout error is logged as timeout and emitBillingAlert still resolves", async () => {
+    globalThis.fetch = (async () => {
+      const error = new Error("alert request timed out");
+      error.name = "TimeoutError";
+      throw error;
+    }) as unknown as typeof fetch;
+    const warnings: Array<Record<string, unknown>> = [];
+    const originalWarn = console.warn;
+    console.warn = (record: unknown) => void warnings.push(record as Record<string, unknown>);
+    try {
+      await emitBillingAlert(
+        {
+          DEPLOYMENT_MODE: "saas",
+          ENVIRONMENT: "staging",
+          OPS_CONSOLE_SIGNAL_URL: CONSOLE_SIGNAL_URL,
+          OPS_CONSOLE_SIGNAL_TOKEN: TOKEN,
+        },
+        "intake_conflict",
+      );
+    } finally {
+      console.warn = originalWarn;
+    }
+    const failed = warnings.filter((line) => line.event === "ops_billing_alert_failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.detail).toBe("timeout");
   });
 
   test("a network error in alert delivery is logged redacted and never throws", async () => {
