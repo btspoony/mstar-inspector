@@ -192,6 +192,33 @@ describe("ProviderModelsDialog", () => {
     }
   });
 
+  test("a draft edit on a model that is then deselected does not keep save enabled", async () => {
+    const view = await mount({ catalogModelIds: CATALOG, storedModelIds: ["m-1"] });
+    try {
+      await view.click(view.checkboxes()[1]);
+      await view.click(view.detailsToggle());
+      await view.choose(view.detailSelect(), "m-2");
+      await view.type(view.field("m-2", "name"), "Draft name");
+      expect(view.saveButton()?.disabled).toBe(false);
+
+      await view.click(view.checkboxes()[1]);
+      expect(view.saveButton()?.disabled).toBe(true);
+      const form = view.dialog()?.querySelector("form");
+      await act(async () => {
+        form?.dispatchEvent(
+          new view.win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event,
+        );
+      });
+      expect(view.calls).toHaveLength(0);
+
+      await view.click(view.checkboxes()[1]);
+      expect(view.saveButton()?.disabled).toBe(false);
+      expect(view.field("m-2", "name")?.value).toBe("Draft name");
+    } finally {
+      await view.cleanup();
+    }
+  });
+
   test("a stored id absent from the catalog is listed and checked, never dropped", async () => {
     const view = await mount({ catalogModelIds: CATALOG, storedModelIds: ["m-1", "legacy-model"] });
     try {

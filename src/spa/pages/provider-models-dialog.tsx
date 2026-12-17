@@ -142,7 +142,7 @@ export function ProviderModelsDialog({
   const storedSet = new Set(storedModelIds);
   const selectionUnchanged =
     selected.size === storedSet.size && [...selected].every((id) => storedSet.has(id));
-  const fieldsUnchanged = [...new Set([...storedModelIds, ...selected, ...Object.keys(fields)])].every((id) => {
+  const fieldsUnchanged = [...selected].every((id) => {
     const current = stateOf(id);
     const baseline = baselineFields[id] ?? fieldStateOf(storedModelsMeta?.[id], catalogLimits[id]);
     return (
