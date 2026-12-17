@@ -242,9 +242,10 @@ async function readPublishGuardState(
 }
 
 /**
- * The in-batch fence: a NULL primary key aborts the whole publish batch when
- * the plan, quota profile, ceiling or first-snapshot state no longer matches
- * the previewed terms at the moment the batch executes.
+ * The in-batch fence: reusing the previewed snapshot id with a guard
+ * effective_from makes the insert collide on the unique id and abort the whole
+ * publish batch when the plan, quota profile, ceiling or first-snapshot state
+ * no longer matches the previewed terms at the moment the batch executes.
  */
 function publishGuardStatement(
   db: D1Like,
@@ -259,7 +260,7 @@ function publishGuardStatement(
          id, plan_id, effective_from, included_members, shared_bot_allowed,
          credits_unlimited, rp_per_credit, byok_rate_bps, created_at
        )
-       SELECT ?13, ?1, 'preview-stale-guard', 0, 0, 0, 1, 0, ?3
+       SELECT ?13, ?1, 'preview-stale-guard', 0, 0, 1, 1, 0, ?3
         WHERE EXISTS (
           SELECT 1 FROM plans p
            WHERE p.id = ?1
@@ -358,7 +359,7 @@ export async function publishBillingCatalog(
     await db.batch(statements);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (/UNIQUE constraint failed: billing_catalog_versions\.id|CHECK constraint failed/.test(message)) {
+    if (/UNIQUE constraint failed: billing_catalog_versions\.id/.test(message)) {
       return { kind: "preview_stale" };
     }
     throw err;

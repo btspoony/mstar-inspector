@@ -621,6 +621,46 @@ describe("GET /_internal_admin/api/billing/plans", () => {
     ).toEqual({ count: 0 });
   });
 
+  test("publish maps a same-key terms conflict fence to preview_stale", async () => {
+    const db = createMigratedTestD1();
+    db.raw.prepare("UPDATE plans SET monthly_price_cents = 1200 WHERE id = 'pro'").run();
+    const now = new Date();
+    const preview = await previewBillingCatalogPublish(db, now, "pro");
+    if (preview.kind !== "ok") throw new Error("preview failed");
+    const instant = now.toISOString();
+    const racing = {
+      prepare: (query: string) => db.prepare(query),
+      batch: async (statements: Parameters<TestD1["batch"]>[0]) => {
+        db.raw
+          .prepare(
+            `INSERT INTO billing_catalog_versions
+               (id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+                shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+                byok_rate_bps, created_at)
+             VALUES (?, 'pro', ?, 777, 5, NULL, 1, 1000000000, 0, 20, 500, ?)`,
+          )
+          .run(`pro:${instant}`, instant, instant);
+        return db.batch(statements);
+      },
+    };
+
+    const outcome = await publishBillingCatalog(racing, now, {
+      planId: "pro",
+      previewDigest: preview.previewDigest,
+      actorLogin: OPERATOR,
+      auditId: crypto.randomUUID(),
+    });
+    expect(outcome).toEqual({ kind: "preview_stale" });
+    const snapshots = db.raw
+      .query("SELECT COUNT(*) AS count FROM billing_catalog_versions WHERE plan_id = 'pro'")
+      .get() as { count: number };
+    expect(snapshots.count).toBe(1);
+    const audits = db.raw
+      .query("SELECT COUNT(*) AS count FROM platform_audit_events")
+      .get() as { count: number };
+    expect(audits.count).toBe(0);
+  });
+
   test("a price audit failure rolls back the price update", async () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
