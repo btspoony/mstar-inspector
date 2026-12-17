@@ -245,6 +245,10 @@
   // unset/empty/invalid.
   "vars": {
     "DEPLOYMENT_MODE": "self-hosted",
+    // Deployment environment shape for scoped observability/alert identity
+    // (the billing alert emitter declares it on AlertEventV2). A wrangler var,
+    // not a secret: staging is the top-level Worker, production is env.production.
+    "ENVIRONMENT": "staging",
     // The R2 S3 endpoint account id and the bucket's own name (the binding does
     // not expose it). Both are deployment shape, not secrets; the deploy
     // workflows re-supply the account id as `--var`. An empty account id fails
@@ -462,6 +466,7 @@
       // manual-deploy value for the SaaS production instance.
       "vars": {
         "DEPLOYMENT_MODE": "saas",
+        "ENVIRONMENT": "production",
         "REVIEW_INPUT_ACCOUNT_ID": "",
         "REVIEW_INPUT_BUCKET_NAME": "mstar-inspector-production-review-input"
       }

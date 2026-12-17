@@ -8,10 +8,11 @@
  * consequence — duplicate, conflict, stale, applied — is `applyBillingEvent`'s
  * decision, so the route can never invent a second idempotency rule.
  */
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
 import { applyBillingEvent, type BillingEventOutcome } from "../store/billing-events";
 import { writeWorkerLog } from "../observability/workers-log";
+import { dispatchBillingAlert } from "./billing-alerts";
 import { billingGatewayConfig, verifyBillingRequest } from "./billing-gateway";
 
 /** Body cap for one canonical event; larger deliveries are refused unread. */
@@ -22,7 +23,23 @@ export type BillingEventRouteEnv = {
   DEPLOYMENT_MODE?: string;
   BILLING_GATEWAY_URL?: string;
   BILLING_GATEWAY_SECRET?: string;
+  ALERT_WEBHOOK_URL?: string;
+  OPS_CONSOLE_SIGNAL_URL?: string;
+  OPS_CONSOLE_SIGNAL_TOKEN?: string;
+  ENVIRONMENT?: string;
 };
+
+/** The request's background task seam; absent in tests that call the app directly. */
+function backgroundOf(
+  c: Context<{ Bindings: BillingEventRouteEnv }>,
+): ((promise: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx;
+    return (promise) => ctx.waitUntil(promise);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Outcome → HTTP status. A duplicate is a 200 (the sender's retry succeeded
@@ -182,6 +199,7 @@ billingApp.post("/api/billing/events", async (c) => {
     // A storage fault is retryable by the sender; no internal detail escapes —
     // not even the driver's message, which is unclassified sender-visible text.
     await intakeFailure("storage_fault", event);
+    dispatchBillingAlert(c.env, "intake_storage_fault", backgroundOf(c));
     return c.json({ error: "billing_unavailable" }, 500);
   }
   if (outcome.kind === "refused") {
@@ -189,6 +207,9 @@ billingApp.post("/api/billing/events", async (c) => {
     // workspace, so only the class and the opaque correlation are logged; the
     // HTTP answer stays the generic refusal.
     await intakeFailure("store_refused", event);
+    dispatchBillingAlert(c.env, "intake_refused", backgroundOf(c));
+  } else if (outcome.kind === "conflict") {
+    dispatchBillingAlert(c.env, "intake_conflict", backgroundOf(c));
   }
   return c.json(bodyOf(outcome), statusOf(outcome));
 });

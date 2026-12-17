@@ -71,6 +71,7 @@ import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
 import { billingApp } from "./billing-events";
 import { billingCatalogFeedApp } from "./billing-catalog-feed";
+import { dispatchBillingAlert } from "./billing-alerts";
 import { APP_VERSION } from "../version";
 
 const app = new Hono<{ Bindings: Env }>();
@@ -1310,10 +1311,13 @@ export default {
         defaultSweepLog.warn(
           {
             event: "ops_billing_due_reconcile_failed",
-            detail: redactSecrets(error instanceof Error ? error.message : String(error)),
+            // A scan fault can carry SQL text or tenant identifiers in its
+            // driver message; log only a closed reason code.
+            detail: "due-event scan failed",
           },
           "deferred billing reconciliation failed",
         );
+        dispatchBillingAlert(env, "deferred_reconcile_failed", waitUntil);
       }
     }
     const signalUrl = env.OPS_CONSOLE_SIGNAL_URL;
