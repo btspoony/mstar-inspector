@@ -310,7 +310,6 @@ export const en = {
       filterType: "Delivery type",
       filterAll: "All",
       emptyTitle: "No deliveries",
-      emptyDescription: "This App has received no webhook delivery matching these filters.",
       pagePrev: "Previous",
       pageNext: "Next",
       pageRange: "{from}–{to} / {total}",

@@ -279,7 +279,6 @@ export const zhCN: WorkspaceDictionary = {
       filterType: "投递类型",
       filterAll: "全部",
       emptyTitle: "没有投递",
-      emptyDescription: "该应用还没有符合这些筛选条件的 webhook 投递。",
       pagePrev: "上一页",
       pageNext: "下一页",
       pageRange: "{from}–{to} / {total}",

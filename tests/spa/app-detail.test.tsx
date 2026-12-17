@@ -1142,12 +1142,6 @@ describe("投递状态 tab", () => {
     expect(markup).not.toContain('data-slot="empty-state-description"');
     expect(markup).not.toContain("This App has received no webhook delivery matching these filters.");
     expect(markup).not.toContain(t("en", "appDetail.delivery.columnReason"));
-    expect(t("en", "appDetail.delivery.emptyDescription")).toBe(
-      "This App has received no webhook delivery matching these filters.",
-    );
-    expect(t("zh_CN", "appDetail.delivery.emptyDescription")).toBe(
-      "该应用还没有符合这些筛选条件的 webhook 投递。",
-    );
   });
 
   test("the read URL carries every filter and the offset; an unset filter is absent", () => {

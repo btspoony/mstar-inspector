@@ -34,6 +34,7 @@ describe("I-000649: the delivery tab has a real loading face", () => {
     );
     return {
       text: () => container.textContent ?? "",
+      html: () => container.innerHTML,
       resolve: async (body: unknown) => {
         held.resolve(body);
         for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
@@ -51,7 +52,7 @@ describe("I-000649: the delivery tab has a real loading face", () => {
     try {
       expect(tab.text()).toContain(t("en", "common.loading"));
       expect(tab.text()).not.toContain(t("en", "appDetail.delivery.emptyTitle"));
-      expect(tab.text()).not.toContain(t("en", "appDetail.delivery.emptyDescription"));
+      expect(tab.text()).not.toContain("This App has received no webhook delivery matching these filters.");
       expect(tab.text()).not.toContain(
         t("en", "common.longList.range", { from: 0, to: 0, total: 0 }),
       );
@@ -59,7 +60,8 @@ describe("I-000649: the delivery tab has a real loading face", () => {
       await tab.resolve(EMPTY_PAGE);
       expect(tab.text()).not.toContain(t("en", "common.loading"));
       expect(tab.text()).toContain(t("en", "appDetail.delivery.emptyTitle"));
-      expect(tab.text()).not.toContain(t("en", "appDetail.delivery.emptyDescription"));
+      expect(tab.text()).not.toContain("This App has received no webhook delivery matching these filters.");
+      expect(tab.html()).not.toContain('data-slot="empty-state-description"');
       expect(tab.text()).not.toContain(t("en", "common.longList.previous"));
     } finally {
       await tab.unmount();
