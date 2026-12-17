@@ -318,6 +318,11 @@ describe("tab shell rendering (static SSR)", () => {
     expect(manage).toContain("by mallory");
   });
 
+  test("the page-level line tab bar keeps the spacing-4 gap to its content", () => {
+    const rootTag = renderDetail(managePayload).match(/<[^>]*data-slot="tabs"[^>]*>/)?.[0] ?? "";
+    expect(rootTag).toContain("gap-(--spacing-4)");
+  });
+
   test("a non-manager sees identity-only with no tab bar at all — absence pinned", async () => {
     const identity = renderDetail(identityPayload);
     expect(await withMarkup(identity, pageTabs)).toEqual([]);

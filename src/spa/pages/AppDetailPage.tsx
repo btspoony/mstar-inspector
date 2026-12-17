@@ -1274,7 +1274,7 @@ export function AppDetailView({
     <div className="flex flex-col gap-6">
       <TargetHeader locale={locale} appId={appId} payload={payload} />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
-      <Tabs value={search.tab} onValueChange={onTabChange}>
+      <Tabs value={search.tab} onValueChange={onTabChange} className="gap-(--spacing-4)">
         <TabsList
           variant="line"
           className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"

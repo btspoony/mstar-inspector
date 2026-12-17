@@ -2513,6 +2513,19 @@ async function mountDetail(
 }
 
 describe("repository detail page (mounted)", () => {
+  test("the page-level line tab bar keeps the spacing-4 gap to its content", async () => {
+    const view = await mountDetail(
+      (wire) => (wire.url.endsWith("/api/targets/t-1") ? wireJson(targetPayload(0)) : wireJson({}, 500)),
+      { path: "/dashboard/acme/repos/t-1?tab=settings" },
+    );
+    try {
+      const root = view.win.document.querySelector('[data-slot="tabs"]');
+      expect(root?.className).toContain("gap-(--spacing-4)");
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("the draft switch saves only review_drafts from the inline editor on an explicit target", async () => {
     let draftOn = true;
     const view = await mountDetail(

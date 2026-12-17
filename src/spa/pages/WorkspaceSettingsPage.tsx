@@ -33,6 +33,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
       <Tabs
         value={tab}
         onValueChange={(next) => setTab(next === "configuration" ? "configuration" : "quota")}
+        className="gap-(--spacing-4)"
       >
         <TabsList
           variant="line"
@@ -53,7 +54,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
         </TabsContent>
         <TabsContent value="configuration" forceMount>
           {isActivated("configuration") ? (
-            <div key={ref ?? ""} data-slot="workspace-configuration" className="flex flex-col gap-6">
+            <div key={ref ?? ""} data-slot="workspace-configuration" className="flex flex-col gap-(--spacing-4)">
               {canManage ? (
                 <>
                   <section
