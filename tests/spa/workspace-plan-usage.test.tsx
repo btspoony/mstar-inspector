@@ -269,6 +269,15 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("zh_CN", "workspace.planUsageUsedOfTotal", { used: "32.00", total: "100.00" }));
       expect(text).toContain(t("zh_CN", "workspace.usageNotInPlan"));
       expect(text).toContain(t("zh_CN", "workspace.usageNotInPlanHint"));
+      expect(text).not.toContain("请使用本工作区自有的 GitHub App");
+      expect(t("zh_CN", "workspace.usageNotInPlanHint")).toBe(
+        "此工作区的套餐不包含共享机器人。迁移到包含共享机器人的套餐后，其共享机器人会显示在这里。",
+      );
+      expect(t("zh_CN", "workspace.usageNotInPlanHint")).not.toContain("GitHub App");
+      expect(t("en", "workspace.usageNotInPlanHint")).toBe(
+        "This workspace's plan does not include the shared bot. Move to a plan that includes it to see it here.",
+      );
+      expect(t("en", "workspace.usageNotInPlanHint")).not.toContain("GitHub App");
       expect(text).toContain(t("zh_CN", "workspace.planUsageOwnLabel"));
       expect(text).toContain("640");
       expect(text).toContain("32.00 Credits");
@@ -499,6 +508,15 @@ describe("WorkspacePlanUsage — commercial states", () => {
       const text = view.text();
       expect(text).toContain(t("zh_CN", "workspace.usageNotDesignated"));
       expect(text).toContain(t("zh_CN", "workspace.usageNotDesignatedHint"));
+      expect(text).not.toContain("由你自有的 GitHub App 审查你的拉取请求");
+      expect(t("zh_CN", "workspace.usageNotDesignatedHint")).toBe(
+        "此平台尚未指定共享机器人。共享机器人由平台运营者指定；在此之前无法使用共享机器人审查。",
+      );
+      expect(t("zh_CN", "workspace.usageNotDesignatedHint")).not.toContain("GitHub App");
+      expect(t("en", "workspace.usageNotDesignatedHint")).toBe(
+        "No shared bot is designated on this platform. A platform operator designates it; until then shared-bot reviews are unavailable.",
+      );
+      expect(t("en", "workspace.usageNotDesignatedHint")).not.toContain("GitHub App");
       expect(text).toContain("4");
       expect(text).toContain("0.70 Credits");
       expect(text).not.toContain("99");

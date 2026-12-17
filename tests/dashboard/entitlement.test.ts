@@ -333,7 +333,7 @@ describe("checkEntitlement — the plan is read per call", () => {
 describe("the shared-bot refusal copy", () => {
   test("names the plan this reader can change, verbatim, in both locales", () => {
     expect(t("en", "targets.addDialog.sharedBotNotInPlan", { plan: "free" })).toBe(
-      "This target was not created on the shared bot. The shared bot is not included in this workspace's plan (free). Use a GitHub App this workspace owns, or move the workspace to a plan that includes the shared bot.",
+      "This target was not created on the shared bot. The shared bot is not included in this workspace's plan (free). Move the workspace to a plan that includes the shared bot and try again.",
     );
     expect(t("zh_CN", "targets.addDialog.sharedBotNotInPlan", { plan: "free" })).toContain("free");
   });

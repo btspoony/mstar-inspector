@@ -254,7 +254,7 @@ export function AppInfoSection({
   const settingsHref =
     canManage && app.github_html_url ? githubAppSettingsUrl(app.github_html_url) : null;
   return (
-    <FlowSection title={t(locale, "settings.appInfo")} subtitle={t(locale, "settings.appInfoCopy")}>
+    <FlowSection title={t(locale, "settings.appInfo")}>
       <div className="flex items-start gap-4">
         <AppAvatar
           src={app.github_avatar_url}
@@ -784,7 +784,7 @@ export function OpsSection({
   return (
     <FlowSection
       title={t(locale, "settings.ops")}
-      subtitle={t(locale, app.status === "active" ? "settings.opsCopy" : "settings.disconnected")}
+      subtitle={app.status === "active" ? undefined : t(locale, "settings.disconnected")}
     >
       <div className="flex flex-col gap-3">
         <div className="flex flex-col divide-y divide-(--border-subtle)">

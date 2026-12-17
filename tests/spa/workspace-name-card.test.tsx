@@ -166,7 +166,9 @@ describe("workspace configuration", () => {
       await openConfiguration(win, container);
 
       expect(container.textContent).toContain(t("en", "workspace.nameHeading"));
-      expect(container.textContent).toContain(t("en", "workspace.nameDescription"));
+      expect(t("en", "workspace.nameDescription")).toBe("Changing it does not change the workspace URL.");
+      expect(container.textContent).toContain("does not change the workspace URL");
+      expect(container.textContent).not.toContain("Shown in the workspace switcher");
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
       expect(nameInput(container)).toBeNull();
       expect(button(container, t("en", "common.edit"))).toBeDefined();

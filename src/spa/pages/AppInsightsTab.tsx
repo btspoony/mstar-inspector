@@ -569,10 +569,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
 
   if (empty) {
     return (
-      <EmptyState
-        title={t(locale, "insights.emptyTitle")}
-        description={t(locale, "insights.emptyDescription")}
-      />
+      <EmptyState title={t(locale, "insights.emptyTitle")} />
     );
   }
 

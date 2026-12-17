@@ -237,8 +237,8 @@ describe("configured providers + catalog add flow", () => {
   test("catalog add-flow copy is dictionary-backed in both locales", () => {
     expect(t("en", "settings.addProvider")).toBe("Add provider");
     expect(t("zh_CN", "settings.addProvider")).toBe("添加模型提供方");
-    expect(t("en", "settings.providersCopy")).toContain("Add Provider");
-    expect(t("zh_CN", "settings.providersCopy")).toContain("添加模型提供方");
+    expect(t("en", "settings.providersCopy")).toBe("Keys save only after verification.");
+    expect(t("zh_CN", "settings.providersCopy")).toBe("密钥验证通过后才会保存。");
     expect(t("en", "settings.noConfiguredProviders")).toContain("No providers configured yet");
     expect(t("zh_CN", "settings.noConfiguredProviders")).toContain("尚未配置");
     expect(t("en", "settings.catalogBuiltin")).toBe("Common providers");
@@ -666,10 +666,12 @@ describe("model chain tabs", () => {
   test("the Default tab never offers remove; add/create copy is dictionary-backed in both locales", () => {
     expect(t("en", "settings.modelChains")).toBe("Model chains");
     expect(t("zh_CN", "settings.modelChains")).toBe("模型链");
-    expect(t("en", "settings.modelChainsCopy")).toContain("tabs");
-    expect(t("en", "settings.modelChainsCopy")).toContain("can't be removed");
-    expect(t("zh_CN", "settings.modelChainsCopy")).toContain("标签页");
-    expect(t("zh_CN", "settings.modelChainsCopy")).toContain("无法移除");
+    expect(t("en", "settings.modelChainsCopy")).toBe(
+      "The default chain can't be removed; seats on a removed chain fall back to it.",
+    );
+    expect(t("zh_CN", "settings.modelChainsCopy")).toBe(
+      "Default 链无法移除；移除命名链后席位回退到 Default 链。",
+    );
     expect(t("en", "settings.defaultChain")).toBe("Default chain");
     expect(t("zh_CN", "settings.defaultChain")).toBe("Default 链");
   });
@@ -1041,8 +1043,7 @@ describe("ops danger zone: one row per action", () => {
         cleanup();
       }
     }
-    expect(t("en", "settings.opsCopy")).not.toContain("404");
-    expect(t("zh_CN", "settings.opsCopy")).not.toContain("404");
+    expect(isDictionaryKey("settings.opsCopy")).toBe(false);
   });
 
   test("a disconnected App drops the review row and states its state in the summary", () => {
@@ -1446,8 +1447,7 @@ describe("GitHub App identity card", () => {
   test("card copy is dictionary-backed in both locales (en/zh parity)", () => {
     expect(t("en", "settings.appInfo")).toBe("GitHub App");
     expect(t("zh_CN", "settings.appInfo")).toBe("GitHub App");
-    expect(t("en", "settings.appInfoCopy")).toContain("GitHub");
-    expect(t("zh_CN", "settings.appInfoCopy")).toContain("GitHub");
+    expect(isDictionaryKey("settings.appInfoCopy")).toBe(false);
     expect(t("en", "settings.appInfoAppId", { id: 123456 })).toBe("App ID: 123456");
     expect(t("zh_CN", "settings.appInfoAppId", { id: 123456 })).toBe("App ID：123456");
     expect(t("en", "settings.appInfoViewOnGithub")).toBe("View on GitHub");

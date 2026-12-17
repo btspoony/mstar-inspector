@@ -259,7 +259,9 @@ describe("repository list (static SSR)", () => {
       }),
       row({ target_id: "t-3", repo_id: null, repo_owner: null, repo_name: null }),
     ]);
-    expect(markup).toContain(t("en", "targets.headingDescription"));
+    expect(markup).toContain(t("en", "targets.heading"));
+    expect(markup).not.toContain("Repositories reviewed by this workspace and their review settings.");
+    expect(markup).not.toContain('data-slot="page-header-subtitle"');
     expect(markup).not.toContain("acme/web");
     expect(markup).not.toContain('data-slot="metric-band"');
     expect(markup).not.toContain('data-slot="metric"');

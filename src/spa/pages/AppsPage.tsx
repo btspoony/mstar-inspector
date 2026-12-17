@@ -592,17 +592,14 @@ export function AppsView({
     );
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader title={t(locale, "apps.heading")} description={t(locale, "apps.headingDescription")} />
+      <PageHeader title={t(locale, "apps.heading")} />
       {installationFlow}
       {appsState.kind === "error" ? (
         <ErrorState locale={locale} message={appsState.message} onRetry={onRetry} />
       ) : null}
       {loaded !== null ? (
         <>
-          <FlowSection
-            title={t(locale, "apps.availableTitle")}
-            subtitle={t(locale, "apps.availableDescription")}
-          >
+          <FlowSection title={t(locale, "apps.availableTitle")}>
             {defaultApp !== undefined && loaded.viewer.role !== "member" ? (
               <DefaultAppSelector
                 locale={locale}
@@ -634,10 +631,7 @@ export function AppsView({
               </ul>
             )}
           </FlowSection>
-          <FlowSection
-            title={t(locale, "apps.createdTitle")}
-            subtitle={t(locale, "apps.createdDescription")}
-          >
+          <FlowSection title={t(locale, "apps.createdTitle")}>
             {creationEntry}
             {ownedApps.length === 0 ? (
               createBlock === "plan" ? null : (

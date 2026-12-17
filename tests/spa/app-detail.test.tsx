@@ -1139,8 +1139,15 @@ describe("投递状态 tab", () => {
   test("an empty page states it rather than rendering a bare header band", () => {
     const markup = markupOf({ rows: [], total: 0, repos: [], types: [] });
     expect(markup).toContain(t("en", "appDetail.delivery.emptyTitle"));
-    expect(markup).toContain(t("en", "appDetail.delivery.emptyDescription"));
+    expect(markup).not.toContain('data-slot="empty-state-description"');
+    expect(markup).not.toContain("This App has received no webhook delivery matching these filters.");
     expect(markup).not.toContain(t("en", "appDetail.delivery.columnReason"));
+    expect(t("en", "appDetail.delivery.emptyDescription")).toBe(
+      "This App has received no webhook delivery matching these filters.",
+    );
+    expect(t("zh_CN", "appDetail.delivery.emptyDescription")).toBe(
+      "该应用还没有符合这些筛选条件的 webhook 投递。",
+    );
   });
 
   test("the read URL carries every filter and the offset; an unset filter is absent", () => {

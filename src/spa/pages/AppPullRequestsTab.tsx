@@ -384,7 +384,7 @@ export function PullRequestsListView({
         className: "cursor-pointer",
         onClick: () => onOpen(row),
       })}
-      empty={<EmptyState title={t(locale, "pullRequests.emptyTitle")} description={t(locale, "pullRequests.emptyDescription")} />}
+      empty={<EmptyState title={t(locale, "pullRequests.emptyTitle")} />}
     />
   );
 }

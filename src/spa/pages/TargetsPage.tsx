@@ -285,11 +285,7 @@ export function TargetsView({
   ];
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader
-        title={t(locale, "targets.heading")}
-        description={t(locale, "targets.headingDescription")}
-        actions={addControl}
-      />
+      <PageHeader title={t(locale, "targets.heading")} actions={addControl} />
       {state === "error" ? <ErrorState locale={locale} onRetry={onRetry} /> : null}
       {state === "ok" ? (
         <div className="flex flex-col gap-4">

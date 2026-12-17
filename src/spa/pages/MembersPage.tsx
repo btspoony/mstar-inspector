@@ -510,10 +510,7 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
             </form>
           ) : null}
           {members.length === 0 ? (
-            <EmptyState
-              title={t(locale, "members.emptyTitle")}
-              description={t(locale, canInvite ? "members.emptyDescription" : "members.emptyDescriptionMember")}
-            />
+            <EmptyState title={t(locale, "members.emptyTitle")} />
           ) : (
             <MembersList
               locale={locale}

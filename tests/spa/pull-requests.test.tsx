@@ -159,7 +159,8 @@ describe("pull requests list face (static SSR)", () => {
       createElement(PullRequestsListView, { locale: "en", rows: [], onOpen: noSearch }),
     );
     expect(markup).toContain(t("en", "pullRequests.emptyTitle"));
-    expect(markup).toContain(t("en", "pullRequests.emptyDescription"));
+    expect(markup).not.toContain('data-slot="empty-state-description"');
+    expect(markup).not.toContain("Every pull request your GitHub App receives shows up here.");
     expect(markup).not.toContain("<table");
   });
 });

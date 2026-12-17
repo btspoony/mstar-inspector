@@ -30,7 +30,7 @@ describe("sandbox image section (SSR)", () => {
     const html = render("en", "omp");
     expect(html).toContain(t("en", "settings.runtimeHarness"));
     expect(html).not.toContain("Runtime image");
-    expect(html).toContain(t("en", "botSettings.sandboxCopy"));
+    expect(html).not.toContain("Runtime harness used for reviews by this bot.");
     expect(html).toContain(t("en", "common.save"));
     expect(html).toContain("omp");
   });

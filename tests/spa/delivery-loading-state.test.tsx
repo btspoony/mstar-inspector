@@ -59,7 +59,7 @@ describe("I-000649: the delivery tab has a real loading face", () => {
       await tab.resolve(EMPTY_PAGE);
       expect(tab.text()).not.toContain(t("en", "common.loading"));
       expect(tab.text()).toContain(t("en", "appDetail.delivery.emptyTitle"));
-      expect(tab.text()).toContain(t("en", "appDetail.delivery.emptyDescription"));
+      expect(tab.text()).not.toContain(t("en", "appDetail.delivery.emptyDescription"));
       expect(tab.text()).not.toContain(t("en", "common.longList.previous"));
     } finally {
       await tab.unmount();
