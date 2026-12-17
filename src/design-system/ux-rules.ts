@@ -282,8 +282,10 @@ const METRIC_BAND_JSX = /<MetricBand(?=[\s/>])/g;
 const CREDIT_FORMATTER = /\b(?:formatCredits|formatCreditMicros|formatSignedCreditMicros)\s*\(/g;
 const CHAINED_SUFFIX =
   /^\.slice\(\s*0\s*,\s*-\s*" Credits"\.length\s*\)|^\.replace\(\s*\/ Credits\$\s*\/\s*,\s*""\s*\)/;
-const ROW_CELL_TAGS = ["li", "tr", "td", "dd", "TableCell"] as const;
-const CONTAINER_TAGS = ["table", "tbody", "dl", "ul", "ol", "details"] as const;
+const ROW_CELL_TAGS = ["li", "tr", "td", "dd", "TableCell", "TableRow"] as const;
+const CONTAINER_TAGS = ["table", "tbody", "dl", "ul", "ol", "details", "Table", "TableBody"] as const;
+const RENDER_ITEM = /\brenderItem\s*=\s*\{/g;
+const ROW_SLOT_TAG = /<(div|li|tr)\b/g;
 const TOP_LEVEL_DICTIONARY = /^src\/i18n\/[^/]+\.ts$/;
 
 function normalizePath(file: string): string {
@@ -906,16 +908,20 @@ function closingTagIndex(text: string, tag: string, contentStart: number): numbe
   return -1;
 }
 
+type ScopeKind = "container" | "row";
+
 type ContainerRange = {
   readonly open: number;
   readonly contentStart: number;
   readonly close: number;
+  readonly kind: ScopeKind;
 };
 
 type HeadingScope = {
   readonly containerStart: number;
   readonly formatterFloor: number;
   readonly end: number;
+  readonly requireRow: boolean;
 };
 
 function containerRanges(text: string): ContainerRange[] {
@@ -927,10 +933,57 @@ function containerRanges(text: string): ContainerRange[] {
       if (scanned === null || scanned.selfClosing) continue;
       const close = closingTagIndex(text, tag, scanned.openEnd);
       if (close === -1) continue;
-      ranges.push({ open: match.index, contentStart: scanned.openEnd, close });
+      ranges.push({ open: match.index, contentStart: scanned.openEnd, close, kind: "container" });
     }
   }
   return ranges.sort((a, b) => a.open - b.open || b.close - a.close);
+}
+
+function rowRanges(text: string): ContainerRange[] {
+  const ranges: ContainerRange[] = [];
+  RENDER_ITEM.lastIndex = 0;
+  for (let match = RENDER_ITEM.exec(text); match !== null; match = RENDER_ITEM.exec(text)) {
+    const brace = match.index + match[0].length - 1;
+    const close = skipBalanced(text, brace, "{", "}");
+    if (close > brace + 1) {
+      ranges.push({ open: match.index, contentStart: brace + 1, close: close - 1, kind: "row" });
+    }
+  }
+  ROW_SLOT_TAG.lastIndex = 0;
+  for (let match = ROW_SLOT_TAG.exec(text); match !== null; match = ROW_SLOT_TAG.exec(text)) {
+    const tag = match[1] ?? "div";
+    const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
+    if (scanned === null || scanned.selfClosing) continue;
+    const openTag = text.slice(match.index, scanned.openEnd);
+    const slot = /\bdata-slot\s*=\s*["'`]([^"'`]*)["'`]/.exec(openTag);
+    if (slot === null || !/\brows?\b/.test(slot[1] ?? "")) continue;
+    const close = closingTagIndex(text, tag, scanned.openEnd);
+    if (close === -1) continue;
+    ranges.push({ open: match.index, contentStart: scanned.openEnd, close, kind: "row" });
+  }
+  return ranges.sort((a, b) => a.open - b.open || b.close - a.close);
+}
+
+function enclosingObjectBrace(text: string, index: number): number {
+  let candidate = text.lastIndexOf("{", index);
+  while (candidate !== -1) {
+    if (skipBalanced(text, candidate, "{", "}") > index) return candidate;
+    candidate = text.lastIndexOf("{", candidate - 1);
+  }
+  return -1;
+}
+
+function columnScopeFor(text: string, keyIndex: number): HeadingScope | null {
+  const local = text.slice(Math.max(0, keyIndex - 200), keyIndex);
+  if (!/\bheader\s*:\s*t\s*\([^()]*$/.test(local)) return null;
+  const brace = enclosingObjectBrace(text, keyIndex);
+  if (brace === -1) return null;
+  if (!/\bheader\s*:\s*t\s*\([^()]*$/.test(text.slice(brace, keyIndex))) return null;
+  const close = skipBalanced(text, brace, "{", "}");
+  const cell = /\bcell\s*:\s*/.exec(text.slice(keyIndex, close));
+  if (cell === null) return null;
+  const start = keyIndex + cell.index + cell[0].length;
+  return { containerStart: start, formatterFloor: start, end: close, requireRow: false };
 }
 
 function scopeForHeading(ranges: readonly ContainerRange[], keyIndex: number): HeadingScope | null {
@@ -946,14 +999,25 @@ function scopeForHeading(ranges: readonly ContainerRange[], keyIndex: number): H
     }
   }
   if (enclosing !== null) {
-    return { containerStart: enclosing.contentStart, formatterFloor: keyIndex, end: enclosing.close };
+    return {
+      containerStart: enclosing.contentStart,
+      formatterFloor: keyIndex,
+      end: enclosing.close,
+      requireRow: enclosing.kind === "container",
+    };
   }
+  let following: ContainerRange | null = null;
   for (const range of ranges) {
-    if (range.open > keyIndex) {
-      return { containerStart: range.contentStart, formatterFloor: range.contentStart, end: range.close };
-    }
+    if (range.open <= keyIndex) continue;
+    if (following === null || range.open < following.open) following = range;
   }
-  return null;
+  if (following === null) return null;
+  return {
+    containerStart: following.contentStart,
+    formatterFloor: following.contentStart,
+    end: following.close,
+    requireRow: following.kind === "container",
+  };
 }
 
 function insideRowOrCell(text: string, index: number, containerStart: number, end: number): boolean {
@@ -1015,11 +1079,13 @@ export function scanUnitInCells(files: readonly UxSourceFile[]): UxRuleReport {
     checkedFiles += 1;
     if (keys.length === 0) continue;
     const text = stripBlockComments(raw);
-    const ranges = containerRanges(text);
+    const ranges = [...containerRanges(text), ...rowRanges(text)].sort(
+      (a, b) => a.open - b.open || b.close - a.close,
+    );
     for (const key of keys) {
       let flagged = false;
       for (const keyIndex of quotedIndices(text, key)) {
-        const scope = scopeForHeading(ranges, keyIndex);
+        const scope = columnScopeFor(text, keyIndex) ?? scopeForHeading(ranges, keyIndex);
         if (scope === null) continue;
         CREDIT_FORMATTER.lastIndex = scope.formatterFloor;
         for (let match = CREDIT_FORMATTER.exec(text); match !== null; match = CREDIT_FORMATTER.exec(text)) {
@@ -1028,7 +1094,7 @@ export function scanUnitInCells(files: readonly UxSourceFile[]): UxRuleReport {
           if (openParen === -1 || openParen >= scope.end) break;
           const closeParen = skipBalanced(text, openParen, "(", ")");
           if (isUnitStripped(text, match.index, closeParen)) continue;
-          if (!insideRowOrCell(text, match.index, scope.containerStart, scope.end)) continue;
+          if (scope.requireRow && !insideRowOrCell(text, match.index, scope.containerStart, scope.end)) continue;
           const formatter = match[0].replace(/\s*\($/, "");
           findings.push({
             rule: "unit-in-cell",

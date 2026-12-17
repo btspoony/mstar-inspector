@@ -643,6 +643,248 @@ describe("unit in cell rule", () => {
       key: "credits.usedThisMonthColumn",
     });
   });
+
+  test("flags a column definition cell that formats Credits under a unit-headed header", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `const columns = [
+  {
+    header: t(locale, "credits.usedThisMonthColumn"),
+    align: "right",
+    cell: (bot) => <span className="tabular-nums">{formatCredits(bot.month_used_rp, rpPerCredit)}</span>,
+  },
+];\n`,
+      },
+    ]);
+    expect(report.findings).toHaveLength(1);
+    expect(report.findings[0]).toMatchObject({
+      rule: "unit-in-cell",
+      file: "src/spa/pages/BotsPage.tsx",
+      line: 5,
+      key: "credits.usedThisMonthColumn",
+    });
+    expect(report.findings[0]?.message).toContain("formatCredits");
+  });
+
+  test("accepts column definitions that render pure amounts without a Credits formatter", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `const columns = [
+  {
+    header: t(locale, "credits.usedThisMonthColumn"),
+    cell: (bot) => <span>{usageCeilingDisplay(locale, { used_rp: bot.month_used_rp })}</span>,
+  },
+  {
+    header: t(locale, "credits.usedThisMonthColumn"),
+    cell: (bot) => <span>{creditAmount(bot.month_used_rp, rpPerCredit)}</span>,
+  },
+];\n`,
+      },
+    ]);
+    expect(report.findings).toEqual([]);
+  });
+
+  test("flags a ledger heading whose renderItem or data-slot row renders an unstripped Credits formatter", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/WorkspacePlanUsage.tsx",
+        text: `export const Records = () => (
+  <section>
+    <p>{t(locale, "workspace.billingLedgerHeading")}</p>
+    <LedgerList locale={locale} />
+  </section>
+);
+function LedgerList({ locale }: { locale: Locale }) {
+  return (
+    <LongListPagination
+      renderItem={(row) => {
+        const signedLabel = formatSignedCreditMicros(row.amountMicros);
+        return <div data-slot="ledger-row">{signedLabel}</div>;
+      }}
+    />
+  );
+}\n`,
+      },
+    ]);
+    expect(report.findings).toHaveLength(1);
+    expect(report.findings[0]).toMatchObject({
+      rule: "unit-in-cell",
+      file: "src/spa/pages/WorkspacePlanUsage.tsx",
+      line: 11,
+      key: "workspace.billingLedgerHeading",
+    });
+    expect(report.findings[0]?.message).toContain("formatSignedCreditMicros");
+
+    const direct = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/WorkspacePlanUsage.tsx",
+        text: `export const P = () => (
+  <section>
+    <p>{t(locale, "workspace.billingLedgerHeading")}</p>
+    <div data-slot="ledger-row">{formatSignedCreditMicros(row.amountMicros)}</div>
+  </section>
+);\n`,
+      },
+    ]);
+    expect(direct.findings).toHaveLength(1);
+    expect(direct.findings[0]).toMatchObject({
+      rule: "unit-in-cell",
+      file: "src/spa/pages/WorkspacePlanUsage.tsx",
+      line: 4,
+      key: "workspace.billingLedgerHeading",
+    });
+  });
+
+  test("accepts the shipped pure signed ledger amount with sr-only Credits label and independent figures", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/WorkspacePlanUsage.tsx",
+        text: `export const Records = () => (
+  <section>
+    <p>{t(locale, "workspace.billingLedgerHeading")}</p>
+    <LedgerList locale={locale} />
+  </section>
+);
+function LedgerList({ locale }: { locale: Locale }) {
+  return (
+    <LongListPagination
+      renderItem={(row) => {
+        const signedLabel = formatSignedCreditMicros(row.amountMicros);
+        const signedAmount = signedLabel.slice(0, -" Credits".length);
+        return (
+          <div data-slot="ledger-row">
+            <span aria-hidden="true">{signedAmount}</span>
+            <span className="sr-only">{signedLabel}</span>
+          </div>
+        );
+      }}
+    />
+  );
+}
+function Summary() {
+  return <p>{formatCredits(total, rate)}</p>;
+}\n`,
+      },
+    ]);
+    expect(report.findings).toEqual([]);
+  });
+
+  test("flags an unstripped Credits formatter in a component table body", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `export const P = () => (
+  <Table>
+    <TableHeader>
+      <TableRow>
+        <TableHead>{t(locale, "credits.usedThisMonthColumn")}</TableHead>
+      </TableRow>
+    </TableHeader>
+    <TableBody>
+      <TableRow>
+        <TableCell>{formatCredits(bot.month_used_rp, rpPerCredit)}</TableCell>
+      </TableRow>
+    </TableBody>
+  </Table>
+);\n`,
+      },
+    ]);
+    expect(report.findings).toHaveLength(1);
+    expect(report.findings[0]).toMatchObject({
+      rule: "unit-in-cell",
+      file: "src/spa/pages/BotsPage.tsx",
+      line: 10,
+      key: "credits.usedThisMonthColumn",
+    });
+
+    const headedBefore = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `export const P = () => (
+  <>
+    <p>{t(locale, "credits.usedThisMonthColumn")}</p>
+    <Table>
+      <TableBody>
+        <TableRow>
+          <TableCell>{formatCredits(bot.month_used_rp, rpPerCredit)}</TableCell>
+        </TableRow>
+      </TableBody>
+    </Table>
+  </>
+);\n`,
+      },
+    ]);
+    expect(headedBefore.findings).toHaveLength(1);
+    expect(headedBefore.findings[0]).toMatchObject({ line: 7 });
+  });
+
+  test("accepts clean component tables and independent unit-bearing figures", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `export const P = () => (
+  <>
+    <Table>
+      <TableBody>
+        <TableRow>
+          <TableCell>{t(locale, "credits.usedThisMonthColumn")}</TableCell>
+          <TableCell>{creditAmount(bot.month_used_rp, rpPerCredit)}</TableCell>
+        </TableRow>
+      </TableBody>
+    </Table>
+    <Table>
+      <TableBody>
+        <TableRow>
+          <TableCell>{t(locale, "credits.usedThisMonthColumn")}</TableCell>
+          <TableCell>{usageCeilingDisplay(locale, { used_rp: bot.month_used_rp })}</TableCell>
+        </TableRow>
+      </TableBody>
+    </Table>
+    <Table>
+      <TableBody>
+        <TableRow>
+          <TableCell>{formatCredits(total, rate)}</TableCell>
+        </TableRow>
+      </TableBody>
+    </Table>
+    <p>{formatCredits(otherTotal, rate)}</p>
+  </>
+);\n`,
+      },
+    ]);
+    expect(report.findings).toEqual([]);
+  });
+
+  test("keeps an App detail metric band clean under a unit-headed chain header", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/AppDetailPage.tsx",
+        text: `export const P = () => (
+  <div>
+    <div className="grid">
+      <span>{t(locale, "credits.usedThisMonthColumn")}</span>
+    </div>
+    <ul>
+      <li><span>{creditAmount(row.month_used_rp, rpPerCredit)}</span></li>
+    </ul>
+    <PageHeader metrics={<MetricBand metrics={[{ key: "spend", value: formatCredits(total, rate) }]} />} />
+  </div>
+);\n`,
+      },
+    ]);
+    expect(report.findings).toEqual([]);
+  });
 });
 
 describe("list page metric band rule", () => {
