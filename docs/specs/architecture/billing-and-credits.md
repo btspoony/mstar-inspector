@@ -211,6 +211,7 @@ The tenant Plan & Usage view (`WorkspacePlanUsage` in `src/spa/pages/WorkspacePl
 | Prepare retry | retryable transient prepare fault | the hold is retained so the same-token retry reuses it |
 | Non-credit charge (self-hosted, operator `unlimited`) | metering fault | logged; the review continues and one `usage` failure row records the lost charge |
 | Tenant read / command | self-hosted | 404 before any billing read |
+| Tenant read (`GET /api/billing`) | pending Free grant cannot be priced (no covering snapshot or no included allowance) | 500 fail-closed; no catalog version, Free lot, ledger entry, hold or projection row is written |
 | Tenant command | unconfigured gateway | 503 `billing_gateway_unconfigured` |
 | Tenant command | gateway timeout, refusal or unreadable answer | 502 `billing_gateway_unavailable`; the claim is recorded `failed` and may be reclaimed |
 | Event intake | self-hosted | 404 before any config, signature or DB work |

@@ -2627,9 +2627,9 @@ export async function setBillingPastDueGrace(
   return value;
 }
 
-/** PK of the billing low-balance warning threshold: remaining credit percentage. */
+/** PK of the low-balance warning threshold: used plus reserved share percentage. */
 export const BILLING_LOW_BALANCE_WARN_PERCENT_KEY = "billing.low_balance_warn_percent";
-/** Absent row: warn once remaining credit falls to 80 percent. */
+/** Absent row: warn once the used plus reserved share reaches 80 percent. */
 export const BILLING_LOW_BALANCE_WARN_PERCENT_DEFAULT = 80;
 /** Range of a stored threshold: one percent at the floor, 99 at the ceiling. */
 export const BILLING_LOW_BALANCE_WARN_PERCENT_MIN = 1;

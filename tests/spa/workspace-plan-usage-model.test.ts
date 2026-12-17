@@ -163,6 +163,39 @@ describe("deriveAllowanceSummary", () => {
     expect(exhausted.warning).toBe(false);
   });
 
+  test("warning compares the exact consumed share at equality and just below", () => {
+    const atThreshold = deriveAllowanceSummary(
+      usage({ usageBreakdown: { sharedCreditsMicros: 7_000_000, ownCreditsMicros: 0 } }),
+      billing({
+        credits: {
+          balanceMicros: 3_000_000,
+          reservedMicros: 1_000_000,
+          includedRemainingMicros: 3_000_000,
+        },
+        lowBalanceWarningPercent: 80,
+      }),
+    );
+    expect(atThreshold.usedMicros + atThreshold.reservedMicros).toBe(8_000_000);
+    expect(atThreshold.totalMicros).toBe(10_000_000);
+    expect(atThreshold.usedFraction + atThreshold.reservedFraction).toBeLessThan(0.8);
+    expect(atThreshold.warning).toBe(true);
+
+    const justBelow = deriveAllowanceSummary(
+      usage({ usageBreakdown: { sharedCreditsMicros: 7_000_000, ownCreditsMicros: 0 } }),
+      billing({
+        credits: {
+          balanceMicros: 3_000_000,
+          reservedMicros: 999_999,
+          includedRemainingMicros: 3_000_000,
+        },
+        lowBalanceWarningPercent: 80,
+      }),
+    );
+    expect(justBelow.usedMicros + justBelow.reservedMicros).toBe(7_999_999);
+    expect(justBelow.totalMicros).toBe(10_000_000);
+    expect(justBelow.warning).toBe(false);
+  });
+
   test("reservations cannot push available below zero or fractions past one", () => {
     const summary = deriveAllowanceSummary(
       usage({ usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 } }),

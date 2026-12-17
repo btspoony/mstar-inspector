@@ -167,7 +167,7 @@ export type BillingPastDueGraceConfig = {
 };
 /**
  * The low-balance warning threshold as the operator API reports it: the
- * remaining credit percentage at or below which a workspace is warned.
+ * share of Credits used or reserved, at or above which a workspace is warned.
  */
 export type BillingLowBalanceWarnConfig = {
   percent: number;

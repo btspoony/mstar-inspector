@@ -231,6 +231,31 @@ describe("GET /dashboard/<ref>/api/billing effective Credit position", () => {
     const body = (await res.json()) as BillingBody;
     expect(body.lowBalanceWarningPercent).toBe(65);
   });
+
+  test("an unpriceable pending Free grant fails closed without writes", async () => {
+    const base = createMigratedTestD1();
+    const slug = "free-unpriceable";
+    seedWorkspaceMember(base, slug);
+    seed(
+      base,
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES ('cat-free-future', 'free', '2999-01-01T00:00:00.000Z', 0, 1, 0, 0, 100000000, 0, 20, 500, ?)`,
+      TS,
+    );
+    const { db, trace } = tracingDb(base);
+    const before = billingCounts(base);
+
+    const res = await call(db, slug);
+    expect(res.status).toBe(500);
+
+    const allSql = [...trace.direct, ...trace.sessions.flatMap((entry) => entry.statements)];
+    expect(allSql.length).toBeGreaterThan(0);
+    expect(allSql.filter((sql) => !sql.trim().toUpperCase().startsWith("SELECT"))).toEqual([]);
+    expect(billingCounts(base)).toEqual(before);
+  });
 });
 
 type UtcMonth = { month: string; startIso: string; endIso: string };

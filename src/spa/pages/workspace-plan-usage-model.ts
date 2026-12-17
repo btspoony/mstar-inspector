@@ -68,7 +68,8 @@ export function deriveAllowanceSummary(
     threshold !== null &&
     totalMicros > 0 &&
     !exhausted &&
-    usedFraction + reservedFraction >= threshold / 100;
+    (BigInt(usedMicros) + BigInt(reservedMicros)) * 100n >=
+      BigInt(threshold) * BigInt(totalMicros);
   return {
     availableMicros,
     usedMicros,

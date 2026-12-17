@@ -222,14 +222,18 @@ export async function ensureFreeCreditGrant(
   workspaceId: string,
   now: Date = new Date(),
 ): Promise<CreditLot> {
-  const { lotId } = currentFreeLot(workspaceId, now);
+  const { lotId, month, expiresAt } = currentFreeLot(workspaceId, now);
   const existing = await readLot(db, lotId);
   if (existing !== null) return existing;
 
   const at = now.toISOString();
-  const plan = await planFreeMonthlyGrant(db, workspaceId, now);
   const snapshot = await ensureBillingCatalogSnapshot(db, FREE_PLAN_ID, at, now);
-  const granted = plan.amountMicros;
+  const granted = snapshot.includedCreditMicros;
+  if (granted === null) {
+    throw new Error(
+      `free credit grant cannot price '${workspaceId}': plan '${FREE_PLAN_ID}' publishes no included allowance`,
+    );
+  }
 
   await db.batch([
     stmt(
@@ -249,12 +253,12 @@ export async function ensureFreeCreditGrant(
           AND NOT EXISTS (
             SELECT 1 FROM workspace_subscriptions s
              WHERE s.workspace_id = ?2 AND s.status = 'active' AND s.plan_id <> ?8)`,
-      plan.lotId,
+      lotId,
       workspaceId,
       granted,
-      plan.expiresAt,
+      expiresAt,
       snapshot.id,
-      plan.month,
+      month,
       at,
       FREE_PLAN_ID,
       Number.MAX_SAFE_INTEGER,
@@ -263,7 +267,7 @@ export async function ensureFreeCreditGrant(
     billingProjectionStatement(db, workspaceId, at),
   ]);
 
-  const stored = await readLot(db, plan.lotId);
+  const stored = await readLot(db, lotId);
   if (stored === null) {
     throw new Error(
       `free credit grant refused for '${workspaceId}': the workspace holds an active paid subscription`,
