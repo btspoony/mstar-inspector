@@ -532,8 +532,8 @@ describe("App/Bot IA contract keys (Task 4)", () => {
     "appDetail.installed.metricSpend",
     "credits.unit",
     "credits.usedThisMonth",
-    "credits.noCeiling",
-    "credits.unlimitedOwn",
+    "credits.unbounded",
+    "credits.unboundedOwn",
   ] as const;
 
   test("the new Credits copy never prints the legacy RP unit", () => {

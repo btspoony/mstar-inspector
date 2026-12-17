@@ -934,6 +934,21 @@ describe("7. the bots list", () => {
     expect(member.includes(t("en", "bots.create.open"))).toBe(false);
   });
 
+  test("shared_bot_allowed false hides the shared band and metric", async () => {
+    const markup = renderToStaticMarkup(
+      createElement(BotsView, {
+        locale: "en",
+        base: "/dashboard/acme",
+        state: { kind: "ok", payload: { ...botsPayload(), shared_bot_allowed: false } },
+        canCreate: true,
+        onCreated: () => {},
+      }),
+    );
+    expect(markup).toContain(t("en", "bots.list.ownedSection"));
+    expect(markup).not.toContain(t("en", "bots.list.sharedSection"));
+    expect(markup).not.toContain(t("en", "bots.list.metricShared"));
+  });
+
   test("rows carry the name, the description and the Credits spend", async () => {
     const markup = renderToStaticMarkup(
       createElement(BotsView, {
@@ -951,7 +966,9 @@ describe("7. the bots list", () => {
       return row?.textContent ?? null;
     });
     expect(rowText).toContain("Mine to configure.");
-    expect(rowText).toContain("1.00 Credits"); // 500 RP at 500 RP/Credit
+    // 500 RP at 500 RP/Credit, own bot: unlimited form with its own label.
+    expect(rowText).toContain("1.00 /");
+    expect(rowText).toContain(t("en", "credits.unboundedOwn"));
     expect(markup).not.toMatch(NO_RP);
   });
 });

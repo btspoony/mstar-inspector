@@ -1167,6 +1167,7 @@ describe("installed face — the usable inventory read", () => {
     workspace_id: WORKSPACE_ID,
     plan_monthly_rp: null,
     rp_per_credit: 500,
+    shared_bot_allowed: true,
     bots: [
       {
         id: "bot-extra",
@@ -1240,6 +1241,63 @@ describe("installed face — the usable inventory read", () => {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
       cleanup();
+    }
+  });
+
+  async function openInventory(payload: Record<string, unknown>) {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/app-demo");
+    const realFetch = globalThis.fetch;
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requested.push(url);
+      if (url.endsWith("/api/apps/app-demo")) {
+        return Response.json({ ...managerPayload(), installation: null });
+      }
+      if (url.endsWith("/api/review-bots")) return Response.json(payload);
+      throw new Error(`unexpected request: ${url}`);
+    }) as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "app-demo" })));
+    for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    await act(async () => {
+      container
+        .querySelector('[data-slot="app-chain-add"]')
+        ?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    return {
+      win,
+      requested,
+      async close() {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      },
+    };
+  }
+
+  test("shared_bot_allowed false offers only owned bots and an empty inventory renders cleanly", async () => {
+    const owned = await openInventory({ ...MOUNTABLE_PAYLOAD, shared_bot_allowed: false });
+    try {
+      expect(owned.requested.some((url) => url.endsWith("/api/review-bots"))).toBe(true);
+      const dialog = owned.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog?.textContent).toContain("Extra Bot");
+      expect(dialog?.querySelector('[data-slot="bot-option"][data-bot-id="bot-extra"]')).not.toBeNull();
+      expect(dialog?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
+    } finally {
+      await owned.close();
+    }
+
+    const empty = await openInventory({ ...MOUNTABLE_PAYLOAD, shared_bot_allowed: false, bots: [] });
+    try {
+      const dialog = empty.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog?.textContent).toContain(t("en", "appDetail.installed.noMountable"));
+      expect(dialog?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
+    } finally {
+      await empty.close();
     }
   });
 });

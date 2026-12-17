@@ -10,7 +10,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import { BotsPage, BotsView, CreateBotDialog, type BotsReadState } from "../../src/spa/pages/BotsPage";
-import { formatCredits, type UsableBotsPayload } from "../../src/spa/pages/data";
+import type { UsableBotsPayload } from "../../src/spa/pages/data";
 import { PREFETCH_INTENT_MS } from "../../src/spa/query-cache";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
@@ -128,6 +128,16 @@ describe("two sections, not a filter", () => {
     expect(html.indexOf(OWNED.name)).toBeGreaterThan(ownedAt);
     expect(html.indexOf(SHARED.name)).toBeGreaterThan(sharedAt);
   });
+
+  test("shared_bot_allowed false hides the shared section and metric, keeping owned", () => {
+    const html = render({ ...payload([OWNED, SHARED]), shared_bot_allowed: false });
+    expect(html).toContain(t("en", "bots.list.ownedSection"));
+    expect(html).toContain(OWNED.name);
+    expect(html).toContain(t("en", "bots.list.metricOwned"));
+    expect(html).not.toContain(t("en", "bots.list.sharedSection"));
+    expect(html).not.toContain(SHARED.name);
+    expect(html).not.toContain(t("en", "bots.list.metricShared"));
+  });
 });
 
 describe("the metric band", () => {
@@ -167,7 +177,11 @@ describe("row facts", () => {
     expect(html).toContain(t("en", "bots.stateOwn"));
     expect(html).toContain(t("en", "bots.stateShared"));
     expect(html).toContain("×4");
-    expect(html).toContain(formatCredits(SHARED.month_used_rp, 1000));
+    // SHARED: 90 RP used against a 5,000 RP ceiling at 1,000 RP/Credit.
+    expect(html).toContain("0.09 / 5.00 Credits");
+    // OWNED: 1,240 RP used, unlimited (own bot).
+    expect(html).toContain("1.24 /");
+    expect(html).toContain(t("en", "credits.unboundedOwn"));
     // The unit is Credits, never RP.
     expect(html).not.toMatch(/\bRP\b/);
   });

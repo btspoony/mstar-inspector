@@ -14,12 +14,15 @@ export function creditAmount(rp: number, rpPerCredit?: number): string {
 export function effectiveMultiplier(owned: boolean, scope: "owned" | "shared", stored: number): number {
   return owned || scope !== "shared" ? 1 : stored;
 }
+export type UsageCeilingDisplay =
+  | { kind: "text"; text: string }
+  | { kind: "unlimited"; used: string; label: string };
 /**
- * One month cell in Credits: `已用 / 上限` when a ceiling is known, the
- * unlimited spelling otherwise. `null` month means nothing is metered
+ * One month cell in Credits: `已用 / 上限 Credits` when a ceiling is known,
+ * the unlimited form otherwise. `null` month means nothing is metered
  * (no chain mounted) and renders the bare dash.
  */
-export function usageCeilingCell(
+export function usageCeilingDisplay(
   locale: Locale,
   month: { used_rp: number } | null,
   options: {
@@ -28,11 +31,18 @@ export function usageCeilingCell(
     ceilingRp: number | null;
     rpPerCredit?: number;
   },
-): string {
-  if (month === null) return t(locale, "bots.monthNone");
+): UsageCeilingDisplay {
+  if (month === null) return { kind: "text", text: t(locale, "bots.monthNone") };
   const used = creditAmount(month.used_rp, options.rpPerCredit);
-  if (options.owned) return t(locale, "credits.unlimitedOwn", { used });
-  if (options.quotaError) return t(locale, "bots.monthUnknown");
-  if (options.ceilingRp === null) return t(locale, "credits.noCeiling", { used });
-  return `${formatCredits(month.used_rp, options.rpPerCredit)} / ${formatCredits(options.ceilingRp, options.rpPerCredit)}`;
+  if (options.owned) {
+    return { kind: "unlimited", used, label: t(locale, "credits.unboundedOwn") };
+  }
+  if (options.quotaError) return { kind: "text", text: t(locale, "bots.monthUnknown") };
+  if (options.ceilingRp === null) {
+    return { kind: "unlimited", used, label: t(locale, "credits.unbounded") };
+  }
+  return {
+    kind: "text",
+    text: `${used} / ${creditAmount(options.ceilingRp, options.rpPerCredit)} Credits`,
+  };
 }

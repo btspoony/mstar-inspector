@@ -61,15 +61,18 @@ const renderBots = (payload: UsableBotsPayload): string =>
   );
 
 describe("F10 — the bots table branches on quota_error", () => {
-  test("an UNKNOWN ceiling renders the unknown marker, never 'no ceiling'", () => {
+  test("an UNKNOWN ceiling renders the unknown marker, never the unlimited form", () => {
     const html = renderBots(botsPayload({ plan_monthly_rp: null, quota_error: true }));
     expect(html).toContain(t("en", "bots.monthUnknown"));
-    expect(html).not.toContain(t("en", "credits.noCeiling", { used: "0.04" }));
+    expect(html).not.toContain("0.04 /");
+    expect(html).not.toContain(`title="${t("en", "credits.unbounded")}"`);
   });
 
-  test("a KNOWN unlimited plan still reads 'no ceiling'", () => {
+  test("a KNOWN unlimited plan reads the unlimited form and label", () => {
     const html = renderBots(botsPayload({ plan_monthly_rp: null }));
-    expect(html).toContain(t("en", "credits.noCeiling", { used: "0.04" }));
+    expect(html).toContain("0.04 /");
+    expect(html).toContain(`title="${t("en", "credits.unbounded")}"`);
+    expect(html).toContain(`<span class="sr-only">${t("en", "credits.unbounded")}</span>`);
     expect(html).not.toContain(t("en", "bots.monthUnknown"));
   });
 });
@@ -147,7 +150,7 @@ describe("F10 — the bot detail branches on quota_error", () => {
     const page = await mountBot({ ...BOT_PAYLOAD, quota_error: true });
     try {
       expect(page.text).toContain(t("en", "bots.monthUnknown"));
-      expect(page.text).not.toContain(t("en", "credits.noCeiling", { used: "0.04" }));
+      expect(page.text).not.toContain(t("en", "credits.unbounded"));
     } finally {
       await page.cleanup();
     }

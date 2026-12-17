@@ -219,8 +219,6 @@ export const zhCN: WorkspaceDictionary = {
   credits: {
     unit: "Credits",
     usedThisMonth: "本月已用",
-    noCeiling: "{used} Credits · 不限",
-    unlimitedOwn: "{used} Credits · 不限（自有机器人）",
     unbounded: "不限",
     unboundedOwn: "不限（自有机器人）",
   },

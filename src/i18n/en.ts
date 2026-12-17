@@ -246,8 +246,6 @@ export const en = {
   credits: {
     unit: "Credits",
     usedThisMonth: "Used this month",
-    noCeiling: "{used} Credits · no ceiling",
-    unlimitedOwn: "{used} Credits · unlimited (own bot)",
     unbounded: "no ceiling",
     unboundedOwn: "unlimited (own bot)",
   },
