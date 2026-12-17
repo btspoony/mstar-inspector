@@ -219,8 +219,6 @@ export const zhCN: WorkspaceDictionary = {
   credits: {
     unit: "Credits",
     usedThisMonth: "本月已用",
-    noCeiling: "{used} Credits · 不限",
-    unlimitedOwn: "{used} Credits · 不限（自有机器人）",
     unbounded: "不限",
     unboundedOwn: "不限（自有机器人）",
   },
@@ -692,6 +690,7 @@ export const zhCN: WorkspaceDictionary = {
       connectionRequired: "此工作区尚未连接有效的 GitHub 安装。请先在本工作区安装该应用，再确认 Bot 选择。",
       botNotReady: "某个已选 Bot 不可用或尚未配置完成。请刷新安装设置，在其中配置自己拥有的 Bot，或选择其他已就绪的 Bot。",
       chainTooLarge: "Bot 链的组合倍率超过支持上限。请移除一个 Bot 或选择倍率较低的 Bot，再次保存。",
+      sharedBotNotInPlan: "当前工作区的套餐不包含共享机器人。请升级套餐或选择本工作区自有的机器人。",
       saveFailed: "未能完成保存。请先刷新安装设置，核对已保存的选择后再重试。",
       savedRefreshNeeded: "Bot 选择已保存，但无法刷新安装状态。请刷新安装设置，不要再次提交选择。",
     },

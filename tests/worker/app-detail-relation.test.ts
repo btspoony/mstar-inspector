@@ -71,6 +71,12 @@ async function world(): Promise<TestD1> {
   await seedMembership(db, OWNER_WS, "dana", "owner");
   await seedMembership(db, TENANT_WS, "carol", "admin");
   await seedMembership(db, TENANT_WS, "mallory", "member");
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+       VALUES (?, 'pro', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    )
+    .run(TENANT_WS);
 
   const box = createSecretbox(TEST_KEY);
   await createReviewBotsStore(db).createApp({

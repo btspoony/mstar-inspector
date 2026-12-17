@@ -124,7 +124,8 @@ function InstallationStep({
  * already chose not to draft.
  */
 function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
-  return payload.bots.filter((bot) => bot.readiness.ready).map((bot) => bot.id);
+  return [...payload.bots, ...payload.retained_bots]
+    .filter((bot) => bot.readiness.ready).map((bot) => bot.id);
 }
 
 // ------------------------------------------------------------------ the view
@@ -260,7 +261,7 @@ export function InstallationFlowView({
   const readyBots = payload.bots.filter((bot) => bot.readiness.ready);
   const addable = readyBots.filter((bot) => !draft.includes(bot.id));
   const confirmable = installationConfirmable(payload, draft) && !busy;
-  const byId = new Map(payload.bots.map((bot) => [bot.id, bot]));
+  const byId = new Map([...payload.bots, ...payload.retained_bots].map((bot) => [bot.id, bot]));
   return (
     <div
       data-slot="installation-flow"

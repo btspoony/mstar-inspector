@@ -660,7 +660,7 @@ describe("ceiling semantics follow ownership, not manage permission", () => {
       // The band reports the spend; the owner's ceiling stays out of it.
       const band = face.container.querySelector('[data-slot="metric-band"]')?.textContent ?? "";
       expect(band).toContain("1.24 Credits");
-      expect(band).not.toContain(t("en", "credits.unlimitedOwn", { used: "1.24" }));
+      expect(band).not.toContain(t("en", "credits.unboundedOwn"));
       // Neither the finite ceiling nor the unknown marker may appear.
       expect(text).not.toContain("1.24 Credits / 3.00 Credits");
       expect(text).not.toContain(t("en", "bots.monthUnknown"));

@@ -229,6 +229,35 @@ plan); a target's `bot_id` cannot — it is written once by an INSERT
 writer of that column must consult this same function rather than add a second
 guard.
 
+The same `sharedBotAllowed` answer gates the dashboard's shared-bot reads and
+mounts, with no second plan check:
+
+- **List and setup.** `usableBotsRead` (`GET /api/review-bots`) and
+  `appInstallationSetupRoute` (`GET /api/apps/:appId/installation-setup`) resolve
+  the plan with the request mode and, when the capability is absent, drop every
+  row whose `workspace_id` is not the calling workspace. The list response
+  carries `shared_bot_allowed` (the resolved boolean), which the SPA parser
+  requires as a boolean. A workspace's own bots stay listed either way.
+- **Bot detail.** `appBotRoute` (`GET /api/review-bots/:botId/bot`) answers the
+  same `404 { error: "unknown app" }` as an absent bot for a non-owned
+  `scope = 'shared'` bot when the capability is absent; an owned bot is never
+  gated.
+- **Chain writes.** `appChainRoute` passes the resolved `sharedBotAllowed` into
+  `replaceInstallChain`. A NEW non-owned shared bot mount is refused with
+  `400 { error: "shared_bot_not_in_plan", key: "apps.installation.sharedBotNotInPlan" }`,
+  checked by a pre-batch refusal and by the in-batch `unadmitted` predicate so
+  a concurrent write cannot bypass the plan. An already-mounted shared bot
+  (mounted before a downgrade) stays admitted in both, so the chain can still be
+  read, kept or reduced to remove it; owned bots keep their existing rules.
+- **SPA.** `BotsPage` hides the shared section and the shared metric when
+  `shared_bot_allowed === false` and shows them only when `true`; with `false`
+  the owned section and metrics remain. The App detail add-bot dialog reads the
+  filtered list endpoint, so a Free workspace sees only its own bots.
+- **Platform Apps stay independent.** `github_apps.scope = 'shared'` platform
+  Apps are not review bots and are never filtered or hidden by this gate: a Free
+  workspace still sees and installs them through `appListResponse` /
+  `listSharedApps`.
+
 The Plan & Usage view's shared-bot row reads the capability through the same
 resolution: `resolveWorkspacePlan` answers `sharedBotAllowed`, and
 `sharedBotAvailability` turns that answer plus "does any live `shared` bot
@@ -552,4 +581,4 @@ Credit authorization decides whether a SaaS review may start and what it costs.
 
 ## Change obligations
 
-Update this page with any catalogue, resolution, guard, wire or mode-rendering change. Numeric guard SQL must retain its semantics; every nullable-limit consumer and its tests must change together. Any change to the metering-versus-Credit boundary — which failures block, which are logged, or which tiers are non-commercial — updates this page and [billing and Credits](billing-and-credits.md) together.
+Update this page with any catalogue, resolution, guard, wire or mode-rendering change. Shared-bot visibility surfaces read the capability only through `resolveWorkspacePlan(...).sharedBotAllowed` and keep `github_apps.scope = 'shared'` platform Apps outside the gate. Numeric guard SQL must retain its semantics; every nullable-limit consumer and its tests must change together. Any change to the metering-versus-Credit boundary — which failures block, which are logged, or which tiers are non-commercial — updates this page and [billing and Credits](billing-and-credits.md) together.

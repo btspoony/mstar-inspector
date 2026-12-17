@@ -277,7 +277,7 @@ describe("AppsPage create eligibility — plan arm", () => {
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async () =>
       new Response(
-        JSON.stringify({ workspace_id: "acme", plan_monthly_rp: null, bots: [] }),
+        JSON.stringify({ workspace_id: "acme", plan_monthly_rp: null, shared_bot_allowed: true, bots: [] }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       )) as unknown as typeof fetch;
     const container = win.document.createElement("div");
@@ -303,7 +303,7 @@ describe("AppsPage create eligibility — plan arm", () => {
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async () =>
       new Response(
-        JSON.stringify({ workspace_id: "acme", plan_monthly_rp: null, bots: [] }),
+        JSON.stringify({ workspace_id: "acme", plan_monthly_rp: null, shared_bot_allowed: true, bots: [] }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       )) as unknown as typeof fetch;
     const container = win.document.createElement("div");

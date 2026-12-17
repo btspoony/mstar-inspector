@@ -150,6 +150,7 @@ export type UsableBotsPayload = {
   plan_monthly_rp: number | null;
   quota_error?: boolean;
   rp_per_credit?: number;
+  shared_bot_allowed: boolean;
   bots: UsableBotRow[];
 };
 function isUsableBotRow(value: unknown): value is UsableBotRow {
@@ -172,6 +173,7 @@ function isUsableBotRow(value: unknown): value is UsableBotRow {
 export function parseUsableBots(data: unknown): UsableBotsPayload | null {
   if (!isRecord(data)) return null;
   if (typeof data.workspace_id !== "string") return null;
+  if (typeof data.shared_bot_allowed !== "boolean") return null;
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
   if (data.plan_monthly_rp !== undefined && data.plan_monthly_rp !== null && !isStoredRpCeiling(data.plan_monthly_rp)) {
     return null;
@@ -189,6 +191,7 @@ export function parseUsableBots(data: unknown): UsableBotsPayload | null {
     plan_monthly_rp: data.plan_monthly_rp ?? null,
     ...(data.quota_error === true ? { quota_error: true } : {}),
     ...(data.rp_per_credit === undefined ? {} : { rp_per_credit: data.rp_per_credit }),
+    shared_bot_allowed: data.shared_bot_allowed,
     bots,
   };
 }
@@ -261,6 +264,8 @@ export type AppInstallationSetupPayload = {
   legacy_bind_available: boolean;
   selected_bot_ids: string[];
   bots: InstallationBotChoice[];
+  /** Selected bots absent from `bots`; kept for display/confirm but never addable. */
+  retained_bots: InstallationBotChoice[];
 };
 export type AppChainSavePayload =
   | { saved: true; refresh_needed: false; chain: AppChainEntry[]; installation: AppInstallation }
@@ -290,7 +295,17 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
       !Array.isArray(data.bots) || !data.bots.every(isInstallationBotChoice) ||
       new Set(data.bots.map((bot) => bot.id)).size !== data.bots.length ||
       data.bots.some((bot) => bot.can_manage && !data.can_manage)) return null;
-  const ready = new Set(data.bots.filter((bot) => bot.readiness.ready).map((bot) => bot.id));
+  const retainedInput = data.retained_bots === undefined ? [] : data.retained_bots;
+  if (!Array.isArray(retainedInput) || !retainedInput.every(isInstallationBotChoice)) return null;
+  const retainedBots = retainedInput as InstallationBotChoice[];
+  const choiceIds = new Set(data.bots.map((bot) => bot.id));
+  const selectedIds = new Set(data.selected_bot_ids);
+  if (new Set(retainedBots.map((bot) => bot.id)).size !== retainedBots.length ||
+      retainedBots.some((bot) => bot.can_manage && !data.can_manage) ||
+      retainedBots.some((bot) => choiceIds.has(bot.id) || !selectedIds.has(bot.id))) return null;
+  const ready = new Set(
+    [...data.bots, ...retainedBots].filter((bot) => bot.readiness.ready).map((bot) => bot.id),
+  );
   const installation = data.app.installation;
   if (installation.ready_bot_count !== data.selected_bot_ids.filter((id) => ready.has(id)).length ||
       (installation.state === "installed" && installation.ready_bot_count !== data.selected_bot_ids.length) ||
@@ -303,6 +318,7 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
     legacy_bind_available: data.legacy_bind_available,
     selected_bot_ids: data.selected_bot_ids,
     bots: data.bots,
+    retained_bots: retainedBots,
   };
 }
 export function parseAppChainSave(data: unknown): AppChainSavePayload | null {
@@ -355,7 +371,9 @@ export function installationConfirmable(
   draft: string[],
 ): boolean {
   if (!payload.can_manage || draft.length === 0) return false;
-  const ready = new Set(payload.bots.filter((bot) => bot.readiness.ready).map((bot) => bot.id));
+  const ready = new Set(
+    [...payload.bots, ...payload.retained_bots].filter((bot) => bot.readiness.ready).map((bot) => bot.id),
+  );
   return draft.every((id) => ready.has(id));
 }
 

@@ -458,6 +458,7 @@ describe("amount guards — the parsers apply the writer's domain", () => {
     workspace_id: "ws-1",
     plan_monthly_rp: 20000,
     rp_per_credit: 1000,
+    shared_bot_allowed: true,
     bots: [
       {
         id: "bot-1",

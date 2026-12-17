@@ -1369,6 +1369,7 @@ describe("R2 — the usable-bot parser accepts the producer's own payload", () =
   const PRODUCER_PAYLOAD = {
     workspace_id: "ws_0123456789abcdefghijkl",
     plan_monthly_rp: 20000,
+    shared_bot_allowed: true,
     bots: [
       {
         id: "app-a",
@@ -1406,6 +1407,16 @@ describe("R2 — the usable-bot parser accepts the producer's own payload", () =
     expect(parsed).not.toBeNull();
     expect(parsed!.bots).toHaveLength(2);
     expect(parsed!.bots.map((bot) => bot.id)).toEqual(["app-a", "app-b"]);
+  });
+
+  test("shared_bot_allowed round-trips and must be a boolean", () => {
+    expect(parseUsableBots(PRODUCER_PAYLOAD)?.shared_bot_allowed).toBe(true);
+    expect(parseUsableBots({ ...PRODUCER_PAYLOAD, shared_bot_allowed: false })?.shared_bot_allowed).toBe(false);
+    const { shared_bot_allowed: _omitted, ...withoutFlag } = PRODUCER_PAYLOAD;
+    expect(parseUsableBots(withoutFlag)).toBeNull();
+    for (const bogus of [null, 0, 1, "true", undefined]) {
+      expect(parseUsableBots({ ...PRODUCER_PAYLOAD, shared_bot_allowed: bogus }), String(bogus)).toBeNull();
+    }
   });
 
   test("a quota error payload parses and carries the flag, not a fabricated ceiling", () => {
@@ -1509,7 +1520,7 @@ describe("installation setup and saved chain parsers", () => {
     description: null, owner_workspace_name: null, owned: true, is_platform: false,
     installation: installed, }, can_manage: true,
     connect_available: true, legacy_bind_available: false,
-    selected_bot_ids: [bot.id], bots: [bot], };
+    selected_bot_ids: [bot.id], bots: [bot], retained_bots: [], };
   const chainRow: AppChainEntry = { position: 1, bot_id: bot.id, name: bot.name, description: null, provider_workspace: "Mine",
     owned: true, available: true, multiplier: 1, month_used_rp: 0, effective_monthly_rp: null,
     archived: false, default_chain: "openai/example", runtime: "omp" };
@@ -1526,8 +1537,35 @@ describe("installation setup and saved chain parsers", () => {
     expect(parseAppInstallationSetup(member)).toEqual(member);
   });
 
+  test("accepts retained bots separately from addable choices and counts their readiness", () => {
+    const retainedBot: InstallationBotChoice = { id: "shared-ready", name: "Shared", description: null,
+      owned: false, can_manage: false, readiness: { ready: true, reason: null } };
+    const retained: AppInstallationSetupPayload = {
+      ...setup,
+      app: { ...setup.app, installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 2 } },
+      selected_bot_ids: [bot.id, retainedBot.id],
+      retained_bots: [retainedBot],
+    };
+    expect(parseAppInstallationSetup(retained)).toEqual(retained);
+    const omitted: Record<string, unknown> = { ...setup }; delete omitted.retained_bots;
+    expect(parseAppInstallationSetup(omitted)).toEqual(setup);
+    const ownedRetained = { ...bot, id: "bot-retained" };
+    for (const patch of [
+      { retained_bots: null },
+      { retained_bots: [{}] },
+      { retained_bots: [retainedBot, retainedBot] },
+      { retained_bots: [bot] },
+      { retained_bots: [{ ...retainedBot, id: "unselected" }] },
+      { app: { ...retained.app, installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 } } },
+      { app: { ...retained.app, installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: 1 } } },
+      { can_manage: false, bots: [{ ...bot, can_manage: false }], selected_bot_ids: [ownedRetained.id],
+        retained_bots: [ownedRetained] },
+    ]) expect(parseAppInstallationSetup({ ...retained, ...patch })).toBeNull();
+  });
+
   test("setup rejects missing, malformed or inconsistent blocks instead of filtering", () => {
     for (const key of Object.keys(setup)) {
+      if (key === "retained_bots") continue;
       const partial: Record<string, unknown> = { ...setup }; delete partial[key];
       expect(parseAppInstallationSetup(partial)).toBeNull();
     }

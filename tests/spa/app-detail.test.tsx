@@ -548,7 +548,14 @@ describe("model options", () => {
       const url = String(input);
       calls.push(url);
       if (url.endsWith("/api/apps/1")) return Response.json(managePayload);
-      if (url.endsWith("/api/review-bots")) return Response.json({ bots: [] });
+      if (url.endsWith("/api/review-bots")) {
+        return Response.json({
+          workspace_id: "ws_0123456789abcdefghijkl",
+          plan_monthly_rp: null,
+          shared_bot_allowed: true,
+          bots: [],
+        });
+      }
       return Response.json({}, { status: 200 });
     }) as unknown as typeof fetch;
     const container = win.document.createElement("div");
@@ -1274,6 +1281,7 @@ describe("the mount chooser never offers an archived bot (mounted behaviour)", (
         return Response.json({
           workspace_id: "ws_0123456789abcdefghijkl",
           plan_monthly_rp: null,
+          shared_bot_allowed: true,
           bots: [usableBot("bot-live", "Live Bot", false), usableBot("bot-old", "Archived Bot", true)],
         });
       }
@@ -1330,7 +1338,14 @@ describe("the chain editor's reload", () => {
           ],
         });
       }
-      if (url.endsWith("/api/review-bots")) return Response.json({ bots: [] });
+      if (url.endsWith("/api/review-bots")) {
+        return Response.json({
+          workspace_id: managePayload.workspace_id,
+          plan_monthly_rp: null,
+          shared_bot_allowed: true,
+          bots: [],
+        });
+      }
       return Response.json({}, { status: 200 });
     }) as unknown as typeof fetch;
     const container = win.document.createElement("div");
@@ -1418,7 +1433,14 @@ describe("client secret control (v130)", () => {
         posted.push(String(init?.body ?? ""));
         return Response.json({ configured: true });
       }
-      if (url.endsWith("/api/review-bots")) return Response.json({ bots: [] });
+      if (url.endsWith("/api/review-bots")) {
+        return Response.json({
+          workspace_id: managePayload.workspace_id,
+          plan_monthly_rp: null,
+          shared_bot_allowed: true,
+          bots: [],
+        });
+      }
       return Response.json({ ...managePayload, client_secret_settable: true, client_secret_configured: false });
     }) as unknown as typeof fetch;
     const container = win.document.createElement("div");

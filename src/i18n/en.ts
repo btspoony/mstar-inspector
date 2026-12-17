@@ -246,8 +246,6 @@ export const en = {
   credits: {
     unit: "Credits",
     usedThisMonth: "Used this month",
-    noCeiling: "{used} Credits · no ceiling",
-    unlimitedOwn: "{used} Credits · unlimited (own bot)",
     unbounded: "no ceiling",
     unboundedOwn: "unlimited (own bot)",
   },
@@ -738,6 +736,7 @@ export const en = {
       connectionRequired: "No live GitHub installation is connected to this workspace. Install the App in this workspace before confirming Bots.",
       botNotReady: "A selected Bot is unavailable or not configured. Refresh installation setup, configure an owned Bot there, or select another ready Bot.",
       chainTooLarge: "The chain's combined multiplier exceeds the supported limit. Remove a Bot or select Bots with lower multipliers, then save again.",
+      sharedBotNotInPlan: "This workspace's plan does not include shared bots. Upgrade the plan or select a Bot owned by this workspace.",
       saveFailed: "The save could not be completed. Refresh installation setup to check the saved selection before trying again.",
       savedRefreshNeeded: "Bot selection was saved, but installation status could not be refreshed. Refresh installation setup; do not submit the selection again.",
     },

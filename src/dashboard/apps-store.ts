@@ -228,6 +228,8 @@ export type ReplaceInstallChainInput = {
   appId: string;
   workspaceId: string;
   botIds: readonly string[];
+  // Routes pass the resolved plan capability; older store callers default to allowed.
+  sharedBotAllowed?: boolean;
 } & ({ confirmInstallation: true; actorUserId: string } | { confirmInstallation?: false });
 
 export type ReplaceInstallChainOutcome =
@@ -238,7 +240,8 @@ export type ReplaceInstallChainOutcome =
   | "not_manager"
   | "not_connected"
   | "invalid_selection"
-  | "bot_not_ready";
+  | "bot_not_ready"
+  | "shared_bot_not_in_plan";
 
 /**
  * The outcome of binding one installation to a workspace. `app_unavailable` is
@@ -2915,6 +2918,23 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<{ present: number }>();
       if (own === null) return "not_installer";
 
+      const sharedBotAllowed = input.sharedBotAllowed ?? true;
+      if (!sharedBotAllowed) {
+        const unownedShared = await db
+          .prepare(
+            `SELECT 1 AS present FROM json_each(?3) j
+               JOIN review_bots b ON b.id = j.value
+              WHERE b.scope = 'shared' AND b.workspace_id <> ?2
+                AND NOT EXISTS (SELECT 1 FROM app_install_bots ib
+                                 WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2
+                                   AND ib.bot_id = j.value)
+              LIMIT 1`,
+          )
+          .bind(input.appId, input.workspaceId, JSON.stringify(input.botIds))
+          .first<{ present: number }>();
+        if (unownedShared !== null) return "shared_bot_not_in_plan";
+      }
+
       const scopeProbe = input.confirmInstallation
         ? db.prepare(`SELECT ${confirmationScopeSql("?1", "?2", "?3")} AS outcome`)
           .bind(input.appId, input.workspaceId, input.actorUserId)
@@ -2933,6 +2953,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       const actorBind = input.confirmInstallation ? [input.actorUserId] : [];
       const retained = input.confirmInstallation ? "" : `j.value IN (
         SELECT ib.bot_id FROM app_install_bots ib WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2) OR `;
+      const sharedBotFlag = input.confirmInstallation ? "?5" : "?4";
       const liveBotOwner = input.confirmInstallation
         ? " AND EXISTS (SELECT 1 FROM workspaces bw WHERE bw.id = b.workspace_id AND bw.deleted_at IS NULL)"
         : "";
@@ -2957,12 +2978,18 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                   WHERE NOT (${retained}EXISTS (SELECT 1 FROM review_bots b
                                          WHERE b.id = j.value AND b.deleted_at IS NULL
                                            AND b.archived_at IS NULL${liveBotOwner}
-                                           AND (b.scope = 'shared' OR b.workspace_id = ?2)))
+                                           AND (b.workspace_id = ?2
+                                                OR (b.scope = 'shared'
+                                                    AND (${sharedBotFlag} = 1
+                                                         OR EXISTS (SELECT 1 FROM app_install_bots ib
+                                                                     WHERE ib.github_app_id = ?1
+                                                                       AND ib.workspace_id = ?2
+                                                                       AND ib.bot_id = b.id))))))
                )
                INSERT INTO app_install_chain_guard (github_app_id, workspace_id, n)
                SELECT ?1, ?2, n FROM unadmitted WHERE n <> 0${scopeGuard}`,
             )
-            .bind(input.appId, input.workspaceId, requested, ...actorBind),
+            .bind(input.appId, input.workspaceId, requested, ...actorBind, sharedBotAllowed ? 1 : 0),
           db
             .prepare(
               `WITH RECURSIVE step(i, p) AS (

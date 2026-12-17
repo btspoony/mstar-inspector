@@ -19,7 +19,7 @@ import { AppsPage, AppsView, type DefaultAppWrite } from "../../src/spa/pages/Ap
 import type { SpaBoot } from "../../src/spa/boot";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { BotsView, type BotsReadState } from "../../src/spa/pages/BotsPage";
-import { usageCeilingCell } from "../../src/spa/pages/credits";
+import { usageCeilingDisplay } from "../../src/spa/pages/credits";
 import type { AppsPayload, AvailableAppCard, UsableBotsPayload } from "../../src/spa/pages/data";
 import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
 import type { SettingsPayload } from "../../src/spa/pages/data";
@@ -223,21 +223,34 @@ const bot = (overrides: Partial<UsableBotsPayload["bots"][number]> = {}): Usable
   ...overrides,
 });
 
-const renderBots = (bots: UsableBotsPayload["bots"], plan: number | null): string =>
-  withLocation("/dashboard/acme/bots", () =>
+const renderBots = (
+  bots: UsableBotsPayload["bots"],
+  plan: number | null,
+  options: { locale?: SpaBoot["locale"]; sharedBotAllowed?: boolean; quotaError?: boolean } = {},
+): string => {
+  const { locale = "en", sharedBotAllowed = true, quotaError = false } = options;
+  return withLocation("/dashboard/acme/bots", () =>
     renderToStaticMarkup(
       createElement(BotsView, {
-        locale: "en",
+        locale,
         base: "/dashboard/acme",
         state: {
           kind: "ok",
-          payload: { workspace_id: "ws", plan_monthly_rp: plan, rp_per_credit: 1000, bots },
+          payload: {
+            workspace_id: "ws",
+            plan_monthly_rp: plan,
+            rp_per_credit: 1000,
+            shared_bot_allowed: sharedBotAllowed,
+            ...(quotaError ? { quota_error: true } : {}),
+            bots,
+          },
         } as BotsReadState,
         canCreate: false,
         onCreated: () => {},
       }),
     ),
   );
+};
 
 describe("item 13 — one ceiling presentation on /bots", () => {
   test("each row states ITS enforced ceiling, never the workspace plan's", () => {
@@ -254,22 +267,76 @@ describe("item 13 — one ceiling presentation on /bots", () => {
     });
     const withCeiling = renderBots([bot(), sharedCapped], plan);
     const cappedRow = withCeiling.split("<tr ").find((part) => part.includes("Capped shared")) ?? "";
-    expect(cappedRow).toContain("0.09 Credits / 3.00 Credits");
+    expect(cappedRow).toContain("0.09 / 3.00 Credits");
     expect(cappedRow).not.toContain("100.00 Credits");
-    expect(withCeiling).toContain(t("en", "credits.unlimitedOwn", { used: "9.00" }));
+    const ownedRow = withCeiling.split("<tr ").find((part) => part.includes("Team bot")) ?? "";
+    expect(ownedRow).toContain("9.00 /");
+    expect(ownedRow).not.toContain("9.00 / 3.00 Credits");
+    expect(ownedRow).toContain(`title="${t("en", "credits.unboundedOwn")}"`);
+    expect(ownedRow).toContain(`<span class="sr-only">${t("en", "credits.unboundedOwn")}</span>`);
+    expect(ownedRow).toContain('aria-hidden="true"');
   });
 
-  test("a bot with no ceiling reads no-ceiling even when the plan has a finite one", () => {
+  test("a bot with no ceiling reads the unlimited form even when the plan has a finite one", () => {
     const shared = bot({
       id: "bot-shared",
+      name: "Uncapped shared",
       owned: false,
       scope: "shared",
       month_used_rp: 90,
       effective_ceiling: null,
     });
     const html = renderBots([shared], 100000);
-    expect(html).toContain(t("en", "credits.noCeiling", { used: "0.09" }));
-    expect(html).not.toContain(t("en", "credits.unlimitedOwn"));
+    const row = html.split("<tr ").find((part) => part.includes("Uncapped shared")) ?? "";
+    expect(row).toContain("0.09 /");
+    expect(row).toContain(`title="${t("en", "credits.unbounded")}"`);
+    expect(row).toContain(`<span class="sr-only">${t("en", "credits.unbounded")}</span>`);
+    expect(row).toContain('aria-hidden="true"');
+    expect(row).not.toContain(t("en", "credits.unboundedOwn"));
+    expect(html).not.toContain("3.00 Credits");
+  });
+
+  test.each(["en", "zh_CN"] as const)(
+    "unlimited rows carry the localized title and sr-only label (%s)",
+    (locale) => {
+      const owned = bot({ id: "bot-own", name: "Own Bot", owned: true, month_used_rp: 9000, effective_ceiling: null });
+      const shared = bot({
+        id: "bot-shared",
+        name: "Shared Bot",
+        owned: false,
+        scope: "shared",
+        month_used_rp: 90,
+        effective_ceiling: null,
+      });
+      const html = renderBots([owned, shared], 100000, { locale });
+      const ownedRow = html.split("<tr ").find((part) => part.includes("Own Bot")) ?? "";
+      const sharedRow = html.split("<tr ").find((part) => part.includes("Shared Bot")) ?? "";
+      expect(ownedRow).toContain("9.00 /");
+      expect(ownedRow).toContain(`title="${t(locale, "credits.unboundedOwn")}"`);
+      expect(ownedRow).toContain(`<span class="sr-only">${t(locale, "credits.unboundedOwn")}</span>`);
+      expect(ownedRow).toContain('aria-hidden="true"');
+      expect(sharedRow).toContain("0.09 /");
+      expect(sharedRow).toContain(`title="${t(locale, "credits.unbounded")}"`);
+      expect(sharedRow).toContain(`<span class="sr-only">${t(locale, "credits.unbounded")}</span>`);
+      expect(sharedRow).toContain('aria-hidden="true"');
+    },
+  );
+
+  test("shared_bot_allowed false hides the shared section and metric", () => {
+    const shared = bot({
+      id: "bot-shared",
+      name: "Hidden shared",
+      owned: false,
+      scope: "shared",
+      month_used_rp: 90,
+      effective_ceiling: 3000,
+    });
+    const html = renderBots([bot({ name: "Owned team bot" }), shared], 100000, { sharedBotAllowed: false });
+    expect(html).toContain("Owned team bot");
+    expect(html).toContain(t("en", "bots.list.metricOwned"));
+    expect(html).not.toContain("Hidden shared");
+    expect(html).not.toContain(t("en", "bots.list.sharedSection"));
+    expect(html).not.toContain(t("en", "bots.list.metricShared"));
   });
 
   test("an unshared bot reports ×1 in the list; a shared one shows its stored multiplier", () => {
@@ -289,23 +356,49 @@ describe("item 13 — one ceiling presentation on /bots", () => {
 });
 
 describe("item 13 — the shared cell helper", () => {
-  test("states the ceiling, the unlimited spellings and the unknown marker", () => {
-    expect(
-      usageCeilingCell("en", { used_rp: 2000 }, { owned: false, quotaError: false, ceilingRp: 5000, rpPerCredit: 1000 }),
-    ).toBe("2.00 Credits / 5.00 Credits");
-    expect(
-      usageCeilingCell("en", { used_rp: 2000 }, { owned: false, quotaError: false, ceilingRp: null }),
-    ).toBe(t("en", "credits.noCeiling", { used: "2.00" }));
-    expect(
-      usageCeilingCell("en", { used_rp: 2000 }, { owned: true, quotaError: false, ceilingRp: 5000 }),
-    ).toBe(t("en", "credits.unlimitedOwn", { used: "2.00" }));
-    expect(
-      usageCeilingCell("en", { used_rp: 2000 }, { owned: false, quotaError: true, ceilingRp: null }),
-    ).toBe(t("en", "bots.monthUnknown"));
-    expect(
-      usageCeilingCell("en", null, { owned: false, quotaError: false, ceilingRp: 5000 }),
-    ).toBe(t("en", "bots.monthNone"));
-  });
+  test.each(["en", "zh_CN"] as const)(
+    "states the capped, unlimited, owned, unknown and absent forms (%s)",
+    (locale) => {
+      expect(
+        usageCeilingDisplay(
+          locale,
+          { used_rp: 2000 },
+          { owned: false, quotaError: false, ceilingRp: 5000, rpPerCredit: 1000 },
+        ),
+      ).toEqual({ kind: "text", text: "2.00 / 5.00 Credits" });
+      expect(
+        usageCeilingDisplay(
+          locale,
+          { used_rp: 2000 },
+          { owned: false, quotaError: false, ceilingRp: null, rpPerCredit: 1000 },
+        ),
+      ).toEqual({ kind: "unlimited", used: "2.00", label: t(locale, "credits.unbounded") });
+      expect(
+        usageCeilingDisplay(
+          locale,
+          { used_rp: 2000 },
+          { owned: true, quotaError: false, ceilingRp: 5000, rpPerCredit: 1000 },
+        ),
+      ).toEqual({ kind: "unlimited", used: "2.00", label: t(locale, "credits.unboundedOwn") });
+      expect(
+        usageCeilingDisplay(
+          locale,
+          { used_rp: 2000 },
+          { owned: true, quotaError: true, ceilingRp: 5000, rpPerCredit: 1000 },
+        ),
+      ).toEqual({ kind: "unlimited", used: "2.00", label: t(locale, "credits.unboundedOwn") });
+      expect(
+        usageCeilingDisplay(
+          locale,
+          { used_rp: 2000 },
+          { owned: false, quotaError: true, ceilingRp: null, rpPerCredit: 1000 },
+        ),
+      ).toEqual({ kind: "text", text: t(locale, "bots.monthUnknown") });
+      expect(
+        usageCeilingDisplay(locale, null, { owned: false, quotaError: false, ceilingRp: 5000 }),
+      ).toEqual({ kind: "text", text: t(locale, "bots.monthNone") });
+    },
+  );
 });
 
 // ------------------------------------------ default-App selector (S5/S6/S9)

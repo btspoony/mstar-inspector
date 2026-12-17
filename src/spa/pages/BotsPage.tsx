@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useState } from "react";
+import { Infinity as InfinityIcon } from "lucide-react";
 import {
   Button,
   Dialog,
@@ -29,7 +30,7 @@ import { PageNotice } from "./PageNotice";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { cachedUsableBots, canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
-import { effectiveMultiplier, usageCeilingCell } from "./credits";
+import { effectiveMultiplier, usageCeilingDisplay } from "./credits";
 import type { UsableBotRow, UsableBotsPayload } from "./data";
 export type BotsReadState =
   | { kind: "loading" }
@@ -120,14 +121,17 @@ export function BotsView({
     </div>
   );
 }
-/** The three list figures: every usable bot, the workspace's own, and the rest. */
+/** The list figures: every usable bot, the workspace's own, and the rest when shared bots are allowed. */
 function botMetrics(locale: SpaBoot["locale"], payload: UsableBotsPayload): Metric[] {
   const owned = payload.bots.filter((bot) => bot.owned).length;
-  return [
+  const metrics: Metric[] = [
     { key: t(locale, "bots.list.metricBots"), value: payload.bots.length },
     { key: t(locale, "bots.list.metricOwned"), value: owned },
-    { key: t(locale, "bots.list.metricShared"), value: payload.bots.length - owned },
   ];
+  if (payload.shared_bot_allowed) {
+    metrics.push({ key: t(locale, "bots.list.metricShared"), value: payload.bots.length - owned });
+  }
+  return metrics;
 }
 function BotsSections({
   locale,
@@ -148,14 +152,18 @@ function BotsSections({
       emptyDescription: t(locale, "apps.bots.emptyMineDescription"),
       rows: payload.bots.filter((bot) => bot.owned),
     },
-    {
-      key: "shared",
-      title: t(locale, "bots.list.sharedSection"),
-      hint: t(locale, "bots.list.sharedHint"),
-      emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
-      emptyDescription: t(locale, "apps.bots.emptySharedDescription"),
-      rows: payload.bots.filter((bot) => !bot.owned),
-    },
+    ...(payload.shared_bot_allowed
+      ? [
+          {
+            key: "shared",
+            title: t(locale, "bots.list.sharedSection"),
+            hint: t(locale, "bots.list.sharedHint"),
+            emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
+            emptyDescription: t(locale, "apps.bots.emptySharedDescription"),
+            rows: payload.bots.filter((bot) => !bot.owned),
+          },
+        ]
+      : []),
   ];
   return (
     <div className="overflow-hidden rounded-md border border-(--border-default)">
@@ -286,16 +294,27 @@ function botColumns(
     {
       header: t(locale, "credits.usedThisMonth"),
       align: "right",
-      cell: (bot) => (
-        <span className="text-muted-foreground tabular-nums">
-          {usageCeilingCell(locale, { used_rp: bot.month_used_rp }, {
-            owned: bot.owned,
-            quotaError: payload.quota_error === true,
-            ceilingRp: bot.effective_ceiling,
-            rpPerCredit: payload.rp_per_credit,
-          })}
-        </span>
-      ),
+      cell: (bot) => {
+        const display = usageCeilingDisplay(locale, { used_rp: bot.month_used_rp }, {
+          owned: bot.owned,
+          quotaError: payload.quota_error === true,
+          ceilingRp: bot.effective_ceiling,
+          rpPerCredit: payload.rp_per_credit,
+        });
+        return (
+          <span className="text-muted-foreground tabular-nums">
+            {display.kind === "text" ? (
+              display.text
+            ) : (
+              <span title={display.label}>
+                {display.used} /{" "}
+                <InfinityIcon aria-hidden="true" className="inline-block size-3.5 align-text-bottom" /> Credits
+                <span className="sr-only">{display.label}</span>
+              </span>
+            )}
+          </span>
+        );
+      },
     },
   ];
 }

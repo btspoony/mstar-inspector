@@ -2543,11 +2543,13 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
     const githubId = parseGithubAppId(c.req.param("appId") ?? "");
     if (githubId === null) return installationError(c, "appUnavailable", 404);
     const store = createReviewBotsStore(member.db);
-    const [scoped, shared, facts, resolved] = await Promise.all([
+    const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+    const [scoped, shared, facts, resolved, plan] = await Promise.all([
       store.getScopedAppByGithubId(githubId, member.scope.workspaceId),
       store.listSharedApps(member.scope.workspaceId),
       store.readInstallationSetupFacts(member.scope.workspaceId),
-      resolveDefaultApp(member.db, member.scope.workspaceId, deploymentModeOf(c.env.DEPLOYMENT_MODE)),
+      resolveDefaultApp(member.db, member.scope.workspaceId, mode),
+      resolveWorkspacePlan(member.db, member.scope.workspaceId, mode, { includeAppCaps: false }),
     ]);
     const identity = availableAppIdentities(member.scope, scoped ? [scoped] : [], shared, facts, resolved)
       .find((app) => app.github_app_id === githubId && facts.has(app.id));
@@ -2566,23 +2568,32 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       credentialApp !== null &&
       credentialApp.client_secret_enc === null &&
       (identity.owned === true || credentialApp.scope === "shared");
-    const choices = await store.listUsableBots(member.scope.workspaceId);
+    const usableBots = await store.listUsableBots(member.scope.workspaceId);
+    const choices = plan.sharedBotAllowed
+      ? usableBots
+      : usableBots.filter((bot) => bot.workspace_id === member.scope.workspaceId);
+    // Selected ids filtered out of the addable choices stay visible for downgrade keep/remove.
+    const choiceIds = new Set(choices.map((bot) => bot.id));
+    const selectedIds = new Set(appFacts.botIds);
+    const retained = usableBots.filter((bot) => selectedIds.has(bot.id) && !choiceIds.has(bot.id));
     const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
       [...new Set([...appFacts.botIds, ...choices.map((bot) => bot.id)])]);
     const app = availableAppProjection(identity, appFacts, readiness, resolved.platform?.app.id);
     const manages = canManageApp(member.scope);
+    const toChoice = (bot: (typeof usableBots)[number]) => ({
+      id: bot.id, name: bot.name, description: bot.description,
+      owned: bot.workspace_id === member.scope.workspaceId,
+      can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
+      readiness: readiness.get(bot.id)!,
+    });
     return c.json({
       app,
       can_manage: manages,
       connect_available: connectAvailable,
       legacy_bind_available: legacyBindAvailable,
       selected_bot_ids: appFacts.botIds,
-      bots: choices.map((bot) => ({
-        id: bot.id, name: bot.name, description: bot.description,
-        owned: bot.workspace_id === member.scope.workspaceId,
-        can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
-        readiness: readiness.get(bot.id)!,
-      })),
+      bots: choices.map(toChoice),
+      retained_bots: retained.map(toChoice),
     });
   } catch {
     return installationError(c, "readFailed", 503);
@@ -2921,9 +2932,14 @@ async function usableBotsRead(
   workspace_id: string;
   plan_monthly_rp?: number | null;
   rp_per_credit?: number;
+  shared_bot_allowed: boolean;
   bots: Array<Record<string, unknown>>;
 }> {
-  const rows = await createReviewBotsStore(db).listUsableBots(workspaceId);
+  const plan = await resolveWorkspacePlan(db, workspaceId, mode, { includeAppCaps: false });
+  const allRows = await createReviewBotsStore(db).listUsableBots(workspaceId);
+  const rows = plan.sharedBotAllowed
+    ? allRows
+    : allRows.filter((bot) => bot.workspace_id === workspaceId);
   const month = quotaMonth(new Date());
   const spendRows = (
     await db
@@ -2950,6 +2966,7 @@ async function usableBotsRead(
     ...(quota.rpPerCredit === null ? {} : { rp_per_credit: quota.rpPerCredit }),
     ...(quota.kind === "unknown" ? { quota_error: true } : {}),
     ...(quota.kind === "unknown" ? {} : { plan_monthly_rp: quota.kind === "unlimited" ? null : quota.rp }),
+    shared_bot_allowed: plan.sharedBotAllowed,
     bots: rows.map((bot) => ({
       id: bot.id,
       name: bot.name,
@@ -4161,14 +4178,18 @@ const appBotRoute = async (c: DashboardContext) => {
   const apps = createReviewBotsStore(member.db);
   const bot = await apps.getVisibleBotById(c.req.param("botId") ?? "", workspaceId);
   if (!bot) return c.json({ error: "unknown app" }, 404);
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const owned = bot.workspace_id === workspaceId;
+  if (!owned && bot.scope === "shared") {
+    const plan = await resolveWorkspacePlan(member.db, workspaceId, mode, { includeAppCaps: false });
+    if (!plan.sharedBotAllowed) return c.json({ error: "unknown app" }, 404);
+  }
   const app = botRouteRow(bot);
   if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
     return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
   }
   const now = new Date();
   const month = quotaMonth(now);
-  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
-  const owned = bot.workspace_id === workspaceId;
   const canManage = owned && canManageApp(member.scope);
   const configStore = canManage ? createAppConfigStore(member.db, c.env.DASHBOARD_ENCRYPTION_KEY) : null;
 
@@ -6147,7 +6168,7 @@ export async function mintAppUserState(
 }
 
 type InstallationNotice = "appUnavailable" | "managerRequired" | "invalidSelection" |
-  "connectionRequired" | "botNotReady" | "chainTooLarge" | "readFailed" | "saveFailed";
+  "connectionRequired" | "botNotReady" | "chainTooLarge" | "sharedBotNotInPlan" | "readFailed" | "saveFailed";
 
 function installationError(c: DashboardContext, notice: InstallationNotice, status: 400 | 403 | 404 | 409 | 503,
   error?: string): Response {
@@ -6176,8 +6197,11 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
     const apps = createReviewBotsStore(member.db);
     const app = await resolveScopedApp(apps, c.req.param("appId") ?? "", member.scope);
     if (!app) return installationError(c, "appUnavailable", 404);
+    const sharedBotAllowed = (await resolveWorkspacePlan(
+      member.db, member.scope.workspaceId, deploymentModeOf(c.env.DEPLOYMENT_MODE), { includeAppCaps: false },
+    )).sharedBotAllowed;
     const outcome = await apps.replaceInstallChain({
-      appId: app.id, workspaceId: member.scope.workspaceId, botIds,
+      appId: app.id, workspaceId: member.scope.workspaceId, botIds, sharedBotAllowed,
       ...(confirm ? { confirmInstallation: true, actorUserId: member.user.id } : { confirmInstallation: false }),
     });
     switch (outcome) {
@@ -6189,6 +6213,7 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
       case "bot_unavailable": return installationError(c, "botNotReady", confirm ? 409 : 400);
       case "chain_too_large": return installationError(c, "chainTooLarge", 400,
         "the chain's combined multiplier is priced above what this workspace can be served");
+      case "shared_bot_not_in_plan": return installationError(c, "sharedBotNotInPlan", 400, "shared_bot_not_in_plan");
       case "ok": break;
       default: {
         const exhaustive: never = outcome;
