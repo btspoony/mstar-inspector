@@ -48,13 +48,7 @@ import * as patterns from "../src/design-system/patterns/index";
 import * as primitives from "../src/design-system/primitives/index";
 import {
   PREVIEW_MATRIX_CELLS,
-  PREVIEW_PLAN_STATES,
-  PREVIEW_PROTOTYPES,
   PREVIEW_RENDERERS,
-  PREVIEW_THEMES,
-  previewCellId,
-  previewCellLabel,
-  type PreviewCell,
 } from "../src/design-system/preview-matrix";
 
 import {
@@ -930,6 +924,63 @@ async function compileMatrixCss(markup: string): Promise<string> {
   return `${MATRIX_BASE_CSS}\n${compiler.build(matrixClassCandidates(markup))}`;
 }
 
+const CANONICAL_MATRIX_PROTOTYPES = [
+  "list",
+  "settings-row",
+  "subscription-usage",
+  "entity-detail",
+] as const;
+const CANONICAL_MATRIX_PLAN_STATES = ["free", "pro", "unlimited", "self-hosted"] as const;
+const CANONICAL_MATRIX_THEMES = ["light", "dark"] as const;
+
+type MatrixContractCell = {
+  readonly id: string;
+  readonly prototype: (typeof CANONICAL_MATRIX_PROTOTYPES)[number];
+  readonly planState: (typeof CANONICAL_MATRIX_PLAN_STATES)[number];
+  readonly theme: (typeof CANONICAL_MATRIX_THEMES)[number];
+  readonly label: string;
+};
+
+/**
+ * Independent checker contract: the exact 32 IDs/labels required by spec §5,
+ * declared here rather than derived from preview-matrix.tsx's producer arrays
+ * or helpers so producer-side drift cannot make the check agree with itself.
+ */
+const CANONICAL_MATRIX_CELLS: readonly MatrixContractCell[] = [
+  { id: "list:free:light", prototype: "list", planState: "free", theme: "light", label: "List page · Free · Light" },
+  { id: "list:free:dark", prototype: "list", planState: "free", theme: "dark", label: "List page · Free · Dark" },
+  { id: "list:pro:light", prototype: "list", planState: "pro", theme: "light", label: "List page · Pro · Light" },
+  { id: "list:pro:dark", prototype: "list", planState: "pro", theme: "dark", label: "List page · Pro · Dark" },
+  { id: "list:unlimited:light", prototype: "list", planState: "unlimited", theme: "light", label: "List page · Unlimited · Light" },
+  { id: "list:unlimited:dark", prototype: "list", planState: "unlimited", theme: "dark", label: "List page · Unlimited · Dark" },
+  { id: "list:self-hosted:light", prototype: "list", planState: "self-hosted", theme: "light", label: "List page · Self-hosted · Light" },
+  { id: "list:self-hosted:dark", prototype: "list", planState: "self-hosted", theme: "dark", label: "List page · Self-hosted · Dark" },
+  { id: "settings-row:free:light", prototype: "settings-row", planState: "free", theme: "light", label: "Settings-row page · Free · Light" },
+  { id: "settings-row:free:dark", prototype: "settings-row", planState: "free", theme: "dark", label: "Settings-row page · Free · Dark" },
+  { id: "settings-row:pro:light", prototype: "settings-row", planState: "pro", theme: "light", label: "Settings-row page · Pro · Light" },
+  { id: "settings-row:pro:dark", prototype: "settings-row", planState: "pro", theme: "dark", label: "Settings-row page · Pro · Dark" },
+  { id: "settings-row:unlimited:light", prototype: "settings-row", planState: "unlimited", theme: "light", label: "Settings-row page · Unlimited · Light" },
+  { id: "settings-row:unlimited:dark", prototype: "settings-row", planState: "unlimited", theme: "dark", label: "Settings-row page · Unlimited · Dark" },
+  { id: "settings-row:self-hosted:light", prototype: "settings-row", planState: "self-hosted", theme: "light", label: "Settings-row page · Self-hosted · Light" },
+  { id: "settings-row:self-hosted:dark", prototype: "settings-row", planState: "self-hosted", theme: "dark", label: "Settings-row page · Self-hosted · Dark" },
+  { id: "subscription-usage:free:light", prototype: "subscription-usage", planState: "free", theme: "light", label: "Subscription and usage page · Free · Light" },
+  { id: "subscription-usage:free:dark", prototype: "subscription-usage", planState: "free", theme: "dark", label: "Subscription and usage page · Free · Dark" },
+  { id: "subscription-usage:pro:light", prototype: "subscription-usage", planState: "pro", theme: "light", label: "Subscription and usage page · Pro · Light" },
+  { id: "subscription-usage:pro:dark", prototype: "subscription-usage", planState: "pro", theme: "dark", label: "Subscription and usage page · Pro · Dark" },
+  { id: "subscription-usage:unlimited:light", prototype: "subscription-usage", planState: "unlimited", theme: "light", label: "Subscription and usage page · Unlimited · Light" },
+  { id: "subscription-usage:unlimited:dark", prototype: "subscription-usage", planState: "unlimited", theme: "dark", label: "Subscription and usage page · Unlimited · Dark" },
+  { id: "subscription-usage:self-hosted:light", prototype: "subscription-usage", planState: "self-hosted", theme: "light", label: "Subscription and usage page · Self-hosted · Light" },
+  { id: "subscription-usage:self-hosted:dark", prototype: "subscription-usage", planState: "self-hosted", theme: "dark", label: "Subscription and usage page · Self-hosted · Dark" },
+  { id: "entity-detail:free:light", prototype: "entity-detail", planState: "free", theme: "light", label: "Entity-detail page · Free · Light" },
+  { id: "entity-detail:free:dark", prototype: "entity-detail", planState: "free", theme: "dark", label: "Entity-detail page · Free · Dark" },
+  { id: "entity-detail:pro:light", prototype: "entity-detail", planState: "pro", theme: "light", label: "Entity-detail page · Pro · Light" },
+  { id: "entity-detail:pro:dark", prototype: "entity-detail", planState: "pro", theme: "dark", label: "Entity-detail page · Pro · Dark" },
+  { id: "entity-detail:unlimited:light", prototype: "entity-detail", planState: "unlimited", theme: "light", label: "Entity-detail page · Unlimited · Light" },
+  { id: "entity-detail:unlimited:dark", prototype: "entity-detail", planState: "unlimited", theme: "dark", label: "Entity-detail page · Unlimited · Dark" },
+  { id: "entity-detail:self-hosted:light", prototype: "entity-detail", planState: "self-hosted", theme: "light", label: "Entity-detail page · Self-hosted · Light" },
+  { id: "entity-detail:self-hosted:dark", prototype: "entity-detail", planState: "self-hosted", theme: "dark", label: "Entity-detail page · Self-hosted · Dark" },
+];
+
 const MATRIX_CSS = await compileMatrixCss(MATRIX_HTML.join("\n"));
 
 function matrixSection(): string[] {
@@ -937,7 +988,7 @@ function matrixSection(): string[] {
     "<!-- preview-matrix -->",
     '<section class="preview-matrix" data-theme="dark">',
     "<h1>Prototype × plan-state × theme matrix</h1>",
-    `<p>${PREVIEW_MATRIX_CELLS.length} static fixture cells — ${PREVIEW_PROTOTYPES.length} prototypes × ${PREVIEW_PLAN_STATES.length} plan states × ${PREVIEW_THEMES.length} themes, fixed data only.</p>`,
+    `<p>${PREVIEW_MATRIX_CELLS.length} static fixture cells — ${CANONICAL_MATRIX_PROTOTYPES.length} prototypes × ${CANONICAL_MATRIX_PLAN_STATES.length} plan states × ${CANONICAL_MATRIX_THEMES.length} themes, fixed data only.</p>`,
     '<div class="preview-grid">',
     ...MATRIX_HTML,
     "</div>",
@@ -1000,20 +1051,6 @@ type RenderedMatrixCell = {
   readonly label: string | undefined;
   readonly labelText: string | undefined;
 };
-
-function expectedMatrixCells(): PreviewCell[] {
-  return PREVIEW_PROTOTYPES.flatMap((prototype) =>
-    PREVIEW_PLAN_STATES.flatMap((planState) =>
-      PREVIEW_THEMES.map((theme) => ({
-        id: previewCellId(prototype, planState, theme),
-        prototype,
-        planState,
-        theme,
-        label: previewCellLabel(prototype, planState, theme),
-      })),
-    ),
-  );
-}
 
 function matrixAttr(tag: string, name: string): string | undefined {
   const match = new RegExp(`\\b${name}="([^"]*)"`).exec(tag);
@@ -1110,7 +1147,7 @@ export function previewCoverage(html: string): PreviewCoverage {
     } else missing.push(`no unpainted-ledger entry for ${name} (${reason})`);
   }
 
-  const expectedMatrix = expectedMatrixCells();
+  const expectedMatrix = CANONICAL_MATRIX_CELLS;
   const expectedMatrixById = new Map(expectedMatrix.map((cell) => [cell.id, cell]));
   const actualMatrix = readMatrixCells(html);
   const matrixSeen = new Map<string, number>();
