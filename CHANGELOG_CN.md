@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-17
+
+### Added
+
+- **有效可用额度一致口径与待激活 Free 月度额度。** `GET /api/billing` 现对当月尚未铸造批次的 Free 工作区以纯只读方式（零写库）补齐应得月度额度，使页面展示可用额度在首次审查前即与执行预检一致；同时返回 `pendingFreeGrant` 元数据，并在 `WorkspacePlanUsage` 中清晰展示待激活说明与额度构成。
+- **可配置的低余额预警阈值。** 在 `/_internal_admin/runtime` 新增平台级低余额预警阈值配置（`1..99%`，按已用加预留占比计算），达到阈值时在租户「套餐与用量」页面展示提醒。
+
+### Fixed
+
+- **页面级 Tab 间距对齐。** 将 `WorkspaceSettingsPage`（含工作区配置区块栈）、`AppDetailPage` 与 `TargetsPage` 中页面级 `variant="line"` `<Tabs>` 与下方内容区的间距统一对齐为 `--spacing-4`（16px），与各区块间垂直节奏保持一致。
+- **CI 测试稳定性修复。** 将 `tests/pipeline/reply-lost-cleanup.test.ts` 中可能与随机发布 UUID 碰撞的十六进制哨兵 `"bbb"` 替换为非十六进制哨兵，并加固 `tests/integration/billing-gateway-roundtrip.test.ts` 的 Miniflare 集成测试超时与清理逻辑。
+
 ## [1.6.2] - 2026-12-17
 
 ### Changed

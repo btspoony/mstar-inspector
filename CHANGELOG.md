@@ -8,6 +8,18 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-17
+
+### Added
+
+- **Effective Credits parity and pending Free allowance.** `GET /api/billing` now computes an unminted current-month Free allowance read-only (zero database writes) so displayed available Credits match execution preflight authorization before the first review of the month, and exposes `pendingFreeGrant` metadata alongside an inline pending-activation row and credit composition breakdown in `WorkspacePlanUsage`.
+- **Configurable low-balance warning threshold.** Added a platform-wide low-balance warning threshold (`1..99%` of used plus reserved share) configurable under `/_internal_admin/runtime`, surfacing a warning banner on tenant Plan & Usage when reached.
+
+### Fixed
+
+- **Page-level tab spacing alignment.** Aligned page-level `variant="line"` `<Tabs>` spacing to `--spacing-4` (16px) across `WorkspaceSettingsPage` (including the workspace configuration section stack), `AppDetailPage`, and `TargetsPage`, matching the section-to-section vertical rhythm.
+- **Deterministic CI test stability.** Replaced the hex-colliding `"bbb"` sentinel in `tests/pipeline/reply-lost-cleanup.test.ts` with a non-hex sentinel to prevent collisions with random publication UUIDs, and hardened Miniflare integration test timeouts and disposal in `tests/integration/billing-gateway-roundtrip.test.ts`.
+
 ## [1.6.2] - 2026-12-17
 
 ### Changed
