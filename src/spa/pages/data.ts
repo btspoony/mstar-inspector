@@ -150,6 +150,7 @@ export type UsableBotsPayload = {
   plan_monthly_rp: number | null;
   quota_error?: boolean;
   rp_per_credit?: number;
+  shared_bot_allowed: boolean;
   bots: UsableBotRow[];
 };
 function isUsableBotRow(value: unknown): value is UsableBotRow {
@@ -172,6 +173,7 @@ function isUsableBotRow(value: unknown): value is UsableBotRow {
 export function parseUsableBots(data: unknown): UsableBotsPayload | null {
   if (!isRecord(data)) return null;
   if (typeof data.workspace_id !== "string") return null;
+  if (typeof data.shared_bot_allowed !== "boolean") return null;
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
   if (data.plan_monthly_rp !== undefined && data.plan_monthly_rp !== null && !isStoredRpCeiling(data.plan_monthly_rp)) {
     return null;
@@ -189,6 +191,7 @@ export function parseUsableBots(data: unknown): UsableBotsPayload | null {
     plan_monthly_rp: data.plan_monthly_rp ?? null,
     ...(data.quota_error === true ? { quota_error: true } : {}),
     ...(data.rp_per_credit === undefined ? {} : { rp_per_credit: data.rp_per_credit }),
+    shared_bot_allowed: data.shared_bot_allowed,
     bots,
   };
 }

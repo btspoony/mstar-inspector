@@ -231,7 +231,7 @@ const renderBots = (bots: UsableBotsPayload["bots"], plan: number | null): strin
         base: "/dashboard/acme",
         state: {
           kind: "ok",
-          payload: { workspace_id: "ws", plan_monthly_rp: plan, rp_per_credit: 1000, bots },
+          payload: { workspace_id: "ws", plan_monthly_rp: plan, rp_per_credit: 1000, shared_bot_allowed: true, bots },
         } as BotsReadState,
         canCreate: false,
         onCreated: () => {},

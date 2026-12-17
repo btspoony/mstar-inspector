@@ -1369,6 +1369,7 @@ describe("R2 — the usable-bot parser accepts the producer's own payload", () =
   const PRODUCER_PAYLOAD = {
     workspace_id: "ws_0123456789abcdefghijkl",
     plan_monthly_rp: 20000,
+    shared_bot_allowed: true,
     bots: [
       {
         id: "app-a",
@@ -1406,6 +1407,16 @@ describe("R2 — the usable-bot parser accepts the producer's own payload", () =
     expect(parsed).not.toBeNull();
     expect(parsed!.bots).toHaveLength(2);
     expect(parsed!.bots.map((bot) => bot.id)).toEqual(["app-a", "app-b"]);
+  });
+
+  test("shared_bot_allowed round-trips and must be a boolean", () => {
+    expect(parseUsableBots(PRODUCER_PAYLOAD)?.shared_bot_allowed).toBe(true);
+    expect(parseUsableBots({ ...PRODUCER_PAYLOAD, shared_bot_allowed: false })?.shared_bot_allowed).toBe(false);
+    const { shared_bot_allowed: _omitted, ...withoutFlag } = PRODUCER_PAYLOAD;
+    expect(parseUsableBots(withoutFlag)).toBeNull();
+    for (const bogus of [null, 0, 1, "true", undefined]) {
+      expect(parseUsableBots({ ...PRODUCER_PAYLOAD, shared_bot_allowed: bogus }), String(bogus)).toBeNull();
+    }
   });
 
   test("a quota error payload parses and carries the flag, not a fabricated ceiling", () => {

@@ -64,6 +64,7 @@ const payload = (bots: UsableBotsPayload["bots"] = [OWNED, SHARED]): UsableBotsP
   workspace_id: "acme",
   plan_monthly_rp: null,
   rp_per_credit: 1000,
+  shared_bot_allowed: true,
   bots,
 });
 

@@ -79,21 +79,28 @@ function profileRate(db: TestD1): number {
 const APPS = `/dashboard/${WORKSPACE}/api/apps`;
 const BOTS = `/dashboard/${WORKSPACE}/api/review-bots`;
 
-/** A SHARED bot of another workspace, so this one only consumes it. */
-function seedSharedBot(
+/** A bot of another workspace (shared) or this one (owned). */
+function seedBot(
   db: TestD1,
   id: string,
   workspaceId: string,
-  options: { multiplier?: number; monthlyRp?: number | null } = {},
+  options: { multiplier?: number; monthlyRp?: number | null; scope?: "shared" | "owned" } = {},
 ): void {
   db.raw.run(
     `INSERT OR IGNORE INTO workspaces (id, slug, name, created_at)
        VALUES ('${workspaceId}', '${workspaceId}', '${workspaceId}', '2026-01-01T00:00:00.000Z');
      INSERT INTO review_bots
        (id, workspace_id, name, description, scope, sandbox_image_id, multiplier, monthly_rp, created_at, updated_at)
-     VALUES ('${id}', '${workspaceId}', '${id}', NULL, 'shared', 'omp', ${options.multiplier ?? 4},
+     VALUES ('${id}', '${workspaceId}', '${id}', NULL, '${options.scope ?? "shared"}', 'omp', ${options.multiplier ?? 4},
              ${options.monthlyRp === undefined || options.monthlyRp === null ? "NULL" : options.monthlyRp},
              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');`,
+  );
+}
+
+function subscribePro(db: TestD1): void {
+  db.raw.run(
+    `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+     VALUES ('${WORKSPACE}', 'pro', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
   );
 }
 
@@ -123,7 +130,7 @@ describe("the bot list serves each row's effective ceiling", () => {
     const db = await world();
     const plan = planCeiling(db);
     expect(plan).not.toBeNull();
-    seedSharedBot(db, "bot-capped", "ws-provider", { monthlyRp: 3000 });
+    seedBot(db, "bot-capped", WORKSPACE, { monthlyRp: 3000, scope: "owned" });
 
     const body = (await (await get(db, BOTS)).json()) as {
       plan_monthly_rp: number | null;
@@ -139,8 +146,9 @@ describe("the bot list serves each row's effective ceiling", () => {
 
   test("this workspace's override wins over the bot default, and an unlimited bot reads null", async () => {
     const db = await world();
-    seedSharedBot(db, "bot-overridden", "ws-provider", { monthlyRp: 3000 });
-    seedSharedBot(db, "bot-open", "ws-provider", { monthlyRp: null });
+    subscribePro(db);
+    seedBot(db, "bot-overridden", "ws-provider", { monthlyRp: 3000 });
+    seedBot(db, "bot-open", "ws-provider", { monthlyRp: null });
     db.raw.run(
       `INSERT INTO bot_quota_overrides (bot_id, workspace_id, monthly_rp, updated_at)
          VALUES ('bot-overridden', '${WORKSPACE}', 7000, '2026-01-01T00:00:00.000Z')`,
@@ -155,7 +163,8 @@ describe("the bot list serves each row's effective ceiling", () => {
 
   test("another workspace's override never reaches this viewer", async () => {
     const db = await world();
-    seedSharedBot(db, "bot-scoped", "ws-provider", { monthlyRp: 3000 });
+    subscribePro(db);
+    seedBot(db, "bot-scoped", "ws-provider", { monthlyRp: 3000 });
     db.raw.run(
       `INSERT INTO bot_quota_overrides (bot_id, workspace_id, monthly_rp, updated_at)
          VALUES ('bot-scoped', 'ws-provider', 9000, '2026-01-01T00:00:00.000Z')`,

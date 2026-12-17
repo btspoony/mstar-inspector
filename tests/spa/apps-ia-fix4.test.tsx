@@ -29,6 +29,7 @@ const BOOT: SpaBoot = { locale: "en", login: "mallory", name: "Mallory" };
 
 const botsPayload = (quota: { plan_monthly_rp: number | null; quota_error?: boolean }): UsableBotsPayload => ({
   workspace_id: "ws",
+  shared_bot_allowed: true,
   ...quota,
   bots: [
     {

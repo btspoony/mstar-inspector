@@ -803,6 +803,7 @@ function botsPayload(): UsableBotsPayload {
     workspace_id: WORKSPACE_ID,
     plan_monthly_rp: null,
     rp_per_credit: RATE,
+    shared_bot_allowed: true,
     bots: [
       botRow({ id: "bot-own", name: "My Bot", owned: true, description: "Mine to configure.", month_used_rp: 500 }),
       botRow({ id: "bot-retired", name: "Retired Bot", owned: true, archived: true }),
