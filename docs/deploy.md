@@ -3384,10 +3384,11 @@ outbox, and only while both `OPS_CONSOLE_SIGNAL_URL` and
 The canonical billing event intake (`POST /api/billing/events`) and the
 deferred billing reconciliation emit an `AlertEventV2` with
 `error_class: "billing-failed"` when the intake answers a `conflict` (409) or a
-`500`, or when the scheduled deferred-billing scan (`applyDueBillingEvents`)
-throws. A row-local apply failure inside that scan is not alerted here; the
-scan keeps the row pending and logs `billing_deferred_apply_failed` (health /
-pull monitoring still sees the error log).
+`500`, or when the scheduled deferred-billing scan (`reconcileDueBillingEvents` /
+`applyDueBillingEvents`) throws at the top level. Only that top-level throw
+emits `deferred_reconcile_failed`; a row-local apply failure is kept as
+`stillDeferred` inside the scan and is logged as `billing_deferred_apply_failed`
+without alerting (health / pull monitoring still sees the error log).
 
 - The Console push reuses `OPS_CONSOLE_SIGNAL_URL` / `OPS_CONSOLE_SIGNAL_TOKEN`
   as-is: the endpoint is the signal URL's origin with the canonical `/alerts`

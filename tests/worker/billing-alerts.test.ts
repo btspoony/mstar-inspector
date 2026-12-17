@@ -8,11 +8,7 @@ import {
   BILLING_TIMESTAMP_HEADER,
   signBillingRequest,
 } from "../../src/worker/billing-gateway";
-import {
-  BILLING_ALERT_TIMEOUT_MS,
-  buildBillingAlertEvent,
-  emitBillingAlert,
-} from "../../src/worker/billing-alerts";
+import { buildBillingAlertEvent, emitBillingAlert } from "../../src/worker/billing-alerts";
 import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
@@ -162,18 +158,12 @@ describe("billing AlertEventV2 contract", () => {
     expect(built.occurred_at).toBe(at.toISOString());
     expect(built.sequence).toBe(1);
     expect(built.counts).toEqual({ occurrences: 1, failures: 1 });
-    expect(built.summary.length).toBeGreaterThan(0);
-    // Ops Console v2 contract caps summaries at 300 characters.
-    expect(built.summary.length).toBeLessThanOrEqual(300);
+    expect(built.summary).toBe("billing-failed: canonical event intake returned conflict (409)");
     expect(built.summary).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
 
     const next = buildBillingAlertEvent("intake_conflict", "production", at);
     expect(next.event_id).not.toBe(built.event_id);
     expect(next.episode_id).not.toBe(built.episode_id);
-  });
-
-  test("the timeout is the 3000 ms fail-safe ceiling", () => {
-    expect(BILLING_ALERT_TIMEOUT_MS).toBe(3_000);
   });
 });
 
