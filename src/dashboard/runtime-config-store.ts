@@ -2627,6 +2627,118 @@ export async function setBillingPastDueGrace(
   return value;
 }
 
+/** PK of the billing low-balance warning threshold: remaining credit percentage. */
+export const BILLING_LOW_BALANCE_WARN_PERCENT_KEY = "billing.low_balance_warn_percent";
+/** Absent row: warn once remaining credit falls to 80 percent. */
+export const BILLING_LOW_BALANCE_WARN_PERCENT_DEFAULT = 80;
+/** Range of a stored threshold: one percent at the floor, 99 at the ceiling. */
+export const BILLING_LOW_BALANCE_WARN_PERCENT_MIN = 1;
+export const BILLING_LOW_BALANCE_WARN_PERCENT_MAX = 99;
+
+/** The low-balance warning threshold and whether the stored row could be trusted. */
+export type BillingLowBalanceWarnRead = { percent: number; degraded: boolean; reason?: DegradedReason };
+
+/** The low-balance warning threshold parsed from one settings read. */
+export function parseBillingLowBalanceWarnPercent(
+  settings: RuntimeSettings | null,
+): BillingLowBalanceWarnRead {
+  if (settings === null) {
+    return {
+      percent: BILLING_LOW_BALANCE_WARN_PERCENT_DEFAULT,
+      degraded: true,
+      reason: "read-failed",
+    };
+  }
+  if (!settings.has(BILLING_LOW_BALANCE_WARN_PERCENT_KEY)) {
+    return { percent: BILLING_LOW_BALANCE_WARN_PERCENT_DEFAULT, degraded: false };
+  }
+  const value = settings.get(BILLING_LOW_BALANCE_WARN_PERCENT_KEY);
+  if (value === undefined) {
+    return {
+      percent: BILLING_LOW_BALANCE_WARN_PERCENT_DEFAULT,
+      degraded: true,
+      reason: "malformed",
+    };
+  }
+  const parsed = parseInRange(
+    value,
+    BILLING_LOW_BALANCE_WARN_PERCENT_MIN,
+    BILLING_LOW_BALANCE_WARN_PERCENT_MAX,
+  );
+  if (parsed === undefined || Number.isNaN(parsed)) {
+    return {
+      percent: BILLING_LOW_BALANCE_WARN_PERCENT_DEFAULT,
+      degraded: true,
+      reason: "untrusted",
+    };
+  }
+  return { percent: parsed, degraded: false };
+}
+
+/** The low-balance warning threshold on its own. */
+export async function getBillingLowBalanceWarnPercent(
+  db: SettingReadD1,
+): Promise<BillingLowBalanceWarnRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(BILLING_LOW_BALANCE_WARN_PERCENT_KEY)
+      .first<RuntimeSettingRow>();
+    return parseBillingLowBalanceWarnPercent(singleSetting(BILLING_LOW_BALANCE_WARN_PERCENT_KEY, row));
+  } catch {
+    return parseBillingLowBalanceWarnPercent(null);
+  }
+}
+
+const BILLING_LOW_BALANCE_WARN_PERCENT_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.billing_low_balance_warn_percent.set', 'runtime', ?3,
+          json_object('before', ${storedBudgetSql("?5", "NULL", BILLING_LOW_BALANCE_WARN_PERCENT_MIN, BILLING_LOW_BALANCE_WARN_PERCENT_MAX)},
+                      'after', ?4),
+          ?6)`;
+
+/**
+ * Set the low-balance warning threshold. A value outside its range refuses the
+ * write (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setBillingLowBalanceWarnPercent(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (
+    !isIntegerIn(
+      value,
+      BILLING_LOW_BALANCE_WARN_PERCENT_MIN,
+      BILLING_LOW_BALANCE_WARN_PERCENT_MAX,
+    )
+  ) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `low_balance_warn_percent must be an integer in ${BILLING_LOW_BALANCE_WARN_PERCENT_MIN}..${BILLING_LOW_BALANCE_WARN_PERCENT_MAX}`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(BILLING_LOW_BALANCE_WARN_PERCENT_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        BILLING_LOW_BALANCE_WARN_PERCENT_KEY,
+        value,
+        BILLING_LOW_BALANCE_WARN_PERCENT_KEY,
+        now,
+      ),
+    db
+      .prepare(SYSTEM_UPSERT_SQL)
+      .bind(BILLING_LOW_BALANCE_WARN_PERCENT_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
 /**
  * The platform's official workspace: the one tenant whose bots may be offered
  * platform-wide. It is a global parameter, not a switch and not a tenant

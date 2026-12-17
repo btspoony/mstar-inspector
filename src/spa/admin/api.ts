@@ -166,6 +166,16 @@ export type BillingPastDueGraceConfig = {
   degraded: boolean;
 };
 /**
+ * The low-balance warning threshold as the operator API reports it: the
+ * remaining credit percentage at or below which a workspace is warned.
+ */
+export type BillingLowBalanceWarnConfig = {
+  percent: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
+/**
  * The lost-reply observation window as the operator API reports it: how long a
  * launched row may stay outcome-less before the recovery pass settles it.
  */
@@ -309,6 +319,7 @@ export type RuntimeConfig = {
   multiPush: MultiPushConfig | null;
   proAppLimit: ProAppLimitConfig | null;
   billingPastDueGraceHours: BillingPastDueGraceConfig | null;
+  billingLowBalanceWarnPercent: BillingLowBalanceWarnConfig | null;
   checkBudgets: CheckBudgetConfig | null;
   commentClaim: CommentClaimConfig | null;
   reviewSignal: ReviewSignalConfig | null;
@@ -507,6 +518,17 @@ function parseBillingPastDueGrace(row: Json): BillingPastDueGraceConfig | null {
     degraded: bool(grace, "degraded"),
   };
 }
+function parseBillingLowBalanceWarnPercent(row: Json): BillingLowBalanceWarnConfig | null {
+  const raw = row.billingLowBalanceWarnPercent;
+  if (raw === undefined) return null;
+  const warn = map(raw, "runtime billingLowBalanceWarnPercent");
+  return {
+    percent: num(warn, "percent"),
+    min: num(warn, "min"),
+    max: num(warn, "max"),
+    degraded: bool(warn, "degraded"),
+  };
+}
 function parseLostReplySettle(row: Json): LostReplySettleConfig | null {
   const raw = row.lostReplySettle;
   if (raw === undefined) return null;
@@ -676,6 +698,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     attemptCap: parseAttemptCap(body),
     seatSettings: parseSeatSettings(body),
     billingPastDueGraceHours: parseBillingPastDueGrace(body),
+    billingLowBalanceWarnPercent: parseBillingLowBalanceWarnPercent(body),
     lostReplySettle: parseLostReplySettle(body),
     preemptionGrace: parsePreemptionGrace(body),
     livenessHeartbeat: parseLivenessHeartbeat(body),
@@ -1021,6 +1044,20 @@ export async function setBillingPastDueGrace(hours: number): Promise<number> {
     return typeof answer.billingPastDueGraceHours === "number" ? answer.billingPastDueGraceHours : hours;
   }
   return hours;
+}
+/**
+ * Save the low-balance warning threshold, answering the value the server
+ * stored. A 2xx whose body is unreadable still landed the write, so the
+ * accepted request value stands in for the missing echo.
+ */
+export async function setBillingLowBalanceWarnPercent(percent: number): Promise<number> {
+  const answer = await write("PATCH", "/runtime", { billingLowBalanceWarnPercent: percent });
+  if (typeof answer === "object" && answer !== null && "billingLowBalanceWarnPercent" in answer) {
+    return typeof answer.billingLowBalanceWarnPercent === "number"
+      ? answer.billingLowBalanceWarnPercent
+      : percent;
+  }
+  return percent;
 }
 export async function setLostReplySettleMs(
   settleMs: number,
