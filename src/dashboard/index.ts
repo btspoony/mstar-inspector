@@ -2572,22 +2572,28 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
     const choices = plan.sharedBotAllowed
       ? usableBots
       : usableBots.filter((bot) => bot.workspace_id === member.scope.workspaceId);
+    // Selected ids filtered out of the addable choices stay visible for downgrade keep/remove.
+    const choiceIds = new Set(choices.map((bot) => bot.id));
+    const selectedIds = new Set(appFacts.botIds);
+    const retained = usableBots.filter((bot) => selectedIds.has(bot.id) && !choiceIds.has(bot.id));
     const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
       [...new Set([...appFacts.botIds, ...choices.map((bot) => bot.id)])]);
     const app = availableAppProjection(identity, appFacts, readiness, resolved.platform?.app.id);
     const manages = canManageApp(member.scope);
+    const toChoice = (bot: (typeof usableBots)[number]) => ({
+      id: bot.id, name: bot.name, description: bot.description,
+      owned: bot.workspace_id === member.scope.workspaceId,
+      can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
+      readiness: readiness.get(bot.id)!,
+    });
     return c.json({
       app,
       can_manage: manages,
       connect_available: connectAvailable,
       legacy_bind_available: legacyBindAvailable,
       selected_bot_ids: appFacts.botIds,
-      bots: choices.map((bot) => ({
-        id: bot.id, name: bot.name, description: bot.description,
-        owned: bot.workspace_id === member.scope.workspaceId,
-        can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
-        readiness: readiness.get(bot.id)!,
-      })),
+      bots: choices.map(toChoice),
+      retained_bots: retained.map(toChoice),
     });
   } catch {
     return installationError(c, "readFailed", 503);

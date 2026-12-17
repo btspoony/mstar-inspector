@@ -145,6 +145,17 @@ const CONNECTED_ZERO_READY = servedSetup({
   bots: [unreadyChoice("draft-bot", "provider_configuration_missing")],
   });
 
+/** Downgraded workspace: selected shared Bot is retained, not addable. */
+const CONNECTED_RETAINED = servedSetup({
+  app: card({
+    installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 2 },
+  }),
+  can_manage: true,
+  selected_bot_ids: ["ready-bot", "shared-bot"],
+  bots: [readyChoice("ready-bot"), readyChoice("spare-bot")],
+  retained_bots: [readyChoice("shared-bot", { name: "Shared Reviewer", owned: false, can_manage: false })],
+  });
+
 const INSTALLED: AppInstallation = {
   state: "installed",
   next_step: null,
@@ -566,6 +577,51 @@ describe("the Bots step", () => {
       await page.click(page.button(t("en", "apps.installFlow.refreshRead")));
       expect(setupReads).toBe(2);
       expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a draft containing a retained shared Bot is confirmable and can be kept", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CONNECTED_RETAINED.app.installation)),
+      setup: () => json(CONNECTED_RETAINED),
+      patch: () => json(chainAnswer(["ready-bot", "shared-bot"], {
+        state: "installed", next_step: null, confirmed: true, ready_bot_count: 2,
+      })),
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["ready-bot", "shared-bot"]);
+      const retainedRow = page.node('[data-slot="install-draft-row"][data-bot-id="shared-bot"]');
+      expect(retainedRow?.textContent).toContain("Shared Reviewer");
+      expect(retainedRow?.textContent).toContain(t("en", "apps.installFlow.ready"));
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+      await page.click(confirmButton(page));
+      const patches = page.stub.sent.filter((request) => request.method === "PATCH");
+      expect(patches[0]?.body).toEqual({
+        botIds: ["ready-bot", "shared-bot"],
+        confirmInstallation: true,
+      });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a retained shared Bot can be removed and never becomes addable", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CONNECTED_RETAINED.app.installation)),
+      setup: () => json(CONNECTED_RETAINED),
+      patch: () => json(chainAnswer(["ready-bot"])),
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.removeBot", { bot: "Shared Reviewer" })));
+      expect(selectedDraft(page)).toEqual(["ready-bot"]);
+      expect(page.button(t("en", "apps.chain.addNamed", { bot: "Shared Reviewer" }))).toBeUndefined();
+      expect(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" }))).toBeDefined();
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+      await page.click(confirmButton(page));
+      const patches = page.stub.sent.filter((request) => request.method === "PATCH");
+      expect(patches[0]?.body).toEqual({ botIds: ["ready-bot"], confirmInstallation: true });
     } finally {
       await page.cleanup();
     }

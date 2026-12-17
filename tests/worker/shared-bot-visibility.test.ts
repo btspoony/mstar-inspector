@@ -4,7 +4,7 @@ import { createReviewBotsStore, type ReplaceInstallChainOutcome } from "../../sr
 import { enabledSandboxImages } from "../../src/contracts/sandbox-images";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
-import { parseUsableBots } from "../../src/spa/pages/data";
+import { parseAppInstallationSetup, parseUsableBots } from "../../src/spa/pages/data";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
@@ -234,6 +234,56 @@ describe("installation setup bot choices", () => {
     const body = (await res.json()) as { bots: Array<{ id: string; owned: boolean }> };
     expect(body.bots.map((bot) => bot.id)).toEqual([...ids]);
     expect(body.bots.find((bot) => bot.id === "own-bot")?.owned).toBe(true);
+  });
+
+  test("a downgraded workspace parses retained shared bots and keeps or removes them", async () => {
+    const { db, env } = await world();
+    seedApp(db, OWN_APP, OWN_APP_GH, "default");
+    seedBot(db, "own-bot", "default", "owned");
+    seedBot(db, "shared-bot", "ws-provider", "shared");
+    seedConnection(db, OWN_APP, 501);
+    setPlan(db, "pro");
+    expect((await patchChain(env, OWN_APP_GH, { botIds: ["own-bot", "shared-bot"] })).status).toBe(200);
+    downgrade(db);
+
+    const res = await get(env, setupPath(OWN_APP_GH));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      bots: Array<{ id: string }>;
+      retained_bots: Array<{ id: string; owned: boolean; can_manage: boolean; readiness: { ready: boolean } }>;
+      selected_bot_ids: string[];
+      app: { installation: { ready_bot_count: number } };
+    };
+    expect(body.bots.map((bot) => bot.id)).toEqual(["own-bot"]);
+    expect(body.retained_bots).toEqual([
+      expect.objectContaining({
+        id: "shared-bot",
+        name: "shared-bot",
+        owned: false,
+        can_manage: false,
+        readiness: { ready: true, reason: null },
+      }),
+    ]);
+    expect(body.selected_bot_ids).toEqual(["own-bot", "shared-bot"]);
+    expect(body.app.installation.ready_bot_count).toBe(2);
+    const parsed = parseAppInstallationSetup(body);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.bots.map((bot) => bot.id)).toEqual(["own-bot"]);
+    expect(parsed?.retained_bots.map((bot) => bot.id)).toEqual(["shared-bot"]);
+
+    const kept = await patchChain(env, OWN_APP_GH, {
+      botIds: ["own-bot", "shared-bot"],
+      confirmInstallation: true,
+    });
+    expect(kept.status).toBe(200);
+    expect(botIds(db, OWN_APP)).toEqual(["own-bot", "shared-bot"]);
+
+    const removed = await patchChain(env, OWN_APP_GH, {
+      botIds: ["own-bot"],
+      confirmInstallation: true,
+    });
+    expect(removed.status).toBe(200);
+    expect(botIds(db, OWN_APP)).toEqual(["own-bot"]);
   });
 });
 
