@@ -138,6 +138,25 @@ export function ProviderModelsDialog({
     });
   }
 
+  const baselineFields = seedFields(storedModelIds, storedModelsMeta, catalogLimits);
+  const storedSet = new Set(storedModelIds);
+  const selectionUnchanged =
+    selected.size === storedSet.size && [...selected].every((id) => storedSet.has(id));
+  const fieldsUnchanged = [...selected].every((id) => {
+    const current = stateOf(id);
+    const baseline = baselineFields[id] ?? fieldStateOf(storedModelsMeta?.[id], catalogLimits[id]);
+    return (
+      current.contextWindow === baseline.contextWindow &&
+      current.maxTokens === baseline.maxTokens &&
+      current.name === baseline.name &&
+      current.reasoning === baseline.reasoning &&
+      current.input === baseline.input &&
+      current.fromCatalog.contextWindow === baseline.fromCatalog.contextWindow &&
+      current.fromCatalog.maxTokens === baseline.fromCatalog.maxTokens
+    );
+  });
+  const dirty = !selectionUnchanged || !fieldsUnchanged;
+
   function sourceOf(id: string): SizeProvenance {
     const state = stateOf(id);
     const fields = ["contextWindow", "maxTokens"] as const;
@@ -185,7 +204,7 @@ export function ProviderModelsDialog({
   }
 
   async function submit(): Promise<void> {
-    if (inFlight.current || selected.size === 0) return;
+    if (inFlight.current || selected.size === 0 || !dirty) return;
     inFlight.current = true;
     setBusy(true);
     try {
@@ -233,8 +252,8 @@ export function ProviderModelsDialog({
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
             {t(locale, "common.cancel")}
           </Button>
-          <Button type="submit" form="provider-models-form" disabled={busy || selected.size === 0}>
-            {busy ? t(locale, "settings.providers.saving") : t(locale, "settings.providers.models.save")}
+          <Button type="submit" form="provider-models-form" disabled={busy || selected.size === 0 || !dirty}>
+            {busy ? t(locale, "common.saving") : t(locale, "common.save")}
           </Button>
         </>
       }

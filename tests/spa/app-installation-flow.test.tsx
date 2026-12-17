@@ -328,6 +328,27 @@ const selectedDraft = (page: Awaited<ReturnType<typeof mountFlow>>): string[] =>
 const confirmButton = (page: Awaited<ReturnType<typeof mountFlow>>) =>
   page.button(t("en", "apps.installFlow.confirm"));
 
+async function chooseSandboxImage(page: Awaited<ReturnType<typeof mountFlow>>, label: string): Promise<void> {
+  const trigger = page.node(
+    `[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`,
+  );
+  expect(trigger).not.toBeNull();
+  await act(async () => {
+    trigger?.dispatchEvent(
+      new page.win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
+    );
+    trigger?.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  const option = page.nodes('[role="option"]').find((node) => node.textContent === label);
+  expect(option).toBeDefined();
+  await act(async () => {
+    option?.dispatchEvent(
+      new page.win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
+    );
+    option?.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+}
+
 const stepStatus = (page: Awaited<ReturnType<typeof mountFlow>>, step: string): string | null =>
   page.node(`[data-slot="install-step"][data-step="${step}"]`)?.getAttribute("data-status") ?? null;
 
@@ -1183,7 +1204,7 @@ describe("inline creation and configuration", () => {
     provider_eligibility: {},
     model_role_ids: [],
     custom_provider_api_ids: [],
-    sandbox_images: [{ id: "omp", enabled: true }],
+    sandbox_images: [{ id: "omp", enabled: true }, { id: "legacy", enabled: true }],
     ...overrides,
   });
   const CATALOG = { provider_catalog: [], model_limits_snapshot: "limits-1" };
@@ -1449,7 +1470,8 @@ describe("inline creation and configuration", () => {
       expect(selectedDraft(page)).toEqual(["draft-bot"]);
 
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await page.click(page.button(t("en", "settings.saveRuntimeHarness")));
+      await chooseSandboxImage(page, "legacy");
+      await page.click(page.button(t("en", "common.save")));
 
       // Settling the step re-reads the installation; the row the reader
       // dropped is not restored, and the row they kept is still there.
@@ -1472,7 +1494,8 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await page.click(page.button(t("en", "settings.saveRuntimeHarness")));
+      await chooseSandboxImage(page, "legacy");
+      await page.click(page.button(t("en", "common.save")));
 
       expect(page.text()).toContain(t("en", "settings.error.botArchived"));
       expect(page.text()).not.toContain('"key"');
@@ -1500,7 +1523,8 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await page.click(page.button(t("en", "settings.saveRuntimeHarness")));
+      await chooseSandboxImage(page, "legacy");
+      await page.click(page.button(t("en", "common.save")));
 
       expect(page.text()).toContain(t("en", "bots.staleAfterSave"));
       // One write: the stale read is reported, never answered with a retry POST.
@@ -1529,7 +1553,9 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      const save = page.button(t("en", "settings.saveRuntimeHarness"));
+      await chooseSandboxImage(page, "legacy");
+      const save = page.button(t("en", "common.save"));
+      expect(save?.hasAttribute("disabled")).toBe(false);
       await page.click(save);
       expect(held).toHaveLength(1);
       expect(save?.hasAttribute("disabled")).toBe(true);

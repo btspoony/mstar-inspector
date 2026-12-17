@@ -340,6 +340,7 @@ export function AppCredentialsTable({
   const [saved, setSaved] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
   const isConfigured = configured || saved;
+  const dirty = draft.trim().length > 0;
   async function onSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (busy || githubAppId === null) return;
@@ -410,12 +411,28 @@ export function AppCredentialsTable({
                         autoComplete="off"
                         className="w-64"
                         value={draft}
-                        onChange={(event) => setDraft(event.target.value)}
+                        onChange={(event) => {
+                          setDraft(event.target.value);
+                          setNotice(null);
+                        }}
                       />
-                      <Button type="submit" disabled={busy}>
-                        {isConfigured
-                          ? t(locale, "settings.clientSecretRotate")
-                          : t(locale, "common.save")}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => {
+                          setDraft("");
+                          setNotice(null);
+                        }}
+                      >
+                        {t(locale, "common.cancel")}
+                      </Button>
+                      <Button type="submit" disabled={busy || !dirty}>
+                        {busy
+                          ? t(locale, "common.saving")
+                          : isConfigured
+                            ? t(locale, "settings.clientSecretRotate")
+                            : t(locale, "common.save")}
                       </Button>
                     </form>
                   ) : (
@@ -631,15 +648,24 @@ export function RuntimeHarnessEditor({
   payload: BotConfigSections;
   onSettings: (fields: Record<string, string>) => Promise<OpNotice>;
 }) {
-  const [selected, setSelected] = useState(payload.app.sandbox_image_id);
+  const stored = payload.app.sandbox_image_id;
+  const [selected, setSelected] = useState(stored);
   const [notice, setNotice] = useState<OpNotice | null>(null);
   const [busy, setBusy] = useState(false);
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
+  const dirty = selected !== stored;
   useEffect(() => {
     setSelected(payload.app.sandbox_image_id);
   }, [payload.app.sandbox_image_id]);
+  function cancel(): void {
+    if (busy) return;
+    setSelected(stored);
+    setNotice(null);
+    setSavedCopy(null);
+  }
   async function save(): Promise<void> {
+    if (busy || !dirty) return;
     setBusy(true);
     signal.start();
     setNotice(null);
@@ -660,7 +686,14 @@ export function RuntimeHarnessEditor({
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
         <div className="w-fit max-w-xs">
-          <Select value={selected} onValueChange={setSelected}>
+          <Select
+            value={selected}
+            onValueChange={(value) => {
+              setSelected(value);
+              setNotice(null);
+              setSavedCopy(null);
+            }}
+          >
             <SelectTrigger aria-label={t(locale, "settings.runtimeHarness")}>
               <SelectValue />
             </SelectTrigger>
@@ -673,8 +706,16 @@ export function RuntimeHarnessEditor({
             </SelectContent>
           </Select>
         </div>
-        <Button type="button" disabled={busy} onClick={() => void save()} status={signal.status === "idle" ? undefined : signal.status}>
-          {t(locale, "settings.saveRuntimeHarness")}
+        <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+          {t(locale, "common.cancel")}
+        </Button>
+        <Button
+          type="button"
+          disabled={busy || !dirty}
+          onClick={() => void save()}
+          status={signal.status === "idle" ? undefined : signal.status}
+        >
+          {t(locale, "common.save")}
         </Button>
         <SaveInFlight show={signal.status === "loading"} locale={locale} />
         {signal.status === "success" && savedCopy !== null ? (
@@ -1020,9 +1061,8 @@ export function SeatsSection({
   const roleHint = (role: string) =>
     role === "mstar-review-seat" ? t(locale, "settings.roleHintReviewSeat") : t(locale, "settings.roleHintDeep");
   const tabIdSetKey = tabs.map((tab) => tab.id).join();
-  const [seats, setSeats] = useState<Record<string, string>>(() =>
-    seatRoleValues(payload.model_role_ids, payload.model_roles, tabs),
-  );
+  const storedSeats = seatRoleValues(payload.model_role_ids, payload.model_roles, tabs);
+  const [seats, setSeats] = useState<Record<string, string>>(() => storedSeats);
   useEffect(() => {
     setSeats(seatRoleValues(payload.model_role_ids, payload.model_roles, tabs));
   }, [tabIdSetKey]);
@@ -1030,7 +1070,17 @@ export function SeatsSection({
   const [busy, setBusy] = useState(false);
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
+  const dirty = payload.model_role_ids.some(
+    (role) => seatSelectValue(tabs, seats[role]) !== seatSelectValue(tabs, storedSeats[role]),
+  );
+  function cancel(): void {
+    if (busy) return;
+    setSeats(seatRoleValues(payload.model_role_ids, payload.model_roles, tabs));
+    setNotice(null);
+    setSavedCopy(null);
+  }
   async function submit(): Promise<void> {
+    if (busy || !dirty) return;
     setBusy(true);
     signal.start();
     setNotice(null);
@@ -1089,8 +1139,15 @@ export function SeatsSection({
           ))}
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button type="submit" disabled={busy} status={signal.status === "idle" ? undefined : signal.status}>
-            {t(locale, "settings.saveRoleModels")}
+          <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+            {t(locale, "common.cancel")}
+          </Button>
+          <Button
+            type="submit"
+            disabled={busy || !dirty}
+            status={signal.status === "idle" ? undefined : signal.status}
+          >
+            {t(locale, "common.save")}
           </Button>
           <SaveInFlight show={signal.status === "loading"} locale={locale} />
           {signal.status === "success" && savedCopy !== null ? (
@@ -1176,7 +1233,6 @@ export function DraftChainPanel({
               setBusy(false);
             });
         }}
-        saveLabel={t(locale, "settings.saveChain")}
         actions={
           <Button type="button" variant="outline" size="sm" className="w-20" disabled={busy} onClick={onDiscard}>
             {t(locale, "settings.discardChain")}
@@ -1191,14 +1247,12 @@ function ChainEditor({
   groups,
   stored,
   onSave,
-  saveLabel,
   actions,
 }: {
   locale: SpaBoot["locale"];
   groups: ModelOptionGroup[];
   stored: string | null;
   onSave: (chain: string) => Promise<OpNotice>;
-  saveLabel?: string;
   actions?: ReactNode;
 }) {
   const [chain, setChain] = useState(() => splitModelChain(stored));
@@ -1208,10 +1262,19 @@ function ChainEditor({
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const probeProviders = groups.filter((group) => group.source === "probe");
+  const dirty = chain.join(", ") !== splitModelChain(stored).join(", ");
   useEffect(() => {
     setChain(splitModelChain(stored));
   }, [stored]);
+  function cancel(): void {
+    if (busy) return;
+    setChain(splitModelChain(stored));
+    setPick(undefined);
+    setNotice(null);
+    setSavedCopy(null);
+  }
   async function save(): Promise<void> {
+    if (busy || !dirty) return;
     setBusy(true);
     signal.start();
     setNotice(null);
@@ -1230,13 +1293,18 @@ function ChainEditor({
   }
   const saveButton = (
     <>
+      {actions === undefined ? (
+        <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+          {t(locale, "common.cancel")}
+        </Button>
+      ) : null}
       <Button
         type="button"
-        disabled={busy}
+        disabled={busy || !dirty}
         onClick={() => void save()}
         status={signal.status === "idle" ? undefined : signal.status}
       >
-        {saveLabel ?? t(locale, "settings.saveChain")}
+        {t(locale, "common.save")}
       </Button>
       <SaveInFlight show={signal.status === "loading"} locale={locale} />
       {signal.status === "success" && savedCopy !== null ? (

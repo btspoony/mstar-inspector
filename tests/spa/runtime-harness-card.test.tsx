@@ -31,7 +31,7 @@ describe("sandbox image section (SSR)", () => {
     expect(html).toContain(t("en", "settings.runtimeHarness"));
     expect(html).not.toContain("Runtime image");
     expect(html).toContain(t("en", "botSettings.sandboxCopy"));
-    expect(html).toContain(t("en", "settings.saveRuntimeHarness"));
+    expect(html).toContain(t("en", "common.save"));
     expect(html).toContain("omp");
   });
 
@@ -39,12 +39,13 @@ describe("sandbox image section (SSR)", () => {
     const html = render("zh_CN", "omp");
     expect(html).toContain("运行时 harness");
     expect(html).not.toContain("运行时镜像");
+    expect(html).toContain(t("zh_CN", "common.save"));
     expect(html).toContain("omp");
   });
 
   test("the read-only face names the stored id and offers no save control", () => {
     const html = render("en", "other-runtime", false);
     expect(html).toContain(t("en", "settings.runtimeHarnessValue", { id: "other-runtime" }));
-    expect(html).not.toContain(t("en", "settings.saveRuntimeHarness"));
+    expect(html).not.toContain(t("en", "common.save"));
   });
 });

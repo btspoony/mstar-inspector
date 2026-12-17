@@ -171,7 +171,7 @@ export const enAdmin = {
         checkMaxAttempts: "Check maximum attempts",
         artifactsOrphanRetentionMs: "Stored review input orphan retention (ms)",
       },
-      reconcileSave: "Save reconciler settings",
+      reconcileSave: "Save",
       reconcileSaved: "Reconciler settings saved.",
       reconcileFailed: "Could not save reconciler settings.",
       reconcileUnreadable: "Some settings could not be trusted. Recovery continues with all documented defaults. Retry the read or enter and save all settings.",
@@ -189,7 +189,7 @@ export const enAdmin = {
         pullRequestRetentionCap: "Closed/merged PR deletions per sweep",
         inflightPruneCap: "Expired review leases purged per sweep",
       },
-      sweepSave: "Save sweep settings",
+      sweepSave: "Save",
       sweepSaved: "Sweep settings saved.",
       sweepFailed: "Could not save the sweep settings.",
       sweepUnreadable:
@@ -426,7 +426,7 @@ export const enAdmin = {
       slugDialogDescription:
         "The readable part of this workspace's dashboard URL. Lowercase letters, digits and hyphens, 2–39 characters, starting with a letter or digit. The owner can no longer change it.",
       slugLabel: "Slug",
-      slugSave: "Save slug",
+      slugSave: "Save",
       cancelAction: "Cancel",
       slugChangeFailed: "Could not change the slug for {name}.",
       officialTitle: "Official workspace",
