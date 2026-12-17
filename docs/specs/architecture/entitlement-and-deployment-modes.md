@@ -249,10 +249,10 @@ mounts, with no second plan check:
   a concurrent write cannot bypass the plan. An already-mounted shared bot
   (mounted before a downgrade) stays admitted in both, so the chain can still be
   read, kept or reduced to remove it; owned bots keep their existing rules.
-- **SPA.** `BotsPage` renders the shared section and the shared metric only when
-  `shared_bot_allowed !== false`; with `false` the owned section and metrics
-  remain. The App detail add-bot dialog reads the filtered list endpoint, so a
-  Free workspace sees only its own bots.
+- **SPA.** `BotsPage` hides the shared section and the shared metric when
+  `shared_bot_allowed === false` and shows them only when `true`; with `false`
+  the owned section and metrics remain. The App detail add-bot dialog reads the
+  filtered list endpoint, so a Free workspace sees only its own bots.
 - **Platform Apps stay independent.** `github_apps.scope = 'shared'` platform
   Apps are not review bots and are never filtered or hidden by this gate: a Free
   workspace still sees and installs them through `appListResponse` /
