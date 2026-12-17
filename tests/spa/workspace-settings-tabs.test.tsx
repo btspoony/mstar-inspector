@@ -72,6 +72,9 @@ function stubPageFetch(): typeof fetch {
     if (url.endsWith("/api/settings/review-usage")) {
       return json(usage(url.startsWith("/dashboard/ws_beta/")));
     }
+    if (url.endsWith("/api/billing/catalog")) {
+      return json({ plans: [] });
+    }
     if (url.endsWith("/api/billing")) {
       return json(billing(url.startsWith("/dashboard/ws_beta/")));
     }
@@ -182,6 +185,7 @@ describe("workspace settings tabs", () => {
       const url = String(input);
       calls.push(url);
       if (url.endsWith("/api/settings/review-usage")) return json(usage());
+      if (url.endsWith("/api/billing/catalog")) return json({ plans: [] });
       if (url.endsWith("/api/billing")) return json(billing());
       if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
       return json({ grants: [] });
@@ -192,24 +196,25 @@ describe("workspace settings tabs", () => {
     try {
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await flush();
-      // The first paint owns the plan/usage face's review usage, billing and
-      // ledger reads.
+      // The first paint owns the plan/usage face's review usage, catalog,
+      // billing and ledger reads.
       expect(calls).toEqual([
         "/dashboard/ws_acme/api/settings/review-usage",
+        "/dashboard/ws_acme/api/billing/catalog",
         "/dashboard/ws_acme/api/billing",
         "/dashboard/ws_acme/api/billing/ledger",
       ]);
 
       const tabs = () => [...container.querySelectorAll('[role="tab"]')];
       await click(win, tabs()[1]);
-      expect(calls).toHaveLength(3);
+      expect(calls).toHaveLength(4);
       expect(calls.some((url) => /api\/settings\/(concurrency|multi-push|check-min-score)/.test(url))).toBe(
         false,
       );
 
       await click(win, tabs()[0]);
       await click(win, tabs()[1]);
-      expect(calls).toHaveLength(3);
+      expect(calls).toHaveLength(4);
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
@@ -288,6 +293,7 @@ describe("workspace settings tabs", () => {
         const url = String(input);
         calls.push(url);
         if (url.endsWith("/api/settings/review-usage")) return json(usage());
+        if (url.endsWith("/api/billing/catalog")) return json({ plans: [] });
         if (url.endsWith("/api/billing")) return json(billing());
         if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
         return json({ grants: [] });
@@ -302,6 +308,7 @@ describe("workspace settings tabs", () => {
         await flush();
         const text = container.textContent ?? "";
         expect(text.includes(t("en", "workspace.planUsageRecordsHeading")), deploymentMode).toBe(present);
+        expect(calls.includes("/dashboard/ws_acme/api/billing/catalog"), deploymentMode).toBe(present);
         expect(calls.includes("/dashboard/ws_acme/api/billing"), deploymentMode).toBe(present);
         expect(calls.includes("/dashboard/ws_acme/api/billing/ledger"), deploymentMode).toBe(present);
         expect(
