@@ -250,6 +250,7 @@ business quota except as a hard upper bound.
 | `queues.consumers[…].max_retries` (top level **and** `env.production`) | `5` | Five retries after the first delivery, so six deliveries (`QUEUE_MAX_ATTEMPTS` in `src/store/failure-store.ts`). Every `message.retry`, including a guard-held delay, spends one. `tests/pipeline/queue-config-contract.test.ts` locks this to `QUEUE_MAX_ATTEMPTS - 1` |
 | `queues.consumers[…].dead_letter_queue` | `review-dlq` (staging) / `review-dlq-prod` (production) | Terminal failures |
 | `vars.DEPLOYMENT_MODE` | `self-hosted` top level, `saas` in `env.production`; both workflows also pass `--var DEPLOYMENT_MODE:saas` | Deployment shape; no code default — unset/invalid fails loud |
+| `vars.ENVIRONMENT` | `staging` top level, `production` in `env.production` | Deployment environment shape declared on billing-failure `AlertEventV2`; absent/invalid turns that Console push off |
 | `PLATFORM_OPERATORS` (Worker var, not declared in `wrangler.jsonc`) | unset = no operators | Bound on every deploy from the GitHub repository variable `vars.PLATFORM_OPERATORS` via `--var` |
 
 ## The admission contract
@@ -285,9 +286,9 @@ inventory; per-key notes in `.env.example`):
 | `DASHBOARD_ENCRYPTION_KEY` | AES-256-GCM master key for the App credentials stored in D1 | yes, for the dashboard/consumer credential paths |
 | `DASHBOARD_SESSION_SECRET` | dashboard session/state cookie HMAC key | yes, for sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | user OAuth login App secret | yes, for sign-in |
-| `ALERT_WEBHOOK_URL` | ops sweep alert webhook; unset = log-only alerting | no (deleted from the Worker when unset) |
-| `OPS_CONSOLE_SIGNAL_URL` | ops Console `/signals` endpoint the sweep posts review-result signals to | no (deleted from the Worker when unset) |
-| `OPS_CONSOLE_SIGNAL_TOKEN` | Console `mos_` source credential for `review-result`; the signal lane runs only while BOTH are set | no (deleted from the Worker when unset) |
+| `ALERT_WEBHOOK_URL` | ops sweep and billing-failure alert webhook; unset = log-only alerting | no (deleted from the Worker when unset) |
+| `OPS_CONSOLE_SIGNAL_URL` | ops Console `/signals` endpoint (also the origin for billing-failure `POST /alerts`); unset = lanes off | no (deleted from the Worker when unset) |
+| `OPS_CONSOLE_SIGNAL_TOKEN` | Console `mos_` source credential for `review-result` (`/signals` and `/alerts`); the lanes run only while BOTH are set | no (deleted from the Worker when unset) |
 
 `GITHUB_OAUTH_CLIENT_ID` is a **variable**, not a secret (a client id is public),
 and `PLATFORM_OPERATORS` is a plain var — neither belongs on the secret store.

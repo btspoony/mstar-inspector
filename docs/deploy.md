@@ -367,9 +367,9 @@ plan, and both rejected for now in favour of the applied approval gate.
    | `OAUTH_CLIENT_SECRET` | secret | **copy** the secret of whichever OAuth App production's `OAUTH_CLIENT_ID` names — the shared App by default, or production's own App (step 4) — it is a provider credential, not a generated value |
    | `DASHBOARD_SESSION_SECRET` | secret | **new** random (`openssl rand -base64 32`) |
    | `DASHBOARD_ENCRYPTION_KEY` | secret | **new** random (`openssl rand -base64 32`) — production D1 starts empty (step 1) |
-   | `ALERT_WEBHOOK_URL` | secret | optional; unset = log-only alerting (§ Ops config) |
-   | `OPS_CONSOLE_SIGNAL_URL` | secret | optional; the Console `/signals` endpoint. Unset = the review-result signal lane is off (§ Ops config) |
-   | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | optional; the Console `mos_` source credential for `review-result`. Unset = the lane is off |
+   | `ALERT_WEBHOOK_URL` | secret | optional; generic alert webhook for the ops sweep and billing-failure alerts; unset = log-only alerting (§ Ops config) |
+   | `OPS_CONSOLE_SIGNAL_URL` | secret | optional; the Console `/signals` endpoint. Its origin also serves billing-failure `AlertEventV2` pushes to `/alerts`. Unset = both Console lanes are off (§ Ops config) |
+   | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | optional; the Console `mos_` source credential for `review-result`, authenticating both `/signals` and `/alerts` billing-failure pushes. Unset = both lanes are off |
    | `BILLING_GATEWAY_URL` / `BILLING_GATEWAY_SECRET` (Ops Console) | secret | managed per environment from the Ops Console Secrets UI; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. Unset = every `/api/billing/*` route fails closed with `503 billing_gateway_unconfigured` |
 
    **Resolution order — environment, then repository, then organization.**
@@ -1263,9 +1263,9 @@ bulk` writes, and what `src/worker/env.ts` reads) stay unchanged:
 | `OAUTH_CLIENT_SECRET` | `GITHUB_OAUTH_CLIENT_SECRET` | secret | dashboard | user OAuth login App secret |
 | `DASHBOARD_SESSION_SECRET` | `DASHBOARD_SESSION_SECRET` | secret | dashboard | session-cookie HMAC key |
 | `DASHBOARD_ENCRYPTION_KEY` | `DASHBOARD_ENCRYPTION_KEY` | secret | multi-App | AES-256-GCM master key for D1-stored App credentials |
-| `ALERT_WEBHOOK_URL` | `ALERT_WEBHOOK_URL` | secret | no — **NEW** | ops sweep alert webhook; unset = log-only alerting (§ Ops config) |
-| `OPS_CONSOLE_SIGNAL_URL` | `OPS_CONSOLE_SIGNAL_URL` | secret | no — **NEW** | Console `/signals` endpoint for review-result signals; unset = lane off (§ Ops config) |
-| `OPS_CONSOLE_SIGNAL_TOKEN` | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | no — **NEW** | Console `mos_` source credential (`review-result`); unset = lane off |
+| `ALERT_WEBHOOK_URL` | `ALERT_WEBHOOK_URL` | secret | no — **NEW** | ops sweep and billing-failure alert webhook; unset = log-only alerting (§ Ops config) |
+| `OPS_CONSOLE_SIGNAL_URL` | `OPS_CONSOLE_SIGNAL_URL` | secret | no — **NEW** | Console `/signals` endpoint for review-result signals (and the `/alerts` origin for billing-failure alerts); unset = lanes off (§ Ops config) |
+| `OPS_CONSOLE_SIGNAL_TOKEN` | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | no — **NEW** | Console `mos_` source credential (`review-result`) for `/signals` and `/alerts`; unset = lanes off |
 
 The Deploy workflow maps `vars.OAUTH_CLIENT_ID` →
 `env.OAUTH_CLIENT_ID` → `GITHUB_OAUTH_CLIENT_ID` in the bulk payload (same
@@ -3378,6 +3378,36 @@ outbox, and only while both `OPS_CONSOLE_SIGNAL_URL` and
   accumulate harmlessly. The seven-day backfill uses the same outbox and the
   same lane; it is activated by the `review.signal.backfill_from` /
   `review.signal.backfill_to` runtime settings (Admin → Runtime), not by code.
+
+### Billing failure alerts (Inspector → Console)
+
+The canonical billing event intake (`POST /api/billing/events`) and the
+deferred billing reconciliation emit an `AlertEventV2` with
+`error_class: "billing-failed"` when the intake answers a `conflict` (409) or a
+`500`, or when the scheduled deferred-billing scan (`reconcileDueBillingEvents` /
+`applyDueBillingEvents`) throws at the top level. Only that top-level throw
+emits `deferred_reconcile_failed`; a row-local apply failure is kept as
+`stillDeferred` inside the scan and is logged as `billing_deferred_apply_failed`
+without alerting (health / pull monitoring still sees the error log).
+
+- The Console push reuses `OPS_CONSOLE_SIGNAL_URL` / `OPS_CONSOLE_SIGNAL_TOKEN`
+  as-is: the endpoint is the signal URL's origin with the canonical `/alerts`
+  path, authenticated by the same `mos_` source token
+  (`product: "inspector"`, `environment: <ENVIRONMENT>`, `source: "review-result"`).
+  `ALERT_WEBHOOK_URL`, when set, receives the same JSON event without an
+  `Authorization` header. No new secret or GitHub Secret is introduced.
+- `ENVIRONMENT` is a wrangler var deployment shape (`staging` on the top-level
+  Worker, `production` under `env.production`); `AlertEventV2` scope validation
+  requires it. Absent/invalid `ENVIRONMENT`, `DEPLOYMENT_MODE: "self-hosted"`,
+  or a missing signal URL/token turns the Console push off (no-op).
+- Each push is fire-and-forget under a 3-second `AbortSignal.timeout`, handed to
+  `waitUntil` when the runtime provides one. A failed delivery logs one
+  `ops_billing_alert_failed` warn line (`sink`, `detail: "http <status>" |
+  "timeout" | "network"`) and never changes the billing response, the cron
+  tick, or the underlying billing error.
+- The event carries only a closed reason summary, the deployment environment
+  and fresh opaque UUIDs. No request payload, body, signed header, secret,
+  tenant identity, SQL text or driver message is passed to the emitter.
 
 ### Lifecycle recovery (§7.11.1)
 

@@ -15,6 +15,8 @@ export type Env = {
   ALERT_WEBHOOK_URL?: string;
   PLATFORM_OPERATORS?: string;
   DEPLOYMENT_MODE?: string;
+  /** Deployment environment shape (`staging` | `production`), a wrangler var. */
+  ENVIRONMENT?: string;
   /** Generic payment-gateway endpoint; SaaS-only, absent when unconfigured. */
   BILLING_GATEWAY_URL?: string;
   /** Shared HMAC secret for gateway requests and inbound canonical events. */
@@ -49,7 +51,9 @@ export type ScheduledEnv = Pick<
   Env,
   | "DB"
   | "ALERT_WEBHOOK_URL"
+  | "DEPLOYMENT_MODE"
   | "DASHBOARD_ENCRYPTION_KEY"
+  | "ENVIRONMENT"
   | "REVIEW_QUEUE"
   | "OPS_CONSOLE_SIGNAL_URL"
   | "OPS_CONSOLE_SIGNAL_TOKEN"
