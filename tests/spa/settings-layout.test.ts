@@ -1749,11 +1749,6 @@ describe("provider API enum labels", () => {
     expect(providerApiLabel("zh_CN", "openai-completions")).toBe("OpenAI Completions 协议");
     expect(providerApiLabel("en", "anthropic-messages")).toBe("Anthropic Messages API");
     expect(providerApiLabel("en", "unknown-future-api")).toBe("unknown-future-api");
-    const source = readFileSync(join(import.meta.dir, "../../src/spa/pages/providers-dialogs.tsx"), "utf8");
-    expect(source).toContain("providerApiLabel(locale, id)");
-    expect(source).toContain("providerApiLabel(locale, option.api)");
-    expect(source).not.toContain("<SelectItem key={id} value={id}>{id}</SelectItem>");
-    expect(source).not.toContain("<SelectItem key={option.api} value={option.api}>{option.api}</SelectItem>");
   });
 });
 

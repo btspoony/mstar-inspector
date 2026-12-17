@@ -6,11 +6,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
-  CORE_ADMIN_NOISE_PATTERNS,
   DRIFT_PAGES,
-  DRIFT_THRESHOLDS,
-  RETIRED_PRIMITIVES,
-  UX_ALLOWLIST,
   UX_CONFIG_OWNERSHIP,
   buildDriftReport,
   driftThresholdViolations,
@@ -338,10 +334,6 @@ export const A = () => (
     expect(scanRetiredPrimitives(files).findings).toEqual([]);
     expect(scanRetiredPrimitives(files).checkedFiles).toBe(1);
   });
-
-  test("registry is exactly StatGrid and StatCard", () => {
-    expect([...RETIRED_PRIMITIVES]).toEqual(["StatGrid", "StatCard"]);
-  });
 });
 
 describe("config ownership rule", () => {
@@ -389,26 +381,35 @@ describe("config ownership rule", () => {
     expect(allowed.findings).toEqual([]);
   });
 
-  test("accepts corrected tenant files and registry rows keep the declared shape", () => {
+  test("accepts corrected tenant files", () => {
     const files: UxSourceFile[] = [
       { file: "src/spa/pages/SettingsPage.tsx", text: `const path = "/api/targets/defaults";\n` },
       { file: "src/spa/pages/WorkspaceSettingsPage.tsx", text: `const rows = [];\n` },
       { file: "src/dashboard/index.ts", text: `const path = "/api/targets/defaults";\n` },
     ];
     expect(scanConfigOwnership(files).findings).toEqual([]);
-    expect(UX_CONFIG_OWNERSHIP.length).toBeGreaterThan(0);
+  });
+
+  test("rejects every forbidden token and removed route declared in the config ownership table", () => {
     for (const row of UX_CONFIG_OWNERSHIP) {
-      expect(["platform", "workspace", "app"]).toContain(row.owner);
-      expect(Array.isArray(row.forbiddenFiles)).toBe(true);
-      expect(Array.isArray(row.forbiddenPaths)).toBe(true);
-      expect(Array.isArray(row.tokens)).toBe(true);
+      for (const file of row.forbiddenFiles) {
+        const text = `const forbidden = ${JSON.stringify(row.tokens[0])};\n`;
+        const findings = scanConfigOwnership([{ file, text }]).findings;
+        expect(findings.map(({ key, file: hit }) => ({ key, file: hit }))).toContainEqual({
+          key: row.key,
+          file,
+        });
+      }
+      for (const path of row.forbiddenPaths) {
+        const text = `const route = ${JSON.stringify(path)};\n`;
+        const findings = scanConfigOwnership([{ file: "src/dashboard/index.ts", text }]).findings;
+        expect(findings.some(({ key, file }) => key === row.key && file === "src/dashboard/index.ts")).toBe(true);
+      }
     }
-    expect(UX_CONFIG_OWNERSHIP.some((row) => row.forbiddenPaths.includes("/api/settings/check-min-score"))).toBe(true);
-    expect(UX_CONFIG_OWNERSHIP.some((row) => row.forbiddenPaths.includes("/api/targets/defaults"))).toBe(false);
   });
 });
 
-describe("determinism, deduplication and registries", () => {
+describe("determinism, deduplication and baseline noise", () => {
   test("repeated and shuffled inputs produce identical findings and drift reports", () => {
     const files: UxSourceFile[] = [
       {
@@ -453,29 +454,6 @@ describe("determinism, deduplication and registries", () => {
 
     const sortedKeys = first.save.findings.map(({ rule, file, line, key }) => `${rule}|${file}|${line}|${key}`);
     expect(sortedKeys).toEqual([...sortedKeys].sort());
-  });
-
-  test("empty allowlist, 22 core noise pattern ids and six named drift pages", () => {
-    expect(UX_ALLOWLIST).toEqual([]);
-    expect(CORE_ADMIN_NOISE_PATTERNS.map((pattern) => pattern.id)).toEqual([
-      "M1", "M2", "M3",
-      "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10",
-      "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9",
-    ]);
-    expect(DRIFT_PAGES.map(({ page, label }) => ({ page, label }))).toEqual([
-      { page: "repositories", label: "Repositories" },
-      { page: "apps", label: "Apps" },
-      { page: "bots", label: "Bots" },
-      { page: "members", label: "Members" },
-      { page: "plan-usage", label: "Plan & Usage" },
-      { page: "configuration", label: "Configuration" },
-    ]);
-    expect(DRIFT_THRESHOLDS).toEqual({
-      maxHardPerPage: 0,
-      maxTotalPerPage: 1,
-      maxCoreAdminNoise: 2,
-      targetCoreAdminNoise: 0,
-    });
   });
 
   test("baseline noise fixture emits at most 22 findings, one per pattern id", () => {

@@ -1116,15 +1116,18 @@ tone's bg/fg pair, `brand` = `tone-accent-solid` with the `on-brand` label.
 Shape is the pill radius at 20px. The caller passes the label and owns what
 a status means; `brand` is an accent surface, never an alert.
 
-**Documented gaps.** One remains: the outside-card section heading was closed
-before it, by the r3 shell pass. `FlowSection` owns that heading — it stacks
-the `heading-16` title and its optional `label-12` subtitle vertically
-(`flex-col gap-1`) above the section body — and `WorkspaceSetupPage` composes
-it, spelling no heading typography of its own
-(`tests/spa/workspace-setup-page.test.ts` pins it), so the entry claiming the
-page spells the chain by hand is gone. `LoginPage` keeps its centred
-`heading-32` hero, hand-spelled on `CardTitle`: the rare hero step, not a page
-title, and no primitive owns it.
+**Documented gaps.** Two remain, and this iteration closed neither: the
+outside-card section heading was closed before it, by the r3 shell pass.
+`FlowSection` owns that heading — it stacks the `heading-16` title and its
+optional `label-12` subtitle vertically (`flex-col gap-1`) above the section
+body — and `WorkspaceSetupPage` composes it, spelling no heading typography of
+its own (`tests/spa/workspace-setup-page.test.ts` pins it), so the entry
+claiming the page spells the chain by hand is gone. `MembersPage` still
+spells its own pending-invitations section heading by hand, but not on the
+`heading-16` chain: `font-medium text-base` is the same 16px size at weight
+500 and Tailwind's 1.5 line height, where the chain is 600 at 1.4. `LoginPage`
+keeps its centred `heading-32` hero, hand-spelled on `CardTitle`: the rare hero
+step, not a page title, and no primitive owns it.
 
 ### Long lists and pagination
 

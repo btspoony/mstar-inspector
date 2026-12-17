@@ -451,15 +451,15 @@ describe("a confirmed archive whose re-read fails", () => {
     }
   });
 
-  test("both save buttons render the generic save label", async () => {
+  test("the config save buttons render the generic save label", async () => {
     const face = await mountBot(
       botPayload({ app: { ...(botPayload().app as Record<string, unknown>), scope: "shared", multiplier: 2 } }),
     );
     try {
       const labels = [...face.container.querySelectorAll("button")].map((button) => button.textContent);
-      // 基本信息 and 共享与定价 each carry their own save, spelled by the
-      // generic key in both dictionaries.
-      expect(labels.filter((label) => label === t("en", "common.save"))).toHaveLength(2);
+      // 基本信息, 共享与定价, quota overrides, runtime harness, model chain and
+      // seats each carry their own save, spelled by the generic key in both dictionaries.
+      expect(labels.filter((label) => label === t("en", "common.save"))).toHaveLength(6);
       expect(t("zh_CN", "common.save").length).toBeGreaterThan(0);
     } finally {
       await face.close();
