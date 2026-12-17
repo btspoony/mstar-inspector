@@ -1401,6 +1401,115 @@ export async function createCreditGrant(
 ): Promise<void> {
   await write("POST", `/workspaces/${encodeURIComponent(workspaceId)}/credit-grants`, input);
 }
+export type BillingPlanControlRow = {
+  planId: string;
+  name: string;
+  monthlyPriceCents: number | null;
+  includedMembers: number | null;
+  frozen: boolean;
+  snapshot: {
+    catalogVersionId: string;
+    effectiveFrom: string;
+    priceCents: number | null;
+  } | null;
+};
+export async function readBillingCatalogPlans(): Promise<BillingPlanControlRow[]> {
+  const body = map(await fetchJson(`${BASE}/billing/plans`), "billing plans response");
+  return list(body.plans, "billing plans").map((row) => {
+    const snapshot = row.snapshot === null ? null : map(row.snapshot, "billing plan snapshot");
+    return {
+      planId: text(row, "planId"),
+      name: text(row, "name"),
+      monthlyPriceCents: maybeNum(row, "monthlyPriceCents"),
+      includedMembers: maybeNum(row, "includedMembers"),
+      frozen: bool(row, "frozen"),
+      snapshot:
+        snapshot === null
+          ? null
+          : {
+              catalogVersionId: text(snapshot, "catalogVersionId"),
+              effectiveFrom: text(snapshot, "effectiveFrom"),
+              priceCents: maybeNum(snapshot, "priceCents"),
+            },
+    };
+  });
+}
+export async function setBillingPlanPrice(
+  planId: string,
+  monthlyPriceCents: number,
+): Promise<{ planId: string; monthlyPriceCents: number }> {
+  const body = map(
+    await write("PATCH", `/billing/plans/${encodeURIComponent(planId)}/pricing`, {
+      monthlyPriceCents,
+    }),
+    "billing plan price response",
+  );
+  return { planId: text(body, "planId"), monthlyPriceCents: num(body, "monthlyPriceCents") };
+}
+export type BillingCatalogPublishPlan = {
+  planId: string;
+  name: string;
+  catalogVersionId: string;
+  effectiveFrom: string;
+  priceCents: number;
+  includedMembers: number;
+  appsPerWorkspace: number | null;
+  sharedBotAllowed: boolean;
+  includedCreditMicros: number | null;
+  creditsUnlimited: boolean;
+  willPublish?: boolean;
+};
+export type BillingCatalogPublishResult = {
+  dryRun: boolean;
+  plans: BillingCatalogPublishPlan[];
+};
+function catalogPublishPlanOf(row: Json): BillingCatalogPublishPlan {
+  const base = {
+    planId: text(row, "planId"),
+    name: text(row, "name"),
+    catalogVersionId: text(row, "catalogVersionId"),
+    effectiveFrom: text(row, "effectiveFrom"),
+    priceCents: num(row, "priceCents"),
+    includedMembers: num(row, "includedMembers"),
+    appsPerWorkspace: maybeNum(row, "appsPerWorkspace"),
+    sharedBotAllowed: bool(row, "sharedBotAllowed"),
+    includedCreditMicros: maybeNum(row, "includedCreditMicros"),
+    creditsUnlimited: bool(row, "creditsUnlimited"),
+  };
+  if (row.willPublish === undefined) return base;
+  if (typeof row.willPublish !== "boolean") {
+    throw new Error("admin API: willPublish is not a boolean");
+  }
+  return { ...base, willPublish: row.willPublish };
+}
+function catalogPublishResultOf(body: Json): BillingCatalogPublishResult {
+  return {
+    dryRun: bool(body, "dryRun"),
+    plans: list(body.plans, "billing catalog publish plans").map(catalogPublishPlanOf),
+  };
+}
+export async function previewBillingCatalogPublish(planId?: string): Promise<BillingCatalogPublishResult> {
+  const body = map(
+    await write(
+      "POST",
+      "/billing/catalog/publish",
+      planId === undefined ? { dryRun: true } : { planId, dryRun: true },
+    ),
+    "billing catalog publish preview",
+  );
+  return catalogPublishResultOf(body);
+}
+export async function publishBillingCatalog(planId?: string): Promise<BillingCatalogPublishResult> {
+  const body = map(
+    await write(
+      "POST",
+      "/billing/catalog/publish",
+      planId === undefined ? { confirm: true } : { planId, confirm: true },
+    ),
+    "billing catalog publish",
+  );
+  return catalogPublishResultOf(body);
+}
 /** A bot's scope: `owned` serves its workspace only, `shared` is offered platform-wide. */
 export type BotScope = "owned" | "shared";
 /** One `GET /api/bots` row: a live bot, its workspace and how far it reaches. */

@@ -379,3 +379,72 @@ describe("POST /_internal_admin/api/billing/catalog/publish", () => {
     expect(snapshotCount(db)).toBe(0);
   });
 });
+
+describe("GET /_internal_admin/api/billing/plans", () => {
+  test("reports plan prices, frozen state and latest snapshot", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertUser(db, MEMBER);
+
+    const before = await adminRequest(db, "/api/billing/plans", { method: "GET" });
+    expect(before.status).toBe(200);
+    const beforeBody = (await before.json()) as {
+      plans: Array<{
+        planId: string;
+        monthlyPriceCents: number | null;
+        includedMembers: number | null;
+        frozen: boolean;
+        snapshot: unknown;
+      }>;
+    };
+    expect(beforeBody.plans.find((plan) => plan.planId === "pro")).toMatchObject({
+      monthlyPriceCents: null,
+      includedMembers: 5,
+      frozen: false,
+      snapshot: null,
+    });
+    expect(beforeBody.plans.find((plan) => plan.planId === "unlimited")).toMatchObject({
+      includedMembers: null,
+      frozen: false,
+      snapshot: null,
+    });
+
+    await adminRequest(db, "/api/billing/plans/pro/pricing", {
+      method: "PATCH",
+      body: { monthlyPriceCents: 1200 },
+    });
+    await adminRequest(db, "/api/billing/catalog/publish", {
+      method: "POST",
+      body: { confirm: true },
+    });
+
+    const after = await adminRequest(db, "/api/billing/plans", { method: "GET" });
+    const afterBody = (await after.json()) as {
+      plans: Array<{
+        planId: string;
+        monthlyPriceCents: number | null;
+        frozen: boolean;
+        snapshot: {
+          catalogVersionId: string;
+          effectiveFrom: string;
+          priceCents: number | null;
+        } | null;
+      }>;
+    };
+    const pro = afterBody.plans.find((plan) => plan.planId === "pro");
+    expect(pro).toMatchObject({ monthlyPriceCents: 1200, frozen: true });
+    expect(pro?.snapshot?.priceCents).toBe(1200);
+    expect(typeof pro?.snapshot?.catalogVersionId).toBe("string");
+    expect(afterBody.plans.find((plan) => plan.planId === "free")).toMatchObject({
+      monthlyPriceCents: 0,
+      frozen: true,
+    });
+    expect(afterBody.plans.find((plan) => plan.planId === "unlimited")).toMatchObject({
+      frozen: false,
+      snapshot: null,
+    });
+
+    const member = await adminRequest(db, "/api/billing/plans", { method: "GET", login: MEMBER });
+    expect(member.status).toBe(404);
+  });
+});

@@ -44,6 +44,20 @@ export type CatalogPublishRefusal =
   | { kind: "plan_unpriced"; planId: string }
   | { kind: "plan_not_sellable"; planId: string };
 
+/** One plan row plus its snapshot liveness, for the operator console. */
+export type BillingPlanControlRow = {
+  planId: string;
+  name: string;
+  monthlyPriceCents: number | null;
+  includedMembers: number | null;
+  frozen: boolean;
+  snapshot: {
+    catalogVersionId: string;
+    effectiveFrom: string;
+    priceCents: number | null;
+  } | null;
+};
+
 export type SetBillingPlanPriceOutcome =
   | { kind: "ok"; planId: string; monthlyPriceCents: number }
   | { kind: "unknown_plan"; planId: string }
@@ -99,6 +113,42 @@ function summaryOf(
     includedCreditMicros: version.includedCreditMicros,
     creditsUnlimited: version.creditsUnlimited,
   };
+}
+
+/** Every `plans` row with whether an immutable snapshot has frozen it. */
+export async function listBillingPlanControlState(
+  db: D1Like,
+): Promise<BillingPlanControlRow[]> {
+  const rows = await readPlanRows(db);
+  const plans: BillingPlanControlRow[] = [];
+  for (const row of rows) {
+    const snapshot = await db
+      .prepare(
+        `SELECT id, effective_from, price_cents
+           FROM billing_catalog_versions
+          WHERE plan_id = ?1
+          ORDER BY effective_from DESC, created_at DESC
+          LIMIT 1`,
+      )
+      .bind(row.id)
+      .first<{ id: string; effective_from: string; price_cents: number | null }>();
+    plans.push({
+      planId: row.id,
+      name: row.name,
+      monthlyPriceCents: row.monthly_price_cents,
+      includedMembers: row.included_members,
+      frozen: snapshot !== null,
+      snapshot:
+        snapshot === null
+          ? null
+          : {
+              catalogVersionId: snapshot.id,
+              effectiveFrom: snapshot.effective_from,
+              priceCents: snapshot.price_cents,
+            },
+    });
+  }
+  return plans;
 }
 
 /**

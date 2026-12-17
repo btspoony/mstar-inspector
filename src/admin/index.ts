@@ -149,6 +149,7 @@ import {
 import { readReviewDurationReport } from "./duration-report";
 import { readBotMultipliers } from "./bot-multipliers";
 import {
+  listBillingPlanControlState,
   previewBillingCatalogPublish,
   publishBillingCatalog,
   setBillingPlanPrice,
@@ -1615,6 +1616,14 @@ async function publishBillingCatalogSnapshot(c: AdminContext): Promise<Response>
   return c.json({ dryRun: false, plans: outcome.plans });
 }
 
+async function readBillingCatalogPlans(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = c.env.DB;
+  if (!db) return c.notFound();
+  return c.json({ plans: await listBillingPlanControlState(db) });
+}
+
 /** `GET /api/workspaces/:id/billing` — read-only billing troubleshooting view. */
 async function readWorkspaceBilling(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
@@ -1920,6 +1929,7 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
   { method: "get", path: "/api/quota-versions", handler: readQuotaVersions },
   { method: "post", path: "/api/quota-versions/preview", handler: previewQuotaVersion },
   { method: "post", path: "/api/quota-versions", handler: publishQuotaVersion },
+  { method: "get", path: "/api/billing/plans", handler: readBillingCatalogPlans },
   { method: "post", path: "/api/billing/catalog/publish", handler: publishBillingCatalogSnapshot },
   { method: "patch", path: "/api/billing/plans/:id/pricing", handler: setBillingPlanPricing },
   { method: "get", path: "/api/workspaces/:id/billing", handler: readWorkspaceBilling },
