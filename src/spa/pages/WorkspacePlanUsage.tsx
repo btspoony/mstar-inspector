@@ -812,11 +812,9 @@ function LedgerList({ locale }: { locale: Locale }) {
             >
               {formatAbsoluteUtc(row.createdAt)}
             </time>
-            <span
-              aria-label={signedLabel}
-              className="w-28 text-right text-sm font-medium tabular-nums text-(--text-primary)"
-            >
-              {signedAmount}
+            <span className="w-28 text-right text-sm font-medium tabular-nums text-(--text-primary)">
+              <span aria-hidden="true">{signedAmount}</span>
+              <span className="sr-only">{signedLabel}</span>
             </span>
             {lotLabel !== null ? (
               <span

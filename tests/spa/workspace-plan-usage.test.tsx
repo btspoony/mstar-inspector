@@ -119,6 +119,15 @@ const LEDGER_PAGE_2 = {
   nextCursor: null,
 };
 
+function expectLedgerAmount(container: DomElement, visible: string): void {
+  const row = [...container.querySelectorAll('[data-slot="ledger-row"]')].find(
+    (item) => item.querySelector('[aria-hidden="true"]')?.textContent === visible,
+  );
+  expect(row, visible).toBeDefined();
+  expect(row?.querySelector('[aria-hidden="true"]')?.textContent).toBe(visible);
+  expect(row?.querySelector(".sr-only")?.textContent).toBe(`${visible} Credits`);
+}
+
 function defaultHandler(
   options: {
     usage?: Record<string, unknown>;
@@ -285,9 +294,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("zh_CN", "workspace.billingLotSourceFree"));
       expect(text).toContain(t("zh_CN", "workspace.billingLedgerKindConsume"));
       expect(text).toContain("-1.25");
-      expect(view.node.querySelector('[data-slot="ledger-row"] [aria-label="-1.25 Credits"]')?.textContent).toBe(
-        "-1.25",
-      );
+      expectLedgerAmount(view.node, "-1.25");
       expect(text).not.toContain(t("zh_CN", "workspace.billingManage"));
       expect(text).not.toContain(t("zh_CN", "workspace.billingCancel"));
       expect(text).not.toMatch(/\bRP\b/);
@@ -444,14 +451,11 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain("2026-11-16 08:00 UTC");
       expect(text).toContain("-1.25");
       expect(text).toContain("+10.00");
-      expect(
-        view.node.querySelector('[data-slot="ledger-row"] [aria-label="-1.25 Credits"]')?.textContent,
-      ).toBe("-1.25");
-      expect(
-        view.node.querySelector('[data-slot="ledger-row"] [aria-label="+10.00 Credits"]')?.textContent,
-      ).toBe("+10.00");
+      expectLedgerAmount(view.node, "-1.25");
+      expectLedgerAmount(view.node, "+10.00");
       for (const row of view.node.querySelectorAll('[data-slot="ledger-row"]')) {
-        expect(row.textContent).not.toContain("Credits");
+        expect(row.querySelector('[aria-hidden="true"]')?.textContent).not.toContain("Credits");
+        expect(row.querySelector(".sr-only")?.textContent).toContain(" Credits");
       }
       expect(text).not.toMatch(/\bRP\b/);
       expect(text).not.toMatch(/quota version|v2/i);
@@ -655,12 +659,8 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
     try {
       expect(view.text()).toContain("-1.25");
       expect(view.text()).toContain("+10.00");
-      expect(
-        view.node.querySelector('[data-slot="ledger-row"] [aria-label="-1.25 Credits"]')?.textContent,
-      ).toBe("-1.25");
-      expect(
-        view.node.querySelector('[data-slot="ledger-row"] [aria-label="+10.00 Credits"]')?.textContent,
-      ).toBe("+10.00");
+      expectLedgerAmount(view.node, "-1.25");
+      expectLedgerAmount(view.node, "+10.00");
       const loadMore = () => view.buttonByText(t("en", "common.longList.loadMore"));
       await click(view.win, loadMore());
       await flush();
@@ -679,9 +679,7 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
         `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
       );
       expect(view.text()).toContain("-0.05");
-      expect(
-        view.node.querySelector('[data-slot="ledger-row"] [aria-label="-0.05 Credits"]')?.textContent,
-      ).toBe("-0.05");
+      expectLedgerAmount(view.node, "-0.05");
       expect(view.text()).toContain(t("en", "common.longList.noMore"));
       expect(loadMore()).toBeNull();
       expect(view.text()).not.toContain(t("en", "common.loadFailed"));
