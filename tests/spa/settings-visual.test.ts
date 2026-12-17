@@ -374,10 +374,10 @@ describe("section description wording (A8)", () => {
     for (const key of ["settings.modelChainsCopy", "settings.confirmRemoveChainBody"] as const) {
       expect(t("zh_CN", key), key).not.toContain("回退到 default");
     }
-    expect(t("en", "settings.modelChainsCopy")).toContain("tabs");
     expect(t("en", "settings.modelChainsCopy")).toContain("can't be removed");
-    expect(t("zh_CN", "settings.modelChainsCopy")).toContain("标签页");
+    expect(t("en", "settings.modelChainsCopy")).toContain("fall back");
     expect(t("zh_CN", "settings.modelChainsCopy")).toContain("无法移除");
+    expect(t("zh_CN", "settings.modelChainsCopy")).toContain("回退到 Default 链");
   });
 });
 

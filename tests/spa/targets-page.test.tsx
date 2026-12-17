@@ -165,13 +165,6 @@ function headers(markup: string): string[] {
   return [...markup.matchAll(/<th [^>]*>([\s\S]*?)<\/th>/g)].map((cell) => (cell[1] ?? "").trim());
 }
 
-function metricValues(markup: string): Record<string, string> {
-  const pairs = markup.matchAll(
-    /data-slot="metric-key"[^>]*>([^<]*)<\/span>.*?data-slot="metric-value"[^>]*>([^<]*)<\/span>/gs,
-  );
-  return Object.fromEntries([...pairs].map((match) => [match[1] ?? "", match[2] ?? ""]));
-}
-
 function confirmDisabled(markup: string): boolean {
   const label = t("en", "targets.addDialog.confirm");
   const confirm = new RegExp(`<button[^>]*>${label}(?: \\(\\d+\\))?</button>`).exec(markup);
@@ -252,7 +245,7 @@ describe("repository list (static SSR)", () => {
     expect(markup).toContain(t("en", "targets.filterEmptyAvailable"));
   });
 
-  test("the overview band reports review volume summed from the row aggregates", () => {
+  test("the table sums review volume from the row aggregates without a metric band", () => {
     const markup = renderView([
       row({ target_id: "t-1", reviews_total: 10, reviews_7d: 4 }),
       row({
@@ -266,28 +259,19 @@ describe("repository list (static SSR)", () => {
       }),
       row({ target_id: "t-3", repo_id: null, repo_owner: null, repo_name: null }),
     ]);
-    expect(markup).toContain(t("en", "targets.headingDescription"));
+    expect(markup).toContain(t("en", "targets.heading"));
+    expect(markup).not.toContain("Repositories reviewed by this workspace and their review settings.");
+    expect(markup).not.toContain('data-slot="page-header-subtitle"');
     expect(markup).not.toContain("acme/web");
-    expect(metricValues(markup)).toEqual({
-      [t("en", "targets.metricRepositories")]: "3",
-      [t("en", "targets.metricReviews")]: "13",
-      [t("en", "targets.metricReviews7d")]: "5",
-    });
-    expect(Object.keys(metricValues(markup))).toEqual([
-      t("en", "targets.metricRepositories"),
-      t("en", "targets.metricReviews"),
-      t("en", "targets.metricReviews7d"),
-    ]);
+    expect(markup).not.toContain('data-slot="metric-band"');
+    expect(markup).not.toContain('data-slot="metric"');
     expect(markup).toContain(t("en", "targets.filterUninstalled", { count: 2 }));
   });
 
-  test("an empty workspace bands zeros rather than blanks", () => {
+  test("an empty workspace renders no stat band", () => {
     const markup = renderView([]);
-    expect(metricValues(markup)).toEqual({
-      [t("en", "targets.metricRepositories")]: "0",
-      [t("en", "targets.metricReviews")]: "0",
-      [t("en", "targets.metricReviews7d")]: "0",
-    });
+    expect(markup).not.toContain('data-slot="metric-band"');
+    expect(markup).not.toContain('data-slot="metric"');
   });
 
   test("a load failure shows the error face with the fixed row still reachable", () => {

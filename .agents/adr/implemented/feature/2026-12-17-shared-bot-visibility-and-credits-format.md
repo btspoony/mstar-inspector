@@ -1,6 +1,6 @@
 # ADR: Enforce shared-bot visibility by plan and unify the Bots list Credits format
 
-Status: implemented — `resolveWorkspacePlan(...).sharedBotAllowed` gates shared-bot list, setup, detail and chain routes; the SPA hides the shared BotsPage surface and renders the Bots list Credits cell as `used / ceiling Credits` or `used / ∞ Credits` with accessible labels.
+Status: implemented — `resolveWorkspacePlan(...).sharedBotAllowed` gates shared-bot list, setup, detail and chain routes; the SPA hides the shared BotsPage surface and renders the Bots list Credits column under a `本月已用 (Credits)` / `Used this month (Credits)` header with pure `used / ceiling` or `used / ∞` cells and accessible labels.
 Date: 2026-12-17
 Spec: docs/specs/architecture/entitlement-and-deployment-modes.md § 5. Shared-bot capability, docs/specs/feature/app-detail-visibility.md § Units
 
@@ -16,7 +16,7 @@ ability to keep or remove that mount, and the independent
 `github_apps.scope = 'shared'` platform App must stay visible and installable on
 Free. Separately, the Bots list 本月已用 cell rendered `used Credits · no ceiling`
 strings and duplicated the `Credits` unit in capped form, diverging from the
-`used / ceiling Credits` ratio the rest of the Credits faces state.
+`used / ceiling` ratio the rest of the Credits faces state.
 
 ## Decision
 
@@ -46,15 +46,18 @@ and consults `sharedBotAllowed`; no route checks a plan id directly.
   filtered or hidden by this gate (`appListResponse` / `listSharedApps` stay
   unchanged).
 
-**Bots list Credits cell.** `usageCeilingCell` becomes `usageCeilingDisplay`,
+**Bots list Credits cell.** The column header states `本月已用 (Credits)` /
+`Used this month (Credits)` (`credits.usedThisMonthColumn`), so the unit
+appears once in the heading. `usageCeilingCell` becomes `usageCeilingDisplay`,
 returning `{ kind: "text", text }` or `{ kind: "unlimited", used, label }`, with
 the branch order month null → `—`, owned → unlimited-own, quota error → unknown,
-ceiling null → shared unlimited, else capped. Capped text is
-`{used} / {ceiling} Credits`; unlimited renders `{used} / ∞ Credits` with an
-`aria-hidden` Infinity icon inside a wrapper whose `title` and `sr-only` label
-use `credits.unbounded` (`不限` / `no ceiling`) or `credits.unboundedOwn`
-(`不限（自有机器人）` / `unlimited (own bot)`). The unused `credits.noCeiling` /
-`credits.unlimitedOwn` keys are removed. `BotDetailPage` and `AppDetailPage`
+ceiling null → shared unlimited, else capped. Capped text is the pure ratio
+`{used} / {ceiling}`; unlimited renders `{used} / ∞` with an `aria-hidden`
+Infinity icon inside a wrapper whose `title` and `sr-only` label use
+`credits.unbounded` (`不限` / `no ceiling`) or `credits.unboundedOwn`
+(`不限（自有机器人）` / `unlimited (own bot)`), preserving the full Credits
+unit and both unlimited states for assistive technology. The unused
+`credits.noCeiling` / `credits.unlimitedOwn` keys are removed. `BotDetailPage`
 standalone ceiling fields are untouched.
 
 ## Alternatives considered
@@ -76,9 +79,10 @@ standalone ceiling fields are untouched.
   admitting retained mounts, so downgrade removal stays safe.
 - **Keep text `· no ceiling` strings vs the ratio with an Infinity icon.** The
   text form duplicated the unit when capped and buried the unlimited state in a
-  suffix, inconsistent with the `used / ceiling Credits` faces. The icon with a
-  `title` and `sr-only` label keeps the visual ratio compact while exposing both
-  unlimited states (no ceiling and own bot) to screen readers and hover.
+  suffix, inconsistent with the unit-headed `used / ceiling` ratio cells. The
+  icon with a `title` and `sr-only` label keeps the visual ratio compact while
+  exposing both unlimited states (no ceiling and own bot) to screen readers and
+  hover.
 - **Rewrite the shared SQL (`USABLE_BOT_LIST_SQL` / `VISIBLE_BOT_SQL`) to take
   plan state.** Keeping the SQL plan-agnostic and filtering at the route keeps
   the entitlement decision visible and the SQL reusable; the store guard
@@ -96,9 +100,9 @@ standalone ceiling fields are untouched.
   one until it regains the capability.
 - Platform shared GitHub Apps remain visible and installable on Free; the gate
   never reaches the Apps list or installation setup URL path.
-- The Bots list Credits column keeps `tabular-nums` alignment, and the two
-  legacy `credits.noCeiling` / `credits.unlimitedOwn` dictionary keys are gone,
-  so the i18n key contract must reference `credits.unbounded` /
-  `credits.unboundedOwn`.
+- The Bots list Credits column keeps `tabular-nums` alignment under a `(Credits)`
+  column header with pure ratio cells, and the two legacy `credits.noCeiling` /
+  `credits.unlimitedOwn` dictionary keys are gone, so the i18n key contract
+  must reference `credits.unbounded` / `credits.unboundedOwn`.
 - The self-hosted mode resolves `sharedBotAllowed: true` before any DB read, so
   its shared-bot surfaces are unchanged.

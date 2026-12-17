@@ -266,12 +266,15 @@ describe("item 13 — one ceiling presentation on /bots", () => {
       effective_ceiling: 3000,
     });
     const withCeiling = renderBots([bot(), sharedCapped], plan);
+    expect(withCeiling).toContain(t("en", "credits.usedThisMonthColumn"));
     const cappedRow = withCeiling.split("<tr ").find((part) => part.includes("Capped shared")) ?? "";
-    expect(cappedRow).toContain("0.09 / 3.00 Credits");
-    expect(cappedRow).not.toContain("100.00 Credits");
+    expect(cappedRow).toContain("0.09 / 3.00");
+    expect(cappedRow).not.toContain("Credits");
+    expect(cappedRow).not.toContain("100.00");
     const ownedRow = withCeiling.split("<tr ").find((part) => part.includes("Team bot")) ?? "";
     expect(ownedRow).toContain("9.00 /");
-    expect(ownedRow).not.toContain("9.00 / 3.00 Credits");
+    expect(ownedRow).not.toContain("9.00 / 3.00");
+    expect(ownedRow).not.toContain("Credits");
     expect(ownedRow).toContain(`title="${t("en", "credits.unboundedOwn")}"`);
     expect(ownedRow).toContain(`<span class="sr-only">${t("en", "credits.unboundedOwn")}</span>`);
     expect(ownedRow).toContain('aria-hidden="true"');
@@ -322,7 +325,7 @@ describe("item 13 — one ceiling presentation on /bots", () => {
     },
   );
 
-  test("shared_bot_allowed false hides the shared section and metric", () => {
+  test("shared_bot_allowed false hides the shared section, keeping the owned group", () => {
     const shared = bot({
       id: "bot-shared",
       name: "Hidden shared",
@@ -333,10 +336,10 @@ describe("item 13 — one ceiling presentation on /bots", () => {
     });
     const html = renderBots([bot({ name: "Owned team bot" }), shared], 100000, { sharedBotAllowed: false });
     expect(html).toContain("Owned team bot");
-    expect(html).toContain(t("en", "bots.list.metricOwned"));
+    expect(html).toContain('data-slot="table-group-row"');
     expect(html).not.toContain("Hidden shared");
     expect(html).not.toContain(t("en", "bots.list.sharedSection"));
-    expect(html).not.toContain(t("en", "bots.list.metricShared"));
+    expect(html).not.toContain('data-slot="metric-band"');
   });
 
   test("an unshared bot reports ×1 in the list; a shared one shows its stored multiplier", () => {
@@ -365,7 +368,7 @@ describe("item 13 — the shared cell helper", () => {
           { used_rp: 2000 },
           { owned: false, quotaError: false, ceilingRp: 5000, rpPerCredit: 1000 },
         ),
-      ).toEqual({ kind: "text", text: "2.00 / 5.00 Credits" });
+      ).toEqual({ kind: "text", text: "2.00 / 5.00" });
       expect(
         usageCeilingDisplay(
           locale,

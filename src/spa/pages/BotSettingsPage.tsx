@@ -488,7 +488,7 @@ export function SandboxSection({
   onSettings: (fields: Record<string, string>) => Promise<OpNotice>;
 }) {
   return (
-    <FlowSection title={t(locale, "settings.runtimeHarness")} subtitle={t(locale, "botSettings.sandboxCopy")}>
+    <FlowSection title={t(locale, "settings.runtimeHarness")}>
       {payload.can_manage ? (
         <RuntimeHarnessEditor locale={locale} payload={payload} onSettings={onSettings} />
       ) : (

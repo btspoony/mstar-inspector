@@ -290,10 +290,7 @@ export function DeliveryStatusView({
   const resolved = page !== null;
   const total = page?.total ?? 0;
   const emptyState = (
-    <EmptyState
-      title={t(locale, "appDetail.delivery.emptyTitle")}
-      description={t(locale, "appDetail.delivery.emptyDescription")}
-    />
+    <EmptyState title={t(locale, "appDetail.delivery.emptyTitle")} />
   );
 
   return (

@@ -69,10 +69,14 @@ import {
   driftThresholdViolations,
   matchCoreAdminNoise,
   scanConfigOwnership,
+  scanListPageMetricBand,
   scanRawEnumOptions,
   scanRetiredPrimitives,
   scanSaveLabels,
   scanSoftDrift,
+  scanStaleTenantCopy,
+  scanTableGroupCounts,
+  scanUnitInCells,
   type UxSourceFile,
 } from "../src/design-system/ux-rules";
 
@@ -756,8 +760,12 @@ if (import.meta.main) {
       { label: "raw enum options", report: scanRawEnumOptions(sources) },
       { label: "retired primitives", report: scanRetiredPrimitives(sources) },
       { label: "config ownership", report: scanConfigOwnership(sources) },
+      { label: "table group counts", report: scanTableGroupCounts(sources) },
+      { label: "units in cells", report: scanUnitInCells(sources) },
+      { label: "list page metric bands", report: scanListPageMetricBand(sources) },
+      { label: "stale tenant copy", report: scanStaleTenantCopy(sources) },
     ];
-    const findings = reports
+    const sortedFindings = reports
       .flatMap(({ report }) => report.findings)
       .sort((a, b) => {
         if (a.rule !== b.rule) return a.rule < b.rule ? -1 : 1;
@@ -765,6 +773,13 @@ if (import.meta.main) {
         if (a.line !== b.line) return a.line - b.line;
         return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
       });
+    const seenFindings = new Set<string>();
+    const findings = sortedFindings.filter((finding) => {
+      const identity = `${finding.rule}\u0000${finding.file}\u0000${finding.key}`;
+      if (seenFindings.has(identity)) return false;
+      seenFindings.add(identity);
+      return true;
+    });
     const rulesOk = findings.length === 0;
     console.log(`${rulesOk ? "ok  " : "fail"}  ux grammar rules`);
     for (const { label, report } of reports) {

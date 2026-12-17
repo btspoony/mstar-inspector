@@ -799,8 +799,8 @@ function RecordsCard({ fixture }: { readonly fixture: SubscriptionFixture }): Re
                     </span>
                     <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
                       {t(LOCALE, "workspace.billingLotAmounts", {
-                        remaining: formatCreditMicros(lot.remainingMicros),
-                        granted: formatCreditMicros(lot.grantedMicros),
+                        remaining: creditNumber(lot.remainingMicros),
+                        granted: creditNumber(lot.grantedMicros),
                       })}
                     </span>
                     <span className="ml-auto text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
@@ -827,6 +827,8 @@ function RecordsCard({ fixture }: { readonly fixture: SubscriptionFixture }): Re
                 const kindLabel = t(LOCALE, LEDGER_KIND_COPY[row.kind]);
                 const lotLabel =
                   row.lotSource === null ? null : t(LOCALE, LOT_SOURCE_COPY[row.lotSource]);
+                const signedLabel = formatSignedCreditMicros(row.amountMicros);
+                const signedAmount = signedLabel.slice(0, -" Credits".length);
                 return (
                   <div
                     data-slot="ledger-row"
@@ -845,7 +847,8 @@ function RecordsCard({ fixture }: { readonly fixture: SubscriptionFixture }): Re
                       {formatAbsoluteUtc(row.createdAt)}
                     </time>
                     <span className="w-28 text-right text-sm font-medium tabular-nums text-(--text-primary)">
-                      {formatSignedCreditMicros(row.amountMicros)}
+                      <span aria-hidden="true">{signedAmount}</span>
+                      <span className="sr-only">{signedLabel}</span>
                     </span>
                     {lotLabel !== null ? (
                       <span

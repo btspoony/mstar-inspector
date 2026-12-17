@@ -352,14 +352,20 @@ const DOUBLE_SEPARATOR = /\d+[.,]\d+[.,]\d+/;
  * unseen beside a well-formed figure. The unit scan is anchored on the number,
  * not on the space before `Credits`, so "1.34 Credits 2Credits" cannot slip
  * through, and any OTHER decimal figure is a foreign unit — Credits is the only
- * currency this product states.
+ * currency this product states. `pureCells` names exact values a unit-headed
+ * label already supplies the unit for; every other decimal still needs Credits.
  */
-function assertCreditsShape(text: string): void {
+function assertCreditsShape(text: string, pureCells: readonly string[] = []): void {
   expect(text).not.toMatch(DOUBLE_SEPARATOR);
   const amounts = [...text.matchAll(CREDITS_FIGURE)].map((match) => match[1]);
   expect(amounts.length).toBeGreaterThan(0);
   for (const amount of amounts) expect(amount).toMatch(/^\d+\.\d{2}$/);
-  expect(text.replace(CREDITS_FIGURE, "")).not.toMatch(/\d+[.,]\d+\s*[A-Za-z]/);
+  let rest = text.replace(CREDITS_FIGURE, "");
+  for (const pure of pureCells) {
+    expect(text).toContain(pure);
+    rest = rest.split(pure).join("");
+  }
+  expect(rest).not.toMatch(/\d+[.,]\d+\s*[A-Za-z]/);
   // Catches a stray amount in a unit label the scans above do not name.
   expect(text).not.toMatch(NO_RP);
 }
@@ -643,13 +649,32 @@ describe("5. Credits everywhere, RP nowhere", () => {
     "the installed face states every spend and ceiling figure in Credits, never RP (%s)",
     async (locale) => {
       const markup = renderApp(managerInstalledPayload(), null, locale);
-      // The band's total, the own row's spend, the shared row's spend AND its
-      // ceiling, and the archived row's spend — every one a two-decimal figure.
-      for (const figure of ["1.34 Credits", "1.24 Credits", "0.09 Credits", "2.00 Credits", "0.01 Credits"]) {
-        expect(markup, figure).toContain(figure);
+      // The band's total carries its single summary unit; each focusable chain
+      // summary carries a screen-reader Credits unit while the ceiling cell
+      // stays pure under its unit-headed label.
+      expect(markup, "1.34 Credits").toContain("1.34 Credits");
+      for (const pure of ["1.24", "0.09", "2.00", "0.01"]) {
+        expect(markup, pure).toContain(pure);
       }
       await withMarkup(markup, (container) => {
-        assertCreditsShape(container.textContent ?? "");
+        const text = container.textContent ?? "";
+        expect(text).toContain(t(locale, "credits.usedThisMonthColumn"));
+        expect(text).toContain(t(locale, "apps.chain.detailCeiling"));
+        const summaries = [...container.querySelectorAll('[data-slot="installed-chain"] summary')];
+        for (const [bot, used] of [
+          ["Live Bot", "1.24"],
+          ["Shared Bot", "0.09"],
+          ["Archived Bot", "0.01"],
+        ] as const) {
+          const summary = summaries.find((item) => item.textContent?.includes(bot));
+          expect(summary?.textContent, `${bot} summary`).toContain(`${used} ${t(locale, "credits.unit")}`);
+        }
+        const sharedRow = Array.from(container.querySelectorAll('[data-slot="installed-chain"] li')).find(
+          (row) => row.textContent?.includes("Shared Bot"),
+        );
+        expect(sharedRow?.textContent).toContain("2.00");
+        expect(sharedRow?.textContent).not.toContain("2.00 Credits");
+        assertCreditsShape(text, ["1.24", "0.09", "2.00", "0.01"]);
         // Attributes too: the chain row's month tooltip is user-visible on hover.
         assertNoRpInAttributes(container);
       });
@@ -664,10 +689,10 @@ describe("5. Credits everywhere, RP nowhere", () => {
       // The rendered label, not the dictionary: 本月 is a prefix of 本月已用, so
       // the bare shorthand can only be caught by an exact key comparison.
       expect(keys).not.toContain(t(locale, "bots.monthLabel"));
-      // The chain's month label carries the same wording.
+      // The chain's month label carries the same wording plus the lifted unit.
       expect(
         [...container.querySelectorAll('[data-slot="installed-chain-header"] span')].map((span) => span.textContent),
-      ).toContain(t(locale, "credits.usedThisMonth"));
+      ).toContain(t(locale, "credits.usedThisMonthColumn"));
     });
   });
 
@@ -841,6 +866,11 @@ describe("7. the bots list", () => {
       expect(container.querySelectorAll('[data-slot="group-card"]').length).toBe(0);
       expect(container.querySelectorAll('[data-slot="empty-state"]').length).toBe(0);
       expect(container.querySelectorAll('[data-slot="table"]').length).toBe(1);
+      expect(container.querySelector('[data-slot="metric-band"]')).toBeNull();
+      expect([...container.querySelectorAll('[data-slot="table-group-row"]')].map((row) => row.textContent)).toEqual([
+        `${t("en", "bots.list.ownedSection")}2`,
+        `${t("en", "bots.list.sharedSection")}2`,
+      ]);
     });
   });
 
@@ -863,8 +893,8 @@ describe("7. the bots list", () => {
       const emptyCell = [...(table?.querySelectorAll("td[colspan='5']") ?? [])].find((cell) =>
         cell.textContent?.includes(t("en", "apps.bots.emptySharedTitle")),
       );
-      expect(emptyCell?.textContent).toContain(t("en", "apps.bots.emptySharedDescription"));
-      expect(emptyCell?.querySelectorAll("p")).toHaveLength(2);
+      expect(emptyCell?.textContent).toBe(t("en", "apps.bots.emptySharedTitle"));
+      expect(emptyCell?.querySelectorAll("p")).toHaveLength(1);
     });
   });
 
@@ -934,7 +964,7 @@ describe("7. the bots list", () => {
     expect(member.includes(t("en", "bots.create.open"))).toBe(false);
   });
 
-  test("shared_bot_allowed false hides the shared band and metric", async () => {
+  test("shared_bot_allowed false hides the shared band, keeping the owned group inline", async () => {
     const markup = renderToStaticMarkup(
       createElement(BotsView, {
         locale: "en",
@@ -946,7 +976,11 @@ describe("7. the bots list", () => {
     );
     expect(markup).toContain(t("en", "bots.list.ownedSection"));
     expect(markup).not.toContain(t("en", "bots.list.sharedSection"));
-    expect(markup).not.toContain(t("en", "bots.list.metricShared"));
+    expect(markup).not.toContain('data-slot="metric-band"');
+    await withMarkup(markup, (container) => {
+      const groupRows = [...container.querySelectorAll('[data-slot="table-group-row"]')];
+      expect(groupRows.map((row) => row.textContent)).toEqual([`${t("en", "bots.list.ownedSection")}2`]);
+    });
   });
 
   test("rows carry the name, the description and the Credits spend", async () => {
@@ -969,6 +1003,7 @@ describe("7. the bots list", () => {
     // 500 RP at 500 RP/Credit, own bot: unlimited form with its own label.
     expect(rowText).toContain("1.00 /");
     expect(rowText).toContain(t("en", "credits.unboundedOwn"));
+    expect(markup).toContain(t("en", "credits.usedThisMonthColumn"));
     expect(markup).not.toMatch(NO_RP);
   });
 });

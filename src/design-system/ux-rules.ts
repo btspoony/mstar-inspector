@@ -9,7 +9,11 @@ export type RuleId =
   | "save-labels"
   | "raw-enum-options"
   | "retired-primitives"
-  | "config-ownership";
+  | "config-ownership"
+  | "table-group-count"
+  | "unit-in-cell"
+  | "list-page-metric-band"
+  | "stale-tenant-copy";
 
 export type UxFinding = {
   rule: RuleId;
@@ -57,6 +61,32 @@ export type UxAllowlistEntry = {
 export const UX_ALLOWLIST: readonly UxAllowlistEntry[] = [];
 
 export const RETIRED_PRIMITIVES = ["StatGrid", "StatCard"] as const;
+
+export const LIST_PAGE_ROOTS = [
+  "src/spa/pages/BotsPage.tsx",
+  "src/spa/pages/AppsPage.tsx",
+  "src/spa/pages/TargetsPage.tsx",
+  "src/spa/pages/MembersPage.tsx",
+] as const;
+
+/**
+ * Deliberately narrow stale/contradictory phrases. Generic `Bot` in zh-CN is
+ * not banned: legitimate existing keys use the token and would exceed the 20%
+ * false-positive falsifier. `your own GitHub App` is narrowed to the review
+ * claim so the valid create-an-App instruction stays allowed.
+ */
+export const BANNED_TENANT_COPY_PATTERNS = [
+  "共享机器人仍在「全部」下",
+  "「全部」",
+  "Shared bots stay under All",
+  "under All",
+  "请使用本工作区拥有的 GitHub App",
+  "本工作区自有的 GitHub App",
+  "GitHub App this workspace owns",
+  "your own GitHub Apps review",
+  "由你自有的 GitHub App",
+  "your own GitHub App review",
+] as const;
 
 export type ConfigOwner = "platform" | "workspace" | "app";
 
@@ -244,6 +274,19 @@ const SELECT_ITEM_CLOSE = "</SelectItem>";
 const HEADING_TAG = /<h[1-6]\b[^>]*\bclassName\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/g;
 const RAW_HEADING_WEIGHT = /^font-(?:medium|semibold|bold)$/;
 const RAW_HEADING_SIZE = /^text-(?:base|lg|xl|[2-6]xl)$/;
+const TABLE_CELL_OPEN = /<TableCell\b/g;
+const TABLE_CELL_CLOSE = "</TableCell>";
+const JUSTIFY_BETWEEN = /\bjustify-between\b/;
+const GROUP_COUNT = /\b(?:[A-Za-z_$][\w$]*\.)*rows\.length\b|\bcount\b/;
+const METRIC_BAND_JSX = /<MetricBand(?=[\s/>])/g;
+const CREDIT_FORMATTER = /\b(?:formatCredits|formatCreditMicros|formatSignedCreditMicros)\s*\(/g;
+const CHAINED_SUFFIX =
+  /^\.slice\(\s*0\s*,\s*-\s*" Credits"\.length\s*\)|^\.replace\(\s*\/ Credits\$\s*\/\s*,\s*""\s*\)/;
+const ROW_CELL_TAGS = ["li", "tr", "td", "dd", "TableCell", "TableRow"] as const;
+const CONTAINER_TAGS = ["table", "tbody", "dl", "ul", "ol", "details", "Table", "TableBody"] as const;
+const RENDER_ITEM = /\brenderItem\s*=\s*\{/g;
+const ROW_SLOT_TAG = /<(div|li|tr)\b/g;
+const TOP_LEVEL_DICTIONARY = /^src\/i18n\/[^/]+\.ts$/;
 
 function normalizePath(file: string): string {
   return file.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -807,6 +850,316 @@ function hasPageHeader(files: Map<string, string>, roots: readonly string[]): bo
   return false;
 }
 
+/** Rule 5: colSpan group headers that trail a count with justify-between. */
+export function scanTableGroupCounts(files: readonly UxSourceFile[]): UxRuleReport {
+  const map = sourceMap(files);
+  const findings: UxFinding[] = [];
+  let checkedFiles = 0;
+  for (const [file, raw] of map) {
+    if (!file.startsWith("src/spa/") || !file.endsWith(".tsx")) continue;
+    checkedFiles += 1;
+    const text = stripBlockComments(raw);
+    TABLE_CELL_OPEN.lastIndex = 0;
+    for (let match = TABLE_CELL_OPEN.exec(text); match !== null; match = TABLE_CELL_OPEN.exec(text)) {
+      const tag = scanOpeningTag(text, match.index + "<TableCell".length);
+      if (tag === null || tag.selfClosing) continue;
+      if (!/\bcolSpan\s*=/.test(text.slice(match.index, tag.openEnd))) continue;
+      const closeIndex = text.indexOf(TABLE_CELL_CLOSE, tag.openEnd);
+      if (closeIndex === -1) continue;
+      const body = text.slice(tag.openEnd, closeIndex);
+      if (!JUSTIFY_BETWEEN.test(body)) continue;
+      const count = GROUP_COUNT.exec(body);
+      if (count === null) continue;
+      const countExpr = count[0];
+      findings.push({
+        rule: "table-group-count",
+        file,
+        line: lineAt(text, match.index),
+        key: countExpr,
+        message: `colSpan group header uses justify-between with count ${countExpr}; inline the count beside the title with TableGroupRow`,
+      });
+    }
+  }
+  return reportOf(findings, checkedFiles);
+}
+
+function quotedIndices(text: string, value: string): number[] {
+  const pattern = new RegExp(`["'\`]${escapeRegExp(value)}["'\`]`, "g");
+  const indices: number[] = [];
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    indices.push(match.index);
+  }
+  return indices;
+}
+
+function closingTagIndex(text: string, tag: string, contentStart: number): number {
+  const pattern = new RegExp(`<${tag}\\b|</${tag}>`, "g");
+  pattern.lastIndex = contentStart;
+  let depth = 1;
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    if (match[0].startsWith("</")) {
+      depth -= 1;
+      if (depth === 0) return match.index;
+      continue;
+    }
+    const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
+    if (scanned !== null && !scanned.selfClosing) depth += 1;
+  }
+  return -1;
+}
+
+type ScopeKind = "container" | "row";
+
+type ContainerRange = {
+  readonly open: number;
+  readonly contentStart: number;
+  readonly close: number;
+  readonly kind: ScopeKind;
+};
+
+type HeadingScope = {
+  readonly containerStart: number;
+  readonly formatterFloor: number;
+  readonly end: number;
+  readonly requireRow: boolean;
+};
+
+function containerRanges(text: string): ContainerRange[] {
+  const ranges: ContainerRange[] = [];
+  for (const tag of CONTAINER_TAGS) {
+    const open = new RegExp(`<${tag}\\b`, "g");
+    for (let match = open.exec(text); match !== null; match = open.exec(text)) {
+      const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
+      if (scanned === null || scanned.selfClosing) continue;
+      const close = closingTagIndex(text, tag, scanned.openEnd);
+      if (close === -1) continue;
+      ranges.push({ open: match.index, contentStart: scanned.openEnd, close, kind: "container" });
+    }
+  }
+  return ranges.sort((a, b) => a.open - b.open || b.close - a.close);
+}
+
+function rowRanges(text: string): ContainerRange[] {
+  const ranges: ContainerRange[] = [];
+  RENDER_ITEM.lastIndex = 0;
+  for (let match = RENDER_ITEM.exec(text); match !== null; match = RENDER_ITEM.exec(text)) {
+    const brace = match.index + match[0].length - 1;
+    const close = skipBalanced(text, brace, "{", "}");
+    if (close > brace + 1) {
+      ranges.push({ open: match.index, contentStart: brace + 1, close: close - 1, kind: "row" });
+    }
+  }
+  ROW_SLOT_TAG.lastIndex = 0;
+  for (let match = ROW_SLOT_TAG.exec(text); match !== null; match = ROW_SLOT_TAG.exec(text)) {
+    const tag = match[1] ?? "div";
+    const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
+    if (scanned === null || scanned.selfClosing) continue;
+    const openTag = text.slice(match.index, scanned.openEnd);
+    const slot = /\bdata-slot\s*=\s*["'`]([^"'`]*)["'`]/.exec(openTag);
+    if (slot === null || !/\brows?\b/.test(slot[1] ?? "")) continue;
+    const close = closingTagIndex(text, tag, scanned.openEnd);
+    if (close === -1) continue;
+    ranges.push({ open: match.index, contentStart: scanned.openEnd, close, kind: "row" });
+  }
+  return ranges.sort((a, b) => a.open - b.open || b.close - a.close);
+}
+
+function enclosingObjectBrace(text: string, index: number): number {
+  let candidate = text.lastIndexOf("{", index);
+  while (candidate !== -1) {
+    if (skipBalanced(text, candidate, "{", "}") > index) return candidate;
+    candidate = text.lastIndexOf("{", candidate - 1);
+  }
+  return -1;
+}
+
+function columnScopeFor(text: string, keyIndex: number): HeadingScope | null {
+  const local = text.slice(Math.max(0, keyIndex - 200), keyIndex);
+  if (!/\bheader\s*:\s*t\s*\([^()]*$/.test(local)) return null;
+  const brace = enclosingObjectBrace(text, keyIndex);
+  if (brace === -1) return null;
+  if (!/\bheader\s*:\s*t\s*\([^()]*$/.test(text.slice(brace, keyIndex))) return null;
+  const close = skipBalanced(text, brace, "{", "}");
+  const cell = /\bcell\s*:\s*/.exec(text.slice(keyIndex, close));
+  if (cell === null) return null;
+  const start = keyIndex + cell.index + cell[0].length;
+  return { containerStart: start, formatterFloor: start, end: close, requireRow: false };
+}
+
+function scopeForHeading(ranges: readonly ContainerRange[], keyIndex: number): HeadingScope | null {
+  let enclosing: ContainerRange | null = null;
+  for (const range of ranges) {
+    if (keyIndex < range.contentStart || keyIndex >= range.close) continue;
+    if (
+      enclosing === null ||
+      range.open > enclosing.open ||
+      (range.open === enclosing.open && range.close < enclosing.close)
+    ) {
+      enclosing = range;
+    }
+  }
+  if (enclosing !== null) {
+    return {
+      containerStart: enclosing.contentStart,
+      formatterFloor: keyIndex,
+      end: enclosing.close,
+      requireRow: enclosing.kind === "container",
+    };
+  }
+  let following: ContainerRange | null = null;
+  for (const range of ranges) {
+    if (range.open <= keyIndex) continue;
+    if (following === null || range.open < following.open) following = range;
+  }
+  if (following === null) return null;
+  return {
+    containerStart: following.contentStart,
+    formatterFloor: following.contentStart,
+    end: following.close,
+    requireRow: following.kind === "container",
+  };
+}
+
+function insideRowOrCell(text: string, index: number, containerStart: number, end: number): boolean {
+  for (const tag of ROW_CELL_TAGS) {
+    const open = new RegExp(`<${tag}\\b`, "g");
+    open.lastIndex = containerStart;
+    for (let match = open.exec(text); match !== null; match = open.exec(text)) {
+      if (match.index >= index || match.index >= end) break;
+      const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
+      if (scanned === null || scanned.selfClosing) continue;
+      if (scanned.openEnd >= end) continue;
+      const close = closingTagIndex(text, tag, scanned.openEnd);
+      if (close === -1 || close > end) continue;
+      if (index >= scanned.openEnd && index < close) return true;
+    }
+  }
+  return false;
+}
+
+function isUnitStripped(text: string, callStart: number, callEnd: number): boolean {
+  const chainedAt = skipWhitespace(text, callEnd);
+  if (CHAINED_SUFFIX.test(text.slice(chainedAt, chainedAt + 80))) return true;
+  const before = text.slice(Math.max(0, callStart - 160), callStart);
+  const assignment = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*$/.exec(before);
+  if (assignment === null) return false;
+  const ident = assignment[1] ?? "";
+  const statementEnd = text.indexOf(";", callEnd);
+  if (statementEnd === -1) return false;
+  const tail = text.slice(statementEnd + 1, statementEnd + 1 + 240);
+  const variableStrip = new RegExp(
+    `\\b${escapeRegExp(ident)}\\.(?:slice\\(\\s*0\\s*,\\s*-\\s*" Credits"\\.length\\s*\\)|replace\\(\\s*\\/ Credits\\$\\/\\s*,\\s*""\\s*\\))`,
+  );
+  return variableStrip.test(tail);
+}
+
+function unitHeadedKeys(files: readonly UxSourceFile[]): string[] {
+  const keys = new Set<string>();
+  for (const [file, text] of sourceMap(files)) {
+    if (!TOP_LEVEL_DICTIONARY.test(file)) continue;
+    for (const entry of dictionaryEntries(text)) {
+      if (entry.value.includes("(Credits)")) keys.add(entry.key);
+    }
+  }
+  return [...keys].sort();
+}
+
+/**
+ * Rule 6: a heading that already says `(Credits)` must not render a
+ * Credits-suffixed formatter in its row/cell body. Summary figures and
+ * unit-stripped formatter results are deliberately outside the rule.
+ */
+export function scanUnitInCells(files: readonly UxSourceFile[]): UxRuleReport {
+  const map = sourceMap(files);
+  const keys = unitHeadedKeys(files);
+  const findings: UxFinding[] = [];
+  let checkedFiles = 0;
+  for (const [file, raw] of map) {
+    if (!file.startsWith("src/spa/") || !file.endsWith(".tsx")) continue;
+    checkedFiles += 1;
+    if (keys.length === 0) continue;
+    const text = stripBlockComments(raw);
+    const ranges = [...containerRanges(text), ...rowRanges(text)].sort(
+      (a, b) => a.open - b.open || b.close - a.close,
+    );
+    for (const key of keys) {
+      let flagged = false;
+      for (const keyIndex of quotedIndices(text, key)) {
+        const scope = columnScopeFor(text, keyIndex) ?? scopeForHeading(ranges, keyIndex);
+        if (scope === null) continue;
+        CREDIT_FORMATTER.lastIndex = scope.formatterFloor;
+        for (let match = CREDIT_FORMATTER.exec(text); match !== null; match = CREDIT_FORMATTER.exec(text)) {
+          if (match.index >= scope.end) break;
+          const openParen = text.indexOf("(", match.index);
+          if (openParen === -1 || openParen >= scope.end) break;
+          const closeParen = skipBalanced(text, openParen, "(", ")");
+          if (isUnitStripped(text, match.index, closeParen)) continue;
+          if (scope.requireRow && !insideRowOrCell(text, match.index, scope.containerStart, scope.end)) continue;
+          const formatter = match[0].replace(/\s*\($/, "");
+          findings.push({
+            rule: "unit-in-cell",
+            file,
+            line: lineAt(text, match.index),
+            key,
+            message: `unit-headed heading ${key} renders ${formatter} with its Credits suffix; render a pure numeric cell and keep the unit in the heading`,
+          });
+          flagged = true;
+          break;
+        }
+        if (flagged) break;
+      }
+    }
+  }
+  return reportOf(findings, checkedFiles);
+}
+
+/** Rule 7: list pages carry an inline table count, never a MetricBand. */
+export function scanListPageMetricBand(files: readonly UxSourceFile[]): UxRuleReport {
+  const map = sourceMap(files);
+  const findings: UxFinding[] = [];
+  let checkedFiles = 0;
+  for (const root of LIST_PAGE_ROOTS) {
+    const raw = map.get(root);
+    if (raw === undefined) continue;
+    checkedFiles += 1;
+    const text = stripBlockComments(raw);
+    METRIC_BAND_JSX.lastIndex = 0;
+    const match = METRIC_BAND_JSX.exec(text);
+    if (match === null) continue;
+    findings.push({
+      rule: "list-page-metric-band",
+      file: root,
+      line: lineAt(text, match.index),
+      key: "MetricBand",
+      message: "list pages surface rows with inline counts; remove the MetricBand stat band",
+    });
+  }
+  return reportOf(findings, checkedFiles);
+}
+
+/** Rule 8: narrow stale/contradictory tenant copy in top-level dictionaries. */
+export function scanStaleTenantCopy(files: readonly UxSourceFile[]): UxRuleReport {
+  const map = sourceMap(files);
+  const findings: UxFinding[] = [];
+  let checkedFiles = 0;
+  for (const [file, text] of map) {
+    if (!TOP_LEVEL_DICTIONARY.test(file)) continue;
+    checkedFiles += 1;
+    for (const entry of dictionaryEntries(text)) {
+      const pattern = BANNED_TENANT_COPY_PATTERNS.find((candidate) => entry.value.includes(candidate));
+      if (pattern === undefined) continue;
+      findings.push({
+        rule: "stale-tenant-copy",
+        file,
+        line: entry.line,
+        key: entry.key,
+        message: `stale tenant copy ${JSON.stringify(entry.value)} matches banned pattern ${JSON.stringify(pattern)}`,
+      });
+    }
+  }
+  return reportOf(findings, checkedFiles);
+}
+
 /** Six-page drift counts plus the reproducible core admin noise count. */
 export function buildDriftReport(files: readonly UxSourceFile[]): DriftReport {
   const map = sourceMap(files);
@@ -815,6 +1168,10 @@ export function buildDriftReport(files: readonly UxSourceFile[]): DriftReport {
     ...scanRawEnumOptions(files).findings,
     ...scanRetiredPrimitives(files).findings,
     ...scanConfigOwnership(files).findings,
+    ...scanTableGroupCounts(files).findings,
+    ...scanUnitInCells(files).findings,
+    ...scanListPageMetricBand(files).findings,
+    ...scanStaleTenantCopy(files).findings,
   ];
   const soft = scanSoftDrift(files);
   const pages = DRIFT_PAGES.map((page) => {

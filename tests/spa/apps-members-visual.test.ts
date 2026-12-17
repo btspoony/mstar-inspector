@@ -371,7 +371,6 @@ describe("empty-state copy (A6)", () => {
       "apps.availableEmpty",
       "apps.createdEmpty",
       "members.emptyTitle",
-      "members.emptyDescription",
     ] as const) {
       const en = t("en", key);
       const zh = t("zh_CN", key);
@@ -428,6 +427,11 @@ describe("empty-state copy (A6)", () => {
       "members.pendingInvites",
       "members.reviewAttemptsLabel",
       "members.reviewAttemptsHint",
+      "members.emptyDescription",
+      "members.emptyDescriptionMember",
+      "apps.headingDescription",
+      "apps.availableDescription",
+      "apps.createdDescription",
     ] as const) {
       expect(isDictionaryKey(key), key).toBe(false);
     }
@@ -465,7 +469,8 @@ describe("empty-state copy (A6)", () => {
       });
       const html = container.innerHTML;
       expect(html).toContain(t("en", "members.emptyTitle"));
-      expect(html).toContain(t("en", "members.emptyDescription"));
+      expect(html).not.toContain("Invite the first member with the form above.");
+      expect(html).not.toContain('data-slot="empty-state-description"');
       expect(html.match(/data-slot="empty-state"/g)).toHaveLength(1);
       expect(html).not.toMatch(/members\.empty\b/);
       await act(async () => root.unmount());

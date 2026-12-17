@@ -395,6 +395,8 @@ describe("installed face — manager", () => {
   });
 
   test("each row links the bot, states its Credits through the payload rate, and marks the archived row", async () => {
+    expect(markup).toContain(t("en", "credits.usedThisMonthColumn"));
+    expect(markup).not.toMatch(/\bRP\b/);
     await withMarkup(markup, (container) => {
       const link = container.querySelector('a[href$="/bots/bot-studio"]');
       expect(link?.textContent).toBe("Studio Reviewer");
@@ -405,8 +407,11 @@ describe("installed face — manager", () => {
       );
       expect(row?.textContent).toContain("bot-studio");
       expect(row?.textContent).toContain("Default review bot: DeepSeek first, Flash fallback.");
+      const spendCell = row?.querySelector("summary .tabular-nums");
+      const srOnly = spendCell?.querySelector(".sr-only")?.textContent ?? "";
+      expect((spendCell?.textContent ?? "").split(srOnly).join("")).toBe("1.24");
+      expect(srOnly.trim()).toBe(t("en", "credits.unit"));
     });
-    expect(markup).toContain("1.24 Credits");
     expect(markup).toContain("Archived — skipped");
   });
 
@@ -461,16 +466,41 @@ describe("installed face — manager", () => {
     });
   });
 
-  test("each summary row states the spend alone; the ceiling rides its disclosure", () => {
-    // Row 1 is this workspace's own bot: the summary is the bare figure.
-    expect(markup).toContain("1.24 Credits");
-    expect(markup).not.toContain("1.24 Credits · unlimited (own bot)");
-    // Row 2 is shared with a 1,000 RP cap: the cap is its disclosure's fact.
-    expect(markup).toContain("0.09 Credits");
-    expect(markup).not.toContain("0.09 Credits / 2.00 Credits");
-    expect(markup).toContain("2.00 Credits");
-    // Row 3 is shared with no cap of its own.
-    expect(markup).toContain(t("en", "credits.unbounded"));
+  test("each summary row states the spend alone; the ceiling rides its disclosure", async () => {
+    expect(markup).toContain(t("en", "credits.usedThisMonthColumn"));
+    expect(markup).toContain(t("en", "apps.chain.detailCeiling"));
+    expect(markup).not.toMatch(/\bRP\b/);
+    await withMarkup(markup, (container) => {
+      const rowFor = (name: string) =>
+        Array.from(container.querySelectorAll('[data-slot="installed-chain"] li')).find((row) =>
+          row.textContent?.includes(name),
+        );
+      // Row 1 is this workspace's own bot: the summary is the bare figure with
+      // its screen-reader unit, never a suffix.
+      const studio = rowFor("Studio Reviewer");
+      expect(studio?.querySelector("summary .tabular-nums")?.textContent).toBe(
+        `1.24 ${t("en", "credits.unit")}`,
+      );
+      expect(studio?.querySelector("summary .tabular-nums")?.textContent).not.toContain(
+        t("en", "credits.unboundedOwn"),
+      );
+      // Row 2 is shared with a 1,000 RP cap: the cap is its disclosure's fact,
+      // pure under the unit-headed label.
+      const docs = rowFor("Docs Scanner");
+      expect(docs?.querySelector("summary .tabular-nums")?.textContent).toBe(
+        `0.09 ${t("en", "credits.unit")}`,
+      );
+      const docsCeilingLabel = [...(docs?.querySelectorAll("dl dt") ?? [])].at(-1);
+      expect(docsCeilingLabel?.textContent).toBe(t("en", "apps.chain.detailCeiling"));
+      expect(docsCeilingLabel?.textContent).toContain("(Credits)");
+      expect(docsCeilingLabel?.nextElementSibling?.textContent).toBe("2.00");
+      // Row 3 is shared with no cap of its own.
+      const security = rowFor("Security Scanner");
+      expect(security?.querySelector("summary .tabular-nums")?.textContent).toBe(
+        `0.01 ${t("en", "credits.unit")}`,
+      );
+      expect(security?.textContent).toContain(t("en", "credits.unbounded"));
+    });
   });
 
   /**
@@ -479,15 +509,28 @@ describe("installed face — manager", () => {
    * (`readBotCeiling`). The disclosure must state that number, not
    * `monthly_rp`. Fixture rate: 500 RP/Credit.
    */
-  const spendAndCeiling = (rows: AppChainEntry[]): Promise<{ spend: string; ceiling: string }> =>
+  const spendAndCeiling = (
+    rows: AppChainEntry[],
+  ): Promise<{
+    spend: string;
+    spendUnit: string;
+    header: string;
+    ceilingLabel: string;
+    ceiling: string;
+  }> =>
     withMarkup(renderFace({ ...managerPayload(), chain: rows }), (container) => {
       const row = container.querySelector('[data-slot="installed-chain"] li')!;
-      const spend =
-        [...row.querySelectorAll("summary span")]
-          .map((node) => node.textContent ?? "")
-          .find((text) => text.includes("Credits")) ?? "";
+      const spendCell = row.querySelector("summary .tabular-nums");
+      const srOnly = spendCell?.querySelector(".sr-only")?.textContent ?? "";
       const detail = [...row.querySelectorAll("dl dd")].map((node) => node.textContent ?? "");
-      return { spend, ceiling: detail.at(-1) ?? "" };
+      const labels = [...row.querySelectorAll("dl dt")].map((node) => node.textContent ?? "");
+      return {
+        spend: (spendCell?.textContent ?? "").split(srOnly).join(""),
+        spendUnit: srOnly.trim(),
+        header: container.querySelector('[data-slot="installed-chain-header"]')?.textContent ?? "",
+        ceilingLabel: labels.at(-1) ?? "",
+        ceiling: detail.at(-1) ?? "",
+      };
     });
 
   test("an override replaces the bot's default in the disclosure", async () => {
@@ -502,8 +545,12 @@ describe("installed face — manager", () => {
       }),
     ]);
     // 45 RP used in the summary; the 5,000 RP override — never the 1,000 default.
-    expect(row.spend).toBe("0.09 Credits");
-    expect(row.ceiling).toBe("10.00 Credits");
+    expect(row.header).toContain(t("en", "credits.usedThisMonthColumn"));
+    expect(row.spend).toBe("0.09");
+    expect(row.spendUnit).toBe(t("en", "credits.unit"));
+    expect(row.ceilingLabel).toBe(t("en", "apps.chain.detailCeiling"));
+    expect(row.ceilingLabel).toContain("(Credits)");
+    expect(row.ceiling).toBe("10.00");
   });
 
   test("an override applies even when the bot itself has no default", async () => {
@@ -517,8 +564,11 @@ describe("installed face — manager", () => {
         effective_monthly_rp: 5000,
       }),
     ]);
-    expect(row.spend).toBe("0.09 Credits");
-    expect(row.ceiling).toBe("10.00 Credits");
+    expect(row.header).toContain(t("en", "credits.usedThisMonthColumn"));
+    expect(row.spend).toBe("0.09");
+    expect(row.spendUnit).toBe(t("en", "credits.unit"));
+    expect(row.ceilingLabel).toContain("(Credits)");
+    expect(row.ceiling).toBe("10.00");
   });
 
   test("no override and no default reads as no ceiling", async () => {
@@ -532,7 +582,9 @@ describe("installed face — manager", () => {
         effective_monthly_rp: null,
       }),
     ]);
-    expect(row.spend).toBe("0.09 Credits");
+    expect(row.spend).toBe("0.09");
+    expect(row.spendUnit).toBe(t("en", "credits.unit"));
+    expect(row.ceilingLabel).toContain("(Credits)");
     expect(row.ceiling).toBe(t("en", "credits.unbounded"));
   });
 
@@ -548,7 +600,9 @@ describe("installed face — manager", () => {
         effective_monthly_rp: null,
       }),
     ]);
-    expect(row.spend).toBe("0.09 Credits");
+    expect(row.spend).toBe("0.09");
+    expect(row.spendUnit).toBe(t("en", "credits.unit"));
+    expect(row.ceilingLabel).toContain("(Credits)");
     expect(row.ceiling).toBe(t("en", "credits.unbounded"));
     expect(row.ceiling).not.toBe(t("en", "credits.unboundedOwn"));
   });
@@ -584,8 +638,14 @@ describe("installed face — member", () => {
     expect(markup).toContain("Studio Reviewer");
     expect(markup).toContain("Security Scanner");
     expect(markup).toContain("Archived — skipped");
-    expect(markup).toContain("1.24 Credits");
+    expect(markup).toContain(t("en", "credits.usedThisMonthColumn"));
     await withMarkup(markup, (container) => {
+      const studio = Array.from(container.querySelectorAll('[data-slot="installed-chain"] summary')).find(
+        (summary) => summary.textContent?.includes("Studio Reviewer"),
+      );
+      expect(studio?.querySelector(".tabular-nums")?.textContent).toBe(
+        `1.24 ${t("en", "credits.unit")}`,
+      );
       expect(container.querySelector('[data-slot="tabs-list"]')).toBeNull();
       expect(container.querySelector('[aria-label^="Move "]')).toBeNull();
       expect(container.querySelector('[aria-label^="Remove "]')).toBeNull();

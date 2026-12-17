@@ -119,6 +119,15 @@ const LEDGER_PAGE_2 = {
   nextCursor: null,
 };
 
+function expectLedgerAmount(container: DomElement, visible: string): void {
+  const row = [...container.querySelectorAll('[data-slot="ledger-row"]')].find(
+    (item) => item.querySelector('[aria-hidden="true"]')?.textContent === visible,
+  );
+  expect(row, visible).toBeDefined();
+  expect(row?.querySelector('[aria-hidden="true"]')?.textContent).toBe(visible);
+  expect(row?.querySelector(".sr-only")?.textContent).toBe(`${visible} Credits`);
+}
+
 function defaultHandler(
   options: {
     usage?: Record<string, unknown>;
@@ -269,13 +278,23 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("zh_CN", "workspace.planUsageUsedOfTotal", { used: "32.00", total: "100.00" }));
       expect(text).toContain(t("zh_CN", "workspace.usageNotInPlan"));
       expect(text).toContain(t("zh_CN", "workspace.usageNotInPlanHint"));
+      expect(text).not.toContain("请使用本工作区自有的 GitHub App");
+      expect(t("zh_CN", "workspace.usageNotInPlanHint")).toBe(
+        "此工作区的套餐不包含共享机器人。迁移到包含共享机器人的套餐后，其共享机器人会显示在这里。",
+      );
+      expect(t("zh_CN", "workspace.usageNotInPlanHint")).not.toContain("GitHub App");
+      expect(t("en", "workspace.usageNotInPlanHint")).toBe(
+        "This workspace's plan does not include the shared bot. Move to a plan that includes it to see it here.",
+      );
+      expect(t("en", "workspace.usageNotInPlanHint")).not.toContain("GitHub App");
       expect(text).toContain(t("zh_CN", "workspace.planUsageOwnLabel"));
       expect(text).toContain("640");
       expect(text).toContain("32.00 Credits");
       expect(text).toContain(t("zh_CN", "workspace.planUsageRecordsHeading"));
       expect(text).toContain(t("zh_CN", "workspace.billingLotSourceFree"));
       expect(text).toContain(t("zh_CN", "workspace.billingLedgerKindConsume"));
-      expect(text).toContain("-1.25 Credits");
+      expect(text).toContain("-1.25");
+      expectLedgerAmount(view.node, "-1.25");
       expect(text).not.toContain(t("zh_CN", "workspace.billingManage"));
       expect(text).not.toContain(t("zh_CN", "workspace.billingCancel"));
       expect(text).not.toMatch(/\bRP\b/);
@@ -422,13 +441,22 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("en", "workspace.planUsageRecordsHeading"));
       expect(text).toContain(t("en", "workspace.billingLotSourceSubscription"));
       expect(text).toContain(
-        t("en", "workspace.billingLotAmounts", { remaining: "83.50 Credits", granted: "100.00 Credits" }),
+        t("en", "workspace.billingLotAmounts", { remaining: "83.50", granted: "100.00" }),
       );
+      expect(text).toContain("83.50 / 100.00 Credits");
+      expect(text).toContain(t("en", "workspace.billingLedgerHeading"));
+      expect(text).toContain("(Credits)");
       expect(text).toContain(t("en", "workspace.billingLedgerKindConsume"));
       expect(text).toContain(t("en", "workspace.billingLedgerKindGrant"));
       expect(text).toContain("2026-11-16 08:00 UTC");
-      expect(text).toContain("-1.25 Credits");
-      expect(text).toContain("+10.00 Credits");
+      expect(text).toContain("-1.25");
+      expect(text).toContain("+10.00");
+      expectLedgerAmount(view.node, "-1.25");
+      expectLedgerAmount(view.node, "+10.00");
+      for (const row of view.node.querySelectorAll('[data-slot="ledger-row"]')) {
+        expect(row.querySelector('[aria-hidden="true"]')?.textContent).not.toContain("Credits");
+        expect(row.querySelector(".sr-only")?.textContent).toContain(" Credits");
+      }
       expect(text).not.toMatch(/\bRP\b/);
       expect(text).not.toMatch(/quota version|v2/i);
       expect(text).not.toMatch(/started reviews|published reviews/i);
@@ -484,6 +512,15 @@ describe("WorkspacePlanUsage — commercial states", () => {
       const text = view.text();
       expect(text).toContain(t("zh_CN", "workspace.usageNotDesignated"));
       expect(text).toContain(t("zh_CN", "workspace.usageNotDesignatedHint"));
+      expect(text).not.toContain("由你自有的 GitHub App 审查你的拉取请求");
+      expect(t("zh_CN", "workspace.usageNotDesignatedHint")).toBe(
+        "此平台尚未指定共享机器人。共享机器人由平台运营者指定；在此之前无法使用共享机器人审查。",
+      );
+      expect(t("zh_CN", "workspace.usageNotDesignatedHint")).not.toContain("GitHub App");
+      expect(t("en", "workspace.usageNotDesignatedHint")).toBe(
+        "No shared bot is designated on this platform. A platform operator designates it; until then shared-bot reviews are unavailable.",
+      );
+      expect(t("en", "workspace.usageNotDesignatedHint")).not.toContain("GitHub App");
       expect(text).toContain("4");
       expect(text).toContain("0.70 Credits");
       expect(text).not.toContain("99");
@@ -620,8 +657,10 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
       }),
     });
     try {
-      expect(view.text()).toContain("-1.25 Credits");
-      expect(view.text()).toContain("+10.00 Credits");
+      expect(view.text()).toContain("-1.25");
+      expect(view.text()).toContain("+10.00");
+      expectLedgerAmount(view.node, "-1.25");
+      expectLedgerAmount(view.node, "+10.00");
       const loadMore = () => view.buttonByText(t("en", "common.longList.loadMore"));
       await click(view.win, loadMore());
       await flush();
@@ -629,7 +668,7 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
       expect(view.calls.filter((call) => call.url.includes("/api/billing/ledger")).at(-1)?.url).toBe(
         `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
       );
-      expect(view.text()).toContain("-1.25 Credits");
+      expect(view.text()).toContain("-1.25");
       expect(view.text()).toContain(t("en", "common.loadFailed"));
 
       const retry = () => view.buttonByText(t("en", "common.retry"));
@@ -639,7 +678,8 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
       expect(view.calls.filter((call) => call.url.includes("/api/billing/ledger")).at(-1)?.url).toBe(
         `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
       );
-      expect(view.text()).toContain("-0.05 Credits");
+      expect(view.text()).toContain("-0.05");
+      expectLedgerAmount(view.node, "-0.05");
       expect(view.text()).toContain(t("en", "common.longList.noMore"));
       expect(loadMore()).toBeNull();
       expect(view.text()).not.toContain(t("en", "common.loadFailed"));

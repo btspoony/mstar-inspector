@@ -149,11 +149,8 @@ export const en = {
   bots: {
     list: {
       title: "Bots",
-      description: "Review bots owned by or shared with this workspace.",
       ownedSection: "Bots I created",
-      ownedHint: "Created in this workspace; editable.",
       sharedSection: "Bots shared with me",
-      sharedHint: "Shared by other workspaces; read-only.",
       archived: "Archived",
       metricBots: "Bots",
       metricOwned: "Created by me",
@@ -246,6 +243,7 @@ export const en = {
   credits: {
     unit: "Credits",
     usedThisMonth: "Used this month",
+    usedThisMonthColumn: "Used this month (Credits)",
     unbounded: "no ceiling",
     unboundedOwn: "unlimited (own bot)",
   },
@@ -312,7 +310,6 @@ export const en = {
       filterType: "Delivery type",
       filterAll: "All",
       emptyTitle: "No deliveries",
-      emptyDescription: "This bot has received no webhook delivery matching these filters.",
       pagePrev: "Previous",
       pageNext: "Next",
       pageRange: "{from}–{to} / {total}",
@@ -323,7 +320,6 @@ export const en = {
   },
   targets: {
     heading: "Repositories",
-    headingDescription: "Repositories reviewed by this workspace and their review settings.",
     metricRepositories: "Repositories",
     metricReviews: "Reviews",
     metricReviews7d: "Reviews · last 7 days",
@@ -473,7 +469,7 @@ export const en = {
       platformUnavailable:
         "The platform App is not available yet. Please try again later or contact the operator.",
       sharedBotNotInPlan:
-        "This target was not created on the shared bot. The shared bot is not included in this workspace's plan ({plan}). Use a GitHub App this workspace owns, or move the workspace to a plan that includes the shared bot.",
+        "This target was not created on the shared bot. The shared bot is not included in this workspace's plan ({plan}). Move the workspace to a plan that includes the shared bot and try again.",
       confirm: "Add",
       confirmCount: "Add ({count})",
     },
@@ -481,7 +477,6 @@ export const en = {
     appsReadFailed: "Could not read this workspace's applications — adding a repository is unavailable for now.",
   },
   botSettings: {
-    sandboxCopy: "Runtime harness used for reviews by this bot.",
     shareTitle: "Share this bot",
     shareCopy:
       "Let other workspaces use this bot on their own repositories. Its credentials and model chains stay configured here.",
@@ -511,7 +506,6 @@ export const en = {
     columnLastSeen: "Last seen",
     columnFailures: "Failures",
     emptyTitle: "No pull requests yet",
-    emptyDescription: "Every pull request your GitHub App receives shows up here.",
     forbiddenTitle: "Pull request list requires manager access",
     forbiddenDescription:
       "Your role can view review configuration here, but the pull request list requires the workspace Owner or Admin role.",
@@ -629,7 +623,6 @@ export const en = {
     seriesFindings: "Findings",
     trendSummary: "In this window: {reviews} · {findings}",
     emptyTitle: "No reviews yet",
-    emptyDescription: "Insights fill in as your installed GitHub Apps review pull requests.",
     tokenUsage: {
       heading: "Token usage",
       provider: "Provider",
@@ -659,19 +652,15 @@ export const en = {
       installed: "Installed",
     },
     availableTitle: "Available Apps",
-    availableDescription: "Apps available to install, platform App first.",
     availableEmpty: "This platform shares no App with this workspace yet.",
     createdTitle: "My created Apps",
-    createdDescription: "Apps this workspace owns and can configure.",
     createdEmpty: "No App created by this workspace yet.",
     createdUpgradeNotice: "Upgrade to Pro to create your own Apps — contact the platform operator.",
     createFormHint: "Opens GitHub to register a new App.",
     bots: {
       columnOwner: "Provided by",
       emptyMineTitle: "No bot created by this workspace",
-      emptyMineDescription: "Shared bots stay under All.",
       emptySharedTitle: "No shared bot",
-      emptySharedDescription: "This platform shares no bot with this workspace yet.",
     },
     cardOwner: "by {workspace}",
     cardPlatform: "Platform",
@@ -708,7 +697,7 @@ export const en = {
       detailBotId: "Bot ID",
       detailDescription: "Description",
       detailOrigin: "Origin",
-      detailCeiling: "Monthly cap",
+      detailCeiling: "Monthly cap (Credits)",
     },
     shareAppOn: "Shared: this workspace and any other workspace can install this App",
     shareAppOff: "Not shared: only this workspace can install this App",
@@ -722,7 +711,6 @@ export const en = {
     shareAppSaved: "This app is now shared with every workspace.",
     unshareAppSaved: "This app is no longer shared.",
     heading: "Apps",
-    headingDescription: "Install available Apps or manage ones created here.",
     create: "Create GitHub App",
     createUnavailable: {
       role: "Only a workspace owner or admin can create an App here.",
@@ -865,8 +853,6 @@ export const en = {
       member: "member",
     },
     emptyTitle: "No members yet",
-    emptyDescription: "Invite the first member with the form above.",
-    emptyDescriptionMember: "This workspace has no other members yet.",
   },
   workspace: {
     settingsHeading: "Workspace settings",
@@ -898,10 +884,10 @@ export const en = {
     usageAvailable: "Available",
     usageNotInPlan: "Not in this plan",
     usageNotInPlanHint:
-      "This workspace's plan does not include the shared bot. Use a GitHub App this workspace owns, or move to a plan that includes it.",
+      "This workspace's plan does not include the shared bot. Move to a plan that includes it to see it here.",
     usageNotDesignated: "Not available yet",
     usageNotDesignatedHint:
-      "No shared bot is designated on this platform. A platform operator designates it; until then your own GitHub Apps review your pull requests.",
+      "No shared bot is designated on this platform. A platform operator designates it; until then shared-bot reviews are unavailable.",
     planUsageResetOn: "Next reset: {date}",
     planUsageNoLimit: "No monthly limit on this plan",
     planUsageAllowanceHeading: "Credits available this month",
@@ -948,10 +934,10 @@ export const en = {
     billingLotSourceSubscription: "Subscription",
     billingLotSourceComp: "Granted",
     billingLotSourceTopUp: "Top-up",
-    billingLotAmounts: "{remaining} of {granted}",
+    billingLotAmounts: "{remaining} / {granted} Credits",
     billingLotExpires: "Expires",
     billingLotNever: "never",
-    billingLedgerHeading: "Recent Credit activity",
+    billingLedgerHeading: "Recent Credit activity (Credits)",
     billingLedgerEmpty: "No Credit activity yet.",
     billingLedgerKindGrant: "Granted",
     billingLedgerKindConsume: "Used",
@@ -959,7 +945,7 @@ export const en = {
     billingLedgerKindRevoke: "Revoked",
     billingLedgerKindAdjust: "Adjusted",
     nameHeading: "Workspace name",
-    nameDescription: "Shown in the workspace switcher; does not change the workspace URL.",
+    nameDescription: "Changing it does not change the workspace URL.",
     nameSaved: "Workspace name updated.",
     nameFailed: "Could not change the workspace name — try again.",
     nameConflict: "That name is already in use. Choose another.",
@@ -1151,7 +1137,6 @@ export const en = {
         "The usage probe for {provider} only calls the vendor's own quota host; this declaration points at an endpoint that cannot be read.",
     },
     ops: "Operations",
-    opsCopy: "Control how this App handles incoming webhook deliveries.",
     opsReviewsTitle: "Review deliveries",
     opsReviewsCopy: "Answers 2xx and skips reviews while paused; reversible.",
     opsDeliveryTitle: "Delivery responses",
@@ -1317,8 +1302,7 @@ export const en = {
         unit: { requests: "requests", credits: "credits", usd: "USD", tokens: "tokens", percent: "%" },
       },
     },
-    providersCopy:
-      "Configured providers and masked keys. Use Add Provider to add one; keys save only after verification.",
+    providersCopy: "Keys save only after verification.",
     noConfiguredProviders:
       "No providers configured yet — use Add Provider to verify a key before reviews can run.",
     addProvider: "Add provider",
@@ -1342,7 +1326,7 @@ export const en = {
     addTemplate: "Add {label}",
     modelChains: "Model chains",
     modelChainsCopy:
-      "Edit Default and named chains in their tabs; the default chain can't be removed, and seats on a removed chain fall back to it.",
+      "The default chain can't be removed; seats on a removed chain fall back to it.",
     addChain: "Add chain",
     chainName: "Chain name",
     chainNamePlaceholder: "e.g. deep-review",
@@ -1368,7 +1352,6 @@ export const en = {
       "The {id} runtime harness mounted in the review sandbox; model config is loaded at run time.",
     runtimeHarnessValue: "Reviews for this App run under the {id} runtime harness.",
     appInfo: "GitHub App",
-    appInfoCopy: "GitHub identity and connection details.",
     appInfoAppId: "App ID: {id}",
     appInfoLocalId: "Local App ID: {id}",
     appInfoDeliveryUrl: "Webhook URL:",
