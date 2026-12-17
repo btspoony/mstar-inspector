@@ -10,7 +10,7 @@
  * migrated by the real chain" fixture; applying the chain also proves migration
  * `0167` is accepted by D1, trigger bodies included.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { D1Database } from "@cloudflare/workers-types";
 import { buildReviewSignalBody } from "../../src/contracts/review-signal";
 import { backfillReviewSignals } from "../../src/worker/review-signals";
@@ -61,14 +61,23 @@ type OutboxRow = {
 
 let disposeDb: (() => Promise<void>) | null = null;
 
+// Each test opens a fresh Miniflare D1 and replays all migrations; the 5s bun
+// default is too tight when CI shards start several Miniflare instances at once.
+setDefaultTimeout(30_000);
+
 afterEach(async () => {
-  await disposeDb?.();
+  const dispose = disposeDb;
   disposeDb = null;
+  await dispose?.();
 });
 
 async function migratedDb(): Promise<D1Database> {
+  // Release the previous Miniflare before booting the next one so a test never
+  // keeps two workers alive at once.
+  const previous = disposeDb;
+  disposeDb = null;
+  await previous?.();
   const opened = await openBillingDb();
-  await disposeDb?.();
   disposeDb = opened.dispose;
   return opened.db;
 }
