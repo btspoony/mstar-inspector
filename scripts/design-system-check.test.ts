@@ -572,6 +572,77 @@ describe("unit in cell rule", () => {
     ];
     expect(scanUnitInCells(files).findings).toEqual([]);
   });
+
+  test("does not flag an independent unit-bearing list after a headed section", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/WorkspacePlanUsage.tsx",
+        text: `export const P = () => (
+  <>
+    <section>
+      {t(locale, "workspace.billingLedgerHeading")}
+      <ul><li>{amount}</li></ul>
+    </section>
+    <ul><li>{formatCredits(total, rate)}</li></ul>
+  </>
+);\n`,
+      },
+    ]);
+    expect(report.findings).toEqual([]);
+  });
+
+  test("flags an unstripped formatter adjacent to a stripped one in a headed cell", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `export const P = () => (
+  <div>
+    <span>{t(locale, "credits.usedThisMonthColumn")}</span>
+    <ul>
+      <li>
+        <span>{formatCredits(a, rate)} {formatCredits(b, rate).slice(0, -" Credits".length)}</span>
+      </li>
+    </ul>
+  </div>
+);\n`,
+      },
+    ]);
+    expect(report.findings).toHaveLength(1);
+    expect(report.findings[0]).toMatchObject({
+      rule: "unit-in-cell",
+      file: "src/spa/pages/BotsPage.tsx",
+      line: 6,
+      key: "credits.usedThisMonthColumn",
+    });
+    expect(report.findings[0]?.message).toContain("formatCredits");
+
+    const reversed = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/AppsPage.tsx",
+        text: `export const P = () => (
+  <div>
+    <span>{t(locale, "credits.usedThisMonthColumn")}</span>
+    <ul>
+      <li>
+        <span>{formatCredits(b, rate).slice(0, -" Credits".length)}</span>
+        <span>{formatCredits(a, rate)}</span>
+      </li>
+    </ul>
+  </div>
+);\n`,
+      },
+    ]);
+    expect(reversed.findings).toHaveLength(1);
+    expect(reversed.findings[0]).toMatchObject({
+      rule: "unit-in-cell",
+      file: "src/spa/pages/AppsPage.tsx",
+      line: 7,
+      key: "credits.usedThisMonthColumn",
+    });
+  });
 });
 
 describe("list page metric band rule", () => {
@@ -616,7 +687,7 @@ describe("stale tenant copy rule", () => {
         text: `export const zhCN = {
   apps: { bots: { emptyMineDescription: "共享机器人仍在「全部」下。" } },
   workspace: { usageNotDesignatedHint: "在此之前，由你自有的 GitHub App 审查你的拉取请求。" },
-  targets: { addDialog: { sharedBotNotInPlan: "请使用本工作区自有的 GitHub App。" } },
+  targets: { addDialog: { sharedBotNotInPlan: "未能在此共享机器人上创建该仓库目标。本工作区的方案（{plan}）不包含共享机器人。请使用本工作区拥有的 GitHub App，或将工作区升级到包含共享机器人的方案。" } },
 };\n`,
       },
       {
@@ -640,6 +711,11 @@ describe("stale tenant copy rule", () => {
       { rule: "stale-tenant-copy", file: "src/i18n/zh-CN.ts", key: "workspace.usageNotDesignatedHint" },
       { rule: "stale-tenant-copy", file: "src/i18n/zh-CN.ts", key: "targets.addDialog.sharedBotNotInPlan" },
     ]);
+    expect(
+      report.findings.find(
+        ({ file, key }) => file === "src/i18n/zh-CN.ts" && key === "targets.addDialog.sharedBotNotInPlan",
+      )?.message,
+    ).toContain("请使用本工作区拥有的 GitHub App");
   });
 
   test("every exported banned pattern is detected once per key/value", () => {

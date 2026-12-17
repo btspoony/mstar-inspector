@@ -80,6 +80,7 @@ export const BANNED_TENANT_COPY_PATTERNS = [
   "「全部」",
   "Shared bots stay under All",
   "under All",
+  "请使用本工作区拥有的 GitHub App",
   "本工作区自有的 GitHub App",
   "GitHub App this workspace owns",
   "your own GitHub Apps review",
@@ -279,8 +280,10 @@ const JUSTIFY_BETWEEN = /\bjustify-between\b/;
 const GROUP_COUNT = /\b(?:[A-Za-z_$][\w$]*\.)*rows\.length\b|\bcount\b/;
 const METRIC_BAND_JSX = /<MetricBand(?=[\s/>])/g;
 const CREDIT_FORMATTER = /\b(?:formatCredits|formatCreditMicros|formatSignedCreditMicros)\s*\(/g;
-const CREDITS_SUFFIX_STRIP = /\.slice\(0, -" Credits"\.length\)|\.replace\(\/ Credits\$\/, ""\)/;
+const CHAINED_SUFFIX =
+  /^\.slice\(\s*0\s*,\s*-\s*" Credits"\.length\s*\)|^\.replace\(\s*\/ Credits\$\s*\/\s*,\s*""\s*\)/;
 const ROW_CELL_TAGS = ["li", "tr", "td", "dd", "TableCell"] as const;
+const CONTAINER_TAGS = ["table", "tbody", "dl", "ul", "ol", "details"] as const;
 const TOP_LEVEL_DICTIONARY = /^src\/i18n\/[^/]+\.ts$/;
 
 function normalizePath(file: string): string {
@@ -878,26 +881,112 @@ export function scanTableGroupCounts(files: readonly UxSourceFile[]): UxRuleRepo
   return reportOf(findings, checkedFiles);
 }
 
-function quotedIndex(text: string, value: string): number {
-  const pattern = new RegExp(`["'\`]${escapeRegExp(value)}["'\`]`);
-  const match = pattern.exec(text);
-  return match === null ? -1 : match.index;
+function quotedIndices(text: string, value: string): number[] {
+  const pattern = new RegExp(`["'\`]${escapeRegExp(value)}["'\`]`, "g");
+  const indices: number[] = [];
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    indices.push(match.index);
+  }
+  return indices;
 }
 
-function insideRowOrCell(text: string, index: number, floor: number): boolean {
-  for (const tag of ROW_CELL_TAGS) {
+function closingTagIndex(text: string, tag: string, contentStart: number): number {
+  const pattern = new RegExp(`<${tag}\\b|</${tag}>`, "g");
+  pattern.lastIndex = contentStart;
+  let depth = 1;
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    if (match[0].startsWith("</")) {
+      depth -= 1;
+      if (depth === 0) return match.index;
+      continue;
+    }
+    const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
+    if (scanned !== null && !scanned.selfClosing) depth += 1;
+  }
+  return -1;
+}
+
+type ContainerRange = {
+  readonly open: number;
+  readonly contentStart: number;
+  readonly close: number;
+};
+
+type HeadingScope = {
+  readonly containerStart: number;
+  readonly formatterFloor: number;
+  readonly end: number;
+};
+
+function containerRanges(text: string): ContainerRange[] {
+  const ranges: ContainerRange[] = [];
+  for (const tag of CONTAINER_TAGS) {
     const open = new RegExp(`<${tag}\\b`, "g");
-    open.lastIndex = floor;
     for (let match = open.exec(text); match !== null; match = open.exec(text)) {
-      if (match.index >= index) break;
       const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
       if (scanned === null || scanned.selfClosing) continue;
-      const close = text.indexOf(`</${tag}>`, scanned.openEnd);
+      const close = closingTagIndex(text, tag, scanned.openEnd);
       if (close === -1) continue;
+      ranges.push({ open: match.index, contentStart: scanned.openEnd, close });
+    }
+  }
+  return ranges.sort((a, b) => a.open - b.open || b.close - a.close);
+}
+
+function scopeForHeading(ranges: readonly ContainerRange[], keyIndex: number): HeadingScope | null {
+  let enclosing: ContainerRange | null = null;
+  for (const range of ranges) {
+    if (keyIndex < range.contentStart || keyIndex >= range.close) continue;
+    if (
+      enclosing === null ||
+      range.open > enclosing.open ||
+      (range.open === enclosing.open && range.close < enclosing.close)
+    ) {
+      enclosing = range;
+    }
+  }
+  if (enclosing !== null) {
+    return { containerStart: enclosing.contentStart, formatterFloor: keyIndex, end: enclosing.close };
+  }
+  for (const range of ranges) {
+    if (range.open > keyIndex) {
+      return { containerStart: range.contentStart, formatterFloor: range.contentStart, end: range.close };
+    }
+  }
+  return null;
+}
+
+function insideRowOrCell(text: string, index: number, containerStart: number, end: number): boolean {
+  for (const tag of ROW_CELL_TAGS) {
+    const open = new RegExp(`<${tag}\\b`, "g");
+    open.lastIndex = containerStart;
+    for (let match = open.exec(text); match !== null; match = open.exec(text)) {
+      if (match.index >= index || match.index >= end) break;
+      const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
+      if (scanned === null || scanned.selfClosing) continue;
+      if (scanned.openEnd >= end) continue;
+      const close = closingTagIndex(text, tag, scanned.openEnd);
+      if (close === -1 || close > end) continue;
       if (index >= scanned.openEnd && index < close) return true;
     }
   }
   return false;
+}
+
+function isUnitStripped(text: string, callStart: number, callEnd: number): boolean {
+  const chainedAt = skipWhitespace(text, callEnd);
+  if (CHAINED_SUFFIX.test(text.slice(chainedAt, chainedAt + 80))) return true;
+  const before = text.slice(Math.max(0, callStart - 160), callStart);
+  const assignment = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*$/.exec(before);
+  if (assignment === null) return false;
+  const ident = assignment[1] ?? "";
+  const statementEnd = text.indexOf(";", callEnd);
+  if (statementEnd === -1) return false;
+  const tail = text.slice(statementEnd + 1, statementEnd + 1 + 240);
+  const variableStrip = new RegExp(
+    `\\b${escapeRegExp(ident)}\\.(?:slice\\(\\s*0\\s*,\\s*-\\s*" Credits"\\.length\\s*\\)|replace\\(\\s*\\/ Credits\\$\\/\\s*,\\s*""\\s*\\))`,
+  );
+  return variableStrip.test(tail);
 }
 
 function unitHeadedKeys(files: readonly UxSourceFile[]): string[] {
@@ -926,24 +1015,32 @@ export function scanUnitInCells(files: readonly UxSourceFile[]): UxRuleReport {
     checkedFiles += 1;
     if (keys.length === 0) continue;
     const text = stripBlockComments(raw);
+    const ranges = containerRanges(text);
     for (const key of keys) {
-      const keyIndex = quotedIndex(text, key);
-      if (keyIndex === -1) continue;
-      CREDIT_FORMATTER.lastIndex = keyIndex;
-      for (let match = CREDIT_FORMATTER.exec(text); match !== null; match = CREDIT_FORMATTER.exec(text)) {
-        const openParen = text.indexOf("(", match.index);
-        const closeParen = skipBalanced(text, openParen, "(", ")");
-        if (CREDITS_SUFFIX_STRIP.test(text.slice(closeParen, closeParen + 240))) continue;
-        if (!insideRowOrCell(text, match.index, keyIndex)) continue;
-        const formatter = match[0].replace(/\s*\($/, "");
-        findings.push({
-          rule: "unit-in-cell",
-          file,
-          line: lineAt(text, match.index),
-          key,
-          message: `unit-headed heading ${key} renders ${formatter} with its Credits suffix; render a pure numeric cell and keep the unit in the heading`,
-        });
-        break;
+      let flagged = false;
+      for (const keyIndex of quotedIndices(text, key)) {
+        const scope = scopeForHeading(ranges, keyIndex);
+        if (scope === null) continue;
+        CREDIT_FORMATTER.lastIndex = scope.formatterFloor;
+        for (let match = CREDIT_FORMATTER.exec(text); match !== null; match = CREDIT_FORMATTER.exec(text)) {
+          if (match.index >= scope.end) break;
+          const openParen = text.indexOf("(", match.index);
+          if (openParen === -1 || openParen >= scope.end) break;
+          const closeParen = skipBalanced(text, openParen, "(", ")");
+          if (isUnitStripped(text, match.index, closeParen)) continue;
+          if (!insideRowOrCell(text, match.index, scope.containerStart, scope.end)) continue;
+          const formatter = match[0].replace(/\s*\($/, "");
+          findings.push({
+            rule: "unit-in-cell",
+            file,
+            line: lineAt(text, match.index),
+            key,
+            message: `unit-headed heading ${key} renders ${formatter} with its Credits suffix; render a pure numeric cell and keep the unit in the heading`,
+          });
+          flagged = true;
+          break;
+        }
+        if (flagged) break;
       }
     }
   }
