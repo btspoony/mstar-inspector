@@ -649,25 +649,30 @@ describe("5. Credits everywhere, RP nowhere", () => {
     "the installed face states every spend and ceiling figure in Credits, never RP (%s)",
     async (locale) => {
       const markup = renderApp(managerInstalledPayload(), null, locale);
-      // The band's total keeps its single summary unit; the chain's spend and
-      // ceiling cells are pure values under unit-headed labels.
+      // The band's total carries its single summary unit; each focusable chain
+      // summary carries a screen-reader Credits unit while the ceiling cell
+      // stays pure under its unit-headed label.
       expect(markup, "1.34 Credits").toContain("1.34 Credits");
       for (const pure of ["1.24", "0.09", "2.00", "0.01"]) {
         expect(markup, pure).toContain(pure);
       }
-      expect(markup).not.toContain("1.24 Credits");
-      expect(markup).not.toContain("0.09 Credits");
-      expect(markup).not.toContain("2.00 Credits");
       await withMarkup(markup, (container) => {
         const text = container.textContent ?? "";
         expect(text).toContain(t(locale, "credits.usedThisMonthColumn"));
         expect(text).toContain(t(locale, "apps.chain.detailCeiling"));
+        const summaries = [...container.querySelectorAll('[data-slot="installed-chain"] summary')];
+        for (const [bot, used] of [
+          ["Live Bot", "1.24"],
+          ["Shared Bot", "0.09"],
+          ["Archived Bot", "0.01"],
+        ] as const) {
+          const summary = summaries.find((item) => item.textContent?.includes(bot));
+          expect(summary?.textContent, `${bot} summary`).toContain(`${used} ${t(locale, "credits.unit")}`);
+        }
         const sharedRow = Array.from(container.querySelectorAll('[data-slot="installed-chain"] li')).find(
           (row) => row.textContent?.includes("Shared Bot"),
         );
-        expect(sharedRow?.textContent).toContain("0.09");
         expect(sharedRow?.textContent).toContain("2.00");
-        expect(sharedRow?.textContent).not.toContain("0.09 Credits");
         expect(sharedRow?.textContent).not.toContain("2.00 Credits");
         assertCreditsShape(text, ["1.24", "0.09", "2.00", "0.01"]);
         // Attributes too: the chain row's month tooltip is user-visible on hover.

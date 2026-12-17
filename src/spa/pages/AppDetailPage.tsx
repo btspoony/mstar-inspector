@@ -462,7 +462,10 @@ export function InstalledChainSection({
                         )}
                       </span>
                       <span className="truncate text-muted-foreground">{row.provider_workspace}</span>
-                      <span className="text-right tabular-nums">{creditAmount(row.month_used_rp, rpPerCredit)}</span>
+                      <span className="text-right tabular-nums">
+                        {creditAmount(row.month_used_rp, rpPerCredit)}
+                        <span className="sr-only"> {t(locale, "credits.unit")}</span>
+                      </span>
                       {canEditChain ? (
                         <span className="flex items-center gap-1" onClick={(event) => event.preventDefault()}>
                           <Button
