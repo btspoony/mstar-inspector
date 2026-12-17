@@ -2636,7 +2636,7 @@ export const BILLING_LOW_BALANCE_WARN_PERCENT_MIN = 1;
 export const BILLING_LOW_BALANCE_WARN_PERCENT_MAX = 99;
 
 /** The low-balance warning threshold and whether the stored row could be trusted. */
-export type BillingLowBalanceWarnRead = { percent: number; degraded: boolean; reason?: DegradedReason };
+type BillingLowBalanceWarnRead = { percent: number; degraded: boolean; reason?: DegradedReason };
 
 /** The low-balance warning threshold parsed from one settings read. */
 export function parseBillingLowBalanceWarnPercent(

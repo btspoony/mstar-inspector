@@ -109,7 +109,7 @@ function grantEntryStatement(
 export type PendingFreeGrant = { amountMicros: number; expiresAt: string };
 
 /** The deterministic identity and allowance of one month's Free lot. */
-export type PlannedFreeMonthlyGrant = {
+type PlannedFreeMonthlyGrant = {
   lotId: string;
   month: string;
   expiresAt: string;
