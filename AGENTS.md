@@ -2,7 +2,7 @@
 
 ## Harness
 
-Morning Star harness SSOT lives in [`.mstar/AGENTS.md`](.mstar/AGENTS.md) — path symbols, content boundaries, state gates, residual lifecycle. Read it before any plan/status/residual work.
+Morning Star harness SSOT lives in [`.mstar/AGENTS.md`](.mstar/AGENTS.md) — path symbols, content boundaries, state gates. Read it before any plan/status/harness work.
 
 ## Source Priority
 
@@ -113,14 +113,14 @@ Secrets are out of scope here: they keep their existing secret-store path.
 
 ## No local process IDs in tracked content
 
-`.mstar/` harness state (plans, iterations, SDD runs, workflows, status) is
-gitignored local process data. Its identifiers must never appear in any
-git-tracked file (docs, code comments, migration headers, config comments)
-or in commit messages / PR titles / PR bodies:
+`.mstar/` harness state (plans, iterations, SDD runs, workflows, reviews,
+notes, the execution store) is gitignored local process data. Its identifiers
+must never appear in any git-tracked file (docs, code comments, migration
+headers, config comments) or in commit messages / PR titles / PR bodies:
 
 - Banned: `plan NN` / `plan-NN` / `planNN`, `iter NNN` / `iter-NNN` /
   `iter0NN`, iteration slugs (`NNN-slug`, `iteration-vX.Y`, `NNN 迭代`),
-  workflow/SDD directory names, and `.mstar/plans|sdd|iterations|workflows`
+  workflow/SDD directory names, and `.mstar/plans|sdd|iterations|workflows|reviews|notes`
   path references.
 - Write self-contained references instead: what it is + date + upstream
   tag/SHA when relevant. Provenance lives only under `.mstar/`.
@@ -202,9 +202,9 @@ notice. The live Cloudflare Worker is remote — it is not this checklist.
 ### Identify
 
 - `docker ps -a` — names `workerd-mstar-inspector-*` / `mstar-inspector-*`, or
-  image `mstar-inspector-sandbox:*` (including unnamed containers on those tags).
-- local images tagged `mstar-inspector-sandbox:*` and
-  `mstar-review-runner-test:*` (this repo's custom sandbox builds / trial tags).
+  image `mstar-inspector-sandbox*` (including unnamed containers on those tags).
+- local images tagged `mstar-inspector-sandbox*` (this repo's custom sandbox
+  builds / trial tags).
 - orphan `workerd` processes whose argv/cwd is this repo or a deleted
   `.worktrees/*` checkout (`ppid=1` after the parent wrangler died).
 - leftover git worktrees: `git worktree list` — abandoned paths under
@@ -233,8 +233,8 @@ notice. The live Cloudflare Worker is remote — it is not this checklist.
 - pull, push, login, or `docker rmi` `registry.cloudflare.com/*`. That registry
   is wrangler's **deploy** staging/remote for Containers — not a local-dev
   leftover. `wrangler deploy` may also retag the same local image ID with a
-  `registry.cloudflare.com/.../mstar-inspector-sandbox:<hash>` name; leave
-  that tag. Untagging it does not delete the remote copy, and local-dev
+  `registry.cloudflare.com/.../mstar-inspector-sandboxv1-sandbox:<tag>` name;
+  leave that tag. Untagging it does not delete the remote copy, and local-dev
   cleanup must not talk to that registry.
 - disable, redeploy, or `wrangler` the live Worker as "cleanup".
 - kill a `workerd` whose parent is a still-running `wrangler dev` the user owns.

@@ -9,6 +9,5 @@ knowledge_dir=.agents/knowledge
 adr_dir=.agents/adr
 specs_dir=docs/specs
 workflow_dir=.mstar/workflows
-project_dir=.mstar/projects
 # Repo-level gate policy: hard = hard gates, soft = local rollback. Unset = warn-only (default).
 # enforcement=hard
