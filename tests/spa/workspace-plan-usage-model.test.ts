@@ -33,6 +33,8 @@ const billing = (overrides: Partial<BillingRead> = {}): BillingRead => ({
     reservedMicros: 200_000,
     includedRemainingMicros: 6_850_000,
   },
+  pendingFreeGrant: null,
+  lowBalanceWarningPercent: null,
   lots: [],
   ledger: [],
   ...overrides,
@@ -99,7 +101,99 @@ describe("deriveAllowanceSummary", () => {
       usedFraction: 1_650_000 / 8_500_000,
       reservedFraction: 200_000 / 8_500_000,
       exhausted: false,
+      includedMicros: 6_850_000,
+      extraMicros: 0,
+      showComposition: false,
+      warning: false,
     });
+  });
+
+  test("composition splits included and extra balance only when extra exists", () => {
+    const mixed = deriveAllowanceSummary(
+      usage(),
+      billing({
+        credits: { balanceMicros: 8_000_000, reservedMicros: 0, includedRemainingMicros: 5_000_000 },
+      }),
+    );
+    expect(mixed.includedMicros).toBe(5_000_000);
+    expect(mixed.extraMicros).toBe(3_000_000);
+    expect(mixed.showComposition).toBe(true);
+
+    const capped = deriveAllowanceSummary(
+      usage(),
+      billing({
+        credits: { balanceMicros: 4_000_000, reservedMicros: 0, includedRemainingMicros: 6_000_000 },
+      }),
+    );
+    expect(capped.includedMicros).toBe(4_000_000);
+    expect(capped.extraMicros).toBe(0);
+    expect(capped.showComposition).toBe(false);
+  });
+
+  test("warning compares used plus reserved share against the threshold unless exhausted", () => {
+    const near = usage({
+      usageBreakdown: { sharedCreditsMicros: 5_000_000, ownCreditsMicros: 0 },
+    });
+    const credits = {
+      balanceMicros: 3_000_000,
+      reservedMicros: 2_000_000,
+      includedRemainingMicros: 3_000_000,
+    };
+    const warned = deriveAllowanceSummary(
+      near,
+      billing({ credits, lowBalanceWarningPercent: 80 }),
+    );
+    expect(warned.usedFraction + warned.reservedFraction).toBe(7_000_000 / 8_000_000);
+    expect(warned.warning).toBe(true);
+    expect(
+      deriveAllowanceSummary(near, billing({ credits, lowBalanceWarningPercent: 90 })).warning,
+    ).toBe(false);
+    expect(
+      deriveAllowanceSummary(near, billing({ credits, lowBalanceWarningPercent: null })).warning,
+    ).toBe(false);
+
+    const exhausted = deriveAllowanceSummary(
+      near,
+      billing({
+        credits: { balanceMicros: 2_000_000, reservedMicros: 2_000_000, includedRemainingMicros: 2_000_000 },
+        lowBalanceWarningPercent: 80,
+      }),
+    );
+    expect(exhausted.exhausted).toBe(true);
+    expect(exhausted.warning).toBe(false);
+  });
+
+  test("warning compares the exact consumed share at equality and just below", () => {
+    const atThreshold = deriveAllowanceSummary(
+      usage({ usageBreakdown: { sharedCreditsMicros: 7_000_000, ownCreditsMicros: 0 } }),
+      billing({
+        credits: {
+          balanceMicros: 3_000_000,
+          reservedMicros: 1_000_000,
+          includedRemainingMicros: 3_000_000,
+        },
+        lowBalanceWarningPercent: 80,
+      }),
+    );
+    expect(atThreshold.usedMicros + atThreshold.reservedMicros).toBe(8_000_000);
+    expect(atThreshold.totalMicros).toBe(10_000_000);
+    expect(atThreshold.usedFraction + atThreshold.reservedFraction).toBeLessThan(0.8);
+    expect(atThreshold.warning).toBe(true);
+
+    const justBelow = deriveAllowanceSummary(
+      usage({ usageBreakdown: { sharedCreditsMicros: 7_000_000, ownCreditsMicros: 0 } }),
+      billing({
+        credits: {
+          balanceMicros: 3_000_000,
+          reservedMicros: 999_999,
+          includedRemainingMicros: 3_000_000,
+        },
+        lowBalanceWarningPercent: 80,
+      }),
+    );
+    expect(justBelow.usedMicros + justBelow.reservedMicros).toBe(7_999_999);
+    expect(justBelow.totalMicros).toBe(10_000_000);
+    expect(justBelow.warning).toBe(false);
   });
 
   test("reservations cannot push available below zero or fractions past one", () => {

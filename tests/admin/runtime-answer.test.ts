@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
@@ -780,5 +780,73 @@ describe("GET/PATCH /_internal_admin/api/runtime reviewSignal", () => {
     const res = await patch(db, { reviewSignal: GROUP, commentClaim: { retryMs: 30_000, maxAttempts: 1, outboxCap: 1 } });
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toContain("exactly one");
+  });
+});
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
+
+/** The SPA admin client surface this test exercises. */
+type RuntimeClient = {
+  readRuntime: () => Promise<{
+    billingLowBalanceWarnPercent: {
+      percent: number;
+      min: number;
+      max: number;
+      degraded: boolean;
+    } | null;
+  }>;
+  setBillingLowBalanceWarnPercent: (percent: number) => Promise<number>;
+};
+
+describe("runtime low-balance warning admin client round-trip", () => {
+  test("readRuntime parses the field and the setter sends the PATCH and echoes the saved number", async () => {
+    const db = fixture();
+    const seen: Array<{ method: string; body?: unknown }> = [];
+    const cookie = `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}`;
+    // Load by runtime path: a static import would pull the DOM-only SPA
+    // sources into the root typecheck program.
+    const adminApiPath = "../../src/spa/admin/api";
+    const client: RuntimeClient = await import(adminApiPath);
+    const { readRuntime, setBillingLowBalanceWarnPercent } = client;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      seen.push({ method, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+      const headers = new Headers(init?.headers);
+      headers.set("Cookie", cookie);
+      return worker.fetch(
+        new Request(`https://worker.local${String(input)}`, {
+          method,
+          headers,
+          body: init?.body ?? undefined,
+        }),
+        envFor(db),
+      );
+    }) as typeof fetch;
+
+    const initial = await readRuntime();
+    expect(initial.billingLowBalanceWarnPercent).toEqual({
+      percent: 80,
+      min: 1,
+      max: 99,
+      degraded: false,
+    });
+
+    const saved = await setBillingLowBalanceWarnPercent(65);
+    expect(saved).toBe(65);
+    expect(seen).toContainEqual({
+      method: "PATCH",
+      body: { billingLowBalanceWarnPercent: 65 },
+    });
+
+    const after = await readRuntime();
+    expect(after.billingLowBalanceWarnPercent).toEqual({
+      percent: 65,
+      min: 1,
+      max: 99,
+      degraded: false,
+    });
   });
 });

@@ -266,6 +266,7 @@ const DEFAULT_CHECK_PROGRESS = {
 
 const DEFAULT_PRO_APP_LIMIT = { value: 5, min: 1, max: 100, degraded: false };
 const DEFAULT_BILLING_GRACE = { hours: 72, min: 1, max: 720, degraded: false };
+const DEFAULT_BILLING_LOW_BALANCE = { percent: 80, min: 1, max: 99, degraded: false };
 
 const DEFAULT_ADMISSION_DROPS = {
   "pr-held": 0,
@@ -471,6 +472,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       officialWorkspaceId: null,
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
+      billingLowBalanceWarnPercent: DEFAULT_BILLING_LOW_BALANCE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
       reviewSignal: DEFAULT_REVIEW_SIGNAL,
@@ -503,6 +505,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       officialWorkspaceId: null,
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
+      billingLowBalanceWarnPercent: DEFAULT_BILLING_LOW_BALANCE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
       reviewSignal: DEFAULT_REVIEW_SIGNAL,
@@ -1578,6 +1581,109 @@ describe("PATCH /_internal_admin/api/runtime reconcile", () => {
     ]) expect((await save({ ...RECONCILE_DEFAULTS, ...fields })).status).toBe(400);
     expect((await save({})).status).toBe(400);
     expect(storedBudgets(db)).toEqual({});
+    expect(auditRows(db)).toEqual([]);
+  });
+});
+
+describe("PATCH /_internal_admin/api/runtime billingLowBalanceWarnPercent", () => {
+  test("the absent row reports the 80 percent default and the 1..99 bounds", async () => {
+    const { db } = fixture();
+    const body = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
+    expect(body.billingLowBalanceWarnPercent).toEqual(DEFAULT_BILLING_LOW_BALANCE);
+  });
+
+  test("a stored in-range row reads back; malformed and out-of-range rows degrade to the default", async () => {
+    const stored = fixture().db;
+    seed(
+      stored,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)",
+      "billing.low_balance_warn_percent",
+      "65",
+      new Date().toISOString(),
+    );
+    const storedBody = (await (await runtimeApi(stored, { method: "GET" })).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(storedBody.billingLowBalanceWarnPercent).toEqual({
+      percent: 65,
+      min: 1,
+      max: 99,
+      degraded: false,
+    });
+
+    for (const bad of ["abc", "0", "100", "7.5"]) {
+      const degraded = fixture().db;
+      seed(
+        degraded,
+        "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)",
+        "billing.low_balance_warn_percent",
+        bad,
+        new Date().toISOString(),
+      );
+      const body = (await (await runtimeApi(degraded, { method: "GET" })).json()) as Record<
+        string,
+        unknown
+      >;
+      expect(body.billingLowBalanceWarnPercent, bad).toEqual({
+        ...DEFAULT_BILLING_LOW_BALANCE,
+        degraded: true,
+      });
+    }
+  });
+
+  test("one accepted value stores, echoes and audits exactly one setting", async () => {
+    const { db } = fixture();
+    const res = await runtimeApi(db, {
+      method: "PATCH",
+      body: JSON.stringify({ billingLowBalanceWarnPercent: 60 }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ billingLowBalanceWarnPercent: 60 });
+    expect(
+      db.raw
+        .query("SELECT value FROM review_runtime_settings WHERE key = 'billing.low_balance_warn_percent'")
+        .get(),
+    ).toEqual({ value: "60" });
+    expect(auditRows(db)).toEqual([
+      {
+        action: "runtime.billing_low_balance_warn_percent.set",
+        actor_login: OPERATOR,
+        target_type: "runtime",
+        target_id: "billing.low_balance_warn_percent",
+      },
+    ]);
+    expect(auditDetails(db)).toEqual([{ before: null, after: 60 }]);
+  });
+
+  test("out-of-range or non-integer values are 400 and write nothing", async () => {
+    const { db } = fixture();
+    for (const value of [0, 100, 1.5, "80", null]) {
+      const res = await runtimeApi(db, {
+        method: "PATCH",
+        body: JSON.stringify({ billingLowBalanceWarnPercent: value }),
+      });
+      expect(res.status, JSON.stringify(value)).toBe(400);
+      expect(await res.json()).toHaveProperty("error");
+    }
+    expect(
+      db.raw
+        .query("SELECT COUNT(*) AS n FROM review_runtime_settings WHERE key = 'billing.low_balance_warn_percent'")
+        .get(),
+    ).toEqual({ n: 0 });
+    expect(auditRows(db)).toEqual([]);
+  });
+
+  test("the route refuses a body carrying a second setting beside the threshold", async () => {
+    const { db } = fixture();
+    for (const body of [
+      { billingLowBalanceWarnPercent: 70, concurrency: 40 },
+      { billingLowBalanceWarnPercent: 70, billingPastDueGraceHours: 24 },
+    ]) {
+      const res = await runtimeApi(db, { method: "PATCH", body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain("exactly one");
+    }
     expect(auditRows(db)).toEqual([]);
   });
 });

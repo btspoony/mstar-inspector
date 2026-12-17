@@ -15,8 +15,8 @@
  */
 import type { CreditLot } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
-import { FREE_PLAN_ID } from "../dashboard/entitlement";
-import { ensureBillingCatalogSnapshot } from "./billing-catalog";
+import { FREE_PLAN_ID, isFreeTierPlan } from "../dashboard/entitlement";
+import { ensureBillingCatalogSnapshot, planBillingCatalogSnapshot } from "./billing-catalog";
 import { BILLING_SQL_NOW, billingProjectionStatement } from "./billing-projection";
 import { quotaMonth } from "./quota-store";
 import type { D1Like, D1StatementLike } from "./types";
@@ -105,6 +105,108 @@ function grantEntryStatement(
   );
 }
 
+/** The read-only pending monthly Free allowance surfaced before its lot exists. */
+export type PendingFreeGrant = { amountMicros: number; expiresAt: string };
+
+/** The deterministic identity and allowance of one month's Free lot. */
+export type PlannedFreeMonthlyGrant = {
+  lotId: string;
+  month: string;
+  expiresAt: string;
+  snapshotId: string;
+  amountMicros: number;
+};
+
+/** The effective Credit position a SaaS workspace can spend or reserve at `now`. */
+export type EffectiveCreditPosition = {
+  balanceMicros: number;
+  reservedMicros: number;
+  includedRemainingMicros: number;
+  pendingFreeGrant: PendingFreeGrant | null;
+};
+
+function currentFreeLot(
+  workspaceId: string,
+  now: Date,
+): { lotId: string; month: string; expiresAt: string } {
+  const month = quotaMonth(now);
+  return { lotId: `free:${workspaceId}:${month.month}`, month: month.month, expiresAt: month.endIso };
+}
+
+/**
+ * The Free monthly grant this workspace would receive at `now`, computed
+ * through the catalog planner WITHOUT executing its statements. The mint uses
+ * this same identity, so display and grant cannot diverge, and a read-only
+ * caller never creates a catalog version, lot, entry or projection row.
+ */
+export async function planFreeMonthlyGrant(
+  db: D1Like,
+  workspaceId: string,
+  now: Date = new Date(),
+): Promise<PlannedFreeMonthlyGrant> {
+  const { lotId, month, expiresAt } = currentFreeLot(workspaceId, now);
+  const planned = await planBillingCatalogSnapshot(db, FREE_PLAN_ID, now.toISOString(), now);
+  const amountMicros = planned.version.includedCreditMicros;
+  if (amountMicros === null) {
+    throw new Error(
+      `free credit grant cannot price '${workspaceId}': plan '${FREE_PLAN_ID}' publishes no included allowance`,
+    );
+  }
+  return { lotId, month, expiresAt, snapshotId: planned.version.id, amountMicros };
+}
+
+/**
+ * The workspace's effective Credit position at `now`, read-only: the live
+ * unexpired lot remainder and active holds, plus the planned current-month
+ * Free grant for a Free plan whose month lot row does not exist yet.
+ *
+ * The pending grant is what preflight would mint before reserving, so the
+ * displayed balance minus reserved equals authorizable Credits; no statement
+ * here writes a catalog version, lot, ledger entry or projection row.
+ */
+export async function resolveEffectiveCreditPosition(
+  db: D1Like,
+  workspaceId: string,
+  planId: string | null | undefined,
+  now: Date = new Date(),
+): Promise<EffectiveCreditPosition> {
+  const at = now.toISOString();
+  const { lotId } = currentFreeLot(workspaceId, now);
+  const row = await db
+    .prepare(
+      `SELECT
+         (SELECT CAST(COALESCE(SUM(remaining_micros), 0) AS TEXT) FROM billing_credit_lots
+           WHERE workspace_id = ?1 AND remaining_micros > 0
+             AND (expires_at IS NULL OR expires_at > ?2)) AS balance,
+         (SELECT CAST(COALESCE(SUM(amount_micros), 0) AS TEXT) FROM billing_credit_holds
+           WHERE workspace_id = ?1 AND status = 'active') AS reserved,
+         (SELECT CAST(COALESCE(SUM(remaining_micros), 0) AS TEXT) FROM billing_credit_lots
+           WHERE workspace_id = ?1 AND source IN ('free', 'subscription')
+             AND remaining_micros > 0
+             AND (expires_at IS NULL OR expires_at > ?2)) AS included,
+         (SELECT COUNT(*) FROM billing_credit_lots WHERE id = ?3) AS free_lot`,
+    )
+    .bind(workspaceId, at, lotId)
+    .first<{ balance: string; reserved: string; included: string; free_lot: number }>();
+  const reservedMicros = exactMicros(row?.reserved ?? "0", "reserved");
+  let balanceMicros = exactMicros(row?.balance ?? "0", "balance");
+  let includedRemainingMicros = exactMicros(row?.included ?? "0", "included");
+  let pendingFreeGrant: PendingFreeGrant | null = null;
+
+  if (isFreeTierPlan(planId) && Number(row?.free_lot ?? 0) === 0) {
+    const grant = await planFreeMonthlyGrant(db, workspaceId, now);
+    const nextBalance = BigInt(balanceMicros) + BigInt(grant.amountMicros);
+    const nextIncluded = BigInt(includedRemainingMicros) + BigInt(grant.amountMicros);
+    if (nextBalance > MAX_SAFE_MICROS || nextIncluded > MAX_SAFE_MICROS) {
+      throw new Error("effective credit position is outside the safe integer micro-Credit domain");
+    }
+    balanceMicros = Number(nextBalance);
+    includedRemainingMicros = Number(nextIncluded);
+    pendingFreeGrant = { amountMicros: grant.amountMicros, expiresAt: grant.expiresAt };
+  }
+  return { balanceMicros, reservedMicros, includedRemainingMicros, pendingFreeGrant };
+}
+
 /**
  * The Free monthly lot for the UTC calendar month `now` falls in.
  *
@@ -120,8 +222,7 @@ export async function ensureFreeCreditGrant(
   workspaceId: string,
   now: Date = new Date(),
 ): Promise<CreditLot> {
-  const month = quotaMonth(now);
-  const lotId = `free:${workspaceId}:${month.month}`;
+  const { lotId, month, expiresAt } = currentFreeLot(workspaceId, now);
   const existing = await readLot(db, lotId);
   if (existing !== null) return existing;
 
@@ -155,9 +256,9 @@ export async function ensureFreeCreditGrant(
       lotId,
       workspaceId,
       granted,
-      month.endIso,
+      expiresAt,
       snapshot.id,
-      month.month,
+      month,
       at,
       FREE_PLAN_ID,
       Number.MAX_SAFE_INTEGER,

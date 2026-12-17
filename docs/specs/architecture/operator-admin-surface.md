@@ -339,7 +339,7 @@ audit rows.
 
 ### 3.8 Billing settings and Credits grants
 
-Two operator controls sit on the existing platform settings and audit surfaces. Neither reads or writes a payment provider.
+The operator controls sit on the existing platform settings and audit surfaces. None reads or writes a payment provider.
 
 `PATCH /_internal_admin/api/runtime` accepts the single-setting body
 `{ billingPastDueGraceHours: number }` alongside its other single-setting
@@ -352,6 +352,29 @@ audit row in the same batch. `GET .../api/runtime` reports
 marked degraded rather than refusing the console. The setting is read when a
 canonical `subscription.past_due` event is applied, which then pins that
 event's `grace_until`; a later setting change affects future events only.
+
+`PATCH /_internal_admin/api/runtime` also accepts the single-setting body
+`{ billingLowBalanceWarnPercent: number }`, an integer in `1..99`
+(`BILLING_LOW_BALANCE_WARN_PERCENT_MIN..MAX`); a missing, non-number,
+fractional or out-of-range value is 400 and writes nothing. The stored key is
+`billing.low_balance_warn_percent` (`BILLING_LOW_BALANCE_WARN_PERCENT_KEY`) in
+`review_runtime_settings`, written with its audit row in the same batch: action
+`runtime.billing_low_balance_warn_percent.set`, `target_type` `runtime`,
+`target_id` `billing.low_balance_warn_percent` and `detail_json`
+`{"before":<stored|null>,"after":<value>}`. `GET .../api/runtime` reports
+`billingLowBalanceWarnPercent: { percent, min, max, degraded }` from
+`parseBillingLowBalanceWarnPercent`: an absent row reads the default `80`
+(`BILLING_LOW_BALANCE_WARN_PERCENT_DEFAULT`) with `degraded: false`, while a
+malformed, out-of-range or unreadable row reads `80` with `degraded: true`
+rather than refusing the console. `getBillingLowBalanceWarnPercent` reads the
+same key for the tenant `GET /api/billing` response field
+`lowBalanceWarningPercent`; the Plan & Usage view warns when the used plus
+reserved share of total Credits is at or above that percentage and available
+Credits are still positive. The Runtime page (`src/spa/admin/RuntimePage.tsx`)
+renders a low-balance warning card with the accepted range, a degraded-read
+notice, the numeric input, one save action, and success/error feedback. A later
+threshold change applies to subsequent reads and never rewrites a stored lot,
+ledger row or billing response in flight.
 
 `POST /_internal_admin/api/workspaces/:id/credit-grants` accepts
 `{ amountMicros, expiresAt?, reason }`. The amount is a positive safe integer of
@@ -428,8 +451,9 @@ Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COL
 Written for: flag toggles, workspace plan changes
 (`workspace.plan.set`, §3.8), quota publication
 (`quota.profile.create`, §3.7), Credits grants
-(`workspace.credit.grant`, §3.8), the billing grace setting
-(`runtime.billing_past_due_grace.set`, §3.8), the scheduling runtime writes
+(`workspace.credit.grant`, §3.8), the billing grace and low-balance threshold
+settings (`runtime.billing_past_due_grace.set` and
+`runtime.billing_low_balance_warn_percent.set`, §3.8), the scheduling runtime writes
 (`runtime.concurrency.workspace_default.set` with `target_type` `runtime` and
 `target_id` `review.concurrency.workspace_default`, §3.9; and
 `runtime.multi_push.set` with `target_type` `runtime` and `target_id`
@@ -530,12 +554,12 @@ string — the mode is a separate conjunct.
   parsers/readers/writers and the key-domain registry.
 - `src/dashboard/apps-store.ts`: the bot-scope transition and its audit row.
 - `src/admin/quota-versions.ts`: quota version snapshot, impact preview, publication validation and atomic audit write.
-- `src/admin/index.ts` billing branches: the `billingPastDueGraceHours` runtime setting and the `POST /api/workspaces/:id/credit-grants` comp-grant writer.
+- `src/admin/index.ts` billing branches: the `billingPastDueGraceHours` and `billingLowBalanceWarnPercent` runtime settings and the `POST /api/workspaces/:id/credit-grants` comp-grant writer.
 - `src/admin/index.ts` runtime branches: the `workspaceConcurrency` and `multiPush` GET/PATCH groups (§3.9).
 - `src/pipeline/concurrency-reader.ts` and `src/pipeline/multi-push-settings-reader.ts`: the admission readers over the platform scheduling keys.
-- `src/spa/admin/RuntimePage.tsx`: the Runtime console workspace-default concurrency and multi-push cards (§3.9).
+- `src/spa/admin/RuntimePage.tsx`: the Runtime console workspace-default concurrency and multi-push cards (§3.9) and the low-balance warning card (§3.8).
 - `src/store/billing-events.ts`: `applyOperatorPlanOverride` and `applyOperatorCreditGrant` (the two operator billing writers, each one audited canonical event).
-- `src/dashboard/runtime-config-store.ts`: `billing.past_due_grace_hours`, `parseBillingPastDueGrace`, `setBillingPastDueGrace`.
+- `src/dashboard/runtime-config-store.ts`: `billing.past_due_grace_hours`, `parseBillingPastDueGrace`, `setBillingPastDueGrace`; `billing.low_balance_warn_percent`, `BILLING_LOW_BALANCE_WARN_PERCENT_KEY`, `parseBillingLowBalanceWarnPercent`, `getBillingLowBalanceWarnPercent`, `setBillingLowBalanceWarnPercent`.
 - `src/store/quota-store.ts`: profile projection/decoding, judging selection and shared quota arithmetic.
 - `migrations/0142_billing_catalog_inbox_ledger.sql` and `migrations/0143_quota_byok_rate.sql`: the business billing schema and the versioned `byok_rate_bps` column.
 - `migrations/0063_quota_profiles.sql`: append-only profiles, per-plan ceilings and unique version/effective date constraints.
@@ -546,4 +570,4 @@ string — the mode is a separate conjunct.
 
 ## Change obligations
 
-Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the BYOK rate field, a comp-grant writer, or the plan-override path — updates this page and [billing and Credits](billing-and-credits.md) together.
+Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the low-balance threshold key or bounds, the BYOK rate field, a comp-grant writer, or the plan-override path — updates this page and [billing and Credits](billing-and-credits.md) together.

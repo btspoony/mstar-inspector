@@ -371,9 +371,9 @@ function SaasPlanUsage({
         }
       />
       <NoticeRegion notice={notice} />
-      {metered ? (
+      {metered || allowance.exhausted || allowance.warning ? (
         <div className="flex flex-col gap-(--spacing-3)">
-          {subscription.paymentStatus === "past_due" ? (
+          {metered && subscription.paymentStatus === "past_due" ? (
             <PageNotice
               kind="warn"
               message={
@@ -383,7 +383,7 @@ function SaasPlanUsage({
               }
             />
           ) : null}
-          {subscription.cancelAtPeriodEnd ? (
+          {metered && subscription.cancelAtPeriodEnd ? (
             <PageNotice
               kind="warn"
               message={
@@ -395,6 +395,9 @@ function SaasPlanUsage({
           ) : null}
           {allowance.exhausted ? (
             <PageNotice kind="error" message={t(locale, "workspace.planUsageExhausted")} />
+          ) : null}
+          {allowance.warning && !allowance.exhausted ? (
+            <PageNotice kind="warn" message={t(locale, "workspace.planUsageLowBalance")} />
           ) : null}
         </div>
       ) : null}
@@ -486,6 +489,14 @@ function AllowanceCard({ locale, allowance }: { locale: Locale; allowance: Allow
               </span>
             ) : null}
           </div>
+          {allowance.showComposition ? (
+            <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) tabular-nums text-(--text-muted)">
+              {t(locale, "workspace.planUsageComposition", {
+                included: formatCreditMicros(allowance.includedMicros),
+                extra: formatCreditMicros(allowance.extraMicros),
+              })}
+            </p>
+          ) : null}
         </div>
       </GroupCardBody>
     </GroupCard>
@@ -619,6 +630,7 @@ function AccountingTooltip({ locale }: { locale: Locale }) {
 }
 
 function RecordsCard({ locale, billing }: { locale: Locale; billing: BillingRead }) {
+  const pending = billing.pendingFreeGrant;
   return (
     <GroupCard data-slot="plan-usage-records">
       <GroupCardHeader title={t(locale, "workspace.planUsageRecordsHeading")} />
@@ -628,12 +640,33 @@ function RecordsCard({ locale, billing }: { locale: Locale; billing: BillingRead
             <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
               {t(locale, "workspace.billingLotsHeading")}
             </p>
-            {billing.lots.length === 0 ? (
+            {billing.lots.length === 0 && pending === null ? (
               <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)">
                 {t(locale, "workspace.billingLotsEmpty")}
               </p>
             ) : (
               <ul className="m-0 flex list-none flex-col p-0">
+                {pending !== null ? (
+                  <li
+                    data-slot="pending-free-grant"
+                    className="flex flex-col gap-(--spacing-1) border-b border-(--border-subtle) py-(--spacing-3) last:border-b-0"
+                  >
+                    <div className="flex flex-wrap items-baseline gap-(--spacing-3)">
+                      <span className="text-sm text-(--text-primary)">
+                        {t(locale, "workspace.billingPendingFreeGrant")}
+                      </span>
+                      <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
+                        {formatCreditMicros(pending.amountMicros)}
+                      </span>
+                      <span className="ml-auto text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
+                        {`${t(locale, "workspace.billingLotExpires")} ${day(pending.expiresAt) ?? pending.expiresAt}`}
+                      </span>
+                    </div>
+                    <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+                      {t(locale, "workspace.billingPendingFreeGrantHint")}
+                    </p>
+                  </li>
+                ) : null}
                 {billing.lots.map((lot) => (
                   <li
                     key={lot.id}

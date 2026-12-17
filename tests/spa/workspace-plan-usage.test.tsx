@@ -257,6 +257,118 @@ describe("WorkspacePlanUsage — commercial states", () => {
     }
   });
 
+  test("Free pending allowance replaces empty lots with amount, expiry and auto-activation copy", async () => {
+    const view = await mount({
+      locale: "zh_CN",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "free", name: "Free" },
+          sharedBot: "not-in-plan",
+          sharedReviews: 0,
+          ownReviews: 0,
+          usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+        }),
+        billing: billingPayload({
+          plan: { id: "free", name: "Free" },
+          credits: {
+            balanceMicros: 100_000_000,
+            reservedMicros: 0,
+            includedRemainingMicros: 100_000_000,
+          },
+          lots: [],
+          pendingFreeGrant: {
+            amountMicros: 100_000_000,
+            expiresAt: "2026-12-01T00:00:00.000Z",
+          },
+        }),
+      }),
+    });
+    try {
+      const text = view.text();
+      expect(text).toContain(t("zh_CN", "workspace.billingPendingFreeGrant"));
+      expect(text).toContain("100.00 Credits");
+      expect(text).toContain(t("zh_CN", "workspace.billingLotExpires"));
+      expect(text).toContain("2026-12-01");
+      expect(text).toContain(t("zh_CN", "workspace.billingPendingFreeGrantHint"));
+      expect(text).not.toContain(t("zh_CN", "workspace.billingLotsEmpty"));
+      expect(text).not.toContain(t("zh_CN", "workspace.planUsageComposition"));
+      expect(text).not.toContain(t("zh_CN", "workspace.planUsageLowBalance"));
+      expect(text).not.toContain(t("zh_CN", "workspace.planUsageExhausted"));
+      expect(text).not.toMatch(/\bRP\b/);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("extra balance shows composition and configured low-balance warning only at threshold", async () => {
+    const respond = (lowBalanceWarningPercent: number) =>
+      defaultHandler({
+        billing: billingPayload({
+          credits: {
+            balanceMicros: 100_000_000,
+            reservedMicros: 5_000_000,
+            includedRemainingMicros: 70_000_000,
+          },
+          lowBalanceWarningPercent,
+        }),
+      });
+    const warned = await mount({ locale: "zh_CN", respond: respond(10) });
+    try {
+      const text = warned.text();
+      expect(text).toContain(
+        t("zh_CN", "workspace.planUsageComposition", {
+          included: "70.00 Credits",
+          extra: "30.00 Credits",
+        }),
+      );
+      expect(text).toContain(t("zh_CN", "workspace.planUsageLowBalance"));
+      expect(text).not.toContain(t("zh_CN", "workspace.planUsageExhausted"));
+      expect(text).not.toMatch(/\bRP\b/);
+    } finally {
+      await warned.close();
+    }
+
+    const quiet = await mount({ locale: "zh_CN", respond: respond(90) });
+    try {
+      expect(quiet.text()).toContain(t("zh_CN", "workspace.planUsageComposition", {
+        included: "70.00 Credits",
+        extra: "30.00 Credits",
+      }));
+      expect(quiet.text()).not.toContain(t("zh_CN", "workspace.planUsageLowBalance"));
+    } finally {
+      await quiet.close();
+    }
+  });
+
+  test("Free exhausted shows the error notice and suppresses the low-balance warning", async () => {
+    const view = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "free", name: "Free" },
+          sharedBot: "not-in-plan",
+          sharedReviews: 0,
+          ownReviews: 3,
+          usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 100_000_000 },
+        }),
+        billing: billingPayload({
+          plan: { id: "free", name: "Free" },
+          credits: { balanceMicros: 0, reservedMicros: 0, includedRemainingMicros: 0 },
+          lots: [],
+          lowBalanceWarningPercent: 80,
+        }),
+      }),
+    });
+    try {
+      const text = view.text();
+      expect(text).toContain(t("en", "workspace.planUsageExhausted"));
+      expect(text).not.toContain(t("en", "workspace.planUsageLowBalance"));
+      expect(text).not.toMatch(/\bRP\b/);
+    } finally {
+      await view.close();
+    }
+  });
+
   test("Pro shows plan/status/period, manage + overflow, allowance, reserved note, both usage rows and records", async () => {
     const view = await mount({ locale: "en" });
     try {

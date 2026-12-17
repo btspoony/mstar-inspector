@@ -3267,6 +3267,8 @@ export type BillingRead = {
   plan: BillingPlanRef;
   subscription: BillingSubscriptionState;
   credits: BillingCreditBalance;
+  pendingFreeGrant: { amountMicros: number; expiresAt: string } | null;
+  lowBalanceWarningPercent: number | null;
   lots: BillingLotRow[];
   ledger: BillingLedgerRow[];
 };
@@ -3345,6 +3347,22 @@ export function parseBillingRead(data: unknown): BillingRead | null {
   ) {
     return null;
   }
+  let pendingFreeGrant: BillingRead["pendingFreeGrant"] = null;
+  if (data.pendingFreeGrant !== undefined && data.pendingFreeGrant !== null) {
+    const raw = data.pendingFreeGrant;
+    if (!isRecord(raw)) return null;
+    const { amountMicros, expiresAt } = raw;
+    if (!isCreditMicros(amountMicros) || typeof expiresAt !== "string" || expiresAt.trim() === "") {
+      return null;
+    }
+    pendingFreeGrant = { amountMicros, expiresAt };
+  }
+  let lowBalanceWarningPercent: number | null = null;
+  if (data.lowBalanceWarningPercent !== undefined && data.lowBalanceWarningPercent !== null) {
+    const raw = data.lowBalanceWarningPercent;
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > 99) return null;
+    lowBalanceWarningPercent = raw;
+  }
   if (!Array.isArray(data.lots) || !Array.isArray(data.ledger)) return null;
   const lots: BillingLotRow[] = [];
   for (const entry of data.lots) {
@@ -3369,6 +3387,8 @@ export function parseBillingRead(data: unknown): BillingRead | null {
       graceUntil,
     },
     credits: { balanceMicros, reservedMicros, includedRemainingMicros },
+    pendingFreeGrant,
+    lowBalanceWarningPercent,
     lots,
     ledger,
   };

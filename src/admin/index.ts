@@ -11,6 +11,8 @@ import {
 import { listAllActiveSupportGrants } from "../dashboard/operator-store";
 import { retryLifecycleWork as retryLifecycleRow } from "../store/finding-lifecycle";
 import {
+  BILLING_LOW_BALANCE_WARN_PERCENT_MAX,
+  BILLING_LOW_BALANCE_WARN_PERCENT_MIN,
   BILLING_PAST_DUE_GRACE_MAX,
   BILLING_PAST_DUE_GRACE_MIN,
   CHECK_TERMINALIZE_MAX,
@@ -61,6 +63,7 @@ import {
   WORKSPACE_CONCURRENCY_MAX,
   getMaintenanceMode,
   isConcurrencyValue,
+  parseBillingLowBalanceWarnPercent,
   parseBillingPastDueGrace,
   parseCheckBudgets,
   parseCheckProgress,
@@ -85,6 +88,7 @@ import {
   parseWorkspaceConcurrency,
   resolveReviewRunState,
   runtimeSettingsStatement,
+  setBillingLowBalanceWarnPercent,
   setBillingPastDueGrace,
   setCheckBudgets,
   setCheckProgressIntervalMs,
@@ -375,6 +379,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const multiPush = parseMultiPushSettings(settings);
   const proLimit = parseProAppLimit(settings);
   const billingGrace = parseBillingPastDueGrace(settings);
+  const lowBalanceWarn = parseBillingLowBalanceWarnPercent(settings);
   const budgets = parseCheckBudgets(settings);
   const claim = parseCommentClaimSettings(settings);
   const signal = parseReviewSignalSettings(settings);
@@ -426,6 +431,12 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       min: BILLING_PAST_DUE_GRACE_MIN,
       max: BILLING_PAST_DUE_GRACE_MAX,
       degraded: billingGrace.degraded,
+    },
+    billingLowBalanceWarnPercent: {
+      percent: lowBalanceWarn.percent,
+      min: BILLING_LOW_BALANCE_WARN_PERCENT_MIN,
+      max: BILLING_LOW_BALANCE_WARN_PERCENT_MAX,
+      degraded: lowBalanceWarn.degraded,
     },
     checkBudgets: {
       terminalizeMs: budgets.terminalizeMs,
@@ -642,6 +653,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawSeatSettings: unknown;
   let rawProAppLimit: unknown;
   let rawBillingGrace: unknown;
+  let rawBillingLowBalanceWarn: unknown;
   try {
     const body = (await c.req.json()) as {
       concurrency?: unknown;
@@ -665,6 +677,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       seatSettings?: unknown;
       proAppLimit?: unknown;
       billingPastDueGraceHours?: unknown;
+      billingLowBalanceWarnPercent?: unknown;
     };
     concurrency = body.concurrency;
     rawWorkspaceConcurrency = body.workspaceConcurrency;
@@ -687,6 +700,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawSeatSettings = body.seatSettings;
     rawProAppLimit = body.proAppLimit;
     rawBillingGrace = body.billingPastDueGraceHours;
+    rawBillingLowBalanceWarn = body.billingLowBalanceWarnPercent;
   } catch {
   }
   if (rawRouteWorkflow !== undefined) {
@@ -720,12 +734,13 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawSeatSettings,
       rawProAppLimit,
       rawBillingGrace,
+      rawBillingLowBalanceWarn,
     ].filter((value) => value !== undefined).length > 1
   ) {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours",
+          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours | billingLowBalanceWarnPercent",
       },
       400,
     );
@@ -1063,6 +1078,28 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     try {
       return c.json({
         billingPastDueGraceHours: await setBillingPastDueGrace(db, rawBillingGrace, login),
+      });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawBillingLowBalanceWarn !== undefined) {
+    if (typeof rawBillingLowBalanceWarn !== "number") {
+      return c.json(
+        {
+          error: `body must be { billingLowBalanceWarnPercent: <integer in ${BILLING_LOW_BALANCE_WARN_PERCENT_MIN}..${BILLING_LOW_BALANCE_WARN_PERCENT_MAX}> }`,
+        },
+        400,
+      );
+    }
+    try {
+      return c.json({
+        billingLowBalanceWarnPercent: await setBillingLowBalanceWarnPercent(
+          db,
+          rawBillingLowBalanceWarn,
+          login,
+        ),
       });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
