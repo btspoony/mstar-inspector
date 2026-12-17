@@ -538,4 +538,53 @@ describe("GET /_internal_admin/api/billing/plans", () => {
     });
     expect(conflict.status).toBe(409);
   });
+
+  test("a BYOK rate change invalidates the preview and writes no snapshot", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    await adminRequest(db, "/api/billing/plans/pro/pricing", {
+      method: "PATCH",
+      body: { monthlyPriceCents: 1200 },
+    });
+    const digest = await previewDigest(db, { planId: "pro" });
+    db.raw.prepare("UPDATE quota_profiles SET byok_rate_bps = 900").run();
+
+    const refused = await adminRequest(db, "/api/billing/catalog/publish", {
+      method: "POST",
+      body: { planId: "pro", confirm: true, previewDigest: digest },
+    });
+    expect(refused.status).toBe(409);
+    expect(await errorCode(refused)).toBe("billing_catalog_preview_stale");
+    expect(snapshotCount(db)).toBe(0);
+  });
+
+  test("an audit failure rolls back the publish batch", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    await adminRequest(db, "/api/billing/plans/pro/pricing", {
+      method: "PATCH",
+      body: { monthlyPriceCents: 1200 },
+    });
+    const digest = await previewDigest(db, { planId: "pro" });
+    db.raw
+      .prepare(
+        "CREATE TRIGGER fail_catalog_audit BEFORE INSERT ON platform_audit_events BEGIN SELECT RAISE(ABORT, 'audit failure'); END;",
+      )
+      .run();
+
+    const failed = await adminRequest(db, "/api/billing/catalog/publish", {
+      method: "POST",
+      body: { planId: "pro", confirm: true, previewDigest: digest },
+    });
+    expect(failed.status).toBe(500);
+    expect(snapshotCount(db)).toBe(0);
+
+    db.raw.prepare("DROP TRIGGER fail_catalog_audit").run();
+    const retried = await adminRequest(db, "/api/billing/catalog/publish", {
+      method: "POST",
+      body: { planId: "pro", confirm: true, previewDigest: digest },
+    });
+    expect(retried.status).toBe(200);
+    expect(snapshotCount(db)).toBe(1);
+  });
 });

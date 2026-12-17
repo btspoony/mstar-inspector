@@ -1548,24 +1548,6 @@ function billingCatalogRefusal(c: AdminContext, refusal: CatalogPublishRefusal):
   return c.json({ error: `billing_${refusal.kind}`, planId: refusal.planId }, 409);
 }
 
-async function auditBillingCatalogAction(
-  db: AdminPrimaryDb,
-  login: string,
-  action: string,
-  targetId: string,
-  detail: unknown,
-  now: string,
-): Promise<void> {
-  await db
-    .prepare(
-      `INSERT INTO platform_audit_events
-         (id, actor_login, action, target_type, target_id, detail_json, created_at)
-       VALUES (?, ?, ?, 'billing_catalog', ?, ?, ?)`,
-    )
-    .bind(crypto.randomUUID(), login, action, targetId, JSON.stringify(detail), now)
-    .run();
-}
-
 /**
  * `POST /api/billing/catalog/publish` — explicit, idempotent publication of
  * the immutable catalog snapshots from the current environment's `plans` rows.
@@ -1619,19 +1601,16 @@ async function publishBillingCatalogSnapshot(c: AdminContext): Promise<Response>
   if (typeof body.previewDigest !== "string" || !/^[0-9a-f]{64}$/.test(body.previewDigest)) {
     return c.json({ error: "preview_required" }, 400);
   }
-  const outcome = await publishBillingCatalog(db, now, { planId, previewDigest: body.previewDigest });
+  const outcome = await publishBillingCatalog(db, now, {
+    planId,
+    previewDigest: body.previewDigest,
+    actorLogin: login,
+    auditId: crypto.randomUUID(),
+  });
   if (outcome.kind === "preview_stale") {
     return c.json({ error: "billing_catalog_preview_stale" }, 409);
   }
   if (outcome.kind !== "ok") return billingCatalogRefusal(c, outcome);
-  await auditBillingCatalogAction(
-    db,
-    login,
-    "billing.catalog.publish",
-    planId ?? "all",
-    { plans: outcome.plans.map(({ planId: id, catalogVersionId }) => ({ planId: id, catalogVersionId })) },
-    now.toISOString(),
-  );
   return c.json({ dryRun: false, plans: outcome.plans });
 }
 
@@ -1684,20 +1663,16 @@ async function setBillingPlanPricing(c: AdminContext): Promise<Response> {
   ) {
     return c.json({ error: "monthlyPriceCents must be a non-negative safe integer" }, 400);
   }
-  const outcome = await setBillingPlanPrice(db, planId, monthlyPriceCents);
+  const outcome = await setBillingPlanPrice(db, planId, monthlyPriceCents, {
+    actorLogin: login,
+    now: new Date().toISOString(),
+    auditId: crypto.randomUUID(),
+  });
   if (outcome.kind === "unknown_plan") return c.json({ error: "unknown_plan", planId }, 404);
   if (outcome.kind === "plan_frozen") return c.json({ error: "billing_plan_frozen", planId }, 409);
   if (outcome.kind === "plan_not_sellable") {
     return c.json({ error: "billing_plan_not_sellable", planId }, 409);
   }
-  await auditBillingCatalogAction(
-    db,
-    login,
-    "billing.plan_price.set",
-    planId,
-    { monthlyPriceCents },
-    new Date().toISOString(),
-  );
   return c.json({ planId, monthlyPriceCents });
 }
 

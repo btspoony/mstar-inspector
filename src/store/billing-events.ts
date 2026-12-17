@@ -2498,7 +2498,15 @@ export async function applyOperatorCreditGrant(
     }
     if (outcome.kind === "conflict") {
       if (input.intentKey !== undefined) {
-        return { status: "refused", reason: "intent key reused with different grant facts" };
+        const existing = await db
+          .prepare(
+            `SELECT 1 AS present FROM billing_events WHERE source = 'operator' AND source_event_id = ?1`,
+          )
+          .bind(sourceEventId)
+          .first<{ present: number }>();
+        if (existing !== null) {
+          return { status: "refused", reason: "intent key reused with different grant facts" };
+        }
       }
       continue;
     }

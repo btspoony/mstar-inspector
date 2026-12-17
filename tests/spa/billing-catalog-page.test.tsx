@@ -110,6 +110,8 @@ const PUBLISH_PLAN = {
   sharedBotAllowed: true,
   includedCreditMicros: 1_000_000_000,
   creditsUnlimited: false,
+  rpPerCredit: 20,
+  byokRateBps: 500,
 };
 
 function row(surface: Surface, planId: string): DomElement | null {

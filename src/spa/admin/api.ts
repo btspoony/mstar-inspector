@@ -1458,6 +1458,8 @@ export type BillingCatalogPublishPlan = {
   sharedBotAllowed: boolean;
   includedCreditMicros: number | null;
   creditsUnlimited: boolean;
+  rpPerCredit: number;
+  byokRateBps: number;
   willPublish?: boolean;
 };
 export type BillingCatalogPublishResult = {
@@ -1477,6 +1479,8 @@ function catalogPublishPlanOf(row: Json): BillingCatalogPublishPlan {
     sharedBotAllowed: bool(row, "sharedBotAllowed"),
     includedCreditMicros: maybeNum(row, "includedCreditMicros"),
     creditsUnlimited: bool(row, "creditsUnlimited"),
+    rpPerCredit: num(row, "rpPerCredit"),
+    byokRateBps: num(row, "byokRateBps"),
   };
   if (row.willPublish === undefined) return base;
   if (typeof row.willPublish !== "boolean") {
