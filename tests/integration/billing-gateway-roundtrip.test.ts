@@ -11,7 +11,7 @@
  *
  * Offline only: no provider, deployment, webhook or real credential is used.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
@@ -86,9 +86,14 @@ const enc = new TextEncoder();
 
 let disposeBillingDb: (() => Promise<void>) | null = null;
 
+// Each test boots a fresh Miniflare D1 and replays all migrations; the 5s bun
+// default is too tight when CI shards start several Miniflare instances at once.
+setDefaultTimeout(30_000);
+
 afterEach(async () => {
-  await disposeBillingDb?.();
+  const dispose = disposeBillingDb;
   disposeBillingDb = null;
+  await dispose?.();
 });
 
 /**
@@ -96,8 +101,12 @@ afterEach(async () => {
  * chain. A new instance per test keeps every scenario on an empty authority.
  */
 async function freshDb(): Promise<D1Database> {
+  // Release the previous Miniflare before booting the next one so a test never
+  // keeps two workers alive at once.
+  const previous = disposeBillingDb;
+  disposeBillingDb = null;
+  await previous?.();
   const opened = await openBillingDb();
-  await disposeBillingDb?.();
   disposeBillingDb = opened.dispose;
   return opened.db;
 }
