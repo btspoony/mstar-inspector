@@ -20,6 +20,7 @@ import type {
 } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { quoteBillingCatalog, quoteBillingPlan } from "../store/billing-catalog";
+import { resolveEffectiveCreditPosition } from "../store/billing-credits";
 import { readWorkspaceBillingProjection } from "../store/billing-projection";
 import { readD1Bookmark, sessionForRead } from "../store/d1-session";
 import type { D1Like } from "../store/types";
@@ -27,7 +28,7 @@ import { billingGatewayConfig, createBillingGatewayClient } from "../worker/bill
 import { deploymentModeOf } from "../worker/env";
 import { effectiveAppCap, PRO_PLAN_ID, resolveWorkspacePlan } from "./entitlement";
 import { canManageRole, requireMember, tenantNotFound, type DashboardContext } from "./index";
-import { getProAppLimit } from "./runtime-config-store";
+import { getBillingLowBalanceWarnPercent, getProAppLimit } from "./runtime-config-store";
 import { base64urlDecode, base64urlEncode } from "./session";
 
 /** How many lot summaries and ledger entries one read returns. */
@@ -211,11 +212,13 @@ type LedgerRow = {
 /**
  * The tenant's own Credits and subscription position.
  *
- * Amounts come from the Task 5 projection, which is the display read model;
- * nothing here decides entitlement. A workspace with no projection row has had
- * no commercial activity yet, so its balances are zero. The plan is the LIVE
- * resolver's answer, exactly like the review-usage read: a replica may still
- * carry the previous plan. Only Credits are exposed — RP stays internal.
+ * The Credits are the effective position read live through the same planner
+ * preflight uses, so a Free workspace whose current-month lot is not minted
+ * still shows its pending allowance — and nothing here writes. The projection
+ * remains the source for subscription display fields and `updatedAt`. The plan
+ * is the LIVE resolver's answer, exactly like the review-usage read: a replica
+ * may still carry the previous plan. Only Credits are exposed — RP stays
+ * internal.
  */
 export async function billingReadRoute(c: DashboardContext): Promise<Response> {
   if (deploymentModeOf(c.env.DEPLOYMENT_MODE) !== "saas") return await tenantNotFound(c);
@@ -223,10 +226,12 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
   if (!member.ok) return member.response;
   const workspaceId = member.scope.workspaceId;
   const readDb = sessionForRead(member.db, readD1Bookmark(c));
+  const now = new Date();
+  const plan = await resolveWorkspacePlan(member.db, workspaceId, "saas", { includeAppCaps: false });
 
-  const [plan, stored, lots, ledger] = await Promise.all([
-    resolveWorkspacePlan(member.db, workspaceId, "saas", { includeAppCaps: false }),
+  const [stored, position, lots, ledger, lowBalanceWarn] = await Promise.all([
     readWorkspaceBillingProjection(readDb, workspaceId),
+    resolveEffectiveCreditPosition(readDb, workspaceId, plan.id, now),
     readDb
       .prepare(
         `SELECT id, source, granted_micros, remaining_micros, expires_at, created_at
@@ -241,6 +246,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
       .prepare(LEDGER_HISTORY_SQL)
       .bind(workspaceId, LEDGER_LIMIT)
       .all<LedgerRow>(),
+    getBillingLowBalanceWarnPercent(readDb),
   ]);
 
   return c.json({
@@ -256,10 +262,12 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
       catalogVersionId: stored?.catalogVersionId ?? null,
     },
     credits: {
-      balanceMicros: stored?.balanceMicros ?? 0,
-      reservedMicros: stored?.reservedMicros ?? 0,
-      includedRemainingMicros: stored?.includedRemainingMicros ?? 0,
+      balanceMicros: position.balanceMicros,
+      reservedMicros: position.reservedMicros,
+      includedRemainingMicros: position.includedRemainingMicros,
     },
+    pendingFreeGrant: position.pendingFreeGrant,
+    lowBalanceWarningPercent: lowBalanceWarn.percent,
     lots: lots.results.map((row) => ({
       id: row.id,
       source: row.source,

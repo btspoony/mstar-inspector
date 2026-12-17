@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import { createWorkspace } from "../../src/dashboard/workspace-store";
-import { readCreditBalance } from "../../src/store/billing-credits";
+import {
+  planFreeMonthlyGrant,
+  readCreditBalance,
+  resolveEffectiveCreditPosition,
+} from "../../src/store/billing-credits";
 import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
 import {
   authorizeReviewExecution,
@@ -508,6 +512,35 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     });
   });
 
+  test("a Free preflight mints the lot the effective read advertised as pending", async () => {
+    const database = db();
+    const planned = await planFreeMonthlyGrant(database, WORKSPACE, NOW);
+    const before = await resolveEffectiveCreditPosition(database, WORKSPACE, "free", NOW);
+    expect(before.pendingFreeGrant).toEqual({
+      amountMicros: planned.amountMicros,
+      expiresAt: planned.expiresAt,
+    });
+
+    const decision = await authorizeReviewExecution(database, authInput());
+    expect(decision.kind).toBe("authorized");
+    expect(
+      database.raw
+        .query(
+          `SELECT id, granted_micros, expires_at, catalog_version_id
+             FROM billing_credit_lots WHERE workspace_id = ?`,
+        )
+        .get(WORKSPACE),
+    ).toEqual({
+      id: planned.lotId,
+      granted_micros: planned.amountMicros,
+      expires_at: planned.expiresAt,
+      catalog_version_id: planned.snapshotId,
+    });
+    const after = await resolveEffectiveCreditPosition(database, WORKSPACE, "free", NOW);
+    expect(after.pendingFreeGrant).toBeNull();
+    expect(after.reservedMicros).toBe(500_000);
+  });
+
   test("the operator's unlimited tier authorizes with no hold and no ledger entry", async () => {
     const database = db();
     database.raw
@@ -517,6 +550,12 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
       )
       .run(WORKSPACE, AT, AT);
 
+    expect(await resolveEffectiveCreditPosition(database, WORKSPACE, "unlimited", NOW)).toEqual({
+      balanceMicros: 0,
+      reservedMicros: 0,
+      includedRemainingMicros: 0,
+      pendingFreeGrant: null,
+    });
     expect(await authorizeReviewExecution(database, authInput())).toEqual({ kind: "unlimited" });
     expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get()).toEqual({ n: 0 });
     expect(database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_entries").get()).toEqual({ n: 0 });

@@ -4,8 +4,10 @@ import {
   creditDebitStatements,
   ensureFreeCreditGrant,
   expireCreditLots,
+  planFreeMonthlyGrant,
   readCreditBalance,
   releaseExpiredCreditHolds,
+  resolveEffectiveCreditPosition,
   type CreditDebitInput,
 } from "../../src/store/billing-credits";
 import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
@@ -51,6 +53,7 @@ function seedLot(
     source?: string;
     workspaceId?: string;
     createdAt?: string;
+    remaining?: number;
   },
 ): void {
   database.raw
@@ -65,7 +68,7 @@ function seedLot(
       input.workspaceId ?? WORKSPACE,
       input.source ?? "comp",
       input.micros,
-      input.micros,
+      input.remaining ?? input.micros,
       input.expiresAt ?? null,
       input.sequence,
       input.createdAt ?? AT,
@@ -222,6 +225,158 @@ describe("Free monthly grants", () => {
 
     await expect(ensureFreeCreditGrant(database, WORKSPACE, NOW)).rejects.toThrow(/active paid subscription/);
     expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(0);
+  });
+});
+
+describe("Free monthly grant planner and effective position", () => {
+  test("the planner reports the month's lot and allowance without writing", async () => {
+    const database = db();
+
+    const planned = await planFreeMonthlyGrant(database, WORKSPACE, NOW);
+
+    expect(planned).toEqual({
+      lotId: "free:default:2026-12",
+      month: "2026-12",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      snapshotId: `free:${AT}`,
+      amountMicros: FREE_MICROS,
+    });
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_catalog_versions")).toBe(0);
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(0);
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(0);
+    expect(count(database, "SELECT COUNT(*) AS n FROM workspace_billing_projection")).toBe(0);
+
+    const minted = await ensureFreeCreditGrant(database, WORKSPACE, NOW);
+    expect(minted.id).toBe(planned.lotId);
+    expect(minted.grantedMicros).toBe(planned.amountMicros);
+    expect(minted.expiresAt).toBe(planned.expiresAt);
+    expect(minted.catalogVersionId).toBe(planned.snapshotId);
+  });
+
+  test("an unminted Free workspace shows the pending grant without writing", async () => {
+    const database = db();
+
+    const position = await resolveEffectiveCreditPosition(database, WORKSPACE, "free", NOW);
+
+    expect(position).toEqual({
+      balanceMicros: FREE_MICROS,
+      reservedMicros: 0,
+      includedRemainingMicros: FREE_MICROS,
+      pendingFreeGrant: {
+        amountMicros: FREE_MICROS,
+        expiresAt: "2027-01-01T00:00:00.000Z",
+      },
+    });
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_catalog_versions")).toBe(0);
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(0);
+    expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(0);
+    expect(count(database, "SELECT COUNT(*) AS n FROM workspace_billing_projection")).toBe(0);
+  });
+
+  test("after the month's lot is minted the pending grant is null", async () => {
+    const database = db();
+    await ensureFreeCreditGrant(database, WORKSPACE, NOW);
+
+    const position = await resolveEffectiveCreditPosition(database, WORKSPACE, "free", NOW);
+
+    expect(position).toEqual({
+      balanceMicros: FREE_MICROS,
+      reservedMicros: 0,
+      includedRemainingMicros: FREE_MICROS,
+      pendingFreeGrant: null,
+    });
+  });
+
+  test("an exhausted current-month Free lot reads zero with no pending grant", async () => {
+    const database = db();
+    seedLot(database, {
+      id: "free:default:2026-12",
+      micros: FREE_MICROS,
+      remaining: 0,
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      source: "free",
+      sequence: 1,
+    });
+
+    const position = await resolveEffectiveCreditPosition(database, WORKSPACE, "free", NOW);
+
+    expect(position).toEqual({
+      balanceMicros: 0,
+      reservedMicros: 0,
+      includedRemainingMicros: 0,
+      pendingFreeGrant: null,
+    });
+  });
+
+  test("comp balance composes with the pending grant but is excluded from includedRemaining", async () => {
+    const database = db();
+    seedLot(database, { id: "comp-lot", micros: 300_000, expiresAt: NEVER, source: "comp", sequence: 1 });
+
+    const position = await resolveEffectiveCreditPosition(database, WORKSPACE, "free", NOW);
+
+    expect(position).toEqual({
+      balanceMicros: FREE_MICROS + 300_000,
+      reservedMicros: 0,
+      includedRemainingMicros: FREE_MICROS,
+      pendingFreeGrant: {
+        amountMicros: FREE_MICROS,
+        expiresAt: "2027-01-01T00:00:00.000Z",
+      },
+    });
+  });
+
+  test("cross-month reads exclude the expired prior lot and show the new pending grant", async () => {
+    const database = db();
+    seedLot(database, {
+      id: "free:default:2026-11",
+      micros: 5_000_000,
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      source: "free",
+      sequence: 1,
+    });
+
+    const position = await resolveEffectiveCreditPosition(database, WORKSPACE, "free", NOW);
+
+    expect(position).toEqual({
+      balanceMicros: FREE_MICROS,
+      reservedMicros: 0,
+      includedRemainingMicros: FREE_MICROS,
+      pendingFreeGrant: {
+        amountMicros: FREE_MICROS,
+        expiresAt: "2027-01-01T00:00:00.000Z",
+      },
+    });
+  });
+
+  test("paid and unlimited plans never plan a Free grant and active holds subtract", async () => {
+    const database = db();
+    seedLot(database, {
+      id: "sub-lot",
+      micros: 50_000_000,
+      expiresAt: NEVER,
+      source: "subscription",
+      sequence: 1,
+    });
+    seedHold(database, {
+      executionToken: "hold-active",
+      amountMicros: 500_000,
+      expiresAt: "2026-12-06T00:00:00.000Z",
+    });
+
+    expect(await resolveEffectiveCreditPosition(database, WORKSPACE, "pro", NOW)).toEqual({
+      balanceMicros: 50_000_000,
+      reservedMicros: 500_000,
+      includedRemainingMicros: 50_000_000,
+      pendingFreeGrant: null,
+    });
+
+    const unlimitedDb = db();
+    expect(await resolveEffectiveCreditPosition(unlimitedDb, WORKSPACE, "unlimited", NOW)).toEqual({
+      balanceMicros: 0,
+      reservedMicros: 0,
+      includedRemainingMicros: 0,
+      pendingFreeGrant: null,
+    });
   });
 });
 
