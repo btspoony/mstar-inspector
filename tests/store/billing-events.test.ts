@@ -12,7 +12,7 @@ import {
 } from "../../src/store/billing-events";
 import { setWorkspacePlan } from "../../src/admin/workspaces";
 import { deleteWorkspace } from "../../src/dashboard/workspace-store";
-import { quoteBillingPlan } from "../../src/store/billing-catalog";
+import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
 import { creditDebitStatements, expireCreditLots, readCreditBalance } from "../../src/store/billing-credits";
 import {
   creditEntitlementRefusal,
@@ -4750,7 +4750,12 @@ describe("a future first period does not block the near-current catalogue", () =
 
     // The in-flight quote fixed its instant a minute before the bootstrap's
     // write clock; the current authority covers the whole first-sale allowance.
-    const quote = await quoteBillingPlan(database, "pro", new Date(NOW.getTime() - 60_000).toISOString(), NOW);
+    const quote = await ensureBillingCatalogSnapshot(
+      database,
+      "pro",
+      new Date(NOW.getTime() - 60_000).toISOString(),
+      NOW,
+    );
     expect(quote).not.toBeNull();
     expect(quote?.effectiveFrom).toBe(authorityFrom);
     expect(quote?.rpPerCredit).toBe(20);
@@ -4961,7 +4966,7 @@ describe("bootstrap authority keeps each quota segment's real terms", () => {
 
     // A near-current quote at an instant inside the earlier segment keeps P1.
     const earlier = new Date(NOW.getTime() - 2 * 60_000).toISOString();
-    const near = await quoteBillingPlan(database, "pro", earlier, NOW);
+    const near = await ensureBillingCatalogSnapshot(database, "pro", earlier, NOW);
     expect(near?.rpPerCredit).toBe(15);
 
     // A start stamped in that interval but delivered twelve minutes late

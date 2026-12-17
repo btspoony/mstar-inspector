@@ -1358,16 +1358,23 @@ async function grantCredits(c: AdminContext): Promise<Response> {
   }
   const invalid = (detail: string) => c.json({ error: `invalid credit grant: ${detail}` }, 400);
   if (parsed === null || typeof parsed !== "object") return invalid("body must be a JSON object");
-  const { amountMicros, expiresAt, reason } = parsed as {
+  const { amountMicros, expiresAt, reason, intentKey } = parsed as {
     amountMicros?: unknown;
     expiresAt?: unknown;
     reason?: unknown;
+    intentKey?: unknown;
   };
   if (typeof amountMicros !== "number" || !Number.isSafeInteger(amountMicros) || amountMicros <= 0) {
     return invalid("amountMicros must be a positive safe integer of micro-Credits");
   }
   if (typeof reason !== "string" || reason.trim().length === 0) {
     return invalid("reason must be non-empty");
+  }
+  if (
+    intentKey !== undefined &&
+    (typeof intentKey !== "string" || !/^[A-Za-z0-9._:-]{8,128}$/.test(intentKey))
+  ) {
+    return invalid("intentKey must be 8-128 letters, digits, dot, colon, underscore or hyphen");
   }
   const now = new Date().toISOString();
   if (expiresAt !== undefined && expiresAt !== null) {
@@ -1393,6 +1400,7 @@ async function grantCredits(c: AdminContext): Promise<Response> {
     reason,
     actorLogin: login,
     now,
+    ...(typeof intentKey === "string" ? { intentKey } : {}),
   });
   if (outcome.status === "rejected") return invalid(outcome.reason);
   if (outcome.status === "refused") {
@@ -1580,7 +1588,12 @@ async function publishBillingCatalogSnapshot(c: AdminContext): Promise<Response>
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return c.json({ error: "body must be a JSON object" }, 400);
   }
-  const body = parsed as { planId?: unknown; dryRun?: unknown; confirm?: unknown };
+  const body = parsed as {
+    planId?: unknown;
+    dryRun?: unknown;
+    confirm?: unknown;
+    previewDigest?: unknown;
+  };
   let planId: string | undefined;
   if (body.planId !== undefined) {
     if (typeof body.planId !== "string" || body.planId.length === 0) {
@@ -1598,12 +1611,18 @@ async function publishBillingCatalogSnapshot(c: AdminContext): Promise<Response>
   if (body.dryRun === true) {
     const outcome = await previewBillingCatalogPublish(db, now, planId);
     if (outcome.kind !== "ok") return billingCatalogRefusal(c, outcome);
-    return c.json({ dryRun: true, plans: outcome.plans });
+    return c.json({ dryRun: true, previewDigest: outcome.previewDigest, plans: outcome.plans });
   }
   if (body.confirm !== true) {
     return c.json({ error: "confirmation_required" }, 400);
   }
-  const outcome = await publishBillingCatalog(db, now, planId);
+  if (typeof body.previewDigest !== "string" || !/^[0-9a-f]{64}$/.test(body.previewDigest)) {
+    return c.json({ error: "preview_required" }, 400);
+  }
+  const outcome = await publishBillingCatalog(db, now, { planId, previewDigest: body.previewDigest });
+  if (outcome.kind === "preview_stale") {
+    return c.json({ error: "billing_catalog_preview_stale" }, 409);
+  }
   if (outcome.kind !== "ok") return billingCatalogRefusal(c, outcome);
   await auditBillingCatalogAction(
     db,

@@ -1394,6 +1394,7 @@ export type CreditGrantInput = {
   amountMicros: number;
   expiresAt?: string;
   reason: string;
+  intentKey?: string;
 };
 export async function createCreditGrant(
   workspaceId: string,
@@ -1461,6 +1462,7 @@ export type BillingCatalogPublishPlan = {
 };
 export type BillingCatalogPublishResult = {
   dryRun: boolean;
+  previewDigest: string | null;
   plans: BillingCatalogPublishPlan[];
 };
 function catalogPublishPlanOf(row: Json): BillingCatalogPublishPlan {
@@ -1485,6 +1487,7 @@ function catalogPublishPlanOf(row: Json): BillingCatalogPublishPlan {
 function catalogPublishResultOf(body: Json): BillingCatalogPublishResult {
   return {
     dryRun: bool(body, "dryRun"),
+    previewDigest: body.previewDigest === undefined ? null : text(body, "previewDigest"),
     plans: list(body.plans, "billing catalog publish plans").map(catalogPublishPlanOf),
   };
 }
@@ -1499,12 +1502,15 @@ export async function previewBillingCatalogPublish(planId?: string): Promise<Bil
   );
   return catalogPublishResultOf(body);
 }
-export async function publishBillingCatalog(planId?: string): Promise<BillingCatalogPublishResult> {
+export async function publishBillingCatalog(
+  planId: string | undefined,
+  previewDigest: string,
+): Promise<BillingCatalogPublishResult> {
   const body = map(
     await write(
       "POST",
       "/billing/catalog/publish",
-      planId === undefined ? { confirm: true } : { planId, confirm: true },
+      planId === undefined ? { confirm: true, previewDigest } : { planId, confirm: true, previewDigest },
     ),
     "billing catalog publish",
   );

@@ -94,16 +94,17 @@ async function resolvePublishTargets(
   return { rows: sellable };
 }
 
-function summaryOf(
-  row: PlanControlRow,
+function summaryOfVersion(
+  planId: string,
+  name: string,
   version: BillingCatalogVersion,
 ): CatalogPublishSummary {
   if (version.priceCents === null) {
-    throw new Error(`billing catalog snapshot for '${row.id}' has no price`);
+    throw new Error(`billing catalog snapshot for '${planId}' has no price`);
   }
   return {
-    planId: row.id,
-    name: row.name,
+    planId,
+    name,
     catalogVersionId: version.id,
     effectiveFrom: version.effectiveFrom,
     priceCents: version.priceCents,
@@ -113,6 +114,25 @@ function summaryOf(
     includedCreditMicros: version.includedCreditMicros,
     creditsUnlimited: version.creditsUnlimited,
   };
+}
+
+/** The previewed commercial terms, stable across publish-time timestamps. */
+function termsOf(summary: CatalogPublishSummary): unknown[] {
+  return [
+    summary.planId,
+    summary.priceCents,
+    summary.includedMembers,
+    summary.appsPerWorkspace,
+    summary.sharedBotAllowed,
+    summary.includedCreditMicros,
+    summary.creditsUnlimited,
+  ];
+}
+
+async function termsDigest(plans: CatalogPublishSummary[]): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(plans.map(termsOf)));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /** Every `plans` row with whether an immutable snapshot has frozen it. */
@@ -159,7 +179,9 @@ export async function previewBillingCatalogPublish(
   db: D1Like,
   now: Date,
   planId?: string,
-): Promise<{ kind: "ok"; plans: CatalogPublishPreview[] } | CatalogPublishRefusal> {
+): Promise<
+  { kind: "ok"; previewDigest: string; plans: CatalogPublishPreview[] } | CatalogPublishRefusal
+> {
   const targets = await resolvePublishTargets(db, planId);
   if ("kind" in targets) return targets;
   const instant = now.toISOString();
@@ -167,29 +189,43 @@ export async function previewBillingCatalogPublish(
   for (const row of targets.rows) {
     const planned = await planBillingCatalogSnapshot(db, row.id, instant, now);
     plans.push({
-      ...summaryOf(row, planned.version),
+      ...summaryOfVersion(row.id, row.name, planned.version),
       willPublish: planned.statements.length > 0,
     });
   }
-  return { kind: "ok", plans };
+  const previewDigest = await termsDigest(
+    plans.map(({ willPublish: _willPublish, ...summary }) => summary),
+  );
+  return { kind: "ok", previewDigest, plans };
 }
 
 /**
- * Publish idempotently: an existing covering snapshot is returned unchanged,
- * so a retried publication never adds a second version for the same instant.
+ * Publish idempotently, bound to the exact terms the operator previewed. A
+ * changed price or term between preview and publish refuses with
+ * `preview_stale` before anything is written; an existing covering snapshot is
+ * returned unchanged.
  */
 export async function publishBillingCatalog(
   db: D1Like,
   now: Date,
-  planId?: string,
-): Promise<{ kind: "ok"; plans: CatalogPublishSummary[] } | CatalogPublishRefusal> {
-  const targets = await resolvePublishTargets(db, planId);
-  if ("kind" in targets) return targets;
+  input: { planId?: string; previewDigest: string },
+): Promise<
+  | { kind: "ok"; plans: CatalogPublishSummary[] }
+  | CatalogPublishRefusal
+  | { kind: "preview_stale" }
+> {
+  const preview = await previewBillingCatalogPublish(db, now, input.planId);
+  if (preview.kind !== "ok") return preview;
+  if (preview.previewDigest !== input.previewDigest) return { kind: "preview_stale" };
   const instant = now.toISOString();
   const plans: CatalogPublishSummary[] = [];
-  for (const row of targets.rows) {
-    const version = await ensureBillingCatalogSnapshot(db, row.id, instant, now);
-    plans.push(summaryOf(row, version));
+  for (const previewed of preview.plans) {
+    const version = await ensureBillingCatalogSnapshot(db, previewed.planId, instant, now);
+    const summary = summaryOfVersion(previewed.planId, previewed.name, version);
+    if (JSON.stringify(termsOf(summary)) !== JSON.stringify(termsOf(previewed))) {
+      return { kind: "preview_stale" };
+    }
+    plans.push(summary);
   }
   return { kind: "ok", plans };
 }
@@ -218,14 +254,22 @@ export async function setBillingPlanPrice(
     }>();
   if (row === null) return { kind: "unknown_plan", planId };
   if (row.included_members === null) return { kind: "plan_not_sellable", planId };
-  const frozen = await db
-    .prepare(`SELECT 1 AS found FROM billing_catalog_versions WHERE plan_id = ?1 LIMIT 1`)
-    .bind(planId)
-    .first<{ found: number }>();
-  if (frozen !== null) return { kind: "plan_frozen", planId };
-  await db
-    .prepare(`UPDATE plans SET monthly_price_cents = ?1 WHERE id = ?2`)
-    .bind(monthlyPriceCents, planId)
-    .run();
+  try {
+    const result = await db
+      .prepare(
+        `UPDATE plans SET monthly_price_cents = ?1
+          WHERE id = ?2
+            AND NOT EXISTS (SELECT 1 FROM billing_catalog_versions WHERE plan_id = ?2)`,
+      )
+      .bind(monthlyPriceCents, planId)
+      .run();
+    if (result.meta.changes === 0) return { kind: "plan_frozen", planId };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/plans is frozen once a catalog snapshot references it/.test(message)) {
+      return { kind: "plan_frozen", planId };
+    }
+    throw err;
+  }
   return { kind: "ok", planId, monthlyPriceCents };
 }

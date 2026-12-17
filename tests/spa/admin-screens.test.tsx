@@ -2789,7 +2789,13 @@ describe("Workspaces screen — billing troubleshooting dialog", () => {
       const posts = surface.sent.filter((request) => request.method === "POST");
       expect(posts).toHaveLength(1);
       expect(posts[0]?.url).toBe("/_internal_admin/api/workspaces/ws_1/credit-grants");
-      expect(posts[0]?.body).toEqual({ amountMicros: 2_500_000, reason: "manual correction" });
+      const grantBody = posts[0]?.body as {
+        amountMicros: number;
+        reason: string;
+        intentKey: string;
+      };
+      expect(grantBody).toMatchObject({ amountMicros: 2_500_000, reason: "manual correction" });
+      expect(typeof grantBody.intentKey).toBe("string");
       expect(surface.win.document.querySelector('[data-slot="dialog-content"]')?.textContent).toContain(
         "Comp grant applied.",
       );

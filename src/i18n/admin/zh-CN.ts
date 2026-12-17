@@ -429,6 +429,7 @@ export const zhCNAdmin: AdminDictionary = {
       publishSaved: "目录已发布。",
       actionFailed: "无法完成目录操作。",
       errorUnpriced: "存在未定价的可售套餐，请先设置月价再发布。",
+      errorPreviewStale: "目录在预览后已变更——请重新预览后再发布。",
       errorFrozen: "此套餐已被现有目录快照冻结。",
       errorNotSellable: "此运营专用档位不可售，无法定价。",
       errorUnknownPlan: "未知套餐。",

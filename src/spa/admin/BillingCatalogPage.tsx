@@ -55,6 +55,9 @@ function catalogErrorText(locale: Locale, error: unknown): string {
     if (error.message === "billing_plan_unpriced") {
       return t(locale, "admin.billingCatalog.errorUnpriced");
     }
+    if (error.message === "billing_catalog_preview_stale") {
+      return t(locale, "admin.billingCatalog.errorPreviewStale");
+    }
     if (error.message === "billing_plan_frozen") {
       return t(locale, "admin.billingCatalog.errorFrozen");
     }
@@ -211,17 +214,21 @@ export function BillingCatalogPage({ locale }: { locale: Locale }) {
   }
 
   async function runPublish(): Promise<void> {
-    if (!confirmed) return;
+    if (!confirmed || preview === null || preview.previewDigest === null) return;
     setBusyAction("publish");
     setNotice(null);
     try {
-      const result = await publishBillingCatalog();
+      const result = await publishBillingCatalog(undefined, preview.previewDigest);
       setPreview(null);
       setPublished(result);
       setConfirmed(false);
       setNotice({ kind: "success", message: t(locale, "admin.billingCatalog.publishSaved") });
       reload();
     } catch (error) {
+      if (error instanceof AdminWriteError && error.message === "billing_catalog_preview_stale") {
+        setPreview(null);
+        setConfirmed(false);
+      }
       setNotice({ kind: "error", message: catalogErrorText(locale, error) });
     } finally {
       setBusyAction(null);
@@ -305,7 +312,7 @@ export function BillingCatalogPage({ locale }: { locale: Locale }) {
                     <Button
                       type="button"
                       size="sm"
-                      disabled={!confirmed || busyAction !== null}
+                      disabled={!confirmed || preview === null || preview.previewDigest === null || busyAction !== null}
                       onClick={() => void runPublish()}
                     >
                       {t(locale, "admin.billingCatalog.publishAction")}

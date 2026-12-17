@@ -603,28 +603,23 @@ export type BillingCatalogQuote = {
 };
 
 /**
- * The sold plans, each quoted from its snapshot at `at`.
+ * The sold plans, each quoted from its PUBLISHED covering snapshot at `at`.
  *
- * This is the SALE boundary, so it is where the unpriced-plan rule belongs:
- * `ensureBillingCatalogSnapshot` is also the event path's resolver, and a paid
- * event must still be recorded even when its plan has no price yet. Here the
- * question is different — can this plan be sold right now? — and the answer is
- * no while its price is unconfigured.
- *
- * The first snapshot is immutable and freezes the `plans` row, so quoting an
- * unpriced plan would make its later price configuration impossible to freeze
- * (Phase 1 ships no plan editor). An unpriced plan is therefore reported as
- * `null` WITHOUT writing a snapshot, and a plan priced later quotes normally.
- *
- * A plan with no sold seat cap (the operator-only tier) is not a catalog plan
- * at all, so both refusals are the query's own predicates: this function never
- * reads an unquotable plan, and therefore never freezes one.
+ * A tenant catalog read never creates commercial authority: only an explicit
+ * operator catalog publish (or a paid event path) writes a snapshot. A sellable
+ * plan without a covering snapshot, and an unconfigured (unpriced) plan, are
+ * omitted — writing a first snapshot here would freeze a plan before the
+ * operator confirmed publication. The operator-only tier has no sold seat cap
+ * and is never a catalog plan.
  */
 export async function quoteBillingCatalog(
   db: D1Like,
   at: string,
-  now: Date = new Date(),
 ): Promise<BillingCatalogQuote[]> {
+  const instant = normalizeRfc3339(at);
+  if (instant === undefined) {
+    throw new Error(`billing catalog needs an RFC3339 instant, got '${at}'`);
+  }
   const rows = await db
     .prepare(
       `SELECT id, name FROM plans
@@ -634,27 +629,24 @@ export async function quoteBillingCatalog(
     .all<{ id: string; name: string }>();
   const quotes: BillingCatalogQuote[] = [];
   for (const row of rows.results) {
-    quotes.push({
-      planId: row.id,
-      name: row.name,
-      catalogVersion: await ensureBillingCatalogSnapshot(db, row.id, at, now),
-    });
+    const snapshot = await coveringSnapshot(db, row.id, instant);
+    if (snapshot === null || snapshot.price_cents === null) continue;
+    quotes.push({ planId: row.id, name: row.name, catalogVersion: catalogVersion(snapshot) });
   }
   return quotes;
 }
 
 /**
- * The one plan a checkout may start, or `null` when it cannot be sold.
+ * The one plan a checkout may start, or `null` when it cannot be sold now.
  *
- * `null` covers an unknown id, the operator-only tier, and a plan whose price
- * is unconfigured — and in every case nothing is written, so the price can still
- * be configured afterwards and the next quote succeeds.
+ * `null` covers an unknown id, the operator-only tier, an unconfigured price,
+ * and a priced plan with no published covering snapshot — nothing is written,
+ * so an unpublished or unpriced plan is never frozen by a checkout attempt.
  */
 export async function quoteBillingPlan(
   db: D1Like,
   planId: string,
   at: string,
-  now: Date = new Date(),
 ): Promise<BillingCatalogVersion | null> {
   const sellable = await db
     .prepare(
@@ -664,5 +656,11 @@ export async function quoteBillingPlan(
     .bind(planId)
     .first<{ sellable: number }>();
   if (sellable === null) return null;
-  return ensureBillingCatalogSnapshot(db, planId, at, now);
+  const instant = normalizeRfc3339(at);
+  if (instant === undefined) {
+    throw new Error(`billing catalog needs an RFC3339 instant, got '${at}'`);
+  }
+  const snapshot = await coveringSnapshot(db, planId, instant);
+  if (snapshot === null || snapshot.price_cents === null) return null;
+  return catalogVersion(snapshot);
 }

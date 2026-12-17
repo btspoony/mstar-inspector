@@ -243,7 +243,11 @@ describe("BillingCatalogPage", () => {
       if (request.method === "POST" && request.url.endsWith("/api/billing/catalog/publish")) {
         const body = request.body as { dryRun?: boolean; confirm?: boolean };
         if (body.dryRun === true) {
-          return json({ dryRun: true, plans: [{ ...PUBLISH_PLAN, willPublish: true }] });
+          return json({
+            dryRun: true,
+            previewDigest: "a".repeat(64),
+            plans: [{ ...PUBLISH_PLAN, willPublish: true }],
+          });
         }
         return json({ dryRun: false, plans: [PUBLISH_PLAN] });
       }
@@ -273,7 +277,7 @@ describe("BillingCatalogPage", () => {
       await surface.click(button(surface, t("en", "admin.billingCatalog.publishAction")));
       const posts = surface.sent.filter((entry) => entry.method === "POST");
       expect(posts).toHaveLength(2);
-      expect(posts[1]?.body).toEqual({ confirm: true });
+      expect(posts[1]?.body).toEqual({ confirm: true, previewDigest: "a".repeat(64) });
       expect(surface.text()).toContain(t("en", "admin.billingCatalog.publishSaved"));
       expect(surface.text()).toContain(
         t("en", "admin.billingCatalog.publishResult", {
@@ -291,11 +295,20 @@ describe("BillingCatalogPage", () => {
     const surface = await mount((request) => {
       if (request.url.endsWith("/api/billing/plans")) return json(PLANS);
       if (request.method === "POST") {
+        const body = request.body as { dryRun?: boolean };
+        if (body.dryRun === true) {
+          return json({
+            dryRun: true,
+            previewDigest: "b".repeat(64),
+            plans: [{ ...PUBLISH_PLAN, willPublish: true }],
+          });
+        }
         return json({ error: "billing_plan_unpriced", planId: "pro" }, 409);
       }
       return json({ error: "unhandled" }, 404);
     });
     try {
+      await surface.click(button(surface, t("en", "admin.billingCatalog.previewAction")));
       await surface.click(
         surface.container.querySelector('input[name="confirmPublish"]') as unknown as DomElement | null,
       );

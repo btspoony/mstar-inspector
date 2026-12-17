@@ -57,6 +57,18 @@ async function errorCode(res: Response): Promise<string> {
   return typeof body.error === "string" ? body.error : "";
 }
 
+async function previewDigest(db: TestD1, body: Record<string, unknown> = {}): Promise<string> {
+  const res = await adminRequest(db, "/api/billing/catalog/publish", {
+    method: "POST",
+    body: { ...body, dryRun: true },
+  });
+  const parsed = (await res.json()) as { previewDigest?: unknown };
+  if (res.status !== 200 || typeof parsed.previewDigest !== "string") {
+    throw new Error(`preview failed with ${res.status}`);
+  }
+  return parsed.previewDigest;
+}
+
 function snapshotCount(db: TestD1): number {
   return (
     db.raw
@@ -155,7 +167,7 @@ describe("POST /_internal_admin/api/billing/catalog/publish", () => {
 
     const single = await adminRequest(db, "/api/billing/catalog/publish", {
       method: "POST",
-      body: { planId: "pro", confirm: true },
+      body: { planId: "pro", confirm: true, previewDigest: "0".repeat(64) },
     });
     expect(single.status).toBe(409);
     expect(await errorCode(single)).toBe("billing_plan_unpriced");
@@ -178,9 +190,11 @@ describe("POST /_internal_admin/api/billing/catalog/publish", () => {
     expect(preview.status).toBe(200);
     const previewBody = (await preview.json()) as {
       dryRun: boolean;
+      previewDigest: string;
       plans: Array<{ planId: string; willPublish: boolean; priceCents: number }>;
     };
     expect(previewBody.dryRun).toBe(true);
+    expect(previewBody.previewDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(previewBody.plans).toMatchObject([
       { planId: "pro", willPublish: true, priceCents: 1200 },
     ]);
@@ -192,6 +206,12 @@ describe("POST /_internal_admin/api/billing/catalog/publish", () => {
     });
     expect(unconfirmed.status).toBe(400);
     expect(await errorCode(unconfirmed)).toBe("confirmation_required");
+    const missingPreview = await adminRequest(db, "/api/billing/catalog/publish", {
+      method: "POST",
+      body: { planId: "pro", confirm: true },
+    });
+    expect(missingPreview.status).toBe(400);
+    expect(await errorCode(missingPreview)).toBe("preview_required");
     expect(snapshotCount(db)).toBe(0);
   });
 
@@ -203,9 +223,10 @@ describe("POST /_internal_admin/api/billing/catalog/publish", () => {
       body: { monthlyPriceCents: 1200 },
     });
 
+    const previewDigestValue = await previewDigest(db);
     const first = await adminRequest(db, "/api/billing/catalog/publish", {
       method: "POST",
-      body: { confirm: true },
+      body: { confirm: true, previewDigest: previewDigestValue },
     });
     expect(first.status).toBe(200);
     const firstBody = (await first.json()) as {
@@ -221,9 +242,10 @@ describe("POST /_internal_admin/api/billing/catalog/publish", () => {
     expect(feed.map((plan) => plan.planId)).toEqual(["free", "pro"]);
     expect(feed.find((plan) => plan.planId === "pro")?.priceCents).toBe(1200);
 
+    const secondDigest = await previewDigest(db);
     const second = await adminRequest(db, "/api/billing/catalog/publish", {
       method: "POST",
-      body: { confirm: true },
+      body: { confirm: true, previewDigest: secondDigest },
     });
     expect(second.status).toBe(200);
     const secondBody = (await second.json()) as {
@@ -252,23 +274,24 @@ describe("POST /_internal_admin/api/billing/catalog/publish", () => {
   test("a single free publication still works while pro is unpriced", async () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
+    const freeDigest = await previewDigest(db, { planId: "free" });
     const free = await adminRequest(db, "/api/billing/catalog/publish", {
       method: "POST",
-      body: { planId: "free", confirm: true },
+      body: { planId: "free", confirm: true, previewDigest: freeDigest },
     });
     expect(free.status).toBe(200);
     expect(snapshotCount(db)).toBe(1);
 
     const notSellable = await adminRequest(db, "/api/billing/catalog/publish", {
       method: "POST",
-      body: { planId: "unlimited", confirm: true },
+      body: { planId: "unlimited", confirm: true, previewDigest: "0".repeat(64) },
     });
     expect(notSellable.status).toBe(409);
     expect(await errorCode(notSellable)).toBe("billing_plan_not_sellable");
 
     const unknown = await adminRequest(db, "/api/billing/catalog/publish", {
       method: "POST",
-      body: { planId: "missing", confirm: true },
+      body: { planId: "missing", confirm: true, previewDigest: "0".repeat(64) },
     });
     expect(unknown.status).toBe(404);
   });
@@ -413,9 +436,10 @@ describe("GET /_internal_admin/api/billing/plans", () => {
       method: "PATCH",
       body: { monthlyPriceCents: 1200 },
     });
+    const digest = await previewDigest(db);
     await adminRequest(db, "/api/billing/catalog/publish", {
       method: "POST",
-      body: { confirm: true },
+      body: { confirm: true, previewDigest: digest },
     });
 
     const after = await adminRequest(db, "/api/billing/plans", { method: "GET" });
@@ -446,5 +470,72 @@ describe("GET /_internal_admin/api/billing/plans", () => {
 
     const member = await adminRequest(db, "/api/billing/plans", { method: "GET", login: MEMBER });
     expect(member.status).toBe(404);
+  });
+
+  test("refuses a stale preview after a price change without writing a snapshot", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    await adminRequest(db, "/api/billing/plans/pro/pricing", {
+      method: "PATCH",
+      body: { monthlyPriceCents: 1200 },
+    });
+    const stale = await previewDigest(db, { planId: "pro" });
+    await adminRequest(db, "/api/billing/plans/pro/pricing", {
+      method: "PATCH",
+      body: { monthlyPriceCents: 9900 },
+    });
+
+    const refused = await adminRequest(db, "/api/billing/catalog/publish", {
+      method: "POST",
+      body: { planId: "pro", confirm: true, previewDigest: stale },
+    });
+    expect(refused.status).toBe(409);
+    expect(await errorCode(refused)).toBe("billing_catalog_preview_stale");
+    expect(snapshotCount(db)).toBe(0);
+
+    const fresh = await previewDigest(db, { planId: "pro" });
+    expect(fresh).not.toBe(stale);
+    const published = await adminRequest(db, "/api/billing/catalog/publish", {
+      method: "POST",
+      body: { planId: "pro", confirm: true, previewDigest: fresh },
+    });
+    expect(published.status).toBe(200);
+    const body = (await published.json()) as { plans: Array<{ priceCents: number }> };
+    expect(body.plans[0]?.priceCents).toBe(9900);
+  });
+
+  test("comp grant retries with the same intent key return the same grant and conflicting facts are refused", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    db.raw
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES ('ws-1', 'acme', 'Acme', NULL, ?, NULL)",
+      )
+      .run("2026-10-01T00:00:00.000Z");
+
+    const first = await adminRequest(db, "/api/workspaces/ws-1/credit-grants", {
+      method: "POST",
+      body: { amountMicros: 1_000_000, reason: "manual adjustment", intentKey: "grant-intent-0001" },
+    });
+    expect(first.status).toBe(201);
+    const firstBody = (await first.json()) as { grantId: string };
+
+    const retry = await adminRequest(db, "/api/workspaces/ws-1/credit-grants", {
+      method: "POST",
+      body: { amountMicros: 1_000_000, reason: "manual adjustment", intentKey: "grant-intent-0001" },
+    });
+    expect(retry.status).toBe(201);
+    expect(await retry.json()).toMatchObject({ grantId: firstBody.grantId });
+
+    const lots = db.raw
+      .query("SELECT COUNT(*) AS count FROM billing_credit_lots WHERE workspace_id = 'ws-1' AND source = 'comp'")
+      .get() as { count: number };
+    expect(lots.count).toBe(1);
+
+    const conflict = await adminRequest(db, "/api/workspaces/ws-1/credit-grants", {
+      method: "POST",
+      body: { amountMicros: 2_000_000, reason: "manual adjustment", intentKey: "grant-intent-0001" },
+    });
+    expect(conflict.status).toBe(409);
   });
 });

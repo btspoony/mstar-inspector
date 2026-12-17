@@ -446,6 +446,7 @@ export const enAdmin = {
       publishSaved: "Catalog published.",
       actionFailed: "Could not complete the catalog action.",
       errorUnpriced: "A sellable plan is unpriced. Set its monthly price before publishing.",
+      errorPreviewStale: "The catalog changed since the preview — preview again before publishing.",
       errorFrozen: "This plan is frozen by an existing catalog snapshot.",
       errorNotSellable: "This operator-only tier is not sellable and cannot be priced.",
       errorUnknownPlan: "Unknown plan.",

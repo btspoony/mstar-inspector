@@ -1,4 +1,4 @@
-import { useEffect, useState, type SubmitEvent } from "react";
+import { useEffect, useRef, useState, type SubmitEvent } from "react";
 import {
   Button,
   Dialog,
@@ -50,6 +50,7 @@ export function WorkspaceBillingDialog({
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; message: string } | null>(null);
+  const grantIntent = useRef<{ key: string; facts: string } | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -79,12 +80,18 @@ export function WorkspaceBillingDialog({
     }
     setBusy(true);
     setNotice(null);
+    const facts = JSON.stringify([amountMicros, expiresOn, reason.trim()]);
+    const intentKey =
+      grantIntent.current?.facts === facts ? grantIntent.current.key : crypto.randomUUID();
+    grantIntent.current = { key: intentKey, facts };
     try {
       await createCreditGrant(workspaceId, {
         amountMicros,
         ...(expiresOn === "" ? {} : { expiresAt: `${expiresOn}T23:59:59.000Z` }),
         reason: reason.trim(),
+        intentKey,
       });
+      grantIntent.current = null;
       setNotice({ kind: "success", message: t(locale, "admin.workspaces.billingGrantSaved") });
       setAmount("");
       setExpiresOn("");

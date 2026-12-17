@@ -2414,6 +2414,8 @@ export async function applyOperatorCreditGrant(
     reason: string;
     actorLogin: string;
     now: string;
+    /** Client-minted intent key; a replay of the same facts returns the same grant. */
+    intentKey?: string;
   },
 ): Promise<CreditGrantOutcome> {
   if (!Number.isSafeInteger(input.amountMicros) || input.amountMicros <= 0) {
@@ -2429,10 +2431,17 @@ export async function applyOperatorCreditGrant(
 
   // One grant, one event, one audit row: a lost counter race rebuilds the same
   // write, because the refused batch committed nothing and cannot duplicate it.
-  const grantId = crypto.randomUUID();
+  const grantId =
+    input.intentKey === undefined
+      ? crypto.randomUUID()
+      : `intent:${input.workspaceId}:${input.intentKey}`;
+  const sourceEventId =
+    input.intentKey === undefined
+      ? `operator:${crypto.randomUUID()}`
+      : `operator:intent:${input.workspaceId}:${input.intentKey}`;
   const event = localEvent({
     source: "operator",
-    sourceEventId: `operator:${crypto.randomUUID()}`,
+    sourceEventId,
     workspaceId: input.workspaceId,
     type: "credit.comp_granted",
     occurredAt: at,
@@ -2469,7 +2478,30 @@ export async function applyOperatorCreditGrant(
       throw err;
     }
     if (outcome.kind === "applied") return { status: "applied", grantId };
-    if (outcome.kind === "conflict") continue;
+    if (outcome.kind === "duplicate" && input.intentKey !== undefined) {
+      const stored = await db
+        .prepare(
+          `SELECT payload FROM billing_events WHERE source = 'operator' AND source_event_id = ?1`,
+        )
+        .bind(sourceEventId)
+        .first<{ payload: string }>();
+      if (stored !== null) {
+        try {
+          const payload = JSON.parse(stored.payload) as { grantId?: unknown };
+          if (typeof payload.grantId === "string") {
+            return { status: "applied", grantId: payload.grantId };
+          }
+        } catch {
+        }
+      }
+      return { status: "refused", reason: "the stored grant intent could not be read" };
+    }
+    if (outcome.kind === "conflict") {
+      if (input.intentKey !== undefined) {
+        return { status: "refused", reason: "intent key reused with different grant facts" };
+      }
+      continue;
+    }
     if (outcome.kind === "rejected") return { status: "rejected", reason: `${outcome.code}/${outcome.field}` };
     if (outcome.kind === "refused") return { status: "refused", reason: outcome.reason };
     return { status: "refused", reason: outcome.kind };
