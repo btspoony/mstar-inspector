@@ -58,6 +58,31 @@ const billingPayload = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+const catalogPayload = () => ({
+  plans: [
+    {
+      id: "free",
+      name: "Free",
+      priceCents: 0,
+      includedCreditMicros: 100_000_000,
+      creditsUnlimited: false,
+      includedMembers: 5,
+      appsPerWorkspace: 0,
+      sharedBotAllowed: false,
+    },
+    {
+      id: "pro",
+      name: "Pro",
+      priceCents: 1200,
+      includedCreditMicros: 1_000_000_000,
+      creditsUnlimited: false,
+      includedMembers: 5,
+      appsPerWorkspace: null,
+      sharedBotAllowed: true,
+    },
+  ],
+});
+
 const LEDGER_PAGE_1 = {
   items: [
     {
@@ -98,6 +123,7 @@ function defaultHandler(
   options: {
     usage?: Record<string, unknown>;
     billing?: Record<string, unknown>;
+    catalog?: Response;
     ledger?: (call: Call, count: number) => Response | undefined;
   } = {},
 ): (call: Call) => Response | undefined {
@@ -108,6 +134,9 @@ function defaultHandler(
     }
     if (call.url.endsWith("/api/billing")) {
       return json(options.billing ?? billingPayload());
+    }
+    if (call.url.endsWith("/api/billing/catalog")) {
+      return options.catalog ?? json({ error: "billing_catalog_unavailable" }, 503);
     }
     if (call.url.includes("/api/billing/ledger")) {
       ledgerCalls += 1;
@@ -886,6 +915,174 @@ describe("WorkspacePlanUsage — subscription commands", () => {
       expect(view.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
     } finally {
       await view.close();
+    }
+  });
+});
+
+describe("WorkspacePlanUsage — catalog and checkout", () => {
+  const freeUsage = usagePayload({
+    plan: { id: "free", name: "Free" },
+    sharedBot: "not-in-plan",
+    sharedReviews: 0,
+    ownReviews: 0,
+    usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+  });
+  const freeBilling = billingPayload({
+    plan: { id: "free", name: "Free" },
+    credits: { balanceMicros: 50_000_000, reservedMicros: 0, includedRemainingMicros: 50_000_000 },
+    lots: [],
+  });
+  const subscribeLabel = (locale: Locale) =>
+    t(locale, "workspace.billingSubscribeAction", { plan: "Pro", price: "$12.00" });
+
+  test("Free shows the catalog upgrade CTA and checkout redirects with planId and intentKey", async () => {
+    const checkoutCalls: Call[] = [];
+    const view = await mount({
+      locale: "en",
+      respond: (call) => {
+        if (call.url.endsWith("/api/billing/subscription/checkout")) {
+          checkoutCalls.push(call);
+          return json({ commandId: "cmd-1", url: "https://gateway.example.com/session/1" });
+        }
+        if (call.url.endsWith("/api/settings/review-usage")) return json(freeUsage);
+        if (call.url.endsWith("/api/billing")) return json(freeBilling);
+        if (call.url.endsWith("/api/billing/catalog")) return json(catalogPayload());
+        if (call.url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
+        return undefined;
+      },
+    });
+    try {
+      const cta = view.buttonByText(subscribeLabel("en"));
+      expect(cta).not.toBeNull();
+      expect(view.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
+      await click(view.win, cta);
+      await flush();
+      expect(checkoutCalls).toHaveLength(1);
+      expect(checkoutCalls[0]!.url).toBe(`${BASE}/api/billing/subscription/checkout`);
+      const body = JSON.parse(checkoutCalls[0]!.body) as { planId: string; intentKey: string };
+      expect(body.planId).toBe("pro");
+      expect(typeof body.intentKey).toBe("string");
+      expect(body.intentKey.length).toBeGreaterThan(0);
+      expect(view.assigned).toEqual(["https://gateway.example.com/session/1"]);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("a failed checkout retry reuses the same intent key and redirects once it succeeds", async () => {
+    let attempts = 0;
+    const keys: string[] = [];
+    const respond = (call: Call): Response | undefined => {
+      if (call.url.endsWith("/api/billing/subscription/checkout")) {
+        attempts += 1;
+        const body = JSON.parse(call.body) as { intentKey: string };
+        keys.push(body.intentKey);
+        return attempts === 1
+          ? json({ error: "billing_gateway_unavailable" }, 502)
+          : json({ commandId: "cmd-1", url: "https://gateway.example.com/session/1" });
+      }
+      if (call.url.endsWith("/api/settings/review-usage")) return json(freeUsage);
+      if (call.url.endsWith("/api/billing")) return json(freeBilling);
+      if (call.url.endsWith("/api/billing/catalog")) return json(catalogPayload());
+      if (call.url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
+      return undefined;
+    };
+    const view = await mount({ locale: "en", respond });
+    try {
+      const cta = () => view.buttonByText(subscribeLabel("en"));
+      await click(view.win, cta());
+      await flush();
+      expect(view.text()).toContain(t("en", "workspace.billingCommandFailed"));
+      expect(view.assigned).toEqual([]);
+      await click(view.win, cta());
+      await flush();
+      expect(keys).toHaveLength(2);
+      expect(keys[1]).toBe(keys[0] as string);
+      expect(view.assigned).toEqual(["https://gateway.example.com/session/1"]);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("auto-hides the upgrade CTA when the catalog is empty or answers 503", async () => {
+    for (const catalog of [
+      json({ plans: [] }),
+      json({ error: "billing_catalog_unavailable" }, 503),
+    ]) {
+      const view = await mount({
+        locale: "en",
+        respond: defaultHandler({ usage: freeUsage, billing: freeBilling, catalog }),
+      });
+      try {
+        expect(view.buttonByText(subscribeLabel("en"))).toBeNull();
+        const labels = [...view.node.querySelectorAll("button")].map(
+          (entry) => entry.textContent ?? "",
+        );
+        expect(labels.some((label) => label.includes("Subscribe"))).toBe(false);
+      } finally {
+        await view.close();
+      }
+    }
+  });
+
+  test("gates portal, cancel and checkout on subscription status", async () => {
+    const active = await mount({
+      locale: "en",
+      respond: defaultHandler({ catalog: json(catalogPayload()) }),
+    });
+    try {
+      expect(active.buttonByText(t("en", "workspace.billingManage"))).not.toBeNull();
+      expect(active.buttonByText(subscribeLabel("en"))).toBeNull();
+    } finally {
+      await active.close();
+    }
+
+    const expired = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        catalog: json(catalogPayload()),
+        billing: billingPayload({
+          subscription: {
+            status: "expired",
+            paymentStatus: "current",
+            currentPeriodStart: "2026-10-15T00:00:00.000Z",
+            currentPeriodEnd: "2026-11-15T00:00:00.000Z",
+            cancelAtPeriodEnd: false,
+            graceUntil: null,
+          },
+        }),
+      }),
+    });
+    try {
+      expect(expired.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
+      expect(expired.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+      expect(expired.buttonByText(subscribeLabel("en"))).not.toBeNull();
+    } finally {
+      await expired.close();
+    }
+
+    const canceled = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        catalog: json(catalogPayload()),
+        billing: billingPayload({
+          subscription: {
+            status: "canceled",
+            paymentStatus: "current",
+            currentPeriodStart: "2026-11-15T00:00:00.000Z",
+            currentPeriodEnd: "2026-12-15T00:00:00.000Z",
+            cancelAtPeriodEnd: true,
+            graceUntil: null,
+          },
+        }),
+      }),
+    });
+    try {
+      expect(canceled.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
+      expect(canceled.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+      expect(canceled.buttonByText(subscribeLabel("en"))).toBeNull();
+    } finally {
+      await canceled.close();
     }
   });
 });

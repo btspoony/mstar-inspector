@@ -36,6 +36,7 @@ import {
 import { ConsolePath, Screen } from "./screen";
 import { TableSearch } from "./TableSearch";
 import { WorkspacePicker } from "./WorkspacePicker";
+import { WorkspaceBillingDialog } from "./WorkspaceBillingDialog";
 
 const PLAN_IDS = ["free", "pro", "unlimited"] as const;
 
@@ -206,6 +207,7 @@ export const WorkspacesTable = memo(function WorkspacesTable({
   busy,
   onPlanChange,
   onEditSlug,
+  onOpenBilling,
 }: {
   locale: Locale;
   rows: readonly WorkspaceRow[];
@@ -213,6 +215,7 @@ export const WorkspacesTable = memo(function WorkspacesTable({
   busy: boolean;
   onPlanChange: (row: WorkspaceRow, planId: string) => void;
   onEditSlug: (row: WorkspaceRow) => void;
+  onOpenBilling?: (row: WorkspaceRow) => void;
 }) {
   const columns: DataTableColumn<WorkspaceRow>[] = [
     {
@@ -233,6 +236,18 @@ export const WorkspacesTable = memo(function WorkspacesTable({
             >
               {t(locale, "admin.workspaces.slugAction")}
             </Button>
+            {onOpenBilling !== undefined ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={busy}
+                aria-label={t(locale, "admin.workspaces.billingAria", { name: row.name })}
+                onClick={() => onOpenBilling(row)}
+              >
+                {t(locale, "admin.workspaces.billingAction")}
+              </Button>
+            ) : null}
           </div>
         </div>
       ),
@@ -304,6 +319,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
   const [slugTarget, setSlugTarget] = useState<WorkspaceRow | null>(null);
   const [slugDraft, setSlugDraft] = useState("");
   const [slugRefusal, setSlugRefusal] = useState<string | null>(null);
+  const [billingTarget, setBillingTarget] = useState<WorkspaceRow | null>(null);
 
   const changePlan = useCallback(
     async (target: WorkspaceRow, planId: string): Promise<void> => {
@@ -342,6 +358,10 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
     setSlugTarget(row);
     setSlugDraft(row.slug);
     setSlugRefusal(null);
+  }, []);
+
+  const openBilling = useCallback((row: WorkspaceRow): void => {
+    setBillingTarget(row);
   }, []);
 
   async function submitSlug(event: SubmitEvent<HTMLFormElement>) {
@@ -413,6 +433,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
                   busy={busy !== null}
                   onPlanChange={changePlan}
                   onEditSlug={editSlug}
+                  onOpenBilling={openBilling}
                 />
               )}
               loading={loaded.pagination.page !== page}
@@ -471,6 +492,15 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
           </DialogContent>
         ) : null}
       </Dialog>
+      {billingTarget !== null ? (
+        <WorkspaceBillingDialog
+          key={billingTarget.id}
+          locale={locale}
+          workspaceId={billingTarget.id}
+          workspaceName={billingTarget.name}
+          onClose={() => setBillingTarget(null)}
+        />
+      ) : null}
     </section>
   );
 }

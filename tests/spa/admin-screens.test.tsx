@@ -2692,6 +2692,113 @@ describe("Workspaces screen — official workspace card", () => {
 });
 
 
+describe("Workspaces screen — billing troubleshooting dialog", () => {
+  const BILLING_VIEW = {
+    workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+    plan: { id: "pro", name: "Pro" },
+    subscription: {
+      status: "active",
+      paymentStatus: "current",
+      currentPeriodStart: "2026-11-15T00:00:00.000Z",
+      currentPeriodEnd: "2026-12-15T00:00:00.000Z",
+      cancelAtPeriodEnd: false,
+      graceUntil: null,
+      catalogVersionId: null,
+    },
+    projection: {
+      balanceMicros: 75_000_000,
+      reservedMicros: 0,
+      includedRemainingMicros: 75_000_000,
+      updatedAt: "2026-11-16T00:00:00.000Z",
+    },
+    lots: [
+      {
+        id: "lot-1",
+        source: "comp",
+        grantedMicros: 100_000_000,
+        remainingMicros: 75_000_000,
+        expiresAt: null,
+        createdAt: "2026-11-15T00:00:00.000Z",
+      },
+    ],
+    ledger: [
+      {
+        id: "entry-1",
+        lotId: "lot-1",
+        lotSource: "comp",
+        kind: "grant",
+        amountMicros: 100_000_000,
+        createdAt: "2026-11-15T00:00:00.000Z",
+      },
+    ],
+    inbox: [
+      {
+        source: "operator",
+        sourceEventId: "evt-1",
+        sequence: 1,
+        type: "credit.comp_granted",
+        occurredAt: "2026-11-15T00:00:00.000Z",
+        effectiveAt: "2026-11-15T00:00:00.000Z",
+        outcome: "applied",
+        receivedAt: "2026-11-15T00:00:00.000Z",
+      },
+    ],
+    deferred: [],
+  };
+
+  test("opens the read-only billing view and submits a comp Credit grant in micro-Credits", async () => {
+    const surface = await workspacesScreen((request) => {
+      if (request.url.includes("/api/workspaces/ws_1/billing")) return json(BILLING_VIEW);
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "grant-1", workspaceId: "ws_1", amountMicros: 2_500_000 }, 201);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      const billing = [...rowContaining(surface, "Acme")!.querySelectorAll("button")].find(
+        (node) => node.textContent === "Billing",
+      );
+      await surface.click(billing ?? null);
+      await act(async () => {});
+
+      const dialog = surface.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog?.textContent).toContain("Billing — Acme");
+      expect(dialog?.textContent).toContain("Pro (pro)");
+      expect(dialog?.textContent).toContain("75.00 Credits / 100.00 Credits");
+      expect(dialog?.textContent).toContain("+100.00 Credits");
+      expect(dialog?.textContent).toContain("credit.comp_granted · applied · operator/evt-1");
+      expect(
+        surface.sent.some(
+          (request) => request.method === "GET" && request.url.endsWith("/api/workspaces/ws_1/billing"),
+        ),
+      ).toBe(true);
+
+      await surface.type(
+        '[data-slot="dialog-content"] input[name="amountCredits"]',
+        "2.5",
+      );
+      await surface.type('[data-slot="dialog-content"] input[name="reason"]', "manual correction");
+      await act(async () => {
+        dialog
+          ?.querySelector("form")
+          ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await act(async () => {});
+
+      const posts = surface.sent.filter((request) => request.method === "POST");
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.url).toBe("/_internal_admin/api/workspaces/ws_1/credit-grants");
+      expect(posts[0]?.body).toEqual({ amountMicros: 2_500_000, reason: "manual correction" });
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')?.textContent).toContain(
+        "Comp grant applied.",
+      );
+    } finally {
+      await surface.close();
+    }
+  });
+});
+
 describe("Bots screen", () => {
   const rowAction = (surface: Surface, needle: string, label: string): DomElement | null =>
     [...(rowContaining(surface, needle)?.querySelectorAll("button") ?? [])].find(

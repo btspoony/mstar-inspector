@@ -1268,6 +1268,139 @@ export async function readWorkspaces(request: AdminListRequest): Promise<Workspa
     pagination: paginationOf(body),
   };
 }
+/** One workspace's read-only billing troubleshooting view. */
+export type WorkspaceBillingView = {
+  workspace: { id: string; name: string; slug: string };
+  plan: { id: string; name: string };
+  subscription: {
+    status: string;
+    paymentStatus: string;
+    currentPeriodStart: string | null;
+    currentPeriodEnd: string | null;
+    cancelAtPeriodEnd: boolean;
+    graceUntil: string | null;
+    catalogVersionId: string | null;
+  };
+  projection: {
+    balanceMicros: number;
+    reservedMicros: number;
+    includedRemainingMicros: number;
+    updatedAt: string;
+  } | null;
+  lots: Array<{
+    id: string;
+    source: string;
+    grantedMicros: number;
+    remainingMicros: number;
+    expiresAt: string | null;
+    createdAt: string;
+  }>;
+  ledger: Array<{
+    id: string;
+    lotId: string | null;
+    lotSource: string | null;
+    kind: string;
+    amountMicros: number;
+    createdAt: string;
+  }>;
+  inbox: Array<{
+    source: string;
+    sourceEventId: string;
+    sequence: number;
+    type: string;
+    occurredAt: string;
+    effectiveAt: string;
+    outcome: string;
+    receivedAt: string;
+  }>;
+  deferred: Array<{
+    source: string;
+    sourceEventId: string;
+    dueAt: string;
+    appliedAt: string | null;
+    supersededAt: string | null;
+  }>;
+};
+export async function readWorkspaceBilling(workspaceId: string): Promise<WorkspaceBillingView> {
+  const body = map(
+    await fetchJson(`${BASE}/workspaces/${encodeURIComponent(workspaceId)}/billing`),
+    "workspace billing response",
+  );
+  const workspace = map(body.workspace, "workspace");
+  const plan = map(body.plan, "plan");
+  const subscription = map(body.subscription, "subscription");
+  const projection = body.projection === null ? null : map(body.projection, "projection");
+  return {
+    workspace: {
+      id: text(workspace, "id"),
+      name: text(workspace, "name"),
+      slug: text(workspace, "slug"),
+    },
+    plan: { id: text(plan, "id"), name: text(plan, "name") },
+    subscription: {
+      status: text(subscription, "status"),
+      paymentStatus: text(subscription, "paymentStatus"),
+      currentPeriodStart: maybeText(subscription, "currentPeriodStart"),
+      currentPeriodEnd: maybeText(subscription, "currentPeriodEnd"),
+      cancelAtPeriodEnd: bool(subscription, "cancelAtPeriodEnd"),
+      graceUntil: maybeText(subscription, "graceUntil"),
+      catalogVersionId: maybeText(subscription, "catalogVersionId"),
+    },
+    projection:
+      projection === null
+        ? null
+        : {
+            balanceMicros: num(projection, "balanceMicros"),
+            reservedMicros: num(projection, "reservedMicros"),
+            includedRemainingMicros: num(projection, "includedRemainingMicros"),
+            updatedAt: text(projection, "updatedAt"),
+          },
+    lots: list(body.lots, "lots").map((row) => ({
+      id: text(row, "id"),
+      source: text(row, "source"),
+      grantedMicros: num(row, "grantedMicros"),
+      remainingMicros: num(row, "remainingMicros"),
+      expiresAt: maybeText(row, "expiresAt"),
+      createdAt: text(row, "createdAt"),
+    })),
+    ledger: list(body.ledger, "ledger").map((row) => ({
+      id: text(row, "id"),
+      lotId: maybeText(row, "lotId"),
+      lotSource: maybeText(row, "lotSource"),
+      kind: text(row, "kind"),
+      amountMicros: num(row, "amountMicros"),
+      createdAt: text(row, "createdAt"),
+    })),
+    inbox: list(body.inbox, "inbox").map((row) => ({
+      source: text(row, "source"),
+      sourceEventId: text(row, "sourceEventId"),
+      sequence: num(row, "sequence"),
+      type: text(row, "type"),
+      occurredAt: text(row, "occurredAt"),
+      effectiveAt: text(row, "effectiveAt"),
+      outcome: text(row, "outcome"),
+      receivedAt: text(row, "receivedAt"),
+    })),
+    deferred: list(body.deferred, "deferred").map((row) => ({
+      source: text(row, "source"),
+      sourceEventId: text(row, "sourceEventId"),
+      dueAt: text(row, "dueAt"),
+      appliedAt: maybeText(row, "appliedAt"),
+      supersededAt: maybeText(row, "supersededAt"),
+    })),
+  };
+}
+export type CreditGrantInput = {
+  amountMicros: number;
+  expiresAt?: string;
+  reason: string;
+};
+export async function createCreditGrant(
+  workspaceId: string,
+  input: CreditGrantInput,
+): Promise<void> {
+  await write("POST", `/workspaces/${encodeURIComponent(workspaceId)}/credit-grants`, input);
+}
 /** A bot's scope: `owned` serves its workspace only, `shared` is offered platform-wide. */
 export type BotScope = "owned" | "shared";
 /** One `GET /api/bots` row: a live bot, its workspace and how far it reaches. */

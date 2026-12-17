@@ -493,7 +493,7 @@ export const en = {
     unshareSaved: "This bot is no longer shared.",
     confirmShareTitle: "Share {name} with every workspace?",
     confirmShareBody:
-      "Other workspaces can then create targets on their own repositories and trigger reviews on this bot, billed to its plan.",
+      "Other workspaces can then create targets on their own repositories and trigger reviews on this bot; usage bills to each reviewing workspace under its own plan and Credits.",
     confirmUnshareTitle: "Stop sharing {name}?",
     confirmUnshareBody:
       "Workspaces using this bot skip it from then on: a delivery falls through to the next bot in its chain, or is refused when none is left, until it is shared again.",
@@ -936,6 +936,7 @@ export const en = {
     billingPeriodValue: "{start} — {end}",
     billingPeriodNone: "No billing period",
     billingManage: "Manage subscription",
+    billingSubscribeAction: "Subscribe to {plan} · {price}",
     billingCancel: "Cancel at period end",
     billingCommandSent: "Request sent. The provider confirms the change; this page shows it once the change lands.",
     billingCommandPending: "A previous request is still in progress — retry in a moment.",

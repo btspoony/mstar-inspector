@@ -244,6 +244,7 @@ describe("SPA dispatch", () => {
         "/webhook/*",
         "/healthz",
         "/setup/*",
+        "/api/billing/*",
         "/index.html",
         "/admin.html",
       ]);

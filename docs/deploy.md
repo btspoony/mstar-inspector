@@ -370,6 +370,7 @@ plan, and both rejected for now in favour of the applied approval gate.
    | `ALERT_WEBHOOK_URL` | secret | optional; unset = log-only alerting (§ Ops config) |
    | `OPS_CONSOLE_SIGNAL_URL` | secret | optional; the Console `/signals` endpoint. Unset = the review-result signal lane is off (§ Ops config) |
    | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | optional; the Console `mos_` source credential for `review-result`. Unset = the lane is off |
+   | — (Ops Console) | `BILLING_GATEWAY_URL` / `BILLING_GATEWAY_SECRET` | secret | managed per environment from the Ops Console Secrets UI; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. Unset = every `/api/billing/*` route fails closed with `503 billing_gateway_unconfigured` |
 
    **Resolution order — environment, then repository, then organization.**
    GitHub resolves `secrets.X` for a job under `environment: production` as
@@ -1288,6 +1289,19 @@ workflows pass it as `wrangler deploy --var DEPLOYMENT_MODE:saas` on every
 deploy-capable step, and `env.production.vars` carries the same value for a
 manual deploy (§ Deployment mode). There is nothing to configure in the
 repository settings, and no dispatch input decides it.
+
+### Billing gateway secrets (Ops Console-managed)
+
+`BILLING_GATEWAY_URL` and `BILLING_GATEWAY_SECRET` are consumed by
+`src/worker/billing-gateway.ts` but are **not** GitHub Secrets and are **not**
+written by either deploy workflow (`wrangler secret bulk`). The Ops Console
+secrets UI owns them per environment (product × environment), with separate
+write-only credentials from the read-only monitoring token. Because the
+workflows never touch these names, a deploy cannot overwrite or `null-delete`
+them. Set both from the Ops Console for the matching environment; until they
+exist the billing surface fails closed with `503 billing_gateway_unconfigured`.
+For local `wrangler dev`, set them in `.dev.vars` (see `.env.example`). The URL
+must be HTTPS and the call never follows redirects.
 
 The four required secrets are asserted non-empty in the workflow **before the
 first mutating command** (a pure preflight beside the environment-marker

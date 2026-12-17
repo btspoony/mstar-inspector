@@ -1,5 +1,5 @@
 import type { SpaBoot } from "../boot";
-import type { BillingRead, ReviewUsage } from "./data";
+import type { BillingCatalogPlan, BillingRead, ReviewUsage } from "./data";
 
 /** The commercial face one workspace's Plan & Usage view renders. */
 export type CommercialView =
@@ -18,6 +18,52 @@ export function derivePlanUsageView(input: {
   if (usage.plan.id === "unlimited") return { kind: "unlimited", planName: usage.plan.name };
   if (usage.plan.id === "free") return { kind: "free", planName: usage.plan.name };
   return { kind: "metered", planName: usage.plan.name };
+}
+
+export type CheckoutTarget = {
+  planId: string;
+  planName: string;
+  priceCents: number;
+};
+
+export type BillingActions = {
+  portal: boolean;
+  cancel: boolean;
+  checkout: CheckoutTarget | null;
+};
+
+/**
+ * Which commercial controls the subscription state allows.
+ *
+ * Portal and cancel belong to an active paid subscription only. Checkout is
+ * offered to a Free workspace with a sellable catalog plan, and to an expired
+ * or refunded paid subscription for resubscription; an empty catalog (or a
+ * failed/503 catalog read) yields no upgrade target.
+ */
+export function deriveBillingActions(input: {
+  view: CommercialView;
+  subscription: BillingRead["subscription"];
+  catalog: BillingCatalogPlan[];
+  canManage: boolean;
+}): BillingActions {
+  if (!input.canManage) return { portal: false, cancel: false, checkout: null };
+  const metered = input.view.kind === "metered";
+  const status = input.subscription.status;
+  const portal = metered && status === "active";
+  const cancel = portal && !input.subscription.cancelAtPeriodEnd;
+  const canResubscribe = status === "expired" || status === "refunded";
+  const needsPlan = input.view.kind === "free" || (metered && canResubscribe);
+  const target = needsPlan
+    ? (input.catalog.find((plan) => plan.id !== "free") ?? null)
+    : null;
+  return {
+    portal,
+    cancel,
+    checkout:
+      target === null
+        ? null
+        : { planId: target.id, planName: target.name, priceCents: target.priceCents },
+  };
 }
 
 export type AllowanceSummary = {
