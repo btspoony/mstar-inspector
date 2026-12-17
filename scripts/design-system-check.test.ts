@@ -122,6 +122,70 @@ export const en = {
     expect(corrected.findings).toEqual([]);
   });
 
+  test("walks default-export dictionaries and helper-plus-default declarations", () => {
+    const defaultOnly = scanSaveLabels([
+      {
+        file: "src/i18n/en.ts",
+        text: `export default {
+  settings: { saveModels: "Save models" },
+};\n`,
+      },
+    ]);
+    expect(defaultOnly.findings.map(({ line, key }) => ({ line, key }))).toEqual([
+      { line: 2, key: "settings.saveModels" },
+    ]);
+
+    const helperPlusDefault = scanSaveLabels([
+      {
+        file: "src/i18n/en.ts",
+        text: `import type { Dictionary } from "./types";
+const helper = {
+  labels: { saveAll: "Save all" },
+};
+
+export default {
+  settings: { saveModels: "Save models" },
+};\n`,
+      },
+    ]);
+    expect(helperPlusDefault.findings.map(({ line, key }) => ({ line, key }))).toEqual([
+      { line: 3, key: "labels.saveAll" },
+      { line: 7, key: "settings.saveModels" },
+    ]);
+
+    const nonObjectDefault = scanSaveLabels([
+      {
+        file: "src/i18n/en.ts",
+        text: `import type { Dictionary } from "./types";
+const helper = {
+  labels: { saveAll: "Save all" },
+};
+export default helper;
+export const later = {
+  settings: { saveModels: "Save models" },
+};\n`,
+      },
+    ]);
+    expect(nonObjectDefault.findings.map(({ line, key }) => ({ line, key }))).toEqual([
+      { line: 3, key: "labels.saveAll" },
+      { line: 7, key: "settings.saveModels" },
+    ]);
+
+    const corrected = scanSaveLabels([
+      {
+        file: "src/i18n/en.ts",
+        text: `const helper = {
+  labels: { saveAll: "Save", saving: "Saving…" },
+};
+
+export default {
+  settings: { saveModels: "Save", saved: "Saved." },
+};\n`,
+      },
+    ]);
+    expect(corrected.findings).toEqual([]);
+  });
+
   test("accepts the four allowed labels, status copy, non-save keys and non-i18n files", () => {
     const files: UxSourceFile[] = [
       {

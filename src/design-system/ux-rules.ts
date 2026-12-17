@@ -487,7 +487,7 @@ function parseObjectEntries(
 function dictionaryEntries(text: string): DictionaryEntry[] {
   const source = stripTsComments(text);
   const entries: DictionaryEntry[] = [];
-  const declaration = /\b(?:export\s+)?const\s+[A-Za-z0-9_$]+[^=]*=\s*\{/g;
+  const declaration = /\b(?:(?:export\s+)?const\s+[A-Za-z0-9_$]+[^=]*=\s*\{|export\s+default\s*\{)/g;
   for (let match = declaration.exec(source); match !== null; match = declaration.exec(source)) {
     const open = match.index + match[0].length - 1;
     const end = parseObjectEntries(source, open, [], entries);
