@@ -23,67 +23,35 @@ export const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
 
 /**
  * The runner-input document's ceiling: the platform file cap. The document is
- * JSON streamed to a sandbox file by `Files.writeFile`, so it no longer pays a
- * base64 expansion nor shares the credential stdin pipe, and its ceiling is the
- * documented platform cap rather than transport arithmetic.
+ * JSON streamed to a sandbox file by `Files.writeFile`.
  */
 export const RUNNER_DOCUMENT_MAX_BYTES = MAX_RUNNER_INPUT_FILE_BYTES;
 
 /** JSON room one model id needs beyond the id itself (quotes, separators, a label). */
 const MODEL_ID_JSON_OVERHEAD_BYTES = 64;
 
-/** JSON room one provider entry needs beyond its base URL and model ids. */
 const PROVIDER_ENTRY_OVERHEAD_BYTES = 512;
 
 /** The document's own fixed members: worktree path, deadline, nonce, seats, recheck budget. */
 export const RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES = 4 * 1024;
 
-/**
- * Custom provider declarations at EVERY supported bound (`MAX_CUSTOM_PROVIDER_COUNT`
- * providers, each a base URL and up to `MAX_CUSTOM_PROVIDER_MODEL_IDS` ids of
- * `MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH` characters) plus their JSON shape.
- */
 export const CUSTOM_PROVIDER_MAX_BYTES =
   MAX_CUSTOM_PROVIDER_COUNT *
   (MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH +
     MAX_CUSTOM_PROVIDER_MODEL_IDS * (MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH + MODEL_ID_JSON_OVERHEAD_BYTES) +
     PROVIDER_ENTRY_OVERHEAD_BYTES);
 
-/**
- * Provider configuration the runner document carries OUTSIDE the artifact:
- * custom declarations at every supported bound plus the document framing. Model
- * overrides have no fixed bound, so the ADMISSION also measures the assembled
- * configuration exactly (`documentFitsTransport`) before anything is charged.
- */
 export const PROVIDER_CONFIG_RESERVE_BYTES = CUSTOM_PROVIDER_MAX_BYTES + RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES;
 
-/**
- * The largest review ARTIFACT, i.e. the admission ceiling: the document ceiling
- * less the provider-configuration reserve. Derived from the initial Worker
- * preparation, NOT from the Workflow step result: a step hands over an artifact
- * REFERENCE, so `STEP_RESULT_MAX_BYTES` stays a separate step invariant far
- * above any reference. Preparation still materializes the full input in Worker
- * memory, so this platform ceiling remains the admission bound.
- */
 export const WORKFLOW_INPUT_MAX_BYTES = RUNNER_DOCUMENT_MAX_BYTES - PROVIDER_CONFIG_RESERVE_BYTES;
 
-/**
- * Whether an admitted artifact plus the provider configuration the document will
- * carry fit the file's platform ceiling. Measured BEFORE charging, so a document
- * that cannot be written is refused as oversize input instead of failing after
- * the charge.
- */
 export function documentFitsTransport(artifactBytes: number, providerConfigBytes: number): boolean {
   return (
     artifactBytes + providerConfigBytes + RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES <= RUNNER_DOCUMENT_MAX_BYTES
   );
 }
 
-/**
- * The one warn a degraded cap read owes. Its fields are this module's payload,
- * so the consumer's log channel relays them without this module importing the
- * pipeline's field type.
- */
+/** This module's payload for the degraded-cap warn, relayed by the consumer's log channel. */
 export type ReviewAttemptCapLogFields = {
   event: "review_attempt_cap_degraded";
   degraded_reason?: DegradedReason;
@@ -95,10 +63,8 @@ export type ReviewAttemptCapLog = {
 
 /**
  * The operator's end-to-end attempt cap, read ONCE when the attempt is created.
- * An absent row answers the documented default; a present-but-untrusted row or
- * a read failure THROWS after one structured warn, because admission must stay
- * retryable rather than invent a cap — an invented number would silently
- * shorten or extend every review that delivery owns.
+ * A degraded read THROWS after one structured warn; admission retries rather
+ * than inventing a cap.
  */
 export async function readReviewAttemptCapMs(db: DashboardD1, log: ReviewAttemptCapLog): Promise<number> {
   const cap = await getReviewAttemptCap(db);
@@ -113,13 +79,11 @@ export async function readReviewAttemptCapMs(db: DashboardD1, log: ReviewAttempt
 }
 
 /** Per-call bound for the bounded reads issued AFTER the paid runner (ms):
- * the recheck document, the recheck status, the report document and the
- * applied-model document — local file reads, never a git-sized window. The
- * token-usage read rides the applied-model read's concurrent window, so the
- * count stays the sequential WINDOWS the tail can owe. */
+ * local file reads, never a git-sized window. The token-usage read rides the
+ * applied-model read's concurrent window, so the count stays the sequential
+ * WINDOWS the tail can owe. */
 export const POST_RUNNER_READ_TIMEOUT_MS = 30_000;
 const POST_RUNNER_READ_COUNT = 3;
-/** Worst case the post-runner tail owes those reads (ms). 90_000 at the current count. */
 export const POST_RUNNER_READ_BUDGET_MS = POST_RUNNER_READ_COUNT * POST_RUNNER_READ_TIMEOUT_MS;
 /** Whole inline-resolution budget (ms) across every entry of one message. */
 export const INLINE_RESOLVE_BUDGET_MS = 12_000;
@@ -141,20 +105,11 @@ const GUARD_SLACK_MS = 120_000;
 /**
  * The timed sandbox steps the admission guard bills, ONE conservative
  * `EXEC_TIMEOUT_GIT_MS` window each — the TTL's single source of truth.
- * A maximal round requires this many billed windows, and windows that run
- * under a tighter per-command bound still bill at 120s here — a deliberate
- * over-count, so the TTL stays conservative: the four PR-context reads run
- * under `PR_CONTEXT_EXEC_TIMEOUT_MS`, the post-runner reads under
- * `POST_RUNNER_READ_TIMEOUT_MS`. Concurrent command groups bill ONE window:
- * the recheck document+status pair shares `recheck-reads`, and the
- * token-usage read rides `applied-model-read` the same way. `full-diff`
- * bills ONE complete diff stage: the `gh pr diff` exec and the oversized
- * fallback draw their timeouts from the SAME deadline window, so the stage
- * spends at most one 120s window however it splits between the refused
- * capture and the fallback — the fallback adds no window and the
- * TTL/backoff pins stay put. An uncounted window lets the row expire while
- * a legal review is still posting, so a new one must fail the consumer
- * suite until it is added here.
+ * Concurrent command groups bill ONE window (`recheck-reads`,
+ * `applied-model-read`) and `full-diff` bills ONE complete stage including its
+ * fallback. An uncounted window lets the row expire while a legal review is
+ * still posting, so a new one must fail the consumer suite until it is added
+ * here.
  */
 export const GUARD_TIMED_SANDBOX_STEPS: readonly string[] = [
   "clone",
@@ -175,19 +130,15 @@ export const GUARD_TIMED_SANDBOX_STEPS: readonly string[] = [
 
 /**
  * The Queue consumer's wall clock (ms), measured from the top of
- * `processMessage`. Cloudflare caps a Queue consumer invocation at 15 minutes
- * (knowledge: best-practices/cf-queue-consumer-wall-clock). Execution runs on
- * the Workflow route against the attempt's frozen deadline; this constant
- * bounds the ADMISSION path — the guard TTL and the Check window — and is a
- * platform invariant, not a tuning knob and no longer the review ceiling.
+ * `processMessage`. Cloudflare caps a Queue consumer invocation at 15 minutes;
+ * this bounds the ADMISSION path — the guard TTL and the Check window — not
+ * review execution.
  */
 export const ROUND_BUDGET_MS = 900_000;
 
 /**
  * Check execution window and attempt lease (ms): both share the SAME
- * platform cap as the round, so claim, adoption and recovery fencing cover
- * `execDeadline + reserve` measured from their actual origins. Derivation
- * outputs carry these as `checkWindowMs` / `checkLeaseMs`.
+ * platform cap as the round.
  */
 export const CHECK_WINDOW_MS = ROUND_BUDGET_MS;
 
@@ -205,9 +156,7 @@ export function runnerTimeoutMs(level: ReviewLevel): number {
 
 /**
  * Admission row TTL (seconds) for `level`: the guard must outlive the whole
- * review, so it bills every timed sandbox step, the tier maximum, the inline
- * resolution tail and the untimed slack — 2292s quick, 2412s default, 2458s
- * deep. Pinned by the consumer suite, so a future step addition re-breaks.
+ * review. Pinned by the consumer suite, so a future step addition re-breaks.
  */
 export function reviewGuardTtlSeconds(level: ReviewLevel): number {
   return Math.ceil(
@@ -223,17 +172,14 @@ const GUARD_RELEASE_MARGIN_S = 60;
 
 /**
  * Admission row TTL (seconds) for ONE attempt: the level's own ceiling, or what
- * the attempt's frozen deadline still needs — whichever is longer. The operator
- * cap may exceed the level's ceiling-derived TTL, so the row that serialises
- * the PR is widened to the attempt's actual hard stop instead of drifting
- * below it.
+ * the attempt's frozen deadline still needs — whichever is longer.
  */
 export function reviewGuardTtlForDeadline(deadlineMs: number, nowMs: number, level: ReviewLevel): number {
   const attemptTtl = Math.ceil(Math.max(0, deadlineMs - nowMs) / 1000) + GUARD_RELEASE_MARGIN_S;
   return Math.max(reviewGuardTtlSeconds(level), attemptTtl);
 }
 
-/** What every round still owes AFTER the paid runner (ms); see the header table. */
+/** What every round still owes AFTER the paid runner (ms); see docs/specs/feature/review-lifecycle.md. */
 export function postRunnerReserveMs(terminalizeMs: number): number {
   return (
     POST_RUNNER_READ_BUDGET_MS +
@@ -246,23 +192,15 @@ export function postRunnerReserveMs(terminalizeMs: number): number {
 
 /**
  * The full post-runner reserve ONE attempt owes after its runner deadline:
- * the Check's live terminalize budget, or the documented default. The review
- * step's timeout derives from this, so the window that kills a step is never
- * narrower than the work still inside it.
+ * the Check's live terminalize budget, or the documented default.
  */
 export function attemptPostRunnerReserveMs(checkBudgets: { terminalizeMs: number } | null): number {
   return postRunnerReserveMs(checkBudgets?.terminalizeMs ?? CHECK_TERMINALIZE_DEFAULT);
 }
 
-/**
- * The single runner-budget derivation for one attempt. `deadlineMs` is the
- * attempt's FROZEN absolute deadline (queue send stamp + the operator cap,
- * read once at admission and stored on the attempt — never re-derived here);
- * `roundStartMs` is the instant this preparation entry began, so the windows
- * other owners bill can still say what is left of it; `terminalizeMs` is the
- * live Check terminalize budget; `level` selects the tier maximum. Pure — the
- * caller supplies every instant.
- */
+/** The single runner-budget derivation inputs; `deadlineMs` is the attempt's
+ * FROZEN absolute deadline, never re-derived here. Pure — the caller supplies
+ * every instant. */
 export type ReviewBudgetInputs = {
   roundStartMs: number;
   deadlineMs: number;
@@ -299,9 +237,7 @@ export type RunnerBudgetRefusal = {
 
 /**
  * A request above the tier maximum: refused inside the ONE derivation, never
- * silently clamped to the table. The `requestedMs <= tierMaxMs` half of the
- * invariant holds because no allocation can carry a request the tier never
- * granted.
+ * silently clamped to the table.
  */
 export type RunnerBudgetOversize = {
   kind: "oversized";
@@ -310,11 +246,9 @@ export type RunnerBudgetOversize = {
 };
 
 /**
- * A malformed explicit request: non-finite or non-positive. Refused at the
+ * A malformed explicit request: non-finite or non-positive, refused at the
  * shared entry BEFORE the tier bound and the cutoff math — a `NaN` request
- * must never ride the comparisons into an `allocated` with a `NaN` deadline,
- * and an explicit `0`/`negative` is `invalid`, not the `exhausted` a live
- * window would report.
+ * must never ride the comparisons into an `allocated` with a `NaN` deadline.
  */
 export type RunnerBudgetInvalid = {
   kind: "invalid";
@@ -324,13 +258,10 @@ export type RunnerBudgetInvalid = {
 export type RunnerBudgetOutcome = RunnerBudgetAnchor | RunnerBudgetRefusal | RunnerBudgetOversize | RunnerBudgetInvalid;
 
 /**
- * The size facts of the SELECTED numstat (full or incremental — the consumer
- * reads it once for the seat partition and passes it through unchanged),
- * computed in the parser's single pass: `changedLines` is the textual
- * adds+deletions sum the attempt reports verbatim; `workUnits` is the
- * per-file-minimum unit count the request sizes from — one unit per
- * changed line, minimum one per file, so a binary `-/-` or zero-text row
- * still pays its unit. `null` is a known-unknown size, never a zero.
+ * The size facts of the SELECTED numstat (full or incremental, read once for
+ * the seat partition and passed through unchanged): `changedLines` is the
+ * textual adds+deletions sum; `workUnits` counts one unit per changed line,
+ * minimum one per file. `null` is a known-unknown size, never a zero.
  */
 export type ReviewDiffSize = {
   changedLines: number;
@@ -338,30 +269,13 @@ export type ReviewDiffSize = {
 };
 
 /**
- * Parse the selected numstat stdout into `ReviewDiffSize`. `git apply
- * --numstat` emits one `<add>\t<del>\t<path>` row per file, every row
- * newline-terminated; a binary file prints `-\t-\t<path>`. `changedLines`
- * is the textual adds+deletions sum; `workUnits` sums one unit per changed
- * line, minimum one per file (a binary or `0\t0` row contributes 0 textual
- * lines and still pays its unit). Both scalars accumulate in this ONE
- * pass — there is no per-file array and no second traversal.
- *
- * `null` is a KNOWN-UNKNOWN size — never a fabricated count and never a
- * zero — returned when:
- *  - the stdout never arrived (`undefined`);
- *  - the stdout is empty while `provenEmpty` is false (empty-but-not-proven:
- *    an unproven empty read cannot be told apart from a lost or truncated
- *    one; only `provenEmpty`, the same round's diff-file evidence, settles
- *    that the diff itself is empty);
- *  - a non-empty stdout is not newline-terminated (the stream cut mid-row
- *    — a truncated tail row must not silently size the diff);
- *  - any row is malformed: other than the three expected fields, a path
- *    field absent or empty after trimming, or a count that is neither
- *    `-\t-` (binary) nor a non-empty digits-only non-negative integer;
- *  - any count or running total cannot be represented exactly as a safe
- *    integer — a value `Number()` rounds or a sum that overflows
- *    `Number.MAX_SAFE_INTEGER` is unknown size, never a corrupted count
- *    that would size the diff small.
+ * Parse the selected numstat stdout into `ReviewDiffSize` in ONE pass — both
+ * scalars accumulate together. `git apply --numstat` emits one
+ * `<add>\t<del>\t<path>` row per file, newline-terminated; a binary file
+ * prints `-\t-\t<path>`. `null` is a KNOWN-UNKNOWN size — never a fabricated
+ * count and never a zero — when the stdout is absent or truncated, empty while
+ * `provenEmpty` is false, a row is malformed (field count, empty path, count
+ * neither `-`/`-` nor digits), or a count/total is not a safe integer.
  */
 export function parseNumstatSize(
   stdout: string | undefined,
@@ -402,9 +316,8 @@ export function parseNumstatSize(
 
 /**
  * A computed request: the tier ceiling at every size, carrying the measured
- * `workUnits` for the round's log fields. The caller feeds `requestedBudgetMs`
- * into `anchorRunnerBudget` as `requestMs` — the ONE tier clamp still lives
- * there.
+ * `workUnits`; its `requestedBudgetMs` feeds `anchorRunnerBudget`, where the
+ * ONE tier clamp lives.
  */
 export type RunnerBudgetRequest = {
   kind: "requested";
@@ -416,12 +329,7 @@ export type RunnerBudgetRequest = {
 export type RunnerBudgetRequestOutcome = RunnerBudgetRequest | RunnerBudgetInvalid;
 
 
-/**
- * Derive the round's budget. The output names every window a consumer bills
- * from the same clock: the reserve, the absolute pre-runner cutoff, the
- * preparation budget, the tier maximum, the admission guard TTL, and the
- * Check window/lease that must cover `execDeadline + reserve`.
- */
+/** Derive the round's budget; the output names every window consumers bill from the same clock. */
 export function deriveReviewBudget(inputs: ReviewBudgetInputs): ReviewBudget {
   const reserveMs = postRunnerReserveMs(inputs.terminalizeMs);
   const roundEndMs = inputs.deadlineMs;
@@ -439,19 +347,10 @@ export function deriveReviewBudget(inputs: ReviewBudgetInputs): ReviewBudget {
 }
 
 /**
- * Convert the selected numstat's size into the runner's requested budget.
- * The request is the tier ceiling at EVERY size: a review delivers what it
- * finds, so the budget bounds the render cycle, never the allocation — a
- * 44-line diff and a 5,000-unit diff receive the same window, and setup time
- * never competes with the seats' thinking time. `workUnits` survives on the
- * request for the round's log fields (`runner_work_units`); it no longer
- * shrinks the window. `null` (numstat absent or unavailable) is the same
- * ceiling with no measurement: an unmeasurable diff is never short-changed.
- *
- * Malformed size input — a non-integer or negative count, or a `changedLines`
- * that disagrees with the file lines — is refused with the existing
- * `invalid` vocabulary: invalid data is not treated as empty, and a
- * corrupted size must not launder into a request the review would trust.
+ * Convert the selected numstat's size into the runner's requested budget: the
+ * tier ceiling at EVERY size, carrying `workUnits` for the round's log fields
+ * (`runner_work_units`); `null` size requests the same ceiling. Malformed size
+ * input is refused as `invalid` — invalid data is not treated as empty.
  */
 export function requestRunnerBudget(
   level: ReviewLevel,
@@ -474,17 +373,11 @@ export function requestRunnerBudget(
 }
 
 /**
- * Anchor the derived budget to the instant runner input is about to be
- * written (`anchorMs`). The request is the tier maximum — derivation policy;
- * a size-based allocation is a later caller's smaller `requestMs`. The single
- * `min()` lives HERE and nowhere else: neither the input write nor the exec
- * applies its own tier clamp or restarts the clock — both spend the same
- * `execDeadlineMs` passed on the wire. Three typed refusals: an explicit
- * `requestMs` that is non-finite or non-positive is `invalid` (rejected at
- * the entry, before any comparison can launder it into a deadline), a
- * request above `tierMaxMs` is `oversized` (the bound cannot be bypassed by
- * asking), and a nonpositive remainder is `exhausted`, so no paid exec ever
- * starts past the cutoff.
+ * Anchor the budget to `anchorMs`: the request defaults to `tierMaxMs`, and
+ * the single `min()` against the remaining cutoff lives HERE and nowhere else.
+ * Three typed refusals: `invalid` non-finite/non-positive `requestMs` before
+ * comparisons, `oversized` above `tierMaxMs`, and `exhausted` nonpositive
+ * remainder.
  */
 export function anchorRunnerBudget(
   budget: ReviewBudget,
