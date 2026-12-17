@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.7.0",
-    "extracted": "2026-12-16",
+    "version": "19.7.1",
+    "extracted": "2026-12-17",
     "upstream": [
       "src/compat/rules.json — `providers.<id>` seed rows (model ids, api, baseUrl) and `auth.providers` (login kind, display name, env keys)",
       "src/compat/rules/providers/<id>.kdl — authored provider contract (discovery label, seed api/base-url, default model)",
@@ -4685,6 +4685,7 @@
       "openrouter-openrouter-video": "protocol openrouter-video",
       "xai-openai-images": "protocol openai-images",
       "xai-xai-tts": "protocol xai-tts",
+      "xiaomi-xiaomi-tts": "protocol xiaomi-tts",
       "deepinfra-openai-images": "protocol openai-images",
       "deepinfra-openai-speech": "protocol openai-speech",
       "cloudflare-ai-gateway-completions": "url placeholder account, gateway",
