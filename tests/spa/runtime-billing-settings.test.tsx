@@ -29,7 +29,7 @@ const DURATION_REPORT = {
 };
 
 const GRACE = { hours: 72, min: 1, max: 720, degraded: false };
-const LOW_BALANCE = { percent: 20, min: 1, max: 100, degraded: false };
+const LOW_BALANCE = { percent: 20, min: 1, max: 99, degraded: false };
 
 type Surface = {
   win: Window;
@@ -258,14 +258,14 @@ describe("runtime page low-balance warning card", () => {
   test("a refused threshold shows the server's detail and keeps the stored threshold", async () => {
     const surface = await mountPage(
       runtimeRespond({ ...RUNTIME, billingLowBalanceWarnPercent: LOW_BALANCE }, () =>
-        json({ error: "billingLowBalanceWarnPercent must be an integer in 1..100" }, 400),
+        json({ error: "low_balance_warn_percent must be an integer in 1..99" }, 400),
       ),
     );
     await surface.type("#billing-low-balance-percent", "101");
     await surface.submit("#billing-low-balance-percent");
 
     expect(surface.text()).toContain("Could not change the low-balance warning threshold.");
-    expect(surface.text()).toContain("billingLowBalanceWarnPercent must be an integer in 1..100");
+    expect(surface.text()).toContain("low_balance_warn_percent must be an integer in 1..99");
     expect(surface.text()).toContain(
       "Workspaces whose used plus reserved Credits reach 20% of the total are warned.",
     );
