@@ -1638,7 +1638,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
         backLink={<TargetDetailBackLink locale={locale} />}
       />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
-      <Tabs value={tab} onValueChange={commitTab}>
+      <Tabs value={tab} onValueChange={commitTab} className="gap-(--spacing-4)">
         <TabsList
           variant="line"
           className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"

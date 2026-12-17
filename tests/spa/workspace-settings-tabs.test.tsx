@@ -340,4 +340,20 @@ describe("workspace settings tabs", () => {
       cleanup();
     }
   });
+
+  test("the tab bar and both faces keep the spacing-4 rhythm", async () => {
+    const page = await mountPage("en");
+    const tabsRoot = page.container.querySelector('[data-slot="tabs"]');
+    expect(tabsRoot?.className).toContain("gap-(--spacing-4)");
+    const panels = () => [...page.container.querySelectorAll('[data-slot="tabs-content"]')];
+    expect(panels()[0]!.querySelector('[data-slot="plan-usage"]')?.className).toContain(
+      "gap-(--spacing-4)",
+    );
+
+    await click(page.win, pageTabs(page.container)[1]);
+    const configuration = panels()[1]!.querySelector('[data-slot="workspace-configuration"]');
+    expect(configuration?.className).toContain("gap-(--spacing-4)");
+    expect(configuration?.className).not.toContain("gap-6");
+    await page.close();
+  });
 });
