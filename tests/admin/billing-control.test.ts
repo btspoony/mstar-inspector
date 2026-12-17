@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import { readBillingCatalogFeed } from "../../src/store/billing-catalog";
+import { previewBillingCatalogPublish, publishBillingCatalog } from "../../src/admin/billing-catalog";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
@@ -586,5 +587,53 @@ describe("GET /_internal_admin/api/billing/plans", () => {
     });
     expect(retried.status).toBe(200);
     expect(snapshotCount(db)).toBe(1);
+  });
+
+  test("publish guard aborts the batch when the price changes before execution", async () => {
+    const db = createMigratedTestD1();
+    db.raw.prepare("UPDATE plans SET monthly_price_cents = 1200 WHERE id = 'pro'").run();
+    const now = new Date();
+    const preview = await previewBillingCatalogPublish(db, now, "pro");
+    if (preview.kind !== "ok") throw new Error("preview failed");
+    const racing = {
+      prepare: (query: string) => db.prepare(query),
+      batch: async (statements: Parameters<TestD1["batch"]>[0]) => {
+        db.raw.prepare("UPDATE plans SET monthly_price_cents = 9900 WHERE id = 'pro'").run();
+        return db.batch(statements);
+      },
+    };
+
+    const outcome = await publishBillingCatalog(racing, now, {
+      planId: "pro",
+      previewDigest: preview.previewDigest,
+      actorLogin: OPERATOR,
+      auditId: crypto.randomUUID(),
+    });
+    expect(outcome).toEqual({ kind: "preview_stale" });
+    expect(snapshotCount(db)).toBe(0);
+    const auditCount = db.raw
+      .query("SELECT COUNT(*) AS count FROM platform_audit_events")
+      .get() as { count: number };
+    expect(auditCount.count).toBe(0);
+    expect(proPrice(db)).toBe(9900);
+    expect(
+      db.raw.query("SELECT COUNT(*) AS count FROM billing_catalog_versions WHERE plan_id = 'pro'").get(),
+    ).toEqual({ count: 0 });
+  });
+
+  test("a price audit failure rolls back the price update", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    db.raw
+      .prepare(
+        "CREATE TRIGGER fail_price_audit BEFORE INSERT ON platform_audit_events BEGIN SELECT RAISE(ABORT, 'audit failure'); END;",
+      )
+      .run();
+    const res = await adminRequest(db, "/api/billing/plans/pro/pricing", {
+      method: "PATCH",
+      body: { monthlyPriceCents: 1200 },
+    });
+    expect(res.status).toBe(500);
+    expect(proPrice(db)).toBeNull();
   });
 });

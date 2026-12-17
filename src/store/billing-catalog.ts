@@ -304,7 +304,8 @@ async function readSnapshot(
  * otherwise let a tenant grant one allowance while its period references the
  * row another writer materialized under different terms.
  *
- * The sentinel row's NULL id cannot commit; an empty result inserts nothing.
+ * The sentinel row reuses the stored snapshot id so the unique constraint
+ * aborts the batch; an empty result inserts nothing.
  */
 function snapshotFenceStatement(
   db: D1Like,
@@ -319,7 +320,7 @@ function snapshotFenceStatement(
          id, plan_id, effective_from, included_members, shared_bot_allowed,
          credits_unlimited, rp_per_credit, byok_rate_bps, created_at
        )
-       SELECT NULL, ?1, ?2, 0, 0, 0, 1, 0, ?3
+       SELECT ?12, ?1, ?2, 0, 0, 1, 1, 0, ?3
         WHERE EXISTS (
           SELECT 1 FROM billing_catalog_versions
            WHERE plan_id = ?1 AND effective_from = ?2
@@ -344,6 +345,7 @@ function snapshotFenceStatement(
       terms.creditsUnlimited ? 1 : 0,
       terms.rpPerCredit,
       terms.byokRateBps,
+      snapshotId(planId, instant),
     );
 }
 
