@@ -909,6 +909,9 @@ export const en = {
     planUsageUsedOfTotal: "Used {used} / {total} Credits",
     planUsageReservedNote: "Running reviews have reserved {amount}, not counted in available Credits",
     planUsageExhausted: "Available Credits are used up. New reviews that need Credits are paused.",
+    planUsageLowBalance:
+      "Credits are running low. New reviews will pause once available Credits reach zero.",
+    planUsageComposition: "Included with your plan: {included} · Extra balance: {extra}",
     planUsageBreakdownHeading: "Review usage this month",
     planUsageSharedLabel: "Shared bot",
     planUsageOwnLabel: "Own key (BYOK)",
@@ -939,6 +942,8 @@ export const en = {
     billingCommandFailed: "Could not reach the billing service — try again.",
     billingLotsHeading: "Credit lots",
     billingLotsEmpty: "No Credit lots yet.",
+    billingPendingFreeGrant: "Free monthly allowance",
+    billingPendingFreeGrantHint: "Activates automatically on your first review.",
     billingLotSourceFree: "Plan included",
     billingLotSourceSubscription: "Subscription",
     billingLotSourceComp: "Granted",

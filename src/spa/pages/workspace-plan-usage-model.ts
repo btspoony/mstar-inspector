@@ -29,6 +29,12 @@ export type AllowanceSummary = {
   usedFraction: number;
   reservedFraction: number;
   exhausted: boolean;
+  /** Available Credits backed by the plan-included balance. */
+  includedMicros: number;
+  /** Available Credits from extra sources (comp, top-up). */
+  extraMicros: number;
+  showComposition: boolean;
+  warning: boolean;
 };
 
 /**
@@ -48,6 +54,21 @@ export function deriveAllowanceSummary(
   const usedFraction = totalMicros > 0 ? Math.min(1, usedMicros / totalMicros) : 0;
   const reservedFraction =
     totalMicros > 0 ? Math.min(1 - usedFraction, reservedMicros / totalMicros) : 0;
+  const exhausted = availableMicros === 0;
+  const includedMicros = Math.min(
+    billing.credits.balanceMicros,
+    billing.credits.includedRemainingMicros,
+  );
+  const extraMicros = Math.max(
+    0,
+    billing.credits.balanceMicros - billing.credits.includedRemainingMicros,
+  );
+  const threshold = billing.lowBalanceWarningPercent;
+  const warning =
+    threshold !== null &&
+    totalMicros > 0 &&
+    !exhausted &&
+    usedFraction + reservedFraction >= threshold / 100;
   return {
     availableMicros,
     usedMicros,
@@ -55,7 +76,11 @@ export function deriveAllowanceSummary(
     totalMicros,
     usedFraction,
     reservedFraction,
-    exhausted: availableMicros === 0,
+    exhausted,
+    includedMicros,
+    extraMicros,
+    showComposition: extraMicros > 0,
+    warning,
   };
 }
 

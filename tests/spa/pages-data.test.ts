@@ -662,6 +662,62 @@ describe("members/apps/settings parsers", () => {
       expect(parseBillingRead(billing)).not.toBeNull();
     });
 
+    test("parseBillingRead parses pending Free grant and warning percent, with absent fields as null", () => {
+      expect(parseBillingRead(billing)).toEqual(
+        expect.objectContaining({ pendingFreeGrant: null, lowBalanceWarningPercent: null }),
+      );
+      expect(
+        parseBillingRead({ ...billing, pendingFreeGrant: null, lowBalanceWarningPercent: null }),
+      ).toEqual(expect.objectContaining({ pendingFreeGrant: null, lowBalanceWarningPercent: null }));
+      const parsed = parseBillingRead({
+        ...billing,
+        pendingFreeGrant: {
+          amountMicros: 100_000_000,
+          expiresAt: "2026-12-01T00:00:00.000Z",
+        },
+        lowBalanceWarningPercent: 80,
+      });
+      expect(parsed?.pendingFreeGrant).toEqual({
+        amountMicros: 100_000_000,
+        expiresAt: "2026-12-01T00:00:00.000Z",
+      });
+      expect(parsed?.lowBalanceWarningPercent).toBe(80);
+    });
+
+    test("parseBillingRead refuses malformed pending Free grant, warning percent and RP keys", () => {
+      for (const pendingFreeGrant of [
+        "pending",
+        [],
+        { amountMicros: -1, expiresAt: "2026-12-01T00:00:00.000Z" },
+        { amountMicros: 1.5, expiresAt: "2026-12-01T00:00:00.000Z" },
+        { amountMicros: 2 ** 53, expiresAt: "2026-12-01T00:00:00.000Z" },
+        { amountMicros: 1_000, expiresAt: 7 },
+        { amountMicros: 1_000, expiresAt: "  " },
+      ]) {
+        expect(parseBillingRead({ ...billing, pendingFreeGrant }), JSON.stringify(pendingFreeGrant)).toBeNull();
+      }
+      for (const lowBalanceWarningPercent of [0, 100, -5, 80.5, "80", Number.NaN]) {
+        expect(
+          parseBillingRead({ ...billing, lowBalanceWarningPercent }),
+          String(lowBalanceWarningPercent),
+        ).toBeNull();
+      }
+      for (const payload of [
+        { ...billing, rpBalanceMicros: 1 },
+        { ...billing, billingRpPercent: 80 },
+        {
+          ...billing,
+          pendingFreeGrant: {
+            amountMicros: 1_000,
+            expiresAt: "2026-12-01T00:00:00.000Z",
+            RPAmount: 1,
+          },
+        },
+      ]) {
+        expect(parseBillingRead(payload)).toBeNull();
+      }
+    });
+
     test("parseBillingRead refuses negative, fractional and unsafe amounts", () => {
       for (const credits of [
         { balanceMicros: -1, reservedMicros: 0, includedRemainingMicros: 0 },
