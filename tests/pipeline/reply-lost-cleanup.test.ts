@@ -797,7 +797,9 @@ describe("a lost paid reply is recovered from the same attempt's process evidenc
     // credential itself across that boundary, so truncating before redaction
     // would publish a prefix of it.
     const straddling = `${"x".repeat(1_990)}sk-test${"y".repeat(500)}`;
-    const inSuggestion = `${"a".repeat(1_900)}\n\`\`\`suggestion\n${"b".repeat(300)} sk-test\n\`\`\``;
+    // Non-hex sentinel: the published body appends a random hex UUID marker,
+    // so hex runs like "bbb" could collide with it.
+    const inSuggestion = `${"a".repeat(1_900)}\n\`\`\`suggestion\n${"z".repeat(300)} sk-test\n\`\`\``;
     const findings: ReviewOutput["findings"] = [
       { mergeClass: "should-fix", file_path: "src/auth.ts", title: "suggestion", body: inSuggestion },
       { mergeClass: "should-fix", file_path: "src/auth.ts", title: "straddling", body: straddling },
@@ -812,7 +814,7 @@ describe("a lost paid reply is recovered from the same attempt's process evidenc
     expect(body).not.toContain("sk-test");
     expect(body).not.toContain("sk-t");
     expect(body).not.toContain("```suggestion");
-    expect(body).not.toContain("bbb");
+    expect(body).not.toContain("zzzzzz");
   });
 
   test("a recovered document that only fits WITH its side documents stays unknown", async () => {
