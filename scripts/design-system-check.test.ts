@@ -6,16 +6,22 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  BANNED_TENANT_COPY_PATTERNS,
   DRIFT_PAGES,
+  LIST_PAGE_ROOTS,
   UX_CONFIG_OWNERSHIP,
   buildDriftReport,
   driftThresholdViolations,
   matchCoreAdminNoise,
   scanConfigOwnership,
+  scanListPageMetricBand,
   scanRawEnumOptions,
   scanRetiredPrimitives,
   scanSaveLabels,
   scanSoftDrift,
+  scanStaleTenantCopy,
+  scanTableGroupCounts,
+  scanUnitInCells,
   type DriftReport,
   type UxSourceFile,
 } from "../src/design-system/ux-rules";
@@ -406,6 +412,312 @@ describe("config ownership rule", () => {
         expect(findings.some(({ key, file }) => key === row.key && file === "src/dashboard/index.ts")).toBe(true);
       }
     }
+  });
+});
+
+describe("table group count rule", () => {
+  test("rejects colSpan group headers with justify-between and an inline count", () => {
+    const report = scanTableGroupCounts([
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `export const P = () => (
+  <TableRow>
+    <TableCell
+      colSpan={columns.length}
+      className="border-b whitespace-normal"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <span>{group.title}</span>
+        <span>{group.rows.length}</span>
+      </div>
+    </TableCell>
+  </TableRow>
+);\n`,
+      },
+    ]);
+    expect(report.checkedFiles).toBe(1);
+    expect(report.findings).toEqual([
+      {
+        rule: "table-group-count",
+        file: "src/spa/pages/BotsPage.tsx",
+        line: 3,
+        key: "group.rows.length",
+        message:
+          "colSpan group header uses justify-between with count group.rows.length; inline the count beside the title with TableGroupRow",
+      },
+    ]);
+  });
+
+  test("accepts inline TableGroupRow counts, non-colSpan rows, and comment mentions", () => {
+    const files: UxSourceFile[] = [
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `export const P = () => (
+  <TableGroupRow colSpan={columns.length} title={group.title} count={group.rows.length} />
+);\n`,
+      },
+      {
+        file: "src/spa/pages/AppsPage.tsx",
+        text: `export const P = () => (
+  <TableCell className="flex justify-between">
+    <span>{rows.length}</span>
+  </TableCell>
+);\n`,
+      },
+      {
+        file: "src/spa/pages/MembersPage.tsx",
+        text: `// <TableCell colSpan={3}><div className="justify-between">{rows.length}</div></TableCell>
+export const P = () => <section />;\n`,
+      },
+    ];
+    expect(scanTableGroupCounts(files).findings).toEqual([]);
+  });
+});
+
+describe("unit in cell rule", () => {
+  const dictionary: UxSourceFile = {
+    file: "src/i18n/en.ts",
+    text: `export const en = {
+  credits: { usedThisMonthColumn: "Used this month (Credits)" },
+  workspace: { billingLedgerHeading: "Recent Credit activity (Credits)" },
+};\n`,
+  };
+
+  test("rejects a Credits-suffixed formatter cell under a (Credits) heading", () => {
+    const report = scanUnitInCells([
+      dictionary,
+      {
+        file: "src/spa/pages/AppDetailPage.tsx",
+        text: `export const P = () => (
+  <div>
+    <div className="grid">
+      <span>{t(locale, "credits.usedThisMonthColumn")}</span>
+    </div>
+    <ul>
+      {chain.map((row) => (
+        <li key={row.bot_id}>
+          <span>{formatCredits(row.month_used_rp, rpPerCredit)}</span>
+        </li>
+      ))}
+    </ul>
+  </div>
+);\n`,
+      },
+    ]);
+    expect(report.checkedFiles).toBe(1);
+    expect(report.findings).toHaveLength(1);
+    expect(report.findings[0]).toMatchObject({
+      rule: "unit-in-cell",
+      file: "src/spa/pages/AppDetailPage.tsx",
+      line: 9,
+      key: "credits.usedThisMonthColumn",
+    });
+    expect(report.findings[0]?.message).toContain("formatCredits");
+  });
+
+  test("accepts pure numeric cells, single metric-band figures, stripped results and unrelated formatters", () => {
+    const files: UxSourceFile[] = [
+      dictionary,
+      {
+        file: "src/spa/pages/AppDetailPage.tsx",
+        text: `export const P = () => (
+  <div>
+    <span>{t(locale, "credits.usedThisMonthColumn")}</span>
+    <ul>
+      {chain.map((row) => (
+        <li key={row.bot_id}>
+          <span>{creditAmount(row.month_used_rp, rpPerCredit)}</span>
+        </li>
+      ))}
+    </ul>
+    <PageHeader metrics={<MetricBand metrics={[{ key: "spend", value: formatCredits(total, rate) }]} />} />
+  </div>
+);\n`,
+      },
+      {
+        file: "src/spa/pages/BotDetailPage.tsx",
+        text: `export const P = () => (
+  <ul>
+    <li><span>{formatCredits(row.month_used_rp, rpPerCredit)}</span></li>
+  </ul>
+);\n`,
+      },
+      {
+        file: "src/spa/pages/WorkspacePlanUsage.tsx",
+        text: `export const P = () => (
+  <div>
+    <p>{t(locale, "workspace.billingLedgerHeading")}</p>
+    <ul>
+      <li>
+        <span>
+          {(() => {
+            const signedLabel = formatSignedCreditMicros(row.amountMicros);
+            const signedAmount = signedLabel.slice(0, -" Credits".length);
+            return signedAmount;
+          })()}
+        </span>
+      </li>
+    </ul>
+  </div>
+);\n`,
+      },
+      {
+        file: "src/spa/pages/BotSettingsPage.tsx",
+        text: `export const P = () => (
+  <ul>
+    <li><span>{formatCredits(row.monthlyRp, rpPerCredit)}</span></li>
+  </ul>
+);\n`,
+      },
+    ];
+    expect(scanUnitInCells(files).findings).toEqual([]);
+  });
+});
+
+describe("list page metric band rule", () => {
+  test("rejects MetricBand in every list-page root", () => {
+    const files: UxSourceFile[] = LIST_PAGE_ROOTS.map((file) => ({
+      file,
+      text: `export const P = () => <><PageHeader title="x" metrics={<MetricBand metrics={[]} />} /></>;\n`,
+    }));
+    const report = scanListPageMetricBand(files);
+    expect(report.checkedFiles).toBe(4);
+    expect(report.findings.map(({ rule, file, line, key }) => ({ rule, file, line, key }))).toEqual(
+      [...LIST_PAGE_ROOTS]
+        .sort()
+        .map((file) => ({ rule: "list-page-metric-band", file, line: 1, key: "MetricBand" })),
+    );
+  });
+
+  test("accepts detail-page MetricBand and plain list pages without one", () => {
+    const files: UxSourceFile[] = [
+      {
+        file: "src/spa/pages/AppDetailPage.tsx",
+        text: `export const P = () => <MetricBand metrics={[]} />;\n`,
+      },
+      {
+        file: "src/spa/pages/BotsPage.tsx",
+        text: `// <MetricBand />\nexport const P = () => <section />;\n`,
+      },
+      {
+        file: "src/spa/pages/BotDetailPage.tsx",
+        text: `export const P = () => <MetricBand metrics={[]} />;\n`,
+      },
+    ];
+    expect(scanListPageMetricBand(files).findings).toEqual([]);
+  });
+});
+
+describe("stale tenant copy rule", () => {
+  test("rejects stale shared-bot and own-GitHub-App copy in top-level dictionaries", () => {
+    const files: UxSourceFile[] = [
+      {
+        file: "src/i18n/zh-CN.ts",
+        text: `export const zhCN = {
+  apps: { bots: { emptyMineDescription: "共享机器人仍在「全部」下。" } },
+  workspace: { usageNotDesignatedHint: "在此之前，由你自有的 GitHub App 审查你的拉取请求。" },
+  targets: { addDialog: { sharedBotNotInPlan: "请使用本工作区自有的 GitHub App。" } },
+};\n`,
+      },
+      {
+        file: "src/i18n/en.ts",
+        text: `export const en = {
+  apps: { bots: { emptyMineDescription: "Shared bots stay under All." } },
+  targets: { addDialog: { sharedBotNotInPlan: "Use a GitHub App this workspace owns, or move the workspace." } },
+  workspace: { usageNotDesignatedHint: "until then your own GitHub Apps review your pull requests." },
+  settings: { reviewHint: "then your own GitHub App review runs." },
+};\n`,
+      },
+    ];
+    const report = scanStaleTenantCopy(files);
+    expect(report.checkedFiles).toBe(2);
+    expect(report.findings.map(({ rule, file, key }) => ({ rule, file, key }))).toEqual([
+      { rule: "stale-tenant-copy", file: "src/i18n/en.ts", key: "apps.bots.emptyMineDescription" },
+      { rule: "stale-tenant-copy", file: "src/i18n/en.ts", key: "targets.addDialog.sharedBotNotInPlan" },
+      { rule: "stale-tenant-copy", file: "src/i18n/en.ts", key: "workspace.usageNotDesignatedHint" },
+      { rule: "stale-tenant-copy", file: "src/i18n/en.ts", key: "settings.reviewHint" },
+      { rule: "stale-tenant-copy", file: "src/i18n/zh-CN.ts", key: "apps.bots.emptyMineDescription" },
+      { rule: "stale-tenant-copy", file: "src/i18n/zh-CN.ts", key: "workspace.usageNotDesignatedHint" },
+      { rule: "stale-tenant-copy", file: "src/i18n/zh-CN.ts", key: "targets.addDialog.sharedBotNotInPlan" },
+    ]);
+  });
+
+  test("every exported banned pattern is detected once per key/value", () => {
+    for (const pattern of BANNED_TENANT_COPY_PATTERNS) {
+      const report = scanStaleTenantCopy([
+        { file: "src/i18n/en.ts", text: `export const en = { copy: ${JSON.stringify(pattern)} };\n` },
+      ]);
+      expect(report.findings).toHaveLength(1);
+      expect(report.findings[0]?.line).toBe(1);
+    }
+  });
+
+  test("accepts corrected copy, generic zh-CN Bot, and the create-an-App instruction", () => {
+    const files: UxSourceFile[] = [
+      {
+        file: "src/i18n/zh-CN.ts",
+        text: `export const zhCN = {
+  apps: { stepBots: "选择 Bot", heading: "应用" },
+  workspace: { usageNotDesignatedHint: "在此之前无法使用共享机器人审查。" },
+};\n`,
+      },
+      {
+        file: "src/i18n/en.ts",
+        text: `export const en = {
+  apps: { noAppsDescription: "Install the platform App or create your own GitHub App on the Apps page first." },
+  workspace: { usageNotInPlanHint: "Move to a plan that includes it to see it here." },
+};\n`,
+      },
+    ];
+    expect(scanStaleTenantCopy(files).findings).toEqual([]);
+  });
+});
+
+describe("new ux rules determinism and drift wiring", () => {
+  test("repeated and shuffled inputs match and new page rules count as hard drift", () => {
+    const bots: UxSourceFile = {
+      file: "src/spa/pages/BotsPage.tsx",
+      text: `${PAGE_HEADER}export const P = () => (
+  <>
+    <PageHeader title="b" metrics={<MetricBand metrics={[]} />} />
+    <TableCell colSpan={columns.length}>
+      <div className="flex justify-between"><span>{group.rows.length}</span></div>
+    </TableCell>
+    <span>{t(locale, "credits.usedThisMonthColumn")}</span>
+    <ul><li><span>{formatCredits(row.month_used_rp, rpPerCredit)}</span></li></ul>
+  </>
+);\n`,
+    };
+    const files: UxSourceFile[] = [
+      ...CLEAN_PAGES.map((source) => (source.file === bots.file ? bots : source)),
+      {
+        file: "src/i18n/en.ts",
+        text: `export const en = {
+  credits: { usedThisMonthColumn: "Used this month (Credits)" },
+  apps: { bots: { emptyMineDescription: "Shared bots stay under All." } },
+};\n`,
+      },
+    ];
+    const run = (sources: readonly UxSourceFile[]) => ({
+      table: scanTableGroupCounts(sources),
+      unit: scanUnitInCells(sources),
+      band: scanListPageMetricBand(sources),
+      stale: scanStaleTenantCopy(sources),
+      drift: buildDriftReport(sources),
+    });
+    const first = run(files);
+    expect(run([...files].reverse())).toEqual(first);
+    expect(run(files)).toEqual(first);
+    expect(first.table.findings).toHaveLength(1);
+    expect(first.unit.findings).toHaveLength(1);
+    expect(first.band.findings).toHaveLength(1);
+    expect(first.stale.findings).toHaveLength(1);
+    expect(first.drift.pages.find(({ page }) => page === "bots")).toEqual({
+      page: "bots",
+      hard: 3,
+      soft: 0,
+      total: 3,
+    });
   });
 });
 
