@@ -304,8 +304,9 @@ async function readSnapshot(
  * otherwise let a tenant grant one allowance while its period references the
  * row another writer materialized under different terms.
  *
- * The sentinel row reuses the stored snapshot id so the unique constraint
- * aborts the batch; an empty result inserts nothing.
+ * The sentinel row reuses the stored snapshot id so the primary key aborts the
+ * batch regardless of how that row was created; a matching or missing row
+ * inserts nothing.
  */
 function snapshotFenceStatement(
   db: D1Like,
@@ -316,22 +317,21 @@ function snapshotFenceStatement(
 ): D1StatementLike {
   return db
     .prepare(
-      `INSERT INTO billing_catalog_versions (
+       `INSERT INTO billing_catalog_versions (
          id, plan_id, effective_from, included_members, shared_bot_allowed,
          credits_unlimited, rp_per_credit, byok_rate_bps, created_at
        )
-       SELECT ?12, ?1, 'preview-stale-guard', 0, 0, 1, 1, 0, ?3
-        WHERE EXISTS (
-          SELECT 1 FROM billing_catalog_versions
-           WHERE plan_id = ?1 AND effective_from = ?2
-             AND (price_cents IS NOT ?4
-               OR included_members IS NOT ?5
-               OR apps_per_workspace IS NOT ?6
-               OR shared_bot_allowed IS NOT ?7
-               OR included_credit_micros IS NOT ?8
-               OR credits_unlimited IS NOT ?9
-               OR rp_per_credit IS NOT ?10
-               OR byok_rate_bps IS NOT ?11))`,
+       SELECT v.id, ?1, 'preview-stale-guard', 0, 0, 1, 1, 0, ?3
+         FROM billing_catalog_versions v
+        WHERE v.plan_id = ?1 AND v.effective_from = ?2
+          AND (v.price_cents IS NOT ?4
+            OR v.included_members IS NOT ?5
+            OR v.apps_per_workspace IS NOT ?6
+            OR v.shared_bot_allowed IS NOT ?7
+            OR v.included_credit_micros IS NOT ?8
+            OR v.credits_unlimited IS NOT ?9
+            OR v.rp_per_credit IS NOT ?10
+            OR v.byok_rate_bps IS NOT ?11)`,
     )
     .bind(
       planId,
@@ -345,7 +345,6 @@ function snapshotFenceStatement(
       terms.creditsUnlimited ? 1 : 0,
       terms.rpPerCredit,
       terms.byokRateBps,
-      snapshotId(planId, instant),
     );
 }
 

@@ -4913,6 +4913,13 @@ describe("a same-key catalog race keeps the grant aligned with the stored terms"
     // The silent insert conflict aborts the batch instead of granting P1 under
     // the P2 row, so the delivery writes nothing.
     await expect(applyOn(racing, renewal, { now: at })).rejects.toThrow();
+    expect(
+      database.raw
+        .prepare(
+          "SELECT COUNT(*) AS count FROM billing_catalog_versions WHERE effective_from = 'preview-stale-guard'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
     expect(facts.inbox()).toEqual([{ source_event_id: "evt-1", sequence: 1, outcome: "applied" }]);
     expect(facts.subscription()).toMatchObject({ current_period_start: AT });
 
@@ -4946,6 +4953,67 @@ describe("a same-key catalog race keeps the grant aligned with the stored terms"
     expect(
       database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE amount_micros = ?").get(1_333_333_333),
     ).toEqual({ n: 0 });
+  });
+
+  test("a conflicting stored row with a non-derived id still aborts the delivery", async () => {
+    const database = db();
+    const boundary = PERIOD_END;
+    await applyOn(database, started());
+    seedQuotaProfile(
+      database,
+      "quota-p1",
+      101,
+      new Date(Date.parse(boundary) - 2_000).toISOString(),
+      15,
+    );
+    const renewal = started({
+      sourceEventId: "evt-renew",
+      type: "subscription.renewed",
+      sequence: 2,
+      periodStart: boundary,
+      periodEnd: NEXT_END,
+    });
+    const at = new Date(Date.parse(boundary) + 60_000);
+    let injected = false;
+    const racing = new Proxy(database, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (statements: D1StatementLike[]) => {
+            if (!injected) {
+              injected = true;
+              // Another writer stored the boundary under different terms with
+              // an explicit id that is not the derived `${planId}:${instant}`.
+              target.raw
+                .prepare(
+                  `INSERT INTO billing_catalog_versions (
+                     id, plan_id, effective_from, price_cents, included_members,
+                     apps_per_workspace, shared_bot_allowed, included_credit_micros,
+                     credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+                   ) VALUES ('legacy-plan-row', 'pro', ?, 1900, 5, NULL, 1, 1000000000, 0, 99, 0, ?)`,
+                )
+                .run(boundary, new Date(at.getTime()).toISOString());
+            }
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as TestD1;
+
+    await expect(applyOn(racing, renewal, { now: at })).rejects.toThrow();
+    expect(
+      database.raw
+        .prepare(
+          "SELECT COUNT(*) AS count FROM billing_catalog_versions WHERE effective_from = 'preview-stale-guard'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      database.raw
+        .prepare("SELECT id FROM billing_catalog_versions WHERE plan_id = 'pro' AND effective_from = ?")
+        .get(boundary),
+    ).toEqual({ id: "legacy-plan-row" });
   });
 });
 

@@ -10,10 +10,7 @@
  * final guard.
  */
 import type { BillingCatalogVersion } from "../contracts/billing";
-import {
-  ensureBillingCatalogSnapshot,
-  planBillingCatalogSnapshot,
-} from "../store/billing-catalog";
+import { planBillingCatalogSnapshot } from "../store/billing-catalog";
 import type { D1Like, D1StatementLike } from "../store/types";
 
 type PlanControlRow = {
@@ -242,7 +239,7 @@ async function readPublishGuardState(
 }
 
 /**
- * The in-batch fence: reusing the previewed snapshot id with a guard
+ * The in-batch fence: reusing the stored or planned snapshot id with a guard
  * effective_from makes the insert collide on the unique id and abort the whole
  * publish batch when the plan, quota profile, ceiling or first-snapshot state
  * no longer matches the previewed terms at the moment the batch executes.
@@ -260,7 +257,11 @@ function publishGuardStatement(
          id, plan_id, effective_from, included_members, shared_bot_allowed,
          credits_unlimited, rp_per_credit, byok_rate_bps, created_at
        )
-       SELECT ?13, ?1, 'preview-stale-guard', 0, 0, 1, 1, 0, ?3
+       SELECT COALESCE(
+                (SELECT id FROM billing_catalog_versions WHERE plan_id = ?1 AND effective_from = ?2 LIMIT 1),
+                ?13
+              ),
+              ?1, 'preview-stale-guard', 0, 0, 1, 1, 0, ?3
         WHERE EXISTS (
           SELECT 1 FROM plans p
            WHERE p.id = ?1

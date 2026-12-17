@@ -404,7 +404,7 @@ export const zhCNAdmin: AdminDictionary = {
       loadFailed: "无法加载计费套餐。",
       plansHeading: "套餐价格与冻结状态",
       priceLabel: "月价（USD）",
-      savePrice: "保存价格",
+      savePrice: "保存",
       statusFrozen: "已冻结",
       statusUnpriced: "未定价",
       statusConfigurable: "可配置",

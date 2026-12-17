@@ -420,7 +420,7 @@ export const enAdmin = {
       loadFailed: "Could not load the billing plans.",
       plansHeading: "Plan prices and freeze state",
       priceLabel: "Monthly price (USD)",
-      savePrice: "Save price",
+      savePrice: "Save",
       statusFrozen: "Frozen",
       statusUnpriced: "Unpriced",
       statusConfigurable: "Configurable",

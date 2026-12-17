@@ -370,7 +370,7 @@ plan, and both rejected for now in favour of the applied approval gate.
    | `ALERT_WEBHOOK_URL` | secret | optional; unset = log-only alerting (§ Ops config) |
    | `OPS_CONSOLE_SIGNAL_URL` | secret | optional; the Console `/signals` endpoint. Unset = the review-result signal lane is off (§ Ops config) |
    | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | optional; the Console `mos_` source credential for `review-result`. Unset = the lane is off |
-   | — (Ops Console) | `BILLING_GATEWAY_URL` / `BILLING_GATEWAY_SECRET` | secret | managed per environment from the Ops Console Secrets UI; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. Unset = every `/api/billing/*` route fails closed with `503 billing_gateway_unconfigured` |
+   | `BILLING_GATEWAY_URL` / `BILLING_GATEWAY_SECRET` (Ops Console) | secret | managed per environment from the Ops Console Secrets UI; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. Unset = every `/api/billing/*` route fails closed with `503 billing_gateway_unconfigured` |
 
    **Resolution order — environment, then repository, then organization.**
    GitHub resolves `secrets.X` for a job under `environment: production` as
