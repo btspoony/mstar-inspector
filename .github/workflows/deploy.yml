@@ -311,9 +311,16 @@ jobs:
 
       - name: "Smoke: healthz"
         run: |
+          # Derive the deployed Worker's own URL from the deploy log instead of
+          # hard-coding an account subdomain in this public repository.
+          url=$(grep -oE 'https://mstar-inspector(\.[a-z0-9-]+)+\.workers\.dev' deploy.log | head -1 || true)
+          if [ -z "$url" ]; then
+            echo "::error::deploy.log did not report the deployed Worker URL" >&2
+            exit 1
+          fi
           ok=0
           for _ in 1 2 3; do
-            if curl -sf --max-time 30 --connect-timeout 5 https://mstar-inspector.42ch.dev/healthz >/dev/null; then
+            if curl -sf --max-time 30 --connect-timeout 5 "${url}/healthz" >/dev/null; then
               ok=1
               break
             fi

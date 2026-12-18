@@ -35,7 +35,7 @@
 ### Fixed
 
 - 修复正常评审被新提交取代（preemption）被按 error 级日志输出、导致 Cloudflare error-log 采集器对每次取代都生成 Ops Alert 的问题；halt 码结算现在记录为 warn 级，真实失败仍为 error 级。
-- 修复 Ops Console 把 `review.superseded.preempted` 与 `review.runner.unresponsive` 信号标为 "unknown review failure" 的问题；两者现在映射到各自的 cause、展示标题与面向运维的说明。
+- 修复监控控制台把 `review.superseded.preempted` 与 `review.runner.unresponsive` 信号标为 "unknown review failure" 的问题；两者现在映射到各自的 cause、展示标题与面向运维的说明。
 
 ## [1.6.0] - 2026-12-16
 
@@ -457,7 +457,7 @@
 - **`may-fix` 合并级别**：engine 4.2.2 在 `should-fix` 与 `nit` 之间新增的 finding 级别现在覆盖所有按级别呈现的层——审查 tally 与 finding 截断排序按它排序、PR 详情的 findings 筛选提供它、insights 分布为它补零、严重度图表把它作为独立系列绘制——因此产出 `may-fix` 的审查不再丢失 finding，也不会让分布失真。
 - **Pull requests 账本工具栏**：App 的 Pull requests 标签新增仓库筛选与刷新控件。筛选在服务端于账本的有界窗口内执行，因此其 PR 全部落在最新 200 行之后的仓库在选中后依然可达；选项集合是该 App 全部去重仓库，且永不随当前选择收窄。
 - **真实 App 头像与可用性徽章**：App 安装面板改为显示真实的 GitHub 头像（缓存列，或按 App id 派生的地址；仅 CDN 命中失败时才回退到 octocat 占位图），不再使用通用 GitHub 标记；Installed 标签的表格新增可用性列，按存储的 owner 允许名单判定每个安装——名单关闭时一律有效，开启时仅名单内账户有效。
-- **发布门控的生产环境**：**非预发布**的 release 现在会部署第二个 Worker——`mstar-inspector-production`，服务地址 `https://inspector.mstar.page`——拥有独立的 D1、KV namespace、队列对（`review-queue-prod` / `review-dlq-prod`）与容器应用，与暂存 Worker `mstar-inspector`（`mstar-inspector.42ch.dev`）不共享任何资源；暂存环境仍随每次 `main` 推送部署。该部署由发布工作流在 tag 上**显式派发**生产工作流启动——用工作流自身 `GITHUB_TOKEN` 发布的 Release 不会触发 `release: published`，因此该 Release 的部署由这次显式派发启动，且发布 job 需要 `actions: write` 权限（由人工手动发布的 Release 则通过保留下来的 `release: published` 触发器部署，其 job 级 tag guard 会跳过预发布 tag）。自动化链路永不把预发布（tag 含 `-`）派发到生产；人工按 tag ref 执行 `workflow_dispatch` 则**可以**部署预发布——首次上线正是如此（上线所用 tag 必须在本改动合入之后创建：更早的 `v1.0.0-alpha.2` 早于本工作流），回滚也按同样方式派发（`gh workflow run deploy-prod.yml --ref <tag>`）。生产工作流不接受 `ref` input，因此运行所跑的 tag 就是它部署的 tag，运行 ref 即实际部署的检出（非 tag ref 会在任何变更前被拒绝）。
+- **发布门控的生产环境**：**非预发布**的 release 现在会部署第二个 Worker——`mstar-inspector-production`，服务地址 `https://inspector.mstar.page`——拥有独立的 D1、KV namespace、队列对（`review-queue-prod` / `review-dlq-prod`）与容器应用，与暂存 Worker `mstar-inspector`（`<staging-hostname>`）不共享任何资源；暂存环境仍随每次 `main` 推送部署。该部署由发布工作流在 tag 上**显式派发**生产工作流启动——用工作流自身 `GITHUB_TOKEN` 发布的 Release 不会触发 `release: published`，因此该 Release 的部署由这次显式派发启动，且发布 job 需要 `actions: write` 权限（由人工手动发布的 Release 则通过保留下来的 `release: published` 触发器部署，其 job 级 tag guard 会跳过预发布 tag）。自动化链路永不把预发布（tag 含 `-`）派发到生产；人工按 tag ref 执行 `workflow_dispatch` 则**可以**部署预发布——首次上线正是如此（上线所用 tag 必须在本改动合入之后创建：更早的 `v1.0.0-alpha.2` 早于本工作流），回滚也按同样方式派发（`gh workflow run deploy-prod.yml --ref <tag>`）。生产工作流不接受 `ref` input，因此运行所跑的 tag 就是它部署的 tag，运行 ref 即实际部署的检出（非 tag ref 会在任何变更前被拒绝）。
 - **发布证据指向生产运行**：每个 GitHub Release 的 *Deploy evidence* 区块改为解析该 tag 对应的生产部署运行，而不再是暂存运行。
 - **生产环境上线文档**：`docs/deploy.md` 新增「Production environment」章节（两条部署路径、一次性 Cloudflare + GitHub `production` environment 手册——采用仅允许 `v*` tag 的部署策略，因为仅分支策略会拒绝 tag ref 部署——额外 OAuth 回调地址、部署级运维者白名单如何提供给生产 Worker、`env.production` 重复维护规则，以及回滚方式），`docs/release.md` 描述生产部署，`.env.example` 说明环境作用域（仓库变量共享、secret 按环境设置）。
 - **同一 provider 可保存多把 API Key**：应用现在可以在设置页为同一 provider 保存多把 key——每行显示自己的 last4、验证状态与更新时间，并可单独删除（每个 provider 最多 8 把）。重新提交已保存的 key 会就地重新验证该行；只有一把 key 的应用行为与之前完全一致。

@@ -38,8 +38,8 @@ name: Deploy prod
 # belt for human/UI-created releases. Docs must describe the explicit dispatch
 # — never promise the event fires by itself.
 #
-# This is a SEPARATE Worker from `mstar-inspector` (mstar-inspector.42ch.dev),
-# which stays the staging instance and keeps deploying on every main push.
+# This is a SEPARATE Worker from `mstar-inspector` (the staging instance),
+# which keeps deploying on every main push.
 #
 # Env indirection: job-level `env:` carries ONLY the non-secret account/client
 # identifiers, and every production SECRET is declared on the exact step that

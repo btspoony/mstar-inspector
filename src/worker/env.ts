@@ -15,14 +15,12 @@ export type Env = {
   ALERT_WEBHOOK_URL?: string;
   PLATFORM_OPERATORS?: string;
   DEPLOYMENT_MODE?: string;
-  /** Deployment environment shape (`staging` | `production`), a wrangler var. */
-  ENVIRONMENT?: string;
   /** Generic payment-gateway endpoint; SaaS-only, absent when unconfigured. */
   BILLING_GATEWAY_URL?: string;
   /** Shared HMAC secret for gateway requests and inbound canonical events. */
   BILLING_GATEWAY_SECRET?: string;
   /**
-   * Console `/signals` endpoint and its `mos_` source credential (Worker
+   * Legacy review-signal endpoint and its bearer source credential (Worker
    * secrets, never vars). Both are optional: absent means the review-result
    * signal lane is off and the deployment still works. They are never logged,
    * and the sweep redacts both from every warn detail.
@@ -53,7 +51,6 @@ export type ScheduledEnv = Pick<
   | "ALERT_WEBHOOK_URL"
   | "DEPLOYMENT_MODE"
   | "DASHBOARD_ENCRYPTION_KEY"
-  | "ENVIRONMENT"
   | "REVIEW_QUEUE"
   | "OPS_CONSOLE_SIGNAL_URL"
   | "OPS_CONSOLE_SIGNAL_TOKEN"

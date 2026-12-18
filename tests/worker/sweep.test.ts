@@ -2016,7 +2016,7 @@ describe("runSweep — review_inflight purge", () => {
  */
 describe("runSweep — review signal outbox lane", () => {
   const SIGNAL_URL = "https://console.example.com/signals";
-  const SIGNAL_TOKEN = "mos_sweep_signal_token_000000000000";
+  const SIGNAL_TOKEN = "signal_test_sweep_token_000000000000";
 
   function seedSignals(db: TestD1, eventId: string, dueMs: number): void {
     db.raw

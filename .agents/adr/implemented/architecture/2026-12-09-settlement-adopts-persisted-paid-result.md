@@ -7,7 +7,7 @@ Spec: docs/specs/feature/review-lifecycle.md § 7.7 Publication journal, complet
 
 A Workflow platform failure can arrive after the paid review callback completed and the paid result is already durable. Settlement previously classified that failure from the step's throw: a `persisted` launch row reached the generic class branch, so a valid, already-paid result could be recorded as a failure (failure row, failed Check) or left `unknown` with no durable disposition. The result existed and nothing was owed to the provider, yet the attempt's records said otherwise.
 
-The same gap appeared at settlement's end: an `unknown` settlement returned `{ settled: true }` while the handoff kept `settling_ms` set and `settled_ms` NULL, with no failure row and no recovery fact. That shape is the ops-console recurrence: it is indistinguishable both from a completed settlement and from an unexplained inflight hold.
+The same gap appeared at settlement's end: an `unknown` settlement returned `{ settled: true }` while the handoff kept `settling_ms` set and `settled_ms` NULL, with no failure row and no recovery fact. That shape is the operator-console recurrence: it is indistinguishable both from a completed settlement and from an unexplained inflight hold.
 
 ## Decision
 

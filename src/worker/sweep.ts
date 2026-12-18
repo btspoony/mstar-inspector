@@ -127,7 +127,6 @@ export type SweepWarnFields = Omit<WebhookStageWarnLog, "event" | "reason"> & {
     | "ops_lifecycle_reconcile_failed"
     | "ops_check_reconcile_failed"
     | "ops_route_reconcile_failed"
-    | "ops_billing_due_reconcile_failed"
     | "ops_billing_due_reconcile_capped"
     | "maintenance_skip";
 };
@@ -277,9 +276,10 @@ export type SweepDeps = {
    */
   mode?: DeploymentMode;
   /**
-   * The Console signal endpoint and its `mos_` source credential, both Worker
-   * secrets. Absent means the review-result signal lane is off: no sender, no
-   * POST, and the outbox rows accumulate harmlessly until it is configured.
+   * The legacy review-signal endpoint and its bearer source credential, both
+   * Worker secrets. Absent means the review-result signal lane is off: no
+   * sender, no POST, and the outbox rows accumulate harmlessly until it is
+   * configured.
    */
   signal?: ReviewSignalDeps;
 };
@@ -583,7 +583,7 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
   }
   // The review-result signal lane, right after the comment-claim outbox and only
   // when both secrets are configured. It is warn-only and owns nothing but its
-  // own rows, so a Console outage never touches a review or this sweep's result.
+  // own rows, so a receiver outage never touches a review or this sweep's result.
   // Its three tunables come from the operator group (defaults on a degraded read),
   // so a broken settings read can neither widen a retry bound nor stop a send.
   if (deps.signal !== undefined) {

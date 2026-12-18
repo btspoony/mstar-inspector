@@ -3,13 +3,13 @@
  * `review-result-monitoring-architecture` §4.5).
  *
  * One bounded sweep pass POSTs the due `review_signal_outbox` rows to the
- * Console's `/signals` route. The row was made durable by migration 0167's
+ * monitoring consumer's `/signals` route. The row was made durable by migration 0167's
  * triggers, so this lane is the only sender: it never reads review facts, never
  * touches settlement state, and its outcome is the row's own delivery state.
  *
  * Acknowledgement is exact (§3.5): only a 2xx whose body is
  * `{ "accepted": true, "event_id": "<uuid>" }` is a delivery. A rolled-back
- * Console answers unknown paths with the SPA `index.html` at `200`, so "any 2xx"
+ * receiver answers unknown paths with the SPA `index.html` at `200`, so "any 2xx"
  * would make a signal vanish while looking delivered. A permanent 4xx fails the
  * row; everything else retries with bounded exponential backoff until the
  * attempt cap files it `exhausted` (replayable, never silently dropped).
@@ -24,7 +24,7 @@ import type { D1Like } from "../store/types";
 /**
  * The due-row scan. Binds: `maxAttempts`, `nowMs`, `outboxCap`. Ordering is
  * `next_attempt_ms`, so a row held back by backoff lets younger rows overtake it
- * — the Console tolerates a success arriving before the failure it recovers.
+ * — the receiver tolerates a success arriving before the failure it recovers.
  */
 export const REVIEW_SIGNAL_OUTBOX_SQL = `SELECT event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
             occurred_ms, recorded_ms, settlement, origin, attempts
@@ -41,7 +41,7 @@ export const REVIEW_SIGNAL_MAX_ATTEMPTS_DEFAULT = 8;
 export const REVIEW_SIGNAL_OUTBOX_CAP_DEFAULT = 50;
 /**
  * One backoff step never exceeds this. The ceiling is a sender protocol bound (it
- * keeps a poisoned Console from parking signals for a day), not a tunable.
+ * keeps a poisoned receiver from parking signals for a day), not a tunable.
  */
 export const REVIEW_SIGNAL_RETRY_CEILING_MS = 6 * 3_600_000;
 /** Same single-line bound as `SWEEP_LOG_DETAIL_MAX`. */
@@ -94,7 +94,7 @@ export type ReviewSignalLog = {
 export type ReviewSignalFlushCounts = { sent: number; failed: number; exhausted: number };
 
 /**
- * One POST's classification. `permanent` carries the Console's own closed
+ * One POST's classification. `permanent` carries the receiver's own closed
  * category token (bounded here, `unknown` when absent or unreadable) so the
  * stored `last_error` stays a fixed token, never server text.
  */
@@ -118,7 +118,7 @@ async function readCategory(response: Response): Promise<string> {
 
 /**
  * A 2xx is a delivery only with the exact accepted body (§3.5). Anything else —
- * including the Console's SPA fallback at `200` — is retried.
+ * including the receiver's SPA fallback at `200` — is retried.
  */
 function isAcceptedBody(text: string): boolean {
   try {
@@ -149,13 +149,13 @@ async function postSignal(
     // Network error, timeout, DNS: not persisted anywhere — retry.
     return { kind: "retry" };
   }
-  // A rejected body is permanent: the Console never echoes the body, and no
+  // A rejected body is permanent: the receiver never echoes the body, and no
   // retry can change the producer's own bytes. The category is optional.
   if (response.status === 400 || response.status === 413 || response.status === 422) {
     return { kind: "permanent", status: response.status, category: await readCategory(response) };
   }
   // 401, 429 and every 5xx are transient from the producer's side (a rotated
-  // credential, a rate limit, a Console deploy). So is a 2xx that is not the
+  // credential, a rate limit, a receiver deploy). So is a 2xx that is not the
   // accepted JSON.
   if (!response.ok) return { kind: "retry" };
   try {

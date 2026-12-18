@@ -106,6 +106,12 @@ jobs:
       - name: ADR anchors
         run: bun scripts/check-adr-anchors.ts
 
+      # This repository is public: private repository names, account ids,
+      # personal identities, account subdomains and private monitoring coupling
+      # names must never enter HEAD.
+      - name: Public boundary
+        run: bun scripts/check-public-boundary.ts
+
       # The investigate-live-review skill ships its own offline validator:
       # documented command/SQL shapes plus a decision model over pressure
       # fixtures. It runs here so the skill body and its fixtures cannot drift

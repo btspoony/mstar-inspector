@@ -3,10 +3,10 @@
 ## Scope
 
 How Inspector turns a review's terminal fact into one durable outbox row, sends it
-to the ops Console's `/signals` route, and can backfill the previous seven days
-from facts that already exist. The Console side (ingestion, reduction, incident
-identity, Linear delivery) is owned by the Console repository; this spec covers the
-producer only. The standing decisions behind it are recorded in
+to an external monitoring consumer's `/signals` route, and can backfill the previous
+seven days from facts that already exist. The consumer side (ingestion, reduction,
+incident identity, Linear delivery) is owned by the monitoring repository; this spec
+covers the producer only. The standing decisions behind it are recorded in
 [the signal-outbox ADR](../../../.agents/adr/implemented/architecture/2026-12-13-review-result-signal-outbox.md).
 
 ## Current state
@@ -80,7 +80,7 @@ identity value.
 outbox row: `contract`, `event_id`, `kind`, `cause`, `stage`, `app_version`,
 `pr.repository` (lower-cased `owner/repo`), `pr.number`, `head_sha` (empty → null),
 `occurred_at`, `recorded_at`, `settlement`, `origin`. Every field is a closed enum
-or a shape-checked identifier — there is no free text, so the Console owns every
+or a shape-checked identifier — there is no free text, so the consumer owns every
 human-readable sentence and nothing raw (error text, stack, stderr, paths, logins,
 tokens, URLs) can leave Inspector.
 
@@ -93,7 +93,7 @@ token (`kind`, `cause`, `stage`, `app-version`, `repository`, `pr-number`,
 unchanged. A halt row written without a comment id names itself with a JSON
 delivery key (`rf:["123","acme",…]`), which the charset forbids; such an id is
 sent as `rf-sha256:<64 lowercase hex>`, the SHA-256 of the original outbox id —
-stable for one row, distinct per delivery key, and still opaque to the Console.
+stable for one row, distinct per delivery key, and still opaque to the consumer.
 The outbox row keeps its original id, and every state transition addresses that
 original.
 
@@ -109,10 +109,10 @@ overlapping sweep cannot rewrite a resolved row:
 | Outcome | Row |
 |---|---|
 | `2xx` whose body parses to `{"accepted": true, "event_id": "<non-empty string>"}` | `sent`, `sent_ms = now` |
-| `400` / `413` / `422` | `failed`, `last_error = "http <status> <category>"` (the Console's category when it is a closed token, else `unknown`) |
+| `400` / `413` / `422` | `failed`, `last_error = "http <status> <category>"` (the receiver's category when it is a closed token, else `unknown`) |
 | `401`, `429`, `5xx`, any other `2xx`, a timeout or a network error | `attempts += 1`, `next_attempt_ms = now + min(retry_ms · 2^(attempts−1), 6 h)`; at `max_attempts` also `failed` / `exhausted` |
 
-A 2xx is a delivery ONLY with that exact body: a rolled-back Console answers an
+A 2xx is a delivery ONLY with that exact body: a rolled-back receiver answers an
 unknown path with the SPA `index.html` at `200`, so "any 2xx" would make a signal
 vanish while looking delivered. The six-hour ceiling is a protocol bound, not a
 tunable.
@@ -194,7 +194,7 @@ sweep's existing POST bound.
 
 - **Old Inspector, new schema** — pre-0167 inserts omit `app_version` → `NULL` →
   `unknown`. Nothing else changes shape.
-- **Sender off (no secrets, or a Console rolled back)** — rows accumulate
+- **Sender off (no secrets, or a receiver rolled back)** — rows accumulate
   `pending`; a 2xx from the SPA fallback is a retry, never a delivery. Rows file
   `failed` / `exhausted` only at the attempt cap and stay replayable.
 - **Backfill** — `INSERT OR IGNORE` plus the `NOT EXISTS` guard shares one event
