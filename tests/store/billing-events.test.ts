@@ -613,7 +613,7 @@ describe("the subscription state machine derives grants and revocations", () => 
    * These envelopes are byte-for-byte the shape the gateway emits for "period B
    * is dunned, period C pays while B is still outstanding" and for "B finally
    * pays". The gateway asserts that shape in
-   * `mstar-payment-gateway/tests/contracts/public-billing-events.test.ts`; here
+   * `payment-gateway/tests/contracts/public-billing-events.test.ts`; here
    * the same rows go through the real intake, so the consumer transitions —
    * grace deadline, stale period, reference matching — are proven against the
    * code that runs in production rather than a model of it.

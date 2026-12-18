@@ -6,7 +6,7 @@
  * the private adapter's copy has to be provable on demand, which this script
  * does by taking the sibling path explicitly:
  *
- *   bun scripts/billing-wire-fixture.ts --check   ../mstar-payment-gateway/tests/fixtures/billing-wire/request-response.json
+ *   bun scripts/billing-wire-fixture.ts --check   ../payment-gateway/tests/fixtures/billing-wire/request-response.json
  *   bun scripts/billing-wire-fixture.ts --write   <shared fixture>.json
  *
  * The comparison is semantic, never byte-level: key order and whitespace are

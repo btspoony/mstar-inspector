@@ -225,17 +225,18 @@ The tenant Plan & Usage view (`WorkspacePlanUsage` in `src/spa/pages/WorkspacePl
 | Event intake | invalid signature | 401 `invalid_signature` |
 | Event intake | body over `BILLING_EVENT_BODY_LIMIT` | 413 |
 | Event intake | malformed JSON or rejected envelope | 400 `invalid_body` / `rejected` with `code` and `field` |
-| Event intake | conflicting duplicate | 409 `conflict` |
-| Event intake | storage fault | 500 `billing_unavailable`; one `ops_billing_event_intake_failed` warn carries `failure_class: "storage_fault"` |
-| Event intake | canonical event the store cannot apply | 500 with `{ outcome: "refused" }`; the same warn carries `failure_class: "store_refused"` |
+| Event intake | conflicting duplicate | 409 `conflict`; the same error log carries `failure_class: "conflict"` |
+| Event intake | storage fault | 500 `billing_unavailable`; one `ops_billing_event_intake_failed` **error** log carries `failure_class: "storage_fault"` |
+| Event intake | canonical event the store cannot apply | 500 with `{ outcome: "refused" }`; the same error log carries `failure_class: "store_refused"` |
 | Catalog feed | self-hosted | 404 before any config, signature or DB work |
 | Catalog feed | unconfigured SaaS gateway or missing DB | 503 `billing_gateway_unconfigured` |
 | Catalog feed | non-zero request body | 400 `invalid_contract` before signature verification |
 | Catalog feed | invalid signature | 401 `invalid_signature` |
 | Catalog feed | unreadable store, sellable plan without a covering snapshot, or an unpriced covering snapshot | 503 `billing_catalog_unavailable`; the whole feed is refused with no internal detail |
-| Sweep | lot expiry, hold release or deferred-event reconciliation fails | logged; sibling lanes continue and the next tick retries |
+| Sweep | lot expiry or hold release fails | logged as `credit_lots_expire_failed` / `credit_holds_release_failed` warn; sibling lanes continue and the next tick retries |
+| Sweep | deferred-event reconciliation scan throws at the top level | logged at error level (`ops_billing_due_reconcile_failed` with fixed detail `"due-event scan failed"`); sibling lanes continue and the next tick retries |
 
-The intake warn is deliberately content-free: `failure_class`, the verified `source` label (`gateway`/`operator`/`system`) and a `correlation` value — 128 bits of SHA-256 over `(source, sourceEventId)` — and nothing else. No request body, signature, payload field, secret, tenant id, raw `sourceEventId`, exception message or store refusal reason is logged, because every one of those is caller- or driver-controlled text that can carry private metadata; `redactSecrets` is a known-shape filter, not a privacy boundary. The same delivery always yields the same correlation, so an operator can match repeats in Workers Logs; it cannot be reversed to the event id. The generic HTTP answer is the sender's contract. Scheduled reconciliation and the sweep keep their own `ops_billing_*` events.
+The intake error log is deliberately content-free: `failure_class`, the verified `source` label (`gateway`/`operator`/`system`) and a `correlation` value — 128 bits of SHA-256 over `(source, sourceEventId)` — and nothing else. No request body, signature, payload field, secret, tenant id, raw `sourceEventId`, exception message or store refusal reason is logged, because every one of those is caller- or driver-controlled text that can carry private metadata; `redactSecrets` is a known-shape filter, not a privacy boundary. The same delivery always yields the same correlation, so an operator can match repeats in Workers Logs; it cannot be reversed to the event id. The generic HTTP answer is the sender's contract. Scheduled reconciliation and the sweep keep their own `ops_billing_*` events.
 
 The financial split is structural: `InsufficientCreditsError` and `BillingAuthorizationError` map to the `quota` and `entitlement` stages, and the non-blocking `usage` catch is reachable only on a call that carries no Credit authorization. A financial refusal is never degraded to "review continues".
 

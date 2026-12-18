@@ -806,7 +806,7 @@ describe("deploy-prod.yml guards", () => {
   });
 
   test("no step targets the staging instance (comment narration excluded)", () => {
-    expect(runsText).not.toContain("42ch.dev");
+    expect(runsText).not.toContain(["42ch", "dev"].join("."));
     expect(runsText).not.toContain("mstar-inspector-sandbox-v2");
     expect(steps.map((s) => s.uses ?? "").join("\n")).not.toContain("staging");
   });

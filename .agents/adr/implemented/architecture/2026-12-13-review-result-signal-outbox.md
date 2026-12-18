@@ -4,12 +4,12 @@ Spec: docs/specs/architecture/review-result-signals.md § Terminal facts and the
 
 ## Problem
 
-The ops Console needs to know when a review's outcome becomes terminal — a
-failure settled, a success settled, a settlement dead-lettered, a delivery
-refused before any attempt — with enough identity to file one incident per
-product, cause and build. Inspector already records those facts durably, but only
-inside `review_attempt_handoffs` and `review_failures`, which the Console never
-reads, and no lane sent them anywhere.
+An external monitoring consumer needs to know when a review's outcome becomes
+terminal — a failure settled, a success settled, a settlement dead-lettered, a
+delivery refused before any attempt — with enough identity to file one incident
+per product, cause and build. Inspector already records those facts durably, but
+only inside `review_attempt_handoffs` and `review_failures`, which the monitoring
+consumer never reads, and no lane sent them anywhere.
 
 Three properties were non-negotiable:
 
@@ -17,9 +17,9 @@ Three properties were non-negotiable:
   durable. A crash between "settle" and "enqueue a signal" must be impossible,
   because a lost terminal fact is a missed incident and a settlement happens on
   the review's critical path.
-- **No free text, no tenant data beyond an allowed reference.** The Console must
-  own every human-readable sentence; Inspector may send only closed enums and
-  shape-checked identifiers.
+- **No free text, no tenant data beyond an allowed reference.** The monitoring
+  consumer must own every human-readable sentence; Inspector may send only closed
+  enums and shape-checked identifiers.
 - **Idempotent and bounded in both directions.** A settlement can be replayed, a
   sender can retry, and a seven-day backfill must not duplicate a signal the live
   path already wrote nor replay a review.
@@ -65,10 +65,10 @@ a deploy date, and staging and production legitimately share one version group
 until the package version moves.
 
 **One sender, exact acknowledgement.** The `*/15` sweep's signal lane posts each
-due row and treats a 2xx as a delivery ONLY with the Console's exact
-`{"accepted":true,"event_id":"…"}` body — a rolled-back Console answers the SPA
+due row and treats a 2xx as a delivery ONLY with the receiver's exact
+`{"accepted":true,"event_id":"…"}` body — a rolled-back receiver answers the SPA
 `index.html` at `200`, and "any 2xx" would make a signal vanish while looking
-delivered. A permanent 4xx files the row `failed` with the Console's category; a
+delivered. A permanent 4xx files the row `failed` with the receiver's category; a
 401, 429, 5xx, timeout or network error takes one bounded exponential backoff step
 capped at six hours, and the attempt cap files `exhausted`. Every transition is a
 guarded `UPDATE … WHERE state = 'pending'`, so overlapping sweeps cannot rewrite a
@@ -93,7 +93,7 @@ charset forbids. That id is sent as `rf-sha256:<64 lowercase hex>` — SHA-256 o
 the original outbox id — so the signal survives with a stable, collision-resistant
 key. Valid ids are sent unchanged.
 
-**The lane is off unless configured.** Both Console secrets
+**The lane is off unless configured.** Both signal secrets
 (`OPS_CONSOLE_SIGNAL_URL`, `OPS_CONSOLE_SIGNAL_TOKEN`) must be present. Absent,
 the outbox simply accumulates. The five `review.signal.*` settings bound the
 sender and gate the backfill; an untrusted or unreadable read answers the
@@ -120,15 +120,16 @@ documented defaults with `degraded: true` and the backfill OFF.
   the wrong build. The version column on the fact's own row is the honest answer.
 - **Hashing the repository instead of sending `owner/repo#n`.** The stricter
   boundary the standing ADR assumed. The owner confirmed on 2026-12-13 that the
-  reference, a head-sha prefix, the environment and a Console-built GitHub link may
-  enter the Console and Linear; the shape-checked repository field is the result.
+  reference, a head-sha prefix, the environment and a receiver-built GitHub link
+  may enter the monitoring consumer and Linear; the shape-checked repository
+  field is the result.
 
 ## Consequences
 
 - **At-least-once, not exactly once.** A settled row can be posted twice (a sweep
-  retried after a lost `202`); the Console's derived `event_id` makes the second a
-  `noop`. A `202` followed by a Queue exhaustion is an operator replay, the same
-  residual window the v2 alert path has.
+  retried after a lost `202`); the receiver's derived `event_id` makes the second
+  a `noop`. A `202` followed by a Queue exhaustion is an operator replay, the
+  same residual window the v2 alert path has.
 - **D1 `meta.changes` counts trigger-written rows.** A one-row settlement update
   that also inserts an outbox row reports `2`. The settlement writers therefore
   read their receipt from `RETURNING`, never from an exact count; any future
@@ -136,11 +137,11 @@ documented defaults with `degraded: true` and the backfill OFF.
 - **One incident per product + cause + version.** A staging and a production
   deployment on the same package version share one Issue — the cross-environment
   aggregation the owner asked for, with that caveat stated.
-- **The Console must be at or past its rollback floor before signals flow.** A
-  v4 row that reaches a pre-floor ledger stalls `claimNext`; the Console's P1
+- **The receiver must be at or past its rollback floor before signals flow.** A
+  v4 row that reaches a pre-floor ledger stalls `claimNext`; the receiver's P1
   change exists for exactly that reason.
 - **A halted delivery's event id is a hash, not its row id.** An operator reading
-  the outbox sees the derived id for that one shape; the Console never renders
+  the outbox sees the derived id for that one shape; the receiver never renders
   `event_id`, so no human-facing text changes.
 - **Rollback is code, never schema.** The migration is forward-only; a rollback is
   the pre-0167 binary over the kept schema, which leaves the outbox untouched and

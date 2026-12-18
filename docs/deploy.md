@@ -105,13 +105,13 @@ credentials; it is documented here and never bypassed by code.
 
 ## Production environment
 
-Two Workers, two deploy paths, nothing shared — both in Cloudflare account
-`f68fcd78e7c5c10f0466788bb9e85b8e`:
+Two Workers, two deploy paths, nothing shared — both in the same Cloudflare
+account (`<CLOUDFLARE_ACCOUNT_ID>`):
 
 | | Staging | Production |
 |---|---|---|
 | Worker | `mstar-inspector` | `mstar-inspector-production` |
-| URL | `https://mstar-inspector.42ch.dev` (Workers Custom Domain) | `https://inspector.mstar.page` (Workers Custom Domain) |
+| URL | `https://<staging-hostname>` (Workers Custom Domain) | `https://inspector.mstar.page` (Workers Custom Domain) |
 | Deploy trigger | every push to `main` — [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) | the Release workflow **dispatches** [`.github/workflows/deploy-prod.yml`](../.github/workflows/deploy-prod.yml) on a **non-prerelease** tag; a human-published non-prerelease Release triggers it directly, and `workflow_dispatch` on a **tag** ref serves bring-up / rollback — approval follows the test shards (§ Production approval gate and the tag gate) |
 | GitHub environment | `staging` | `production` |
 | Config block | top level of `wrangler.jsonc` | `env.production` (`wrangler deploy --env production`) |
@@ -356,7 +356,7 @@ plan, and both rejected for now in favour of the applied approval gate.
    one only a per-environment provider credential can close.
 
 3. **Variables and secrets** — the repository **variables**
-   `CLOUDFLARE_ACCOUNT_ID` (`f68fcd78e7c5c10f0466788bb9e85b8e`) and
+   `CLOUDFLARE_ACCOUNT_ID` (`<CLOUDFLARE_ACCOUNT_ID>`) and
    `OAUTH_CLIENT_ID` are shared by both environments (an environment-level
    value overrides the repository one); the **secrets** are per-environment,
    so every one of them must also exist under `production`:
@@ -367,10 +367,10 @@ plan, and both rejected for now in favour of the applied approval gate.
    | `OAUTH_CLIENT_SECRET` | secret | **copy** the secret of whichever OAuth App production's `OAUTH_CLIENT_ID` names — the shared App by default, or production's own App (step 4) — it is a provider credential, not a generated value |
    | `DASHBOARD_SESSION_SECRET` | secret | **new** random (`openssl rand -base64 32`) |
    | `DASHBOARD_ENCRYPTION_KEY` | secret | **new** random (`openssl rand -base64 32`) — production D1 starts empty (step 1) |
-   | `ALERT_WEBHOOK_URL` | secret | optional; generic alert webhook for the ops sweep and billing-failure alerts; unset = log-only alerting (§ Ops config) |
-   | `OPS_CONSOLE_SIGNAL_URL` | secret | optional; the Console `/signals` endpoint. Its origin also serves billing-failure `AlertEventV2` pushes to `/alerts`. Unset = both Console lanes are off (§ Ops config) |
-   | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | optional; the Console `mos_` source credential for `review-result`, authenticating both `/signals` and `/alerts` billing-failure pushes. Unset = both lanes are off |
-   | `BILLING_GATEWAY_URL` / `BILLING_GATEWAY_SECRET` (Ops Console) | secret | managed per environment from the Ops Console Secrets UI; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. Unset = every `/api/billing/*` route fails closed with `503 billing_gateway_unconfigured` |
+   | `ALERT_WEBHOOK_URL` | secret | optional; generic alert webhook for the ops sweep; unset = log-only alerting (§ Ops config) |
+   | `OPS_CONSOLE_SIGNAL_URL` | secret | optional; external monitoring endpoint for review-result signals; unset = lane off (§ Ops config) |
+   | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | optional; bearer credential for the review-result signal endpoint; unset = lane off |
+   | `BILLING_GATEWAY_URL` / `BILLING_GATEWAY_SECRET` (operator-managed) | secret | managed per environment in the deployment's secret store; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. Unset = every `/api/billing/*` route fails closed with `503 billing_gateway_unconfigured` |
 
    **Resolution order — environment, then repository, then organization.**
    GitHub resolves `secrets.X` for a job under `environment: production` as
@@ -427,8 +427,8 @@ plan, and both rejected for now in favour of the applied approval gate.
    Callback matching is **host-bound**: the registered URLs (and the wildcard
    toggle GitHub exposes per URL) permit subdomains and subdirectories of the
    registered host only, so a callback registered on the staging host can
-   never match production, nor the reverse — `42ch.dev` and `mstar.page` are
-   different registrable domains and no wildcard bridges them.
+   never match production, nor the reverse — the staging host and `mstar.page`
+   are different registrable domains and no wildcard bridges them.
 
 5. **First deploy** — the release chain never dispatches a prerelease, so
    bring-up dispatches the production workflow
@@ -1263,9 +1263,9 @@ bulk` writes, and what `src/worker/env.ts` reads) stay unchanged:
 | `OAUTH_CLIENT_SECRET` | `GITHUB_OAUTH_CLIENT_SECRET` | secret | dashboard | user OAuth login App secret |
 | `DASHBOARD_SESSION_SECRET` | `DASHBOARD_SESSION_SECRET` | secret | dashboard | session-cookie HMAC key |
 | `DASHBOARD_ENCRYPTION_KEY` | `DASHBOARD_ENCRYPTION_KEY` | secret | multi-App | AES-256-GCM master key for D1-stored App credentials |
-| `ALERT_WEBHOOK_URL` | `ALERT_WEBHOOK_URL` | secret | no — **NEW** | ops sweep and billing-failure alert webhook; unset = log-only alerting (§ Ops config) |
-| `OPS_CONSOLE_SIGNAL_URL` | `OPS_CONSOLE_SIGNAL_URL` | secret | no — **NEW** | Console `/signals` endpoint for review-result signals (and the `/alerts` origin for billing-failure alerts); unset = lanes off (§ Ops config) |
-| `OPS_CONSOLE_SIGNAL_TOKEN` | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | no — **NEW** | Console `mos_` source credential (`review-result`) for `/signals` and `/alerts`; unset = lanes off |
+| `ALERT_WEBHOOK_URL` | `ALERT_WEBHOOK_URL` | secret | no — **NEW** | ops sweep alert webhook; unset = log-only alerting (§ Ops config) |
+| `OPS_CONSOLE_SIGNAL_URL` | `OPS_CONSOLE_SIGNAL_URL` | secret | no — **NEW** | external monitoring endpoint for review-result signals; unset = lane off (§ Ops config) |
+| `OPS_CONSOLE_SIGNAL_TOKEN` | `OPS_CONSOLE_SIGNAL_TOKEN` | secret | no — **NEW** | bearer credential (`review-result`) for the signal endpoint; unset = lane off |
 
 The Deploy workflow maps `vars.OAUTH_CLIENT_ID` →
 `env.OAUTH_CLIENT_ID` → `GITHUB_OAUTH_CLIENT_ID` in the bulk payload (same
@@ -1290,16 +1290,17 @@ deploy-capable step, and `env.production.vars` carries the same value for a
 manual deploy (§ Deployment mode). There is nothing to configure in the
 repository settings, and no dispatch input decides it.
 
-### Billing gateway secrets (Ops Console-managed)
+### Billing gateway secrets (operator-managed)
 
 `BILLING_GATEWAY_URL` and `BILLING_GATEWAY_SECRET` are consumed by
 `src/worker/billing-gateway.ts` but are **not** GitHub Secrets and are **not**
-written by either deploy workflow (`wrangler secret bulk`). The Ops Console
-secrets UI owns them per environment (product × environment), with separate
-write-only credentials from the read-only monitoring token. Because the
+written by either deploy workflow (`wrangler secret bulk`). The deployment's
+secret store owns them per environment (product × environment), with separate
+write-only credentials from any read-only monitoring token. Because the
 workflows never touch these names, a deploy cannot overwrite or `null-delete`
-them. Set both from the Ops Console for the matching environment; until they
-exist the billing surface fails closed with `503 billing_gateway_unconfigured`.
+them. Set both in the deployment's secret store for the matching environment;
+until they exist the billing surface fails closed with
+`503 billing_gateway_unconfigured`.
 For local `wrangler dev`, set them in `.dev.vars` (see `.env.example`). The URL
 must be HTTPS and the call never follows redirects.
 
@@ -1341,7 +1342,7 @@ identity independently (`healthz.version == v<tag>`).
 **CI credentials** — the workflow authenticates wrangler with one GitHub
 **Secret** that is never injected into the Worker: `CLOUDFLARE_API_TOKEN`
 (wrangler auth). The deploy account id `CLOUDFLARE_ACCOUNT_ID`
-(`f68fcd78e7c5c10f0466788bb9e85b8e`) is **public** (not a credential) and is
+(`<CLOUDFLARE_ACCOUNT_ID>`) is **public** (not a credential) and is
 configured as a **variable** — the workflow reads it from
 `vars.CLOUDFLARE_ACCOUNT_ID` (repo variable, or an environment variable under
 `staging`). The account-verification step asserts it non-empty and runs
@@ -1350,7 +1351,7 @@ cross-check); a missing value fails the step red (see § Local tooling for the
 stale-account trap this guards).
 
 **Token permissions** — the `CLOUDFLARE_API_TOKEN` must be an **Account API
-Token** scoped to the deploy account (`f68fcd78e7c5c10f0466788bb9e85b8e`)
+Token** scoped to the deploy account (`<CLOUDFLARE_ACCOUNT_ID>`)
 with at least: **D1 → Edit** (migrations apply), **Workers Scripts → Edit**
 (`wrangler deploy` + `secret bulk`), **Workers Containers → Edit**
 (`wrangler deploy` builds and pushes the sandbox image; the digest smoke
@@ -1550,7 +1551,7 @@ comment that mentions no bot never records a login. A row accordingly stays
   exported in the shell (from another account/project) makes wrangler target
   the WRONG account → `Authentication error [code 10000]` on every API call
   (even `deployments list`). The correct account for this repo is
-  `f68fcd78e7c5c10f0466788bb9e85b8e` (Bohao's Account). `wrangler whoami`
+  `<CLOUDFLARE_ACCOUNT_ID>`. `wrangler whoami`
   prints the OAuth account but does NOT override the env var — unset it:
 
   ```bash
@@ -1561,18 +1562,18 @@ comment that mentions no bot never records a login. A row accordingly stays
   step asserts the `CLOUDFLARE_ACCOUNT_ID` variable (see § Secrets and vars
   inventory) is non-empty and runs `wrangler whoami` — the run log shows the
   authenticated account for manual cross-check against
-  `f68fcd78e7c5c10f0466788bb9e85b8e`.
+  `<CLOUDFLARE_ACCOUNT_ID>`.
 
 ## Domains and previews (2026-08-31 record)
 
-Production URL: `https://mstar-inspector.42ch.dev` — a Workers **Custom
+Production URL: `https://<staging-hostname>` — a Workers **Custom
 Domain** (Cloudflare API/dashboard-attached, NOT declared in
 `wrangler.jsonc`; `wrangler deploy` leaves such attachments untouched). The
 Worker also serves its default
-`https://mstar-inspector.silent-dew-2478.workers.dev` (account subdomain
-`silent-dew-2478`).
+`https://mstar-inspector.<account-subdomain>.workers.dev` (account subdomain
+`<account-subdomain>`).
 
-A second custom domain `staging-inspector.42ch.dev` was briefly attached to
+A second custom domain `https://<staging-alias-hostname>` was briefly attached to
 the SAME production script (a production alias, not a staging environment).
 Decision 2026-08-31: REMOVED. Rationale: a genuine staging pair needs a
 separate Worker (`env.staging`-style, own name) with its own KV/queues/D1/
@@ -1584,7 +1585,7 @@ runs through the flows below instead of a staging domain.
 ### Pre-production verification (this Worker's real options)
 
 > **Staging environment** — the flows below run against the default (staging)
-> environment and the `mstar-inspector.42ch.dev` domain; the environment-free
+> environment and the `<staging-hostname>` domain; the environment-free
 > `wrangler versions upload` and `wrangler versions deploy <version-id>@0%`
 > resolve the top-level config block. Production promotion is a separate path
 > with its own resources and approval (§ Production environment,
@@ -1594,7 +1595,7 @@ runs through the flows below instead of a staging domain.
 Object (container binding) — Cloudflare does NOT generate preview URLs for
 Workers implementing a DO (docs: Preview URLs → Limitations; verified live:
 every version row reports `has_preview:false` and versioned
-`<prefix>-mstar-inspector.silent-dew-2478.workers.dev` hosts 404). The
+`<prefix>-mstar-inspector.<account-subdomain>.workers.dev` hosts 404). The
 flows that DO work:
 
 1. **Version upload without deploy (verification via gradual rollout).**
@@ -1604,7 +1605,7 @@ flows that DO work:
    wrangler versions upload --tag "pr-<N>" --message "..."
    wrangler versions deploy <version-id>@0%          # prod stays 100% old
    # pin a test request to the new version in the CURRENT deployment:
-   curl -s https://mstar-inspector.42ch.dev/healthz \
+   curl -s https://<staging-hostname>/healthz \
      -H 'Cloudflare-Workers-Version-Overrides: mstar-inspector="<version-id>"'
    ```
    The override header only applies while the version is in the active
@@ -1634,7 +1635,7 @@ only via `wrangler deploy`).
 >
 > **Staging environment** — every command below targets the default (staging)
 > environment: the staging Worker `mstar-inspector`, the staging database
-> (`mstar-inspector-db`), and the `mstar-inspector.42ch.dev` domain. The
+> (`mstar-inspector-db`), and the `<staging-hostname>` domain. The
 > environment-free form in this section (`wrangler deployments list`) resolves
 > the top-level config block; production is a separate environment with its
 > own Worker, database and workflow (§ Production environment).
@@ -3342,7 +3343,7 @@ behave.
   lifecycle-recovery stage below does write its own D1 journal rows and may
   call GitHub, strictly within its own bounds.)
 
-### Review-result signals (Inspector → Console)
+### Review-result signals (Inspector → monitoring consumer)
 
 Every terminal review fact is written to `review_signal_outbox` by migration
 `0167`'s triggers (a settlement, a settlement dead letter, or a failure row that
@@ -3358,8 +3359,8 @@ outbox, and only while both `OPS_CONSOLE_SIGNAL_URL` and
   free text: the body carries the closed enums and shape-checked identifiers
   only, and a row whose values fail those shapes is filed `failed` /
   `invalid-row` instead of posted.
-- **A 2xx is a delivery only with the Console's exact
-  `{"accepted":true,"event_id":"<uuid>"}` body.** A rolled-back Console answers
+- **A 2xx is a delivery only with the receiver's exact
+  `{"accepted":true,"event_id":"<uuid>"}` body.** A rolled-back receiver answers
   an unknown path with the SPA `index.html` at `200`; that is a retry, so no
   signal can vanish while looking delivered.
 - A permanent rejection (`400`/`413`/`422`) files the row `failed` with
@@ -3369,7 +3370,7 @@ outbox, and only while both `OPS_CONSOLE_SIGNAL_URL` and
   `review.signal.max_attempts`, then the row is filed `failed` / `exhausted`.
   `sent` and `failed` rows are kept: they are the replay source and the audit
   trail.
-- The lane is warn-only. A Console outage logs one redacted
+- The lane is warn-only. A receiver outage logs one redacted
   `review_signal_outbox_failed` line and leaves the rows pending; it never
   changes `runSweep`'s result, a review outcome, or a settlement. Neither the
   token nor the endpoint is ever logged, and both are exact-redacted from every
@@ -3379,35 +3380,28 @@ outbox, and only while both `OPS_CONSOLE_SIGNAL_URL` and
   same lane; it is activated by the `review.signal.backfill_from` /
   `review.signal.backfill_to` runtime settings (Admin → Runtime), not by code.
 
-### Billing failure alerts (Inspector → Console)
+### Billing failure diagnostics (native Cloudflare logs)
 
-The canonical billing event intake (`POST /api/billing/events`) and the
-deferred billing reconciliation emit an `AlertEventV2` with
-`error_class: "billing-failed"` when the intake answers a `conflict` (409) or a
-`500`, or when the scheduled deferred-billing scan (`reconcileDueBillingEvents` /
-`applyDueBillingEvents`) throws at the top level. Only that top-level throw
-emits `deferred_reconcile_failed`; a row-local apply failure is kept as
-`stillDeferred` inside the scan and is logged as `billing_deferred_apply_failed`
-without alerting (health / pull monitoring still sees the error log).
+The canonical billing event intake (`POST /api/billing/events`) emits a
+redacted **error-level** structured log (`ops_billing_event_intake_failed`)
+when the intake answers a `conflict` (409), a `refused` (500), or a storage
+fault (500), and the scheduled deferred-billing scan emits
+`ops_billing_due_reconcile_failed` at error level when the top-level scan
+throws. A row-local apply failure keeps its `billing_deferred_apply_failed`
+error log inside the scan without aborting the batch.
 
-- The Console push reuses `OPS_CONSOLE_SIGNAL_URL` / `OPS_CONSOLE_SIGNAL_TOKEN`
-  as-is: the endpoint is the signal URL's origin with the canonical `/alerts`
-  path, authenticated by the same `mos_` source token
-  (`product: "inspector"`, `environment: <ENVIRONMENT>`, `source: "review-result"`).
-  `ALERT_WEBHOOK_URL`, when set, receives the same JSON event without an
-  `Authorization` header. No new secret or GitHub Secret is introduced.
-- `ENVIRONMENT` is a wrangler var deployment shape (`staging` on the top-level
-  Worker, `production` under `env.production`); `AlertEventV2` scope validation
-  requires it. Absent/invalid `ENVIRONMENT`, `DEPLOYMENT_MODE: "self-hosted"`,
-  or a missing signal URL/token turns the Console push off (no-op).
-- Each push is fire-and-forget under a 3-second `AbortSignal.timeout`, handed to
-  `waitUntil` when the runtime provides one. A failed delivery logs one
-  `ops_billing_alert_failed` warn line (`sink`, `detail: "http <status>" |
-  "timeout" | "network"`) and never changes the billing response, the cron
-  tick, or the underlying billing error.
-- The event carries only a closed reason summary, the deployment environment
-  and fresh opaque UUIDs. No request payload, body, signed header, secret,
-  tenant identity, SQL text or driver message is passed to the emitter.
+- Only a closed failure class (`conflict` / `store_refused` /
+  `storage_fault`), the verified source label and a SHA-256 delivery correlation
+  reach the log: never the request body, a payload field, a signed header, a
+  secret, tenant identity, raw event id, SQL text or driver message. The HTTP
+  answers stay unchanged (`409` conflict, generic `500` refusal /
+  `billing_unavailable`).
+- No outbound HTTP push is made: Cloudflare Observability (`logs.persist`,
+  `issues.enabled`) captures the error log natively for external pull
+  monitoring.
+- `ops_billing_due_reconcile_failed` carries the fixed safe detail
+  `"due-event scan failed"` and never throws out of its cron lane; the sibling
+  scheduled lanes still run.
 
 ### Lifecycle recovery (§7.11.1)
 
@@ -3497,12 +3491,12 @@ never created while paused. The same-name duplicate-run possibility above
 
 ### Secrets inventory delta
 
-- `OPS_CONSOLE_SIGNAL_URL` and `OPS_CONSOLE_SIGNAL_TOKEN` (NEW, optional, secret
-  class): the ops Console's `/signals` endpoint and its `mos_` source credential
-  (`review-result`). Both as GitHub Secrets; the Deploy workflows write each to
-  the Worker when set and delete it when unset, and the review-result signal lane
-  runs only while both are present. Unset = the lane is off and the outbox rows
-  accumulate harmlessly.
+- `OPS_CONSOLE_SIGNAL_URL` and `OPS_CONSOLE_SIGNAL_TOKEN` (legacy, optional,
+  secret class): the external signal receiver's `/signals` endpoint and its
+  bearer credential (`review-result`). Both as GitHub Secrets; the Deploy
+  workflows write each to the Worker when set and delete it when unset, and the
+  review-result signal lane runs only while both are present. Unset = the lane
+  is off and the outbox rows accumulate harmlessly.
 - `ALERT_WEBHOOK_URL` (NEW, optional, secret class): generic alert webhook
   for the sweep — set as a GitHub Secret (the Deploy workflow writes it to
   the Worker when set and deletes it when unset, so removing the GitHub

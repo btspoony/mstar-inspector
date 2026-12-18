@@ -242,7 +242,9 @@ function withBillingFault(db: TestD1): TestD1 {
     get(target, prop) {
       if (prop === "prepare") {
         return (query: string) => {
-          if (query.includes("billing_deferred_events")) throw new Error("d1 down on billing");
+          if (query.includes("billing_deferred_events")) {
+            throw new Error("D1_ERROR: tenant=ws_secret_holder billing-owner@example.invalid");
+          }
           return target.prepare(query);
         };
       }
@@ -487,24 +489,40 @@ describe("scheduled due-event reconciliation", () => {
     expect(pendingDeferred(db)).toBe(0);
   });
 
-  test("a billing failure is logged and the sibling cron lanes still run", async () => {
+  test("a billing failure is logged at error level, redacted, and the sibling cron lanes still run", async () => {
     const { db } = await tenantWithDeferredRenewal();
-    const warnEvents: string[] = [];
+    const errors: Array<Record<string, unknown>> = [];
+    const warnings: Array<Record<string, unknown>> = [];
     const infoEvents: string[] = [];
     const eventOf = (fields: Record<string, unknown>): string =>
       typeof fields.event === "string" ? fields.event : "";
-    const originalWarn = defaultSweepLog.warn;
+    const originalError = console.error;
+    const originalWarn = console.warn;
     const originalLifecycleInfo = defaultReconcileLog.info;
-    defaultSweepLog.warn = (fields) => void warnEvents.push(eventOf({ ...fields }));
+    console.error = (record: unknown) => {
+      if (record !== null && typeof record === "object") errors.push(record as Record<string, unknown>);
+    };
+    console.warn = (record: unknown) => {
+      if (record !== null && typeof record === "object") warnings.push(record as Record<string, unknown>);
+    };
     defaultReconcileLog.info = (fields) => void infoEvents.push(eventOf({ ...fields }));
     try {
       await worker.scheduled(NOOP_CONTROLLER, envFor(withBillingFault(db), "saas"), NOOP_CTX);
     } finally {
-      defaultSweepLog.warn = originalWarn;
+      console.error = originalError;
+      console.warn = originalWarn;
       defaultReconcileLog.info = originalLifecycleInfo;
     }
 
-    expect(warnEvents).toContain("ops_billing_due_reconcile_failed");
+    const failed = errors.filter((line) => line.event === "ops_billing_due_reconcile_failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.detail).toBe("due-event scan failed");
+    expect(Object.keys(failed[0]!).sort()).toEqual(["detail", "event", "msg"].sort());
+    const rendered = JSON.stringify(failed);
+    for (const marker of ["D1_ERROR", "ws_secret_holder", "billing-owner@example.invalid"]) {
+      expect(rendered).not.toContain(marker);
+    }
+    expect(warnings.some((line) => line.event === "ops_billing_due_reconcile_failed")).toBe(false);
     // The lifecycle lane is the tick's next step: its completion proves the
     // billing fault did not abort the invocation.
     expect(infoEvents).toContain("ops_lifecycle_reconcile");

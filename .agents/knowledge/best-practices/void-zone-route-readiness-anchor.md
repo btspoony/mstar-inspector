@@ -25,7 +25,7 @@ last_updated: 2026-11-13
 | Pattern | Worker |
 |---|---|
 | `inspector.mstar.page/dashboard*`, `/_internal_admin*`, `/webhook/*`, `/healthz`, `/app-assets/*` | Inspector (this repo, Workers Routes on the `mstar.page` zone) |
-| `inspector.mstar.page/*` | Marketing site (`mstar-product-site`, deployed through Void) |
+| `inspector.mstar.page/*` | Marketing site (a separate Worker deployed through Void) |
 
 Cloudflare resolves the longest matching pattern, so the five specific patterns win on their paths and the marketing Worker owns everything else, including `/`.
 
@@ -44,7 +44,7 @@ A zone route does not qualify on its own: before activation it points at whateve
 
 Cloudflare publishes the `workers.dev` binding **after** a deploy succeeds, while Void probes **before** it will activate that deploy. On a Worker whose binding has never been published, nothing can satisfy the first probe — it is a deadlock, not a propagation delay.
 
-Observed on `mstar-product-site`: deploy run `43441149739` failed with `deploy: the uploaded Worker Version did not pass /__void/ready.`, and `https://mstar-inspector-page.silent-dew-2478.workers.dev/` answered 404 while its DNS record existed. The subdomain was there; the Worker was not on it.
+Observed on the marketing Worker: a deploy run failed with `deploy: the uploaded Worker Version did not pass /__void/ready.`, and `https://mstar-inspector-page.<account-subdomain>.workers.dev/` answered 404 while its DNS record existed. The subdomain was there; the Worker was not on it.
 
 The remedy at that point was a preview Custom Domain as the first `routes` entry (`inspector-preview.mstar.page`, `custom_domain: true`).
 
@@ -52,10 +52,10 @@ The remedy at that point was a preview Custom Domain as the first `routes` entry
 
 The same Worker probes fine through `workers.dev` once the binding is live:
 
-- `https://mstar-inspector-page.silent-dew-2478.workers.dev/__void/ready` → `{"ready":true}`
-- The deploy anchored on it succeeded (run `43448786213`).
+- `https://mstar-inspector-page.<account-subdomain>.workers.dev/__void/ready` → `{"ready":true}`
+- The deploy anchored on it succeeded.
 
-Publishing the switch by hand in the dashboard made the binding live immediately, and the next automated deploy passed. The preview Custom Domain was then retired: `mstar-product-site` now carries a single route (`inspector.mstar.page/*`), `workers_dev: true`, `preview_urls: false`, and no preview hostname.
+Publishing the switch by hand in the dashboard made the binding live immediately, and the next automated deploy passed. The preview Custom Domain was then retired: the marketing Worker now carries a single route (`inspector.mstar.page/*`), `workers_dev: true`, `preview_urls: false`, and no preview hostname.
 
 So the rule is **not** "`workers_dev` must stay off". It is:
 
@@ -66,7 +66,7 @@ So the rule is **not** "`workers_dev` must stay off". It is:
 ## Two facts that decide the switches
 
 1. **`preview_urls: true` mints a separate public hostname per version.** None of them is the probe target, and none is covered by a hostname-scoped gate (Access, WAF custom rules, page rules). Do not turn it on to make the probe work; `workers_dev` is the stable anchor.
-2. **Void's probe understands Cloudflare Access.** `cf-access-*.mjs` builds `CF-Access-Client-Id` / `CF-Access-Client-Secret` from `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`; precedence is service token > user JWT (`CF_ACCESS_TOKEN`) > none. `mstar-product-site` configures none of them today, so its `workers.dev` hostname is public.
+2. **Void's probe understands Cloudflare Access.** `cf-access-*.mjs` builds `CF-Access-Client-Id` / `CF-Access-Client-Secret` from `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`; precedence is service token > user JWT (`CF_ACCESS_TOKEN`) > none. The marketing Worker configures none of them today, so its `workers.dev` hostname is public.
 
 ## Rules that follow
 

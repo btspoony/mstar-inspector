@@ -565,7 +565,7 @@ describe("plan-QC shapes on D1", () => {
 
     const counts = await backfillReviewSignals(
       db as unknown as D1Like,
-      { url: "https://console.example.com/signals", token: "mos_d1_backfill_token_000" },
+      { url: "https://console.example.com/signals", token: "signal_test_d1_backfill_token_000" },
       { fromMs, toMs, cap: 50 },
       { warn: () => {} },
     );

@@ -146,7 +146,7 @@ export const enAdmin = {
         "The stored comment-trigger recovery settings could not be read, so the documented defaults are in use. Entering values in range saves new ones, and retrying the read re-checks the rows.",
       signalTitle: "Review-result signals",
       signalDescription:
-        "How the sweep sends each terminal review fact to the ops Console: the retry backoff base, how many attempts before a signal is filed failed, how many signals one sweep posts, and the authorized backfill window (both instants, or empty to turn it off). Save applies on the next sweep.",
+        "How the sweep sends each terminal review fact to an external monitoring consumer: the retry backoff base, how many attempts before a signal is filed failed, how many signals one sweep posts, and the authorized backfill window (both instants, or empty to turn it off). Save applies on the next sweep.",
       signalRetryLabel: "Retry base (ms)",
       signalAttemptsLabel: "Max attempts",
       signalOutboxLabel: "Signals per sweep",

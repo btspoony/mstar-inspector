@@ -71,7 +71,7 @@ import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
 import { billingApp } from "./billing-events";
 import { billingCatalogFeedApp } from "./billing-catalog-feed";
-import { dispatchBillingAlert } from "./billing-alerts";
+import { writeWorkerLog } from "../observability/workers-log";
 import { APP_VERSION } from "../version";
 
 const app = new Hono<{ Bindings: Env }>();
@@ -1307,17 +1307,16 @@ export default {
     if ((env as Env).DEPLOYMENT_MODE === "saas") {
       try {
         await reconcileDueBillingEvents(db);
-      } catch (error) {
-        defaultSweepLog.warn(
-          {
-            event: "ops_billing_due_reconcile_failed",
-            // A scan fault can carry SQL text or tenant identifiers in its
-            // driver message; log only a closed reason code.
-            detail: "due-event scan failed",
-          },
+      } catch {
+        // A scan fault can carry SQL text or tenant identifiers in its driver
+        // message; log only a closed reason code. Error level is what native
+        // Cloudflare Observability / Issues capture. Never throw out of lane:
+        // the sibling cron lanes below must still run.
+        writeWorkerLog(
+          "error",
+          { event: "ops_billing_due_reconcile_failed", detail: "due-event scan failed" },
           "deferred billing reconciliation failed",
         );
-        dispatchBillingAlert(env, "deferred_reconcile_failed", waitUntil);
       }
     }
     const signalUrl = env.OPS_CONSOLE_SIGNAL_URL;

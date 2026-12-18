@@ -297,8 +297,11 @@ describe("replay, conflict and stale semantics match the store", () => {
 
   test("a refused delivery emits one sanitized diagnostic and no payload", async () => {
     const lines: Array<Record<string, unknown>> = [];
-    const original = console.warn;
-    console.warn = (record: unknown) => void lines.push(record as Record<string, unknown>);
+    const warnings: Array<Record<string, unknown>> = [];
+    const original = console.error;
+    const originalWarn = console.warn;
+    console.error = (record: unknown) => void lines.push(record as Record<string, unknown>);
+    console.warn = (record: unknown) => void warnings.push(record as Record<string, unknown>);
     // Unstructured markers that must never reach the log: one in the tenant
     // fields, one in the caller-controlled event id, one in a payload value.
     const email = "billing-owner@example.invalid";
@@ -321,11 +324,13 @@ describe("replay, conflict and stale semantics match the store", () => {
       expect(response.status).toBe(500);
       expect(await response.json()).toEqual({ outcome: "refused" });
     } finally {
-      console.warn = original;
+      console.error = original;
+      console.warn = originalWarn;
     }
 
     const intake = lines.filter((line) => line.event === "ops_billing_event_intake_failed");
     expect(intake).toHaveLength(1);
+    expect(warnings.filter((line) => line.event === "ops_billing_event_intake_failed")).toHaveLength(0);
     const [line] = intake;
     expect(line!.failure_class).toBe("store_refused");
     // Only the verified source label and an opaque correlation survive.
@@ -342,7 +347,72 @@ describe("replay, conflict and stale semantics match the store", () => {
     expect(rendered).not.toContain("evt-1");
   });
 
-  test("a storage fault logs the class and no internal detail", async () => {
+  test("a conflict emits one sanitized error diagnostic and keeps the 409 answer", async () => {
+    const database = db();
+    const email = "billing-owner@example.invalid";
+    const marker = "secret-shape-marker";
+    await signedPost(
+      JSON.stringify(
+        event({
+          sourceEventId: `evt-conflict-${marker}`,
+          payload: {
+            subscriptionRef: `sub-1-${email}`,
+            planId: "pro",
+            periodStart: AT,
+            periodEnd: PERIOD_END,
+          },
+        }),
+      ),
+      { env: saasEnv(database) },
+    );
+
+    const errors: Array<Record<string, unknown>> = [];
+    const warnings: Array<Record<string, unknown>> = [];
+    const originalError = console.error;
+    const originalWarn = console.warn;
+    console.error = (record: unknown) => void errors.push(record as Record<string, unknown>);
+    console.warn = (record: unknown) => void warnings.push(record as Record<string, unknown>);
+    let response: Response;
+    try {
+      response = await signedPost(
+        JSON.stringify(
+          event({
+            sourceEventId: `evt-conflict-${marker}`,
+            payload: {
+              subscriptionRef: `sub-1-${email}`,
+              planId: "pro",
+              periodStart: AT,
+              periodEnd: LATER_PERIOD_END,
+            },
+          }),
+        ),
+        { env: saasEnv(database) },
+      );
+    } finally {
+      console.error = originalError;
+      console.warn = originalWarn;
+    }
+
+    expect(response!.status).toBe(409);
+    expect(await response!.json()).toEqual({ outcome: "conflict" });
+    const intake = errors.filter((line) => line.event === "ops_billing_event_intake_failed");
+    expect(intake).toHaveLength(1);
+    expect(warnings.filter((line) => line.event === "ops_billing_event_intake_failed")).toHaveLength(0);
+    const [line] = intake;
+    expect(line!.failure_class).toBe("conflict");
+    expect(line!.source).toBe("gateway");
+    expect(Object.keys(line!).sort()).toEqual(
+      ["correlation", "event", "failure_class", "msg", "source"].sort(),
+    );
+    expect(line!.correlation).toMatch(/^[0-9a-f]{32}$/);
+    const rendered = JSON.stringify(line);
+    expect(rendered).not.toContain(email);
+    expect(rendered).not.toContain(marker);
+    expect(rendered).not.toContain("sub-1");
+    expect(rendered).not.toContain("evt-conflict");
+  });
+
+  test("a storage fault logs the class at error level and with no internal detail", async () => {
     const marker = "D1_ERROR: tenant=ws_secret_holder no such table: billing_events";
     const broken = {
       prepare: () => {
@@ -353,18 +423,23 @@ describe("replay, conflict and stale semantics match the store", () => {
       },
     } as unknown as TestD1;
     const lines: Array<Record<string, unknown>> = [];
-    const original = console.warn;
-    console.warn = (record: unknown) => void lines.push(record as Record<string, unknown>);
+    const warnings: Array<Record<string, unknown>> = [];
+    const original = console.error;
+    const originalWarn = console.warn;
+    console.error = (record: unknown) => void lines.push(record as Record<string, unknown>);
+    console.warn = (record: unknown) => void warnings.push(record as Record<string, unknown>);
     let response: Response;
     try {
       response = await signedPost(JSON.stringify(event()), { env: saasEnv(broken) });
     } finally {
-      console.warn = original;
+      console.error = original;
+      console.warn = originalWarn;
     }
     expect(response!.status).toBe(500);
     expect(await response!.json()).toEqual({ error: "billing_unavailable" });
     const intake = lines.filter((entry) => entry.event === "ops_billing_event_intake_failed");
     expect(intake).toHaveLength(1);
+    expect(warnings.filter((entry) => entry.event === "ops_billing_event_intake_failed")).toHaveLength(0);
     const [line] = intake;
     expect(line!.failure_class).toBe("storage_fault");
     expect(line!.correlation).toMatch(/^[0-9a-f]{32}$/);

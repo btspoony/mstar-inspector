@@ -363,7 +363,6 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
   test("env.production.vars carries exactly the deployment shape", () => {
     expect(Object.keys(asObject(production.vars)).sort()).toEqual([
       "DEPLOYMENT_MODE",
-      "ENVIRONMENT",
       "REVIEW_INPUT_ACCOUNT_ID",
       "REVIEW_INPUT_BUCKET_NAME",
     ]);

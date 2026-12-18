@@ -1,9 +1,9 @@
 /**
  * The review-result signal lane and its wire contract.
  *
- * Every acknowledgement class the Console can answer is pinned here: only the
+ * Every acknowledgement class the receiver can answer is pinned here: only the
  * exact `{"accepted":true,"event_id":"…"}` body is a delivery, a rolled-back
- * Console's SPA `200` is a retry, a permanent 4xx fails the row, and every
+ * receiver's SPA `200` is a retry, a permanent 4xx fails the row, and every
  * transient answer takes one bounded backoff step until the cap. The lane must
  * never throw, and neither the source token nor the endpoint may reach a log.
  */
@@ -29,7 +29,7 @@ import {
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const URL = "https://console.example.com/signals";
-const TOKEN = "mos_signal_source_token_000000000000";
+const TOKEN = "signal_test_source_token_000000000000";
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const CREATED_MS = 1_760_000_000_000;
 const RECORDED_MS = CREATED_MS + 43_000;
