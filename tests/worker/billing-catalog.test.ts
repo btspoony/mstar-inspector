@@ -350,6 +350,7 @@ describe("the catalog payload contract", () => {
       applied: 1,
       unchanged: 0,
       ignored: ["unknown"],
+      catalogVersions: { pro: `pro:${AT}` },
     });
     const row = db.raw
       .query("SELECT price_cents FROM billing_catalog_versions WHERE id = ?")
@@ -370,6 +371,7 @@ describe("the catalog webhook applies, replays, rejects stale and conflicts", ()
       applied: 2,
       unchanged: 0,
       ignored: ["unlimited"],
+      catalogVersions: { free: `free:${AT}`, pro: `pro:${AT}` },
     });
     expect(countRows(db, "billing_catalog_versions")).toBe(2);
     expect(
@@ -397,8 +399,39 @@ describe("the catalog webhook applies, replays, rejects stale and conflicts", ()
       applied: 0,
       unchanged: 2,
       ignored: ["unlimited"],
+      catalogVersions: { free: `free:${AT}`, pro: `pro:${AT}` },
     });
     expect(countRows(db, "billing_catalog_versions")).toBe(2);
+  });
+
+  test("an unchanged plan answers the covering snapshot id rather than a new version", async () => {
+    const db = createMigratedTestD1();
+    const proPlan = {
+      planId: "pro",
+      sku: "pro_monthly",
+      priceCents: 2000,
+      currency: "USD",
+      billingPeriod: "month",
+      active: true,
+    };
+    expect(
+      (await signedPost(JSON.stringify(snapshot({ plans: [proPlan] })), { env: saasEnv(db) })).status,
+    ).toBe(200);
+
+    const unchanged = await signedPost(
+      JSON.stringify(snapshot({ generatedAt: LATER, plans: [proPlan] })),
+      { env: saasEnv(db) },
+    );
+    expect(unchanged.status).toBe(200);
+    expect(await unchanged.json()).toEqual({
+      ok: true,
+      generatedAt: LATER,
+      applied: 0,
+      unchanged: 1,
+      ignored: [],
+      catalogVersions: { pro: `pro:${AT}` },
+    });
+    expect(countRows(db, "billing_catalog_versions")).toBe(1);
   });
 
   test("a strictly older snapshot is 409 stale_catalog", async () => {
