@@ -375,7 +375,7 @@ function stepStore(store: Map<string, unknown>, dieAt?: string): WorkflowStep {
     sleep: async () => {},
     sleepUntil: async () => {},
     waitForEvent: async (): Promise<never> => {
-      throw new Error("the test step store does not wait for events");
+      throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
     },
   } as unknown as WorkflowStep;
 }
@@ -4184,7 +4184,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       sleep: async () => {},
       sleepUntil: async () => {},
       waitForEvent: async (): Promise<never> => {
-        throw new Error("the replay step store does not wait for events");
+        throw Object.assign(new Error("the replay step store does not wait for events"), { name: "WorkflowTimeoutError" });
       },
     } as unknown as WorkflowStep;
   }
@@ -4779,7 +4779,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         sleep: async () => {},
         sleepUntil: async () => {},
         waitForEvent: async (): Promise<never> => {
-          throw new Error("the test step store does not wait for events");
+          throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
         },
       } as unknown as WorkflowStep;
       return { step, settleResults, events };
@@ -6494,7 +6494,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         sleep: async () => {},
         sleepUntil: async () => {},
         waitForEvent: async (): Promise<never> => {
-          throw new Error("the test step store does not wait for events");
+          throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
         },
       } as unknown as WorkflowStep;
 
@@ -6586,7 +6586,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         sleep: async () => {},
         sleepUntil: async () => {},
         waitForEvent: async (): Promise<never> => {
-          throw new Error("the test step store does not wait for events");
+          throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
         },
       } as unknown as WorkflowStep;
 
@@ -6699,7 +6699,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         sleep: async () => {},
         sleepUntil: async () => {},
         waitForEvent: async (): Promise<never> => {
-          throw new Error("the test step store does not wait for events");
+          throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
         },
       } as unknown as WorkflowStep;
 
@@ -6767,7 +6767,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         sleep: async () => {},
         sleepUntil: async () => {},
         waitForEvent: async (): Promise<never> => {
-          throw new Error("the test step store does not wait for events");
+          throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
         },
       } as unknown as WorkflowStep;
 
@@ -7943,7 +7943,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       sleep: async () => {},
       sleepUntil: async () => {},
       waitForEvent: async (): Promise<never> => {
-        throw new Error("the recording step store does not wait for events");
+        throw Object.assign(new Error("the recording step store does not wait for events"), { name: "WorkflowTimeoutError" });
       },
     } as unknown as WorkflowStep;
     // An unclassified error (a plain runner failure) is rethrown once its
@@ -8767,7 +8767,7 @@ describe("the review step's phase attribution", () => {
       sleep: async () => {},
       sleepUntil: async () => {},
       waitForEvent: async (): Promise<never> => {
-        throw new Error("the test step store does not wait for events");
+        throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
       },
     } as unknown as WorkflowStep;
 
@@ -9060,7 +9060,7 @@ describe("exact redaction precedes the shape pass (R1/R4 hardening)", () => {
       sleep: async () => {},
       sleepUntil: async () => {},
       waitForEvent: async (): Promise<never> => {
-        throw new Error("the test step store does not wait for events");
+        throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
       },
     } as unknown as WorkflowStep;
 
@@ -9202,7 +9202,7 @@ describe("the log sink carries only sanitized free text (T1/T2)", () => {
       sleep: async () => {},
       sleepUntil: async () => {},
       waitForEvent: async (): Promise<never> => {
-        throw new Error("the test step store does not wait for events");
+        throw Object.assign(new Error("the test step store does not wait for events"), { name: "WorkflowTimeoutError" });
       },
     } as unknown as WorkflowStep;
 
