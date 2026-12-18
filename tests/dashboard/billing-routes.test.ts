@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import { APP_ROUTES } from "../../src/dashboard/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
-import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
+import { ensureBillingCatalogSnapshot, quoteBillingPlan } from "../../src/store/billing-catalog";
 import { rebuildWorkspaceBillingProjection } from "../../src/store/billing-projection";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
@@ -528,7 +528,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
     expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_gateway_commands").get()).toEqual({ n: 2 });
   });
 
-  test("a retry reuses the pinned command even after the catalog or quota moves", async () => {
+  test("a retry reuses the pinned command even after the catalog moves", async () => {
     const db = fixture();
     await publishPlan(db, "pro", 2900);
     const firstRes = await post(db, "checkout", { planId: "pro", intentKey: INTENT });
@@ -538,17 +538,36 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
       .query("SELECT request FROM billing_gateway_commands WHERE command_id = ?")
       .get(`ws-acme:subscription.checkout:${INTENT}`) as { request: string };
 
+    const previous = db.raw
+      .query(
+        "SELECT id, effective_from FROM billing_catalog_versions WHERE plan_id = 'pro' ORDER BY effective_from DESC LIMIT 1",
+      )
+      .get() as { id: string; effective_from: string };
+    expect(first.catalogVersionId).toBe(previous.id);
+    const newerFrom = new Date(
+      Math.max(Date.parse(previous.effective_from) + 1, Date.now()),
+    ).toISOString();
+    const newerVersionId = `pro:${newerFrom}`;
     seed(
       db,
-      `INSERT INTO quota_profiles (id, version, effective_from, base_quick, base_standard, base_deep,
-         rp_per_credit, byok_rate_bps, notes, created_at, created_by)
-       VALUES ('quota-moved', 99, '2026-12-06T00:00:00.000Z', 50, 100, 300, 40, 900, NULL, ?, 'test')`,
-      TS,
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members,
+         apps_per_workspace, shared_bot_allowed, included_credit_micros,
+         credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+       ) VALUES (?, 'pro', ?, 3900, 5, 10, 1, 1000000000, 0, 20, 500, ?)`,
+      newerVersionId,
+      newerFrom,
+      newerFrom,
     );
+    const freshQuote = await quoteBillingPlan(db, "pro", newerFrom);
+    expect(freshQuote).toMatchObject({ id: newerVersionId, priceCents: 3900 });
+    expect(freshQuote?.id).not.toBe(first.catalogVersionId);
+
     const retryRes = await post(db, "checkout", { planId: "pro", intentKey: INTENT });
     expect(retryRes.status).toBe(200);
     const retry = decodeHandoff((await retryRes.json()) as HandoffBody);
     expect(retry.catalogVersionId).toBe(first.catalogVersionId);
+    expect(retry.catalogVersionId).not.toBe(newerVersionId);
     expect(JSON.parse(pinned.request)).toEqual({
       kind: "subscription.checkout",
       planId: "pro",

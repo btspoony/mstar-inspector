@@ -1398,8 +1398,10 @@ describe("optional paired gateway proof", () => {
           redirect: "manual",
         });
       try {
-        const synced = await peerHarness(gateway, "sync-catalog", { origin: peer.url });
-        expect(synced).toBeDefined();
+        expect(await peerHarness(gateway, "sync-catalog", { origin: peer.url })).toMatchObject({
+          applied: 2,
+          failed: 0,
+        });
 
         const checkout = await peer.fetch(
           await tenantRequest("checkout", { planId: PLAN_ID, intentKey: "intent-wire-checkout" }, origin),

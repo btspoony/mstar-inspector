@@ -729,7 +729,90 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
     expect(syncRows(database)).toHaveLength(1);
   });
 
-  test("an identical replay returns replay with known sellable count and ignored ids", async () => {
+  test("an all-ignored snapshot writes nothing and leaves the sync watermark untouched", async () => {
+    const database = db();
+    const ignoredOnly = syncSnapshot(
+      [
+        planInput({ planId: "ghost", priceCents: 100 }),
+        planInput({ planId: "unlimited", priceCents: 5000 }),
+      ],
+      AT,
+    );
+    const first = await applyBillingCatalogSnapshot(database, ignoredOnly, SYNC_NOW);
+    expect(first).toEqual({
+      kind: "applied",
+      generatedAt: AT,
+      applied: 0,
+      unchanged: 0,
+      ignored: ["ghost", "unlimited"],
+    });
+    expect(syncRows(database)).toHaveLength(0);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_sync").get(),
+    ).toEqual({ n: 0 });
+
+    const retry = await applyBillingCatalogSnapshot(database, ignoredOnly, SYNC_NOW);
+    expect(retry).toEqual({
+      kind: "applied",
+      generatedAt: AT,
+      applied: 0,
+      unchanged: 0,
+      ignored: ["ghost", "unlimited"],
+    });
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_sync").get(),
+    ).toEqual({ n: 0 });
+
+    const corrected = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], AT),
+      SYNC_NOW,
+    );
+    expect(corrected).toEqual({
+      kind: "applied",
+      generatedAt: AT,
+      applied: 1,
+      unchanged: 0,
+      ignored: [],
+    });
+    expect(syncRows(database)).toEqual([
+      { id: `pro:${AT}`, effective_from: AT, price_cents: 2000 },
+    ]);
+    expect(
+      database.raw.query("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'").get(),
+    ).toEqual({ generated_at: AT });
+  });
+
+  test("an all-ignored newer snapshot does not advance an existing sync watermark", async () => {
+    const database = db();
+    await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 100 })], AT),
+      SYNC_NOW,
+    );
+    const ignoredOnly = syncSnapshot(
+      [planInput({ planId: "ghost", priceCents: 500 })],
+      LATER,
+    );
+    const outcome = await applyBillingCatalogSnapshot(database, ignoredOnly, SYNC_NOW);
+    expect(outcome).toEqual({
+      kind: "applied",
+      generatedAt: LATER,
+      applied: 0,
+      unchanged: 0,
+      ignored: ["ghost"],
+    });
+    const retry = await applyBillingCatalogSnapshot(database, ignoredOnly, SYNC_NOW);
+    expect(retry).toEqual(outcome);
+    expect(syncRows(database)).toEqual([
+      { id: `pro:${AT}`, effective_from: AT, price_cents: 100 },
+    ]);
+    expect(
+      database.raw.query("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'").get(),
+    ).toEqual({ generated_at: AT });
+  });
+
+  test("an identical replay is a no-op with the known sellable count unchanged", async () => {
     const database = db();
     const snapshot = syncSnapshot([
       planInput({ planId: "free", priceCents: 0 }),

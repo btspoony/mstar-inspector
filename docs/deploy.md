@@ -368,7 +368,7 @@ plan, and both rejected for now in favour of the applied approval gate.
    | `DASHBOARD_SESSION_SECRET` | secret | **new** random (`openssl rand -base64 32`) |
    | `DASHBOARD_ENCRYPTION_KEY` | secret | **new** random (`openssl rand -base64 32`) — production D1 starts empty (step 1) |
    | `ALERT_WEBHOOK_URL` | secret | optional; generic alert webhook for the ops sweep; unset = log-only alerting (§ Ops config) |
-   | `BILLING_HANDOFF_URL` / `BILLING_GATEWAY_SECRET` (operator-managed) | secret | managed per environment in the deployment's secret store; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. `BILLING_HANDOFF_URL` is the absolute https browser handoff endpoint; `BILLING_GATEWAY_SECRET` signs handoff payloads and verifies inbound catalog and event webhooks. The inbound catalog/event webhooks require only `BILLING_GATEWAY_SECRET` plus DB; subscription command/handoff routes require both `BILLING_HANDOFF_URL` and `BILLING_GATEWAY_SECRET`. Missing configuration fails closed with `503 billing_gateway_unconfigured` |
+   | `BILLING_HANDOFF_URL` / `BILLING_GATEWAY_SECRET` (operator-managed) | secret | managed per environment in the deployment's secret store; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. `BILLING_HANDOFF_URL` is the absolute https browser handoff endpoint; `BILLING_GATEWAY_SECRET` signs handoff payloads and verifies inbound catalog and event webhooks. The inbound catalog/event webhooks require only `BILLING_GATEWAY_SECRET` plus DB; subscription command/handoff routes and the tenant catalog read (`GET /dashboard/:workspaceRef/api/billing/catalog`) require both `BILLING_HANDOFF_URL` and `BILLING_GATEWAY_SECRET`. Missing configuration fails closed with `503 billing_gateway_unconfigured` |
 
    **Resolution order — environment, then repository, then organization.**
    GitHub resolves `secrets.X` for a job under `environment: production` as
@@ -1298,12 +1298,15 @@ environment (product × environment), with separate write-only credentials from
 any read-only monitoring token. Because the workflows never touch these names,
 a deploy cannot overwrite or `null-delete` them. Set them in the deployment's
 secret store for the matching environment: set `BILLING_GATEWAY_SECRET` for the
-inbound catalog and event webhooks and for subscription command/handoff routes,
-and set `BILLING_HANDOFF_URL` for the subscription command/handoff routes.
-Until the secret exists, both inbound webhooks and the subscription
-command/handoff routes fail closed with `503 billing_gateway_unconfigured`;
-a missing or invalid `BILLING_HANDOFF_URL` fails only the subscription
-command/handoff routes closed with the same status.
+inbound catalog and event webhooks, the subscription command/handoff routes and
+the tenant catalog read, and set `BILLING_HANDOFF_URL` for the subscription
+command/handoff routes and the tenant catalog read
+(`GET /dashboard/:workspaceRef/api/billing/catalog`).
+Until the secret exists, both inbound webhooks, the subscription
+command/handoff routes and the tenant catalog read fail closed with
+`503 billing_gateway_unconfigured`; a missing or invalid `BILLING_HANDOFF_URL`
+fails the subscription command/handoff routes and the tenant catalog read
+closed with the same status.
 For local `wrangler dev`, set them in `.dev.vars` (see `.env.example`).
 `BILLING_HANDOFF_URL` must be an absolute `https` URL; a relative or plaintext
 URL fails the subscription command/handoff routes closed. Inspector makes no

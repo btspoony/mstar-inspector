@@ -885,6 +885,10 @@ export async function applyBillingCatalogSnapshot(
       );
     }
 
+    if (applied === 0 && unchanged === 0) {
+      return { kind: "applied", generatedAt, applied: 0, unchanged: 0, ignored };
+    }
+
     const casStatement =
       expected.kind === "absent"
         ? db
