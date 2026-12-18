@@ -44,7 +44,6 @@ function saasEnv(db: TestD1, extra: Partial<Env> = {}): Env {
     REVIEW_QUEUE: { send: async () => {} },
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
     DEPLOYMENT_MODE: "saas",
-    BILLING_GATEWAY_URL: "https://gw.example.com/pay",
     BILLING_GATEWAY_SECRET: SECRET,
     DB: db,
     ...extra,
@@ -113,9 +112,7 @@ describe("self-hosted and unconfigured deployments", () => {
 
   test("SaaS without gateway configuration answers a generic 503", async () => {
     for (const extra of [
-      { BILLING_GATEWAY_URL: undefined, BILLING_GATEWAY_SECRET: undefined },
       { BILLING_GATEWAY_SECRET: undefined },
-      { BILLING_GATEWAY_URL: "http://gw.example.com/pay" },
       { BILLING_GATEWAY_SECRET: "" },
     ] as Array<Partial<Env>>) {
       const response = await signedPost(JSON.stringify(event()), { env: saasEnv(db(), extra) });

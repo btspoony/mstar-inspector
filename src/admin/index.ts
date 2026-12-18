@@ -148,13 +148,6 @@ import {
 } from "../contracts/duration-report";
 import { readReviewDurationReport } from "./duration-report";
 import { readBotMultipliers } from "./bot-multipliers";
-import {
-  listBillingPlanControlState,
-  previewBillingCatalogPublish,
-  publishBillingCatalog,
-  setBillingPlanPrice,
-  type CatalogPublishRefusal,
-} from "./billing-catalog";
 import { readWorkspaceBillingTroubleshooting } from "./workspace-billing";
 import {
   findDataUpgrade,
@@ -1541,87 +1534,6 @@ async function publishQuotaVersion(c: AdminContext): Promise<Response> {
   return c.json({ version: outcome.version, startsOn: fresh.startsOn }, 201);
 }
 
-function billingCatalogRefusal(c: AdminContext, refusal: CatalogPublishRefusal): Response {
-  if (refusal.kind === "unknown_plan") {
-    return c.json({ error: "unknown_plan", planId: refusal.planId }, 404);
-  }
-  return c.json({ error: `billing_${refusal.kind}`, planId: refusal.planId }, 409);
-}
-
-/**
- * `POST /api/billing/catalog/publish` — explicit, idempotent publication of
- * the immutable catalog snapshots from the current environment's `plans` rows.
- *
- * `dryRun: true` previews what would be written without freezing a plan. A real
- * publication requires `confirm: true`; an unpriced sellable plan is refused
- * with 409 before any snapshot is written so the operator can configure its
- * price first (a published snapshot freezes the plan row).
- */
-async function publishBillingCatalogSnapshot(c: AdminContext): Promise<Response> {
-  const login = await operatorLogin(c);
-  if (!login) return c.notFound();
-  const db = adminMutationDb(c);
-  if (!db) return c.notFound();
-  let parsed: unknown = {};
-  try {
-    parsed = await c.req.json();
-  } catch {
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return c.json({ error: "body must be a JSON object" }, 400);
-  }
-  const body = parsed as {
-    planId?: unknown;
-    dryRun?: unknown;
-    confirm?: unknown;
-    previewDigest?: unknown;
-  };
-  let planId: string | undefined;
-  if (body.planId !== undefined) {
-    if (typeof body.planId !== "string" || body.planId.length === 0) {
-      return c.json({ error: "planId must be a non-empty string" }, 400);
-    }
-    planId = body.planId;
-  }
-  if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") {
-    return c.json({ error: "dryRun must be a boolean" }, 400);
-  }
-  if (body.confirm !== undefined && typeof body.confirm !== "boolean") {
-    return c.json({ error: "confirm must be a boolean" }, 400);
-  }
-  const now = new Date();
-  if (body.dryRun === true) {
-    const outcome = await previewBillingCatalogPublish(db, now, planId);
-    if (outcome.kind !== "ok") return billingCatalogRefusal(c, outcome);
-    return c.json({ dryRun: true, previewDigest: outcome.previewDigest, plans: outcome.plans });
-  }
-  if (body.confirm !== true) {
-    return c.json({ error: "confirmation_required" }, 400);
-  }
-  if (typeof body.previewDigest !== "string" || !/^[0-9a-f]{64}$/.test(body.previewDigest)) {
-    return c.json({ error: "preview_required" }, 400);
-  }
-  const outcome = await publishBillingCatalog(db, now, {
-    planId,
-    previewDigest: body.previewDigest,
-    actorLogin: login,
-    auditId: crypto.randomUUID(),
-  });
-  if (outcome.kind === "preview_stale") {
-    return c.json({ error: "billing_catalog_preview_stale" }, 409);
-  }
-  if (outcome.kind !== "ok") return billingCatalogRefusal(c, outcome);
-  return c.json({ dryRun: false, plans: outcome.plans });
-}
-
-async function readBillingCatalogPlans(c: AdminContext): Promise<Response> {
-  const login = await operatorLogin(c);
-  if (!login) return c.notFound();
-  const db = c.env.DB;
-  if (!db) return c.notFound();
-  return c.json({ plans: await listBillingPlanControlState(db) });
-}
-
 /** `GET /api/workspaces/:id/billing` — read-only billing troubleshooting view. */
 async function readWorkspaceBilling(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
@@ -1633,47 +1545,6 @@ async function readWorkspaceBilling(c: AdminContext): Promise<Response> {
   const view = await readWorkspaceBillingTroubleshooting(db, workspaceId);
   if (view === null) return c.json({ error: "workspace not found" }, 404);
   return c.json(view);
-}
-
-/**
- * `PATCH /api/billing/plans/:id/pricing` — write the current environment's
- * monthly price for a sellable plan before its first catalog snapshot freezes
- * it. The column is integer cents and 0 is a real free price.
- */
-async function setBillingPlanPricing(c: AdminContext): Promise<Response> {
-  const login = await operatorLogin(c);
-  if (!login) return c.notFound();
-  const db = adminMutationDb(c);
-  if (!db) return c.notFound();
-  const planId = c.req.param("id");
-  if (!planId) return c.notFound();
-  let parsed: unknown = {};
-  try {
-    parsed = await c.req.json();
-  } catch {
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return c.json({ error: "body must be a JSON object" }, 400);
-  }
-  const { monthlyPriceCents } = parsed as { monthlyPriceCents?: unknown };
-  if (
-    typeof monthlyPriceCents !== "number" ||
-    !Number.isSafeInteger(monthlyPriceCents) ||
-    monthlyPriceCents < 0
-  ) {
-    return c.json({ error: "monthlyPriceCents must be a non-negative safe integer" }, 400);
-  }
-  const outcome = await setBillingPlanPrice(db, planId, monthlyPriceCents, {
-    actorLogin: login,
-    now: new Date().toISOString(),
-    auditId: crypto.randomUUID(),
-  });
-  if (outcome.kind === "unknown_plan") return c.json({ error: "unknown_plan", planId }, 404);
-  if (outcome.kind === "plan_frozen") return c.json({ error: "billing_plan_frozen", planId }, 409);
-  if (outcome.kind === "plan_not_sellable") {
-    return c.json({ error: "billing_plan_not_sellable", planId }, 409);
-  }
-  return c.json({ planId, monthlyPriceCents });
 }
 
 async function readSupportGrants(c: AdminContext): Promise<Response> {
@@ -1923,9 +1794,6 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
   { method: "get", path: "/api/quota-versions", handler: readQuotaVersions },
   { method: "post", path: "/api/quota-versions/preview", handler: previewQuotaVersion },
   { method: "post", path: "/api/quota-versions", handler: publishQuotaVersion },
-  { method: "get", path: "/api/billing/plans", handler: readBillingCatalogPlans },
-  { method: "post", path: "/api/billing/catalog/publish", handler: publishBillingCatalogSnapshot },
-  { method: "patch", path: "/api/billing/plans/:id/pricing", handler: setBillingPlanPricing },
   { method: "get", path: "/api/workspaces/:id/billing", handler: readWorkspaceBilling },
   { method: "patch", path: "/api/workspaces/:id/plan", handler: assignPlan },
   { method: "post", path: "/api/workspaces/:id/credit-grants", handler: grantCredits },

@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   INITIAL_SNAPSHOT_CLOCK_SKEW_MS,
+  applyBillingCatalogSnapshot,
   ensureBillingCatalogSnapshot,
   quoteBillingCatalog,
   quoteBillingPlan,
+  type BillingCatalogPlanInput,
+  type BillingCatalogSnapshotInput,
 } from "../../src/store/billing-catalog";
 import { resolveQuotaProfile } from "../../src/store/quota-store";
 
@@ -473,14 +476,21 @@ describe("the sale boundary never freezes an unpriced plan", () => {
     expect(await quoteBillingPlan(database, "pro", AT)).toBeNull();
     expect(catalogRows(database)).toHaveLength(0);
 
-    // Operator publishes Free; the plan row freezes on its first snapshot.
+    // Free publishes into the catalog, but it never starts a paid checkout.
     const published = await ensureBillingCatalogSnapshot(database, "free", AT, NOW);
     expect(await quoteBillingCatalog(database, AT)).toMatchObject([
       { planId: "free", catalogVersion: published },
     ]);
-    expect(await quoteBillingPlan(database, "free", AT)).toEqual(published);
+    expect(await quoteBillingPlan(database, "free", AT)).toBeNull();
     expect(await quoteBillingPlan(database, "pro", AT)).toBeNull();
     expect(catalogRows(database)).toHaveLength(1);
+  });
+
+  test("free remains in the catalog but cannot start a paid checkout", async () => {
+    const database = db();
+    await ensureBillingCatalogSnapshot(database, "free", AT, NOW);
+    expect((await quoteBillingCatalog(database, AT)).map((quote) => quote.planId)).toEqual(["free"]);
+    expect(await quoteBillingPlan(database, "free", AT)).toBeNull();
   });
 
   test("pricing an unpublished plan does not freeze it, and publishing then quotes it", async () => {
@@ -519,5 +529,457 @@ describe("the sale boundary never freezes an unpriced plan", () => {
 
     expect(snapshot.planId).toBe("pro");
     expect(snapshot.priceCents).toBeNull();
+  });
+
+  test("an inactive first snapshot then an active newer snapshot makes the plan sellable", async () => {
+    const database = db();
+    const inactive = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: null, active: false })], AT),
+      SYNC_NOW,
+    );
+    expect(inactive).toMatchObject({ kind: "applied", applied: 1 });
+    expect(await quoteBillingPlan(database, "pro", AT)).toBeNull();
+    expect(await quoteBillingCatalog(database, AT)).toEqual([]);
+
+    const active = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2500 })], LATER),
+      SYNC_NOW,
+    );
+    expect(active).toMatchObject({ kind: "applied", applied: 1 });
+    expect(await quoteBillingPlan(database, "pro", LATER)).toMatchObject({
+      id: `pro:${LATER}`,
+      priceCents: 2500,
+    });
+    const quotes = await quoteBillingCatalog(database, LATER);
+    expect(quotes).toHaveLength(1);
+    expect(quotes[0]).toMatchObject({
+      planId: "pro",
+      catalogVersion: { id: `pro:${LATER}`, priceCents: 2500 },
+    });
+    expect(
+      database.raw.query("SELECT monthly_price_cents AS price FROM plans WHERE id = 'pro'").get(),
+    ).toEqual({ price: null });
+  });
+});
+
+const SYNC_NOW = new Date("2026-12-05T00:00:05.000Z");
+
+function planInput(overrides: Partial<BillingCatalogPlanInput> & { planId: string }): BillingCatalogPlanInput {
+  return {
+    sku: `${overrides.planId}_monthly`,
+    priceCents: 0,
+    currency: "USD",
+    billingPeriod: "month",
+    active: true,
+    ...overrides,
+  };
+}
+
+function syncSnapshot(
+  plans: BillingCatalogPlanInput[],
+  generatedAt = AT,
+): BillingCatalogSnapshotInput {
+  return { version: 1, generatedAt, plans };
+}
+
+function syncRows(database: TestD1): Array<{ id: string; effective_from: string; price_cents: number | null }> {
+  return database.raw
+    .query("SELECT id, effective_from, price_cents FROM billing_catalog_versions ORDER BY id")
+    .all() as Array<{ id: string; effective_from: string; price_cents: number | null }>;
+}
+
+function insertHistoricalSnapshot(
+  database: TestD1,
+  planId: string,
+  effectiveFrom: string,
+  priceCents: number | null,
+): void {
+  database.raw
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members,
+         apps_per_workspace, shared_bot_allowed, included_credit_micros,
+         credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+       ) VALUES (?, ?, ?, ?, 5, ?, 1, ?, 0, 20, 500, ?)`,
+    )
+    .run(
+      `${planId}:${effectiveFrom}`,
+      planId,
+      effectiveFrom,
+      priceCents,
+      planId === "free" ? 0 : 10,
+      planId === "free" ? 100_000_000 : 1_000_000_000,
+      effectiveFrom,
+    );
+}
+
+describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector terms", () => {
+  test("applies plan changes, ignores unknown or operator-only plans and pins the sync state", async () => {
+    const database = db();
+    const outcome = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([
+        planInput({ planId: "free", priceCents: 0 }),
+        planInput({ planId: "pro", priceCents: 2000 }),
+        planInput({ planId: "unlimited", priceCents: 5000 }),
+        planInput({ planId: "ghost", priceCents: 100 }),
+      ]),
+      SYNC_NOW,
+    );
+
+    expect(outcome).toEqual({
+      kind: "applied",
+      generatedAt: AT,
+      applied: 2,
+      unchanged: 0,
+      ignored: ["unlimited", "ghost"],
+    });
+    expect(syncRows(database)).toEqual([
+      { id: `free:${AT}`, effective_from: AT, price_cents: 0 },
+      { id: `pro:${AT}`, effective_from: AT, price_cents: 2000 },
+    ]);
+    const pro = database.raw
+      .query(
+        `SELECT price_cents, included_members, apps_per_workspace, shared_bot_allowed,
+                included_credit_micros, credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+           FROM billing_catalog_versions WHERE id = ?`,
+      )
+      .get(`pro:${AT}`) as Record<string, unknown>;
+    expect(pro).toEqual({
+      price_cents: 2000,
+      included_members: 5,
+      apps_per_workspace: 10,
+      shared_bot_allowed: 1,
+      included_credit_micros: 1_000_000_000,
+      credits_unlimited: 0,
+      rp_per_credit: 20,
+      byok_rate_bps: 500,
+      created_at: SYNC_NOW.toISOString(),
+    });
+    expect(
+      database.raw.query("SELECT monthly_price_cents AS price FROM plans WHERE id = 'pro'").get(),
+    ).toEqual({ price: 2000 });
+    expect(
+      database.raw
+        .query("SELECT generated_at, received_at FROM billing_catalog_sync WHERE id = 'catalog'")
+        .get(),
+    ).toEqual({ generated_at: AT, received_at: SYNC_NOW.toISOString() });
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET monthly_price_cents = 1 WHERE id = 'pro'").run(),
+    ).toThrow(/frozen/);
+    expect(() =>
+      database.raw.prepare("UPDATE billing_catalog_versions SET price_cents = 1").run(),
+    ).toThrow(/immutable/);
+  });
+
+  test("free freezes zero price and an inactive plan freezes a NULL price", async () => {
+    const database = db();
+    const outcome = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([
+        planInput({ planId: "free", priceCents: 0 }),
+        planInput({ planId: "pro", priceCents: null, active: false }),
+      ]),
+      SYNC_NOW,
+    );
+    expect(outcome).toMatchObject({ kind: "applied", applied: 2, unchanged: 0, ignored: [] });
+    expect(
+      database.raw
+        .query("SELECT id, price_cents FROM billing_catalog_versions ORDER BY id")
+        .all(),
+    ).toEqual([
+      { id: `free:${AT}`, price_cents: 0 },
+      { id: `pro:${AT}`, price_cents: null },
+    ]);
+    expect(
+      database.raw.query("SELECT monthly_price_cents AS price FROM plans WHERE id = 'pro'").get(),
+    ).toEqual({ price: null });
+  });
+
+  test("existing snapshots stay untouched and a changed plan appends a version without updating plans", async () => {
+    const database = db();
+    insertHistoricalSnapshot(database, "pro", "2026-12-04T00:00:00.000Z", 1900);
+    const outcome = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+      SYNC_NOW,
+    );
+
+    expect(outcome).toMatchObject({ kind: "applied", applied: 1, unchanged: 0 });
+    expect(syncRows(database)).toEqual([
+      { id: "pro:2026-12-04T00:00:00.000Z", effective_from: "2026-12-04T00:00:00.000Z", price_cents: 1900 },
+      { id: `pro:${AT}`, effective_from: AT, price_cents: 2000 },
+    ]);
+    expect(
+      database.raw.query("SELECT monthly_price_cents AS price FROM plans WHERE id = 'pro'").get(),
+    ).toEqual({ price: null });
+  });
+
+  test("a covering snapshot with identical terms counts unchanged and appends nothing", async () => {
+    const database = db();
+    insertHistoricalSnapshot(database, "pro", "2026-12-04T00:00:00.000Z", 2000);
+    const outcome = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+      SYNC_NOW,
+    );
+    expect(outcome).toMatchObject({ kind: "applied", applied: 0, unchanged: 1, ignored: [] });
+    expect(syncRows(database)).toHaveLength(1);
+  });
+
+  test("an identical replay returns replay with known sellable count and ignored ids", async () => {
+    const database = db();
+    const snapshot = syncSnapshot([
+      planInput({ planId: "free", priceCents: 0 }),
+      planInput({ planId: "pro", priceCents: 2000 }),
+      planInput({ planId: "unlimited", priceCents: 5000 }),
+    ]);
+    expect(await applyBillingCatalogSnapshot(database, snapshot, SYNC_NOW)).toMatchObject({
+      kind: "applied",
+      applied: 2,
+      unchanged: 0,
+      ignored: ["unlimited"],
+    });
+    expect(await applyBillingCatalogSnapshot(database, snapshot, SYNC_NOW)).toEqual({
+      kind: "replay",
+      generatedAt: AT,
+      applied: 0,
+      unchanged: 2,
+      ignored: ["unlimited"],
+    });
+    expect(syncRows(database)).toHaveLength(2);
+  });
+
+  test("a strictly older generatedAt is stale and does not move sync state", async () => {
+    const database = db();
+    await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], LATER),
+      SYNC_NOW,
+    );
+    const older = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 1500 })], AT),
+      SYNC_NOW,
+    );
+    expect(older).toEqual({ kind: "stale" });
+    expect(
+      database.raw.query("SELECT generated_at FROM billing_catalog_sync").get(),
+    ).toEqual({ generated_at: LATER });
+    expect(syncRows(database)).toHaveLength(1);
+  });
+
+  test("the same generatedAt with a different digest is a conflict", async () => {
+    const database = db();
+    await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+      SYNC_NOW,
+    );
+    const conflict = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2100 })]),
+      SYNC_NOW,
+    );
+    expect(conflict).toEqual({ kind: "conflict" });
+    expect(syncRows(database)).toHaveLength(1);
+  });
+
+  test("a different snapshot already frozen at the exact instant is a conflict without writing sync", async () => {
+    const database = db();
+    insertHistoricalSnapshot(database, "pro", AT, 1111);
+    const outcome = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+      SYNC_NOW,
+    );
+    expect(outcome).toEqual({ kind: "conflict" });
+    expect(syncRows(database)).toHaveLength(1);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_sync").get(),
+    ).toEqual({ n: 0 });
+  });
+
+  test("the sync triggers refuse rewinding generatedAt or changing the digest at the same instant", async () => {
+    const database = db();
+    await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], LATER),
+      SYNC_NOW,
+    );
+    expect(() =>
+      database.raw
+        .prepare("UPDATE billing_catalog_sync SET generated_at = ?1 WHERE id = 'catalog'")
+        .run(AT),
+    ).toThrow(/billing_catalog_sync_stale/);
+    expect(() =>
+      database.raw
+        .prepare("UPDATE billing_catalog_sync SET payload_digest = 'different' WHERE id = 'catalog'")
+        .run(),
+    ).toThrow(/billing_catalog_sync_conflict/);
+    expect(
+      database.raw
+        .query("SELECT generated_at, payload_digest FROM billing_catalog_sync WHERE id = 'catalog'")
+        .get(),
+    ).toEqual({ generated_at: LATER, payload_digest: expect.any(String) });
+  });
+
+  test("a concurrent newer sync state makes the CAS retry and returns stale", async () => {
+    const base = db();
+    await applyBillingCatalogSnapshot(
+      base,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], AT),
+      SYNC_NOW,
+    );
+    const racing: TestD1 = {
+      ...base,
+      prepare: (query: string) => base.prepare(query),
+      batch: async (statements: Parameters<TestD1["batch"]>[0]) => {
+        base.raw
+          .prepare(
+            "UPDATE billing_catalog_sync SET generated_at = '2026-12-21T00:00:00.000Z', payload_digest = 'concurrent-winner' WHERE id = 'catalog'",
+          )
+          .run();
+        return base.batch(statements);
+      },
+    };
+    const outcome = await applyBillingCatalogSnapshot(
+      racing,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2500 })], LATER),
+      SYNC_NOW,
+    );
+    expect(outcome).toEqual({ kind: "stale" });
+    expect(syncRows(base)).toHaveLength(1);
+  });
+
+  test("a concurrently landed intermediate snapshot forces a CAS retry with fresh T2 terms", async () => {
+    const base = db();
+    const t0 = AT;
+    const t1 = "2026-12-10T00:00:00.000Z";
+    const t2 = LATER;
+    await applyBillingCatalogSnapshot(
+      base,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 100 })], t0),
+      SYNC_NOW,
+    );
+
+    const t1Snapshot = syncSnapshot([planInput({ planId: "pro", priceCents: 200 })], t1);
+    const t2Snapshot = syncSnapshot([planInput({ planId: "pro", priceCents: 100 })], t2);
+    let interleaved = false;
+    const racing: TestD1 = {
+      ...base,
+      prepare: (query: string) => base.prepare(query),
+      batch: async (statements: Parameters<TestD1["batch"]>[0]) => {
+        if (!interleaved) {
+          interleaved = true;
+          const winner = await applyBillingCatalogSnapshot(base, t1Snapshot, SYNC_NOW);
+          expect(winner).toMatchObject({ kind: "applied", applied: 1 });
+        }
+        return base.batch(statements);
+      },
+    };
+
+    const outcome = await applyBillingCatalogSnapshot(racing, t2Snapshot, SYNC_NOW);
+    expect(interleaved).toBe(true);
+    expect(outcome).toEqual({
+      kind: "applied",
+      generatedAt: t2,
+      applied: 1,
+      unchanged: 0,
+      ignored: [],
+    });
+    expect(syncRows(base)).toEqual([
+      { id: `pro:${t0}`, effective_from: t0, price_cents: 100 },
+      { id: `pro:${t1}`, effective_from: t1, price_cents: 200 },
+      { id: `pro:${t2}`, effective_from: t2, price_cents: 100 },
+    ]);
+    expect((await quoteBillingPlan(base, "pro", t2))?.priceCents).toBe(100);
+    expect(
+      base.raw.query("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'").get(),
+    ).toEqual({ generated_at: t2 });
+  });
+
+  test("a concurrent identical snapshot makes the loser return replay with one version", async () => {
+    const base = db();
+    const t0 = AT;
+    const t2 = LATER;
+    await applyBillingCatalogSnapshot(
+      base,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 100 })], t0),
+      SYNC_NOW,
+    );
+
+    const joint = syncSnapshot([planInput({ planId: "pro", priceCents: 200 })], t2);
+    let interleaved = false;
+    const racing: TestD1 = {
+      ...base,
+      prepare: (query: string) => base.prepare(query),
+      batch: async (statements: Parameters<TestD1["batch"]>[0]) => {
+        if (!interleaved) {
+          interleaved = true;
+          const winner = await applyBillingCatalogSnapshot(base, joint, SYNC_NOW);
+          expect(winner).toMatchObject({ kind: "applied", applied: 1 });
+        }
+        return base.batch(statements);
+      },
+    };
+
+    const outcome = await applyBillingCatalogSnapshot(racing, joint, SYNC_NOW);
+    expect(interleaved).toBe(true);
+    expect(outcome).toEqual({
+      kind: "replay",
+      generatedAt: t2,
+      applied: 0,
+      unchanged: 1,
+      ignored: [],
+    });
+    expect(syncRows(base).filter((row) => row.id === `pro:${t2}`)).toHaveLength(1);
+    expect(syncRows(base).map((row) => row.id)).toEqual([`pro:${t0}`, `pro:${t2}`]);
+  });
+
+  test("an event-path snapshot at the same instant with different terms aborts as conflict", async () => {
+    const base = db();
+    const t0 = AT;
+    const t2 = LATER;
+    await applyBillingCatalogSnapshot(
+      base,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 100 })], t0),
+      SYNC_NOW,
+    );
+
+    const t2Snapshot = syncSnapshot([planInput({ planId: "pro", priceCents: 300 })], t2);
+    let interleaved = false;
+    const racing: TestD1 = {
+      ...base,
+      prepare: (query: string) => base.prepare(query),
+      batch: async (statements: Parameters<TestD1["batch"]>[0]) => {
+        if (!interleaved) {
+          interleaved = true;
+          base.raw
+            .prepare(
+              `INSERT INTO billing_catalog_versions (
+                 id, plan_id, effective_from, price_cents, included_members,
+                 apps_per_workspace, shared_bot_allowed, included_credit_micros,
+                 credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+               ) VALUES (?, 'pro', ?, 999, 5, 10, 1, 1000000000, 0, 20, 500, ?)`,
+            )
+            .run(`pro:${t2}`, t2, t2);
+        }
+        return base.batch(statements);
+      },
+    };
+
+    const outcome = await applyBillingCatalogSnapshot(racing, t2Snapshot, SYNC_NOW);
+    expect(interleaved).toBe(true);
+    expect(outcome).toEqual({ kind: "conflict" });
+    expect(syncRows(base)).toEqual([
+      { id: `pro:${t0}`, effective_from: t0, price_cents: 100 },
+      { id: `pro:${t2}`, effective_from: t2, price_cents: 999 },
+    ]);
+    expect(
+      base.raw.query("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'").get(),
+    ).toEqual({ generated_at: t0 });
   });
 });

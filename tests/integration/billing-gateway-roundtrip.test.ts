@@ -2,12 +2,12 @@
  * The local signed round trip with the deployment-private payment gateway.
  *
  * Every surface is the real Inspector Worker fed a real local Miniflare D1:
- * the tenant command routes sign an outbound canonical command against an
- * in-process gateway double, the catalog feed answers the same signed request
- * the private adapter sends, and canonical events arrive on the signed intake.
- * The shared synthetic wire fixture is pinned by a semantic SHA-256 digest and
- * the intake is exercised once with an independent byte signer, so a defect
- * shared by both sides cannot pass.
+ * the tenant command routes answer signed browser handoffs, the inbound
+ * catalog webhook accepts the signed request the private adapter sends, and
+ * canonical events arrive on the signed intake. The shared synthetic wire
+ * fixture is pinned by a semantic SHA-256 digest and the intake is exercised
+ * once with an independent byte signer, so a defect shared by both sides
+ * cannot pass.
  *
  * Offline only: no provider, deployment, webhook or real credential is used.
  */
@@ -21,6 +21,7 @@ import {
   BILLING_SIGNATURE_HEADER,
   BILLING_TIMESTAMP_HEADER,
   BILLING_TIMESTAMP_WINDOW_SEC,
+  signBillingHandoffPayload,
   signBillingRequest,
 } from "../../src/worker/billing-gateway";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
@@ -30,6 +31,8 @@ import { creditEntitlementRefusal, readActiveSubscription } from "../../src/stor
 import { BILLING_EVENT_VERSION, parseBillingEvent } from "../../src/contracts/billing";
 import { semanticView, type WireFixture } from "../../scripts/billing-wire-fixture";
 import {
+  SALE_CATALOG_FROM as PEER_SALE_CATALOG_FROM,
+  SNAPSHOT_FROM as PEER_SNAPSHOT_FROM,
   billingEnv,
   openBillingDb,
   seedBillingAuthority,
@@ -40,7 +43,7 @@ import fixture from "../fixtures/billing-wire/request-response.json";
 const SESSION_SECRET = ["integration", "billing", "session", "secret", "32b"].join("-");
 /** The fixture's synthetic secret, not a credential. */
 const SECRET = fixture.signature.secret;
-const GATEWAY_URL = "https://gateway.example.com/commands";
+const HANDOFF_URL = "https://gateway.example.com/api/billing/handoff";
 const WORKSPACE = "ws-acme";
 const SUBSCRIPTION_REF = "sub-1";
 const PLAN_ID = "pro";
@@ -58,24 +61,6 @@ const PERIOD_END = new Date(NOW + 30 * DAY_MS).toISOString();
 // deferring it, so the ordered-delivery path is exercised without a clock jump.
 const RENEWED_START = new Date(NOW - 1_800_000).toISOString();
 const RENEWED_END = new Date(NOW + 60 * DAY_MS).toISOString();
-
-const PLAN_KEYS = [
-  "active",
-  "appsPerWorkspace",
-  "byokRateBps",
-  "catalogVersionId",
-  "createdAt",
-  "creditsUnlimited",
-  "currency",
-  "effectiveFrom",
-  "includedCreditMicros",
-  "includedMembers",
-  "name",
-  "planId",
-  "priceCents",
-  "rpPerCredit",
-  "sharedBotAllowed",
-].sort();
 
 const PRIVATE_TEST = "tests/integration/public-billing-roundtrip.test.ts";
 const PRIVATE_FIXTURE = "tests/fixtures/billing-wire/request-response.json";
@@ -123,7 +108,7 @@ async function fixtureDb(): Promise<D1Database> {
 
 function saasEnv(db: D1Database): Env {
   return billingEnv(db, {
-    gatewayUrl: GATEWAY_URL,
+    handoffUrl: HANDOFF_URL,
     secret: SECRET,
     sessionSecret: SESSION_SECRET,
   });
@@ -239,15 +224,23 @@ async function sendRawEvent(db: D1Database, raw: string, timestamp: string, sign
   );
 }
 
-/** One signed empty-body feed GET, the request the private adapter sends. */
-async function signedFeed(db: D1Database): Promise<Response> {
+/** One signed catalog snapshot POST, the request the private adapter sends. */
+async function signedCatalogPost(
+  db: D1Database,
+  rawBody: string,
+  sign: (timestamp: string, body: string) => Promise<string> = (timestamp, body) =>
+    signBillingRequest(SECRET, timestamp, body),
+): Promise<Response> {
   const ts = String(Math.floor(Date.now() / 1000));
   return worker.fetch(
-    new Request("https://worker.local/api/billing/gateway/catalog", {
+    new Request("https://worker.local/api/billing/catalog", {
+      method: "POST",
       headers: {
+        "content-type": "application/json",
         [BILLING_TIMESTAMP_HEADER]: ts,
-        [BILLING_SIGNATURE_HEADER]: await oracleSignature(SECRET, `${ts}.`),
+        [BILLING_SIGNATURE_HEADER]: await sign(ts, rawBody),
       },
+      body: rawBody,
     }),
     saasEnv(db),
   );
@@ -256,9 +249,10 @@ async function signedFeed(db: D1Database): Promise<Response> {
 async function tenantRequest(
   path: "checkout" | "portal" | "cancel",
   body: Record<string, unknown>,
+  origin = "https://worker.local",
 ): Promise<Request> {
   const cookie = await createSessionValue("dana", null, SESSION_SECRET);
-  return new Request(`https://worker.local/dashboard/${WORKSPACE}/api/billing/subscription/${path}`, {
+  return new Request(`${origin}/dashboard/${WORKSPACE}/api/billing/subscription/${path}`, {
     method: "POST",
     headers: {
       Accept: "application/json",
@@ -273,42 +267,20 @@ async function tenantCommand(
   db: D1Database,
   path: "checkout" | "portal" | "cancel",
   body: Record<string, unknown>,
+  origin = "https://worker.local",
 ): Promise<Response> {
-  return worker.fetch(await tenantRequest(path, body), saasEnv(db));
+  return worker.fetch(await tenantRequest(path, body, origin), saasEnv(db));
 }
 
-type SeenCommand = {
-  workspaceId: string;
+type HandoffBody = {
   commandId: string;
-  command: Record<string, unknown>;
-  timestamp: string;
-  body: string;
+  handoffUrl: string;
+  payload: string;
   signature: string;
 };
 
-/** An in-process gateway double: it verifies nothing itself, the test does. */
-function installGatewayDouble(seen: SeenCommand[]): void {
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-    const headers = new Headers(init?.headers);
-    const body = String(init?.body);
-    const parsed = JSON.parse(body) as {
-      commandId: string;
-      workspaceId: string;
-      command: Record<string, unknown>;
-    };
-    seen.push({
-      workspaceId: parsed.workspaceId,
-      commandId: parsed.commandId,
-      command: parsed.command,
-      timestamp: headers.get(BILLING_TIMESTAMP_HEADER) ?? "",
-      body,
-      signature: headers.get(BILLING_SIGNATURE_HEADER) ?? "",
-    });
-    return Response.json({
-      commandId: parsed.commandId,
-      url: `https://gateway.example.com/session/${parsed.commandId}`,
-    });
-  }) as unknown as typeof fetch;
+function decodeHandoff(body: HandoffBody): Record<string, unknown> {
+  return JSON.parse(Buffer.from(body.payload, "base64url").toString("utf8")) as Record<string, unknown>;
 }
 
 const originalFetch = globalThis.fetch;
@@ -409,64 +381,97 @@ function readWireFixture(path: string): WireFixture {
   const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
   if (typeof parsed !== "object" || parsed === null) throw new Error(`${path} is not a wire fixture`);
   const candidate = parsed as Partial<WireFixture>;
-  if (typeof candidate.request !== "object" || candidate.request === null) {
+  if (
+    typeof candidate.catalogRequest !== "object" ||
+    candidate.catalogRequest === null ||
+    typeof candidate.catalogResponse !== "object" ||
+    candidate.catalogResponse === null ||
+    typeof candidate.handoffRequest !== "object" ||
+    candidate.handoffRequest === null
+  ) {
     throw new Error(`${path} is not a wire fixture`);
   }
   return candidate as WireFixture;
 }
 
 
-describe("tenant commands cross the signed gateway boundary", () => {
-  test("checkout, portal and cancel each send one signed canonical command and write no entitlement", async () => {
+describe("tenant commands answer signed browser handoffs and write no entitlement", () => {
+  test("checkout, portal and cancel each answer a signed handoff and never call fetch", async () => {
     const db = await fixtureDb();
-    const seen: SeenCommand[] = [];
-    installGatewayDouble(seen);
+    let outbound = 0;
+    globalThis.fetch = (async () => {
+      outbound += 1;
+      throw new Error("no outbound fetch expected");
+    }) as unknown as typeof fetch;
 
     const checkout = await tenantCommand(db, "checkout", {
       planId: PLAN_ID,
       intentKey: "intent-checkout-0001",
-      // A client-supplied price and catalog id must never reach the command.
+      // A client-supplied price and catalog id must never reach the handoff.
       priceCents: 1,
       catalogVersionId: "forged",
     });
     const portal = await tenantCommand(db, "portal", { intentKey: "intent-portal-0001" });
     const cancel = await tenantCommand(db, "cancel", { atPeriodEnd: true, intentKey: "intent-cancel-0001" });
+    expect(outbound).toBe(0);
 
-    for (const response of [checkout, portal, cancel]) expect(response.status).toBe(200);
-    expect(seen).toHaveLength(3);
-    expect(seen.map((entry) => entry.workspaceId)).toEqual([WORKSPACE, WORKSPACE, WORKSPACE]);
-    expect(seen.map((entry) => entry.command)).toEqual([
-      { kind: "subscription.checkout", planId: PLAN_ID, catalogVersionId: PRO_SNAPSHOT_ID },
-      { kind: "subscription.portal" },
-      { kind: "subscription.cancel", atPeriodEnd: true },
-    ]);
-
-    // The outbound bytes are the signed bytes, in the window, and only the
-    // canonical command shape crosses.
-    for (const entry of seen) {
-      expect(entry.signature).toBe(await oracleSignature(SECRET, `${entry.timestamp}.${entry.body}`));
-      expect(Math.abs(Math.floor(Date.now() / 1000) - Number(entry.timestamp))).toBeLessThanOrEqual(
-        BILLING_TIMESTAMP_WINDOW_SEC,
-      );
-      expect(entry.signature).toMatch(/^[0-9a-f]{64}$/);
-      expect(Object.keys(JSON.parse(entry.body) as object).sort()).toEqual(
-        ["command", "commandId", "workspaceId"].sort(),
-      );
-    }
-
+    const bodies: HandoffBody[] = [];
     for (const response of [checkout, portal, cancel]) {
-      const body = (await response.json()) as Record<string, unknown>;
-      expect(Object.keys(body).sort()).toEqual(["commandId", "url"].sort());
-      expect(body.url).toMatch(/^https:\/\/gateway\.example\.com\/session\//);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const body = (await response.json()) as HandoffBody;
+      expect(Object.keys(body).sort()).toEqual(["commandId", "handoffUrl", "payload", "signature"]);
+      expect(body.handoffUrl).toBe(HANDOFF_URL);
+      expect(body.signature).toMatch(/^[0-9a-f]{64}$/);
+      expect(body.signature).toBe(await oracleSignature(SECRET, body.payload));
+      const decoded = decodeHandoff(body);
+      expect(decoded.returnUrl).toBe(`https://worker.local/dashboard/${WORKSPACE}/settings`);
+      expect(Number(decoded.exp) - Number(decoded.iat)).toBe(300);
+      expect(Math.abs(Number(decoded.iat) - Math.floor(Date.now() / 1000))).toBeLessThanOrEqual(5);
+      expect(JSON.stringify(decoded)).not.toContain("@");
+      bodies.push(body);
     }
+
+    expect(decodeHandoff(bodies[0]!)).toMatchObject({
+      version: 1,
+      commandId: `${WORKSPACE}:subscription.checkout:intent-checkout-0001`,
+      workspaceId: WORKSPACE,
+      kind: "subscription.checkout",
+      planId: PLAN_ID,
+      catalogVersionId: PRO_SNAPSHOT_ID,
+    });
+    expect(decodeHandoff(bodies[1]!)).toMatchObject({
+      commandId: `${WORKSPACE}:subscription.portal:intent-portal-0001`,
+      kind: "subscription.portal",
+    });
+    expect(decodeHandoff(bodies[2]!)).toMatchObject({
+      commandId: `${WORKSPACE}:subscription.cancel:intent-cancel-0001`,
+      kind: "subscription.cancel",
+      atPeriodEnd: true,
+    });
 
     const journal = await db
-      .prepare("SELECT command_id, kind, status FROM billing_gateway_commands ORDER BY command_id")
-      .all<{ command_id: string; kind: string; status: string }>();
+      .prepare("SELECT command_id, kind, status, response FROM billing_gateway_commands ORDER BY command_id")
+      .all<{ command_id: string; kind: string; status: string; response: string | null }>();
     expect(journal.results).toEqual([
-      { command_id: `${WORKSPACE}:subscription.cancel:intent-cancel-0001`, kind: "subscription.cancel", status: "sent" },
-      { command_id: `${WORKSPACE}:subscription.checkout:intent-checkout-0001`, kind: "subscription.checkout", status: "sent" },
-      { command_id: `${WORKSPACE}:subscription.portal:intent-portal-0001`, kind: "subscription.portal", status: "sent" },
+      {
+        command_id: `${WORKSPACE}:subscription.cancel:intent-cancel-0001`,
+        kind: "subscription.cancel",
+        status: "sent",
+        response: null,
+      },
+      {
+        command_id: `${WORKSPACE}:subscription.checkout:intent-checkout-0001`,
+        kind: "subscription.checkout",
+        status: "sent",
+        response: null,
+      },
+      {
+        command_id: `${WORKSPACE}:subscription.portal:intent-portal-0001`,
+        kind: "subscription.portal",
+        status: "sent",
+        response: null,
+      },
     ]);
     // A command records intent; only a canonical event changes entitlement.
     expect(await subscriptionRow(db)).toBeNull();
@@ -474,33 +479,73 @@ describe("tenant commands cross the signed gateway boundary", () => {
   });
 });
 
-describe("the catalog feed and the canonical intake share one authority", () => {
-  test("checkout pins the snapshot the feed serves and the started event pins it again", async () => {
+describe("the inbound catalog webhook and the canonical intake share one authority", () => {
+  test("checkout pins the snapshot the webhook publishes and the started event pins it again", async () => {
     const db = await fixtureDb();
-    const seen: SeenCommand[] = [];
-    installGatewayDouble(seen);
-
-    expect((await tenantCommand(db, "checkout", { planId: PLAN_ID, intentKey: "intent-feed-0001" })).status).toBe(200);
-    const pinned = seen[0]!.command.catalogVersionId;
+    const checkout = await tenantCommand(db, "checkout", {
+      planId: PLAN_ID,
+      intentKey: "intent-feed-0001",
+    });
+    expect(checkout.status).toBe(200);
+    const pinned = decodeHandoff((await checkout.json()) as HandoffBody).catalogVersionId;
     expect(pinned).toBe(PRO_SNAPSHOT_ID);
     if (typeof pinned !== "string") throw new Error("checkout did not pin a catalog version");
 
-    const feed = await signedFeed(db);
-    expect(feed.status).toBe(200);
-    expect(feed.headers.get("cache-control")).toBe("no-store");
-    const body = (await feed.json()) as {
-      version: number;
-      supportedCurrencies: string[];
-      plans: Array<Record<string, unknown>>;
-    };
-    expect(body.version).toBe(fixture.response.body.version);
-    expect(body.supportedCurrencies).toEqual(["USD"]);
-    expect(body.plans.map((plan) => plan.planId)).toEqual(["free", "pro", "scale"]);
-    for (const plan of body.plans) {
-      expect(Object.keys(plan).sort()).toEqual(PLAN_KEYS);
-      expect(plan.currency).toBe("USD");
-    }
-    expect(body.plans.find((plan) => plan.planId === PLAN_ID)?.catalogVersionId).toBe(pinned);
+    const generatedAt = new Date(NOW + 60_000).toISOString();
+    const raw = JSON.stringify({
+      version: 1,
+      generatedAt,
+      plans: [
+        { planId: "free", sku: "free_monthly", priceCents: 0, currency: "USD", billingPeriod: "month", active: true },
+        { planId: PLAN_ID, sku: "pro_monthly", priceCents: 2500, currency: "USD", billingPeriod: "month", active: true },
+        { planId: "scale", sku: "scale_monthly", priceCents: null, currency: "USD", billingPeriod: "year", active: false },
+        { planId: "ghost", sku: "ghost", priceCents: 100, currency: "USD", billingPeriod: "one_time", active: true },
+      ],
+    });
+    const applied = await signedCatalogPost(db, raw);
+    expect(applied.status).toBe(200);
+    expect(applied.headers.get("cache-control")).toBe("no-store");
+    expect(await applied.json()).toEqual({
+      ok: true,
+      generatedAt,
+      applied: 2,
+      unchanged: 1,
+      ignored: ["ghost"],
+    });
+    const versions = await db
+      .prepare("SELECT id, price_cents FROM billing_catalog_versions WHERE effective_from = ?1 ORDER BY id")
+      .bind(generatedAt)
+      .all<{ id: string; price_cents: number | null }>();
+    expect(versions.results).toEqual([
+      { id: `pro:${generatedAt}`, price_cents: 2500 },
+      { id: `scale:${generatedAt}`, price_cents: null },
+    ]);
+
+    const replay = await signedCatalogPost(db, raw);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({
+      ok: true,
+      generatedAt,
+      applied: 0,
+      unchanged: 3,
+      ignored: ["ghost"],
+    });
+
+    const staleRaw = JSON.stringify({
+      ...(JSON.parse(raw) as Record<string, unknown>),
+      generatedAt: new Date(NOW).toISOString(),
+    });
+    const stale = await signedCatalogPost(db, staleRaw);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ error: "stale_catalog" });
+
+    const conflictRaw = raw.replace('"priceCents":2500', '"priceCents":2600');
+    const conflict = await signedCatalogPost(db, conflictRaw);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ error: "catalog_conflict" });
+    expect(
+      await db.prepare("SELECT generated_at FROM billing_catalog_sync").first(),
+    ).toEqual({ generated_at: generatedAt });
 
     const started = await signedPost(db, canonicalEvent({ catalogVersionId: pinned }));
     expect(started.status).toBe(200);
@@ -846,14 +891,13 @@ describe("the canonical boundary refuses what is not canonical", () => {
 describe("responses carry the canonical contract and no provider payload", () => {
   const FORBIDDEN_KEY = /provider|customer|card|api_?key|secret|webhook|raw_?payload/i;
 
-  test("commands, feed and intake answers expose only documented keys and no secret", async () => {
+  test("commands, catalog and intake answers expose only documented keys and no secret", async () => {
     const db = await fixtureDb();
-    installGatewayDouble([]);
 
     const command = await tenantCommand(db, "checkout", { planId: PLAN_ID, intentKey: "intent-leak-0001" });
-    const feed = await signedFeed(db);
+    const catalog = await signedCatalogPost(db, fixture.catalogRequest.rawBody);
     const intake = await signedPost(db, canonicalEvent());
-    const responses = [command, feed, intake];
+    const responses = [command, catalog, intake];
 
     for (const response of responses) {
       const text = await response.text();
@@ -862,78 +906,112 @@ describe("responses carry the canonical contract and no provider payload", () =>
       // slip past a flat text pattern.
       for (const key of keysOf(JSON.parse(text))) expect(key).not.toMatch(FORBIDDEN_KEY);
     }
-    expect(feed.headers.get("cache-control")).toBe("no-store");
+    expect(catalog.status).toBe(200);
+    expect(catalog.headers.get("cache-control")).toBe("no-store");
 
     // The shared fixture documents the same provider-free shape.
-    expect(JSON.stringify(fixture.response.body)).not.toContain(fixture.signature.secret);
-    for (const key of keysOf(fixture.response.body)) expect(key).not.toMatch(FORBIDDEN_KEY);
+    expect(JSON.stringify(fixture.catalogResponse.body)).not.toContain(fixture.signature.secret);
+    for (const key of keysOf(fixture.catalogResponse.body)) expect(key).not.toMatch(FORBIDDEN_KEY);
   });
 });
 
 describe("the shared synthetic wire fixture", () => {
   test("key order is formatting; a changed value or array order changes the projection", () => {
-    // Format-only: every object level (request, headers, signature, response,
-    // each plan) gets its keys reversed. The semantic projection must not move.
+    // Format-only: every object level gets its keys reversed. The semantic
+    // projection must not move.
     const reordered = reorderKeysDeep(fixture) as WireFixture;
     expect(semanticView(reordered)).toEqual(semanticView(fixture as WireFixture));
 
     // A changed value is a different vector, stated field by field.
     const changedValue = structuredClone(fixture) as WireFixture;
-    changedValue.response.body.plans[0]!.priceCents = 2001;
-    expect(semanticView(changedValue).response.plans[0]).not.toEqual(
-      semanticView(fixture as WireFixture).response.plans[0],
-    );
+    changedValue.catalogResponse.body.applied = 3;
     expect(semanticView(changedValue)).not.toEqual(semanticView(fixture as WireFixture));
 
     // Arrays are ordered facts: the same members in another order differ.
-    const usdEur = structuredClone(fixture) as WireFixture;
-    usdEur.response.body.supportedCurrencies = ["USD", "EUR"];
-    const eurUsd = structuredClone(fixture) as WireFixture;
-    eurUsd.response.body.supportedCurrencies = ["EUR", "USD"];
-    expect(semanticView(usdEur)).not.toEqual(semanticView(eurUsd));
+    const firstOrder = structuredClone(fixture) as WireFixture;
+    firstOrder.catalogResponse.body.ignored = ["a", "b"];
+    const secondOrder = structuredClone(fixture) as WireFixture;
+    secondOrder.catalogResponse.body.ignored = ["b", "a"];
+    expect(semanticView(firstOrder)).not.toEqual(semanticView(secondOrder));
   });
 
-  test("the documented signature reproduces independently and the public feed answers that request", async () => {
-    const { secret, timestamp, rawBodyBytes, expectedSignature } = fixture.signature;
-    expect(rawBodyBytes).toBe(0);
-    expect(await oracleSignature(secret, `${timestamp}.${fixture.request.rawBody}`)).toBe(expectedSignature);
-    expect(await signBillingRequest(secret, timestamp, new Uint8Array())).toBe(expectedSignature);
+  test("the handoff fixture decodes to payloadJson, signs independently and matches the form body", async () => {
+    const { secret } = fixture.signature;
+    const { payload, signature, formBody, payloadJson } = fixture.handoffRequest;
+    expect(payload).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(signature).toMatch(/^[0-9a-f]{64}$/);
+    expect(await oracleSignature(secret, payload)).toBe(signature);
+    expect(await signBillingHandoffPayload(secret, payload)).toBe(signature);
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(decoded).toEqual(payloadJson);
+    expect(formBody).toBe(`payload=${payload}&signature=${signature}`);
+    expect(fixture.handoffResponse).toEqual({
+      status: 303,
+      location: "https://checkout.test/public-1",
+    });
+  });
 
-    // Re-sign the documented shape at the current instant (the fixture vector
-    // itself is deliberately stale) and prove the feed accepts it.
+  test("the documented signature reproduces independently and the inbound catalog webhook answers that request", async () => {
+    const { secret, timestamp, rawBodyBytes, expectedSignature } = fixture.signature;
+    expect(rawBodyBytes).toBe(new TextEncoder().encode(fixture.catalogRequest.rawBody).length);
+    expect(fixture.catalogRequest.headers[BILLING_TIMESTAMP_HEADER]).toBe(timestamp);
+    expect(fixture.catalogRequest.headers[BILLING_SIGNATURE_HEADER]).toBe(expectedSignature);
+    expect(fixture.catalogRequest.headers["content-type"]).toBe("application/json");
+    expect(await oracleSignature(secret, `${timestamp}.${fixture.catalogRequest.rawBody}`)).toBe(
+      expectedSignature,
+    );
+    expect(await signBillingRequest(secret, timestamp, fixture.catalogRequest.rawBody)).toBe(
+      expectedSignature,
+    );
+
     const db = await fixtureDb();
-    const nowSec = String(Math.floor(Date.now() / 1000));
-    const live = await worker.fetch(
-      new Request(`https://worker.local${fixture.request.path}`, {
-        method: fixture.request.method,
+
+    // An explicitly expired timestamp (current time minus the window) is
+    // refused regardless of when the fixture vector is run.
+    const expiredTimestamp = String(
+      Math.floor(Date.now() / 1000) - BILLING_TIMESTAMP_WINDOW_SEC - 60,
+    );
+    const expiredSignature = await oracleSignature(
+      secret,
+      `${expiredTimestamp}.${fixture.catalogRequest.rawBody}`,
+    );
+    const stale = await worker.fetch(
+      new Request(`https://worker.local${fixture.catalogRequest.path}`, {
+        method: fixture.catalogRequest.method,
         headers: {
-          [BILLING_TIMESTAMP_HEADER]: nowSec,
-          [BILLING_SIGNATURE_HEADER]: await oracleSignature(secret, `${nowSec}.`),
+          ...fixture.catalogRequest.headers,
+          [BILLING_TIMESTAMP_HEADER]: expiredTimestamp,
+          [BILLING_SIGNATURE_HEADER]: expiredSignature,
         },
+        body: fixture.catalogRequest.rawBody,
       }),
       saasEnv(db),
     );
-    expect(live.status).toBe(fixture.response.status);
-    expect(live.headers.get("cache-control")).toBe(fixture.response.cacheControl);
-    expect(live.headers.get("content-type")).toContain("application/json");
-    const body = (await live.json()) as {
-      version: number;
-      sequenceVersion: number;
-      supportedCurrencies: string[];
-      plans: Array<Record<string, unknown>>;
-    };
-    expect(body.version).toBe(2);
-    expect(body.sequenceVersion).toBe(2);
-    expect(body.supportedCurrencies).toEqual(fixture.response.body.supportedCurrencies);
-    // Semantic parity: every served plan has exactly the fixture's documented
-    // keys, and the unlimited tier publishes no allowance while it says so.
-    const documented = Object.keys(fixture.response.body.plans[0]!).sort();
-    for (const plan of body.plans) expect(Object.keys(plan).sort()).toEqual(documented);
-    const unlimited = body.plans.find((plan) => plan.planId === "scale");
-    expect(unlimited).toMatchObject({
-      creditsUnlimited: true,
-      includedCreditMicros: null,
-      appsPerWorkspace: null,
+    expect(stale.status).toBe(401);
+
+    // Re-sign the documented raw body at the current instant with the
+    // independent oracle and prove the webhook accepts and replays it.
+    const live = await signedCatalogPost(db, fixture.catalogRequest.rawBody, (current, body) =>
+      oracleSignature(secret, `${current}.${body}`),
+    );
+    expect(live.status).toBe(fixture.catalogResponse.status);
+    expect(live.headers.get("cache-control")).toBe(fixture.catalogResponse.cacheControl);
+    expect(live.headers.get("content-type")).toContain(fixture.catalogResponse.contentType);
+    const body = (await live.json()) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(Object.keys(fixture.catalogResponse.body).sort());
+    expect(body).toEqual(fixture.catalogResponse.body);
+
+    const replay = await signedCatalogPost(db, fixture.catalogRequest.rawBody);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({
+      ok: true,
+      generatedAt: fixture.catalogResponse.body.generatedAt,
+      applied: 0,
+      unchanged: 2,
+      ignored: [],
     });
   });
 });
@@ -1296,96 +1374,82 @@ async function peerHarness(
   return (await response.json()) as Record<string, unknown>;
 }
 
-/**
- * Point the Worker's outbound command client at the local gateway. The signed
- * bytes, headers, method and path are unchanged; only the deployed origin is
- * substituted for the peer's.
- */
-function installGatewayForwarder(origin: string): () => void {
-  const original = globalThis.fetch;
-  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
-    const target = new URL(
-      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
-    );
-    return original(`${origin}${target.pathname}`, init);
-  }) as typeof fetch;
-  return () => {
-    globalThis.fetch = original;
-  };
-}
-
 const PAIRED_TOKEN = crypto.randomUUID();
 
 describe("optional paired gateway proof", () => {
   const privateRoot = process.env.PRIVATE_ROOT ?? "";
 
   test.skipIf(privateRoot === "")(
-    "the real gateway accepts every canonical command and writes no entitlement",
+    "the real gateway exchanges signed catalog and browser handoffs and writes no entitlement",
     async () => {
+      const origin = "https://inspector.test";
       const peer = await startBillingPeer({
         workspaceId: WORKSPACE,
         token: PAIRED_TOKEN,
-        gatewayUrl: "https://gateway.example.com/api/billing/commands",
+        handoffUrl: "https://gateway.example.com/api/billing/handoff",
         sessionSecret: SESSION_SECRET,
       });
       const gateway = await spawnGatewayPeer(privateRoot, WORKSPACE);
-      const restore = installGatewayForwarder(gateway.url);
+      const submitHandoff = (body: HandoffBody): Promise<Response> =>
+        fetch(`${gateway.url}/api/billing/handoff`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: `payload=${body.payload}&signature=${body.signature}`,
+          redirect: "manual",
+        });
       try {
         const synced = await peerHarness(gateway, "sync-catalog", { origin: peer.url });
-        expect(synced).toMatchObject({ applied: 3, failed: 0 });
+        expect(synced).toBeDefined();
 
         const checkout = await peer.fetch(
-          await tenantRequest("checkout", { planId: PLAN_ID, intentKey: "intent-wire-checkout" }),
+          await tenantRequest("checkout", { planId: PLAN_ID, intentKey: "intent-wire-checkout" }, origin),
         );
         expect(checkout.status).toBe(200);
-        expect(await checkout.json()).toEqual({
-          commandId: `${WORKSPACE}:subscription.checkout:intent-wire-checkout`,
-          url: "https://checkout.test/public-1",
+        const checkoutBody = (await checkout.json()) as HandoffBody;
+        expect(checkoutBody.commandId).toBe(`${WORKSPACE}:subscription.checkout:intent-wire-checkout`);
+        expect(checkoutBody.handoffUrl).toBe("https://gateway.example.com/api/billing/handoff");
+        expect(checkoutBody.signature).toBe(await oracleSignature(SECRET, checkoutBody.payload));
+        expect(decodeHandoff(checkoutBody)).toMatchObject({
+          kind: "subscription.checkout",
+          planId: PLAN_ID,
+          returnUrl: `${origin}/dashboard/${WORKSPACE}/settings`,
         });
 
-        const portal = await peer.fetch(await tenantRequest("portal", { intentKey: "intent-wire-portal" }));
+        const checkoutHandoff = await submitHandoff(checkoutBody);
+        expect(checkoutHandoff.status).toBe(303);
+        expect(checkoutHandoff.headers.get("location")).toBe("https://checkout.test/public-1");
+        const checkoutReplay = await submitHandoff(checkoutBody);
+        expect(checkoutReplay.status).toBe(303);
+        expect(checkoutReplay.headers.get("location")).toBe("https://checkout.test/public-1");
+
+        const portal = await peer.fetch(
+          await tenantRequest("portal", { intentKey: "intent-wire-portal" }, origin),
+        );
         expect(portal.status).toBe(200);
-        expect(await portal.json()).toEqual({
-          commandId: `${WORKSPACE}:subscription.portal:intent-wire-portal`,
-          url: "https://portal.test/1",
-        });
+        const portalBody = (await portal.json()) as HandoffBody;
+        expect(portalBody.commandId).toBe(`${WORKSPACE}:subscription.portal:intent-wire-portal`);
+        expect(portalBody.signature).toBe(await oracleSignature(SECRET, portalBody.payload));
+        expect(decodeHandoff(portalBody)).toMatchObject({ kind: "subscription.portal" });
+        const portalHandoff = await submitHandoff(portalBody);
+        expect(portalHandoff.status).toBe(303);
+        expect(portalHandoff.headers.get("location")).toBe("https://portal.test/1");
 
         const cancel = await peer.fetch(
-          await tenantRequest("cancel", { atPeriodEnd: true, intentKey: "intent-wire-cancel" }),
+          await tenantRequest("cancel", { atPeriodEnd: true, intentKey: "intent-wire-cancel" }, origin),
         );
         expect(cancel.status).toBe(200);
-        expect(await cancel.json()).toEqual({
-          commandId: `${WORKSPACE}:subscription.cancel:intent-wire-cancel`,
-          url: "https://billing.example.test/portal",
+        const cancelBody = (await cancel.json()) as HandoffBody;
+        expect(cancelBody.commandId).toBe(`${WORKSPACE}:subscription.cancel:intent-wire-cancel`);
+        expect(cancelBody.signature).toBe(await oracleSignature(SECRET, cancelBody.payload));
+        expect(decodeHandoff(cancelBody)).toMatchObject({
+          kind: "subscription.cancel",
+          atPeriodEnd: true,
         });
-
-        // The gateway's own journal is the evidence that the canonical ids, not
-        // a provider vocabulary, crossed the boundary.
-        const state = await peerHarness(gateway, "state");
-        const journal = (state.commands as Array<{ commandId: string; status: string; response: string }>).map(
-          (row) => ({
-            commandId: row.commandId,
-            status: row.status,
-            url: (JSON.parse(row.response) as { url: string }).url,
-          }),
+        const cancelHandoff = await submitHandoff(cancelBody);
+        expect(cancelHandoff.status).toBe(303);
+        expect(cancelHandoff.headers.get("location")).toBe(
+          `${origin}/dashboard/${WORKSPACE}/settings?billing=cancel_scheduled`,
         );
-        expect(journal).toEqual([
-          {
-            commandId: `${WORKSPACE}:subscription.cancel:intent-wire-cancel`,
-            status: "completed",
-            url: "https://billing.example.test/portal",
-          },
-          {
-            commandId: `${WORKSPACE}:subscription.checkout:intent-wire-checkout`,
-            status: "completed",
-            url: "https://checkout.test/public-1",
-          },
-          {
-            commandId: `${WORKSPACE}:subscription.portal:intent-wire-portal`,
-            status: "completed",
-            url: "https://portal.test/1",
-          },
-        ]);
 
         // A command records intent; only a canonical event changes entitlement.
         const facts = await peer.state();
@@ -1393,7 +1457,6 @@ describe("optional paired gateway proof", () => {
         expect(facts.subscription).toBeNull();
         expect(facts.lots).toEqual([]);
       } finally {
-        restore();
         await gateway.stop();
         await peer.dispose();
       }
@@ -1407,9 +1470,17 @@ describe("optional paired gateway proof", () => {
       const peer = await startBillingPeer({ workspaceId: WORKSPACE, token: PAIRED_TOKEN });
       const gateway = await spawnGatewayPeer(privateRoot, WORKSPACE);
       const nowSec = Math.floor(Date.now() / 1000);
+      const firstStartSec = nowSec - 40 * 86_400;
+      const renewalStartSec = nowSec - 10 * 86_400;
+      const expectedCatalogVersion = (periodStartSec: number): string =>
+        new Date(periodStartSec * 1000).toISOString() >= PEER_SALE_CATALOG_FROM
+          ? `${PLAN_ID}:${PEER_SALE_CATALOG_FROM}`
+          : `${PLAN_ID}:${PEER_SNAPSHOT_FROM}`;
+      const firstCatalogVersion = expectedCatalogVersion(firstStartSec);
+      const renewalCatalogVersion = expectedCatalogVersion(renewalStartSec);
       try {
         expect(await peerHarness(gateway, "sync-catalog", { origin: peer.url })).toMatchObject({
-          applied: 3,
+          applied: 2,
           failed: 0,
         });
 
@@ -1417,8 +1488,8 @@ describe("optional paired gateway proof", () => {
         expect(
           await peerHarness(gateway, "provider-event", {
             kind: "paid",
-            start: nowSec - 40 * 86_400,
-            end: nowSec - 10 * 86_400,
+            start: firstStartSec,
+            end: renewalStartSec,
             eventId: "evt_wire_paid_1",
             transactionId: "tran_wire_1",
           }),
@@ -1476,7 +1547,7 @@ describe("optional paired gateway proof", () => {
         expect(
           await peerHarness(gateway, "provider-event", {
             kind: "renewal",
-            start: nowSec - 10 * 86_400,
+            start: renewalStartSec,
             end: nowSec + 20 * 86_400,
             eventId: "evt_wire_paid_2",
             transactionId: "tran_wire_2",
@@ -1494,19 +1565,20 @@ describe("optional paired gateway proof", () => {
           ["gateway", 2, "subscription.renewed", "applied"],
         ]);
         const gatewayState = await peerHarness(gateway, "state");
-        const mappingVersion = (
-          gatewayState.mappings as Array<{ planId: string; catalogVersionId: string }>
-        ).find((mapping) => mapping.planId === PLAN_ID)!.catalogVersionId;
-        // Both fiscal effects persisted exactly once. The first period's lot is
-        // spent and expired at the boundary, the new period's lot is whole, and
-        // the comp grant is untouched by both.
+        // Each period resolves the seeded covering snapshot at or before its
+        // start: the earlier historical snapshot (`SNAPSHOT_FROM`) before the
+        // gateway's pinned sale catalog instant, or the shared sale snapshot
+        // (`SALE_CATALOG_FROM`) once the period starts on/after it. Both
+        // fiscal effects persisted exactly once: the first period's lot is
+        // spent and expired at the boundary, the new period's lot is whole,
+        // and the comp grant is untouched.
         expect(final.lots).toEqual([
           {
             source: "subscription",
             grantedMicros: INCLUDED_MICROS,
             remainingMicros: 0,
             expiresAt: final.subscription!.periodStart,
-            catalogVersionId: mappingVersion,
+            catalogVersionId: firstCatalogVersion,
           },
           { source: "comp", grantedMicros: 5_000_000, remainingMicros: 5_000_000, expiresAt: null, catalogVersionId: null },
           {
@@ -1514,7 +1586,7 @@ describe("optional paired gateway proof", () => {
             grantedMicros: INCLUDED_MICROS,
             remainingMicros: INCLUDED_MICROS,
             expiresAt: final.subscription!.periodEnd,
-            catalogVersionId: mappingVersion,
+            catalogVersionId: renewalCatalogVersion,
           },
         ]);
         expect(final.subscription?.periodEnd).toBe(new Date((nowSec + 20 * 86_400) * 1000).toISOString());

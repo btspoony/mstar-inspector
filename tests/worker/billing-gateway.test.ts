@@ -1,12 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
-  BILLING_SIGNATURE_HEADER,
-  BILLING_TIMESTAMP_HEADER,
-  BILLING_TIMESTAMP_WINDOW_SEC,
-  billingGatewayConfig,
-  createBillingGatewayClient,
+  billingGatewaySecret,
+  billingHandoffConfig,
+  signBillingHandoffPayload,
   signBillingRequest,
   verifyBillingRequest,
+  BILLING_TIMESTAMP_WINDOW_SEC,
 } from "../../src/worker/billing-gateway";
 
 const SECRET = ["billing", "gateway", "test", "secret", "32-bytes"].join("-");
@@ -103,131 +102,36 @@ describe("billing request signatures", () => {
   });
 });
 
-describe("billing gateway configuration", () => {
-  test("requires an https URL and a secret", () => {
-    expect(billingGatewayConfig({})).toBeNull();
-    expect(billingGatewayConfig({ BILLING_GATEWAY_URL: "https://gw.example.com/pay" })).toBeNull();
-    expect(billingGatewayConfig({ BILLING_GATEWAY_SECRET: SECRET })).toBeNull();
+describe("billing handoff configuration and payload signatures", () => {
+  test("the shared secret is present only when non-empty", () => {
+    expect(billingGatewaySecret({})).toBeNull();
+    expect(billingGatewaySecret({ BILLING_GATEWAY_SECRET: "" })).toBeNull();
+    expect(billingGatewaySecret({ BILLING_GATEWAY_SECRET: SECRET })).toBe(SECRET);
+  });
+
+  test("requires an absolute https handoff URL and a secret", () => {
+    expect(billingHandoffConfig({})).toBeNull();
+    expect(billingHandoffConfig({ BILLING_HANDOFF_URL: "https://gw.example.com/pay" })).toBeNull();
+    expect(billingHandoffConfig({ BILLING_GATEWAY_SECRET: SECRET })).toBeNull();
     expect(
-      billingGatewayConfig({ BILLING_GATEWAY_URL: "http://gw.example.com/pay", BILLING_GATEWAY_SECRET: SECRET }),
+      billingHandoffConfig({ BILLING_HANDOFF_URL: "http://gw.example.com/pay", BILLING_GATEWAY_SECRET: SECRET }),
     ).toBeNull();
     expect(
-      billingGatewayConfig({ BILLING_GATEWAY_URL: "not a url", BILLING_GATEWAY_SECRET: SECRET }),
+      billingHandoffConfig({ BILLING_HANDOFF_URL: "/api/billing/handoff", BILLING_GATEWAY_SECRET: SECRET }),
     ).toBeNull();
     expect(
-      billingGatewayConfig({ BILLING_GATEWAY_URL: "https://gw.example.com/pay", BILLING_GATEWAY_SECRET: SECRET }),
-    ).toEqual({ url: "https://gw.example.com/pay", secret: SECRET });
-  });
-});
-
-describe("the outbound gateway client", () => {
-  function clientWith(fetchImpl: typeof fetch, options: { timeoutMs?: number } = {}) {
-    return createBillingGatewayClient(
-      { url: "https://gw.example.com/pay", secret: SECRET },
-      { fetch: fetchImpl, ...options },
-    );
-  }
-
-  const COMMAND = { kind: "subscription.checkout" as const, planId: "pro", catalogVersionId: "cat-1" };
-
-  test("sends a signed request with a unique command id and accepts a matching answer", async () => {
-    const seen: Array<{ url: string; init: RequestInit }> = [];
-    const fetchImpl = (async (url: string, init: RequestInit) => {
-      seen.push({ url, init });
-      const body = JSON.parse(String(init.body)) as { commandId: string };
-      return Response.json({ commandId: body.commandId, url: "https://gw.example.com/checkout/abc" });
-    }) as unknown as typeof fetch;
-
-    const result = await clientWith(fetchImpl).send({ workspaceId: "default", command: COMMAND });
-    expect(result).toEqual({
-      ok: true,
-      commandId: expect.any(String),
-      url: "https://gw.example.com/checkout/abc",
-    });
-    expect(seen).toHaveLength(1);
-    const headers = seen[0]!.init.headers as Record<string, string>;
-    expect(headers[BILLING_TIMESTAMP_HEADER]).toBeDefined();
-    expect(headers[BILLING_SIGNATURE_HEADER]).toMatch(/^[0-9a-f]{64}$/);
-    const body = JSON.parse(String(seen[0]!.init.body)) as Record<string, unknown>;
-    expect(body.workspaceId).toBe("default");
-    expect(body.command).toEqual(COMMAND);
+      billingHandoffConfig({ BILLING_HANDOFF_URL: "not a url", BILLING_GATEWAY_SECRET: SECRET }),
+    ).toBeNull();
+    expect(
+      billingHandoffConfig({ BILLING_HANDOFF_URL: "https://gw.example.com/pay", BILLING_GATEWAY_SECRET: SECRET }),
+    ).toEqual({ handoffUrl: "https://gw.example.com/pay", secret: SECRET });
   });
 
-  test("every send mints a different command id unless the caller supplies one", async () => {
-    const ids: string[] = [];
-    const fetchImpl = (async (_url: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body)) as { commandId: string };
-      ids.push(body.commandId);
-      return Response.json({ commandId: body.commandId, url: "https://gw.example.com/x" });
-    }) as unknown as typeof fetch;
-    const client = clientWith(fetchImpl);
-
-    await client.send({ workspaceId: "default", command: COMMAND });
-    await client.send({ workspaceId: "default", command: COMMAND });
-    await client.send({ workspaceId: "default", command: COMMAND, commandId: "cmd-fixed" });
-
-    expect(new Set(ids).size).toBe(3);
-    expect(ids[2]).toBe("cmd-fixed");
-  });
-
-  test("a mismatched, non-https or malformed answer is an invalid response", async () => {
-    // Each answer is built from the request's own command id where it can be.
-    const answers: Array<(commandId: string) => string> = [
-      () => JSON.stringify({ commandId: "someone-else", url: "https://gw.example.com/x" }),
-      (id) => JSON.stringify({ commandId: id }),
-      (id) => JSON.stringify({ commandId: id, url: "http://gw.example.com/x" }),
-      () => "not json",
-      () => "null",
-    ];
-    for (const answer of answers) {
-      const fetchImpl = (async (_url: string, init: RequestInit) => {
-        const body = JSON.parse(String(init.body)) as { commandId: string };
-        return new Response(answer(body.commandId), { status: 200 });
-      }) as unknown as typeof fetch;
-      const result = await clientWith(fetchImpl).send({ workspaceId: "default", command: COMMAND });
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.code).toBe("invalid_response");
-    }
-  });
-
-  test("an error status is unavailable with its status, and a timeout is a timeout", async () => {
-    const failing = (async () => new Response("nope", { status: 502 })) as unknown as typeof fetch;
-    const refused = await clientWith(failing).send({ workspaceId: "default", command: COMMAND });
-    expect(refused.ok).toBe(false);
-    if (!refused.ok) {
-      expect(refused.code).toBe("unavailable");
-      expect(refused.status).toBe(502);
-    }
-
-    const hanging = (async () => {
-      throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
-    }) as unknown as typeof fetch;
-    const timedOut = await clientWith(hanging).send({ workspaceId: "default", command: COMMAND });
-    expect(timedOut.ok).toBe(false);
-    if (!timedOut.ok) expect(timedOut.code).toBe("timeout");
-  });
-
-  test("a signed request never follows a redirect", async () => {
-    let seen: RequestInit | undefined;
-    const fetchImpl = (async (_url: string, init: RequestInit) => {
-      seen = init;
-      return new Response(null, { status: 302, headers: { location: "https://elsewhere.example/x" } });
-    }) as unknown as typeof fetch;
-
-    const result = await clientWith(fetchImpl).send({ workspaceId: "default", command: COMMAND });
-
-    // The signed body and headers may only reach the configured endpoint.
-    expect(seen?.redirect).toBe("manual");
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.code).toBe("unavailable");
-      expect(result.status).toBe(302);
-    }
-  });
-
-  test("a non-https endpoint is refused at construction", () => {
-    expect(() =>
-      createBillingGatewayClient({ url: "http://gw.example.com/pay", secret: SECRET }),
-    ).toThrow();
+  test("signs the UTF-8 payload directly without a timestamp prefix", async () => {
+    const payload = "eyJ2ZXJzaW9uIjoxLCJraW5kIjoic3Vic2NyaXB0aW9uLnBvcnRhbCJ9";
+    const signature = await signBillingHandoffPayload(SECRET, payload);
+    expect(signature).toBe(await hmacHex(SECRET, payload));
+    expect(signature).toMatch(/^[0-9a-f]{64}$/);
+    expect(signature).not.toBe(await hmacHex(SECRET, `1700000000.${payload}`));
   });
 });

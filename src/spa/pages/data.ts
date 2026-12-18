@@ -3517,23 +3517,42 @@ export function parseBillingLedgerPage(data: unknown): BillingLedgerPage | null 
   }
   return { items, nextCursor };
 }
+/** The signed browser handoff a subscription command answers with. */
+export type BillingHandoffResponse = {
+  commandId: string;
+  handoffUrl: string;
+  payload: string;
+  signature: string;
+};
+
 /**
- * The gateway URL a subscription command answered with.
- *
- * The card navigates to this value, so it is parsed rather than prefix-matched:
- * `https://` alone is not a URL, and anything but the http(s) protocol is a
- * refusal. Only the protocol and absolute shape are checked — a gateway on
- * another host is legitimate here.
+ * Parse the browser handoff response strictly before submitting its form.
+ * The endpoint must be an absolute HTTPS URL; the base64url payload and the
+ * lowercase hex HMAC signature must both be present and shaped correctly.
  */
-export function parseSubscriptionActionUrl(body: string): string | null {
+export function parseBillingHandoff(body: string): BillingHandoffResponse | null {
+  let data: unknown;
   try {
-    const data: unknown = JSON.parse(body);
-    if (!isRecord(data) || typeof data.url !== "string") return null;
-    const url = new URL(data.url);
-    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+    data = JSON.parse(body);
   } catch {
     return null;
   }
+  if (!isRecord(data) || !hasExactKeys(data, ["commandId", "handoffUrl", "payload", "signature"])) {
+    return null;
+  }
+  const { commandId, handoffUrl, payload, signature } = data;
+  if (typeof commandId !== "string" || commandId.length === 0) return null;
+  if (typeof handoffUrl !== "string") return null;
+  let url: URL;
+  try {
+    url = new URL(handoffUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (typeof payload !== "string" || !/^[A-Za-z0-9_-]+$/.test(payload)) return null;
+  if (typeof signature !== "string" || !/^[0-9a-f]{64}$/.test(signature)) return null;
+  return { commandId, handoffUrl: url.href, payload, signature };
 }
 /**
  * Micro-Credits as the tenant's Credits string. `formatCredits` divides an

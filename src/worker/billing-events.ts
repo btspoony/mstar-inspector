@@ -12,7 +12,7 @@ import { Hono } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
 import { applyBillingEvent, type BillingEventOutcome } from "../store/billing-events";
 import { writeWorkerLog } from "../observability/workers-log";
-import { billingGatewayConfig, verifyBillingRequest } from "./billing-gateway";
+import { billingGatewaySecret, verifyBillingRequest } from "./billing-gateway";
 
 /** Body cap for one canonical event; larger deliveries are refused unread. */
 export const BILLING_EVENT_BODY_LIMIT = 256_000;
@@ -20,7 +20,6 @@ export const BILLING_EVENT_BODY_LIMIT = 256_000;
 export type BillingEventRouteEnv = {
   DB?: D1Database;
   DEPLOYMENT_MODE?: string;
-  BILLING_GATEWAY_URL?: string;
   BILLING_GATEWAY_SECRET?: string;
 };
 
@@ -146,8 +145,8 @@ billingApp.post("/api/billing/events", async (c) => {
 
   // 2. An unconfigured SaaS deployment names no gateway, so nothing can prove
   //    the sender's identity. The code is generic on purpose.
-  const config = billingGatewayConfig(c.env);
-  if (config === null) {
+  const secret = billingGatewaySecret(c.env);
+  if (secret === null) {
     return c.json({ error: "billing_gateway_unconfigured" }, 503);
   }
   const db = c.env.DB;
@@ -160,7 +159,7 @@ billingApp.post("/api/billing/events", async (c) => {
   if (rawBody === null) return c.text("payload too large", 413);
 
   const check = await verifyBillingRequest({
-    secret: config.secret,
+    secret,
     timestamp: c.req.header("x-billing-timestamp"),
     signature: c.req.header("x-billing-signature"),
     rawBody,

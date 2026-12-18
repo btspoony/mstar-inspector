@@ -527,75 +527,6 @@ export async function ensureBillingCatalogSnapshot(
   return catalogVersion(frozen);
 }
 
-/** One public feed entry: a sellable plan and its current frozen snapshot. */
-export type BillingCatalogFeedPlan = {
-  planId: string;
-  name: string;
-  active: boolean;
-  catalogVersionId: string;
-  priceCents: number;
-  currency: "USD";
-  effectiveFrom: string;
-  createdAt: string;
-  includedMembers: number;
-  appsPerWorkspace: number | null;
-  sharedBotAllowed: boolean;
-  includedCreditMicros: number | null;
-  creditsUnlimited: boolean;
-  rpPerCredit: number;
-  byokRateBps: number;
-};
-
-/**
- * The public gateway catalog feed: the sellable plans, each projected from the
- * newest immutable snapshot covering `now`. It is deliberately read-only — a
- * feed read must never create or move commercial authority — so a sellable plan
- * without a covering snapshot (or whose snapshot lost its price) fails the
- * whole feed closed rather than publishing a partial or fabricated catalog.
- */
-export async function readBillingCatalogFeed(
-  db: D1Like,
-  now: Date,
-): Promise<BillingCatalogFeedPlan[]> {
-  const instant = now.toISOString();
-  const rows = await db
-    .prepare(
-      `SELECT id, name FROM plans
-        WHERE included_members IS NOT NULL AND monthly_price_cents IS NOT NULL
-        ORDER BY id`,
-    )
-    .all<{ id: string; name: string }>();
-
-  const plans: BillingCatalogFeedPlan[] = [];
-  for (const row of rows.results) {
-    const snapshot = await coveringSnapshot(db, row.id, instant);
-    if (snapshot === null) {
-      throw new Error(`billing catalog feed has no covering snapshot for '${row.id}'`);
-    }
-    if (snapshot.price_cents === null) {
-      throw new Error(`billing catalog feed snapshot for '${row.id}' has no price`);
-    }
-    plans.push({
-      planId: snapshot.plan_id,
-      name: row.name,
-      active: true,
-      catalogVersionId: snapshot.id,
-      priceCents: snapshot.price_cents,
-      currency: "USD",
-      effectiveFrom: snapshot.effective_from,
-      createdAt: snapshot.created_at,
-      includedMembers: snapshot.included_members,
-      appsPerWorkspace: snapshot.apps_per_workspace,
-      sharedBotAllowed: snapshot.shared_bot_allowed !== 0,
-      includedCreditMicros: snapshot.included_credit_micros,
-      creditsUnlimited: snapshot.credits_unlimited !== 0,
-      rpPerCredit: snapshot.rp_per_credit,
-      byokRateBps: snapshot.byok_rate_bps,
-    });
-  }
-  return plans;
-}
-
 /** One plan as the tenant catalog quotes it: its name plus its frozen terms. */
 export type BillingCatalogQuote = {
   planId: string;
@@ -606,12 +537,14 @@ export type BillingCatalogQuote = {
 /**
  * The sold plans, each quoted from its PUBLISHED covering snapshot at `at`.
  *
- * A tenant catalog read never creates commercial authority: only an explicit
- * operator catalog publish (or a paid event path) writes a snapshot. A sellable
- * plan without a covering snapshot, and an unconfigured (unpriced) plan, are
- * omitted — writing a first snapshot here would freeze a plan before the
- * operator confirmed publication. The operator-only tier has no sold seat cap
- * and is never a catalog plan.
+ * A tenant catalog read never creates commercial authority: only an accepted
+ * catalog snapshot (or a paid event path) writes a snapshot. A sellable plan
+ * without a covering snapshot, or whose covering snapshot carries a NULL price
+ * (including an inactive catalog state), is omitted — writing a first snapshot
+ * here would freeze a plan before publication. The plan row's own
+ * `monthly_price_cents` is not the sale predicate: a first inactive snapshot
+ * freezes it NULL, and a later active snapshot makes the plan sellable again.
+ * The operator-only tier has no sold seat cap and is never a catalog plan.
  */
 export async function quoteBillingCatalog(
   db: D1Like,
@@ -624,7 +557,7 @@ export async function quoteBillingCatalog(
   const rows = await db
     .prepare(
       `SELECT id, name FROM plans
-        WHERE included_members IS NOT NULL AND monthly_price_cents IS NOT NULL
+        WHERE included_members IS NOT NULL
         ORDER BY id`,
     )
     .all<{ id: string; name: string }>();
@@ -640,19 +573,23 @@ export async function quoteBillingCatalog(
 /**
  * The one plan a checkout may start, or `null` when it cannot be sold now.
  *
- * `null` covers an unknown id, the operator-only tier, an unconfigured price,
- * and a priced plan with no published covering snapshot — nothing is written,
- * so an unpublished or unpriced plan is never frozen by a checkout attempt.
+ * `null` covers the catalog-only `free` plan (it never starts a paid provider
+ * checkout), an unknown id, the operator-only tier, a plan with no covering
+ * snapshot, and a covering snapshot with a NULL price — nothing is written, so
+ * an unpublished, inactive, or unpriced plan is never frozen by a checkout
+ * attempt. A plan whose first inactive snapshot froze `plans` NULL can still
+ * become sellable through a newer active snapshot.
  */
 export async function quoteBillingPlan(
   db: D1Like,
   planId: string,
   at: string,
 ): Promise<BillingCatalogVersion | null> {
+  if (planId === FREE_PLAN_ID) return null;
   const sellable = await db
     .prepare(
       `SELECT 1 AS sellable FROM plans
-        WHERE id = ?1 AND included_members IS NOT NULL AND monthly_price_cents IS NOT NULL`,
+        WHERE id = ?1 AND included_members IS NOT NULL`,
     )
     .bind(planId)
     .first<{ sellable: number }>();
@@ -664,4 +601,327 @@ export async function quoteBillingPlan(
   const snapshot = await coveringSnapshot(db, planId, instant);
   if (snapshot === null || snapshot.price_cents === null) return null;
   return catalogVersion(snapshot);
+}
+
+/** One plan as the signed inbound catalog webhook supplies it. */
+export type BillingCatalogPlanInput = {
+  planId: string;
+  sku: string;
+  priceCents: number | null;
+  currency: "USD";
+  billingPeriod: "month" | "year" | "one_time";
+  active: boolean;
+};
+
+/** One complete signed catalog snapshot delivered to the inbound webhook. */
+export type BillingCatalogSnapshotInput = {
+  version?: 1;
+  generatedAt: string;
+  plans: readonly BillingCatalogPlanInput[];
+};
+
+export type BillingCatalogApplyOutcome =
+  | { kind: "applied"; generatedAt: string; applied: number; unchanged: number; ignored: string[] }
+  | { kind: "replay"; generatedAt: string; applied: 0; unchanged: number; ignored: string[] }
+  | { kind: "stale" }
+  | { kind: "conflict" };
+
+function canonicalCatalogSnapshot(snapshot: BillingCatalogSnapshotInput): string {
+  const plans = [...snapshot.plans]
+    .map((plan) => ({
+      planId: plan.planId,
+      sku: plan.sku,
+      priceCents: plan.priceCents,
+      currency: plan.currency,
+      billingPeriod: plan.billingPeriod,
+      active: plan.active,
+    }))
+    .sort((a, b) => (a.planId < b.planId ? -1 : a.planId > b.planId ? 1 : 0));
+  return JSON.stringify({
+    version: snapshot.version ?? 1,
+    generatedAt: snapshot.generatedAt,
+    plans,
+  });
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function sameCatalogTerms(row: CatalogRow, terms: CatalogTerms): boolean {
+  return (
+    row.price_cents === terms.priceCents &&
+    row.included_members === terms.includedMembers &&
+    row.apps_per_workspace === terms.appsPerWorkspace &&
+    (row.shared_bot_allowed !== 0) === terms.sharedBotAllowed &&
+    sameQuotaTerms(row, terms)
+  );
+}
+
+async function readPlanRow(db: D1Like, planId: string): Promise<PlanRow | null> {
+  return db
+    .prepare(
+      `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed
+         FROM plans WHERE id = ?1`,
+    )
+    .bind(planId)
+    .first<PlanRow>();
+}
+
+const SYNC_CAS_ATTEMPTS = 8;
+
+type SyncExpectation =
+  | { kind: "absent" }
+  | { kind: "present"; generatedAt: string; payloadDigest: string };
+
+function syncGuardSql(
+  expected: SyncExpectation,
+  nextParam: number,
+): { sql: string; binds: string[] } {
+  if (expected.kind === "absent") {
+    return {
+      sql: "NOT EXISTS (SELECT 1 FROM billing_catalog_sync WHERE id = 'catalog')",
+      binds: [],
+    };
+  }
+  return {
+    sql: `EXISTS (SELECT 1 FROM billing_catalog_sync
+                   WHERE id = 'catalog' AND generated_at = ?${nextParam}
+                     AND payload_digest = ?${nextParam + 1})`,
+    binds: [expected.generatedAt, expected.payloadDigest],
+  };
+}
+
+function guardedSnapshotInsertStatement(
+  db: D1Like,
+  planId: string,
+  instant: string,
+  terms: CatalogTerms,
+  nowIso: string,
+  expected: SyncExpectation,
+): D1StatementLike {
+  const guard = syncGuardSql(expected, 13);
+  return db
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members,
+         apps_per_workspace, shared_bot_allowed, included_credit_micros,
+         credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+       )
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+        WHERE ${guard.sql}
+       ON CONFLICT (plan_id, effective_from) DO NOTHING`,
+    )
+    .bind(
+      snapshotId(planId, instant),
+      planId,
+      instant,
+      terms.priceCents,
+      terms.includedMembers,
+      terms.appsPerWorkspace,
+      terms.sharedBotAllowed ? 1 : 0,
+      terms.includedCreditMicros,
+      terms.creditsUnlimited ? 1 : 0,
+      terms.rpPerCredit,
+      terms.byokRateBps,
+      nowIso,
+      ...guard.binds,
+    );
+}
+
+/**
+ * Abort the batch when a concurrent writer already materialized a row at this
+ * `(plan_id, effective_from)` with different terms. The guard runs against the
+ * same expected sync state, so a moved sync state no-ops the fence and lets the
+ * CAS retry instead of reporting a false conflict. A differing row reuses its
+ * own primary-key id, so the insert aborts the whole batch.
+ */
+function catalogSyncFenceStatement(
+  db: D1Like,
+  planId: string,
+  instant: string,
+  terms: CatalogTerms,
+  nowIso: string,
+  expected: SyncExpectation,
+): D1StatementLike {
+  const guard = syncGuardSql(expected, 12);
+  return db
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, included_members, shared_bot_allowed,
+         credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+       )
+       SELECT v.id, ?1, 'preview-stale-guard', 0, 0, 1, 1, 0, ?3
+         FROM billing_catalog_versions v
+        WHERE v.plan_id = ?1 AND v.effective_from = ?2
+          AND ${guard.sql}
+          AND (v.price_cents IS NOT ?4
+            OR v.included_members IS NOT ?5
+            OR v.apps_per_workspace IS NOT ?6
+            OR v.shared_bot_allowed IS NOT ?7
+            OR v.included_credit_micros IS NOT ?8
+            OR v.credits_unlimited IS NOT ?9
+            OR v.rp_per_credit IS NOT ?10
+            OR v.byok_rate_bps IS NOT ?11)`,
+    )
+    .bind(
+      planId,
+      instant,
+      nowIso,
+      terms.priceCents,
+      terms.includedMembers,
+      terms.appsPerWorkspace,
+      terms.sharedBotAllowed ? 1 : 0,
+      terms.includedCreditMicros,
+      terms.creditsUnlimited ? 1 : 0,
+      terms.rpPerCredit,
+      terms.byokRateBps,
+      ...guard.binds,
+    );
+}
+
+/**
+ * Apply one signed catalog snapshot from the deployment-private gateway.
+ *
+ * The newest accepted `generatedAt` and its canonical payload digest pin the
+ * sync state, so an older snapshot is stale, an identical replay is a no-op
+ * and a same-instant different snapshot is a conflict. Accepted plan changes
+ * append immutable `billing_catalog_versions` rows carrying the plan's own
+ * (Inspector-owned) terms merged with the quota terms in force at that
+ * instant; an inactive plan freezes a NULL price, and unknown or operator-only
+ * plans are reported as ignored instead of inventing a snapshot.
+ *
+ * Every plan statement is guarded by the sync state read before the batch, and
+ * the CAS sync write runs last. If another writer landed in between, all
+ * guarded writes are no-ops and the zero-change CAS retries from a fresh read
+ * instead of publishing a watermark computed from stale authority.
+ */
+export async function applyBillingCatalogSnapshot(
+  db: D1Like,
+  snapshot: BillingCatalogSnapshotInput,
+  now: Date = new Date(),
+): Promise<BillingCatalogApplyOutcome> {
+  const generatedAt = snapshot.generatedAt;
+  const payloadDigest = await sha256Hex(canonicalCatalogSnapshot(snapshot));
+  const nowIso = now.toISOString();
+
+  for (let attempt = 0; attempt < SYNC_CAS_ATTEMPTS; attempt += 1) {
+    const sync = await db
+      .prepare("SELECT generated_at, payload_digest FROM billing_catalog_sync WHERE id = 'catalog'")
+      .first<{ generated_at: string; payload_digest: string }>();
+    if (sync !== null) {
+      if (generatedAt < sync.generated_at) return { kind: "stale" };
+      if (generatedAt === sync.generated_at) {
+        if (payloadDigest !== sync.payload_digest) return { kind: "conflict" };
+        const ignored: string[] = [];
+        let unchanged = 0;
+        for (const plan of snapshot.plans) {
+          const planRow = await readPlanRow(db, plan.planId);
+          if (planRow === null || planRow.included_members === null) ignored.push(plan.planId);
+          else unchanged += 1;
+        }
+        return { kind: "replay", generatedAt, applied: 0, unchanged, ignored };
+      }
+    }
+
+    const expected: SyncExpectation =
+      sync === null
+        ? { kind: "absent" }
+        : {
+            kind: "present",
+            generatedAt: sync.generated_at,
+            payloadDigest: sync.payload_digest,
+          };
+    const ignored: string[] = [];
+    const statements: D1StatementLike[] = [];
+    let applied = 0;
+    let unchanged = 0;
+
+    for (const plan of snapshot.plans) {
+      const planRow = await readPlanRow(db, plan.planId);
+      if (planRow === null || planRow.included_members === null) {
+        ignored.push(plan.planId);
+        continue;
+      }
+      const effectivePrice = plan.active ? plan.priceCents : null;
+      const planTerms: PlanTerms = {
+        priceCents: effectivePrice,
+        includedMembers: planRow.included_members,
+        appsPerWorkspace: appCap(planRow),
+        sharedBotAllowed: planRow.shared_bot_allowed !== 0,
+      };
+      const terms: CatalogTerms = {
+        ...planTerms,
+        ...(await deriveQuotaTerms(db, plan.planId, generatedAt)),
+      };
+      const covering = await coveringSnapshot(db, plan.planId, generatedAt);
+      if (covering !== null && covering.effective_from === generatedAt) {
+        if (!sameCatalogTerms(covering, terms)) return { kind: "conflict" };
+        unchanged += 1;
+        continue;
+      }
+      if (covering !== null && sameCatalogTerms(covering, terms)) {
+        unchanged += 1;
+        continue;
+      }
+      applied += 1;
+      if (!(await hasAnySnapshot(db, plan.planId))) {
+        const guard = syncGuardSql(expected, 3);
+        statements.push(
+          db
+            .prepare(
+              `UPDATE plans SET monthly_price_cents = ?2
+                WHERE id = ?1
+                  AND NOT EXISTS (SELECT 1 FROM billing_catalog_versions WHERE plan_id = ?1)
+                  AND ${guard.sql}`,
+            )
+            .bind(plan.planId, effectivePrice, ...guard.binds),
+        );
+      }
+      statements.push(
+        guardedSnapshotInsertStatement(db, plan.planId, generatedAt, terms, nowIso, expected),
+        catalogSyncFenceStatement(db, plan.planId, generatedAt, terms, nowIso, expected),
+      );
+    }
+
+    const casStatement =
+      expected.kind === "absent"
+        ? db
+            .prepare(
+              `INSERT INTO billing_catalog_sync (id, generated_at, payload_digest, received_at)
+               VALUES ('catalog', ?1, ?2, ?3)
+               ON CONFLICT (id) DO NOTHING`,
+            )
+            .bind(generatedAt, payloadDigest, nowIso)
+        : db
+            .prepare(
+              `UPDATE billing_catalog_sync
+                  SET generated_at = ?1, payload_digest = ?2, received_at = ?3
+                WHERE id = 'catalog' AND generated_at = ?4 AND payload_digest = ?5`,
+            )
+            .bind(generatedAt, payloadDigest, nowIso, expected.generatedAt, expected.payloadDigest);
+    statements.push(casStatement);
+
+    let casChanges = 0;
+    try {
+      const results = await db.batch(statements);
+      casChanges = results[results.length - 1]?.meta.changes ?? 0;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes("billing_catalog_sync_stale")) return { kind: "stale" };
+      if (message.includes("billing_catalog_sync_conflict")) return { kind: "conflict" };
+      if (
+        /UNIQUE constraint failed: billing_catalog_versions\.id/i.test(message) ||
+        /PRIMARY KEY constraint failed: billing_catalog_versions/i.test(message)
+      ) {
+        return { kind: "conflict" };
+      }
+      throw error;
+    }
+    if (casChanges > 0) return { kind: "applied", generatedAt, applied, unchanged, ignored };
+  }
+  throw new Error(
+    `billing catalog sync contention: could not commit ${generatedAt} after ${SYNC_CAS_ATTEMPTS} attempts`,
+  );
 }

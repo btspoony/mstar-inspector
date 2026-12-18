@@ -10,7 +10,6 @@ export const ADMIN_PAGES = [
   { id: "bots", labelKey: "admin.nav.bots" },
   { id: "usage", labelKey: "admin.nav.usage" },
   { id: "quota-versions", labelKey: "admin.nav.quotaVersions" },
-  { id: "billing-catalog", labelKey: "admin.nav.billingCatalog" },
   { id: "users", labelKey: "admin.nav.users" },
   { id: "support-grants", labelKey: "admin.nav.supportGrants" },
   { id: "data-upgrades", labelKey: "admin.nav.dataUpgrades" },

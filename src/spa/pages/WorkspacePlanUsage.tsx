@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { MoreHorizontal } from "lucide-react";
 import {
   Button,
@@ -20,11 +20,12 @@ import {
   formatCreditMicros,
   formatSignedCreditMicros,
   parseBillingCatalog,
+  parseBillingHandoff,
   parseBillingLedgerPage,
   parseBillingRead,
   parseReviewUsage,
-  parseSubscriptionActionUrl,
   type BillingCatalogPlan,
+  type BillingHandoffResponse,
   type BillingLedgerPageRow,
   type BillingLotRow,
   type BillingRead,
@@ -42,6 +43,58 @@ import {
 } from "./workspace-plan-usage-model";
 
 type BillingAction = "portal" | "cancel" | "checkout";
+
+const BILLING_RETURN_NOTICES = new Map<string, { kind: "success" | "error"; key: DictionaryKey }>([
+  ["checkout_complete", { kind: "success", key: "workspace.billingReturnCheckoutComplete" }],
+  ["portal_return", { kind: "success", key: "workspace.billingReturnPortalReturn" }],
+  ["cancel_scheduled", { kind: "success", key: "workspace.billingReturnCancelScheduled" }],
+  ["error", { kind: "error", key: "workspace.billingReturnError" }],
+]);
+
+function billingReturnNotice(locale: Locale): OpNotice | null {
+  const billing = new URLSearchParams(window.location.search).get("billing");
+  if (billing === null) return null;
+  const entry = BILLING_RETURN_NOTICES.get(billing);
+  if (entry === undefined) return null;
+  return { kind: entry.kind, message: t(locale, entry.key) };
+}
+
+function stripBillingReturnQuery(): void {
+  const { pathname, search, hash } = window.location;
+  const params = new URLSearchParams(search);
+  if (!params.has("billing") && !params.has("code")) return;
+  params.delete("billing");
+  params.delete("code");
+  const query = params.toString();
+  window.history.replaceState(
+    window.history.state,
+    "",
+    `${pathname}${query === "" ? "" : `?${query}`}${hash}`,
+  );
+}
+
+function submitBillingHandoff(handoff: BillingHandoffResponse): void {
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = handoff.handoffUrl;
+  form.style.display = "none";
+  for (const [name, value] of [
+    ["payload", handoff.payload],
+    ["signature", handoff.signature],
+  ] as const) {
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = name;
+    input.value = value;
+    form.appendChild(input);
+  }
+  document.body.appendChild(form);
+  try {
+    form.submit();
+  } finally {
+    form.remove();
+  }
+}
 
 const STATUS_FACE: Record<BillingRead["subscription"]["status"], { tone: StatusTone; copy: DictionaryKey }> = {
   active: { tone: "success", copy: "workspace.billingStatusActive" },
@@ -103,10 +156,10 @@ export function WorkspacePlanUsage({
   const [usage, setUsage] = useState<ReviewUsage | null>(null);
   const [usageFailed, setUsageFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const refreshAfterPortal = useCallback(() => {
-    setUsage(null);
-    setUsageFailed(false);
-    setAttempt((previous) => previous + 1);
+  const [initialNotice] = useState<OpNotice | null>(() => billingReturnNotice(locale));
+
+  useEffect(() => {
+    stripBillingReturnQuery();
   }, []);
 
   useEffect(() => {
@@ -132,7 +185,11 @@ export function WorkspacePlanUsage({
     return (
       <ErrorState
         locale={locale}
-        onRetry={refreshAfterPortal}
+        onRetry={() => {
+          setUsage(null);
+          setUsageFailed(false);
+          setAttempt((previous) => previous + 1);
+        }}
       />
     );
   }
@@ -143,7 +200,7 @@ export function WorkspacePlanUsage({
       locale={locale}
       usage={usage}
       canManage={canManage}
-      onRefreshAfterPortal={refreshAfterPortal}
+      initialNotice={initialNotice}
     />
   );
 }
@@ -175,21 +232,20 @@ function SaasPlanUsage({
   locale,
   usage,
   canManage,
-  onRefreshAfterPortal,
+  initialNotice,
 }: {
   locale: Locale;
   usage: ReviewUsage;
   canManage: boolean;
-  onRefreshAfterPortal: () => void;
+  initialNotice: OpNotice | null;
 }) {
   const [billing, setBilling] = useState<BillingRead | null>(null);
   const [readFailed, setReadFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState<BillingAction | null>(null);
-  const [notice, setNotice] = useState<OpNotice | null>(null);
+  const [notice, setNotice] = useState<OpNotice | null>(initialNotice);
   const [catalog, setCatalog] = useState<BillingCatalogPlan[]>([]);
   const intentKeys = useRef(new Map<string, string>());
-  const portalReturn = useRef(false);
 
   useEffect(() => {
     let live = true;
@@ -226,23 +282,6 @@ function SaasPlanUsage({
     };
   }, [attempt]);
 
-  useEffect(() => {
-    const refreshAfterPortal = () => {
-      if (!portalReturn.current) return;
-      portalReturn.current = false;
-      onRefreshAfterPortal();
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") refreshAfterPortal();
-    };
-    window.addEventListener("pageshow", refreshAfterPortal);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.removeEventListener("pageshow", refreshAfterPortal);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [onRefreshAfterPortal]);
-
   async function send(action: BillingAction, planId?: string): Promise<void> {
     if (busy !== null) return;
     const key = action === "checkout" ? `checkout:${planId ?? ""}` : action;
@@ -264,34 +303,21 @@ function SaasPlanUsage({
         payload,
       );
       if (status < 200 || status >= 300) {
-        const pending = status === 409 && body.includes("billing_command_in_progress");
-        setNotice({
-          kind: pending ? "warn" : "error",
-          message: t(locale, pending ? "workspace.billingCommandPending" : "workspace.billingCommandFailed"),
-        });
+        fail();
         return;
       }
-      if (action === "portal" || action === "checkout") {
-        const url = parseSubscriptionActionUrl(body);
-        if (url === null) {
-          fail();
-          return;
-        }
-        portalReturn.current = true;
-        intentKeys.current.delete(key);
-        try {
-          window.location.assign(url);
-        } catch {
-          portalReturn.current = false;
-          intentKeys.current.set(key, intentKey);
-          fail();
-        }
+      const handoff = parseBillingHandoff(body);
+      if (handoff === null || !handoff.handoffUrl.startsWith("https://")) {
+        fail();
         return;
       }
       intentKeys.current.delete(key);
-      setNotice({ kind: "success", message: t(locale, "workspace.billingCommandSent") });
-      setBilling(null);
-      setAttempt((previous) => previous + 1);
+      try {
+        submitBillingHandoff(handoff);
+      } catch {
+        intentKeys.current.set(key, intentKey);
+        fail();
+      }
     } catch {
       fail();
     } finally {
