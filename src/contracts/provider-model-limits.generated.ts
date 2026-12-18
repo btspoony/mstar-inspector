@@ -9,7 +9,7 @@
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 322 of 339 catalog providers, 9003 model entries.
+ * Coverage: 322 of 339 catalog providers, 9006 model entries.
  * A row is registered only when its vocabulary overlaps the models.dev key's
  * limits; the omitted 17 providers state no number here because either
  * their id dialect does not match the directory's model ids (an omp-owned row
@@ -31658,6 +31658,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "kimi-k3": {
       "contextWindow": 1048576,
       "maxTokens": 1048576
+    },
+    "kimi-k3.1-pro": {
+      "contextWindow": 1048576,
+      "maxTokens": 1048576
     }
   },
   "xai": {
@@ -31774,10 +31778,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "moonshotai/kimi-k3.1-pro": {
       "contextWindow": 1048576,
       "maxTokens": 1048576
-    },
-    "motif-technologies/motif-3": {
-      "contextWindow": 262144,
-      "maxTokens": 262144
     },
     "openai/gpt-oss-120b": {
       "contextWindow": 131072,
@@ -32817,10 +32817,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1048576,
       "maxTokens": 262144
     },
-    "thinkingmachines/Inkling-Small": {
-      "contextWindow": 524288,
-      "maxTokens": 524288
-    },
     "zai-org/GLM-4.6": {
       "contextWindow": 202752,
       "maxTokens": 131072
@@ -33246,6 +33242,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
   },
   "venice": {
     "abliteration-abliterated-model-large-flash": {
+      "contextWindow": 1000000,
+      "maxTokens": 131072
+    },
+    "abliteration-abliterated-model-large-flash-v2": {
       "contextWindow": 1000000,
       "maxTokens": 131072
     },
@@ -33779,10 +33779,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 262144,
       "maxTokens": 131072
     },
-    "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017": {
-      "contextWindow": 524288,
-      "maxTokens": 65536
-    },
     "hf:moonshotai/Kimi-K3.1-Pro": {
       "contextWindow": 524288,
       "maxTokens": 65536
@@ -34246,6 +34242,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 65536
     },
     "google/lyria-3-pro-preview": {
+      "contextWindow": 1048576,
+      "maxTokens": 65536
+    },
+    "google/lyria-4": {
       "contextWindow": 1048576,
       "maxTokens": 65536
     },
@@ -35273,6 +35273,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 4000
     },
+    "scaledown/toolcall-fast:free": {
+      "contextWindow": 100000,
+      "maxTokens": 90000
+    },
     "scaledown/toolcall:free": {
       "contextWindow": 1000000,
       "maxTokens": 900000
@@ -36049,6 +36053,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 384000
     },
+    "deepseek-v4.1-flash-fast": {
+      "contextWindow": 1000000,
+      "maxTokens": 384000
+    },
     "glm-5.2": {
       "contextWindow": 1000000,
       "maxTokens": 131072
@@ -36196,6 +36204,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "grok-4.7": {
       "contextWindow": 500000,
       "maxTokens": 500000
+    },
+    "muse-ember-1.1": {
+      "contextWindow": 1048576,
+      "maxTokens": 270000
     },
     "muse-ember-1.1-free": {
       "contextWindow": 1048576,
