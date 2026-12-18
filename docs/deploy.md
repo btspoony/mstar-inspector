@@ -368,7 +368,7 @@ plan, and both rejected for now in favour of the applied approval gate.
    | `DASHBOARD_SESSION_SECRET` | secret | **new** random (`openssl rand -base64 32`) |
    | `DASHBOARD_ENCRYPTION_KEY` | secret | **new** random (`openssl rand -base64 32`) — production D1 starts empty (step 1) |
    | `ALERT_WEBHOOK_URL` | secret | optional; generic alert webhook for the ops sweep; unset = log-only alerting (§ Ops config) |
-   | `BILLING_GATEWAY_URL` / `BILLING_GATEWAY_SECRET` (operator-managed) | secret | managed per environment in the deployment's secret store; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. Unset = every `/api/billing/*` route fails closed with `503 billing_gateway_unconfigured` |
+   | `BILLING_HANDOFF_URL` / `BILLING_GATEWAY_SECRET` (operator-managed) | secret | managed per environment in the deployment's secret store; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. `BILLING_HANDOFF_URL` is the absolute https browser handoff endpoint; `BILLING_GATEWAY_SECRET` signs handoff payloads and verifies inbound catalog and event webhooks. The inbound catalog/event webhooks require only `BILLING_GATEWAY_SECRET` plus DB; subscription command/handoff routes and the tenant catalog read (`GET /dashboard/:workspaceRef/api/billing/catalog`) require both `BILLING_HANDOFF_URL` and `BILLING_GATEWAY_SECRET`. Missing configuration fails closed with `503 billing_gateway_unconfigured` |
 
    **Resolution order — environment, then repository, then organization.**
    GitHub resolves `secrets.X` for a job under `environment: production` as
@@ -1290,17 +1290,29 @@ repository settings, and no dispatch input decides it.
 
 ### Billing gateway secrets (operator-managed)
 
-`BILLING_GATEWAY_URL` and `BILLING_GATEWAY_SECRET` are consumed by
-`src/worker/billing-gateway.ts` but are **not** GitHub Secrets and are **not**
-written by either deploy workflow (`wrangler secret bulk`). The deployment's
-secret store owns them per environment (product × environment), with separate
-write-only credentials from any read-only monitoring token. Because the
-workflows never touch these names, a deploy cannot overwrite or `null-delete`
-them. Set both in the deployment's secret store for the matching environment;
-until they exist the billing surface fails closed with
-`503 billing_gateway_unconfigured`.
-For local `wrangler dev`, set them in `.dev.vars` (see `.env.example`). The URL
-must be HTTPS and the call never follows redirects.
+`BILLING_HANDOFF_URL` and `BILLING_GATEWAY_SECRET` are consumed by
+`src/worker/billing-gateway.ts` and the tenant billing routes, but are **not**
+GitHub Secrets and are **not** written by either deploy workflow
+(`wrangler secret bulk`). The deployment's secret store owns them per
+environment (product × environment), with separate write-only credentials from
+any read-only monitoring token. Because the workflows never touch these names,
+a deploy cannot overwrite or `null-delete` them. Set them in the deployment's
+secret store for the matching environment: set `BILLING_GATEWAY_SECRET` for the
+inbound catalog and event webhooks, the subscription command/handoff routes and
+the tenant catalog read, and set `BILLING_HANDOFF_URL` for the subscription
+command/handoff routes and the tenant catalog read
+(`GET /dashboard/:workspaceRef/api/billing/catalog`).
+Until the secret exists, both inbound webhooks, the subscription
+command/handoff routes and the tenant catalog read fail closed with
+`503 billing_gateway_unconfigured`; a missing or invalid `BILLING_HANDOFF_URL`
+fails the subscription command/handoff routes and the tenant catalog read
+closed with the same status.
+For local `wrangler dev`, set them in `.dev.vars` (see `.env.example`).
+`BILLING_HANDOFF_URL` must be an absolute `https` URL; a relative or plaintext
+URL fails the subscription command/handoff routes closed. Inspector makes no
+outbound billing HTTP call: the browser submits the signed handoff form to
+`BILLING_HANDOFF_URL` and the deployment-private gateway delivers signed
+`POST /api/billing/catalog` and `POST /api/billing/events` webhooks to Inspector.
 
 The four required secrets are asserted non-empty in the workflow **before the
 first mutating command** (a pure preflight beside the environment-marker

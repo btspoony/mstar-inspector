@@ -173,15 +173,32 @@ async function flush(): Promise<void> {
   }
 }
 
+type FormSubmission = {
+  method: string;
+  action: string;
+  inputs: Record<string, string>;
+};
+
+const VALID_HANDOFF = {
+  commandId: "cmd-1",
+  handoffUrl: "https://billing.example/handoff",
+  payload: "eyJ2ZXJzaW9uIjoxLCJraW5kIjoic3Vic2NyaXB0aW9uLnBvcnRhbCJ9",
+  signature: "a".repeat(64),
+};
+
+const handoffJson = (overrides: Record<string, unknown> = {}): Response =>
+  json({ ...VALID_HANDOFF, ...overrides });
+
 async function mount(options: {
   locale?: Locale;
   deploymentMode?: SpaBoot["deploymentMode"];
   canManage?: boolean;
   respond?: Handler;
+  url?: string;
 }) {
   const locale = options.locale ?? "en";
   const deploymentMode = options.deploymentMode ?? "saas";
-  const { win, cleanup } = installDom(PATH);
+  const { win, cleanup } = installDom(options.url ?? PATH);
   (win as unknown as { __BOOT__?: SpaBoot }).__BOOT__ = {
     locale,
     login: "dana",
@@ -191,10 +208,20 @@ async function mount(options: {
     memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
   };
   const calls: Call[] = [];
-  const assigned: string[] = [];
+  const submissions: FormSubmission[] = [];
   const realFetch = globalThis.fetch;
-  const realAssign = win.location.assign.bind(win.location);
-  win.location.assign = (url: string | URL) => void assigned.push(String(url));
+  const realSubmit = win.HTMLFormElement.prototype.submit;
+  win.HTMLFormElement.prototype.submit = function recordSubmit(this: HTMLFormElement) {
+    const inputs: Record<string, string> = {};
+    for (const input of this.querySelectorAll("input")) {
+      if (input.name !== "") inputs[input.name] = input.value;
+    }
+    submissions.push({
+      method: this.method.toUpperCase(),
+      action: this.action,
+      inputs,
+    });
+  };
   const handler = options.respond ?? defaultHandler();
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const call: Call = {
@@ -224,7 +251,7 @@ async function mount(options: {
   return {
     win,
     calls,
-    assigned,
+    submissions,
     node,
     text: () => node.textContent ?? "",
     buttonByText(label: string) {
@@ -232,7 +259,7 @@ async function mount(options: {
     },
     async close() {
       await act(async () => root.unmount());
-      win.location.assign = realAssign;
+      win.HTMLFormElement.prototype.submit = realSubmit;
       globalThis.fetch = realFetch;
       cleanup();
     },
@@ -712,136 +739,60 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
   });
 });
 
-describe("WorkspacePlanUsage — portal return", () => {
-  test("refreshes usage and billing into one Unlimited view without remounting the ledger", async () => {
-    let plan: "pro" | "unlimited" = "pro";
-    const reads = { usage: 0, billing: 0, ledger: 0 };
-    const view = await mount({
-      locale: "en",
-      respond: (call) => {
-        if (call.url.endsWith("/api/billing/subscription/portal")) {
-          return json({ url: "https://billing.example/portal/abc" });
-        }
-        if (call.url.endsWith("/api/settings/review-usage")) {
-          reads.usage += 1;
-          return json(
-            usagePayload(plan === "pro" ? {} : { plan: { id: "unlimited", name: "Unlimited" } }),
-          );
-        }
-        if (call.url.endsWith("/api/billing")) {
-          reads.billing += 1;
-          return json(
-            billingPayload(plan === "pro" ? {} : { plan: { id: "unlimited", name: "Unlimited" } }),
-          );
-        }
-        if (call.url.includes("/api/billing/ledger")) {
-          reads.ledger += 1;
-          return json({ items: [], nextCursor: null });
-        }
-        return undefined;
-      },
-    });
-    try {
-      expect(reads).toEqual({ usage: 1, billing: 1, ledger: 1 });
-      await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
-      expect(view.assigned).toEqual(["https://billing.example/portal/abc"]);
+describe("WorkspacePlanUsage — billing return banner", () => {
+  const CASES = [
+    ["checkout_complete", "workspace.billingReturnCheckoutComplete"],
+    ["portal_return", "workspace.billingReturnPortalReturn"],
+    ["cancel_scheduled", "workspace.billingReturnCancelScheduled"],
+    ["error", "workspace.billingReturnError"],
+  ] as const;
 
-      plan = "unlimited";
-      await act(async () => {
-        view.win.dispatchEvent(new view.win.Event("pageshow"));
+  for (const [billing, key] of CASES) {
+    test(`billing=${billing} shows the localized notice and strips the return query`, async () => {
+      const view = await mount({
+        locale: "zh_CN",
+        url: `${PATH}?keep=1&billing=${billing}&code=provider_code&tab=usage#records`,
       });
-      await flush();
+      try {
+        expect(view.text()).toContain(t("zh_CN", key));
+        expect(view.win.location.search).toBe("?keep=1&tab=usage");
+        expect(view.win.location.hash).toBe("#records");
+        expect(view.win.location.pathname).toBe("/dashboard/ws_acme/settings");
+      } finally {
+        await view.close();
+      }
+    });
+  }
 
-      expect(reads).toEqual({ usage: 2, billing: 2, ledger: 1 });
-      const text = view.text();
-      expect(text).toContain("Unlimited");
-      expect(text).toContain(t("en", "workspace.planUsageNoLimit"));
-      expect(text).not.toContain("Credits");
-      expect(text).not.toContain(t("en", "workspace.planUsageRecordsHeading"));
-      expect(text).not.toContain(t("en", "workspace.billingManage"));
-      expect(view.node.querySelector('[data-slot="plan-usage-records"]')).toBeNull();
-      expect(view.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
+  test("a clean mount shows no return banner and leaves the URL untouched", async () => {
+    const view = await mount({ locale: "en" });
+    try {
+      for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
+      expect(view.win.location.search).toBe("");
     } finally {
       await view.close();
     }
   });
 
-  test("refreshes Pro to Free before rendering subscription controls", async () => {
-    let plan: "pro" | "free" = "pro";
-    const reads = { usage: 0, billing: 0, ledger: 0 };
-    const view = await mount({
-      locale: "en",
-      respond: (call) => {
-        if (call.url.endsWith("/api/billing/subscription/portal")) {
-          return json({ url: "https://billing.example/portal/abc" });
-        }
-        if (call.url.endsWith("/api/settings/review-usage")) {
-          reads.usage += 1;
-          return json(
-            usagePayload(
-              plan === "pro"
-                ? {}
-                : {
-                    plan: { id: "free", name: "Free" },
-                    sharedBot: "not-in-plan",
-                    sharedReviews: 0,
-                  },
-            ),
-          );
-        }
-        if (call.url.endsWith("/api/billing")) {
-          reads.billing += 1;
-          return json(
-            billingPayload(
-              plan === "pro"
-                ? {}
-                : {
-                    plan: { id: "free", name: "Free" },
-                    subscription: {
-                      status: "active",
-                      paymentStatus: "current",
-                      currentPeriodStart: null,
-                      currentPeriodEnd: null,
-                      cancelAtPeriodEnd: false,
-                      graceUntil: null,
-                    },
-                  },
-            ),
-          );
-        }
-        if (call.url.includes("/api/billing/ledger")) {
-          reads.ledger += 1;
-          return json({ items: [], nextCursor: null });
-        }
-        return undefined;
-      },
-    });
-    try {
-      expect(view.buttonByText(t("en", "workspace.billingManage"))).not.toBeNull();
-      await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
-
-      plan = "free";
-      await act(async () => {
-        view.win.dispatchEvent(new view.win.Event("pageshow"));
+  test("prototype-named billing values show no banner and are stripped", async () => {
+    for (const billing of ["constructor", "__proto__", "toString"]) {
+      const view = await mount({
+        locale: "en",
+        url: `${PATH}?billing=${billing}&keep=1`,
       });
-      await flush();
-
-      expect(reads).toEqual({ usage: 2, billing: 2, ledger: 2 });
-      const text = view.text();
-      expect(text).toContain("Free");
-      expect(text).toContain(t("en", "workspace.planUsageResetOn", { date: "2026-12-01" }));
-      expect(text).not.toContain(t("en", "workspace.billingManage"));
-      expect(text).toContain(t("en", "workspace.planUsageRecordsHeading"));
-      expect(view.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
-      expect(view.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
-    } finally {
-      await view.close();
+      try {
+        for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
+        expect(view.win.location.search).toBe("?keep=1");
+        expect(view.text()).not.toContain(billing);
+      } finally {
+        await view.close();
+      }
     }
   });
 });
 
 describe("WorkspacePlanUsage — subscription commands", () => {
-  test("an unsafe portal URL never navigates, and its retry reuses the same intent key", async () => {
+  test("an unsafe portal handoff never submits, and its retry reuses the same intent key", async () => {
     let portalAttempts = 0;
     const view = await mount({
       locale: "en",
@@ -849,10 +800,10 @@ describe("WorkspacePlanUsage — subscription commands", () => {
         if (call.url.endsWith("/api/billing/subscription/portal")) {
           portalAttempts += 1;
           return portalAttempts === 1
-            ? json({ url: "javascript:alert(1)" })
-            : json({ url: "https://billing.example/portal/abc" });
+            ? handoffJson({ handoffUrl: "javascript:alert(1)" })
+            : handoffJson();
         }
-        if (call.url.endsWith("/api/billing/subscription/cancel")) return json({ commandId: "cmd" });
+        if (call.url.endsWith("/api/billing/subscription/cancel")) return handoffJson();
         if (call.url.endsWith("/api/settings/review-usage")) return json(usagePayload());
         if (call.url.endsWith("/api/billing")) return json(billingPayload());
         if (call.url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
@@ -862,7 +813,7 @@ describe("WorkspacePlanUsage — subscription commands", () => {
     try {
       await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
       await flush();
-      expect(view.assigned).toEqual([]);
+      expect(view.submissions).toEqual([]);
       expect(view.text()).toContain(t("en", "workspace.billingCommandFailed"));
 
       await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
@@ -871,7 +822,14 @@ describe("WorkspacePlanUsage — subscription commands", () => {
       expect(posts).toHaveLength(2);
       const [first, retry] = posts.map((call) => JSON.parse(call.body).intentKey);
       expect(retry).toBe(first as string);
-      expect(view.assigned).toEqual(["https://billing.example/portal/abc"]);
+      expect(view.submissions).toEqual([
+        {
+          method: "POST",
+          action: VALID_HANDOFF.handoffUrl,
+          inputs: { payload: VALID_HANDOFF.payload, signature: VALID_HANDOFF.signature },
+        },
+      ]);
+      expect(view.node.querySelector("form[action]")).toBeNull();
 
       const trigger = view.node.querySelector('[data-slot="dropdown-menu-trigger"]') as DomElement;
       await act(async () => {
@@ -890,6 +848,7 @@ describe("WorkspacePlanUsage — subscription commands", () => {
       expect(cancel).toBeDefined();
       const cancelBody = JSON.parse(cancel!.body) as { intentKey: string };
       expect(cancelBody.intentKey).not.toBe(first as string);
+      expect(view.submissions).toHaveLength(2);
     } finally {
       await view.close();
     }
@@ -900,10 +859,8 @@ describe("WorkspacePlanUsage — subscription commands", () => {
     const view = await mount({
       locale: "en",
       respond: (call) => {
-        if (call.url.endsWith("/api/billing/subscription/portal")) {
-          return json({ url: "https://billing.example/portal/abc" });
-        }
-        if (call.url.endsWith("/api/billing/subscription/cancel")) return json({ commandId: "cmd" });
+        if (call.url.endsWith("/api/billing/subscription/portal")) return handoffJson();
+        if (call.url.endsWith("/api/billing/subscription/cancel")) return handoffJson();
         if (call.url.endsWith("/api/settings/review-usage")) return json(usagePayload());
         if (call.url.endsWith("/api/billing")) {
           reads += 1;
@@ -915,11 +872,18 @@ describe("WorkspacePlanUsage — subscription commands", () => {
     });
     try {
       await click(view.win, view.buttonByText(t("en", "workspace.billingManage")));
+      await flush();
       const posts = view.calls.filter((call) => call.method === "POST");
       expect(posts).toHaveLength(1);
       expect(posts[0]!.url).toBe(`${BASE}/api/billing/subscription/portal`);
       expect(Object.keys(JSON.parse(posts[0]!.body) as Record<string, unknown>)).toEqual(["intentKey"]);
-      expect(view.assigned).toEqual(["https://billing.example/portal/abc"]);
+      expect(view.submissions).toEqual([
+        {
+          method: "POST",
+          action: VALID_HANDOFF.handoffUrl,
+          inputs: { payload: VALID_HANDOFF.payload, signature: VALID_HANDOFF.signature },
+        },
+      ]);
 
       const trigger = view.node.querySelector('[data-slot="dropdown-menu-trigger"]') as DomElement;
       await act(async () => {
@@ -939,8 +903,13 @@ describe("WorkspacePlanUsage — subscription commands", () => {
       const cancel = view.calls.find((call) => call.url.endsWith("/api/billing/subscription/cancel"));
       expect(cancel).toBeDefined();
       expect(JSON.parse(cancel!.body)).toEqual({ atPeriodEnd: true, intentKey: expect.any(String) });
-      expect(view.text()).toContain(t("en", "workspace.billingCommandSent"));
-      expect(reads).toBe(2);
+      expect(view.submissions).toHaveLength(2);
+      expect(view.submissions[1]).toEqual({
+        method: "POST",
+        action: VALID_HANDOFF.handoffUrl,
+        inputs: { payload: VALID_HANDOFF.payload, signature: VALID_HANDOFF.signature },
+      });
+      expect(reads).toBe(1);
     } finally {
       await view.close();
     }
@@ -975,14 +944,14 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
   const subscribeLabel = (locale: Locale) =>
     t(locale, "workspace.billingSubscribeAction", { plan: "Pro", price: "$12.00" });
 
-  test("Free shows the catalog upgrade CTA and checkout redirects with planId and intentKey", async () => {
+  test("Free shows the catalog upgrade CTA and checkout submits a signed handoff", async () => {
     const checkoutCalls: Call[] = [];
     const view = await mount({
       locale: "en",
       respond: (call) => {
         if (call.url.endsWith("/api/billing/subscription/checkout")) {
           checkoutCalls.push(call);
-          return json({ commandId: "cmd-1", url: "https://gateway.example.com/session/1" });
+          return handoffJson();
         }
         if (call.url.endsWith("/api/settings/review-usage")) return json(freeUsage);
         if (call.url.endsWith("/api/billing")) return json(freeBilling);
@@ -1003,13 +972,20 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       expect(body.planId).toBe("pro");
       expect(typeof body.intentKey).toBe("string");
       expect(body.intentKey.length).toBeGreaterThan(0);
-      expect(view.assigned).toEqual(["https://gateway.example.com/session/1"]);
+      expect(view.submissions).toEqual([
+        {
+          method: "POST",
+          action: VALID_HANDOFF.handoffUrl,
+          inputs: { payload: VALID_HANDOFF.payload, signature: VALID_HANDOFF.signature },
+        },
+      ]);
+      expect(view.node.querySelector("form[action]")).toBeNull();
     } finally {
       await view.close();
     }
   });
 
-  test("a failed checkout retry reuses the same intent key and redirects once it succeeds", async () => {
+  test("a failed checkout retry reuses the same intent key and submits once it succeeds", async () => {
     let attempts = 0;
     const keys: string[] = [];
     const respond = (call: Call): Response | undefined => {
@@ -1019,7 +995,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
         keys.push(body.intentKey);
         return attempts === 1
           ? json({ error: "billing_gateway_unavailable" }, 502)
-          : json({ commandId: "cmd-1", url: "https://gateway.example.com/session/1" });
+          : handoffJson();
       }
       if (call.url.endsWith("/api/settings/review-usage")) return json(freeUsage);
       if (call.url.endsWith("/api/billing")) return json(freeBilling);
@@ -1033,12 +1009,12 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       await click(view.win, cta());
       await flush();
       expect(view.text()).toContain(t("en", "workspace.billingCommandFailed"));
-      expect(view.assigned).toEqual([]);
+      expect(view.submissions).toEqual([]);
       await click(view.win, cta());
       await flush();
       expect(keys).toHaveLength(2);
       expect(keys[1]).toBe(keys[0] as string);
-      expect(view.assigned).toEqual(["https://gateway.example.com/session/1"]);
+      expect(view.submissions).toHaveLength(1);
     } finally {
       await view.close();
     }

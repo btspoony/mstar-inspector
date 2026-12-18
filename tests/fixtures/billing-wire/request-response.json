@@ -1,70 +1,57 @@
 {
-  "description": "Shared synthetic wire fixture for GET /api/billing/gateway/catalog. The secret is not a credential; an independently implemented HMAC oracle must reproduce the signature from the documented signed input, so no Inspector module needs importing. Each repository keeps a semantic copy; `scripts/billing-wire-fixture.ts --check <sibling copy>` proves parity.",
-  "request": {
-    "method": "GET",
-    "path": "/api/billing/gateway/catalog",
+  "description": "Shared synthetic wire fixture for the inverted billing boundary: Contract 1 gateway->Inspector POST /api/billing/catalog and Contract 2 Inspector SPA->Gateway POST /api/billing/handoff. The secret is not a credential; an independently implemented HMAC oracle must reproduce the signatures from the documented signed inputs. Each repository keeps a semantic copy; `scripts/billing-wire-fixture.ts --check <sibling copy>` proves parity.",
+  "catalogRequest": {
+    "method": "POST",
+    "path": "/api/billing/catalog",
     "headers": {
-      "x-billing-timestamp": "1765152000",
-      "x-billing-signature": "229f8682e1ee2ce6882ad72ec86ed91c6997cf102d195ebd44cc32efc4c43c51"
+      "content-type": "application/json",
+      "x-billing-timestamp": "1796083200",
+      "x-billing-signature": "403e5ffdd309b7f6fd0af6a1886869eac489712980eee1dcbce28aa9b208f264"
     },
-    "rawBody": ""
+    "rawBody": "{\"version\":1,\"generatedAt\":\"2026-12-01T00:00:00.000Z\",\"plans\":[{\"planId\":\"pro\",\"sku\":\"pro_monthly\",\"priceCents\":2000,\"currency\":\"USD\",\"billingPeriod\":\"month\",\"active\":true},{\"planId\":\"scale\",\"sku\":\"scale_monthly\",\"priceCents\":9000,\"currency\":\"USD\",\"billingPeriod\":\"month\",\"active\":true}]}"
   },
   "signature": {
     "algorithm": "HMAC-SHA256",
     "encoding": "lowercase hex, bare (no prefix)",
     "secret": "synthetic-billing-gateway-secret-0001",
-    "timestamp": "1765152000",
-    "rawBodyBytes": 0,
-    "signedInput": "timestamp + \".\" + rawBodyBytes, UTF-8: \"1765152000.\" (the body is zero bytes)",
-    "expectedSignature": "229f8682e1ee2ce6882ad72ec86ed91c6997cf102d195ebd44cc32efc4c43c51"
+    "timestamp": "1796083200",
+    "rawBodyBytes": 288,
+    "signedInput": "timestamp + \".\" + rawBodyBytes, UTF-8",
+    "expectedSignature": "403e5ffdd309b7f6fd0af6a1886869eac489712980eee1dcbce28aa9b208f264"
   },
-  "response": {
+  "catalogResponse": {
     "status": 200,
     "contentType": "application/json",
     "cacheControl": "no-store",
     "body": {
-      "version": 2,
-      "sequenceVersion": 2,
-      "generatedAt": "2025-12-08T00:00:00.000Z",
-      "supportedCurrencies": [
-        "USD"
-      ],
-      "plans": [
-        {
-          "planId": "pro",
-          "name": "Pro",
-          "active": true,
-          "catalogVersionId": "pro:2025-12-01T00:00:00.000Z",
-          "priceCents": 2000,
-          "currency": "USD",
-          "effectiveFrom": "2025-12-01T00:00:00.000Z",
-          "createdAt": "2025-12-01T00:00:00.000Z",
-          "includedMembers": 5,
-          "appsPerWorkspace": null,
-          "sharedBotAllowed": false,
-          "includedCreditMicros": 100000000,
-          "creditsUnlimited": false,
-          "rpPerCredit": 20,
-          "byokRateBps": 500
-        },
-        {
-          "planId": "scale",
-          "name": "Scale",
-          "active": true,
-          "catalogVersionId": "scale:2025-12-01T00:00:00.000Z",
-          "priceCents": 9000,
-          "currency": "USD",
-          "effectiveFrom": "2025-12-01T00:00:00.000Z",
-          "createdAt": "2025-12-01T00:00:00.000Z",
-          "includedMembers": 20,
-          "appsPerWorkspace": null,
-          "sharedBotAllowed": true,
-          "includedCreditMicros": null,
-          "creditsUnlimited": true,
-          "rpPerCredit": 20,
-          "byokRateBps": 500
-        }
-      ]
+      "ok": true,
+      "generatedAt": "2026-12-01T00:00:00.000Z",
+      "applied": 2,
+      "unchanged": 0,
+      "ignored": []
     }
+  },
+  "handoffRequest": {
+    "method": "POST",
+    "path": "/api/billing/handoff",
+    "contentType": "application/x-www-form-urlencoded",
+    "payload": "eyJ2ZXJzaW9uIjoxLCJjb21tYW5kSWQiOiJ3c18xOnN1YnNjcmlwdGlvbi5jaGVja291dDo4ZjE0ZTQ1Zi1jZWVhLTQ2N2YtYTdiYS0yZDFjNmQyYzBhMTEiLCJ3b3Jrc3BhY2VJZCI6IndzXzEiLCJraW5kIjoic3Vic2NyaXB0aW9uLmNoZWNrb3V0IiwicGxhbklkIjoicHJvIiwiY2F0YWxvZ1ZlcnNpb25JZCI6InBybzoyMDI2LTEyLTAxVDAwOjAwOjAwLjAwMFoiLCJyZXR1cm5VcmwiOiJodHRwczovL2luc3BlY3Rvci50ZXN0L2Rhc2hib2FyZC93c19yZWYvc2V0dGluZ3MiLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDMwMH0",
+    "signature": "5eed95aba0bc56bb7eb1716615ec8f12e3f3d3d8c3a6e5114e964a43e7c823b7",
+    "formBody": "payload=eyJ2ZXJzaW9uIjoxLCJjb21tYW5kSWQiOiJ3c18xOnN1YnNjcmlwdGlvbi5jaGVja291dDo4ZjE0ZTQ1Zi1jZWVhLTQ2N2YtYTdiYS0yZDFjNmQyYzBhMTEiLCJ3b3Jrc3BhY2VJZCI6IndzXzEiLCJraW5kIjoic3Vic2NyaXB0aW9uLmNoZWNrb3V0IiwicGxhbklkIjoicHJvIiwiY2F0YWxvZ1ZlcnNpb25JZCI6InBybzoyMDI2LTEyLTAxVDAwOjAwOjAwLjAwMFoiLCJyZXR1cm5VcmwiOiJodHRwczovL2luc3BlY3Rvci50ZXN0L2Rhc2hib2FyZC93c19yZWYvc2V0dGluZ3MiLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDMwMH0&signature=5eed95aba0bc56bb7eb1716615ec8f12e3f3d3d8c3a6e5114e964a43e7c823b7",
+    "payloadJson": {
+      "version": 1,
+      "commandId": "ws_1:subscription.checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      "workspaceId": "ws_1",
+      "kind": "subscription.checkout",
+      "planId": "pro",
+      "catalogVersionId": "pro:2026-12-01T00:00:00.000Z",
+      "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
+      "iat": 1800000000,
+      "exp": 1800000300
+    }
+  },
+  "handoffResponse": {
+    "status": 303,
+    "location": "https://checkout.test/public-1"
   }
 }

@@ -40,7 +40,7 @@ describe("public boundary rules", () => {
   test("clean public text and generic vendor-neutral names pass", () => {
     const text = [
       "https://inspector.mstar.page/healthz",
-      "BILLING_GATEWAY_URL and ALERT_WEBHOOK_URL stay generic",
+      "BILLING_HANDOFF_URL and ALERT_WEBHOOK_URL stay generic",
       "provider-usage mentions stripe and paddleocr as provider names",
       "the admin console renders the runtime page",
     ].join("\n");

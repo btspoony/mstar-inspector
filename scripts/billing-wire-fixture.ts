@@ -1,23 +1,24 @@
 #!/usr/bin/env bun
 /**
- * Generate or check this repository's copy of the shared billing wire fixture.
+ * Generate or check this repository's private copy of the shared billing wire
+ * fixture.
  *
  * The copy exists so offline tests never need a sibling checkout. Parity with
- * the private adapter's copy has to be provable on demand, which this script
- * does by taking the sibling path explicitly:
+ * Inspector's shared fixture has to be provable on demand, which this script
+ * does by taking the shared path explicitly:
  *
- *   bun scripts/billing-wire-fixture.ts --check   ../payment-gateway/tests/fixtures/billing-wire/request-response.json
- *   bun scripts/billing-wire-fixture.ts --write   <shared fixture>.json
+ *   bun scripts/billing-wire-fixture.ts --check   ../mstar-inspector/tests/fixtures/billing-wire/request-response.json
+ *   bun scripts/billing-wire-fixture.ts --write   ../mstar-inspector/tests/fixtures/billing-wire/request-response.json
  *
  * The comparison is semantic, never byte-level: key order and whitespace are
- * irrelevant, and only the documented vectors and the response shape are
- * compared. The semantic view is pinned by a tracked SHA-256 digest so a local
- * edit cannot silently redefine what "parity" means:
+ * irrelevant, and only the documented vectors are compared. The semantic view
+ * is pinned by a tracked SHA-256 digest so a local edit cannot silently
+ * redefine what "parity" means:
  *
  *   tests/fixtures/billing-wire/semantic-vector.json
  *
  * `--check` also verifies the local copy against that pin; `--write`
- * regenerates both the local copy and the pin from the given fixture.
+ * regenerates both the local copy and the pin from the shared fixture.
  * Exit codes: 0 match/applied, 1 drift or refusal, 2 usage error.
  */
 import { createHash } from "node:crypto";
@@ -29,7 +30,12 @@ const PIN_PATH = join(import.meta.dir, "../tests/fixtures/billing-wire/semantic-
 
 export type WireFixture = {
   description: string;
-  request: { method: string; path: string; headers: Record<string, string>; rawBody: string };
+  catalogRequest: {
+    method: string;
+    path: string;
+    headers: Record<string, string>;
+    rawBody: string;
+  };
   signature: {
     algorithm: string;
     encoding: string;
@@ -39,21 +45,45 @@ export type WireFixture = {
     signedInput: string;
     expectedSignature: string;
   };
-  response: {
+  catalogResponse: {
     status: number;
     contentType: string;
     cacheControl: string;
     body: {
-      version: number;
-      sequenceVersion: number;
+      ok: boolean;
       generatedAt: string;
-      supportedCurrencies: readonly string[];
-      plans: readonly Record<string, unknown>[];
+      applied: number;
+      unchanged: number;
+      ignored: readonly unknown[];
     };
+  };
+  handoffRequest: {
+    method: string;
+    path: string;
+    contentType: string;
+    payload: string;
+    signature: string;
+    formBody: string;
+    payloadJson: Record<string, unknown>;
+  };
+  handoffResponse: {
+    status: number;
+    location: string;
   };
 };
 
-/** The only fields the two repositories must agree on. */
+function sortedDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortedDeep);
+  if (value !== null && typeof value === "object") {
+    const source = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(source).sort()) sorted[key] = sortedDeep(source[key]);
+    return sorted;
+  }
+  return value;
+}
+
+/** The only fields the repositories must agree on. */
 export function semanticView(fixture: WireFixture) {
   return {
     algorithm: fixture.signature.algorithm,
@@ -63,28 +93,30 @@ export function semanticView(fixture: WireFixture) {
     rawBodyBytes: fixture.signature.rawBodyBytes,
     signedInput: fixture.signature.signedInput,
     expectedSignature: fixture.signature.expectedSignature,
-    request: {
-      method: fixture.request.method,
-      path: fixture.request.path,
-      rawBody: fixture.request.rawBody,
-      timestampHeader: fixture.request.headers["x-billing-timestamp"],
-      signatureHeader: fixture.request.headers["x-billing-signature"],
+    catalogRequest: {
+      method: fixture.catalogRequest.method,
+      path: fixture.catalogRequest.path,
+      rawBody: fixture.catalogRequest.rawBody,
+      contentTypeHeader: fixture.catalogRequest.headers["content-type"],
+      timestampHeader: fixture.catalogRequest.headers["x-billing-timestamp"],
+      signatureHeader: fixture.catalogRequest.headers["x-billing-signature"],
     },
-    response: {
-      status: fixture.response.status,
-      contentType: fixture.response.contentType,
-      cacheControl: fixture.response.cacheControl,
-      // A changed snapshot instant is a different catalog contract even when
-      // every plan row is identical, so the freshness field is part of parity.
-      generatedAt: fixture.response.body.generatedAt,
-      version: fixture.response.body.version,
-      sequenceVersion: fixture.response.body.sequenceVersion,
-      supportedCurrencies: fixture.response.body.supportedCurrencies,
-      // Plan key order is not a vector; each plan's values are.
-      plans: fixture.response.body.plans.map((plan) =>
-        Object.fromEntries(Object.entries(plan).sort(([a], [b]) => a.localeCompare(b))),
-      ),
+    catalogResponse: {
+      status: fixture.catalogResponse.status,
+      contentType: fixture.catalogResponse.contentType,
+      cacheControl: fixture.catalogResponse.cacheControl,
+      body: sortedDeep(fixture.catalogResponse.body),
     },
+    handoffRequest: {
+      method: fixture.handoffRequest.method,
+      path: fixture.handoffRequest.path,
+      contentType: fixture.handoffRequest.contentType,
+      payload: fixture.handoffRequest.payload,
+      signature: fixture.handoffRequest.signature,
+      formBody: fixture.handoffRequest.formBody,
+      payloadJson: sortedDeep(fixture.handoffRequest.payloadJson),
+    },
+    handoffResponse: fixture.handoffResponse,
   };
 }
 
@@ -101,19 +133,25 @@ export const SEMANTIC_PIN_SCOPE: readonly string[] = [
   "signature.rawBodyBytes",
   "signature.signedInput",
   "signature.expectedSignature",
-  "request.method",
-  "request.path",
-  "request.rawBody",
-  "request.headers.x-billing-timestamp",
-  "request.headers.x-billing-signature",
-  "response.status",
-  "response.contentType",
-  "response.cacheControl",
-  "response.body.generatedAt",
-  "response.body.version",
-  "response.body.sequenceVersion",
-  "response.body.supportedCurrencies",
-  "response.body.plans",
+  "catalogRequest.method",
+  "catalogRequest.path",
+  "catalogRequest.headers.content-type",
+  "catalogRequest.headers.x-billing-timestamp",
+  "catalogRequest.headers.x-billing-signature",
+  "catalogRequest.rawBody",
+  "catalogResponse.status",
+  "catalogResponse.contentType",
+  "catalogResponse.cacheControl",
+  "catalogResponse.body",
+  "handoffRequest.method",
+  "handoffRequest.path",
+  "handoffRequest.contentType",
+  "handoffRequest.payload",
+  "handoffRequest.signature",
+  "handoffRequest.formBody",
+  "handoffRequest.payloadJson",
+  "handoffResponse.status",
+  "handoffResponse.location",
 ];
 
 type SemanticPin = {
@@ -161,7 +199,7 @@ async function main(argv: readonly string[]): Promise<number> {
 
   let shared: WireFixture;
   try {
-    shared = await load(resolve(sharedPath), `fixture ${sharedPath}`);
+    shared = await load(resolve(sharedPath), `shared fixture ${sharedPath}`);
   } catch (error) {
     console.error((error as Error).message);
     return 1;

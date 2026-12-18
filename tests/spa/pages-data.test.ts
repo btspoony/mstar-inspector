@@ -17,8 +17,8 @@ import {
   parseApps,
   parseAppInstallationSetup,
   parseAppChainSave,
+  parseBillingHandoff,
   parseBillingRead,
-  parseSubscriptionActionUrl,
   parseInsights,
   parseInvites,
   parseInsightsSearch,
@@ -735,24 +735,46 @@ describe("members/apps/settings parsers", () => {
       expect(parseBillingRead({ ...billing, lots: [{ ...lot, grantedMicros: -1 }] })).toBeNull();
     });
 
-    test("parseSubscriptionActionUrl accepts only absolute HTTP(S) URLs", () => {
-      expect(parseSubscriptionActionUrl(JSON.stringify({ url: "https://billing.example/x" }))).toBe(
-        "https://billing.example/x",
-      );
-      expect(parseSubscriptionActionUrl(JSON.stringify({ url: "http://billing.example/x" }))).toBe(
-        "http://billing.example/x",
-      );
+    test("parseBillingHandoff accepts only a strict signed HTTPS handoff", () => {
+      const valid = {
+        commandId: "cmd-1",
+        handoffUrl: "https://billing.example/handoff",
+        payload: "eyJ2ZXJzaW9uIjoxLCJraW5kIjoic3Vic2NyaXB0aW9uLnBvcnRhbCJ9",
+        signature: "a".repeat(64),
+      };
+      expect(parseBillingHandoff(JSON.stringify(valid))).toEqual(valid);
+
       for (const url of [
+        "http://billing.example/handoff",
         "javascript:alert(1)",
         "https://",
-        "http://",
-        "ftp://billing.example/x",
+        "ftp://billing.example/handoff",
         "/dashboard/ws_acme/settings",
       ]) {
-        expect(parseSubscriptionActionUrl(JSON.stringify({ url })), url).toBeNull();
+        expect(
+          parseBillingHandoff(JSON.stringify({ ...valid, handoffUrl: url })),
+          url,
+        ).toBeNull();
       }
-      expect(parseSubscriptionActionUrl(JSON.stringify({ commandId: "cmd" }))).toBeNull();
-      expect(parseSubscriptionActionUrl("not json")).toBeNull();
+      for (const patch of [
+        { commandId: "" },
+        { commandId: 42 },
+        { handoffUrl: 123 },
+        { payload: "" },
+        { payload: "not base64url!" },
+        { payload: "abc=" },
+        { payload: 42 },
+        { signature: "A".repeat(64) },
+        { signature: "a".repeat(63) },
+        { signature: "g".repeat(64) },
+        { signature: 42 },
+      ]) {
+        expect(parseBillingHandoff(JSON.stringify({ ...valid, ...patch })), JSON.stringify(patch)).toBeNull();
+      }
+      expect(parseBillingHandoff(JSON.stringify({ commandId: "cmd" }))).toBeNull();
+      expect(parseBillingHandoff(JSON.stringify({ ...valid, extra: true }))).toBeNull();
+      expect(parseBillingHandoff("[]")).toBeNull();
+      expect(parseBillingHandoff("not json")).toBeNull();
     });
   });
 

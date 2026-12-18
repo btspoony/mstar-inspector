@@ -28,6 +28,8 @@ export const PEER_SECRET = "synthetic-billing-gateway-secret-0001";
 export const PEER_SESSION_SECRET = ["integration", "billing", "session", "secret", "32b"].join("-");
 /** A fixed past instant, so a seeded snapshot covers every scenario's period. */
 export const SNAPSHOT_FROM = "2025-12-01T00:00:00.000Z";
+/** The shared fixture's catalog instant; sale identities pin this snapshot. */
+export const SALE_CATALOG_FROM = "2026-12-01T00:00:00.000Z";
 export const FREE_MICROS = 100_000_000;
 export const PRO_MICROS = 1_000_000_000;
 export const CHUNK = 80;
@@ -131,8 +133,8 @@ export const SEEDED_PLANS: readonly SnapshotSeed[] = [
 
 /**
  * One owner, one workspace and the sellable tiers. Both `free` and the seeded
- * tiers carry a covering immutable snapshot, so the feed never has to invent a
- * plan and every quoted allowance is the frozen one.
+ * tiers carry a covering immutable snapshot, so every quoted allowance is the
+ * frozen one.
  */
 export async function seedBillingAuthority(
   db: D1Database,
@@ -143,6 +145,10 @@ export async function seedBillingAuthority(
   const workspaceId = options.workspaceId;
   const ownerLogin = options.ownerLogin ?? "dana";
   const at = options.snapshotFrom ?? SNAPSHOT_FROM;
+  const snapshotInstants =
+    options.snapshotFrom !== undefined || at === SALE_CATALOG_FROM
+      ? [at]
+      : [at, SALE_CATALOG_FROM];
   const created = new Date().toISOString();
   // The migrated quota profile is preferred over the seeded snapshot at the
   // write clock; removing it leaves 0063's profile so the snapshot below is the
@@ -159,38 +165,47 @@ export async function seedBillingAuthority(
       )
       .bind(seed.planId, seed.name, seed.priceCents, seed.includedMembers, created)
       .run();
+    for (const effectiveFrom of snapshotInstants) {
+      await db
+        .prepare(
+          `INSERT INTO billing_catalog_versions (
+             id, plan_id, effective_from, price_cents, included_members,
+             apps_per_workspace, shared_bot_allowed, included_credit_micros,
+             credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 20, 500, ?3)`,
+        )
+        .bind(
+          `${seed.planId}:${effectiveFrom}`,
+          seed.planId,
+          effectiveFrom,
+          seed.priceCents,
+          seed.includedMembers,
+          seed.appsPerWorkspace,
+          seed.planId === "scale" ? 1 : 0,
+          seed.includedCreditMicros,
+          seed.creditsUnlimited ? 1 : 0,
+        )
+        .run();
+    }
+  }
+  await db
+    .prepare(
+      "INSERT OR IGNORE INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES ('quota-v1', 'scale', NULL)",
+    )
+    .run();
+  // `free` keeps its migrated row; its snapshot is the zero-price covering one.
+  for (const effectiveFrom of snapshotInstants) {
     await db
       .prepare(
         `INSERT INTO billing_catalog_versions (
            id, plan_id, effective_from, price_cents, included_members,
            apps_per_workspace, shared_bot_allowed, included_credit_micros,
            credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 20, 500, ?3)`,
+         ) VALUES (?1, 'free', ?2, 0, 5, 0, 0, ?3, 0, 20, 500, ?2)`,
       )
-      .bind(
-        `${seed.planId}:${at}`,
-        seed.planId,
-        at,
-        seed.priceCents,
-        seed.includedMembers,
-        seed.appsPerWorkspace,
-        seed.planId === "scale" ? 1 : 0,
-        seed.includedCreditMicros,
-        seed.creditsUnlimited ? 1 : 0,
-      )
+      .bind(`free:${effectiveFrom}`, effectiveFrom, FREE_MICROS)
       .run();
   }
-  // `free` keeps its migrated row; its snapshot is the zero-price covering one.
-  await db
-    .prepare(
-      `INSERT INTO billing_catalog_versions (
-         id, plan_id, effective_from, price_cents, included_members,
-         apps_per_workspace, shared_bot_allowed, included_credit_micros,
-         credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-       ) VALUES (?1, 'free', ?2, 0, 5, 0, 0, ?3, 0, 20, 500, ?2)`,
-    )
-    .bind(`free:${at}`, at, FREE_MICROS)
-    .run();
 
   await db
     .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?1, ?1, ?1, ?2)")
@@ -213,7 +228,7 @@ export async function seedBillingAuthority(
 /** The SaaS bindings the billing routes read; everything else is inert. */
 export function billingEnv(
   db: D1Database,
-  options: { gatewayUrl?: string; secret?: string; sessionSecret?: string } = {},
+  options: { handoffUrl?: string; secret?: string; sessionSecret?: string } = {},
 ): Env {
   return withSpaAssets({
     REVIEW_QUEUE: { send: async () => {} },
@@ -222,7 +237,7 @@ export function billingEnv(
     DASHBOARD_SESSION_SECRET: options.sessionSecret ?? PEER_SESSION_SECRET,
     GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
     GITHUB_OAUTH_CLIENT_SECRET: "synthetic-oauth-client-secret",
-    BILLING_GATEWAY_URL: options.gatewayUrl ?? "https://gateway.example.com/api/billing/commands",
+    BILLING_HANDOFF_URL: options.handoffUrl ?? "https://gateway.example.com/api/billing/handoff",
     BILLING_GATEWAY_SECRET: options.secret ?? PEER_SECRET,
     DB: db,
   } as unknown as Env);
@@ -410,7 +425,7 @@ const HARNESS_PREFIX = "/_harness/";
 export async function startBillingPeer(options: {
   workspaceId?: string;
   token?: string;
-  gatewayUrl?: string;
+  handoffUrl?: string;
   secret?: string;
   sessionSecret?: string;
   seed?: boolean;

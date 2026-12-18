@@ -70,19 +70,18 @@ import { isFlagEnabled } from "../admin/flags";
 import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
 import { billingApp } from "./billing-events";
-import { billingCatalogFeedApp } from "./billing-catalog-feed";
+import { billingCatalogApp } from "./billing-catalog";
 import { writeWorkerLog } from "../observability/workers-log";
 import { APP_VERSION } from "../version";
 
 const app = new Hono<{ Bindings: Env }>();
 /**
  * The signed billing surface rides the SaaS app BEFORE the SPA fallback: the
- * canonical event intake and the additive read-only catalog feed. Each answers
- * 404 on its own in self-hosted mode, so every other deployment shape is
- * untouched.
+ * canonical event intake and the inbound catalog webhook. Each answers 404 on
+ * its own in self-hosted mode, so every other deployment shape is untouched.
  */
 app.route("/", billingApp);
-app.route("/", billingCatalogFeedApp);
+app.route("/", billingCatalogApp);
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);

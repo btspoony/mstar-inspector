@@ -16,9 +16,9 @@ export type Env = {
   ALERT_WEBHOOK_URL?: string;
   PLATFORM_OPERATORS?: string;
   DEPLOYMENT_MODE?: string;
-  /** Generic payment-gateway endpoint; SaaS-only, absent when unconfigured. */
-  BILLING_GATEWAY_URL?: string;
-  /** Shared HMAC secret for gateway requests and inbound canonical events. */
+  /** Absolute https browser handoff endpoint for subscription commands; SaaS-only. */
+  BILLING_HANDOFF_URL?: string;
+  /** Shared HMAC secret for signed handoff payloads and inbound billing webhooks. */
   BILLING_GATEWAY_SECRET?: string;
   /**
    * Optional Cloudflare Queue producer for the review-result signal lane.

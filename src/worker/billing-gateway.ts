@@ -1,15 +1,12 @@
 /**
- * The deployment-private payment gateway boundary: ONE generic HMAC scheme and
- * one outbound command client.
+ * The deployment-private payment gateway boundary: ONE generic HMAC scheme for
+ * signed inbound webhooks and browser handoff payloads.
  *
  * Nothing here knows a provider, a credential shape or a provider vocabulary.
- * Only the canonical contract (`BillingGatewayCommandPayload`) crosses this
- * boundary, and the signature is computed over the exact bytes received — a
- * verifier that parsed and re-serialized would accept a body the sender never
- * signed.
+ * Signatures are computed over the exact bytes received — a verifier that
+ * parsed and re-serialized would accept a body the sender never signed.
  */
 import { timingSafeEqual } from "../dashboard/session";
-import type { BillingGatewayCommandPayload } from "../contracts/billing";
 
 const enc = new TextEncoder();
 
@@ -17,7 +14,6 @@ export const BILLING_TIMESTAMP_HEADER = "x-billing-timestamp";
 export const BILLING_SIGNATURE_HEADER = "x-billing-signature";
 /** Skew allowance for a signed request, in seconds. */
 export const BILLING_TIMESTAMP_WINDOW_SEC = 300;
-export const BILLING_GATEWAY_TIMEOUT_MS = 10_000;
 
 /** Lowercase hex SHA-256 output: the only accepted signature spelling. */
 export const BILLING_SIGNATURE_PATTERN = /^[0-9a-f]{64}$/;
@@ -98,23 +94,28 @@ export async function verifyBillingRequest(input: {
   return timingSafeEqual(bytesOfHex(signature), expected) ? "ok" : "mismatch";
 }
 
-/** The gateway bindings, or null when this deployment has not configured one. */
-export type BillingGatewayConfig = { url: string; secret: string };
+/** The browser handoff bindings, or null when this deployment has no HTTPS target or secret. */
+export type BillingHandoffConfig = { handoffUrl: string; secret: string };
 
-export type BillingGatewayEnv = {
-  BILLING_GATEWAY_URL?: string;
+export type BillingHandoffEnv = {
+  BILLING_HANDOFF_URL?: string;
   BILLING_GATEWAY_SECRET?: string;
 };
 
-/**
- * Resolve the generic gateway configuration. Plaintext transport and an empty
- * secret are treated as absent: both would sign nothing an operator can trust.
- */
-export function billingGatewayConfig(env: BillingGatewayEnv): BillingGatewayConfig | null {
-  const url = env.BILLING_GATEWAY_URL;
+export function billingGatewaySecret(env: { BILLING_GATEWAY_SECRET?: string }): string | null {
   const secret = env.BILLING_GATEWAY_SECRET;
-  if (!url || !secret || !isHttpsUrl(url)) return null;
-  return { url, secret };
+  return secret ? secret : null;
+}
+
+/**
+ * Resolve the browser handoff configuration. A relative or plaintext URL and
+ * an empty secret are treated as absent: neither can sign a payable handoff.
+ */
+export function billingHandoffConfig(env: BillingHandoffEnv): BillingHandoffConfig | null {
+  const handoffUrl = env.BILLING_HANDOFF_URL;
+  const secret = billingGatewaySecret(env);
+  if (!handoffUrl || secret === null || !isHttpsUrl(handoffUrl)) return null;
+  return { handoffUrl, secret };
 }
 
 function isHttpsUrl(value: string): boolean {
@@ -125,99 +126,7 @@ function isHttpsUrl(value: string): boolean {
   }
 }
 
-export type BillingGatewayCommandResult =
-  | { ok: true; commandId: string; url: string }
-  | {
-      ok: false;
-      commandId: string;
-      code: "timeout" | "unavailable" | "invalid_response";
-      status?: number;
-    };
-
-export type BillingGatewayClient = {
-  send(input: {
-    workspaceId: string;
-    command: BillingGatewayCommandPayload;
-    /** Callers that persist command identity before sending mint it here. */
-    commandId?: string;
-  }): Promise<BillingGatewayCommandResult>;
-};
-
-export type BillingGatewayClientOptions = {
-  timeoutMs?: number;
-  fetch?: typeof fetch;
-};
-
-/**
- * One outbound command client. Every send carries a unique `commandId`, a
- * fresh timestamp and the canonical command payload; the answer must echo the
- * command identity and return an https URL, so a stray or truncated response
- * can never be mistaken for a checkout link.
- */
-export function createBillingGatewayClient(
-  config: BillingGatewayConfig,
-  options: BillingGatewayClientOptions = {},
-): BillingGatewayClient {
-  if (!isHttpsUrl(config.url)) throw new Error("the billing gateway URL must be https");
-  const timeoutMs = options.timeoutMs ?? BILLING_GATEWAY_TIMEOUT_MS;
-  const send = options.fetch ?? fetch;
-
-  return {
-    async send(input) {
-      const commandId = input.commandId ?? crypto.randomUUID();
-      const body = JSON.stringify({
-        commandId,
-        workspaceId: input.workspaceId,
-        command: input.command,
-      });
-      const timestamp = String(Math.floor(Date.now() / 1000));
-      const signature = await signBillingRequest(config.secret, timestamp, body);
-
-      let response: Response;
-      try {
-        response = await send(config.url, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            [BILLING_TIMESTAMP_HEADER]: timestamp,
-            [BILLING_SIGNATURE_HEADER]: signature,
-          },
-          body,
-          // The signed command and its headers must reach the configured
-          // endpoint only: a redirect would carry both to a new destination
-          // the URL check never saw.
-          redirect: "manual",
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-      } catch (error) {
-        const name = error instanceof Error ? error.name : "";
-        return {
-          ok: false,
-          commandId,
-          code: name === "TimeoutError" || name === "AbortError" ? "timeout" : "unavailable",
-        };
-      }
-
-      if (!response.ok) return { ok: false, commandId, code: "unavailable", status: response.status };
-
-      let parsed: unknown;
-      try {
-        parsed = await response.json();
-      } catch {
-        return { ok: false, commandId, code: "invalid_response", status: response.status };
-      }
-      if (typeof parsed !== "object" || parsed === null) {
-        return { ok: false, commandId, code: "invalid_response", status: response.status };
-      }
-      const answer = parsed as { commandId?: unknown; url?: unknown };
-      if (
-        answer.commandId !== commandId ||
-        typeof answer.url !== "string" ||
-        !isHttpsUrl(answer.url)
-      ) {
-        return { ok: false, commandId, code: "invalid_response", status: response.status };
-      }
-      return { ok: true, commandId, url: answer.url };
-    },
-  };
+/** Hex HMAC-SHA256 over the UTF-8 payload string, signed without a timestamp prefix. */
+export async function signBillingHandoffPayload(secret: string, payload: string): Promise<string> {
+  return hexOf(await hmacSha256(secret, enc.encode(payload)));
 }
