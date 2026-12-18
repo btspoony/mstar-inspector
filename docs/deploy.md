@@ -1573,7 +1573,7 @@ Worker also serves its default
 `https://mstar-inspector.<account-subdomain>.workers.dev` (account subdomain
 `<account-subdomain>`).
 
-A second custom domain `https://<staging-hostname>` was briefly attached to
+A second custom domain `https://<staging-alias-hostname>` was briefly attached to
 the SAME production script (a production alias, not a staging environment).
 Decision 2026-08-31: REMOVED. Rationale: a genuine staging pair needs a
 separate Worker (`env.staging`-style, own name) with its own KV/queues/D1/
