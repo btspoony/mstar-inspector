@@ -289,7 +289,9 @@ function stepHost(options: { failOn?: string; dieOn?: string; inFlight?: boolean
     sleep: async () => {},
     sleepUntil: async () => {},
     waitForEvent: async () => {
-      throw new Error("the in-place workflow step does not wait for events");
+      throw Object.assign(new Error("the in-place workflow step does not wait for events"), {
+        name: "WorkflowTimeoutError",
+      });
     },
   } as unknown as WorkflowStep;
   return { step, runs };

@@ -1250,6 +1250,8 @@ export async function runReviewAttemptWorkflow(
   const cleanup: CleanupInput = {};
   let handedOff = false;
   let settlementOwed = false;
+  let waitPlatformFault: unknown;
+  let waitPlatformFaulted = false;
   let summary: ReviewExecutionSummary | null = null;
   let inPhase: AttemptPhase = "prepare";
   /**
@@ -1476,8 +1478,9 @@ export async function runReviewAttemptWorkflow(
         },
         reviewBoundary,
       );
+    const postRunnerReserveMs = attemptPostRunnerReserveMs(ref.checkBudgets);
     const postRunnerTimeoutMs = (): number =>
-      Math.max(1, runnerSummary.runnerDeadlineMs + attemptPostRunnerReserveMs(ref.checkBudgets) - Date.now());
+      Math.max(postRunnerReserveMs, runnerSummary.runnerDeadlineMs + postRunnerReserveMs - Date.now());
     const coordKey = {
       installation_id: ref.payload.installation_id,
       owner: ref.payload.owner,
@@ -1578,7 +1581,12 @@ export async function runReviewAttemptWorkflow(
           timeout: postRunnerTimeoutMs(),
         });
         waited = event.payload;
-      } catch {
+      } catch (err) {
+        if (!(err instanceof Error && err.name === "WorkflowTimeoutError")) {
+          waitPlatformFault = err;
+          waitPlatformFaulted = true;
+          throw err;
+        }
         waited = { outcome: "timeout" };
       }
       submitWorkflowEvents(deps, ref, [
@@ -1689,6 +1697,7 @@ export async function runReviewAttemptWorkflow(
     // durable marks were written by the phase).
     if ("failure" in published) throw new PhaseFailed(published.failure);
   } catch (err) {
+    if (waitPlatformFaulted) throw waitPlatformFault;
     // A recorded thrown failure is re-raised OUTSIDE its step as plain data:
     // its classification and transient facts survive replay unchanged.
     const recorded = err instanceof RecordedFailureError ? err.record : null;
@@ -1889,25 +1898,27 @@ export async function runReviewAttemptWorkflow(
       ?.attemptFinished({ attemptId: ref.attemptId, generation: ref.payload.generation ?? 0 })
       .catch(() => undefined);
     try {
-      await tracedStep<{ cleaned: boolean; skipped: boolean }>(
-        deps,
-        ref,
-        step,
-        "cleanup",
-        { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
-        async () => {
-          // An owed settlement keeps its launch for the lane that owns it — but
-          // stop evidence only THIS invocation holds is never held with it: a
-          // lost paid reply must still be stopped here, and a recovered process
-          // observation is the only proof of that stop any host will ever have.
-          const stopEvidence = cleanup.stopPaidChild === true || cleanup.observation != null;
-          if (handedOff || (settlementOwed && !stopEvidence)) {
-            return { cleaned: false, skipped: true };
-          }
-          await cleanupAttempt(deps, ref, cleanup);
-          return { cleaned: true, skipped: false };
-        },
-      );
+      if (!waitPlatformFaulted) {
+        await tracedStep<{ cleaned: boolean; skipped: boolean }>(
+          deps,
+          ref,
+          step,
+          "cleanup",
+          { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
+          async () => {
+            // An owed settlement keeps its launch for the lane that owns it — but
+            // stop evidence only THIS invocation holds is never held with it: a
+            // lost paid reply must still be stopped here, and a recovered process
+            // observation is the only proof of that stop any host will ever have.
+            const stopEvidence = cleanup.stopPaidChild === true || cleanup.observation != null;
+            if (handedOff || (settlementOwed && !stopEvidence)) {
+              return { cleaned: false, skipped: true };
+            }
+            await cleanupAttempt(deps, ref, cleanup);
+            return { cleaned: true, skipped: false };
+          },
+        );
+      }
     } finally {
       try {
         // The one diagnostic checkpoint: all domain work (including cleanup)

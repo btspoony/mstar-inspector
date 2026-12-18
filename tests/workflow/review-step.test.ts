@@ -5,6 +5,7 @@ import "../helpers/cloudflare-workers-mock";
 
 import { createConsumerHarness, failureRows, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
 import { deleteStoredInput } from "../helpers/review-input-bucket";
+import { withFrozenClock } from "../helpers/clock";
 import { readWorkflowInput } from "../../src/store/review-input-store";
 import {
   createSeededTestD1,
@@ -129,6 +130,10 @@ function rejectAfterCallback(calls: StepCall[], rejectWith: Error, rejectStep: s
       if (name === rejectStep) throw rejectWith;
       return result;
     },
+    waitForEvent: async () => ({
+      type: "runner-settled",
+      payload: { outcome: "settled", source: "sandbox" },
+    }),
   } as unknown as WorkflowStep;
 }
 
@@ -323,6 +328,7 @@ describe("tracedStep calls the step.do RPC proxy without binding it", () => {
     // The paid session seals the set on its own launch row before the platform
     // rejects the completed step.
     const step = {
+      ...inner,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
         const result = await call(name, configOrCallback, maybeCallback);
         if (name === "prepare") {
@@ -3057,7 +3063,9 @@ describe("the detached paid step", () => {
         return output;
       },
       waitForEvent: async () => {
-        throw new Error("the runner-settled event timed out");
+        throw Object.assign(new Error("the runner-settled event timed out"), {
+          name: "WorkflowTimeoutError",
+        });
       },
     } as unknown as WorkflowStep;
 
@@ -3070,6 +3078,86 @@ describe("the detached paid step", () => {
       .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
     expect(launch).toEqual({ state: "persisted", result_outcome: "persisted" });
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+  });
+
+  test("a timed-out wait still gives settle-runner the full post-runner reserve", async () => {
+    await withFrozenClock(async (clock) => {
+      const h = createConsumerHarness();
+      const { deps, db } = await makeWorkflowDeps(h);
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+      const pending: Promise<unknown>[] = [];
+      deps.background = { waitUntil: (promise) => pending.push(promise) };
+      const base = inlineWorkflowStep();
+      const inner = base.do.bind(base) as (
+        name: string,
+        configOrCallback: unknown,
+        maybeCallback?: unknown,
+      ) => Promise<unknown>;
+      const calls: StepCall[] = [];
+      const step = {
+        ...base,
+        do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+          calls.push({ name, config: typeof configOrCallback === "function" ? undefined : configOrCallback });
+          return inner(name, configOrCallback, maybeCallback);
+        },
+        waitForEvent: async () => {
+          clock.now += runnerTimeoutMs("default") + attemptPostRunnerReserveMs(null) + 60_000;
+          throw Object.assign(new Error("the runner-settled event timed out"), {
+            name: "WorkflowTimeoutError",
+          });
+        },
+      } as unknown as WorkflowStep;
+
+      await runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {});
+      await Promise.allSettled(pending);
+
+      const settle = calls.find((call) => call.name === "settle-runner")?.config as { timeout: number };
+      expect(settle.timeout).toBeGreaterThanOrEqual(attemptPostRunnerReserveMs(null));
+      const launch = db.raw
+        .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
+      expect(launch).toEqual({ state: "persisted", result_outcome: "persisted" });
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
+    });
+  });
+
+  test("a non-timeout waitForEvent failure propagates without settling or cleanup", async () => {
+    const h = createConsumerHarness();
+    const { deps } = await makeWorkflowDeps(h);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    deps.background = { waitUntil: () => {} };
+    const steps: string[] = [];
+    const base = inlineWorkflowStep();
+    const inner = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        steps.push(name);
+        return inner(name, configOrCallback, maybeCallback);
+      },
+      waitForEvent: async () => {
+        throw Object.assign(new Error("workflow engine connection lost"), {
+          name: "WorkflowInternalError",
+        });
+      },
+    } as unknown as WorkflowStep;
+
+    await expect(
+      runReviewAttemptWorkflow(deps, makeAttemptRef(payload, ATTEMPT_ID), step, async () => {}),
+    ).rejects.toThrow("workflow engine connection lost");
+    expect(steps).not.toContain("settle-runner");
+    expect(steps).not.toContain("settle-failure");
+    expect(steps).not.toContain("cleanup");
   });
 
   test("the Coordinator is told runnerLaunched after launch and attemptFinished in finally", async () => {
