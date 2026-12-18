@@ -24,6 +24,8 @@ import {
   type SweepLedgerRetentionFields,
   type SweepWarnFields,
 } from "../../src/worker/sweep";
+import type { Queue } from "@cloudflare/workers-types";
+import type { ReviewSignalBody } from "../../src/contracts/review-signal";
 import type { ReviewSignalLogFields } from "../../src/worker/review-signals";
 import {
   COMMENT_CLAIM_ATTEMPTS_DEFAULT,
@@ -2009,14 +2011,31 @@ describe("runSweep — review_inflight purge", () => {
 });
 
 /**
- * The review-result signal lane inside `runSweep` (I-2). It runs only when both
- * Console secrets are configured, owns nothing but `review_signal_outbox`, and
- * is warn-only — a Console outage can never change the sweep's own result or a
- * review outcome.
+ * The review-result signal lane inside `runSweep` (I-2). It runs only when the
+ * optional review-signal queue producer binding is present, owns nothing but
+ * `review_signal_outbox`, and is warn-only — a queue outage can never change the
+ * sweep's own result or a review outcome.
  */
 describe("runSweep — review signal outbox lane", () => {
-  const SIGNAL_URL = "https://console.example.com/signals";
-  const SIGNAL_TOKEN = "signal_test_sweep_token_000000000000";
+  type QueueCall = { messages: Array<{ body: ReviewSignalBody; contentType?: string }> };
+
+  function stubQueue(handler: (call: QueueCall) => void | Promise<void> = () => {}): {
+    queue: Queue<ReviewSignalBody>;
+    calls: QueueCall[];
+  } {
+    const calls: QueueCall[] = [];
+    const queue = {
+      send: async () => ({ metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } }),
+      sendBatch: async (messages: Iterable<{ body: ReviewSignalBody; contentType?: string }>) => {
+        const call: QueueCall = { messages: [...messages] };
+        calls.push(call);
+        await handler(call);
+        return { metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } };
+      },
+      metrics: async () => ({ backlogCount: 0, backlogBytes: 0 }),
+    } as unknown as Queue<ReviewSignalBody>;
+    return { queue, calls };
+  }
 
   function seedSignals(db: TestD1, eventId: string, dueMs: number): void {
     db.raw
@@ -2036,23 +2055,26 @@ describe("runSweep — review signal outbox lane", () => {
       .get(eventId) as { state: string; attempts: number; sent_ms: number | null };
   }
 
-  test("sends the due row without changing the sweep's own result", async () => {
+  test("enqueues the due row onto the queue without changing the sweep's own result", async () => {
     const db = failureDb();
     seedSignals(db, "attempt-sweep-1", 1);
-    const accepted = (async () =>
-      new Response(JSON.stringify({ accepted: true, event_id: "uuid" }), { status: 202 })) as unknown as typeof fetch;
+    const { queue, calls: queued } = stubQueue();
     const { log, calls } = captureLog();
 
-    const result = await runSweep(db, {
-      log,
-      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: accepted },
-    });
+    const result = await runSweep(db, { log, signal: { queue } });
 
     expect(result).toEqual({
       failures24h: 0,
       thresholdBreached: false,
       invitesExpired: 0,
       webhook: "not_attempted",
+    });
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.messages).toHaveLength(1);
+    expect(queued[0]!.messages[0]!.body).toMatchObject({
+      contract: "review-result/v1",
+      event_id: "attempt-sweep-1",
+      pr: { repository: "acme/widgets", number: 42 },
     });
     expect(signalRow(db, "attempt-sweep-1")).toMatchObject({ state: "sent", attempts: 0 });
     expect(calls.find((call) => call.fields.event === "review_signal_outbox")?.fields).toEqual({
@@ -2064,19 +2086,16 @@ describe("runSweep — review signal outbox lane", () => {
     expect(calls.some((call) => call.fields.event === "ops_sweep_failed")).toBe(false);
   });
 
-  test("a Console outage is warn-only: the sweep completes and its later lanes still run", async () => {
+  test("a queue outage is warn-only: the sweep completes and its later lanes still run", async () => {
     const db = failureDb();
     seedSignals(db, "attempt-sweep-2", 1);
     await seedInWindow(db, 1);
-    const down = (async () => {
-      throw new Error(`console unreachable at ${SIGNAL_URL} with ${SIGNAL_TOKEN}`);
-    }) as unknown as typeof fetch;
+    const { queue } = stubQueue(() => {
+      throw new Error("queue producer unavailable");
+    });
     const { log, calls } = captureLog();
 
-    const result = await runSweep(db, {
-      log,
-      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: down },
-    });
+    const result = await runSweep(db, { log, signal: { queue } });
 
     // The failure count lane ran after the signal lane: the outage took nothing.
     expect(result.failures24h).toBe(1);
@@ -2084,25 +2103,15 @@ describe("runSweep — review signal outbox lane", () => {
     expect(calls.some((call) => call.fields.event === "ops_sweep_failed")).toBe(false);
   });
 
-  test("without both secrets the lane is off: no fetch, no row touched", async () => {
+  test("without the queue binding the lane is off: no enqueue, no row touched", async () => {
     const db = failureDb();
     seedSignals(db, "attempt-sweep-3", 1);
-    const unexpectedFetch = (async () => {
-      throw new Error("Unexpected fetch call");
-    }) as unknown as typeof fetch;
     const { log } = captureLog();
 
-    await runSweep(db, { log, fetchImpl: unexpectedFetch });
+    await runSweep(db, { log });
 
     expect(signalRow(db, "attempt-sweep-3")).toMatchObject({ state: "pending", attempts: 0, sent_ms: null });
   });
-
-  function recordingAccepted(count: { value: number }): typeof fetch {
-    return (async () => {
-      count.value += 1;
-      return new Response(JSON.stringify({ accepted: true, event_id: "uuid" }), { status: 202 });
-    }) as unknown as typeof fetch;
-  }
 
   function storeSignal(db: TestD1, key: string, value: string): void {
     db.raw
@@ -2117,15 +2126,13 @@ describe("runSweep — review signal outbox lane", () => {
     seedSignals(db, "attempt-sweep-4", 1);
     seedSignals(db, "attempt-sweep-5", 2);
     storeSignal(db, "review.signal.outbox_cap", "1");
-    const calls = { value: 0 };
+    const { queue, calls: queued } = stubQueue();
     const { log } = captureLog();
 
-    await runSweep(db, {
-      log,
-      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
-    });
+    await runSweep(db, { log, signal: { queue } });
 
-    expect(calls.value).toBe(1);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.messages).toHaveLength(1);
     expect(signalRow(db, "attempt-sweep-4").state).toBe("sent");
     expect(signalRow(db, "attempt-sweep-5")).toMatchObject({ state: "pending", attempts: 0 });
   });
@@ -2134,11 +2141,13 @@ describe("runSweep — review signal outbox lane", () => {
     const db = failureDb();
     seedSignals(db, "attempt-sweep-6", 1);
     storeSignal(db, "review.signal.retry_ms", "30000");
-    const down = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
+    const { queue } = stubQueue(() => {
+      throw new Error("queue down");
+    });
     const before = Date.now();
     const { log } = captureLog();
 
-    await runSweep(db, { log, signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: down } });
+    await runSweep(db, { log, signal: { queue } });
     const after = Date.now();
 
     const row = db.raw
@@ -2152,15 +2161,13 @@ describe("runSweep — review signal outbox lane", () => {
     const db = failureDb();
     seedSignals(db, "attempt-sweep-7", 1);
     storeSignal(db, "review.signal.max_attempts", "never");
-    const calls = { value: 0 };
+    const { queue, calls: queued } = stubQueue();
     const { log } = captureLog();
 
-    await runSweep(db, {
-      log,
-      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
-    });
+    await runSweep(db, { log, signal: { queue } });
 
-    expect(calls.value).toBe(1);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.messages).toHaveLength(1);
     expect(signalRow(db, "attempt-sweep-7").state).toBe("sent");
   });
 
@@ -2181,20 +2188,17 @@ describe("runSweep — review signal outbox lane", () => {
       .run(attemptId, BASE.head_sha, attemptId);
   }
 
-  test("a configured backfill window populates the outbox and the same pass sends it", async () => {
+  test("a configured backfill window populates the outbox and the same pass enqueues it", async () => {
     const db = failureDb();
     seedSettledFailure(db, "attempt-backfill", Date.parse("2026-12-02T00:00:00.000Z"));
     storeSignal(db, "review.signal.backfill_from", "2026-12-01T00:00:00.000Z");
     storeSignal(db, "review.signal.backfill_to", "2026-12-08T00:00:00.000Z");
-    const calls = { value: 0 };
+    const { queue, calls: queued } = stubQueue();
     const { log, calls: warnings } = captureLog();
 
-    await runSweep(db, {
-      log,
-      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
-    });
+    await runSweep(db, { log, signal: { queue } });
 
-    expect(calls.value).toBe(1);
+    expect(queued).toHaveLength(1);
     const row = db.raw
       .prepare("SELECT origin, app_version, state, attempts FROM review_signal_outbox WHERE event_id = ?")
       .get("attempt-backfill");
@@ -2205,15 +2209,12 @@ describe("runSweep — review signal outbox lane", () => {
   test("no window means no backfill: historical facts stay out of the outbox", async () => {
     const db = failureDb();
     seedSettledFailure(db, "attempt-history", Date.parse("2026-12-02T00:00:00.000Z"));
-    const calls = { value: 0 };
+    const { queue, calls: queued } = stubQueue();
     const { log } = captureLog();
 
-    await runSweep(db, {
-      log,
-      signal: { url: SIGNAL_URL, token: SIGNAL_TOKEN, fetchImpl: recordingAccepted(calls) },
-    });
+    await runSweep(db, { log, signal: { queue } });
 
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_signal_outbox").get()).toEqual({ n: 0 });
-    expect(calls.value).toBe(0);
+    expect(queued).toHaveLength(0);
   });
 });

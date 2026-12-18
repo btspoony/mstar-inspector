@@ -1,5 +1,6 @@
 import type { D1Database, DurableObjectNamespace, Fetcher, KVNamespace, Queue } from "@cloudflare/workers-types";
 import type { ReviewJobPayload } from "../contracts/review-job";
+import type { ReviewSignalBody } from "../contracts/review-signal";
 
 export type Env = {
   REVIEW_QUEUE: Queue<ReviewJobPayload>;
@@ -20,13 +21,11 @@ export type Env = {
   /** Shared HMAC secret for gateway requests and inbound canonical events. */
   BILLING_GATEWAY_SECRET?: string;
   /**
-   * Legacy review-signal endpoint and its bearer source credential (Worker
-   * secrets, never vars). Both are optional: absent means the review-result
-   * signal lane is off and the deployment still works. They are never logged,
-   * and the sweep redacts both from every warn detail.
+   * Optional Cloudflare Queue producer for the review-result signal lane.
+   * Absent (for example a self-hosted deployment that removed the producer
+   * entry) turns the lane off and the outbox rows accumulate harmlessly.
    */
-  OPS_CONSOLE_SIGNAL_URL?: string;
-  OPS_CONSOLE_SIGNAL_TOKEN?: string;
+  REVIEW_SIGNAL_QUEUE?: Queue<ReviewSignalBody>;
 };
 
 /**
@@ -52,8 +51,7 @@ export type ScheduledEnv = Pick<
   | "DEPLOYMENT_MODE"
   | "DASHBOARD_ENCRYPTION_KEY"
   | "REVIEW_QUEUE"
-  | "OPS_CONSOLE_SIGNAL_URL"
-  | "OPS_CONSOLE_SIGNAL_TOKEN"
+  | "REVIEW_SIGNAL_QUEUE"
 >;
 
 /** The two deployment shapes `DEPLOYMENT_MODE` accepts. */

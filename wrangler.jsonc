@@ -19,6 +19,15 @@
       {
         "binding": "REVIEW_QUEUE",
         "queue": "review-queue"
+      },
+      {
+        // Optional review-result signal lane producer. A deployment that
+        // binds it must create the queue first (`wrangler queues create
+        // review-signal-queue`); a self-hosted deployment that keeps this
+        // top-level entry needs its own queue, or may remove the entry (an
+        // unbound lane is a no-op and outbox rows accumulate harmlessly).
+        "binding": "REVIEW_SIGNAL_QUEUE",
+        "queue": "review-signal-queue"
       }
     ],
     // 06: consumer + DLQ. max_batch_size 1 — one review per batch (wall-clock
@@ -276,6 +285,13 @@
           {
             "binding": "REVIEW_QUEUE",
             "queue": "review-queue-prod"
+          },
+          {
+            // Prod-only review-result signal queue (named environments
+            // inherit no resource keys); create it before the first deploy
+            // that carries this binding.
+            "binding": "REVIEW_SIGNAL_QUEUE",
+            "queue": "review-signal-queue-production"
           }
         ],
         // Same protective consumer shape as staging (see the top-level

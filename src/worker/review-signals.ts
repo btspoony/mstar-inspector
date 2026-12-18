@@ -2,23 +2,27 @@
  * The review-result signal outbox lane (architecture note
  * `review-result-monitoring-architecture` §4.5).
  *
- * One bounded sweep pass POSTs the due `review_signal_outbox` rows to the
- * monitoring consumer's `/signals` route. The row was made durable by migration 0167's
- * triggers, so this lane is the only sender: it never reads review facts, never
- * touches settlement state, and its outcome is the row's own delivery state.
+ * One bounded sweep pass enqueues the due `review_signal_outbox` rows onto the
+ * Cloudflare Queue producer (`REVIEW_SIGNAL_QUEUE`) as raw `review-result/v1`
+ * JSON bodies. The row was made durable by migration 0167's triggers, so this
+ * lane is the only sender: it never reads review facts, never touches
+ * settlement state, and its outcome is the row's own delivery state.
  *
- * Acknowledgement is exact (§3.5): only a 2xx whose body is
- * `{ "accepted": true, "event_id": "<uuid>" }` is a delivery. A rolled-back
- * receiver answers unknown paths with the SPA `index.html` at `200`, so "any 2xx"
- * would make a signal vanish while looking delivered. A permanent 4xx fails the
- * row; everything else retries with bounded exponential backoff until the
- * attempt cap files it `exhausted` (replayable, never silently dropped).
+ * A resolved `sendBatch` is the enqueue acknowledgement. A rejected send retries
+ * with bounded exponential backoff until the attempt cap files the row
+ * `exhausted` (replayable, never silently dropped); a malformed row is filed
+ * `failed` / `invalid-row` without touching the queue.
  *
- * Warn-only: this module never throws into `runSweep`, and no token, URL or row
- * value reaches a log line.
+ * Warn-only: this module never throws into `runSweep`, and no row value or
+ * driver message reaches a log line unredacted.
  */
-import { buildReviewSignalBody, type ReviewSignalRow } from "../contracts/review-signal";
-import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
+import type { Queue } from "@cloudflare/workers-types";
+import {
+  buildReviewSignalBody,
+  type ReviewSignalBody,
+  type ReviewSignalRow,
+} from "../contracts/review-signal";
+import { redactSecrets } from "../pipeline/redact";
 import type { D1Like } from "../store/types";
 
 /**
@@ -49,29 +53,27 @@ const REVIEW_SIGNAL_DETAIL_MAX = 500;
 
 /**
  * The lane's settings. I-3 supplies the stored values; until then the documented
- * defaults apply. `webhookTimeoutMs` is the sweep's existing bounded POST timeout,
- * passed through so the lane reuses one tunable instead of inventing a second.
+ * defaults apply.
  */
 export type ReviewSignalSettings = {
   retryMs: number;
   maxAttempts: number;
   outboxCap: number;
-  webhookTimeoutMs: number;
 };
 
 export const REVIEW_SIGNAL_DEFAULT_SETTINGS: ReviewSignalSettings = Object.freeze({
   retryMs: REVIEW_SIGNAL_RETRY_DEFAULT_MS,
   maxAttempts: REVIEW_SIGNAL_MAX_ATTEMPTS_DEFAULT,
   outboxCap: REVIEW_SIGNAL_OUTBOX_CAP_DEFAULT,
-  webhookTimeoutMs: 3_000,
 });
 
-/** Where and with which source credential the lane posts. Both are Worker secrets. */
+/** The optional queue producer the lane enqueues into. */
 export type ReviewSignalDeps = {
-  url: string;
-  token: string;
-  fetchImpl?: typeof fetch;
+  queue: Queue<ReviewSignalBody>;
 };
+
+/** Cloudflare Queues' per-`sendBatch` message cap; a larger due set is chunked. */
+export const REVIEW_SIGNAL_QUEUE_BATCH_MAX = 100;
 
 /**
  * The lane's two warn payloads: one summary per busy sweep (a quiet sweep says
@@ -93,82 +95,10 @@ export type ReviewSignalLog = {
 
 export type ReviewSignalFlushCounts = { sent: number; failed: number; exhausted: number };
 
-/**
- * One POST's classification. `permanent` carries the receiver's own closed
- * category token (bounded here, `unknown` when absent or unreadable) so the
- * stored `last_error` stays a fixed token, never server text.
- */
-type SignalOutcome =
-  | { kind: "accepted" }
-  | { kind: "permanent"; status: number; category: string }
-  | { kind: "retry" };
-
-const CATEGORY = /^[a-z][a-z0-9-]{0,63}$/;
-
-async function readCategory(response: Response): Promise<string> {
-  try {
-    const parsed = JSON.parse(await response.text()) as unknown;
-    if (parsed === null || typeof parsed !== "object" || !("category" in parsed)) return "unknown";
-    const category = parsed.category;
-    return typeof category === "string" && CATEGORY.test(category) ? category : "unknown";
-  } catch {
-    return "unknown";
-  }
-}
-
-/**
- * A 2xx is a delivery only with the exact accepted body (§3.5). Anything else —
- * including the receiver's SPA fallback at `200` — is retried.
- */
-function isAcceptedBody(text: string): boolean {
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (parsed === null || typeof parsed !== "object") return false;
-    if (!("accepted" in parsed) || parsed.accepted !== true) return false;
-    return "event_id" in parsed && typeof parsed.event_id === "string" && parsed.event_id.length > 0;
-  } catch {
-    return false;
-  }
-}
-
-async function postSignal(
-  deps: ReviewSignalDeps,
-  settings: ReviewSignalSettings,
-  body: object,
-): Promise<SignalOutcome> {
-  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
-  let response: Response;
-  try {
-    response = await fetchImpl(deps.url, {
-      method: "POST",
-      headers: { authorization: `Bearer ${deps.token}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(settings.webhookTimeoutMs),
-    });
-  } catch {
-    // Network error, timeout, DNS: not persisted anywhere — retry.
-    return { kind: "retry" };
-  }
-  // A rejected body is permanent: the receiver never echoes the body, and no
-  // retry can change the producer's own bytes. The category is optional.
-  if (response.status === 400 || response.status === 413 || response.status === 422) {
-    return { kind: "permanent", status: response.status, category: await readCategory(response) };
-  }
-  // 401, 429 and every 5xx are transient from the producer's side (a rotated
-  // credential, a rate limit, a receiver deploy). So is a 2xx that is not the
-  // accepted JSON.
-  if (!response.ok) return { kind: "retry" };
-  try {
-    return isAcceptedBody(await response.text()) ? { kind: "accepted" } : { kind: "retry" };
-  } catch {
-    return { kind: "retry" };
-  }
-}
-
-/** Exact-match both secrets, then the generic shapes, then cap the line. */
-function signalDetail(error: unknown, deps: ReviewSignalDeps): string {
+/** The generic secret-shape redaction, then cap the line. */
+function signalDetail(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  const detail = redactExactSecrets(redactSecrets(raw), [deps.token, deps.url]);
+  const detail = redactSecrets(raw);
   return detail.length <= REVIEW_SIGNAL_DETAIL_MAX
     ? detail
     : `${detail.slice(0, REVIEW_SIGNAL_DETAIL_MAX - 1)}…`;
@@ -311,7 +241,6 @@ export type ReviewSignalBackfillCounts = {
  */
 export async function backfillReviewSignals(
   db: D1Like,
-  deps: ReviewSignalDeps,
   input: { fromMs: number; toMs: number; cap: number },
   log: ReviewSignalLog,
 ): Promise<ReviewSignalBackfillCounts> {
@@ -337,7 +266,7 @@ export async function backfillReviewSignals(
     counts.unowned_failures = unowned.meta.changes;
   } catch (error) {
     log.warn(
-      { event: "review_signal_outbox_failed", detail: signalDetail(error, deps) },
+      { event: "review_signal_outbox_failed", detail: signalDetail(error) },
       "review signal backfill failed — the window stays configured for the next tick",
     );
   }
@@ -357,12 +286,13 @@ export async function backfillReviewSignals(
 }
 
 /**
- * Post the due outbox rows, bounded by `settings.outboxCap`.
+ * Enqueue the due outbox rows, bounded by `settings.outboxCap`.
  *
  * Every row moves through exactly one transition, guarded by `state = 'pending'`
  * so an overlapping sweep cannot rewrite a row this pass already resolved:
- * accepted → `sent`; a permanent rejection or a malformed row → `failed`; anything
- * else → one bounded backoff step, then `failed` / `exhausted` at the cap.
+ * enqueued → `sent`; a malformed row → `failed` / `invalid-row`; a rejected
+ * `sendBatch` chunk → one bounded backoff step, then `failed` / `exhausted` at
+ * the cap. The batch is chunked at Cloudflare Queues' own 100-message cap.
  *
  * Never throws: a D1 fault or an unexpected defect degrades to one redacted warn
  * and leaves the rows pending for the next tick. A failure here can therefore
@@ -382,6 +312,7 @@ export async function flushReviewSignalOutbox(
       .bind(settings.maxAttempts, nowMs, settings.outboxCap)
       .all<ReviewSignalRow>();
 
+    const ready: Array<{ row: ReviewSignalRow; body: ReviewSignalBody }> = [];
     for (const row of rows) {
       const built = buildReviewSignalBody(row);
       if ("refusal" in built) {
@@ -395,47 +326,50 @@ export async function flushReviewSignalOutbox(
         counts.failed += 1;
         continue;
       }
+      ready.push({ row, body: built.body });
+    }
 
-      const outcome = await postSignal(deps, settings, built.body);
-      if (outcome.kind === "accepted") {
+    for (let start = 0; start < ready.length; start += REVIEW_SIGNAL_QUEUE_BATCH_MAX) {
+      const chunk = ready.slice(start, start + REVIEW_SIGNAL_QUEUE_BATCH_MAX);
+      let enqueued = false;
+      try {
+        await deps.queue.sendBatch(
+          chunk.map(({ body }) => ({ body, contentType: "json" as const })),
+        );
+        enqueued = true;
+      } catch {
+        enqueued = false;
+      }
+      for (const { row } of chunk) {
+        if (enqueued) {
+          await db
+            .prepare(
+              `UPDATE review_signal_outbox SET state = 'sent', sent_ms = ?
+                WHERE event_id = ? AND state = 'pending'`,
+            )
+            .bind(nowMs, row.event_id)
+            .run();
+          counts.sent += 1;
+          continue;
+        }
+
+        const attempts = row.attempts + 1;
+        const exhausted = attempts >= settings.maxAttempts;
+        const delay = Math.min(settings.retryMs * 2 ** (attempts - 1), REVIEW_SIGNAL_RETRY_CEILING_MS);
         await db
           .prepare(
-            `UPDATE review_signal_outbox SET state = 'sent', sent_ms = ?
+            `UPDATE review_signal_outbox
+                SET attempts = ?, next_attempt_ms = ?, state = ?, last_error = ?
               WHERE event_id = ? AND state = 'pending'`,
           )
-          .bind(nowMs, row.event_id)
+          .bind(attempts, nowMs + delay, exhausted ? "failed" : "pending", exhausted ? "exhausted" : null, row.event_id)
           .run();
-        counts.sent += 1;
-        continue;
+        if (exhausted) counts.exhausted += 1;
       }
-      if (outcome.kind === "permanent") {
-        await db
-          .prepare(
-            `UPDATE review_signal_outbox SET state = 'failed', last_error = ?
-              WHERE event_id = ? AND state = 'pending'`,
-          )
-          .bind(`http ${outcome.status} ${outcome.category}`, row.event_id)
-          .run();
-        counts.failed += 1;
-        continue;
-      }
-
-      const attempts = row.attempts + 1;
-      const exhausted = attempts >= settings.maxAttempts;
-      const delay = Math.min(settings.retryMs * 2 ** (attempts - 1), REVIEW_SIGNAL_RETRY_CEILING_MS);
-      await db
-        .prepare(
-          `UPDATE review_signal_outbox
-              SET attempts = ?, next_attempt_ms = ?, state = ?, last_error = ?
-            WHERE event_id = ? AND state = 'pending'`,
-        )
-        .bind(attempts, nowMs + delay, exhausted ? "failed" : "pending", exhausted ? "exhausted" : null, row.event_id)
-        .run();
-      if (exhausted) counts.exhausted += 1;
     }
   } catch (error) {
     log.warn(
-      { event: "review_signal_outbox_failed", detail: signalDetail(error, deps) },
+      { event: "review_signal_outbox_failed", detail: signalDetail(error) },
       "review signal outbox sweep failed — rows stay pending for the next tick",
     );
   }

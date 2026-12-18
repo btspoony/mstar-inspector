@@ -48,9 +48,9 @@ batch.
 | `review.comment_claim.retry_ms` | `300000` | integer `30000..3600000` | `getCommentClaimSettings` | How long a queued comment-claim waits before the sweep resends it |
 | `review.comment_claim.max_attempts` | `3` | integer `1..10` | `getCommentClaimSettings` | Outbox attempts before a comment claim expires |
 | `review.comment_claim.outbox_cap` | `20` | integer `1..100` | `getCommentClaimSettings` | Claims resent per sweep |
-| `review.signal.retry_ms` | `60000` | integer `30000..3600000` | `getReviewSignalSettings` (`src/worker/sweep.ts`, once per pass, only while both signal secrets are set) | Base of the signal sender's backoff (`retry_ms · 2^(attempts−1)`, one step capped at six hours) |
+| `review.signal.retry_ms` | `60000` | integer `30000..3600000` | `getReviewSignalSettings` (`src/worker/sweep.ts`, once per pass, only while the `REVIEW_SIGNAL_QUEUE` producer binding is present) | Base of the signal sender's backoff (`retry_ms · 2^(attempts−1)`, one step capped at six hours) |
 | `review.signal.max_attempts` | `8` | integer `1..20` | `getReviewSignalSettings` | Attempts before a signal row is filed `failed` / `exhausted` (replayable) |
-| `review.signal.outbox_cap` | `50` | integer `1..500` | `getReviewSignalSettings` | Signal rows posted per sweep; also the per-statement backfill cap |
+| `review.signal.outbox_cap` | `50` | integer `1..500` | `getReviewSignalSettings` | Signal rows enqueued per sweep; also the per-statement backfill cap |
 | `review.signal.backfill_from` | absent = off | RFC 3339 instant | `getReviewSignalSettings` | Start of the authorized backfill window. Both ends or neither; a lone end reads as a degradation with the backfill off |
 | `review.signal.backfill_to` | absent = off | RFC 3339 instant | `getReviewSignalSettings` | End of the authorized backfill window; must not precede `backfill_from` |
 | `review.seats.smallDiffMaxLines` | `120` | integer `1..20000` | `getReviewSeatSettings` | Changed-line threshold at or under which a diff takes the small-diff seat count |
@@ -249,6 +249,7 @@ business quota except as a hard upper bound.
 | `queues.consumers[…].max_batch_size` | `1` | One review per batch, so one message owns one round |
 | `queues.consumers[…].max_retries` (top level **and** `env.production`) | `5` | Five retries after the first delivery, so six deliveries (`QUEUE_MAX_ATTEMPTS` in `src/store/failure-store.ts`). Every `message.retry`, including a guard-held delay, spends one. `tests/pipeline/queue-config-contract.test.ts` locks this to `QUEUE_MAX_ATTEMPTS - 1` |
 | `queues.consumers[…].dead_letter_queue` | `review-dlq` (staging) / `review-dlq-prod` (production) | Terminal failures |
+| `queues.producers[…].queue` | `review-queue` / `review-signal-queue` (staging), `review-queue-prod` / `review-signal-queue-production` (production) | Review job queue and the optional review-result signal queue; self-hosted must create `review-signal-queue` or remove the `REVIEW_SIGNAL_QUEUE` producer entry (unbound = lane off) |
 | `vars.DEPLOYMENT_MODE` | `self-hosted` top level, `saas` in `env.production`; both workflows also pass `--var DEPLOYMENT_MODE:saas` | Deployment shape; no code default — unset/invalid fails loud |
 | `PLATFORM_OPERATORS` (Worker var, not declared in `wrangler.jsonc`) | unset = no operators | Bound on every deploy from the GitHub repository variable `vars.PLATFORM_OPERATORS` via `--var` |
 
@@ -286,8 +287,10 @@ inventory; per-key notes in `.env.example`):
 | `DASHBOARD_SESSION_SECRET` | dashboard session/state cookie HMAC key | yes, for sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | user OAuth login App secret | yes, for sign-in |
 | `ALERT_WEBHOOK_URL` | ops sweep alert webhook; unset = log-only alerting | no (deleted from the Worker when unset) |
-| `OPS_CONSOLE_SIGNAL_URL` | external monitoring endpoint for review-result signals; unset = lane off | no (deleted from the Worker when unset) |
-| `OPS_CONSOLE_SIGNAL_TOKEN` | bearer credential for the `review-result` signal endpoint; the lane runs only while BOTH are set | no (deleted from the Worker when unset) |
+
+Review-result signals need no Worker secret: the optional `REVIEW_SIGNAL_QUEUE`
+queue producer binding lives in `wrangler.jsonc` (see the deploy-time layer
+above). With the binding absent the lane is a no-op.
 
 `GITHUB_OAUTH_CLIENT_ID` is a **variable**, not a secret (a client id is public),
 and `PLATFORM_OPERATORS` is a plain var — neither belongs on the secret store.

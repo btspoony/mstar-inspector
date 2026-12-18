@@ -12,13 +12,8 @@
  * Scope is every tracked file (`git ls-files`): generated outputs, the
  * provider-catalog generated tree and binary files are skipped. A missing
  * git checkout or an unreadable tracked file fails closed (exit 1), never a
- * silent pass.
- *
- * Temporary Slice 1 allowlist: the legacy `OPS_CONSOLE_SIGNAL_*` configuration
- * names may survive in the files that still implement the outbox sender until
- * that sender migrates off the private push endpoint. Every other private
- * identifier is forbidden in those files too, and the allowlist disappears with
- * the legacy sender.
+ * silent pass. The guard and its negative test are exempt because they must
+ * name every banned pattern.
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -49,30 +44,6 @@ export const BOUNDARY_RULES: ReadonlyArray<{ name: string; pattern: RegExp }> = 
   },
 ];
 
-/**
- * Temporary Slice 1 allowlist: only files that still legitimately reference the
- * legacy `OPS_CONSOLE_SIGNAL_*` configuration names until Slice 2 migrates the
- * review-result signal sender. The allowance covers only those names, never any
- * other private identifier in the same file.
- */
-export const TEMPORARY_OPS_CONSOLE_SIGNAL_ALLOWLIST: Readonly<Record<string, true>> = {
-  "src/worker/env.ts": true,
-  "src/worker/index.ts": true,
-  "src/worker/review-signals.ts": true,
-  "src/worker/sweep.ts": true,
-  ".github/workflows/deploy.yml": true,
-  ".github/workflows/deploy-prod.yml": true,
-  ".env.example": true,
-  "docs/deploy.md": true,
-  "docs/runtime-configuration.md": true,
-  "docs/specs/architecture/review-result-signals.md": true,
-  ".agents/adr/implemented/architecture/2026-12-13-review-result-signal-outbox.md": true,
-  "tests/scripts/deploy-prod-workflow-guards.test.ts": true,
-  "tests/scripts/deploy-workflow-ordering.test.ts": true,
-};
-
-const LEGACY_SIGNAL_CONFIG_NAME = /OPS_CONSOLE_SIGNAL_(?:URL|TOKEN|\*)/g;
-
 /** Exact public phrases that mention a console style adjective, not a system. */
 const ALLOWED_PHRASES: Readonly<Record<string, readonly string[]>> = {
   ".agents/knowledge/best-practices/spa-hand-rolled-svg-charts.md": ["ops-console aesthetic"],
@@ -96,9 +67,6 @@ export function isSkippedPath(path: string): boolean {
 export function scanContent(path: string, content: string): BoundaryFinding[] {
   if (isSkippedPath(path)) return [];
   let text = content;
-  if (TEMPORARY_OPS_CONSOLE_SIGNAL_ALLOWLIST[path] === true) {
-    text = text.replace(LEGACY_SIGNAL_CONFIG_NAME, (match) => " ".repeat(match.length));
-  }
   for (const phrase of ALLOWED_PHRASES[path] ?? []) {
     text = text.split(phrase).join(" ".repeat(phrase.length));
   }

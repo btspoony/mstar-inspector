@@ -2,11 +2,12 @@
 
 ## Scope
 
-How Inspector turns a review's terminal fact into one durable outbox row, sends it
-to an external monitoring consumer's `/signals` route, and can backfill the previous
-seven days from facts that already exist. The consumer side (ingestion, reduction,
-incident identity, Linear delivery) is owned by the monitoring repository; this spec
-covers the producer only. The standing decisions behind it are recorded in
+How Inspector turns a review's terminal fact into one durable outbox row, enqueues
+it onto the optional Cloudflare Queue producer (`REVIEW_SIGNAL_QUEUE`), and can
+backfill the previous seven days from facts that already exist. The consumer side
+(ingestion, reduction, incident identity, Linear delivery) is owned by the
+monitoring repository; this spec covers the producer only. The standing decisions
+behind it are recorded in
 [the signal-outbox ADR](../../../.agents/adr/implemented/architecture/2026-12-13-review-result-signal-outbox.md).
 
 ## Current state
@@ -87,7 +88,7 @@ tokens, URLs) can leave Inspector.
 The builder REFUSES a row whose values fail the shapes with a closed refusal
 token (`kind`, `cause`, `stage`, `app-version`, `repository`, `pr-number`,
 `head-sha`, `instant`, `settlement`, `origin`); the sender files it `failed` /
-`invalid-row` and posts nothing.
+`invalid-row` and enqueues nothing.
 
 `event_id` is the producer idempotency key. An id the wire charset accepts is sent
 unchanged. A halt row written without a comment id names itself with a JSON
@@ -100,29 +101,30 @@ original.
 ### Sender acknowledgement and backoff
 
 The `*/15` sweep runs one sender lane after the comment-claim outbox, only while
-both `OPS_CONSOLE_SIGNAL_URL` and `OPS_CONSOLE_SIGNAL_TOKEN` are set. Each pass
-selects at most `review.signal.outbox_cap` due rows (`state = 'pending' AND
-attempts < max_attempts AND next_attempt_ms <= now`), oldest due first, and moves
-each row through exactly one transition, guarded by `state = 'pending'` so an
-overlapping sweep cannot rewrite a resolved row:
+the optional `REVIEW_SIGNAL_QUEUE` producer binding is present. The lane sends
+each due row's raw `ReviewSignalBody` (`review-result/v1`, no wrapper envelope and
+no HTTP token) to the Cloudflare Queue: staging binds `review-signal-queue` and
+production binds `review-signal-queue-production`. Each pass selects at most
+`review.signal.outbox_cap` due rows (`state = 'pending' AND attempts <
+max_attempts AND next_attempt_ms <= now`), oldest due first, and moves each row
+through exactly one transition, guarded by `state = 'pending'` so an overlapping
+sweep cannot rewrite a resolved row:
 
 | Outcome | Row |
 |---|---|
-| `2xx` whose body parses to `{"accepted": true, "event_id": "<non-empty string>"}` | `sent`, `sent_ms = now` |
-| `400` / `413` / `422` | `failed`, `last_error = "http <status> <category>"` (the receiver's category when it is a closed token, else `unknown`) |
-| `401`, `429`, `5xx`, any other `2xx`, a timeout or a network error | `attempts += 1`, `next_attempt_ms = now + min(retry_ms · 2^(attempts−1), 6 h)`; at `max_attempts` also `failed` / `exhausted` |
+| `sendBatch` resolves (raw body messages, chunks of at most 100) | `sent`, `sent_ms = now` |
+| a row refused by `buildReviewSignalBody` | `failed`, `last_error = "invalid-row"` |
+| `sendBatch` rejects | `attempts += 1`, `next_attempt_ms = now + min(retry_ms · 2^(attempts−1), 6 h)`; at `max_attempts` also `failed` / `exhausted` |
 
-A 2xx is a delivery ONLY with that exact body: a rolled-back receiver answers an
-unknown path with the SPA `index.html` at `200`, so "any 2xx" would make a signal
-vanish while looking delivered. The six-hour ceiling is a protocol bound, not a
-tunable.
+The two environments use distinct queues; the consumer derives the environment
+from the queue name, while `event_id` remains the row's stable producer
+idempotency key. The six-hour ceiling is a protocol bound, not a tunable.
 
 The lane is warn-only. It logs one `review_signal_outbox {sent, failed,
 exhausted}` summary per busy pass (a quiet pass says nothing) and one
 `review_signal_outbox_failed {detail}` when a pass cannot complete; the detail is
-the generic redaction plus an exact-match of the token and the endpoint, capped at
-500 characters. A fault never changes `runSweep`'s result, a review outcome or a
-settlement.
+the generic secret-shape redaction capped at 500 characters. A fault never changes
+`runSweep`'s result, a review outcome or a settlement.
 
 ### Seven-day backfill
 
@@ -164,9 +166,10 @@ re-selecting the head), and honest: `app_version = 'unknown'`,
 failure rows an earlier statement wrote. Nothing is inferred and no review is
 replayed: only facts that are already terminal are selected.
 
-The lane runs only while `review.signal.backfill_from` and
-`review.signal.backfill_to` are both set and the settings read is not degraded.
-The operator clears both afterwards; an empty instant deletes its row.
+The lane runs only while the `REVIEW_SIGNAL_QUEUE` producer binding is present,
+`review.signal.backfill_from` and `review.signal.backfill_to` are both set, and
+the settings read is not degraded. The operator clears both afterwards; an
+empty instant deletes its row.
 
 ### Operator settings
 
@@ -194,9 +197,10 @@ sweep's existing POST bound.
 
 - **Old Inspector, new schema** — pre-0167 inserts omit `app_version` → `NULL` →
   `unknown`. Nothing else changes shape.
-- **Sender off (no secrets, or a receiver rolled back)** — rows accumulate
-  `pending`; a 2xx from the SPA fallback is a retry, never a delivery. Rows file
-  `failed` / `exhausted` only at the attempt cap and stay replayable.
+- **Sender off (no queue binding)** — rows accumulate `pending`; rows file
+  `failed` / `exhausted` only at the attempt cap and stay replayable. A
+  self-hosted deployment that keeps the top-level `REVIEW_SIGNAL_QUEUE` producer
+  entry must create `review-signal-queue` first or remove that entry.
 - **Backfill** — `INSERT OR IGNORE` plus the `NOT EXISTS` guard shares one event
   id with the live triggers, so a fact captured live is never duplicated and a
   backfilled fact is never re-sent as a new signal.

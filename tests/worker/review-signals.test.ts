@@ -1,14 +1,15 @@
 /**
  * The review-result signal lane and its wire contract.
  *
- * Every acknowledgement class the receiver can answer is pinned here: only the
- * exact `{"accepted":true,"event_id":"…"}` body is a delivery, a rolled-back
- * receiver's SPA `200` is a retry, a permanent 4xx fails the row, and every
- * transient answer takes one bounded backoff step until the cap. The lane must
- * never throw, and neither the source token nor the endpoint may reach a log.
+ * The lane enqueues the raw `review-result/v1` envelope onto the optional queue
+ * producer: a resolved `sendBatch` is the enqueue acknowledgement, a rejected
+ * chunk takes one bounded backoff step until the cap, and a malformed row is
+ * filed `invalid-row` without touching the queue. The lane must never throw,
+ * and driver text in a warn detail is redacted.
  */
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import type { Queue } from "@cloudflare/workers-types";
 import { REDACTED } from "../../src/pipeline/redact";
 import {
   DERIVED_EVENT_ID_PREFIX,
@@ -28,8 +29,6 @@ import {
 } from "../../src/worker/review-signals";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
-const URL = "https://console.example.com/signals";
-const TOKEN = "signal_test_source_token_000000000000";
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const CREATED_MS = 1_760_000_000_000;
 const RECORDED_MS = CREATED_MS + 43_000;
@@ -51,7 +50,7 @@ const ROW: ReviewSignalRow = {
   attempts: 0,
 };
 
-const SETTINGS: ReviewSignalSettings = { ...REVIEW_SIGNAL_DEFAULT_SETTINGS, webhookTimeoutMs: 250 };
+const SETTINGS: ReviewSignalSettings = { ...REVIEW_SIGNAL_DEFAULT_SETTINGS };
 
 function insertRow(db: TestD1, overrides: Partial<ReviewSignalRow> & { nextAttemptMs?: number; state?: string } = {}): void {
   const row = { ...ROW, ...overrides };
@@ -101,27 +100,25 @@ function outboxRow(db: TestD1, eventId: string): {
   };
 }
 
-type FetchCall = { url: string; init: RequestInit };
+type QueueCall = { messages: Array<{ body: ReviewSignalBody; contentType?: string }> };
 
-/** A recording fetch double: the handler answers, every call is captured. */
-function stubFetch(handler: (call: FetchCall) => Response | Promise<Response>): {
-  fetchImpl: typeof fetch;
-  calls: FetchCall[];
+/** A recording queue double: the handler answers, every sendBatch call is captured. */
+function stubQueue(handler: (call: QueueCall) => void | Promise<void> = () => {}): {
+  queue: Queue<ReviewSignalBody>;
+  calls: QueueCall[];
 } {
-  const calls: FetchCall[] = [];
-  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
-    const call = { url: String(input), init: init ?? {} };
-    calls.push(call);
-    return handler(call);
-  }) as typeof fetch;
-  return { fetchImpl, calls };
-}
-
-function accepted(status = 202): Response {
-  return new Response(JSON.stringify({ accepted: true, event_id: "d3a0d3f4-0000-4000-8000-000000000000" }), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+  const calls: QueueCall[] = [];
+  const queue = {
+    send: async () => ({ metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } }),
+    sendBatch: async (messages: Iterable<{ body: ReviewSignalBody; contentType?: string }>) => {
+      const call: QueueCall = { messages: [...messages] };
+      calls.push(call);
+      await handler(call);
+      return { metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } };
+    },
+    metrics: async () => ({ backlogCount: 0, backlogBytes: 0 }),
+  } as unknown as Queue<ReviewSignalBody>;
+  return { queue, calls };
 }
 
 type LogCall = { fields: ReviewSignalLogFields; msg?: string };
@@ -133,15 +130,10 @@ function captureLog(): { log: { warn: (fields: ReviewSignalLogFields, msg?: stri
 
 async function flush(
   db: TestD1,
-  fetchImpl: typeof fetch,
+  queue: Queue<ReviewSignalBody>,
   settings: ReviewSignalSettings = SETTINGS,
 ): Promise<{ sent: number; failed: number; exhausted: number }> {
-  return flushReviewSignalOutbox(
-    db,
-    { url: URL, token: TOKEN, fetchImpl },
-    settings,
-    captureLog().log,
-  );
+  return flushReviewSignalOutbox(db, { queue }, settings, captureLog().log);
 }
 
 describe("buildReviewSignalBody", () => {
@@ -234,23 +226,22 @@ describe("buildReviewSignalBody", () => {
 });
 
 describe("flushReviewSignalOutbox", () => {
-  test("the exact accepted body marks the row sent and posts the envelope with the source token", async () => {
+  test("a resolved sendBatch marks the row sent and enqueues the exact raw envelope", async () => {
     const db = createMigratedTestD1();
     insertRow(db);
-    const { fetchImpl, calls } = stubFetch(() => accepted());
+    const { queue, calls } = stubQueue();
     const log = captureLog();
 
-    const counts = await flushReviewSignalOutbox(db, { url: URL, token: TOKEN, fetchImpl }, SETTINGS, log.log);
+    const counts = await flushReviewSignalOutbox(db, { queue }, SETTINGS, log.log);
 
     expect(counts).toEqual({ sent: 1, failed: 0, exhausted: 0 });
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe(URL);
-    expect(calls[0]!.init.method).toBe("POST");
-    expect((calls[0]!.init.headers as Record<string, string>).authorization).toBe(`Bearer ${TOKEN}`);
-    expect((calls[0]!.init.headers as Record<string, string>)["content-type"]).toBe("application/json");
+    expect(calls[0]!.messages).toHaveLength(1);
     const built = buildReviewSignalBody(ROW);
     if (!("body" in built)) throw new Error("the fixture row must build");
-    expect(JSON.parse(String(calls[0]!.init.body))).toEqual(built.body);
+    // Raw `ReviewSignalBody` as the message body — no wrapper envelope.
+    expect(calls[0]!.messages[0]).toEqual({ body: built.body, contentType: "json" });
+    expect(Object.keys(calls[0]!.messages[0]!.body).sort()).toEqual(Object.keys(built.body).sort());
     expect(outboxRow(db, "attempt-1")).toMatchObject({ state: "sent", attempts: 0, last_error: null });
     expect(outboxRow(db, "attempt-1").sent_ms).toEqual(expect.any(Number));
     expect(log.calls.map((call) => call.fields)).toEqual([
@@ -258,139 +249,60 @@ describe("flushReviewSignalOutbox", () => {
     ]);
   });
 
-  test("a 2xx that is the SPA index.html is a retry, never a delivery", async () => {
+  test("a rejected sendBatch is a retry for every row in the chunk, and a quiet pass logs nothing", async () => {
     const db = createMigratedTestD1();
     insertRow(db);
-    const { fetchImpl } = stubFetch(
-      () => new Response("<!doctype html><html></html>", { status: 200, headers: { "content-type": "text/html" } }),
-    );
+    insertRow(db, { event_id: "attempt-2" });
+    const { queue, calls } = stubQueue(() => {
+      throw new Error("queue producer unavailable");
+    });
+    const log = captureLog();
     const before = Date.now();
 
-    const counts = await flush(db, fetchImpl);
+    const counts = await flushReviewSignalOutbox(db, { queue }, SETTINGS, log.log);
     const after = Date.now();
 
     expect(counts).toEqual({ sent: 0, failed: 0, exhausted: 0 });
-    const row = outboxRow(db, "attempt-1");
-    expect(row).toMatchObject({ state: "pending", attempts: 1, sent_ms: null, last_error: null });
-    expect(row.next_attempt_ms).toBeGreaterThanOrEqual(before + SETTINGS.retryMs);
-    expect(row.next_attempt_ms).toBeLessThanOrEqual(after + SETTINGS.retryMs);
-  });
-
-  test("a 2xx with a different JSON body is a retry too", async () => {
-    const db = createMigratedTestD1();
-    insertRow(db);
-    const { fetchImpl } = stubFetch(() => Response.json({ accepted: true }, { status: 202 }));
-    await flush(db, fetchImpl);
-    expect(outboxRow(db, "attempt-1")).toMatchObject({ state: "pending", attempts: 1 });
-  });
-
-  test("a permanent rejection files the row failed with the Console's category token", async () => {
-    const db = createMigratedTestD1();
-    insertRow(db);
-    insertRow(db, { event_id: "attempt-2" });
-    insertRow(db, { event_id: "attempt-3" });
-    const categories = new Map([
-      [400, Response.json({ category: "invalid-cause" }, { status: 400 })],
-      [413, Response.json({}, { status: 413 })],
-      [422, new Response("not json", { status: 422 })],
-    ]);
-    let index = 0;
-    const { fetchImpl } = stubFetch(() => {
-      const response = [...categories.values()][index++]!;
-      return response;
-    });
-
-    await flush(db, fetchImpl);
-
-    expect(outboxRow(db, "attempt-1")).toMatchObject({
-      state: "failed",
-      last_error: "http 400 invalid-cause",
-      attempts: 0,
-    });
-    // A missing or unreadable category degrades to the fixed `unknown` token,
-    // never to server text.
-    expect(outboxRow(db, "attempt-2").last_error).toBe("http 413 unknown");
-    expect(outboxRow(db, "attempt-3").last_error).toBe("http 422 unknown");
-  });
-
-  test("401, 429 and 5xx are transient: one backoff step, doubling with the attempt count", async () => {
-    const db = createMigratedTestD1();
-    insertRow(db, { event_id: "attempt-first", attempts: 0 });
-    insertRow(db, { event_id: "attempt-second", attempts: 1 });
-    for (const status of [401]) {
-      const { fetchImpl } = stubFetch(() => new Response(null, { status }));
-      const before = Date.now();
-      await flush(db, fetchImpl);
-      const after = Date.now();
-      expect(outboxRow(db, "attempt-first").next_attempt_ms).toBeGreaterThanOrEqual(before + SETTINGS.retryMs);
-      expect(outboxRow(db, "attempt-first").next_attempt_ms).toBeLessThanOrEqual(after + SETTINGS.retryMs);
-      expect(outboxRow(db, "attempt-second").next_attempt_ms).toBeGreaterThanOrEqual(before + 2 * SETTINGS.retryMs);
-      expect(outboxRow(db, "attempt-second").next_attempt_ms).toBeLessThanOrEqual(after + 2 * SETTINGS.retryMs);
-    }
-    for (const status of [429, 500, 503]) {
-      const retryDb = createMigratedTestD1();
-      insertRow(retryDb);
-      const { fetchImpl } = stubFetch(() => new Response(null, { status }));
-      await flush(retryDb, fetchImpl);
-      expect(outboxRow(retryDb, "attempt-1")).toMatchObject({ state: "pending", attempts: 1 });
-    }
-  });
-
-  test("a network throw is a retry for every row it hits, and a quiet pass logs nothing", async () => {
-    const db = createMigratedTestD1();
-    insertRow(db);
-    insertRow(db, { event_id: "attempt-2" });
-    const { fetchImpl, calls } = stubFetch(() => {
-      throw new Error(`connect failed for ${URL} using ${TOKEN}`);
-    });
-    const log = captureLog();
-
-    const counts = await flushReviewSignalOutbox(db, { url: URL, token: TOKEN, fetchImpl }, SETTINGS, log.log);
-
-    expect(counts).toEqual({ sent: 0, failed: 0, exhausted: 0 });
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages).toHaveLength(2);
     expect(outboxRow(db, "attempt-1")).toMatchObject({ state: "pending", attempts: 1, last_error: null });
     expect(outboxRow(db, "attempt-2")).toMatchObject({ state: "pending", attempts: 1 });
+    expect(outboxRow(db, "attempt-1").next_attempt_ms).toBeGreaterThanOrEqual(before + SETTINGS.retryMs);
+    expect(outboxRow(db, "attempt-1").next_attempt_ms).toBeLessThanOrEqual(after + SETTINGS.retryMs);
     expect(log.calls).toEqual([]);
   });
 
-  test("a thrown fetch is a retry and a D1 row fault degrades to one redacted warn", async () => {
+  test("one backoff step doubles with the attempt count and never exceeds the six-hour ceiling", async () => {
     const db = createMigratedTestD1();
-    insertRow(db);
-    const { fetchImpl } = stubFetch(() => {
-      throw new Error(`network down: ${URL} rejected ${TOKEN}`);
+    insertRow(db, { event_id: "attempt-first", attempts: 0 });
+    insertRow(db, { event_id: "attempt-second", attempts: 1 });
+    const { queue } = stubQueue(() => {
+      throw new Error("queue down");
     });
-    const log = captureLog();
+    const before = Date.now();
+    await flush(db, queue);
+    const after = Date.now();
+    expect(outboxRow(db, "attempt-first").next_attempt_ms).toBeGreaterThanOrEqual(before + SETTINGS.retryMs);
+    expect(outboxRow(db, "attempt-first").next_attempt_ms).toBeLessThanOrEqual(after + SETTINGS.retryMs);
+    expect(outboxRow(db, "attempt-second").next_attempt_ms).toBeGreaterThanOrEqual(before + 2 * SETTINGS.retryMs);
+    expect(outboxRow(db, "attempt-second").next_attempt_ms).toBeLessThanOrEqual(after + 2 * SETTINGS.retryMs);
 
-    await flushReviewSignalOutbox(db, { url: URL, token: TOKEN, fetchImpl }, SETTINGS, log.log);
-    expect(outboxRow(db, "attempt-1")).toMatchObject({ state: "pending", attempts: 1 });
-
-    // A store that throws mid-row: the lane answers a warn, never an exception.
-    const brokenDb = {
-      prepare: () => {
-        throw new Error(`D1 unavailable for ${URL} token ${TOKEN}`);
-      },
-      batch: async () => [],
-    };
-    await flushReviewSignalOutbox(
-      brokenDb as never,
-      { url: URL, token: TOKEN, fetchImpl },
-      SETTINGS,
-      log.log,
-    );
-    const failure = log.calls.at(-1)!;
-    expect(failure.fields).toMatchObject({ event: "review_signal_outbox_failed" });
-    const detail = (failure.fields as { detail: string }).detail;
-    expect(detail).toContain(REDACTED);
-    expect(detail).not.toContain(TOKEN);
-    expect(detail).not.toContain(URL);
+    const ceilingDb = createMigratedTestD1();
+    insertRow(ceilingDb, { attempts: 10 });
+    const ceilingBefore = Date.now();
+    await flush(ceilingDb, queue, { ...SETTINGS, maxAttempts: 20 });
+    const row = outboxRow(ceilingDb, "attempt-1");
+    expect(row.next_attempt_ms - ceilingBefore).toBeLessThanOrEqual(REVIEW_SIGNAL_RETRY_CEILING_MS + 1_000);
+    expect(row.next_attempt_ms - ceilingBefore).toBeGreaterThan(REVIEW_SIGNAL_RETRY_CEILING_MS - 1_000);
   });
 
   test("the attempt cap files the row failed / exhausted", async () => {
     const db = createMigratedTestD1();
     insertRow(db, { attempts: 7 });
-    const { fetchImpl } = stubFetch(() => new Response(null, { status: 503 }));
-    const counts = await flush(db, fetchImpl);
+    const { queue } = stubQueue(() => {
+      throw new Error("queue down");
+    });
+    const counts = await flush(db, queue);
     expect(counts).toEqual({ sent: 0, failed: 0, exhausted: 1 });
     expect(outboxRow(db, "attempt-1")).toMatchObject({
       state: "failed",
@@ -399,42 +311,34 @@ describe("flushReviewSignalOutbox", () => {
     });
   });
 
-  test("one backoff step never exceeds the six-hour ceiling", async () => {
+  test("a malformed row is failed as invalid-row and never sent, while valid rows still enqueue", async () => {
     const db = createMigratedTestD1();
-    insertRow(db, { attempts: 10 });
-    const { fetchImpl } = stubFetch(() => new Response(null, { status: 503 }));
-    const before = Date.now();
-    await flush(db, fetchImpl, { ...SETTINGS, maxAttempts: 20 });
-    const row = outboxRow(db, "attempt-1");
-    expect(row.next_attempt_ms - before).toBeLessThanOrEqual(REVIEW_SIGNAL_RETRY_CEILING_MS + 1_000);
-    expect(row.next_attempt_ms - before).toBeGreaterThan(REVIEW_SIGNAL_RETRY_CEILING_MS - 1_000);
+    insertRow(db, { event_id: "attempt-valid" });
+    insertRow(db, { event_id: "attempt-bad", owner: "" });
+    const { queue, calls } = stubQueue();
+
+    const counts = await flush(db, queue);
+
+    expect(counts).toEqual({ sent: 1, failed: 1, exhausted: 0 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages.map((message) => message.body.event_id)).toEqual(["attempt-valid"]);
+    expect(outboxRow(db, "attempt-bad")).toMatchObject({ state: "failed", last_error: "invalid-row" });
+    expect(outboxRow(db, "attempt-valid").state).toBe("sent");
   });
 
-  test("a halt row whose id is a JSON delivery key is posted under its derived id", async () => {
+  test("a halt row whose id is a JSON delivery key is enqueued under its derived id", async () => {
     const db = createMigratedTestD1();
     const haltId = 'rf:paused:["123","acme","widgets",7,null,null,null,null,null,"app"]';
     insertRow(db, { event_id: haltId });
-    const { fetchImpl, calls } = stubFetch(() => accepted());
+    const { queue, calls } = stubQueue();
 
-    expect(await flush(db, fetchImpl)).toEqual({ sent: 1, failed: 0, exhausted: 0 });
-    const posted = JSON.parse(String(calls[0]!.init.body)) as { event_id: string };
+    expect(await flush(db, queue)).toEqual({ sent: 1, failed: 0, exhausted: 0 });
+    const queued = calls[0]!.messages[0]!.body;
     // The derived id is computed here independently of the module under test.
-    expect(posted.event_id).toBe(
+    expect(queued.event_id).toBe(
       `${DERIVED_EVENT_ID_PREFIX}${createHash("sha256").update(haltId).digest("hex")}`,
     );
     expect(outboxRow(db, haltId)).toMatchObject({ state: "sent", last_error: null });
-  });
-
-  test("a malformed row is failed as invalid-row without a POST", async () => {
-    const db = createMigratedTestD1();
-    insertRow(db, { owner: "" });
-    const { fetchImpl, calls } = stubFetch(() => accepted());
-
-    const counts = await flush(db, fetchImpl);
-
-    expect(counts).toEqual({ sent: 0, failed: 1, exhausted: 0 });
-    expect(calls).toHaveLength(0);
-    expect(outboxRow(db, "attempt-1")).toMatchObject({ state: "failed", last_error: "invalid-row" });
   });
 
   test("the cap bounds one pass, oldest due first, and leaves the rest pending", async () => {
@@ -442,14 +346,38 @@ describe("flushReviewSignalOutbox", () => {
     insertRow(db, { event_id: "attempt-c", nextAttemptMs: 3 });
     insertRow(db, { event_id: "attempt-a", nextAttemptMs: 1 });
     insertRow(db, { event_id: "attempt-b", nextAttemptMs: 2 });
-    const { fetchImpl, calls } = stubFetch(() => accepted());
+    const { queue, calls } = stubQueue();
 
-    await flush(db, fetchImpl, { ...SETTINGS, outboxCap: 2 });
+    await flush(db, queue, { ...SETTINGS, outboxCap: 2 });
 
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages.map((message) => message.body.event_id)).toEqual(["attempt-a", "attempt-b"]);
     expect(outboxRow(db, "attempt-a").state).toBe("sent");
     expect(outboxRow(db, "attempt-b").state).toBe("sent");
     expect(outboxRow(db, "attempt-c")).toMatchObject({ state: "pending", attempts: 0 });
+  });
+
+  test("sendBatch chunks at the 100-message queue limit and partial chunk failure retries only that chunk", async () => {
+    const db = createMigratedTestD1();
+    for (let index = 0; index < 105; index++) {
+      insertRow(db, { event_id: `attempt-${String(index).padStart(3, "0")}` });
+    }
+    let call = 0;
+    const { queue, calls } = stubQueue(() => {
+      call += 1;
+      if (call === 2) throw new Error("second chunk rejected");
+    });
+
+    const counts = await flush(db, queue, { ...SETTINGS, outboxCap: 105 });
+
+    expect(calls.map((entry) => entry.messages.length)).toEqual([100, 5]);
+    expect(counts).toEqual({ sent: 100, failed: 0, exhausted: 0 });
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM review_signal_outbox WHERE state = 'sent'").get(),
+    ).toEqual({ n: 100 });
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM review_signal_outbox WHERE state = 'pending' AND attempts = 1").get(),
+    ).toEqual({ n: 5 });
   });
 
   test("rows that are not due, or already at the cap, are not selected", async () => {
@@ -457,19 +385,40 @@ describe("flushReviewSignalOutbox", () => {
     insertRow(db, { event_id: "attempt-later", nextAttemptMs: Date.now() + 60_000 });
     insertRow(db, { event_id: "attempt-capped", attempts: 8 });
     insertRow(db, { event_id: "attempt-sent", state: "sent" });
-    const { fetchImpl, calls } = stubFetch(() => accepted());
+    const { queue, calls } = stubQueue();
 
-    expect(await flush(db, fetchImpl)).toEqual({ sent: 0, failed: 0, exhausted: 0 });
+    expect(await flush(db, queue)).toEqual({ sent: 0, failed: 0, exhausted: 0 });
     expect(calls).toHaveLength(0);
   });
 
-  test("a quiet sweep logs nothing", async () => {
+  test("a quiet sweep logs nothing and never calls the queue", async () => {
     const db = createMigratedTestD1();
-    const { fetchImpl, calls } = stubFetch(() => accepted());
+    const { queue, calls } = stubQueue();
     const log = captureLog();
-    await flushReviewSignalOutbox(db, { url: URL, token: TOKEN, fetchImpl }, SETTINGS, log.log);
+    await flushReviewSignalOutbox(db, { queue }, SETTINGS, log.log);
     expect(calls).toHaveLength(0);
     expect(log.calls).toEqual([]);
+  });
+
+  test("a D1 fault degrades to one redacted warn and never throws", async () => {
+    const log = captureLog();
+    const { queue, calls } = stubQueue();
+    const secret = "secret-value-1234567890";
+    const brokenDb = {
+      prepare: () => {
+        throw new Error(`D1 unavailable: Authorization: Bearer ${secret}`);
+      },
+      batch: async () => [],
+    };
+    await flushReviewSignalOutbox(brokenDb as never, { queue }, SETTINGS, log.log);
+    const failure = log.calls.at(-1)!;
+    expect(failure.fields).toMatchObject({ event: "review_signal_outbox_failed" });
+    if (!("detail" in failure.fields) || typeof failure.fields.detail !== "string") {
+      throw new Error("expected a review_signal_outbox_failed detail field");
+    }
+    expect(failure.fields.detail).toContain(REDACTED);
+    expect(failure.fields.detail).not.toContain(secret);
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -594,7 +543,7 @@ describe("backfillReviewSignals", () => {
     successes: number;
     unowned_failures: number;
   }> {
-    return backfillReviewSignals(db, { url: URL, token: TOKEN }, { fromMs: FROM_MS, toMs: TO_MS, cap }, log.log);
+    return backfillReviewSignals(db, { fromMs: FROM_MS, toMs: TO_MS, cap }, log.log);
   }
 
   test("backfills the settled failures inside the window with the unknown version", async () => {
@@ -808,20 +757,22 @@ describe("backfillReviewSignals", () => {
 
   test("a D1 fault degrades to one redacted warn and writes nothing", async () => {
     const log = captureLog();
+    const secret = "secret-value-1234567890";
     const broken = {
       prepare() {
-        throw new Error(`D1 unavailable at ${URL} with ${TOKEN}`);
+        throw new Error(`D1 unavailable: Authorization: Bearer ${secret}`);
       },
       batch: async () => [],
     };
     expect(
-      await backfillReviewSignals(broken as never, { url: URL, token: TOKEN }, { fromMs: FROM_MS, toMs: TO_MS, cap: 50 }, log.log),
+      await backfillReviewSignals(broken as never, { fromMs: FROM_MS, toMs: TO_MS, cap: 50 }, log.log),
     ).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 0 });
     const failure = log.calls.at(-1)!;
     expect(failure.fields).toMatchObject({ event: "review_signal_outbox_failed" });
-    const detail = (failure.fields as { detail: string }).detail;
-    expect(detail).toContain(REDACTED);
-    expect(detail).not.toContain(TOKEN);
-    expect(detail).not.toContain(URL);
+    if (!("detail" in failure.fields) || typeof failure.fields.detail !== "string") {
+      throw new Error("expected a review_signal_outbox_failed detail field");
+    }
+    expect(failure.fields.detail).toContain(REDACTED);
+    expect(failure.fields.detail).not.toContain(secret);
   });
 });

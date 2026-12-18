@@ -54,11 +54,10 @@ Deployment shape that matters: **SaaS multi-tenant (`DEPLOYMENT_MODE=saas`)** **
   human-readable sentence. The outbox row is a snapshot of identifiers only; the
   triggers that write it cannot throw on a valid row, so a malformed source is
   refused by the sender (`failed` / `invalid-row`) rather than at the write point.
-- The signal receiver endpoint and its bearer source credential are two optional
-  Worker secrets: absent = the lane is off, neither is ever logged, both are
-  exact-redacted from every warn detail, and only an authorized source token can
-  post to `/signals` (the deployment token never admits a signal; receiver-side).
-  The seven-day backfill selects only facts already durable in D1 and reports every
+- The signal receiver is the optional Cloudflare Queue producer binding
+  `REVIEW_SIGNAL_QUEUE`: absent = the lane is off, and the message body is the
+  same closed `review-result/v1` envelope with no token or URL attached, never
+  logged. The seven-day backfill selects only facts already durable in D1 and reports every
   historical signal as `app_version: "unknown"` — no version is inferred from a
   deploy date.
 
