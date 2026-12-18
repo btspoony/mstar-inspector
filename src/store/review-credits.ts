@@ -1,29 +1,4 @@
-/**
- * Review-execution Credit authorization: the pre-start reservation a SaaS
- * review must win before its sandbox is provisioned.
- *
- * The authorization is financial and fail-closed. Every term is read from
- * server-pinned state, never from a caller-supplied price: the RP→Credit
- * conversion and BYOK rate come from the FROZEN catalog snapshot in force for
- * the period (a later quota profile cannot move them), and the level weight
- * comes from the workspace-month quota profile, which `chargeUsage` then binds
- * for the RP fact. All of it is pinned on the hold.
- *
- * The reservation is ONE guarded INSERT in the same batch as the projection
- * refresh: it opens an `active` hold only while the entitlement, the reviewed
- * subscription period/catalog and the available balance (unexpired lots minus
- * active holds) still admit it, so two concurrent preflights cannot reserve the
- * same Credits twice and a refund or revocation between the reads and the write
- * refuses instead of charging the workspace's remaining lots.
- *
- * Self-hosted is decided before ANY billing read: the mode is the absence of
- * the commercial system, not a licence question. The operator-assigned
- * `unlimited` tier stays a non-commercial compatibility answer: no reservation,
- * no debit, and the RP fact is still recorded by the unchanged RP-only path.
- * Both non-commercial answers are decided BEFORE the executing bot's price
- * factor is required (the tier answers first; only a commercial plan needs a
- * price), and an existing reservation always replays its own pinned factor.
- */
+// see docs/specs/architecture/billing-and-credits.md § Pricing, Credit authorization and settlement, Self-hosted and non-commercial operation
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { CREDIT_MICROS_PER_CREDIT } from "../contracts/billing";
 import {
@@ -42,20 +17,13 @@ import { quotaMonth, resolveWorkspaceQuotaProfile, rpFor, type QuotaProfile } fr
 import type { D1Like, D1StatementLike } from "./types";
 import type { AuthorizedCredit, ChargeRefusal, UsageSource } from "./usage-store";
 
-/**
- * How long a pre-start reservation may sit unresolved before the sweep
- * surrenders it. A review that outlives it fails closed at its final charge —
- * the reservation is gone, so the debit has nothing to settle.
- */
 const AUTHORIZATION_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** Why a preflight refused: the shared charge vocabulary, plus entitlement. */
-export type CreditAuthorizationRefusal = ChargeRefusal | "not-entitled";
+type CreditAuthorizationRefusal = ChargeRefusal | "not-entitled";
 
 /** The preflight's answer. Only `authorized` may reach `chargeUsage`. */
 export type CreditAuthorization =
   | { kind: "self-hosted" }
-  /** The operator's non-commercial tier: RP only, no reservation, no debit. */
   | { kind: "unlimited" }
   | ({ kind: "authorized" } & AuthorizedCredit)
   | { kind: "refused"; refusal: CreditAuthorizationRefusal };
@@ -64,15 +32,9 @@ export type AuthorizeReviewExecutionInput = {
   mode: DeploymentMode;
   workspaceId: string;
   reviewId: string;
-  /** The durable attempt identity: one reservation per execution. */
   executionToken: string;
   level: ReviewLevel;
   source: UsageSource;
-  /**
-   * The executing bot's price factor, or `null` when its row cannot be read.
-   * Only a commercial execution needs it: the non-commercial answers are
-   * decided without one, and an existing reservation replays its own pin.
-   */
   multiplier: number | null;
   now?: Date;
 };
@@ -93,29 +55,16 @@ type HoldRow = {
   expires_at: string;
 };
 
-/** The frozen commercial terms a Credit price is converted with. */
 type CatalogTerms = { rpPerCredit: number; byokRateBps: number };
 
 function microsOf(value: bigint): number | null {
   return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
 }
 
-/** Round half up, once, at the final division. */
 function roundHalfUp(numerator: bigint, denominator: bigint): bigint {
   return (2n * numerator + denominator) / (2n * denominator);
 }
 
-/**
- * The pinned Credit price of one review in micro-Credits, or `null` when the
- * stored terms cannot price it (the caller refuses `price-out-of-domain`).
- *
- * Shared: `roundHalfUp(rp × 1e6 ÷ rpPerCredit)` where `rp` is the same
- * `ceil(base(level) × multiplier)` the RP ledger will record. Own-key:
- * `roundHalfUp(base(level) × 1e6 × byokRateBps ÷ (10_000 × rpPerCredit))` — the
- * owner multiplier stays 1, and a zero rate is a real free spend. The level
- * weight is the pinned quota profile's; the conversion and rate are the frozen
- * snapshot's.
- */
 function creditPriceMicros(
   source: UsageSource,
   level: ReviewLevel,
@@ -136,7 +85,6 @@ function creditPriceMicros(
   return microsOf(roundHalfUp(numerator, 10_000n * BigInt(terms.rpPerCredit)));
 }
 
-/** The frozen conversion terms of one catalog snapshot, or `null` when absent. */
 async function readCatalogTerms(db: D1Like, catalogVersionId: string): Promise<CatalogTerms | null> {
   return db
     .prepare(`SELECT rp_per_credit AS rpPerCredit, byok_rate_bps AS byokRateBps
@@ -157,7 +105,6 @@ async function readHold(db: D1Like, executionToken: string): Promise<HoldRow | n
     .first<HoldRow>();
 }
 
-/** Everything the preflight pinned; a replay must reproduce all of it. */
 type HoldPins = {
   executionToken: string;
   workspaceId: string;
@@ -171,18 +118,6 @@ type HoldPins = {
   subscriptionRef: string | null;
 };
 
-/**
- * The one guarded write: open the reservation only while the same entitlement,
- * subscription period and catalog the price was read under still hold, and the
- * amount is inside the available balance.
- *
- * The balance is computed by the INSERT itself — unexpired lot remainder minus
- * the `active` holds — so two concurrent preflights are serialized by the
- * database, not by a read the other one cannot see. The period guard is what
- * keeps a refund or revocation that landed after the entitlement read from
- * being covered by the workspace's remaining (comp) lots. A replay of the same
- * execution token inserts nothing and keeps the reservation it already holds.
- */
 function holdStatement(
   db: D1Like,
   pins: HoldPins & { at: string; expiresAt: string; amountMicros: number },
@@ -245,27 +180,17 @@ export async function authorizeReviewExecution(
   db: D1Like,
   input: AuthorizeReviewExecutionInput,
 ): Promise<CreditAuthorization> {
-  // Self-hosted performs no billing read at all — not even the plan resolver.
   if (input.mode === "self-hosted") return { kind: "self-hosted" };
 
   const now = input.now ?? new Date();
   const at = now.toISOString();
 
-  // An existing reservation is the answer, read BEFORE any plan, catalog or
-  // profile resolution: a replay must not be re-priced with whatever the
-  // commercial state resolves to now. It is checked for the identity it names
-  // and for the entitlement still holding — never recomputed.
   const existing = await readHold(db, input.executionToken);
   if (existing !== null) return replayAuthorization(db, input, existing, at);
 
   const plan = await resolveWorkspacePlan(db, input.workspaceId, input.mode, { includeAppCaps: false });
-  // The operator tier is non-commercial: it never reserves or debits Credits,
-  // and it answers before any price factor is required, so an unreadable bot
-  // row can never turn an operator-tier review into a refusal.
   if (plan.id === UNLIMITED_PLAN_ID) return { kind: "unlimited" };
 
-  // A commercial execution must be priced: a missing or out-of-domain factor
-  // refuses before any lot, hold or ledger row is written.
   const multiplier = input.multiplier;
   if (multiplier === null || !isStoredBotMultiplier(multiplier)) {
     return { kind: "refused", refusal: "price-out-of-domain" };
@@ -282,7 +207,6 @@ export async function authorizeReviewExecution(
     return { kind: "refused", refusal: "billing-period-unconfigured" };
   }
 
-  // The frozen terms: the paid period's pinned snapshot, or the Free month's.
   let catalogVersionId: string;
   let periodStart: string | null = null;
   let subscriptionRef: string | null = null;
@@ -295,8 +219,6 @@ export async function authorizeReviewExecution(
     catalogVersionId =
       lot.catalogVersionId ?? (await ensureBillingCatalogSnapshot(db, FREE_PLAN_ID, at, now)).id;
   }
-  // The ONE Free-vs-paid rule: an active Free row and the no-row fallback both
-  // admit a Free review, and a paid review needs its own live period.
   const entitlementRefusal = creditEntitlementRefusal(
     subscription,
     { periodStart, subscriptionRef, catalogVersionId },
@@ -324,8 +246,6 @@ export async function authorizeReviewExecution(
     subscriptionRef,
   };
   const expiresAt = new Date(now.getTime() + AUTHORIZATION_TTL_MS).toISOString();
-  // The reservation and the read model commit together, so the displayed
-  // reserved amount moves with the hold instead of waiting for another event.
   const [inserted] = await db.batch([
     holdStatement(db, { ...pins, amountMicros, at, expiresAt }),
     billingProjectionStatement(db, input.workspaceId, at),
@@ -334,8 +254,6 @@ export async function authorizeReviewExecution(
 
   const hold = await readHold(db, input.executionToken);
   if (hold === null) {
-    // Name WHY the guarded insert admitted nothing: a revoked or expired period
-    // is not a balance problem, and the caller maps the two differently.
     const current = await readActiveSubscription(db, input.workspaceId);
     const refusal = creditEntitlementRefusal(
       current,
@@ -345,21 +263,13 @@ export async function authorizeReviewExecution(
     if (refusal !== null) return { kind: "refused", refusal };
     return { kind: "refused", refusal: "insufficient-credits" };
   }
-  // A concurrent twin's row is the reservation that stands — guarded exactly
-  // like a replay: the same workspace and review identity, and an entitlement
-  // that still holds. A twin whose period was revoked while it inserted must
-  // not be handed back as an authorization.
   const decision = await replayAuthorization(db, input, hold, at);
-  // A hold THIS call opened and then refused is surrendered in the same
-  // moment: a reservation may never occupy the workspace's Credits until the
-  // sweep notices it. A losing twin is not ours to release.
   if (created && decision.kind === "refused") {
     await releaseCreditAuthorization(db, input.executionToken, now);
   }
   return decision;
 }
 
-/** The stored reservation's pins, checked against the identity the request names. */
 function settledAuthorization(
   input: AuthorizeReviewExecutionInput,
   hold: HoldRow,
@@ -382,8 +292,6 @@ function settledAuthorization(
     reviewId: input.reviewId,
     level: input.level,
     source: input.source,
-    // The reservation is authoritative: a replay returns the factor it pinned,
-    // never one the caller happened to read now.
     multiplier: hold.multiplier,
     amountMicros: hold.amount_micros,
     catalogVersionId: hold.catalog_version_id,
@@ -394,13 +302,6 @@ function settledAuthorization(
   };
 }
 
-/**
- * Whether the reservation's tier still holds, from ONE current read of the
- * workspace's active subscription, through the SAME rule the preflight and
- * final settlement apply. A Free reservation is taken over only by an active
- * paid row; a paid reservation needs its pinned period, still live and —
- * when past due — still inside its grace deadline.
- */
 async function currentEntitlementRefusal(
   db: D1Like,
   workspaceId: string,
@@ -419,11 +320,6 @@ async function currentEntitlementRefusal(
   );
 }
 
-/**
- * The replay path: the stored reservation is authoritative, so only its
- * immutable review identity and the CURRENT entitlement are re-checked — never
- * a freshly resolved price or a re-derived Free grant.
- */
 async function replayAuthorization(
   db: D1Like,
   input: AuthorizeReviewExecutionInput,
