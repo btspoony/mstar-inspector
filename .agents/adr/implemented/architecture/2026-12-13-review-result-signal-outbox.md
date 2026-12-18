@@ -64,16 +64,16 @@ pre-0167 row and every backfilled signal read `unknown`; nothing is inferred fro
 a deploy date, and staging and production legitimately share one version group
 until the package version moves.
 
-**One sender, exact acknowledgement.** The `*/15` sweep's signal lane posts each
-due row and treats a 2xx as a delivery ONLY with the receiver's exact
-`{"accepted":true,"event_id":"…"}` body — a rolled-back receiver answers the SPA
-`index.html` at `200`, and "any 2xx" would make a signal vanish while looking
-delivered. A permanent 4xx files the row `failed` with the receiver's category; a
-401, 429, 5xx, timeout or network error takes one bounded exponential backoff step
-capped at six hours, and the attempt cap files `exhausted`. Every transition is a
-guarded `UPDATE … WHERE state = 'pending'`, so overlapping sweeps cannot rewrite a
-resolved row. The lane is warn-only: it never changes `runSweep`'s result, a review
-outcome or a settlement, and it never logs the source token or the endpoint.
+**One sender, queue acknowledgement.** The `*/15` sweep's signal lane enqueues
+each due row as the raw `review-result/v1` JSON body onto the optional Cloudflare
+Queue producer (`REVIEW_SIGNAL_QUEUE`; staging `review-signal-queue`, production
+`review-signal-queue-production`) in `sendBatch` chunks of at most 100 messages.
+A resolved `sendBatch` is the enqueue acknowledgement; a rejected chunk takes one
+bounded exponential backoff step capped at six hours, and the attempt cap files
+`exhausted`. Every transition is a guarded `UPDATE … WHERE state = 'pending'`, so
+overlapping sweeps cannot rewrite a resolved row. The lane is warn-only: it never
+changes `runSweep`'s result, a review outcome or a settlement, and it never logs
+row values or driver text unredacted.
 
 **Backfill is the same outbox, filled from durable facts.** Three bounded
 statements select settled failures, the successes of pull requests that carry a
@@ -87,17 +87,19 @@ with a backfilled failure so a seven-day window does not emit one signal per
 successful review, and `maintenance_deferred` rows are excluded because they
 already have their own lane.
 
-**An unpostable id is derived, not dropped.** A halt row written without a comment
+**An id outside the wire charset is derived, not dropped.** A halt row written without a comment
 id names itself with a JSON delivery key, whose quotes and brackets the wire
 charset forbids. That id is sent as `rf-sha256:<64 lowercase hex>` — SHA-256 of
 the original outbox id — so the signal survives with a stable, collision-resistant
 key. Valid ids are sent unchanged.
 
-**The lane is off unless configured.** Both signal secrets
-(`OPS_CONSOLE_SIGNAL_URL`, `OPS_CONSOLE_SIGNAL_TOKEN`) must be present. Absent,
-the outbox simply accumulates. The five `review.signal.*` settings bound the
-sender and gate the backfill; an untrusted or unreadable read answers the
-documented defaults with `degraded: true` and the backfill OFF.
+**The lane is off unless bound.** The optional `REVIEW_SIGNAL_QUEUE` producer
+binding must be present. Absent (for example a self-hosted deployment that
+removed the producer entry), the outbox simply accumulates; a self-hosted
+deployment that keeps the top-level entry must create `review-signal-queue` or
+remove the entry. The five `review.signal.*` settings bound the sender and gate
+the backfill; an untrusted or unreadable read answers the documented defaults
+with `degraded: true` and the backfill OFF.
 
 ## Alternatives considered
 
@@ -126,10 +128,10 @@ documented defaults with `degraded: true` and the backfill OFF.
 
 ## Consequences
 
-- **At-least-once, not exactly once.** A settled row can be posted twice (a sweep
-  retried after a lost `202`); the receiver's derived `event_id` makes the second
-  a `noop`. A `202` followed by a Queue exhaustion is an operator replay, the
-  same residual window the v2 alert path has.
+- **At-least-once, not exactly once.** A settled row can be enqueued twice (a
+  sweep retried after a lost acknowledgement); the consumer's derived `event_id`
+  makes the second a `noop`. A queue message followed by a consumer failure is an
+  operator replay, the same residual window the v2 alert path has.
 - **D1 `meta.changes` counts trigger-written rows.** A one-row settlement update
   that also inserts an outbox row reports `2`. The settlement writers therefore
   read their receipt from `RETURNING`, never from an exact count; any future

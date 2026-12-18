@@ -8,7 +8,6 @@ import {
   checkPublicBoundary,
   isSkippedPath,
   scanContent,
-  TEMPORARY_OPS_CONSOLE_SIGNAL_ALLOWLIST,
 } from "../../scripts/check-public-boundary";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
@@ -48,24 +47,15 @@ describe("public boundary rules", () => {
     expect(scanContent("docs/example.md", text)).toEqual([]);
   });
 
-  test("the temporary allowlist covers only OPS_CONSOLE_SIGNAL_* in listed files", () => {
-    expect(TEMPORARY_OPS_CONSOLE_SIGNAL_ALLOWLIST["src/worker/env.ts"]).toBe(true);
-    expect(
-      scanContent("src/worker/env.ts", "  OPS_CONSOLE_SIGNAL_URL?: string;\n  OPS_CONSOLE_SIGNAL_TOKEN?: string;"),
-    ).toEqual([]);
-    expect(scanContent(".github/workflows/deploy.yml", "Write OPS_CONSOLE_SIGNAL_* secrets")).toEqual([]);
-
-    // A different private identifier in an allowlisted file is still caught.
-    expect(
-      scanContent("src/worker/env.ts", "// f68fcd78e7c5c10f0466788bb9e85b8e").length,
-    ).toBeGreaterThan(0);
-    // OPS_CONSOLE outside the legacy signal config name is still caught.
-    expect(scanContent("src/worker/env.ts", "const OPS_CONSOLE_ENDPOINT = '';").length).toBeGreaterThan(0);
-    // A private identifier smuggled inside a longer OPS_CONSOLE_SIGNAL_* token is still caught.
-    expect(scanContent("src/worker/env.ts", "OPS_CONSOLE_SIGNAL_F68FCD78E7C5C10F0466788BB9E85B8E").length).toBeGreaterThan(0);
-    expect(scanContent("src/worker/env.ts", "OPS_CONSOLE_SIGNAL_BOHAO").length).toBeGreaterThan(0);
-    // The legacy signal config name is not allowed in a file outside the list.
-    expect(scanContent("README.md", "OPS_CONSOLE_SIGNAL_URL").length).toBeGreaterThan(0);
+  test("legacy signal configuration names are caught everywhere (no temporary allowlist)", () => {
+    for (const [path, text] of [
+      ["src/worker/env.ts", "  OPS_CONSOLE_SIGNAL_URL?: string;\n  OPS_CONSOLE_SIGNAL_TOKEN?: string;"],
+      [".github/workflows/deploy.yml", "Write OPS_CONSOLE_SIGNAL_* secrets"],
+      ["docs/deploy.md", "OPS_CONSOLE_SIGNAL_TOKEN"],
+      ["README.md", "OPS_CONSOLE_SIGNAL_URL"],
+    ] as const) {
+      expect(scanContent(path, text).length, `${path}: ${text}`).toBeGreaterThan(0);
+    }
   });
 
   test("the public style adjective in the charts note is the one allowed phrase", () => {

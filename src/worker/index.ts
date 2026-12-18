@@ -1319,17 +1319,15 @@ export default {
         );
       }
     }
-    const signalUrl = env.OPS_CONSOLE_SIGNAL_URL;
-    const signalToken = env.OPS_CONSOLE_SIGNAL_TOKEN;
     try {
       await runSweep(db, {
         alertUrl: env.ALERT_WEBHOOK_URL,
         queue: env.REVIEW_QUEUE,
         mode: (env as Env).DEPLOYMENT_MODE === "saas" ? "saas" : "self-hosted",
-        // Both secrets or the lane stays off: a URL without its credential (or
-        // vice versa) cannot deliver a signal and must not try.
-        ...(signalUrl !== undefined && signalUrl !== "" && signalToken !== undefined && signalToken !== ""
-          ? { signal: { url: signalUrl, token: signalToken } }
+        // A missing producer binding turns the review-result signal lane off:
+        // the deployment still works and the outbox rows accumulate harmlessly.
+        ...(env.REVIEW_SIGNAL_QUEUE !== undefined
+          ? { signal: { queue: env.REVIEW_SIGNAL_QUEUE } }
           : {}),
       });
     } catch (error) {

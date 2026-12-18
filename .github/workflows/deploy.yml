@@ -262,20 +262,6 @@ jobs:
             jq -n '{ALERT_WEBHOOK_URL: null}' | bunx wrangler secret bulk
           fi
 
-      # The review-result signal lane's two secrets, in ONE step. Both are
-      # optional and independent: a non-empty value binds, an explicit null
-      # deletes (a half-configured pair must not linger). The lane stays off
-      # unless BOTH end up on the Worker.
-      - name: Write OPS_CONSOLE_SIGNAL_* secrets (bind, or null-delete when unset)
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          OPS_CONSOLE_SIGNAL_URL: ${{ secrets.OPS_CONSOLE_SIGNAL_URL }}
-          OPS_CONSOLE_SIGNAL_TOKEN: ${{ secrets.OPS_CONSOLE_SIGNAL_TOKEN }}
-        run: |
-          jq -n '{OPS_CONSOLE_SIGNAL_URL: (if env.OPS_CONSOLE_SIGNAL_URL == "" then null else env.OPS_CONSOLE_SIGNAL_URL end),
-                  OPS_CONSOLE_SIGNAL_TOKEN: (if env.OPS_CONSOLE_SIGNAL_TOKEN == "" then null else env.OPS_CONSOLE_SIGNAL_TOKEN end)}' \
-            | bunx wrangler secret bulk
-
       - name: Deploy Worker
         id: deploy
         shell: bash

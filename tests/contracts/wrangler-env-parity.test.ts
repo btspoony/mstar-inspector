@@ -307,7 +307,7 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
     expect(
       asArray(asObject(production.queues).producers).map((entry) => String(entry.queue)),
       `wrangler.jsonc: prod queue names`,
-    ).toEqual(["review-queue-prod"]);
+    ).toEqual(["review-queue-prod", "review-signal-queue-production"]);
     expect(
       asArray(asObject(production.queues).consumers).map((entry) => String(entry.queue)),
       `wrangler.jsonc: prod consumer queue names`,

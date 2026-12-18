@@ -276,10 +276,8 @@ export type SweepDeps = {
    */
   mode?: DeploymentMode;
   /**
-   * The legacy review-signal endpoint and its bearer source credential, both
-   * Worker secrets. Absent means the review-result signal lane is off: no
-   * sender, no POST, and the outbox rows accumulate harmlessly until it is
-   * configured.
+   * The optional review-result signal queue producer. Absent means the lane is
+   * off: no sender, no enqueue, and the outbox rows accumulate harmlessly.
    */
   signal?: ReviewSignalDeps;
 };
@@ -582,10 +580,11 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
     }
   }
   // The review-result signal lane, right after the comment-claim outbox and only
-  // when both secrets are configured. It is warn-only and owns nothing but its
-  // own rows, so a receiver outage never touches a review or this sweep's result.
-  // Its three tunables come from the operator group (defaults on a degraded read),
-  // so a broken settings read can neither widen a retry bound nor stop a send.
+  // when the queue producer binding is present. It is warn-only and owns nothing
+  // but its own rows, so a queue failure never touches a review or this sweep's
+  // result. Its three tunables come from the operator group (defaults on a
+  // degraded read), so a broken settings read can neither widen a retry bound
+  // nor stop a send.
   if (deps.signal !== undefined) {
     const signal = await getReviewSignalSettings(db);
     // Backfill runs before the send so rows it writes are due in this pass. A
@@ -594,7 +593,6 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
     if (!signal.degraded && signal.backfillFrom !== null && signal.backfillTo !== null) {
       await backfillReviewSignals(
         db,
-        deps.signal,
         {
           fromMs: Date.parse(signal.backfillFrom),
           toMs: Date.parse(signal.backfillTo),
@@ -610,7 +608,6 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
         retryMs: signal.retryMs,
         maxAttempts: signal.maxAttempts,
         outboxCap: signal.outboxCap,
-        webhookTimeoutMs: settings.webhookTimeoutMs,
       },
       log,
     );
