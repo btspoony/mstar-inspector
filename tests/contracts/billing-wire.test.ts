@@ -96,6 +96,10 @@ describe("the shared billing wire fixture", () => {
       applied: 2,
       unchanged: 0,
       ignored: [],
+      catalogVersions: {
+        pro: "pro:2026-12-01T00:00:00.000Z",
+        scale: "scale:2026-12-01T00:00:00.000Z",
+      },
     });
   });
 });

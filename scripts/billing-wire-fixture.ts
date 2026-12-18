@@ -55,6 +55,7 @@ export type WireFixture = {
       applied: number;
       unchanged: number;
       ignored: readonly unknown[];
+      catalogVersions: Record<string, string>;
     };
   };
   handoffRequest: {

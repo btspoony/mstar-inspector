@@ -206,6 +206,7 @@ billingCatalogApp.post("/api/billing/catalog", async (c) => {
           applied: outcome.applied,
           unchanged: outcome.unchanged,
           ignored: outcome.ignored,
+          catalogVersions: outcome.catalogVersions,
         },
         200,
         NO_STORE,

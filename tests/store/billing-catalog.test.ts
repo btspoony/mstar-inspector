@@ -635,6 +635,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       applied: 2,
       unchanged: 0,
       ignored: ["unlimited", "ghost"],
+      catalogVersions: { free: `free:${AT}`, pro: `pro:${AT}` },
     });
     expect(syncRows(database)).toEqual([
       { id: `free:${AT}`, effective_from: AT, price_cents: 0 },
@@ -720,12 +721,24 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
   test("a covering snapshot with identical terms counts unchanged and appends nothing", async () => {
     const database = db();
     insertHistoricalSnapshot(database, "pro", "2026-12-04T00:00:00.000Z", 2000);
-    const outcome = await applyBillingCatalogSnapshot(
-      database,
-      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
-      SYNC_NOW,
-    );
-    expect(outcome).toMatchObject({ kind: "applied", applied: 0, unchanged: 1, ignored: [] });
+    const snapshot = syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]);
+    const outcome = await applyBillingCatalogSnapshot(database, snapshot, SYNC_NOW);
+    expect(outcome).toEqual({
+      kind: "applied",
+      generatedAt: AT,
+      applied: 0,
+      unchanged: 1,
+      ignored: [],
+      catalogVersions: { pro: "pro:2026-12-04T00:00:00.000Z" },
+    });
+    expect(await applyBillingCatalogSnapshot(database, snapshot, SYNC_NOW)).toEqual({
+      kind: "replay",
+      generatedAt: AT,
+      applied: 0,
+      unchanged: 1,
+      ignored: [],
+      catalogVersions: { pro: "pro:2026-12-04T00:00:00.000Z" },
+    });
     expect(syncRows(database)).toHaveLength(1);
   });
 
@@ -745,6 +758,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       applied: 0,
       unchanged: 0,
       ignored: ["ghost", "unlimited"],
+      catalogVersions: {},
     });
     expect(syncRows(database)).toHaveLength(0);
     expect(
@@ -758,6 +772,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       applied: 0,
       unchanged: 0,
       ignored: ["ghost", "unlimited"],
+      catalogVersions: {},
     });
     expect(
       database.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_sync").get(),
@@ -774,6 +789,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       applied: 1,
       unchanged: 0,
       ignored: [],
+      catalogVersions: { pro: `pro:${AT}` },
     });
     expect(syncRows(database)).toEqual([
       { id: `pro:${AT}`, effective_from: AT, price_cents: 2000 },
@@ -801,6 +817,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       applied: 0,
       unchanged: 0,
       ignored: ["ghost"],
+      catalogVersions: {},
     });
     const retry = await applyBillingCatalogSnapshot(database, ignoredOnly, SYNC_NOW);
     expect(retry).toEqual(outcome);
@@ -831,6 +848,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       applied: 0,
       unchanged: 2,
       ignored: ["unlimited"],
+      catalogVersions: { free: `free:${AT}`, pro: `pro:${AT}` },
     });
     expect(syncRows(database)).toHaveLength(2);
   });
@@ -972,6 +990,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       applied: 1,
       unchanged: 0,
       ignored: [],
+      catalogVersions: { pro: `pro:${t2}` },
     });
     expect(syncRows(base)).toEqual([
       { id: `pro:${t0}`, effective_from: t0, price_cents: 100 },
@@ -1017,6 +1036,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       applied: 0,
       unchanged: 1,
       ignored: [],
+      catalogVersions: { pro: `pro:${t2}` },
     });
     expect(syncRows(base).filter((row) => row.id === `pro:${t2}`)).toHaveLength(1);
     expect(syncRows(base).map((row) => row.id)).toEqual([`pro:${t0}`, `pro:${t2}`]);

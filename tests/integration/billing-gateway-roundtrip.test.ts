@@ -511,6 +511,11 @@ describe("the inbound catalog webhook and the canonical intake share one authori
       applied: 2,
       unchanged: 1,
       ignored: ["ghost"],
+      catalogVersions: {
+        free: `free:${SNAPSHOT_FROM}`,
+        pro: `pro:${generatedAt}`,
+        scale: `scale:${generatedAt}`,
+      },
     });
     const versions = await db
       .prepare("SELECT id, price_cents FROM billing_catalog_versions WHERE effective_from = ?1 ORDER BY id")
@@ -529,6 +534,11 @@ describe("the inbound catalog webhook and the canonical intake share one authori
       applied: 0,
       unchanged: 3,
       ignored: ["ghost"],
+      catalogVersions: {
+        free: `free:${SNAPSHOT_FROM}`,
+        pro: `pro:${generatedAt}`,
+        scale: `scale:${generatedAt}`,
+      },
     });
 
     const staleRaw = JSON.stringify({
@@ -1012,6 +1022,10 @@ describe("the shared synthetic wire fixture", () => {
       applied: 0,
       unchanged: 2,
       ignored: [],
+      catalogVersions: {
+        pro: `pro:${fixture.catalogResponse.body.generatedAt}`,
+        scale: `scale:${fixture.catalogResponse.body.generatedAt}`,
+      },
     });
   });
 });

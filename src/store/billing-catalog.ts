@@ -621,8 +621,22 @@ export type BillingCatalogSnapshotInput = {
 };
 
 export type BillingCatalogApplyOutcome =
-  | { kind: "applied"; generatedAt: string; applied: number; unchanged: number; ignored: string[] }
-  | { kind: "replay"; generatedAt: string; applied: 0; unchanged: number; ignored: string[] }
+  | {
+      kind: "applied";
+      generatedAt: string;
+      applied: number;
+      unchanged: number;
+      ignored: string[];
+      catalogVersions: Record<string, string>;
+    }
+  | {
+      kind: "replay";
+      generatedAt: string;
+      applied: 0;
+      unchanged: number;
+      ignored: string[];
+      catalogVersions: Record<string, string>;
+    }
   | { kind: "stale" }
   | { kind: "conflict" };
 
@@ -815,13 +829,26 @@ export async function applyBillingCatalogSnapshot(
       if (generatedAt === sync.generated_at) {
         if (payloadDigest !== sync.payload_digest) return { kind: "conflict" };
         const ignored: string[] = [];
+        const catalogVersions: Record<string, string> = {};
         let unchanged = 0;
         for (const plan of snapshot.plans) {
           const planRow = await readPlanRow(db, plan.planId);
-          if (planRow === null || planRow.included_members === null) ignored.push(plan.planId);
-          else unchanged += 1;
+          if (planRow === null || planRow.included_members === null) {
+            ignored.push(plan.planId);
+            continue;
+          }
+          const covering = await coveringSnapshot(db, plan.planId, generatedAt);
+          catalogVersions[plan.planId] = covering?.id ?? snapshotId(plan.planId, generatedAt);
+          unchanged += 1;
         }
-        return { kind: "replay", generatedAt, applied: 0, unchanged, ignored };
+        return {
+          kind: "replay",
+          generatedAt,
+          applied: 0,
+          unchanged,
+          ignored,
+          catalogVersions,
+        };
       }
     }
 
@@ -834,6 +861,7 @@ export async function applyBillingCatalogSnapshot(
             payloadDigest: sync.payload_digest,
           };
     const ignored: string[] = [];
+    const catalogVersions: Record<string, string> = {};
     const statements: D1StatementLike[] = [];
     let applied = 0;
     let unchanged = 0;
@@ -858,14 +886,17 @@ export async function applyBillingCatalogSnapshot(
       const covering = await coveringSnapshot(db, plan.planId, generatedAt);
       if (covering !== null && covering.effective_from === generatedAt) {
         if (!sameCatalogTerms(covering, terms)) return { kind: "conflict" };
+        catalogVersions[plan.planId] = covering.id;
         unchanged += 1;
         continue;
       }
       if (covering !== null && sameCatalogTerms(covering, terms)) {
+        catalogVersions[plan.planId] = covering.id;
         unchanged += 1;
         continue;
       }
       applied += 1;
+      catalogVersions[plan.planId] = snapshotId(plan.planId, generatedAt);
       if (!(await hasAnySnapshot(db, plan.planId))) {
         const guard = syncGuardSql(expected, 3);
         statements.push(
@@ -886,7 +917,7 @@ export async function applyBillingCatalogSnapshot(
     }
 
     if (applied === 0 && unchanged === 0) {
-      return { kind: "applied", generatedAt, applied: 0, unchanged: 0, ignored };
+      return { kind: "applied", generatedAt, applied: 0, unchanged: 0, ignored, catalogVersions };
     }
 
     const casStatement =
@@ -923,7 +954,9 @@ export async function applyBillingCatalogSnapshot(
       }
       throw error;
     }
-    if (casChanges > 0) return { kind: "applied", generatedAt, applied, unchanged, ignored };
+    if (casChanges > 0) {
+      return { kind: "applied", generatedAt, applied, unchanged, ignored, catalogVersions };
+    }
   }
   throw new Error(
     `billing catalog sync contention: could not commit ${generatedAt} after ${SYNC_CAS_ATTEMPTS} attempts`,
