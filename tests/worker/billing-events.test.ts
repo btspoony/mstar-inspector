@@ -9,6 +9,7 @@ import {
 } from "../../src/worker/billing-gateway";
 import { billingApp } from "../../src/worker/billing-events";
 import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
+import { BillingEventReceiptSchema, type BillingEventReceipt } from "../../src/contracts/billing-wire";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const SECRET = ["billing", "route", "secret", "32-bytes-long", "value"].join("-");
@@ -463,5 +464,159 @@ describe("route mounting", () => {
       saasEnv(db(), { DEPLOYMENT_MODE: "self-hosted" }),
     );
     expect(response.status).toBe(404);
+  });
+});
+
+describe("events intake stays idempotent under bursts and concurrency", () => {
+  const EFFECT_TABLES = [
+    "billing_events",
+    "billing_credit_lots",
+    "billing_credit_entries",
+    "billing_event_admission_order",
+  ];
+
+  function expectOneRowEach(database: TestD1): void {
+    for (const table of EFFECT_TABLES) {
+      expect(database.raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get(), table).toEqual({ n: 1 });
+    }
+  }
+
+  async function signed(body: string): Promise<{ body: string; timestamp: number; signature: string }> {
+    const timestamp = Math.floor(Date.now() / 1000);
+    return { body, timestamp, signature: await signBillingRequest(SECRET, String(timestamp), body) };
+  }
+
+  test("five back-to-back identical signed deliveries answer one applied and four duplicate", async () => {
+    const database = db();
+    const env = saasEnv(database);
+    const delivery = await signed(JSON.stringify(event()));
+
+    const receipts: BillingEventReceipt[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const response = await signedPost(delivery.body, {
+        env,
+        timestamp: delivery.timestamp,
+        signature: delivery.signature,
+      });
+      expect(response.status).toBe(200);
+      receipts.push(BillingEventReceiptSchema.parse(await response.json()));
+    }
+
+    expect(receipts).toEqual([
+      { outcome: "applied", sequence: 1 },
+      { outcome: "duplicate", sequence: 1 },
+      { outcome: "duplicate", sequence: 1 },
+      { outcome: "duplicate", sequence: 1 },
+      { outcome: "duplicate", sequence: 1 },
+    ]);
+    expectOneRowEach(database);
+  });
+
+  test("eight concurrent identical deliveries apply once with no conflict or storage fault", async () => {
+    const database = db();
+    const env = saasEnv(database);
+    const delivery = await signed(JSON.stringify(event()));
+
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        signedPost(delivery.body, {
+          env,
+          timestamp: delivery.timestamp,
+          signature: delivery.signature,
+        }),
+      ),
+    );
+    expect(responses.map((response) => response.status)).toEqual(Array.from({ length: 8 }, () => 200));
+    const receipts = await Promise.all(
+      responses.map(async (response) => BillingEventReceiptSchema.parse(await response.json())),
+    );
+    const outcomes = receipts.map((receipt) => receipt.outcome);
+    expect(outcomes.filter((outcome) => outcome === "applied")).toHaveLength(1);
+    expect(outcomes.filter((outcome) => outcome === "duplicate")).toHaveLength(7);
+    expect(receipts.map((receipt) => ("sequence" in receipt ? receipt.sequence : null))).toEqual(
+      Array.from({ length: 8 }, () => 1),
+    );
+    expectOneRowEach(database);
+
+    const projection = database.raw
+      .query<{ balance_micros: number; included_credit_micros: number }, [string]>(
+        `SELECT p.balance_micros, c.included_credit_micros
+           FROM workspace_billing_projection p
+           JOIN workspace_subscriptions s ON s.workspace_id = p.workspace_id
+           JOIN billing_catalog_versions c ON c.id = s.catalog_version_id
+          WHERE p.workspace_id = ?1`,
+      )
+      .get(WORKSPACE);
+    expect(projection).not.toBeNull();
+    expect(projection!.balance_micros).toBeGreaterThan(0);
+    expect(projection!.balance_micros).toBe(projection!.included_credit_micros);
+  });
+
+  test("concurrent sequence 5 and sequence 3 keep one subscription and one receipt per event", async () => {
+    const database = db();
+    const env = saasEnv(database);
+    const newer = await signed(
+      JSON.stringify(
+        event({
+          sourceEventId: "evt-new",
+          sequence: 5,
+          payload: { subscriptionRef: "sub-new", planId: "pro", periodStart: AT, periodEnd: PERIOD_END },
+        }),
+      ),
+    );
+    const older = await signed(
+      JSON.stringify(
+        event({
+          sourceEventId: "evt-old",
+          sequence: 3,
+          payload: { subscriptionRef: "sub-old", planId: "pro", periodStart: AT, periodEnd: PERIOD_END },
+        }),
+      ),
+    );
+    const post = (delivery: typeof newer) =>
+      signedPost(delivery.body, { env, timestamp: delivery.timestamp, signature: delivery.signature });
+
+    const [newerResponse, olderResponse] = await Promise.all([post(newer), post(older)]);
+    expect(newerResponse.status).toBe(200);
+    expect(BillingEventReceiptSchema.parse(await newerResponse.json())).toEqual({
+      outcome: "applied",
+      sequence: 5,
+    });
+
+    expect([200, 409]).toContain(olderResponse.status);
+    let olderReceipt = BillingEventReceiptSchema.parse(await olderResponse.json());
+    if (olderResponse.status === 409) {
+      expect(olderReceipt).toEqual({ outcome: "conflict" });
+      const retried = await post(older);
+      expect(retried.status).toBe(200);
+      olderReceipt = BillingEventReceiptSchema.parse(await retried.json());
+    }
+    expect(["applied", "ignored_stale", "duplicate"]).toContain(olderReceipt.outcome);
+    expect("sequence" in olderReceipt ? olderReceipt.sequence : null).toBe(3);
+
+    const inbox = database.raw
+      .query<{ source_event_id: string; sequence: number; outcome: string }, []>(
+        "SELECT source_event_id, sequence, outcome FROM billing_events WHERE source = 'gateway' ORDER BY source_event_id",
+      )
+      .all();
+    expect(inbox).toHaveLength(2);
+    expect(inbox.filter((row) => row.source_event_id === "evt-new")).toEqual([
+      { source_event_id: "evt-new", sequence: 5, outcome: "applied" },
+    ]);
+    expect(inbox.filter((row) => row.source_event_id === "evt-old")).toHaveLength(1);
+    expect(inbox.find((row) => row.source_event_id === "evt-old")?.sequence).toBe(3);
+
+    const subscription = database.raw
+      .query<{ subscription_ref: string }, [string]>(
+        "SELECT subscription_ref FROM workspace_subscriptions WHERE workspace_id = ?1",
+      )
+      .get(WORKSPACE);
+    expect(subscription?.subscription_ref).toBe("sub-new");
+    const liveLots = database.raw
+      .query<{ id: string }, [string]>(
+        "SELECT id FROM billing_credit_lots WHERE workspace_id = ?1 AND remaining_micros > 0",
+      )
+      .all(WORKSPACE);
+    expect(liveLots).toEqual([{ id: `subscription:${WORKSPACE}:sub-new:${AT}` }]);
   });
 });
