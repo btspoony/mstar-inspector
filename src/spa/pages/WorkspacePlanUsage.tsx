@@ -59,18 +59,30 @@ function billingReturnNotice(locale: Locale): OpNotice | null {
   return { kind: entry.kind, message: t(locale, entry.key) };
 }
 
-function stripBillingReturnQuery(): void {
+function hasBillingReturnQuery(): boolean {
+  const params = new URLSearchParams(window.location.search);
+  return params.has("billing") || params.has("code");
+}
+
+function rewriteReturnQuery(keep: readonly string[]): void {
   const { pathname, search, hash } = window.location;
   const params = new URLSearchParams(search);
-  if (!params.has("billing") && !params.has("code")) return;
-  params.delete("billing");
-  params.delete("code");
-  const query = params.toString();
-  window.history.replaceState(
-    window.history.state,
-    "",
-    `${pathname}${query === "" ? "" : `?${query}`}${hash}`,
-  );
+  const rebuilt = new URLSearchParams();
+  for (const [key, value] of params) {
+    if (keep.includes(key)) rebuilt.append(key, value);
+  }
+  const query = rebuilt.toString();
+  const nextSearch = query === "" ? "" : `?${query}`;
+  if (nextSearch === search) return;
+  window.history.replaceState(window.history.state, "", `${pathname}${nextSearch}${hash}`);
+}
+
+function stripBillingReturnQuery(): void {
+  rewriteReturnQuery([]);
+}
+
+function stripForeignReturnQuery(): void {
+  rewriteReturnQuery(["billing", "code"]);
 }
 
 function submitBillingHandoff(handoff: BillingHandoffResponse): void {
@@ -157,10 +169,13 @@ export function WorkspacePlanUsage({
   const [usageFailed, setUsageFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [initialNotice] = useState<OpNotice | null>(() => billingReturnNotice(locale));
+  const [returned] = useState(() => hasBillingReturnQuery());
 
   useEffect(() => {
-    stripBillingReturnQuery();
-  }, []);
+    if (!returned) return;
+    stripForeignReturnQuery();
+    if (initialNotice === null) stripBillingReturnQuery();
+  }, [initialNotice, returned]);
 
   useEffect(() => {
     let live = true;
@@ -246,6 +261,10 @@ function SaasPlanUsage({
   const [notice, setNotice] = useState<OpNotice | null>(initialNotice);
   const [catalog, setCatalog] = useState<BillingCatalogPlan[]>([]);
   const intentKeys = useRef(new Map<string, string>());
+
+  useEffect(() => {
+    if (initialNotice !== null) stripBillingReturnQuery();
+  }, [initialNotice]);
 
   useEffect(() => {
     let live = true;
