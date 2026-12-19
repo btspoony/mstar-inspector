@@ -359,6 +359,27 @@ describe("the catalog payload contract", () => {
       .get(`pro:${AT}`) as { price_cents: number | null };
     expect(row.price_cents).toBeNull();
   });
+
+  test("accepts a whitespace-only sku and ignores an unknown whitespace-only planId", async () => {
+    const db = createMigratedTestD1();
+    const payload = snapshot({
+      plans: [
+        { planId: "pro", sku: " ", priceCents: 2000, currency: "USD", billingPeriod: "month", active: true },
+        { planId: " ", sku: "x", priceCents: 2000, currency: "USD", billingPeriod: "month", active: true },
+      ],
+    });
+    const response = await signedPost(JSON.stringify(payload), { env: saasEnv(db) });
+    expect(response.status).toBe(200);
+    const body = BillingCatalogResponseSchema.parse(await response.json());
+    expect(body).toEqual({
+      ok: true,
+      generatedAt: AT,
+      applied: 1,
+      unchanged: 0,
+      ignored: [" "],
+      catalogVersions: { pro: `pro:${AT}` },
+    });
+  });
 });
 
 describe("the catalog webhook applies, replays, rejects stale and conflicts", () => {

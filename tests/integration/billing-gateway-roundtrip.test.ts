@@ -1150,6 +1150,29 @@ describe("the intake answers with exactly the canonical receipts", () => {
     );
     expect(conflictBody).toEqual({ outcome: "conflict" });
   });
+
+  test("a rejected body with an unknown empty key answers a schema-readable empty field", async () => {
+    const db = await fixtureDb();
+    const envelope = { ...canonicalEvent(), "": true };
+    const envelopeResponse = await signedPost(db, envelope);
+    expect(envelopeResponse.status).toBe(400);
+    const envelopeBody = (await envelopeResponse.json()) as Record<string, unknown>;
+    expect(JSON.stringify(BillingEventReceiptSchema.parse(envelopeBody))).toBe(
+      JSON.stringify(envelopeBody),
+    );
+    expect(envelopeBody).toEqual({ outcome: "rejected", code: "envelope", field: "" });
+
+    const payloadEvent = canonicalEvent();
+    (payloadEvent.payload as Record<string, unknown>)[""] = true;
+    const payloadResponse = await signedPost(db, payloadEvent);
+    expect(payloadResponse.status).toBe(400);
+    const payloadBody = (await payloadResponse.json()) as Record<string, unknown>;
+    expect(JSON.stringify(BillingEventReceiptSchema.parse(payloadBody))).toBe(
+      JSON.stringify(payloadBody),
+    );
+    expect(payloadBody).toEqual({ outcome: "rejected", code: "payload", field: "" });
+    expect(await count(db, "billing_events")).toBe(0);
+  });
 });
 
 describe("version-1 history keeps its frozen position", () => {

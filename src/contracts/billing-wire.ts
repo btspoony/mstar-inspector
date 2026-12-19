@@ -34,6 +34,8 @@ const MAX_REASON_CHARS = 500;
 const idString = z
   .string()
   .refine((value) => value.trim().length > 0 && value.length <= MAX_ID_CHARS);
+/** Catalog ids keep the original raw 1..256 length rule without trimming. */
+const catalogIdString = z.string().min(1).max(MAX_ID_CHARS);
 const nonEmptyString = z.string().min(1);
 const reasonString = z
   .string()
@@ -99,8 +101,8 @@ const utcGeneratedAt = z.string().transform((value, ctx) => {
 
 const BillingCatalogPlanSchema = z
   .strictObject({
-    planId: idString,
-    sku: idString,
+    planId: catalogIdString,
+    sku: catalogIdString,
     priceCents: moneyAtLeast(0).nullable(),
     currency: z.literal("USD"),
     billingPeriod: z.enum(["month", "year", "one_time"]),
@@ -283,7 +285,20 @@ function envelopeBranch<T extends BillingEventType>(
   });
 }
 
-const BillingEventEnvelopeShape = z.discriminatedUnion("type", [
+/** Base envelope fields, checked before the typed payload union runs. */
+const BillingEventBaseShape = z.strictObject({
+  version: eventVersion,
+  type: z.enum(BILLING_EVENT_TYPES),
+  source: eventSource,
+  sourceEventId: idString,
+  workspaceId: idString,
+  sequence: moneyAtLeast(1),
+  occurredAt: RFC3339_ATOM,
+  effectiveAt: RFC3339_ATOM,
+  payload: z.unknown(),
+});
+
+const BillingEventTypedShape = z.discriminatedUnion("type", [
   envelopeBranch("subscription.started", PAYLOAD_SCHEMAS["subscription.started"]),
   envelopeBranch("subscription.renewed", PAYLOAD_SCHEMAS["subscription.renewed"]),
   envelopeBranch("subscription.canceled", PAYLOAD_SCHEMAS["subscription.canceled"]),
@@ -325,6 +340,12 @@ const BillingEventEnvelopeShape = z.discriminatedUnion("type", [
   }
 });
 
+/**
+ * The base object runs first so a body with several envelope faults reports
+ * the documented tier order even when its type has no matching union branch.
+ */
+const BillingEventEnvelopeShape = BillingEventBaseShape.pipe(BillingEventTypedShape);
+
 export const BillingEventEnvelopeSchema: z.ZodType<BillingEventEnvelope> =
   BillingEventEnvelopeShape;
 
@@ -341,7 +362,8 @@ export const BillingEventReceiptSchema = z.discriminatedUnion("outcome", [
   z.strictObject({
     outcome: z.literal("rejected"),
     code: z.enum(BILLING_EVENT_REJECTIONS),
-    field: z.string().min(1),
+    // The parser preserves an unknown key spelled "" as the field verbatim.
+    field: z.string(),
   }),
   z.strictObject({ outcome: z.literal("refused") }),
 ]);
@@ -402,8 +424,15 @@ const MONEY_PAYLOAD_KEYS: Record<string, true> = {
 
 type RejectionIssue = { tier: number; code: BillingEventRejection; field: string };
 
+/** True when the raw input carries the payload as an object with this own key. */
+function payloadHasOwnKey(raw: unknown, key: string): boolean {
+  if (typeof raw !== "object" || raw === null || !("payload" in raw)) return false;
+  const payload: unknown = raw.payload;
+  return typeof payload === "object" && payload !== null && Object.hasOwn(payload, key);
+}
+
 /** Map one zod issue to the public rejection tier, code and field. */
-function rejectionOfIssue(issue: z.core.$ZodIssue): RejectionIssue {
+function rejectionOfIssue(issue: z.core.$ZodIssue, raw: unknown): RejectionIssue {
   const path = issue.path;
   if (path.length === 0) {
     if (issue.code === "unrecognized_keys") {
@@ -421,18 +450,16 @@ function rejectionOfIssue(issue: z.core.$ZodIssue): RejectionIssue {
   if (head === "payload") {
     if (issue.code === "unrecognized_keys") {
       const key = issue.keys[0] ?? "payload";
-      return {
-        tier: 4,
-        code: MONEY_PAYLOAD_KEYS[key] === true ? "money" : "payload",
-        field: key,
-      };
+      // An unexpected key is a key-set fault, even when it is spelled like money.
+      return { tier: 4, code: "payload", field: key };
     }
     if (path.length === 1) return { tier: 4, code: "payload", field: "payload" };
     const second = path[1];
     const key = typeof second === "string" ? second : String(second ?? "payload");
+    const supplied = MONEY_PAYLOAD_KEYS[key] === true && payloadHasOwnKey(raw, key);
     return {
       tier: 4,
-      code: MONEY_PAYLOAD_KEYS[key] === true ? "money" : "payload",
+      code: supplied ? "money" : "payload",
       field: key,
     };
   }
@@ -445,13 +472,13 @@ function rejectionOfIssue(issue: z.core.$ZodIssue): RejectionIssue {
 }
 
 /** Tier-sorted rejection: a body with several faults reports the earliest one. */
-function rejectionOf(issues: readonly z.core.$ZodIssue[]): {
+function rejectionOf(issues: readonly z.core.$ZodIssue[], raw: unknown): {
   code: BillingEventRejection;
   field: string;
 } {
   let best: RejectionIssue | null = null;
   for (const issue of issues) {
-    const candidate = rejectionOfIssue(issue);
+    const candidate = rejectionOfIssue(issue, raw);
     if (best === null || candidate.tier < best.tier) best = candidate;
   }
   if (best === null) return { code: "envelope", field: "event" };
@@ -487,7 +514,7 @@ function canonicalPayload(type: BillingEventType, payload: BillingEventPayload):
 export async function parseBillingEvent(raw: unknown): Promise<BillingEventParseResult> {
   const result = BillingEventEnvelopeSchema.safeParse(raw);
   if (!result.success) {
-    const rejection = rejectionOf(result.error.issues);
+    const rejection = rejectionOf(result.error.issues, raw);
     return { ok: false, code: rejection.code, field: rejection.field };
   }
   const event = result.data;

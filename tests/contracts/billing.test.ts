@@ -9,7 +9,11 @@ import {
   type BillingEventSource,
   type BillingEventType,
 } from "../../src/contracts/billing";
-import { parseBillingEvent, type BillingEventParseResult } from "../../src/contracts/billing-wire";
+import {
+  BillingEventReceiptSchema,
+  parseBillingEvent,
+  type BillingEventParseResult,
+} from "../../src/contracts/billing-wire";
 
 const STARTED: BillingEventPayloads["subscription.started"] = {
   subscriptionRef: "sub-1",
@@ -299,6 +303,30 @@ describe("parseBillingEvent — version, type and envelope closure", () => {
   test("refuses a non-object input", async () => {
     expect(await parseBillingEvent(null)).toEqual({ ok: false, code: "envelope", field: "event" });
   });
+
+  test("a multi-fault body reports the earliest base-field tier", async () => {
+    expect(
+      await rejected({ version: 3, type: "subscription.paused", source: "bogus" }),
+    ).toEqual({ ok: false, code: "version", field: "version" });
+    expect(await rejected({ type: "subscription.paused", source: "bogus" })).toEqual({
+      ok: false,
+      code: "type",
+      field: "type",
+    });
+  });
+});
+
+describe("parseBillingEvent — rejected receipts", () => {
+  test("an unknown empty key keeps the empty field and its receipt parses", async () => {
+    const envelope = await rejected({ "": true });
+    expect(envelope).toEqual({ ok: false, code: "envelope", field: "" });
+    const payload = await rejected({ payload: { ...STARTED, "": true } });
+    expect(payload).toEqual({ ok: false, code: "payload", field: "" });
+    for (const result of [envelope, payload]) {
+      const receipt = { outcome: "rejected" as const, code: result.code, field: result.field };
+      expect(BillingEventReceiptSchema.parse(receipt)).toEqual(receipt);
+    }
+  });
 });
 
 describe("parseBillingEvent — payload validation", () => {
@@ -360,6 +388,39 @@ describe("parseBillingEvent — safe integer money", () => {
   });
 
   test("refuses a fractional cent amount", async () => {
+    expect(
+      await rejected({
+        type: "subscription.refunded",
+        payload: {
+          subscriptionRef: "sub-1",
+          periodStart: "2026-12-05T00:00:00.000Z",
+          refundId: "refund-1",
+          kind: "full",
+          amountCents: 0.5,
+          cumulativeAmountCents: 1,
+        },
+      }),
+    ).toEqual({ ok: false, code: "money", field: "amountCents" });
+  });
+
+  test("distinguishes an unexpected, missing or invalid supplied money key", async () => {
+    expect(await rejected({ payload: { ...STARTED, amountCents: 1 } })).toEqual({
+      ok: false,
+      code: "payload",
+      field: "amountCents",
+    });
+    expect(
+      await rejected({
+        type: "subscription.refunded",
+        payload: {
+          subscriptionRef: "sub-1",
+          periodStart: "2026-12-05T00:00:00.000Z",
+          refundId: "refund-1",
+          kind: "full",
+          cumulativeAmountCents: 1,
+        },
+      }),
+    ).toEqual({ ok: false, code: "payload", field: "amountCents" });
     expect(
       await rejected({
         type: "subscription.refunded",
