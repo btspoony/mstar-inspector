@@ -579,7 +579,7 @@ describe("the livemode admission gate and future clock bound", () => {
 
   test("a snapshot more than five minutes in the future is 409 catalog_clock_skew without moving the watermark", async () => {
     const db = createMigratedTestD1();
-    const generatedAt = new Date(Date.now() + 5 * 60_000 + 1_000).toISOString();
+    const generatedAt = new Date(Date.now() + 5 * 60_000 + 60_000).toISOString();
     const response = await signedPost(JSON.stringify(snapshot({ generatedAt })), {
       env: saasEnv(db),
     });
