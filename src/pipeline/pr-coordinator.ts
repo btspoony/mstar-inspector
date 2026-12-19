@@ -198,7 +198,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     if (!applied) {
       const fresh = await this.load();
       if (fresh.active === null || fresh.active.attemptId !== args.attemptId) {
-        await this.putTask("preempt", Date.now(), {
+        await this.putTask(`preempt:${args.attemptId}`, Date.now(), {
           attemptId: args.attemptId,
           generation: args.generation,
           payload: args.payload,
@@ -254,6 +254,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
       await this.deleteTask(`watchdog:${args.attemptId}`);
       await this.deleteTask(`progress:${args.attemptId}`);
       await this.deleteTask(`drain:${args.attemptId}`);
+      await this.deleteTask(`preempt:${args.attemptId}`);
     }
     if (state.closed && state.active === null) {
       await this.ctx.storage.deleteAll();
@@ -354,7 +355,9 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
 
   private async dispatch(name: string, payload: unknown, now: number): Promise<void> {
     if (name === "debounce") return this.dispatchDebounce(now);
-    if (name === "preempt") return this.dispatchPreempt(payload as PreemptTaskPayload, now);
+    if (name === "preempt" || name.startsWith("preempt:")) {
+      return this.dispatchPreempt(payload as PreemptTaskPayload, now);
+    }
     if (name.startsWith("watchdog:")) return this.dispatchWatchdog(name.slice("watchdog:".length), now);
     if (name.startsWith("progress:")) return this.dispatchProgress(name.slice("progress:".length), now);
     if (name.startsWith("drain:")) return this.dispatchDrain(payload as DrainTaskPayload, now);
@@ -470,7 +473,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     });
     if (recorded === null) return;
     if (recorded.preemptTask !== null) {
-      await this.putTask("preempt", at, recorded.preemptTask);
+      await this.putTask(`preempt:${recorded.preemptTask.attemptId}`, at, recorded.preemptTask);
     }
     await this.arm();
     writeWorkerLog("info", {
@@ -618,7 +621,7 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
         } satisfies PreemptTaskPayload;
       });
       if (preemptTask !== null) {
-        await this.putTask("preempt", now, preemptTask);
+        await this.putTask(`preempt:${attemptId}`, now, preemptTask);
         await this.arm();
       }
       return;

@@ -4139,3 +4139,31 @@ describe("migrations/0171_review_signal_outbox_halt_codes.sql", () => {
     ]);
   });
 });
+
+describe("migrations/0172_review_settlement_receipt.sql", () => {
+  test("adds a nullable settlement_receipt column and leaves existing rows NULL", () => {
+    const db = createTestD1();
+    applyMigration(db.raw, ["0083_review_route_handoffs.sql"]);
+    type Column = { name: string; notnull: number; dflt_value: unknown };
+    const before = db.raw.query("PRAGMA table_info(review_attempt_handoffs)").all() as Column[];
+    expect(before.some((column) => column.name === "settlement_receipt")).toBe(false);
+
+    applyMigration(db.raw, ["0172_review_settlement_receipt.sql"]);
+
+    const after = db.raw.query("PRAGMA table_info(review_attempt_handoffs)").all() as Column[];
+    expect(after.find((column) => column.name === "settlement_receipt")).toMatchObject({
+      notnull: 0,
+      dflt_value: null,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery:1', 'attempt-1', '{}', 'owed', 1, 1)`,
+      )
+      .run();
+    expect(db.raw.query("SELECT settlement_receipt FROM review_attempt_handoffs").get()).toEqual({
+      settlement_receipt: null,
+    });
+  });
+});
