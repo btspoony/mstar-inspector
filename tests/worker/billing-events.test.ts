@@ -590,8 +590,10 @@ describe("events intake stays idempotent under bursts and concurrency", () => {
       const retried = await post(older);
       expect(retried.status).toBe(200);
       olderReceipt = BillingEventReceiptSchema.parse(await retried.json());
+      expect(["ignored_stale", "duplicate"]).toContain(olderReceipt.outcome);
+    } else {
+      expect(["applied", "ignored_stale"]).toContain(olderReceipt.outcome);
     }
-    expect(["applied", "ignored_stale", "duplicate"]).toContain(olderReceipt.outcome);
     expect("sequence" in olderReceipt ? olderReceipt.sequence : null).toBe(3);
 
     const inbox = database.raw
