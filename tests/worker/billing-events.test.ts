@@ -40,7 +40,10 @@ function event(overrides: Record<string, unknown> = {}): Record<string, unknown>
   };
 }
 
-function saasEnv(db: TestD1, extra: Partial<Env> = {}): Env {
+function saasEnv(
+  db: TestD1,
+  extra: Partial<Env> & { BILLING_LIVEMODE?: string } = {},
+): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
@@ -620,5 +623,69 @@ describe("events intake stays idempotent under bursts and concurrency", () => {
       )
       .all(WORKSPACE);
     expect(liveLots).toEqual([{ id: `subscription:${WORKSPACE}:sub-new:${AT}` }]);
+  });
+});
+
+describe("the livemode admission gate", () => {
+  const MATRIX: Array<[string, boolean | undefined, boolean]> = [
+    ["true", true, true],
+    ["true", false, false],
+    ["true", undefined, false],
+    ["false", true, false],
+    ["false", false, true],
+    ["false", undefined, true],
+  ];
+
+  function count(database: TestD1, table: string): number {
+    return (database.raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+  }
+
+  test("the six env × payload livemode cases admit only the matching deployment shape", async () => {
+    for (const [envMode, payload, admitted] of MATRIX) {
+      const database = db();
+      const body = JSON.stringify(payload === undefined ? event() : event({ livemode: payload }));
+      const response = await signedPost(body, {
+        env: saasEnv(database, { BILLING_LIVEMODE: envMode }),
+      });
+      const label = `env=${envMode} livemode=${String(payload)}`;
+      if (admitted) {
+        expect(response.status, label).toBe(200);
+        expect(await response.json(), label).toEqual({ outcome: "applied", sequence: 1 });
+        expect(count(database, "billing_events"), label).toBe(1);
+      } else {
+        expect(response.status, label).toBe(403);
+        expect(await response.json(), label).toEqual({ error: "livemode_mismatch" });
+        expect(count(database, "billing_events"), label).toBe(0);
+        expect(count(database, "billing_credit_lots"), label).toBe(0);
+      }
+    }
+  });
+
+  test("a mismatch rejects non-boolean flags after signature verification with no store calls", async () => {
+    let touched = 0;
+    const spyDb = {
+      prepare: () => {
+        touched += 1;
+        throw new Error("the billing store must not be read");
+      },
+      batch: async () => {
+        touched += 1;
+        throw new Error("the billing store must not be written");
+      },
+    } as unknown as TestD1;
+    for (const livemode of [true, "true", 1, null]) {
+      const response = await signedPost(JSON.stringify(event({ livemode })), {
+        env: saasEnv(spyDb, { BILLING_LIVEMODE: "false" }),
+      });
+      expect(response.status, JSON.stringify(livemode)).toBe(403);
+      expect(await response.json(), JSON.stringify(livemode)).toEqual({ error: "livemode_mismatch" });
+    }
+    const unsigned = await signedPost(JSON.stringify(event({ livemode: true })), {
+      env: saasEnv(spyDb, { BILLING_LIVEMODE: "false" }),
+      signature: "0".repeat(64),
+    });
+    expect(unsigned.status).toBe(401);
+    expect(await unsigned.json()).toEqual({ error: "invalid_signature" });
+    expect(touched).toBe(0);
   });
 });

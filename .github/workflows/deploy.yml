@@ -277,7 +277,7 @@ jobs:
           # PLATFORM_OPERATORS is the console allowlist: unset/empty means "no
           # operators", the safe default. It must ride `--var` — the Worker
           # reads it from its own `vars`, never from this job's environment.
-          bunx wrangler deploy --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" 2>&1 | tee deploy.log
+          bunx wrangler deploy --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:false" 2>&1 | tee deploy.log
           # The deploy command succeeded: this run's SHA is what it shipped.
           # The summary key is derived from this step's outcome in the
           # always-run summary step, never from the version-id capture below.

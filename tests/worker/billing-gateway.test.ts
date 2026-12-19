@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   billingGatewaySecret,
   billingHandoffConfig,
+  billingLivemode,
+  livemodeAdmitted,
   signBillingHandoffPayload,
   signBillingRequest,
   verifyBillingRequest,
@@ -133,5 +135,28 @@ describe("billing handoff configuration and payload signatures", () => {
     expect(signature).toBe(await hmacHex(SECRET, payload));
     expect(signature).toMatch(/^[0-9a-f]{64}$/);
     expect(signature).not.toBe(await hmacHex(SECRET, `1700000000.${payload}`));
+  });
+});
+
+describe("billing livemode admission", () => {
+  test("only the literal true opts the deployment into live mode", () => {
+    expect(billingLivemode({ BILLING_LIVEMODE: "true" })).toBe(true);
+    for (const value of [undefined, "", "false", "TRUE", "1", " true"]) {
+      expect(billingLivemode({ BILLING_LIVEMODE: value }), String(value)).toBe(false);
+    }
+  });
+
+  test("the six env × payload cases fail closed", () => {
+    const cases: Array<[boolean, boolean | undefined, boolean]> = [
+      [true, true, true],
+      [true, false, false],
+      [true, undefined, false],
+      [false, true, false],
+      [false, false, true],
+      [false, undefined, true],
+    ];
+    for (const [expected, actual, admitted] of cases) {
+      expect(livemodeAdmitted(expected, actual), `${expected}/${String(actual)}`).toBe(admitted);
+    }
   });
 });

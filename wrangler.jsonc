@@ -254,6 +254,9 @@
   // unset/empty/invalid.
   "vars": {
     "DEPLOYMENT_MODE": "self-hosted",
+    // Live payment settlement is opt-in: `false` locally and on staging; the
+    // production env block and `--var` supply `true`.
+    "BILLING_LIVEMODE": "false",
     // The R2 S3 endpoint account id and the bucket's own name (the binding does
     // not expose it). Both are deployment shape, not secrets; the deploy
     // workflows re-supply the account id as `--var`. An empty account id fails
@@ -433,7 +436,7 @@
       // Workers Routes, not a Custom Domain: the marketing Worker owns
       // `inspector.mstar.page/*` (the landing page), and a Custom Domain would
       // claim that whole hostname so the second Worker could not exist. These
-      // seven patterns are every path this Worker answers; Cloudflare resolves
+      // eight patterns are every path this Worker answers; Cloudflare resolves
       // the longest match, so each one wins over the marketing route. The
       // `mstar.page` zone must be active here, and a proxied DNS record for
       // `inspector.mstar.page` must exist — `zone_name` routes never create one.
@@ -466,6 +469,12 @@
           "zone_name": "mstar.page"
         },
         {
+          // The SPA document at the host root, which the landing-page route
+          // does not cover.
+          "pattern": "inspector.mstar.page/index.html",
+          "zone_name": "mstar.page"
+        },
+        {
           // The manifest's App-level setup URL. It sits outside `/dashboard/*`
           // (no workspace segment to classify), so it needs its own pattern.
           "pattern": "inspector.mstar.page/setup/*",
@@ -478,6 +487,7 @@
       // manual-deploy value for the SaaS production instance.
       "vars": {
         "DEPLOYMENT_MODE": "saas",
+        "BILLING_LIVEMODE": "true",
         "REVIEW_INPUT_ACCOUNT_ID": "",
         "REVIEW_INPUT_BUCKET_NAME": "mstar-inspector-production-review-input"
       }

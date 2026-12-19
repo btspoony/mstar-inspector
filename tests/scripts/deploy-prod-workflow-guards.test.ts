@@ -388,7 +388,7 @@ describe("deploy-prod.yml guards", () => {
     const serving = steps.find((s) => s.name === "Deploy serving version (prod)")!;
     expect(serving).toBeDefined();
     expect(serving.run?.trim()).toBe(
-      'bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}"',
+      'bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:true"',
     );
     expect(serving.if).toBeUndefined();
 
@@ -802,7 +802,7 @@ describe("deploy-prod.yml guards", () => {
 
   test("deploy runs `wrangler deploy --env production`, tees deploy.log, records the Version ID", () => {
     expect(runsText).toContain(
-      'bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" 2>&1 | tee deploy.log',
+      'bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:true" 2>&1 | tee deploy.log',
     );
     expect(runsText).toContain("Current Version ID:");
     expect(runsText).toContain("version_id.txt");

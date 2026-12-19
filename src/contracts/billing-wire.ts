@@ -129,6 +129,7 @@ const BillingCatalogRequestShape = z
   .strictObject({
     version: z.literal(1),
     generatedAt: utcGeneratedAt,
+    livemode: z.boolean().optional(),
     plans: z.array(BillingCatalogPlanSchema).min(1),
   })
   .superRefine((value, ctx) => {
@@ -145,6 +146,7 @@ const BillingCatalogRequestShape = z
     (value): BillingCatalogSnapshotInput => ({
       version: 1,
       generatedAt: value.generatedAt,
+      ...(value.livemode === undefined ? {} : { livemode: value.livemode }),
       plans: value.plans,
     }),
   );
@@ -281,6 +283,7 @@ function envelopeBranch<T extends BillingEventType>(
     sequence: moneyAtLeast(1),
     occurredAt: RFC3339_ATOM,
     effectiveAt: RFC3339_ATOM,
+    livemode: z.boolean().optional(),
     payload,
   });
 }
@@ -295,6 +298,7 @@ const BillingEventBaseShape = z.strictObject({
   sequence: moneyAtLeast(1),
   occurredAt: RFC3339_ATOM,
   effectiveAt: RFC3339_ATOM,
+  livemode: z.boolean().optional(),
   payload: z.unknown(),
 });
 
@@ -535,6 +539,7 @@ export const BillingHandoffPayloadSchema = z.union([
     returnUrl: nonEmptyString,
     iat: moneyAtLeast(0),
     exp: moneyAtLeast(0),
+    livemode: z.boolean().optional(),
   }),
   z.strictObject({
     version: z.literal(1),
@@ -544,6 +549,7 @@ export const BillingHandoffPayloadSchema = z.union([
     returnUrl: nonEmptyString,
     iat: moneyAtLeast(0),
     exp: moneyAtLeast(0),
+    livemode: z.boolean().optional(),
   }),
   z.strictObject({
     version: z.literal(1),
@@ -554,6 +560,7 @@ export const BillingHandoffPayloadSchema = z.union([
     returnUrl: nonEmptyString,
     iat: moneyAtLeast(0),
     exp: moneyAtLeast(0),
+    livemode: z.boolean().optional(),
   }),
 ]);
 export type BillingHandoffPayload = z.infer<typeof BillingHandoffPayloadSchema>;
@@ -565,8 +572,10 @@ export function buildBillingHandoffPayload(input: {
   returnUrl: string;
   iat: number;
   exp: number;
+  livemode?: boolean;
 }): BillingHandoffPayload {
-  const { commandId, workspaceId, command, returnUrl, iat, exp } = input;
+  const { commandId, workspaceId, command, returnUrl, iat, exp, livemode } = input;
+  const livemodeStamp = livemode === undefined ? {} : { livemode };
   switch (command.kind) {
     case "subscription.checkout":
       return {
@@ -579,6 +588,7 @@ export function buildBillingHandoffPayload(input: {
         returnUrl,
         iat,
         exp,
+        ...livemodeStamp,
       };
     case "subscription.portal":
       return {
@@ -589,6 +599,7 @@ export function buildBillingHandoffPayload(input: {
         returnUrl,
         iat,
         exp,
+        ...livemodeStamp,
       };
     case "subscription.cancel":
       return {
@@ -600,6 +611,7 @@ export function buildBillingHandoffPayload(input: {
         returnUrl,
         iat,
         exp,
+        ...livemodeStamp,
       };
   }
 }

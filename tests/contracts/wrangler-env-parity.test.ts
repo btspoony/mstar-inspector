@@ -141,6 +141,7 @@ const WORKER_ENTRY_PATHS = [
   "/webhook/ws-id/app-id",
   "/setup/app-id",
   "/api/billing/events",
+  "/index.html",
 ] as const;
 
 describe("wrangler env.production parity (PR #63 should-fix)", () => {
@@ -349,6 +350,25 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
     expect(asObject(production.vars).DEPLOYMENT_MODE).toBe("saas");
   });
 
+  test("BILLING_LIVEMODE: every deploy command passes --var, and each config block declares its shape", () => {
+    const expected: Record<string, string> = {
+      "deploy.yml": '--var "BILLING_LIVEMODE:false"',
+      "deploy-prod.yml": '--var "BILLING_LIVEMODE:true"',
+    };
+    for (const [name, flag] of Object.entries(expected)) {
+      const text = readFileSync(join(REPO_ROOT, ".github", "workflows", name), "utf8");
+      const deployLines = text
+        .split("\n")
+        .filter((line) => /\bbunx wrangler deploy\b/.test(line));
+      expect(deployLines.length, `${name}: no wrangler deploy command declared`).toBeGreaterThan(0);
+      for (const line of deployLines) {
+        expect(line, `${name}: deploy command does not pass the billing livemode`).toContain(flag);
+      }
+    }
+    expect(asObject(staging.vars).BILLING_LIVEMODE).toBe("false");
+    expect(asObject(production.vars).BILLING_LIVEMODE).toBe("true");
+  });
+
   test("DEPLOYMENT_MODE: the top-level vars declares the local self-hosted shape", () => {
     expect(
       asObject(staging.vars).DEPLOYMENT_MODE,
@@ -360,8 +380,9 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
     ]);
   });
 
-  test("env.production.vars carries exactly the deployment shape", () => {
+  test("env.production.vars carries exactly the declared deployment vars", () => {
     expect(Object.keys(asObject(production.vars)).sort()).toEqual([
+      "BILLING_LIVEMODE",
       "DEPLOYMENT_MODE",
       "REVIEW_INPUT_ACCOUNT_ID",
       "REVIEW_INPUT_BUCKET_NAME",

@@ -8,6 +8,8 @@ import {
   BillingHandoffFormSchema,
   BillingHandoffPayloadSchema,
   BillingHandoffRedirectSchema,
+  buildBillingHandoffPayload,
+  parseBillingEvent,
 } from "../../src/contracts/billing-wire";
 import { signBillingHandoffPayload, signBillingRequest } from "../../src/worker/billing-gateway";
 
@@ -206,5 +208,82 @@ describe("the shared billing wire fixture", () => {
       false,
     );
     expect(BillingCatalogResponseSchema.safeParse(body).success).toBe(true);
+  });
+
+  test("the catalog request accepts an optional livemode boolean and keeps it on the parsed snapshot", () => {
+    const raw = JSON.parse(fixture.catalogRequest.rawBody) as Record<string, unknown>;
+    expect(BillingCatalogRequestSchema.parse(raw)).not.toHaveProperty("livemode");
+    for (const livemode of [true, false]) {
+      expect(BillingCatalogRequestSchema.parse({ ...raw, livemode }).livemode, String(livemode)).toBe(
+        livemode,
+      );
+    }
+    for (const livemode of ["true", 1, null]) {
+      expect(
+        BillingCatalogRequestSchema.safeParse({ ...raw, livemode }).success,
+        JSON.stringify(livemode),
+      ).toBe(false);
+    }
+  });
+
+  test("the event envelope accepts an optional livemode boolean without changing the payload hash", async () => {
+    const raw = JSON.parse(fixture.eventsRequest.rawBody) as Record<string, unknown>;
+    const baseline = await parseBillingEvent(raw);
+    expect(baseline.ok).toBe(true);
+    for (const livemode of [true, false]) {
+      const parsed = await parseBillingEvent({ ...raw, livemode });
+      expect(parsed.ok, String(livemode)).toBe(true);
+      if (!baseline.ok || !parsed.ok) continue;
+      expect(parsed.event).toMatchObject({ livemode });
+      expect(parsed.payloadHash).toBe(baseline.payloadHash);
+      expect(BillingEventEnvelopeSchema.safeParse({ ...raw, livemode }).success).toBe(true);
+    }
+    for (const livemode of ["true", 1, null]) {
+      expect(
+        BillingEventEnvelopeSchema.safeParse({ ...raw, livemode }).success,
+        JSON.stringify(livemode),
+      ).toBe(false);
+    }
+  });
+
+  test("handoff payloads accept an optional livemode on every branch and the builder stamps only when passed", () => {
+    const base = {
+      commandId: "ws_1:subscription.checkout:fixture-intent",
+      workspaceId: "ws_1",
+      returnUrl: "https://inspector.test/dashboard/ws_ref/settings",
+      iat: 1800000000,
+      exp: 1800000300,
+    };
+    const commands: Array<Parameters<typeof buildBillingHandoffPayload>[0]["command"]> = [
+      {
+        kind: "subscription.checkout",
+        planId: "pro",
+        catalogVersionId: "pro:2026-12-01T00:00:00.000Z",
+      },
+      { kind: "subscription.portal" },
+      { kind: "subscription.cancel", atPeriodEnd: true },
+    ];
+    for (const command of commands) {
+      const unstamped = buildBillingHandoffPayload({ ...base, command });
+      expect("livemode" in unstamped, command.kind).toBe(false);
+      expect(BillingHandoffPayloadSchema.parse(unstamped)).toEqual(unstamped);
+      for (const livemode of [true, false]) {
+        const stamped = buildBillingHandoffPayload({ ...base, command, livemode });
+        expect(stamped.livemode, command.kind).toBe(livemode);
+        expect(BillingHandoffPayloadSchema.parse(stamped)).toEqual(stamped);
+        expect(BillingHandoffPayloadSchema.safeParse({ ...stamped, livemode: "true" }).success).toBe(
+          false,
+        );
+      }
+    }
+    for (const payload of Object.values(fixture.handoffPayloads)) {
+      const parsed = BillingHandoffPayloadSchema.parse(payload);
+      expect("livemode" in parsed).toBe(false);
+      const stamped = { ...parsed, livemode: true };
+      expect(BillingHandoffPayloadSchema.parse(stamped)).toEqual(stamped);
+      expect(BillingHandoffPayloadSchema.safeParse({ ...parsed, livemode: "true" }).success).toBe(
+        false,
+      );
+    }
   });
 });
