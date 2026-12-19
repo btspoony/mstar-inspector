@@ -39,8 +39,8 @@ describe("refresh-catalog.yml trigger and permissions", () => {
     expect(Object.hasOwn(on, "workflow_dispatch")).toBe(true);
   });
 
-  test("writes contents (the branch) and pull requests (the PR) — nothing else", () => {
-    expect(wf.permissions).toEqual({ contents: "write", "pull-requests": "write" });
+  test("writes contents (the branch), pull requests (the PR) and commit statuses (the gate check) — nothing else", () => {
+    expect(wf.permissions).toEqual({ contents: "write", "pull-requests": "write", statuses: "write" });
   });
 });
 
@@ -55,6 +55,7 @@ describe("refresh-catalog.yml step chain", () => {
       "Test",
       "Decide whether this run may publish",
       "Commit and force-update the refresh branch",
+      "Publish the gate status",
       "Open or update the refresh PR",
     ];
     const positions = order.map((name) => steps.findIndex((step) => step.name === name));
@@ -73,7 +74,13 @@ describe("refresh-catalog.yml step chain", () => {
 
   test("an unchanged tree stops before verification and before any PR step", () => {
     const gate = steps.findIndex((step) => step.name === "Decide whether anything changed");
-    for (const name of ["Typecheck", "Test", "Commit and force-update the refresh branch", "Open or update the refresh PR"]) {
+    for (const name of [
+      "Typecheck",
+      "Test",
+      "Commit and force-update the refresh branch",
+      "Publish the gate status",
+      "Open or update the refresh PR",
+    ]) {
       const step = steps.find((candidate) => candidate.name === name)!;
       expect(step.if, name).toBe("steps.diff.outputs.changed == 'true'");
       expect(steps.indexOf(step)).toBeGreaterThan(gate);
@@ -156,7 +163,12 @@ describe("refresh-catalog.yml guards", () => {
     expect(gate.run).toContain("$TYPECHECK_OUTCOME");
     expect(gate.run).toContain("$TEST_OUTCOME");
     const gateAt = steps.indexOf(gate);
-    for (const name of ["Build the PR body", "Commit and force-update the refresh branch", "Open or update the refresh PR"]) {
+    for (const name of [
+      "Build the PR body",
+      "Commit and force-update the refresh branch",
+      "Publish the gate status",
+      "Open or update the refresh PR",
+    ]) {
       expect(steps.indexOf(steps.find((step) => step.name === name)!), name).toBeGreaterThan(gateAt);
     }
     expect(runs).not.toContain("⚠ tests red");
@@ -184,9 +196,10 @@ describe("refresh-catalog.yml guards", () => {
     expect(lostStatus.reason).toContain("79");
   });
 
-  test("a red run performs no git push and no gh pr create (stubbed tools)", () => {
+  test("a red run performs no git push, gate status or PR step (stubbed tools)", () => {
     const gate = byId.get("gate")!;
     const push = steps.find((step) => step.name === "Commit and force-update the refresh branch")!;
+    const status = steps.find((step) => step.name === "Publish the gate status")!;
     const pr = steps.find((step) => step.name === "Open or update the refresh PR")!;
     const verdictScript = join(REPO_ROOT, "scripts/provider-catalog/pr-verdict.ts");
 
@@ -196,11 +209,12 @@ describe("refresh-catalog.yml guards", () => {
         const bin = join(dir, "bin");
         mkdirSync(bin);
         const record = join(dir, "argv.log");
+        const outputPath = join(dir, "github-output");
         for (const tool of ["git", "gh"]) {
           writeFileSync(
             join(bin, tool),
             `#!/bin/sh\nprintf '%s %s\\n' ${JSON.stringify(tool)} "$*" >> ${JSON.stringify(record)}\n` +
-              `case "$*" in\n  *"pr list"*) echo "" ;;\nesac\n`,
+              `case "$*" in\n  *"pr list"*) echo "" ;;\n  *"rev-parse HEAD"*) echo "deadbeef" ;;\nesac\n`,
           );
           chmodSync(join(bin, tool), 0o755);
         }
@@ -210,11 +224,15 @@ describe("refresh-catalog.yml guards", () => {
         expect(gateRun).not.toContain("bun run scripts/");
         const script = [
           `RUNNER_TEMP=${JSON.stringify(dir)}`,
+          `GITHUB_OUTPUT=${JSON.stringify(outputPath)}`,
           "BRANCH=chore/catalog-refresh",
+          "GITHUB_REPOSITORY=owner/repo",
           `TYPECHECK_OUTCOME=${typecheck}`,
           `TEST_OUTCOME=${test}`,
           gateRun,
           push.run,
+          `export PUSHED_SHA=$(sed -n 's/^sha=//p' "$GITHUB_OUTPUT")`,
+          status.run,
           pr.run,
         ].join("\n");
         const proc = Bun.spawnSync(["bash", "-e", "-c", script], {
@@ -238,14 +256,68 @@ describe("refresh-catalog.yml guards", () => {
     ]) {
       expect(red.code).not.toBe(0);
       expect(red.calls.filter((line) => line.includes("push"))).toEqual([]);
+      expect(red.calls.filter((line) => line.includes("/statuses/"))).toEqual([]);
       expect(red.calls.filter((line) => line.includes("pr create"))).toEqual([]);
       expect(red.calls.filter((line) => line.includes("pr edit"))).toEqual([]);
     }
 
     const green = chain(" 5679 pass\n 0 fail\n", "success", "success");
     expect(green.code, JSON.stringify(green.calls)).toBe(0);
-    expect(green.calls.some((line) => line.includes("push --force origin chore/catalog-refresh"))).toBe(true);
+    const pushAt = green.calls.findIndex((line) => line.includes("push --force origin chore/catalog-refresh"));
+    expect(pushAt).toBeGreaterThan(-1);
+    const statusCall = green.calls.find((line) => line.includes("repos/owner/repo/statuses/deadbeef")) ?? "";
+    const statusAt = green.calls.indexOf(statusCall);
+    expect(statusAt).toBeGreaterThan(pushAt);
+    expect(statusCall).toContain("context=catalog-refresh-gate");
+    expect(statusCall).toContain("state=success");
     expect(green.calls.some((line) => line.includes("pr create"))).toBe(true);
+  });
+
+  test("the gate status is bound to the pushed commit and cannot fail open", () => {
+    const gate = byId.get("gate")!;
+    const push = steps.find((step) => step.name === "Commit and force-update the refresh branch")!;
+    const status = steps.find((step) => step.name === "Publish the gate status")!;
+    expect(gate["continue-on-error"]).toBeUndefined();
+    expect(push.id).toBe("publish");
+    const gateAt = steps.indexOf(gate);
+    const pushAt = steps.indexOf(push);
+    const statusAt = steps.indexOf(status);
+    expect(statusAt).toBeGreaterThan(pushAt);
+    expect(statusAt).toBeGreaterThan(gateAt);
+    expect(status.if).toBe("steps.diff.outputs.changed == 'true'");
+    expect(status.env?.GH_TOKEN).toBe("${{ secrets.GITHUB_TOKEN }}");
+    expect(status.env?.PUSHED_SHA).toBe("${{ steps.publish.outputs.sha }}");
+    expect(JSON.stringify(status)).not.toMatch(/always\(\)|failure\(\)|cancelled\(\)/);
+    expect(JSON.stringify(status)).not.toMatch(/APP_TOKEN|app-token/);
+
+    // With no published commit, the status step must stop before calling gh.
+    const dir = mkdtempSync(join(tmpdir(), "gate-status-"));
+    try {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      const record = join(dir, "argv.log");
+      writeFileSync(
+        join(bin, "gh"),
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(record)}\n`,
+      );
+      chmodSync(join(bin, "gh"), 0o755);
+      const proc = Bun.spawnSync(["bash", "-e", "-c", status.run!], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          GH_TOKEN: "x",
+          GITHUB_REPOSITORY: "owner/repo",
+          PUSHED_SHA: "",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode).not.toBe(0);
+      expect(existsSync(record)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("every trigger builds from the default branch, never from a dispatched feature branch", () => {

@@ -12,6 +12,7 @@ import { FAILURE_SUMMARIES, isFailureCode, type FailureCode } from "../contracts
 import { ATTRIBUTION_EXCLUDED_STAGES, sqlStageList } from "../contracts/failure-stages";
 import { APP_VERSION } from "../version";
 import { assertFailureStage, settlementFailureRowStatement, type ReviewFailureInput } from "./failure-store";
+import { tokenUsageStatements, type ReviewTokenUsageWrite } from "./token-usage-store";
 import { REMOTE_OBSERVED_STATES_SQL, remoteObservedCheckPairSql } from "./check-pair-sql";
 import type { BudgetExhaustedOutcome, LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { D1Like, D1StatementLike } from "./types";
@@ -2470,7 +2471,7 @@ function settlementStatement(
   landed: readonly SettlementEffect[],
   required: readonly SettlementEffect[],
   nowMs: number,
-  options: { returningSettled?: boolean } = {},
+  options: { returningSettled?: boolean; receipt?: string } = {},
 ): D1StatementLike {
   return db
     .prepare(
@@ -2509,7 +2510,7 @@ function settlementStatement(
                   )
                ) THEN ?
                ELSE cleanup_due_ms
-             END
+             END${options.receipt === undefined ? "" : ",\n             settlement_receipt = ?"}
         WHERE (${whereSql}) AND settled_ms IS NULL AND settlement_dead_letter IS NULL${options.returningSettled === true ? " RETURNING settled_ms, cleanup_due_ms" : ""}`,
     )
     .bind(
@@ -2520,6 +2521,7 @@ function settlementStatement(
       JSON.stringify(required),
       JSON.stringify(landed),
       nowMs,
+      ...(options.receipt === undefined ? [] : [options.receipt]),
       ...whereBinds,
     );
 }
@@ -3430,6 +3432,10 @@ function adoptionExpiryGuardSql(h: string, attemptBind: string, tokenBind: strin
  * reads the INSERT, and the transition must not be the row count it reads. The
  * caller builds it with the same `changes() = 1` guard, so a losing INSERT (the
  * mark then changes nothing) transitions no launch.
+ *
+ * The usage writes ride on a per-call `settlement_receipt` this batch's guarded
+ * mark writes: a pre-existing failure row (zero-change INSERT) or a stale claim
+ * leaves the receipt unmatched, so neither DELETE nor UPSERT changes a row.
  */
 export async function landAdoptionExpiryFailure(
   db: D1Like,
@@ -3440,12 +3446,15 @@ export async function landAdoptionExpiryFailure(
     expectedNextAttemptMs: number;
     nowMs: number;
     launchFailed?: D1StatementLike;
+    /** The attempt's attributable usage, landed only with the guarded INSERT. */
+    usage?: ReviewTokenUsageWrite | null;
   },
 ): Promise<{ inserted: boolean; marked: boolean }> {
   const plan = await settlementPlan(db, { attemptId: input.attemptId, landed: ["failure-row"] });
   if (plan === null) return { inserted: false, marked: false };
+  const receipt = `${input.attemptId}:${input.nowMs}:${crypto.randomUUID()}`;
   const guard = `EXISTS (SELECT 1 FROM review_attempt_handoffs h
-      WHERE ${adoptionExpiryGuardSql("h", "?", "?")})`;
+     WHERE ${adoptionExpiryGuardSql("h", "?", "?")})`;
   const insert = settlementFailureRowStatement(db, input.failure, input.attemptId, {
     guard,
     // attempt bind + the claim token twice (next-due and fence-until).
@@ -3465,7 +3474,7 @@ export async function landAdoptionExpiryFailure(
     plan.landed,
     plan.required,
     input.nowMs,
-    { returningSettled: true },
+    { returningSettled: true, receipt },
   );
   // The start fact is what lets the generic lane FINISH an interrupted expiry
   // (the documented recovery exception); it is guarded by the same token.
@@ -3481,7 +3490,18 @@ export async function landAdoptionExpiryFailure(
       input.expectedNextAttemptMs,
       input.expectedNextAttemptMs,
     );
-  const results = await db.batch([insert, mark, ...(input.launchFailed === undefined ? [] : [input.launchFailed]), started]);
+  const results = await db.batch([
+    insert,
+    mark,
+    ...(input.launchFailed === undefined ? [] : [input.launchFailed]),
+    ...(input.usage == null
+      ? []
+      : tokenUsageStatements(db, input.usage, {
+          sql: "EXISTS (SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ? AND h.settlement_receipt = ?)",
+          binds: [input.attemptId, receipt],
+        })),
+    started,
+  ]);
   // `marked` reads the mark's RETURNING row: D1's `meta.changes` also counts the
   // outbox row a trigger wrote (0167), so it can be 2 for this one-row update.
   const marked = results[1]?.results[0];

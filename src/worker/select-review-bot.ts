@@ -101,8 +101,8 @@ type SharedBotReads = {
  * refused without consulting quota at all, even when those tables are
  * unreadable, and an own bot further down the chain stays reachable.
  */
-async function readSharedBotPlan(db: DashboardD1, workspaceId: string): Promise<PlanLimits> {
-  const rows = await workspacePlanStatement(db, workspaceId).all();
+async function readSharedBotPlan(db: DashboardD1, workspaceId: string, now: Date): Promise<PlanLimits> {
+  const rows = await workspacePlanStatement(db, workspaceId, now).all();
   return decodeWorkspacePlanRows(rows.results, "saas");
 }
 
@@ -216,7 +216,7 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
       return { kind: "selected", botId: bot.botId };
     }
 
-    plan ??= await readSharedBotPlan(db, target.workspace_id);
+    plan ??= await readSharedBotPlan(db, target.workspace_id, now);
     if (!plan.sharedBotAllowed) {
       capabilityBlocked = true;
       continue;

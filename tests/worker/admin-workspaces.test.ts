@@ -67,8 +67,8 @@ function insertInvite(
 function insertSubscription(db: TestD1, workspaceId: string, planId: string): void {
   db.raw
     .prepare(
-      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-       VALUES (?, ?, 'active', ?, ?)`,
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES (?, ?, 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
     )
     .run(workspaceId, planId, STAMP, STAMP);
 }

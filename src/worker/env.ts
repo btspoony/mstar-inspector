@@ -16,6 +16,8 @@ export type Env = {
   ALERT_WEBHOOK_URL?: string;
   PLATFORM_OPERATORS?: string;
   DEPLOYMENT_MODE?: string;
+  /** "true" stamps outbound billing handoffs as live-mode; unset/false is test-mode. */
+  BILLING_LIVEMODE?: string;
   /** Absolute https browser handoff endpoint for subscription commands; SaaS-only. */
   BILLING_HANDOFF_URL?: string;
   /** Shared HMAC secret for signed handoff payloads and inbound billing webhooks. */

@@ -747,7 +747,7 @@ describe("confirm outcomes", () => {
       expect(listReads).toBe(2);
       expect(page.node('[data-slot="page-skeleton"]')).toBeNull();
       expect(page.node('[data-slot="available-app-card"]')).not.toBeNull();
-      expect(page.text()).toContain(t("en", "common.loadFailed"));
+      expect(page.text()).toContain(t("en", "common.errorContract"));
     } finally {
       await page.cleanup();
     }

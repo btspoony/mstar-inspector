@@ -17,6 +17,7 @@
  * driver message reaches a log line unredacted.
  */
 import type { Queue } from "@cloudflare/workers-types";
+import { REVIEW_HALT_CODES } from "../contracts/failure-codes";
 import {
   buildReviewSignalBody,
   type ReviewSignalBody,
@@ -118,6 +119,9 @@ function signalDetail(error: unknown): string {
 const BACKFILL_COLUMNS = `(event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
             occurred_ms, recorded_ms, settlement, origin, next_attempt_ms, created_ms)`;
 
+/** Positional placeholders after the four leading bind parameters; the codes come from the single contract list. */
+const HALT_PLACEHOLDERS = REVIEW_HALT_CODES.map((_, index) => `?${5 + index}`).join(", ");
+
 /**
  * The settlement-record subquery, restated for a handoff alias (`h`): the
  * attempt-keyed row first, else the earliest row carrying the attempt's
@@ -146,7 +150,7 @@ const parseRowOf = (column: "error_code" | "stage" | "head_sha") =>
 const HANDOFF_FAILURE_EVIDENCE = `(instr(h.settled_effects, '"failure-row"') > 0
        OR EXISTS (SELECT 1 FROM review_failures p WHERE p.id = h.attempt_id || ':parse'))`;
 
-/** Binds: `fromMs`, `toMs`, `nowMs`, `cap`. */
+/** Binds: `fromMs`, `toMs`, `nowMs`, `cap`, then `REVIEW_HALT_CODES`. */
 export const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
   SELECT h.attempt_id, 'failure',
          COALESCE(${settlementRecordOf("error_code")}, ${parseRowOf("error_code")}),
@@ -166,6 +170,7 @@ export const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review
     FROM review_attempt_handoffs h
    WHERE h.settled_ms BETWEEN ?1 AND ?2
      AND ${HANDOFF_FAILURE_EVIDENCE}
+     AND COALESCE(${settlementRecordOf("error_code")}, ${parseRowOf("error_code")}, '') NOT IN (${HALT_PLACEHOLDERS})
      AND NOT EXISTS (SELECT 1 FROM review_signal_outbox o WHERE o.event_id = h.attempt_id)
    ORDER BY h.settled_ms
    LIMIT ?4`;
@@ -203,8 +208,9 @@ export const REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL = `INSERT OR IGNORE INTO revie
  * Pre-attempt failures inside the window: a `review_failures` row no handoff
  * owns. `created_at` is the `YYYY-MM-DD HH:MM:SS` UTC contract (0010), so the
  * window bounds are rendered to that shape and the created_at index serves the
- * scan. `maintenance_deferred` is excluded — it has its own lane. Binds:
- * `fromIso`, `toIso`, `nowMs`, `cap`.
+ * scan. `maintenance_deferred` and `REVIEW_HALT_CODES` are excluded — they
+ * have their own lanes. Binds: `fromIso`, `toIso`, `nowMs`, `cap`, then
+ * `REVIEW_HALT_CODES`.
  */
 export const REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
   SELECT 'rf:' || f.id, 'failure', f.error_code, f.stage, 'unknown', lower(f.owner), lower(f.repo),
@@ -216,6 +222,7 @@ export const REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL = `INSERT OR IGNORE INTO review_
    WHERE f.created_at BETWEEN strftime('%Y-%m-%d %H:%M:%S', ?1)
                           AND strftime('%Y-%m-%d %H:%M:%S', ?2)
      AND f.stage <> 'maintenance_deferred'
+     AND COALESCE(f.error_code, '') NOT IN (${HALT_PLACEHOLDERS})
      AND NOT EXISTS (SELECT 1 FROM review_attempt_handoffs h
                       WHERE h.attempt_id = f.id OR h.attempt_id = f.track_id)
      AND NOT EXISTS (SELECT 1 FROM review_signal_outbox o WHERE o.event_id = 'rf:' || f.id)
@@ -251,7 +258,7 @@ export async function backfillReviewSignals(
     const toIso = new Date(input.toMs).toISOString();
     const settled = await db
       .prepare(REVIEW_SIGNAL_BACKFILL_FAILURES_SQL)
-      .bind(input.fromMs, input.toMs, nowMs, input.cap)
+      .bind(input.fromMs, input.toMs, nowMs, input.cap, ...REVIEW_HALT_CODES)
       .run();
     counts.settled_failures = settled.meta.changes;
     const successes = await db
@@ -261,7 +268,7 @@ export async function backfillReviewSignals(
     counts.successes = successes.meta.changes;
     const unowned = await db
       .prepare(REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL)
-      .bind(fromIso, toIso, nowMs, input.cap)
+      .bind(fromIso, toIso, nowMs, input.cap, ...REVIEW_HALT_CODES)
       .run();
     counts.unowned_failures = unowned.meta.changes;
   } catch (error) {

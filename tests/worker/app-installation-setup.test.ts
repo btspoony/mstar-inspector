@@ -21,8 +21,8 @@ async function world() {
     SELECT 'default', id, CASE WHEN github_login = 'manager' THEN 'owner' ELSE 'member' END, datetime('now') FROM users;
     INSERT INTO workspaces (id, slug, name, created_at) VALUES ('official', 'official', 'Official', datetime('now'));
     INSERT INTO workspaces (id, slug, name, created_at) VALUES ('foreign', 'foreign', 'Foreign', datetime('now'));
-    INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-    VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'));`);
+    INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+    VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z');`);
   const env = { DB: db, DEPLOYMENT_MODE: "saas", DASHBOARD_SESSION_SECRET: SESSION_SECRET,
     DASHBOARD_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
     GITHUB_OAUTH_CLIENT_ID: "fixture-client", GITHUB_OAUTH_CLIENT_SECRET: OAUTH_CLIENT_SECRET,

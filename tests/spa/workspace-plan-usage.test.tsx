@@ -59,6 +59,7 @@ const billingPayload = (overrides: Record<string, unknown> = {}) => ({
 });
 
 const catalogPayload = () => ({
+  checkoutOpen: true,
   plans: [
     {
       id: "free",
@@ -1138,6 +1139,62 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       expect(view.submissions).toHaveLength(1);
     } finally {
       await view.close();
+    }
+  });
+
+  test("closed checkout hides the upgrade CTA while paid portal and cancel stay available", async () => {
+    const free = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        usage: freeUsage,
+        billing: freeBilling,
+        catalog: json({ ...catalogPayload(), checkoutOpen: false }),
+      }),
+    });
+    try {
+      expect(free.buttonByText(subscribeLabel("en"))).toBeNull();
+      expect(free.buttonByText(t("en", "workspace.billingManage"))).toBeNull();
+    } finally {
+      await free.close();
+    }
+
+    const paid = await mount({
+      locale: "en",
+      respond: (call) => {
+        if (call.url.endsWith("/api/billing/subscription/portal")) return handoffJson();
+        if (call.url.endsWith("/api/billing/subscription/cancel")) return handoffJson();
+        if (call.url.endsWith("/api/settings/review-usage")) return json(usagePayload());
+        if (call.url.endsWith("/api/billing")) return json(billingPayload());
+        if (call.url.endsWith("/api/billing/catalog")) {
+          return json({ ...catalogPayload(), checkoutOpen: false });
+        }
+        if (call.url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
+        return undefined;
+      },
+    });
+    try {
+      const manage = paid.buttonByText(t("en", "workspace.billingManage"));
+      expect(manage).not.toBeNull();
+      await click(paid.win, manage);
+      await flush();
+      const trigger = paid.node.querySelector('[data-slot="dropdown-menu-trigger"]') as DomElement;
+      await act(async () => {
+        trigger.dispatchEvent(
+          new paid.win.PointerEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            pointerType: "mouse",
+          }) as never,
+        );
+      });
+      await click(paid.win, paid.win.document.querySelector('[data-slot="dropdown-menu-item"]'));
+      await flush();
+      expect(paid.calls.some((call) => call.url.endsWith("/api/billing/subscription/portal"))).toBe(true);
+      expect(paid.calls.some((call) => call.url.endsWith("/api/billing/subscription/cancel"))).toBe(true);
+      expect(paid.submissions).toHaveLength(2);
+    } finally {
+      await paid.close();
     }
   });
 

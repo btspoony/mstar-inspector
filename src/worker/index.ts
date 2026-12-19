@@ -42,7 +42,6 @@ import {
 import {
   createTargetsStore,
   checkGateOf,
-  parseTargetReviewLevel,
   readEffectiveTargetSettings,
   type EffectiveReviewTargetSettings,
   type ReviewTargetRow,
@@ -55,6 +54,7 @@ import {
   REVIEW_ROUTE_WORKFLOW_KEY,
   reviewRunState,
 } from "../dashboard/runtime-config-store";
+import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { attachCheckAtAcceptance, createCheckLifecycle } from "../pipeline/checks";
 import { createReviewCommenter } from "../pipeline/comment";
 import { createSecretbox } from "../dashboard/secretbox";
@@ -732,8 +732,8 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
   let selectedBotId: string | null = null;
   if (settled.kind === "job" && target !== null && !paused && reviewGlobal) {
     try {
-      let level = parseTargetReviewLevel(target.review_level);
-      if (level === null) level = (await readDefaultReviewLevel(db)).value;
+      const effective = await readEffectiveTargetSettings(db, target);
+      const level = effective.level ?? (await readDefaultReviewLevel(db)).value;
       const relay = await selectReviewBot({
         db,
         mode: mode === "saas" ? "saas" : "self-hosted",
@@ -1242,6 +1242,25 @@ export async function runReviewQueueBatch(
         msg: "review run state could not be read — fail-closed: nothing routed, nothing settled, the batch is redelivered",
       }),
     );
+    const retryable =
+      batch.messages.length > 0 &&
+      batch.messages.every(
+        (message) => typeof message.retry === "function" && message.attempts < QUEUE_MAX_ATTEMPTS,
+      );
+    if (retryable) {
+      for (const message of batch.messages) message.retry({ delaySeconds: 15 });
+      console.log(
+        JSON.stringify({
+          ...fields,
+          event: "review_queue_state_retry",
+          unreadable_source: source,
+          batch_messages: batch.messages.length,
+          retry_delay_s: 15,
+          msg: "review run state could not be read — fail-closed: nothing routed, nothing settled, every message is explicitly retried",
+        }),
+      );
+      return;
+    }
     throw new Error(
       source === "platform"
         ? "the platform review switch is unreadable — the batch is redelivered"

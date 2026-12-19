@@ -4088,3 +4088,82 @@ describe("migrations/0167_review_signal_outbox.sql", () => {
     ]);
   });
 });
+
+describe("migrations/0171_review_signal_outbox_halt_codes.sql", () => {
+  const PREREQUISITES = [
+    "0010_review_failures.sql",
+    "0083_review_route_handoffs.sql",
+    "0085_route_completion_records.sql",
+    "0106_review_failures_error_code.sql",
+    "0132_settlement_dead_letter.sql",
+    "0167_review_signal_outbox.sql",
+    "0171_review_signal_outbox_halt_codes.sql",
+  ];
+
+  test("recreates the three triggers and drains pending halt rows without deleting them", () => {
+    const db = createTestD1();
+    applyMigration(db.raw, PREREQUISITES);
+
+    const triggers = db.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'review_signal_on_%' ORDER BY name")
+      .all() as Array<{ name: string }>;
+    expect(triggers.map((trigger) => trigger.name)).toEqual([
+      "review_signal_on_attempt_settled",
+      "review_signal_on_settlement_dead_letter",
+      "review_signal_on_unowned_failure",
+    ]);
+
+    const insert = db.raw.prepare(
+      `INSERT INTO review_signal_outbox
+         (event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
+          occurred_ms, recorded_ms, settlement, state, attempts, next_attempt_ms, created_ms, sent_ms, last_error)
+       VALUES (?, 'failure', ?, 'pipeline', '1.5.1', 'acme', 'widgets', 7, '', 1, 2, 'unowned',
+               'pending', 0, 1, 1, 999, NULL)`,
+    );
+    for (const [index, code] of ["review.paused.platform", "review.blocked.deployment_gate", "review.superseded.preempted"].entries()) {
+      insert.run(`rf:pre-${index}`, code);
+    }
+    insert.run("rf:pre-control", "review.delivery.quota_exhausted");
+
+    // Re-applying 0171 runs the pending-row drain on that state.
+    applyMigration(db.raw, ["0171_review_signal_outbox_halt_codes.sql"]);
+
+    const rows = db.raw
+      .query("SELECT event_id, state, last_error, sent_ms FROM review_signal_outbox ORDER BY event_id")
+      .all() as Array<{ event_id: string; state: string; last_error: string | null; sent_ms: number | null }>;
+    expect(rows).toEqual([
+      { event_id: "rf:pre-0", state: "failed", last_error: "halt-code-suppressed", sent_ms: null },
+      { event_id: "rf:pre-1", state: "failed", last_error: "halt-code-suppressed", sent_ms: null },
+      { event_id: "rf:pre-2", state: "failed", last_error: "halt-code-suppressed", sent_ms: null },
+      { event_id: "rf:pre-control", state: "pending", last_error: null, sent_ms: 999 },
+    ]);
+  });
+});
+
+describe("migrations/0172_review_settlement_receipt.sql", () => {
+  test("adds a nullable settlement_receipt column and leaves existing rows NULL", () => {
+    const db = createTestD1();
+    applyMigration(db.raw, ["0083_review_route_handoffs.sql"]);
+    type Column = { name: string; notnull: number; dflt_value: unknown };
+    const before = db.raw.query("PRAGMA table_info(review_attempt_handoffs)").all() as Column[];
+    expect(before.some((column) => column.name === "settlement_receipt")).toBe(false);
+
+    applyMigration(db.raw, ["0172_review_settlement_receipt.sql"]);
+
+    const after = db.raw.query("PRAGMA table_info(review_attempt_handoffs)").all() as Column[];
+    expect(after.find((column) => column.name === "settlement_receipt")).toMatchObject({
+      notnull: 0,
+      dflt_value: null,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery:1', 'attempt-1', '{}', 'owed', 1, 1)`,
+      )
+      .run();
+    expect(db.raw.query("SELECT settlement_receipt FROM review_attempt_handoffs").get()).toEqual({
+      settlement_receipt: null,
+    });
+  });
+});

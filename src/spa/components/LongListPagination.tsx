@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, type ReactNode } from "react";
 import { Button } from "@design-system";
 import { t } from "../../i18n";
 import { readBoot } from "../boot";
+import { ErrorState, errorStateMessage } from "./state/ErrorState";
 
 export type LongListPageInfo =
   | { mode: "load-more"; loaded: number }
@@ -12,7 +13,8 @@ type CommonProps<T> = {
   getItemKey: (item: T) => string;
   renderItem: (item: T) => ReactNode;
   loading: boolean;
-  error: string | null;
+  /** A caught read failure (classified by ErrorState) or an explicit message. */
+  error: unknown;
   onRetry: () => void;
   emptyState: ReactNode;
   ariaLabel: string;
@@ -81,12 +83,13 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
       ? { mode: "load-more", loaded: items.length }
       : { mode: "paged", from, to, total, pageCount };
 
-  const errorMessage =
-    error !== null && !loading && !loadingMore
-      ? error.trim() === ""
-        ? t(locale, "common.loadFailed")
-        : error
-      : null;
+  const errorText =
+    error === null || error === undefined
+      ? null
+      : typeof error === "string"
+        ? errorStateMessage(locale, error.trim() === "" ? undefined : error)
+        : errorStateMessage(locale, undefined, error);
+  const errorMessage = errorText !== null && !loading && !loadingMore ? errorText : null;
 
   const recovering = overrange && !loading && !loadingMore && errorMessage === null;
   const busy = loading || loadingMore || recovering;
@@ -251,11 +254,12 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
       ) : null}
       {state === "empty" ? <div data-slot="long-list-empty">{emptyState}</div> : null}
       {errorMessage !== null ? (
-        <div data-slot="long-list-error" className="flex flex-wrap items-center gap-(--spacing-3)">
-          <p className="m-0 text-sm text-destructive">{errorMessage}</p>
-          <Button type="button" variant="outline" size="sm" onClick={handleRetry}>
-            {t(locale, "common.retry")}
-          </Button>
+        <div data-slot="long-list-error">
+          <ErrorState
+            locale={locale}
+            {...(typeof error === "string" ? { message: errorMessage } : { error })}
+            onRetry={handleRetry}
+          />
         </div>
       ) : null}
       <div data-slot="long-list-footer" className="flex flex-wrap items-center gap-(--spacing-3)">

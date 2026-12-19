@@ -29,7 +29,7 @@ export const ATTEMPT_EVENT_SOURCES = Object.freeze([
 export type AttemptEventSource = (typeof ATTEMPT_EVENT_SOURCES)[number];
 
 /**
- * The catalog's 53 unique names. `side_store_fault`, `consumer_settings_degraded`
+ * The catalog's 54 unique names. `side_store_fault`, `consumer_settings_degraded`
  * and `check_update_finished` have more than one `source`; the emit point picks
  * it, the name is stored once.
  *
@@ -53,6 +53,7 @@ export const ATTEMPT_EVENT_NAMES = Object.freeze([
   "consumer_delivery_probe",
   "consumer_maintenance_settled",
   "consumer_delivery_thrown",
+  "consumer_delivery_retry",
   "consumer_settings_degraded",
   "consumer_batch_halted",
   "consumer_halt_settle_failed",
@@ -199,6 +200,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
     probe: ["comment_claim_replay", "live_head_unreadable", "live_head_chosen"],
   },
   consumer_delivery_thrown: { handler: ["process_message", "maintenance"] },
+  consumer_delivery_retry: { handler: ["process_message"] },
   consumer_succession_probed: {
     probe_due: ["guard_expired", "hard_stop"],
     evidence: ["no-container", "revoked", "running", "unavailable"],

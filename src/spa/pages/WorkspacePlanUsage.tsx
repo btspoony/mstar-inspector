@@ -257,6 +257,7 @@ function SaasPlanUsage({
   const [busy, setBusy] = useState<BillingAction | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(initialNotice);
   const [catalog, setCatalog] = useState<BillingCatalogPlan[]>([]);
+  const [checkoutOpen, setCheckoutOpen] = useState(true);
   const intentKeys = useRef(new Map<string, string>());
 
   useEffect(() => {
@@ -269,6 +270,7 @@ function SaasPlanUsage({
       (data) => {
         if (!live) return;
         setCatalog(parseBillingCatalog(data) ?? []);
+        setCheckoutOpen((data as { checkoutOpen?: unknown } | null)?.checkoutOpen !== false);
       },
       () => {
         if (live) setCatalog([]);
@@ -388,7 +390,7 @@ function SaasPlanUsage({
 
   const allowance = deriveAllowanceSummary(usage, billing);
   const metered = view.kind === "metered";
-  const actions = deriveBillingActions({ view, subscription, catalog, canManage });
+  const actions = deriveBillingActions({ view, subscription, catalog, canManage, checkoutOpen });
   const checkout = actions.checkout;
   const heroSubtitle =
     view.kind === "free"

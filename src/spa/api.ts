@@ -49,6 +49,15 @@ function invalidateAfterMutation(url: string, status: number): void {
   }
 }
 
+/** The closed family a failed SPA read belongs to; `http` catches any other status. */
+export type ApiErrorCause =
+  | "unauthorized"
+  | "forbidden"
+  | "server"
+  | "network"
+  | "contract"
+  | "http";
+
 /**
  * Same-origin JSON fetch for SPA pages.
  *
@@ -57,36 +66,54 @@ function invalidateAfterMutation(url: string, status: number): void {
 export class ApiError extends Error {
   readonly status: number;
   readonly body: string;
+  readonly cause: ApiErrorCause;
 
-  constructor(status: number, body: string) {
-    super(`HTTP ${status}`);
+  constructor(status: number, body: string, cause: ApiErrorCause = "http", message = `HTTP ${status}`) {
+    super(message);
     this.name = "ApiError";
     this.status = status;
     this.body = body;
+    this.cause = cause;
   }
+}
+
+function classifyStatus(status: number, type: ResponseType): ApiErrorCause {
+  if (type === "opaqueredirect" || status === 401) return "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status >= 500) return "server";
+  return "http";
 }
 
 function handleRedirect(res: Response): void {
   if (res.type === "opaqueredirect") {
     window.location.replace("/dashboard/login");
-    throw new ApiError(res.status, "");
+    throw new ApiError(res.status, "", classifyStatus(res.status, res.type));
   }
   if (res.status >= 300 && res.status < 400) {
     const location = res.headers.get("Location");
     if (location) window.location.replace(location);
-    throw new ApiError(res.status, "");
+    throw new ApiError(res.status, "", classifyStatus(res.status, res.type));
   }
 }
 
 export async function fetchJson(url: string): Promise<unknown> {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    headers: { Accept: "application/json" },
-    redirect: "manual",
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+    });
+  } catch (err) {
+    throw new ApiError(0, "", "network", err instanceof Error ? err.message : String(err));
+  }
   handleRedirect(res);
-  if (!res.ok) throw new ApiError(res.status, await res.text());
-  return await res.json();
+  if (!res.ok) throw new ApiError(res.status, await res.text(), classifyStatus(res.status, res.type));
+  try {
+    return await res.json();
+  } catch {
+    throw new ApiError(res.status, "", "contract");
+  }
 }
 
 /** POST an existing pinned HTML form path; 4xx stays in-SPA so we can refetch. Body text is returned so JSON verify-key 400s can surface their `reason`. */

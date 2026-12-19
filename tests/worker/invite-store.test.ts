@@ -264,8 +264,8 @@ function seedMembership(db: TestD1, workspaceId: string, login: string, planId: 
     .run(workspaceId, NOW, login);
   db.raw
     .prepare(
-      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-       VALUES (?, ?, 'active', ?, ?)`,
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES (?, ?, 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
     )
     .run(workspaceId, planId, NOW, NOW);
 }
@@ -289,8 +289,8 @@ describe("accept free-slot guard (store level, route gate bypassed)", () => {
     seedMembership(db, "ws-elsewhere", "mallory", "free");
     db.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES (?, 'pro', 'active', ?, ?)`,
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+         VALUES (?, 'pro', 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
       )
       .run(WORKSPACE, NOW, NOW);
     const pending = await invite(db, "mallory");
@@ -309,8 +309,8 @@ describe("accept free-slot guard (store level, route gate bypassed)", () => {
     seedMembership(db, "ws-elsewhere", "mallory", "free");
     db.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES (?, 'unlimited', 'active', ?, ?)`,
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+         VALUES (?, 'unlimited', 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
       )
       .run(WORKSPACE, NOW, NOW);
     const pending = await invite(db, "mallory");
@@ -354,8 +354,8 @@ describe("seat limit (store level)", () => {
   function subscribe(db: TestD1, planId: string): void {
     db.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES (?, ?, 'active', ?, ?)`,
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+         VALUES (?, ?, 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
       )
       .run(WORKSPACE, planId, NOW, NOW);
   }

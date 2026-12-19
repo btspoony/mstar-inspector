@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Fetcher } from "@cloudflare/workers-types";
 import worker from "../../src/worker/index";
+import { sameOriginMutation } from "../../src/dashboard/request-origin";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
@@ -48,6 +49,21 @@ async function get(path: string, login: string | null, env: Env): Promise<Respon
     headers.Cookie = `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
   }
   return worker.fetch(new Request(`https://worker.local${path}`, { headers }), env);
+}
+
+async function mutate(
+  method: string,
+  path: string,
+  login: string | null,
+  env: Env,
+  headers: Record<string, string> = {},
+  body = '{"key":"not-a-flag","enabled":true}',
+): Promise<Response> {
+  const all: Record<string, string> = { Accept: "application/json", "Content-Type": "application/json", ...headers };
+  if (login !== null) {
+    all.Cookie = `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
+  }
+  return worker.fetch(new Request(`https://worker.local${path}`, { method, headers: all, body }), env);
 }
 
 describe("/_internal_admin on saas", () => {
@@ -154,5 +170,93 @@ describe("/_internal_admin on self-hosted", () => {
       expect(res.status).toBe(unknown.status);
       expect(await res.text()).toBe(unknownText);
     }
+  });
+});
+
+describe("sameOriginMutation", () => {
+  const request = (method: string, headers: Record<string, string>, url = "https://worker.local/api/flags") => ({
+    req: {
+      method,
+      url,
+      header: (name: string) => headers[name.toLowerCase()],
+    },
+  });
+
+  test("only mutating methods are checked", () => {
+    for (const method of ["GET", "HEAD", "OPTIONS"]) {
+      expect(sameOriginMutation(request(method, { "sec-fetch-site": "cross-site" }))).toBe("pass");
+    }
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      expect(sameOriginMutation(request(method, { "sec-fetch-site": "cross-site" }))).toBe("reject");
+    }
+  });
+
+  test("Sec-Fetch-Site filters browser metadata before Origin", () => {
+    for (const site of ["same-origin", "none"]) {
+      expect(sameOriginMutation(request("POST", { "sec-fetch-site": site }))).toBe("pass");
+    }
+    for (const site of ["cross-site", "same-site"]) {
+      expect(sameOriginMutation(request("POST", { "sec-fetch-site": site, origin: "https://worker.local" }))).toBe("reject");
+    }
+  });
+
+  test("Origin must match the request origin when Sec-Fetch-Site is absent", () => {
+    expect(sameOriginMutation(request("POST", { origin: "https://worker.local" }))).toBe("pass");
+    expect(sameOriginMutation(request("POST", { origin: "https://evil.example" }))).toBe("reject");
+    expect(sameOriginMutation(request("POST", { origin: "null" }))).toBe("reject");
+    expect(sameOriginMutation(request("POST", {}))).toBe("pass");
+  });
+});
+
+describe("same-origin guard on the admin API", () => {
+  test("cross-site mutating requests answer 403 cross_origin_request", async () => {
+    const env = envFor("saas");
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      for (const headers of [
+        { "Sec-Fetch-Site": "cross-site" },
+        { "Sec-Fetch-Site": "same-site" },
+        { Origin: "https://evil.example" },
+      ] as Array<Record<string, string>>) {
+        const res = await mutate(method, "/_internal_admin/api/flags", OPERATOR, env, headers);
+        expect(res.status, `${method} ${JSON.stringify(headers)}`).toBe(403);
+        expect(await res.json(), `${method} ${JSON.stringify(headers)}`).toEqual({
+          error: "cross_origin_request",
+        });
+      }
+    }
+  });
+
+  test("same-origin, none, matching Origin and headerless mutations pass the guard", async () => {
+    const env = envFor("saas");
+    for (const headers of [
+      { "Sec-Fetch-Site": "same-origin" },
+      { "Sec-Fetch-Site": "none" },
+      { Origin: "https://worker.local" },
+      {},
+    ] as Array<Record<string, string>>) {
+      const res = await mutate("PATCH", "/_internal_admin/api/flags", OPERATOR, env, headers);
+      expect(res.status, JSON.stringify(headers)).toBe(400);
+      expect(await res.json(), JSON.stringify(headers)).toEqual({
+        error: "body must be { key: <server flag key>, enabled: <boolean> }",
+      });
+    }
+  });
+
+  test("safe GETs pass regardless of origin", async () => {
+    const env = envFor("saas");
+    const res = await get("/_internal_admin/api/users", OPERATOR, env);
+    expect(res.status).toBe(200);
+    const crossSite = await worker.fetch(
+      new Request("https://worker.local/_internal_admin/api/users", {
+        headers: {
+          Accept: "application/json",
+          "Sec-Fetch-Site": "cross-site",
+          Origin: "https://evil.example",
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}`,
+        },
+      }),
+      env,
+    );
+    expect(crossSite.status).toBe(200);
   });
 });

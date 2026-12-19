@@ -11,7 +11,10 @@
  * `0167` is accepted by D1, trigger bodies included.
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
+import { REVIEW_HALT_CODES } from "../../src/contracts/failure-codes";
 import { buildReviewSignalBody } from "../../src/contracts/review-signal";
 import { backfillReviewSignals } from "../../src/worker/review-signals";
 import {
@@ -222,10 +225,10 @@ describe("review signal outbox on D1", () => {
     const db = await migratedDb();
     await reserve(db, "attempt-dead", { appVersion: null });
     await failureRecord(db, "attempt-dead");
-    await failureRecord(db, "paused:comment:target:41", {
+    await failureRecord(db, "quota:comment:target:41", {
       trackId: `acme/widgets#7@${HEAD}`,
       stage: "pipeline",
-      code: "review.paused.platform",
+      code: "review.delivery.quota_exhausted",
       headSha: "",
     });
 
@@ -240,7 +243,7 @@ describe("review signal outbox on D1", () => {
     const written = await outbox(db);
     expect(written.map((row) => [row.event_id, row.settlement, row.app_version, row.cause])).toEqual([
       ["attempt-dead", "dead-lettered", "unknown", "review.container.lost_after_claim"],
-      ["rf:paused:comment:target:41", "unowned", "1.5.1", "review.paused.platform"],
+      ["rf:quota:comment:target:41", "unowned", "1.5.1", "review.delivery.quota_exhausted"],
     ]);
   });
 
@@ -580,6 +583,93 @@ describe("plan-QC shapes on D1", () => {
     expect(written.find((row) => row.event_id === "hist-parse")).toMatchObject({
       cause: "review.output.invalid",
       stage: "parse",
+    });
+  });
+});
+
+/**
+ * 0171: deliberate halt codes stay out of the outbox on every write point,
+ * while the durable `review_failures` rows remain visible.
+ */
+describe("halt-code suppression on D1 (0171)", () => {
+  const MIGRATION_0171 = readFileSync(
+    join(import.meta.dir, "../../migrations/0171_review_signal_outbox_halt_codes.sql"),
+    "utf8",
+  );
+  const UPDATE_SQL = MIGRATION_0171.match(/UPDATE review_signal_outbox[\s\S]*?;/)?.[0];
+
+  test("every halt code writes no outbox row from an unowned failure or a settled/dead-lettered attempt", async () => {
+    const db = await migratedDb();
+    for (const [index, code] of REVIEW_HALT_CODES.entries()) {
+      await failureRecord(db, `halt-unowned-${index}`, { code });
+
+      await reserve(db, `halt-settled-${index}`);
+      await failureRecord(db, `halt-settled-${index}`, { code });
+      await settle(db, `halt-settled-${index}`, ["failure-row"]);
+
+      await reserve(db, `halt-dead-${index}`);
+      await failureRecord(db, `halt-dead-${index}`, { code });
+      await db
+        .prepare(
+          `UPDATE review_attempt_handoffs SET settlement_dead_letter = 'claim-stamp-unowned', updated_ms = ?
+            WHERE attempt_id = ?`,
+        )
+        .bind(CREATED_MS, `halt-dead-${index}`)
+        .run();
+    }
+
+    expect(await outbox(db)).toEqual([]);
+    const { results } = await db
+      .prepare("SELECT error_code FROM review_failures WHERE error_code IN (?, ?, ?)")
+      .bind(...REVIEW_HALT_CODES)
+      .all<{ error_code: string }>();
+    expect(results).toHaveLength(REVIEW_HALT_CODES.length * 3);
+  });
+
+  test("a non-halt failure code still writes one unowned outbox row", async () => {
+    const db = await migratedDb();
+    await failureRecord(db, "control-unowned", { code: "review.delivery.quota_exhausted" });
+
+    const written = await outbox(db);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({
+      event_id: "rf:control-unowned",
+      kind: "failure",
+      cause: "review.delivery.quota_exhausted",
+      settlement: "unowned",
+      state: "pending",
+    });
+  });
+
+  test("0171 drains a pending halt row to failed/halt-code-suppressed without deleting it", async () => {
+    expect(UPDATE_SQL).toBeDefined();
+    const db = await migratedDb();
+    const insert = db.prepare(
+      `INSERT INTO review_signal_outbox
+         (event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
+          occurred_ms, recorded_ms, settlement, state, attempts, next_attempt_ms, created_ms, sent_ms, last_error)
+       VALUES (?, 'failure', ?, 'pipeline', '1.5.1', 'acme', 'widgets', 7, '', 1, 2, 'unowned',
+               'pending', 0, 1, 1, 999, NULL)`,
+    );
+    for (const [index, code] of REVIEW_HALT_CODES.entries()) {
+      await insert.bind(`rf:pre-${index}`, code).run();
+    }
+    await insert.bind("rf:pre-control", "review.delivery.quota_exhausted").run();
+
+    await db.prepare(UPDATE_SQL!).run();
+
+    const { results } = await db
+      .prepare("SELECT event_id, cause, state, last_error, sent_ms FROM review_signal_outbox ORDER BY event_id")
+      .all<{ event_id: string; cause: string; state: string; last_error: string | null; sent_ms: number | null }>();
+    const haltRows = results.filter((row) => row.cause !== "review.delivery.quota_exhausted");
+    expect(haltRows).toHaveLength(REVIEW_HALT_CODES.length);
+    for (const row of haltRows) {
+      expect(row).toMatchObject({ state: "failed", last_error: "halt-code-suppressed", sent_ms: null });
+    }
+    expect(results.find((row) => row.event_id === "rf:pre-control")).toMatchObject({
+      state: "pending",
+      last_error: null,
+      sent_ms: 999,
     });
   });
 });

@@ -3,6 +3,7 @@ import type { D1Like } from "../store/types";
 import { quotaSpent, resolveWorkspaceMonthlyQuota } from "../store/quota-store";
 import { getProAppLimit } from "./runtime-config-store";
 import type { WorkspaceStoreD1 } from "./workspace-store";
+import { isPaidRowEntitledAt } from "../contracts/billing";
 
 /**
  * The plan shape the entitlement decisions read; the catalogue's other limits
@@ -111,7 +112,7 @@ export async function resolveWorkspacePlan(
   db: WorkspaceStoreD1,
   workspaceId: string,
   mode: DeploymentMode,
-  options?: { includeAppCaps?: boolean },
+  options?: { includeAppCaps?: boolean; now?: Date },
 ): Promise<PlanLimits> {
   return (await resolveWorkspacePlans(db, [workspaceId], mode, options)).get(workspaceId)!;
 }
@@ -119,10 +120,13 @@ export async function resolveWorkspacePlan(
 /**
  * Statement resolving a single workspace's plan (active subscription else
  * seeded `free` row) in one query for inclusion inside a route `db.batch()`.
+ * The active row joins only while {@link isPaidRowEntitledAt} holds at `now`,
+ * so decoding matches {@link resolveWorkspacePlans} for the same instant.
  */
 export function workspacePlanStatement(
   db: Pick<WorkspaceStoreD1, "prepare">,
   workspaceId: string,
+  now: Date = new Date(),
 ) {
   return db
     .prepare(
@@ -131,11 +135,22 @@ export function workspacePlanStatement(
          FROM plans p
          LEFT JOIN workspace_subscriptions s
            ON s.plan_id = p.id AND s.workspace_id = ?1 AND s.status = 'active'
+          AND (
+            (s.payment_status = 'past_due' AND s.grace_until IS NOT NULL AND s.grace_until > ?3)
+            OR (
+              s.payment_status <> 'past_due'
+              AND (
+                (s.subscription_ref IS NULL AND s.catalog_version_id IS NULL
+                 AND s.current_period_start IS NULL AND s.current_period_end IS NULL)
+                OR (s.current_period_end IS NOT NULL AND s.current_period_end > ?3)
+              )
+            )
+          )
         WHERE s.workspace_id = ?1 OR p.id = ?2
         ORDER BY (s.workspace_id IS NOT NULL) DESC
         LIMIT 1`,
     )
-    .bind(workspaceId, FREE_PLAN_ID);
+    .bind(workspaceId, FREE_PLAN_ID, now.toISOString());
 }
 
 /** Decode the row returned by {@link workspacePlanStatement} (with `includeAppCaps: false` semantics). */
@@ -164,9 +179,10 @@ export function decodeWorkspacePlanRows(
  *   today does, so conditioning on "no subscription" would leave existing
  *   deployments capped — spec §4), and it answers before any read at all. The
  *   row stays truthful for a switch back to `saas`; only resolution ignores it.
- * - An active subscription row wins; absence falls back to the seeded `free`
- *   row. A missing `free` row means migration 0031 did not apply, so it throws
- *   instead of inventing limits.
+ * - An active subscription row inside its paid window wins; absence, a lapsed
+ *   period end, or an expired past-due grace window falls back to the seeded
+ *   `free` row. A missing `free` row means migration 0031 did not apply, so it
+ *   throws instead of inventing limits.
  * - The App cap is then resolved per tier ({@link withAppCap}): `free` is `0`,
  *   `pro` is the operator's stored cap (5 when unset), other plans keep their
  *   catalogue column, and NULL stays the one spelling of unlimited.
@@ -182,7 +198,7 @@ export async function resolveWorkspacePlans(
   db: WorkspaceStoreD1,
   workspaceIds: readonly string[],
   mode: DeploymentMode,
-  options?: { includeAppCaps?: boolean },
+  options?: { includeAppCaps?: boolean; now?: Date },
 ): Promise<Map<string, PlanLimits>> {
   const resolved = new Map<string, PlanLimits>();
   if (workspaceIds.length === 0) return resolved;
@@ -191,20 +207,35 @@ export async function resolveWorkspacePlans(
     return resolved;
   }
 
+  const nowIso = (options?.now ?? new Date()).toISOString();
   for (let at = 0; at < workspaceIds.length; at += PLAN_QUERY_CHUNK) {
     const chunk = workspaceIds.slice(at, at + PLAN_QUERY_CHUNK);
     const placeholders = chunk.map(() => "?").join(", ");
     const subscribed = await db
       .prepare(
         `SELECT s.workspace_id AS workspaceId, p.id AS id, p.name AS name, p.included_members AS includedMembers,
-                p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace
+                p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace,
+                s.payment_status AS payment_status, s.grace_until AS grace_until,
+                s.current_period_end AS current_period_end, s.current_period_start AS current_period_start,
+                s.subscription_ref AS subscription_ref, s.catalog_version_id AS catalog_version_id
            FROM workspace_subscriptions s
            JOIN plans p ON p.id = s.plan_id
           WHERE s.workspace_id IN (${placeholders}) AND s.status = 'active'`,
       )
       .bind(...chunk)
-      .all<PlanLimitsRow & { workspaceId: string }>();
+      .all<
+        PlanLimitsRow & {
+          workspaceId: string;
+          payment_status: string;
+          grace_until: string | null;
+          current_period_end: string | null;
+          current_period_start: string | null;
+          subscription_ref: string | null;
+          catalog_version_id: string | null;
+        }
+      >();
     for (const row of subscribed.results) {
+      if (!isPaidRowEntitledAt(row, nowIso)) continue;
       resolved.set(row.workspaceId, planLimits(row));
     }
   }

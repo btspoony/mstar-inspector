@@ -620,7 +620,7 @@ describe("the data-upgrade runner", () => {
 });
 
 describe("the data-upgrade routes", () => {
-  test("the list states the item, its pending state and its preflight counts", async () => {
+  test("the list states the item, its pending state and skips its preflight", async () => {
     const db = fixture(2);
     register(fixtureItem());
     const res = await api(db, "GET", "/api/data-upgrades");
@@ -644,7 +644,7 @@ describe("the data-upgrade routes", () => {
     ]);
     const listed = body.upgrades.find((item) => item.id === ITEM_ID)!;
     expect(listed.state.status).toBe("pending");
-    expect(listed.preflight).toEqual({ pending: 2 });
+    expect(listed.preflight).toEqual({});
     expect(listed.impact).toBe("Flips fixture flag rows. Never deletes a flag.");
     const backfill = body.upgrades.find((item) => item.id === "repo-backfill")!.impact;
     expect(backfill).not.toContain("Never deletes a ledger row.");
@@ -688,6 +688,61 @@ describe("the data-upgrade routes", () => {
     expect(calls).toBe(1);
 
     expect((await listed("?recheck=all")).preflight).toEqual({ pending: 2 });
+    expect(calls).toBe(2);
+  });
+
+  test("preflight runs for active statuses without a recheck", async () => {
+    for (const status of ["running", "verifying", "failed"] as const) {
+      const db = fixture(2);
+      let calls = 0;
+      const inner = fixtureItem();
+      register({
+        ...inner,
+        async preflight(dbApi) {
+          calls += 1;
+          return inner.preflight(dbApi);
+        },
+      });
+      db.raw
+        .prepare("INSERT INTO operator_data_upgrades (id, status, processed) VALUES (?, ?, 0)")
+        .run(ITEM_ID, status);
+      const res = await api(db, "GET", "/api/data-upgrades");
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        upgrades: Array<{ id: string; preflight: Record<string, number> }>;
+      };
+      const listed = body.upgrades.find((item) => item.id === ITEM_ID)!;
+      expect(listed.preflight, status).toEqual({ pending: 2 });
+      expect(calls, status).toBe(1);
+    }
+  });
+
+  test("a pending verify-only item performs no preflight until recheck names it", async () => {
+    const db = fixture(2);
+    let calls = 0;
+    const inner = fixtureItem();
+    register({
+      ...inner,
+      async preflight(dbApi) {
+        calls += 1;
+        return inner.preflight(dbApi);
+      },
+    });
+
+    const read = async (query = "") => {
+      const res = await api(db, "GET", `/api/data-upgrades${query}`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        upgrades: Array<{ id: string; preflight: Record<string, number> }>;
+      };
+      return body.upgrades.find((item) => item.id === ITEM_ID)!;
+    };
+
+    expect((await read()).preflight).toEqual({});
+    expect(calls).toBe(0);
+    expect((await read(`?recheck=${ITEM_ID}`)).preflight).toEqual({ pending: 2 });
+    expect(calls).toBe(1);
+    expect((await read("?recheck=all")).preflight).toEqual({ pending: 2 });
     expect(calls).toBe(2);
   });
 

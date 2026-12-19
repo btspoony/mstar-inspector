@@ -460,8 +460,8 @@ const PARITY_STATES: ParityState[] = [
     prepare: (db, workspaceId) => {
       seed(
         db,
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES (?, 'unlimited', 'active', ?, ?)`,
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+         VALUES (?, 'unlimited', 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
         workspaceId,
         TS,
         TS,

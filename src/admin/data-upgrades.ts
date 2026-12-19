@@ -203,10 +203,11 @@ export type PreflightRecheck = "all" | ReadonlySet<string>;
  * States come from ONE read of the state table (`log_json` included in the row
  * shape only), never one statement per item.
  *
- * A `completed` item is done work: its preflight is skipped (an empty count
- * map, which the console renders as "—") unless `recheck` names it or is
- * `all`. `?recheck=<id>` on the list read, and the console's own Re-check
- * control, are the only ways to pay for that read again.
+ * Preflight runs only for items an operator is mid-flight on (`running`,
+ * `verifying`, `failed`) or when `recheck` names the item or is `all`.
+ * `pending` and `completed` items skip their counts (an empty map, which the
+ * console renders as "—"). `?recheck=<id>` on the list read, and the console's
+ * own Re-check control, are the only ways to pay for an inactive read again.
  */
 export async function listDataUpgrades(
   db: DashboardD1,
@@ -217,7 +218,11 @@ export async function listDataUpgrades(
     .all<DataUpgradeRow>();
   const stored = new Map(rows.results.map((row) => [row.id, stateFromRow(row)]));
   const measure = (id: string, status: DataUpgradeStatus): boolean =>
-    status !== "completed" || recheck === "all" || recheck?.has(id) === true;
+    recheck === "all" ||
+    recheck?.has(id) === true ||
+    status === "running" ||
+    status === "verifying" ||
+    status === "failed";
   return Promise.all(
     [...DATA_UPGRADES]
       .sort((a, b) => a.order - b.order)

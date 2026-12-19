@@ -543,8 +543,8 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     await mountExternalSharedBot(db, appRow.id, "default");
     db.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))`,
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, current_period_end, created_at, updated_at)
+         VALUES ('default', 'pro', 'active', '2099-01-01T00:00:00.000Z', datetime('now'), datetime('now'))`,
       )
       .run();
     await createUser(db, { login: "mallory", role: "member" });
@@ -3273,6 +3273,41 @@ describe("POST /webhook/:workspaceId/:appId — the monthly RP ceiling", () => {
         expect(delivery.outcome).toBe("skipped");
       }
     }
+  });
+
+  test("a target inheriting workspace default depth deep selects the deep-capable bot", async () => {
+    const db = createMigratedTestD1();
+    seedPro(db);
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    // Base deep 6 × multiplier 10 = 60 RP: the first bot's 30 RP ceiling admits
+    // a standard review (20 RP) but not a deep one.
+    const shallowBotId = await mountExternalSharedBot(db, appRow.id, "default", 30);
+    const deepBotId = `bot-deep-${appRow.id}`;
+    db.raw
+      .prepare(
+        `INSERT INTO review_bots
+           (id, workspace_id, name, description, scope, shared_at, sandbox_image_id,
+            multiplier, monthly_rp, deleted_at, created_at, updated_at)
+         VALUES (?, 'provider', ?, NULL, 'shared', datetime('now'), 'omp', 10, 1000, NULL, datetime('now'), datetime('now'))`,
+      )
+      .run(deepBotId, deepBotId);
+    db.raw
+      .prepare("INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id) VALUES (?, 'default', 2, ?)")
+      .run(appRow.id, deepBotId);
+    db.raw.prepare("UPDATE workspaces SET default_review_level = 'deep' WHERE id = 'default'").run();
+    db.raw
+      .prepare("UPDATE review_targets SET follow_workspace_defaults = 1 WHERE id = ?")
+      .run(appRow.targetId);
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, DEPLOYMENT_MODE: "saas" });
+    const body = JSON.stringify(PR_PAYLOAD);
+
+    const res = await postWebhook("/webhook/default/app-x", body, await sigHeaders("secret-x", body), env);
+
+    expect(res.status).toBe(200);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.botRef).toEqual({ appId: appRow.id, botId: deepBotId });
+    expect(sent[0]!.botRef.botId).not.toBe(shallowBotId);
   });
 
   test("a NULL ceiling is unlimited: no sum is read and nothing refuses", async () => {

@@ -228,6 +228,23 @@ describe("add-key refusal: status first, body second", () => {
     }
   });
 
+  test("every classified SPA error face exists in both locales with its own next step", () => {
+    const keys = [
+      "common.errorUnauthorized",
+      "common.errorForbidden",
+      "common.errorServer",
+      "common.errorNetwork",
+      "common.errorContract",
+    ] as const;
+    for (const key of keys) {
+      expect(t("en", key).length).toBeGreaterThan(0);
+      expect(t("zh_CN", key).length).toBeGreaterThan(0);
+      expect(t("en", key)).not.toBe(key);
+      expect(t("zh_CN", key)).not.toBe(key);
+      expect(t("en", key)).not.toBe(t("zh_CN", key));
+    }
+  });
+
   test("every new face exists in both locales and says what happened to the data", () => {
     const keys = [
       "addKeyRefused",

@@ -22,6 +22,8 @@ import {
   BILLING_SIGNATURE_HEADER,
   BILLING_TIMESTAMP_HEADER,
   billingGatewaySecret,
+  billingLivemode,
+  livemodeAdmitted,
   verifyBillingRequest,
 } from "./billing-gateway";
 
@@ -32,6 +34,7 @@ export type BillingCatalogRouteEnv = {
   DB?: D1Database;
   DEPLOYMENT_MODE?: string;
   BILLING_GATEWAY_SECRET?: string;
+  BILLING_LIVEMODE?: string;
 };
 
 const NO_STORE = { "cache-control": "no-store" };
@@ -102,6 +105,9 @@ billingCatalogApp.post("/api/billing/catalog", async (c) => {
 
   const snapshot = parseCatalogRequest(rawBody);
   if (snapshot === null) return c.json({ error: "invalid_catalog" }, 400, NO_STORE);
+  if (!livemodeAdmitted(billingLivemode(c.env), snapshot.livemode)) {
+    return c.json({ error: "livemode_mismatch" }, 403, NO_STORE);
+  }
 
   let outcome: BillingCatalogApplyOutcome;
   try {
@@ -117,5 +123,7 @@ billingCatalogApp.post("/api/billing/catalog", async (c) => {
       return c.json({ error: "stale_catalog" }, 409, NO_STORE);
     case "conflict":
       return c.json({ error: "catalog_conflict" }, 409, NO_STORE);
+    case "future_clock":
+      return c.json({ error: "catalog_clock_skew" }, 409, NO_STORE);
   }
 });

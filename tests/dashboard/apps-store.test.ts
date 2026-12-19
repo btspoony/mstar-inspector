@@ -1696,8 +1696,8 @@ describe("the two names a completed Check prints (migration 0126)", () => {
 function seedSubscription(db: TestD1, workspaceId: string, planId: string): void {
   db.raw
     .prepare(
-      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-       VALUES (?, ?, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES (?, ?, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`,
     )
     .run(workspaceId, planId);
 }
@@ -2119,8 +2119,8 @@ describe("app creation re-resolves the plan and cap at write time", () => {
     db.raw.prepare("PRAGMA foreign_keys = OFF").run();
     db.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES (?1, 'ghost-plan', 'active', ?, ?)`,
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+         VALUES (?1, 'ghost-plan', 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
       )
       .run(WS, NOW, NOW);
 

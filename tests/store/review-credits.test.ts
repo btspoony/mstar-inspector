@@ -312,6 +312,35 @@ describe("authorizeReviewExecution — pinned, fail-closed preflight", () => {
     expect((await authorizeReviewExecution(graceful, authInput())).kind).toBe("authorized");
   });
 
+  test("a lapsed paid period or expired grace refuses not-entitled without a Free grant", async () => {
+    for (const payment of [
+      { payment_status: "current", grace_until: null, current_period_end: "2026-12-01T00:00:00.000Z" },
+      { payment_status: "past_due", grace_until: "2026-12-01T00:00:00.000Z", current_period_end: PERIOD_END },
+    ]) {
+      const database = db();
+      seedCatalog(database, "cat-pro", "pro");
+      seedLot(database, "lot-1", 500_000);
+      database.raw
+        .prepare(
+          `UPDATE workspace_subscriptions
+              SET payment_status = ?, grace_until = ?, current_period_end = ?
+            WHERE workspace_id = ?`,
+        )
+        .run(payment.payment_status, payment.grace_until, payment.current_period_end, WORKSPACE);
+
+      expect(await authorizeReviewExecution(database, authInput())).toEqual({
+        kind: "refused",
+        refusal: "not-entitled",
+      });
+      expect(holdOf(database, "exec-1")).toBeNull();
+      expect(
+        database.raw
+          .query("SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?")
+          .get("free:default:2026-12"),
+      ).toEqual({ n: 0 });
+    }
+  });
+
   test("a replayed preflight keeps its first reservation and reserved amount", async () => {
     const database = db();
     seedCatalog(database, "cat-pro", "pro");
@@ -465,8 +494,9 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
 
     database.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES (?, 'pro', 'active', ?, ?)`,
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at, current_period_end
+         ) VALUES (?, 'pro', 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
       )
       .run(WORKSPACE, AT, AT);
 
@@ -545,8 +575,9 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     const database = db();
     database.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES (?, 'unlimited', 'active', ?, ?)`,
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at, current_period_end
+         ) VALUES (?, 'unlimited', 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
       )
       .run(WORKSPACE, AT, AT);
 
@@ -566,8 +597,9 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     const database = db();
     database.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES (?, 'unlimited', 'active', ?, ?)`,
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at, current_period_end
+         ) VALUES (?, 'unlimited', 'active', ?, ?, '2099-01-01T00:00:00.000Z')`,
       )
       .run(WORKSPACE, AT, AT);
 

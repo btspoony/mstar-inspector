@@ -989,8 +989,8 @@ describe("App creation plan and cap entry (route mapping)", () => {
     const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("no outbound creation request"));
     try {
       db.raw.prepare("UPDATE workspace_members SET role = ? WHERE user_id = (SELECT id FROM users WHERE github_login = 'octocat')").run(role);
-      if (plan === "pro") db.raw.run(`INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-        VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))`);
+      if (plan === "pro") db.raw.run(`INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+        VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z')`);
       db.raw.prepare(`INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
         VALUES ('platform.pro_app_limit', ?, datetime('now'), 'fixture')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(String(cap));
@@ -1079,9 +1079,9 @@ describe("Free add-repository gate (route mapping)", () => {
     if (input.plan === "pro") {
       db.raw
         .prepare(
-          `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-           VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))
-           ON CONFLICT(workspace_id) DO UPDATE SET plan_id = 'pro', status = 'active'`,
+          `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+           VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z')
+           ON CONFLICT(workspace_id) DO UPDATE SET plan_id = 'pro', status = 'active', current_period_end = excluded.current_period_end`,
         )
         .run();
     }

@@ -386,7 +386,7 @@ describe("invite creation member cap", () => {
     const ts = new Date().toISOString();
     db.raw
       .prepare(
-        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, 'pro', 'active', ?, ?)",
+        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES (?, 'pro', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
       )
       .run(WORKSPACE, ts, ts);
     use(db);
@@ -402,7 +402,7 @@ describe("invite creation member cap", () => {
     const ts = new Date().toISOString();
     db.raw
       .prepare(
-        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, 'unlimited', 'active', ?, ?)",
+        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES (?, 'unlimited', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
       )
       .run(WORKSPACE, ts, ts);
     use(db);
@@ -614,7 +614,7 @@ describe("invite accept (AC3)", () => {
     const ts = new Date().toISOString();
     db.raw
       .prepare(
-        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, 'unlimited', 'active', ?, ?)",
+        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES (?, 'unlimited', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
       )
       .run(WORKSPACE, ts, ts);
     const invite = await createInvite(db, {
@@ -708,7 +708,7 @@ describe("invite accept free slot", () => {
     seedSecondWorkspace(db);
     db.raw
       .prepare(
-        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, 'pro', 'active', ?, ?)",
+        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES (?, 'pro', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
       )
       .run(WORKSPACE, new Date().toISOString(), new Date().toISOString());
     use(db);
@@ -972,7 +972,7 @@ describe("workspace summary in the member payload", () => {
     const now = new Date().toISOString();
     db.raw
       .prepare(
-        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, 'pro', 'active', ?, ?)",
+        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES (?, 'pro', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
       )
       .run(WORKSPACE, now, now);
 
@@ -1045,7 +1045,7 @@ describe("the switcher resolves each plan once", () => {
       if (subscription !== null) {
         db.raw
           .prepare(
-            "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, ?, 'active', ?, ?)",
+            "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES (?, ?, 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
           )
           .run(id, subscription, now, now);
       }

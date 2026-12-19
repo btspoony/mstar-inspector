@@ -1629,7 +1629,21 @@ export function createReviewConsumer(
       // keeps an absent stamp absent.
       const sentAtMs = queueStampOf(message.timestamp);
       const deliveryDeps = withQueueFloor(deps, sentAtMs);
-      const outcome = await processMessage(message.body, deliveryDeps, message.attempts, starter, sentAtMs);
+      let outcome: ProcessOutcome;
+      try {
+        outcome = await processMessage(message.body, deliveryDeps, message.attempts, starter, sentAtMs);
+      } catch (err) {
+        if (typeof message.retry === "function" && message.attempts < QUEUE_MAX_ATTEMPTS) {
+          void emitConsumerEvent(deliveryDeps, "consumer_delivery_retry", deliveryKeyOf(message.body), {
+            handler: "process_message",
+            delay_s: 15,
+            delivery_attempt: message.attempts,
+          });
+          message.retry({ delaySeconds: 15 });
+          continue;
+        }
+        throw err;
+      }
       if (outcome.kind === "guard-held") {
         await handleGuardHeld(
           message,

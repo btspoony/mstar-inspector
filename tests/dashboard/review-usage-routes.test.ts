@@ -103,7 +103,7 @@ function fixture(): TestD1 {
   seedMembership(db, "ws-other", olga, "member");
   seed(
     db,
-    "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES ('ws-acme', 'pro', 'active', ?, ?)",
+    "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_start, current_period_end) VALUES ('ws-acme', 'pro', 'active', ?, ?, '2026-10-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')",
     "2026-10-01T00:00:00.000Z",
     "2026-10-01T00:00:00.000Z",
   );
@@ -226,7 +226,7 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
     const db = fixture();
     seed(
       db,
-      "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES ('ws-other', 'unlimited', 'active', ?, ?)",
+      "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES ('ws-other', 'unlimited', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
       "2026-10-01T00:00:00.000Z",
       "2026-10-01T00:00:00.000Z",
     );

@@ -10,6 +10,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { Queue } from "@cloudflare/workers-types";
+import { REVIEW_HALT_CODES } from "../../src/contracts/failure-codes";
 import { REDACTED } from "../../src/pipeline/redact";
 import {
   DERIVED_EVENT_ID_PREFIX,
@@ -753,6 +754,94 @@ describe("backfillReviewSignals", () => {
     expect(await backfill(db, 2)).toEqual({ settled_failures: 1, successes: 0, unowned_failures: 0 });
     expect(outbox(db).map((row) => row.event_id)).toEqual(["a-1", "a-2", "a-3"]);
     expect(await backfill(db, 2)).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 0 });
+  });
+
+  test("the backfill excludes every REVIEW_HALT_CODES member from settled and unowned failures", async () => {
+    const db = createMigratedTestD1();
+    for (const [index, code] of REVIEW_HALT_CODES.entries()) {
+      seedSettledHandoff(db, {
+        attemptId: `halt-a-${index}`,
+        settledMs: FROM_MS + 1_000 + index,
+        effects: ["failure-row"],
+      });
+      seedFailureRecord(db, { id: `halt-a-${index}`, code });
+      seedUnownedFailure(db, { id: `halt-u-${index}`, createdMs: FROM_MS + 2_000 + index, code });
+    }
+    seedUnownedFailure(db, {
+      id: "control-u",
+      createdMs: FROM_MS + 9_000,
+      code: "review.delivery.quota_exhausted",
+    });
+    // Model the pre-0171 history the backfill exists for: facts with no outbox row.
+    db.raw.prepare("DELETE FROM review_signal_outbox").run();
+
+    expect(await backfill(db)).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 1 });
+    const rows = outbox(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      event_id: "rf:control-u",
+      cause: "review.delivery.quota_exhausted",
+      origin: "backfill",
+    });
+  });
+
+  test("the live triggers suppress every REVIEW_HALT_CODES member across settled, dead-lettered and unowned failures", () => {
+    const db = createMigratedTestD1();
+    const insertOpen = db.raw.prepare(
+      `INSERT INTO review_attempt_handoffs
+         (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+       VALUES (?, ?, ?, 'created', ?, ?)`,
+    );
+    const settle = db.raw.prepare(
+      "UPDATE review_attempt_handoffs SET settled_ms = ?, settled_effects = ? WHERE attempt_id = ?",
+    );
+    const deadLetter = db.raw.prepare(
+      "UPDATE review_attempt_handoffs SET settlement_dead_letter = ? WHERE attempt_id = ?",
+    );
+    for (const [index, code] of REVIEW_HALT_CODES.entries()) {
+      const settledId = `halt-trigger-settled-${index}`;
+      insertOpen.run(`delivery-${settledId}`, settledId, payloadJson(), FROM_MS + index, FROM_MS + index);
+      seedFailureRecord(db, { id: settledId, code });
+      settle.run(FROM_MS + 10 + index, JSON.stringify(["failure-row"]), settledId);
+
+      const deadId = `halt-trigger-dead-${index}`;
+      insertOpen.run(`delivery-${deadId}`, deadId, payloadJson(), FROM_MS + index, FROM_MS + index);
+      seedFailureRecord(db, { id: deadId, code });
+      deadLetter.run("claim-stamp-unowned", deadId);
+
+      seedUnownedFailure(db, {
+        id: `halt-trigger-unowned-${index}`,
+        createdMs: FROM_MS + 100 + index,
+        code,
+      });
+    }
+    // Control rows prove each live trigger path still writes a signal.
+    for (const [attemptId, effects] of [
+      ["control-trigger-settled", ["failure-row"]],
+      ["control-trigger-dead", null],
+    ] as const) {
+      insertOpen.run(
+        `delivery-${attemptId}`,
+        attemptId,
+        payloadJson(),
+        FROM_MS,
+        FROM_MS,
+      );
+      seedFailureRecord(db, { id: attemptId, code: "review.output.invalid" });
+      if (effects === null) deadLetter.run("claim-stamp-unowned", attemptId);
+      else settle.run(FROM_MS + 1, JSON.stringify(effects), attemptId);
+    }
+    seedUnownedFailure(db, {
+      id: "control-trigger-unowned",
+      createdMs: FROM_MS + 2,
+      code: "review.delivery.quota_exhausted",
+    });
+
+    expect(outbox(db).map((row) => row.event_id)).toEqual([
+      "control-trigger-dead",
+      "control-trigger-settled",
+      "rf:control-trigger-unowned",
+    ]);
   });
 
   test("a D1 fault degrades to one redacted warn and writes nothing", async () => {

@@ -5690,6 +5690,209 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       }
     });
 
+    test("the expiry batch writes usage rows with the guarded failure row and a losing guard leaves them unwritten", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      const token = due + 60_000;
+      expect(
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due }),
+      ).toBe(true);
+      const failure = {
+        target_id: payload.targetId,
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        head_sha: payload.head_sha ?? SHA,
+        stage: "pipeline" as const,
+        code: "review.publish.deadline_spent" as const,
+        id: ATTEMPT_ID,
+        trackId: ATTEMPT_ID,
+        message: "the adoption window closed",
+        error: "the adoption window closed before a publication journal existed",
+      };
+      const usage = {
+        attemptId: ATTEMPT_ID,
+        targetId: payload.targetId,
+        workspaceId: "workspace-expiry",
+        occurredAt: new Date().toISOString(),
+        buckets: [
+          { provider: "provider-a", model: "test-model", input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, requests: 1, costUsd: 0.001 },
+          { provider: "provider-b", model: "test-model-2", input: 2, output: 1, cacheRead: 0, cacheWrite: 0, total: 3, requests: 1, costUsd: 0.0002 },
+        ],
+      };
+      const observed = observeLaunchWrites(db as never);
+      const launchProbe = () =>
+        observed.db
+          .prepare("UPDATE review_launches SET launched_at_ms = launched_at_ms + 1 WHERE attempt_id = ? AND changes() = 1")
+          .bind(ATTEMPT_ID);
+      const launchedAt = (): number =>
+        (db.raw.prepare("SELECT launched_at_ms FROM review_launches WHERE attempt_id = ?").get(ATTEMPT_ID) as {
+          launched_at_ms: number;
+        }).launched_at_ms;
+      const before = launchedAt();
+
+      // Wrong claim token: the guarded INSERT loses, so nothing — usage included — lands.
+      expect(
+        await landAdoptionExpiryFailure(observed.db, {
+          attemptId: ATTEMPT_ID,
+          failure,
+          expectedNextAttemptMs: token + 1,
+          nowMs: Date.now(),
+          launchFailed: launchProbe(),
+          usage,
+        }),
+      ).toEqual({ inserted: false, marked: false });
+      expect(failureRows(db)).toHaveLength(0);
+      expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_token_usage WHERE attempt_id = ?").get(ATTEMPT_ID)).toEqual({
+        n: 0,
+      });
+      expect(launchedAt()).toBe(before);
+
+      // The claimed token: failure row, mark, launch transition and both usage
+      // rows land in ONE batch.
+      const landed = await landAdoptionExpiryFailure(observed.db, {
+        attemptId: ATTEMPT_ID,
+        failure,
+        expectedNextAttemptMs: token,
+        nowMs: Date.now(),
+        launchFailed: launchProbe(),
+        usage,
+      });
+      expect(landed.inserted).toBe(true);
+      expect(observed.batches.at(-1)).toEqual([
+        "failure",
+        "handoff",
+        "launch",
+        "usage-delete",
+        "usage-upsert",
+        "usage-upsert",
+        "handoff",
+      ]);
+      expect(failureRows(db)).toHaveLength(1);
+      expect(launchedAt()).toBe(before + 1);
+      expect(
+        db.raw
+          .prepare("SELECT provider, workspace_id, target_id FROM review_token_usage WHERE attempt_id = ? ORDER BY provider")
+          .all(ATTEMPT_ID),
+      ).toEqual([
+        { provider: "provider-a", workspace_id: "workspace-expiry", target_id: payload.targetId },
+        { provider: "provider-b", workspace_id: "workspace-expiry", target_id: payload.targetId },
+      ]);
+    });
+
+    test("a pre-existing failure row and usage stay byte-identical when an expiry replay loses with the old claim token", async () => {
+      const recorder = checkRecorder();
+      const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      const token = due + 60_000;
+      expect(
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due }),
+      ).toBe(true);
+      const failure = {
+        target_id: payload.targetId,
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        head_sha: payload.head_sha ?? SHA,
+        stage: "pipeline" as const,
+        code: "review.publish.deadline_spent" as const,
+        id: ATTEMPT_ID,
+        trackId: ATTEMPT_ID,
+        message: "the adoption window closed",
+        error: "the adoption window closed before a publication journal existed",
+      };
+      const first = await landAdoptionExpiryFailure(db as never, {
+        attemptId: ATTEMPT_ID,
+        failure,
+        expectedNextAttemptMs: token,
+        nowMs: Date.now(),
+        usage: {
+          attemptId: ATTEMPT_ID,
+          targetId: payload.targetId,
+          workspaceId: "workspace-first",
+          occurredAt: "2026-12-19T00:00:00.000Z",
+          buckets: [
+            { provider: "provider-a", model: "test-model", input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, requests: 1, costUsd: 0.001 },
+            { provider: "provider-b", model: "test-model-2", input: 2, output: 1, cacheRead: 0, cacheWrite: 0, total: 3, requests: 1, costUsd: 0.0002 },
+          ],
+        },
+      });
+      expect(first.inserted).toBe(true);
+      const usageBefore = db.raw
+        .query("SELECT * FROM review_token_usage WHERE attempt_id = ? ORDER BY provider, model")
+        .all(ATTEMPT_ID);
+      expect(usageBefore).toHaveLength(2);
+      expect(failureRows(db)).toHaveLength(1);
+
+      // Replay with the old claim token, a different time and different buckets.
+      const replay = await landAdoptionExpiryFailure(db as never, {
+        attemptId: ATTEMPT_ID,
+        failure,
+        expectedNextAttemptMs: token,
+        nowMs: Date.now() + 5_000,
+        usage: {
+          attemptId: ATTEMPT_ID,
+          targetId: payload.targetId,
+          workspaceId: "workspace-replay",
+          occurredAt: "2026-12-20T12:34:56.000Z",
+          buckets: [
+            { provider: "provider-c", model: "replayed-model", input: 99, output: 42, cacheRead: 1, cacheWrite: 2, total: 141, requests: 7, costUsd: 0.5 },
+          ],
+        },
+      });
+      expect(replay).toEqual({ inserted: false, marked: false });
+      expect(
+        db.raw.query("SELECT * FROM review_token_usage WHERE attempt_id = ? ORDER BY provider, model").all(ATTEMPT_ID),
+      ).toEqual(usageBefore);
+      expect(failureRows(db)).toHaveLength(1);
+    });
+
+    test("the expiry caller threads the failure's token usage into the guarded batch", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, payload } = await expiredAdoptableAttempt(recorder, Date.now() - 1_000);
+      const due = (db.raw
+        .prepare("SELECT adoption_next_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { adoption_next_attempt_ms: number }).adoption_next_attempt_ms;
+      const token = due + 60_000;
+      expect(
+        await claimAdoption(db as never, { headSha: SHA, attemptId: ATTEMPT_ID, dueMs: due, nextAttemptMs: token, nowMs: due }),
+      ).toBe(true);
+      const { deps } = await makeDeps({ db });
+      deps.checks = recorder.checks;
+      const outcome = await settleAttemptFailureResult(
+        deps,
+        ref,
+        {
+          class: "failure",
+          phase: "review",
+          stage: "runner",
+          headSha: SHA,
+          runnerReturned: true,
+          message: "runner failed with readable token usage",
+          sendAttemptPublicationId: null,
+          tokenUsage: [
+            { provider: "provider-a", model: "test-model", input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, requests: 1, costUsd: 0.001 },
+          ],
+        },
+        null,
+        { adoptPersisted: false, expiry: { expectedNextAttemptMs: token } },
+      );
+      expect(outcome.failureRowInserted).toBe(true);
+      expect(failureRows(db)).toHaveLength(1);
+      expect(
+        db.raw
+          .prepare("SELECT provider, workspace_id, target_id FROM review_token_usage WHERE attempt_id = ?")
+          .all(ATTEMPT_ID),
+      ).toEqual([{ provider: "provider-a", workspace_id: "default", target_id: payload.targetId }]);
+    });
+
     test("an interruption after the guarded insert is finished by the recovery lane exactly once", async () => {
       const recorder = checkRecorder();
       const { db, payload } = await adoptableAttempt(recorder, Date.now() - 1_000);
@@ -5789,6 +5992,8 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         if (sql.includes("INSERT INTO review_failures")) return "failure";
         if (sql.includes("UPDATE review_launches")) return "launch";
         if (sql.includes("UPDATE review_attempt_handoffs")) return "handoff";
+        if (sql.includes("DELETE FROM review_token_usage")) return "usage-delete";
+        if (sql.includes("INSERT INTO review_token_usage")) return "usage-upsert";
         return "other";
       };
       let launchRuns = 0;

@@ -355,7 +355,7 @@ jobs:
           # rely on `keep_vars` (see the serving deploy below).
           # PLATFORM_OPERATORS is the console allowlist; unset/empty means "no
           # operators", the safe default, and it rides `--var` the same way.
-          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" 2>&1 | tee deploy.log
+          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:true" 2>&1 | tee deploy.log
           # The deploy command succeeded: record the SHA it shipped before the
           # (non-fatal) version-id extraction below.
           echo "deployed_sha=$GITHUB_SHA"
@@ -435,7 +435,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}"
+          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:true"
 
       # Every `secret bulk` above creates AND immediately deploys a new Worker
       # version, so the id captured from the `wrangler deploy` log names a

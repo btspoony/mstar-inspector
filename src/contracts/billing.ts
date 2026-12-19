@@ -48,6 +48,39 @@ export type BillingSubscriptionStatus = (typeof BILLING_SUBSCRIPTION_STATUSES)[n
 export const BILLING_PAYMENT_STATUSES = Object.freeze(["current", "past_due"] as const);
 export type BillingPaymentStatus = (typeof BILLING_PAYMENT_STATUSES)[number];
 
+/**
+ * Whether one paid subscription row still entitles its workspace at `atIso`.
+ * A `past_due` row is covered only inside its pinned grace window; a
+ * period-less operator override (all four provider-billing fields explicitly
+ * null) is covered until replaced; every other status is covered only inside
+ * its current billing period. THE rule shared by `creditEntitlementRefusal`
+ * and the dashboard plan resolvers.
+ */
+export function isPaidRowEntitledAt(
+  row: {
+    payment_status: string;
+    grace_until: string | null;
+    current_period_end: string | null;
+    subscription_ref?: string | null;
+    catalog_version_id?: string | null;
+    current_period_start?: string | null;
+  },
+  atIso: string,
+): boolean {
+  if (row.payment_status === "past_due") {
+    return row.grace_until !== null && row.grace_until > atIso;
+  }
+  if (
+    row.subscription_ref === null &&
+    row.catalog_version_id === null &&
+    row.current_period_start === null &&
+    row.current_period_end === null
+  ) {
+    return true;
+  }
+  return row.current_period_end !== null && row.current_period_end > atIso;
+}
+
 export const BILLING_LOT_SOURCES = Object.freeze(["free", "subscription", "comp", "top_up"] as const);
 export type BillingLotSource = (typeof BILLING_LOT_SOURCES)[number];
 
@@ -147,6 +180,7 @@ export type BillingEventEnvelope = {
     type: T;
     occurredAt: string;
     effectiveAt: string;
+    livemode?: boolean;
     payload: BillingEventPayloads[T];
   };
 }[BillingEventType];

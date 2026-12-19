@@ -352,6 +352,16 @@ describe("PrReviewCoordinator", () => {
       expect(afterStale.active).toBeNull();
       expect(taskOf(ctx, "watchdog:attempt-stale")).toBeUndefined();
       expect(taskOf(ctx, "progress:attempt-stale")).toBeUndefined();
+      expect(taskOf(ctx, "preempt:attempt-stale")).toEqual({
+        due_ms: BASE,
+        payload: {
+          attemptId: "attempt-stale",
+          generation: 1,
+          payload,
+          usageWorkspaceId: "default",
+          reason: "generation",
+        },
+      });
 
       await coordinator.runnerLaunched({
         attemptId: "attempt-current",
@@ -361,6 +371,16 @@ describe("PrReviewCoordinator", () => {
         payload,
         usageWorkspaceId: "default",
       });
+      // The same attempt id is already tracked: a rejected launch never duplicates preemption.
+      await coordinator.runnerLaunched({
+        attemptId: "attempt-current",
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload,
+        usageWorkspaceId: "default",
+      });
+      expect(taskOf(ctx, "preempt:attempt-stale")?.payload).toMatchObject({ attemptId: "attempt-stale" });
       await coordinator.runnerLaunched({
         attemptId: "attempt-late",
         generation: 1,
@@ -378,6 +398,185 @@ describe("PrReviewCoordinator", () => {
       });
       expect(taskOf(ctx, "watchdog:attempt-current")?.due_ms).toBe(BASE + 120_000);
       expect(taskOf(ctx, "watchdog:attempt-late")).toBeUndefined();
+      expect(taskOf(ctx, "preempt:attempt-late")).toEqual({
+        due_ms: BASE,
+        payload: {
+          attemptId: "attempt-late",
+          generation: 1,
+          payload,
+          usageWorkspaceId: "default",
+          reason: "generation",
+        },
+      });
+      // Each rejected attempt keeps its own preempt task: neither overwrites the other.
+      expect(taskOf(ctx, "preempt:attempt-stale")?.payload).toMatchObject({ attemptId: "attempt-stale" });
+      expect(taskOf(ctx, "preempt")).toBeUndefined();
+    });
+  });
+
+  test("dispatchPreempt stops a rejected stale runner without touching the newer active attempt", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, "attempt-stale", BASE);
+      const sandbox = makeSandboxDouble({ preempt: async () => ({ kind: "not-running" }) });
+      const { coordinator, ctx, workflowEvents } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA });
+      const newPayload = makePayload({ head_sha: NEW_SHA });
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+      await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: BASE + 1_000 });
+      await coordinator.runnerLaunched({
+        attemptId: "attempt-current",
+        generation: 2,
+        headSha: NEW_SHA,
+        startedAtMs: BASE,
+        payload: newPayload,
+        usageWorkspaceId: "workspace-current",
+      });
+      await coordinator.runnerLaunched({
+        attemptId: "attempt-stale",
+        generation: 1,
+        headSha: OLD_SHA,
+        startedAtMs: BASE,
+        payload: oldPayload,
+        usageWorkspaceId: "workspace-old",
+      });
+      await ctx.ctx.storage.delete("task:debounce");
+
+      await coordinator.alarm();
+      expect(sandbox.preemptCalls.map((call) => call.attemptId)).toEqual(["attempt-stale"]);
+      const state = ctx.store.get("state") as {
+        generation: number;
+        active: { attemptId: string; generation: number; preemptedAtMs: number | null } | null;
+      };
+      expect(state.active).toMatchObject({
+        attemptId: "attempt-current",
+        generation: 2,
+        preemptedAtMs: null,
+      });
+      expect(taskOf(ctx, `watchdog:attempt-current`)?.due_ms).toBe(BASE + 120_000);
+      expect(taskOf(ctx, "drain:attempt-stale")).toBeDefined();
+      expect(workflowEvents).toContainEqual({
+        id: "attempt-stale",
+        type: "runner-settled",
+        payload: {
+          outcome: "preempted",
+          reason: "generation",
+          supersededBy: { generation: 2, headSha: NEW_SHA },
+        } satisfies RunnerSettledEvent,
+      });
+
+      // A legacy `preempt` task whose generation was not superseded dispatches
+      // and never claims the preempt.
+      await ctx.ctx.storage.put("task:preempt", {
+        due_ms: BASE,
+        payload: {
+          attemptId: "attempt-other",
+          generation: 2,
+          payload: newPayload,
+          usageWorkspaceId: "workspace-current",
+          reason: "generation",
+        },
+      });
+      await coordinator.alarm();
+      expect(sandbox.preemptCalls.map((call) => call.attemptId)).toEqual(["attempt-stale"]);
+      const afterGuard = ctx.store.get("state") as {
+        active: { attemptId: string; generation: number; preemptedAtMs: number | null } | null;
+      };
+      expect(afterGuard.active).toMatchObject({
+        attemptId: "attempt-current",
+        generation: 2,
+        preemptedAtMs: null,
+      });
+    });
+  });
+
+  test("two rejected stale launches before one alarm are both preempted while the active attempt is untouched", async () => {
+    await withFrozenClock(async (clock) => {
+      clock.now = BASE;
+      const db = await createSeededTestD1();
+      await activateAttempt(db, "attempt-stale-a", BASE);
+      await activateAttempt(db, "attempt-stale-b", BASE);
+      await activateAttempt(db, "attempt-legacy", BASE);
+      const sandbox = makeSandboxDouble({ preempt: async () => ({ kind: "not-running" }) });
+      const { coordinator, ctx, workflowEvents } = await makeCoordinator({
+        db,
+        overrides: { ...noProgress, getSandbox: async () => sandbox.sandbox },
+      });
+      const oldPayload = makePayload({ head_sha: OLD_SHA });
+      const newPayload = makePayload({ head_sha: NEW_SHA });
+      await coordinator.ingestPush({ payload: oldPayload, kind: "push", receivedAtMs: BASE });
+      await coordinator.ingestPush({ payload: newPayload, kind: "push", receivedAtMs: BASE + 1_000 });
+      await coordinator.runnerLaunched({
+        attemptId: "attempt-current",
+        generation: 2,
+        headSha: NEW_SHA,
+        startedAtMs: BASE,
+        payload: newPayload,
+        usageWorkspaceId: "workspace-current",
+      });
+      for (const attemptId of ["attempt-stale-a", "attempt-stale-b"]) {
+        await coordinator.runnerLaunched({
+          attemptId,
+          generation: 1,
+          headSha: OLD_SHA,
+          startedAtMs: BASE,
+          payload: oldPayload,
+          usageWorkspaceId: `workspace-${attemptId}`,
+        });
+      }
+      expect(taskOf(ctx, "preempt:attempt-stale-a")?.payload).toMatchObject({
+        attemptId: "attempt-stale-a",
+        generation: 1,
+        reason: "generation",
+      });
+      expect(taskOf(ctx, "preempt:attempt-stale-b")?.payload).toMatchObject({
+        attemptId: "attempt-stale-b",
+        generation: 1,
+        reason: "generation",
+      });
+      // A legacy shared-key task is still dispatched.
+      await ctx.ctx.storage.put("task:preempt", {
+        due_ms: BASE,
+        payload: {
+          attemptId: "attempt-legacy",
+          generation: 1,
+          payload: oldPayload,
+          usageWorkspaceId: "workspace-legacy",
+          reason: "generation",
+        },
+      });
+      await ctx.ctx.storage.delete("task:debounce");
+
+      await coordinator.alarm();
+      expect(sandbox.preemptCalls.map((call) => call.attemptId).sort()).toEqual([
+        "attempt-legacy",
+        "attempt-stale-a",
+        "attempt-stale-b",
+      ]);
+      const state = ctx.store.get("state") as {
+        generation: number;
+        active: { attemptId: string; generation: number; preemptedAtMs: number | null } | null;
+      };
+      expect(state.active).toMatchObject({
+        attemptId: "attempt-current",
+        generation: 2,
+        preemptedAtMs: null,
+      });
+      expect(taskOf(ctx, "watchdog:attempt-current")?.due_ms).toBe(BASE + 120_000);
+      for (const attemptId of ["attempt-stale-a", "attempt-stale-b", "attempt-legacy"]) {
+        expect(taskOf(ctx, `drain:${attemptId}`)).toBeDefined();
+        expect(taskOf(ctx, `preempt:${attemptId}`)).toBeUndefined();
+      }
+      expect(taskOf(ctx, "preempt")).toBeUndefined();
+      expect(workflowEvents.map((event) => event.id).sort()).toEqual([
+        "attempt-legacy",
+        "attempt-stale-a",
+        "attempt-stale-b",
+      ]);
     });
   });
 
@@ -593,7 +792,7 @@ describe("PrReviewCoordinator", () => {
       await coordinator.alarm();
       expect(queueSends.map((message) => message.generation)).toEqual([1, 2]);
       expect(queueSends[1]).toEqual({ ...newPayload, generation: 2 });
-      expect(taskOf(ctx, "preempt")).toEqual({
+      expect(taskOf(ctx, `preempt:${OLD_ATTEMPT}`)).toEqual({
         due_ms: BASE + 9_000,
         payload: {
           attemptId: OLD_ATTEMPT,
@@ -721,7 +920,7 @@ describe("PrReviewCoordinator", () => {
         attemptId: WATCH_ATTEMPT,
         deadlineEpochMs: BASE + 130_000,
       });
-      expect(taskOf(ctx, "preempt")).toEqual({
+      expect(taskOf(ctx, `preempt:${WATCH_ATTEMPT}`)).toEqual({
         due_ms: BASE + 120_000,
         payload: {
           attemptId: WATCH_ATTEMPT,
@@ -758,7 +957,7 @@ describe("PrReviewCoordinator", () => {
 
       clock.now = BASE + 120_000;
       await coordinator.alarm();
-      expect(taskOf(ctx, "preempt")).toBeUndefined();
+      expect(taskOf(ctx, `preempt:${WATCH_ATTEMPT}`)).toBeUndefined();
       expect(taskOf(ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
       const state = ctx.store.get("state") as { active: { lastOutputAtMs: number | null } };
       expect(state.active.lastOutputAtMs).toBe(BASE + 110_000);
@@ -834,7 +1033,7 @@ describe("PrReviewCoordinator", () => {
       clock.now = BASE + 120_000;
       await unavailable.coordinator.alarm();
       expect(unavailable.workflowEvents).toHaveLength(0);
-      expect(taskOf(unavailable.ctx, "preempt")).toBeUndefined();
+      expect(taskOf(unavailable.ctx, `preempt:${WATCH_ATTEMPT}`)).toBeUndefined();
       expect(taskOf(unavailable.ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
 
       const nullSandbox = makeSandboxDouble({ observe: async () => observation("running", null) });
@@ -851,7 +1050,7 @@ describe("PrReviewCoordinator", () => {
         usageWorkspaceId: "default",
       });
       await nullOutput.coordinator.alarm();
-      expect(taskOf(nullOutput.ctx, "preempt")).toBeUndefined();
+      expect(taskOf(nullOutput.ctx, `preempt:${WATCH_ATTEMPT}`)).toBeUndefined();
       expect(taskOf(nullOutput.ctx, `watchdog:${WATCH_ATTEMPT}`)?.due_ms).toBe(BASE + 240_000);
       const state = nullOutput.ctx.store.get("state") as { active: { lastOutputAtMs: number | null } };
       expect(state.active.lastOutputAtMs).toBeNull();
@@ -1035,7 +1234,7 @@ describe("PrReviewCoordinator", () => {
         head_at: liveHead.headAt,
         generation: 2,
       });
-      expect(taskOf(ctx, "preempt")).toEqual({
+      expect(taskOf(ctx, `preempt:${OLD_ATTEMPT}`)).toEqual({
         due_ms: receivedAtMs,
         payload: {
           attemptId: OLD_ATTEMPT,

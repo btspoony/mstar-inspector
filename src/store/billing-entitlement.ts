@@ -22,6 +22,7 @@
  * spells the SAME rule for a write batch, where the database statement clock is
  * the only trustworthy instant.
  */
+import { isPaidRowEntitledAt } from "../contracts/billing";
 import { isFreeTierPlan } from "../dashboard/entitlement";
 import type { D1Like } from "./types";
 
@@ -75,7 +76,7 @@ export function creditEntitlementRefusal(
   const pastDue = subscription !== null && subscription.payment_status === "past_due";
   // A still-active past-due row is bounded by its pinned grace deadline; the
   // period end it already crossed must not shorten that advertised grace.
-  if (pastDue && (subscription.grace_until === null || subscription.grace_until <= at)) {
+  if (pastDue && !isPaidRowEntitledAt(subscription, at)) {
     return "not-entitled";
   }
 
@@ -89,10 +90,7 @@ export function creditEntitlementRefusal(
   if (subscription === null || isFreeTierPlan(subscription.plan_id)) {
     return "billing-period-unconfigured";
   }
-  if (
-    !pastDue &&
-    (subscription.current_period_end === null || subscription.current_period_end <= at)
-  ) {
+  if (!pastDue && !isPaidRowEntitledAt(subscription, at)) {
     return "not-entitled";
   }
   if (

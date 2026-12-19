@@ -398,7 +398,7 @@ type DiffCaptureDecline = {
  * query finds every occurrence; `last_stage` is the runner's last traced stage,
  * the only structured answer to where a review stopped without a dashboard read. */
 export type ConsumerLogFields = {
-  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_multi_push_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed" | "review_preemption_grace_degraded" | "review_preempt_refused";
+  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_multi_push_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed" | "review_preemption_grace_degraded" | "review_preempt_refused" | "review_wait_platform_fault";
   action: string;
   installation_id: number;
   owner: string;
@@ -9606,20 +9606,31 @@ async function settleAttemptFailureCore(
     if (expiry !== undefined) {
       // The scheduled expiry path: the row and the mark land only if the
       // adoption shape AND this host's claim token still hold at INSERT time.
+      const nowMs = Date.now();
       const landed = await landAdoptionExpiryFailure(deps.env.DB, {
         attemptId,
-        nowMs: Date.now(),
+        nowMs,
         expectedNextAttemptMs: expiry.expectedNextAttemptMs,
         // The launch transition rides the SAME guarded batch as the row it
         // stands for; its own `changes() = 1` reads the mark, which already
         // proves the INSERT landed, so a losing guard transitions nothing.
         ...(paidStateObserved
           ? {
-              launchFailed: recordReviewFailureStatement(deps.env.DB as unknown as D1Like, attemptId, Date.now(), {
+              launchFailed: recordReviewFailureStatement(deps.env.DB as unknown as D1Like, attemptId, nowMs, {
                 onlyAfterLandedRow: true,
               }),
             }
           : {}),
+        usage:
+          failure.tokenUsage === undefined || usageWorkspaceId === undefined
+            ? null
+            : {
+                attemptId,
+                targetId: payload.targetId,
+                workspaceId: usageWorkspaceId,
+                occurredAt: new Date(nowMs).toISOString(),
+                buckets: failure.tokenUsage,
+              },
         failure: {
           target_id: payload.targetId,
           installation_id: payload.installation_id,

@@ -19,6 +19,7 @@ import type {
   BillingLotSource,
 } from "../contracts/billing";
 import { buildBillingHandoffPayload } from "../contracts/billing-wire";
+import { isFlagEnabled } from "../admin/flags";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { quoteBillingCatalog, quoteBillingPlan } from "../store/billing-catalog";
 import { resolveEffectiveCreditPosition } from "../store/billing-credits";
@@ -27,6 +28,7 @@ import { readD1Bookmark, sessionForRead } from "../store/d1-session";
 import type { D1Like } from "../store/types";
 import {
   billingHandoffConfig,
+  billingLivemode,
   encodeBillingHandoffPayload,
   signBillingHandoffPayload,
 } from "../worker/billing-gateway";
@@ -313,6 +315,7 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
     ? (await getProAppLimit(member.db)).value
     : null;
   return c.json({
+    checkoutOpen: await isFlagEnabled(member.db, "billing_checkout_open"),
     plans: quotes.map(({ planId, name, catalogVersion }) => ({
       id: planId,
       name,
@@ -426,7 +429,15 @@ async function dispatchCommand(
   const exp = iat + 300;
 
   const payload = encodeBillingHandoffPayload(
-    buildBillingHandoffPayload({ commandId, workspaceId, command: pinned, returnUrl, iat, exp }),
+    buildBillingHandoffPayload({
+      commandId,
+      workspaceId,
+      command: pinned,
+      returnUrl,
+      iat,
+      exp,
+      livemode: billingLivemode(c.env),
+    }),
   );
   const signature = await signBillingHandoffPayload(config.secret, payload);
   return c.json(
@@ -460,6 +471,9 @@ export async function billingCheckoutRoute(c: DashboardContext): Promise<Respons
   const member = await requireMember(c);
   if (!member.ok) return member.response;
   if (!canManageRole(member.scope.role)) return c.json({ error: "forbidden" }, 403);
+  if (!(await isFlagEnabled(member.db, "billing_checkout_open"))) {
+    return c.json({ error: "billing_checkout_closed" }, 403);
+  }
 
   const body = (await c.req.json().catch(() => null)) as { planId?: unknown } | null;
   const planId = typeof body?.planId === "string" ? body.planId : "";

@@ -670,8 +670,8 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
   function seedSubscription(db: TestD1, planId: string): void {
     db.raw
       .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', ?, 'active', '2026-10-24T00:00:00.000Z', '2026-10-24T00:00:00.000Z')`,
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+         VALUES ('default', ?, 'active', '2026-10-24T00:00:00.000Z', '2026-10-24T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`,
       )
       .run(planId);
   }

@@ -40,6 +40,8 @@ export const enAdmin = {
         "An unknown GitHub login cannot sign in for the first time. Existing accounts are unaffected.",
       effectWorkspaceCreationOpen:
         "No workspace can be created, the operator's own included.",
+      effectBillingCheckoutOpen:
+        "New subscription checkout is closed. Portal and cancel for existing subscriptions still work.",
       confirmTitle: "Turn {flag} from {from} to {to}?",
       confirmButton: "Confirm",
       cancelButton: "Cancel",

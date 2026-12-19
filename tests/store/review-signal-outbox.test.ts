@@ -256,15 +256,15 @@ describe("review_signal_outbox triggers", () => {
     });
   });
 
-  test("a halt row keeps its real id shape (`<cause>:<identity>`) as the event id", async () => {
+  test("a pre-attempt failure row keeps its real id shape (`<cause>:<identity>`) as the event id", async () => {
     const db = createSignalDb();
     const store = createFailureStore(db);
 
     await store.record(
       failureRow({
-        id: "paused:comment:target-signals:41",
+        id: "quota:comment:target-signals:41",
         stage: "pipeline",
-        code: "review.paused.platform",
+        code: "review.delivery.quota_exhausted",
         trackId: "acme/widgets#7@0123456789abcdef0123456789abcdef01234567",
       }),
     );
@@ -272,9 +272,9 @@ describe("review_signal_outbox triggers", () => {
     const written = rows(db);
     expect(written).toHaveLength(1);
     expect(written[0]).toMatchObject({
-      event_id: "rf:paused:comment:target-signals:41",
+      event_id: "rf:quota:comment:target-signals:41",
       settlement: "unowned",
-      cause: "review.paused.platform",
+      cause: "review.delivery.quota_exhausted",
     });
   });
 

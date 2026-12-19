@@ -36,6 +36,7 @@ on:
 permissions:
   contents: write        # force-update chore/catalog-refresh
   pull-requests: write   # open / update that branch's PR
+  statuses: write        # publish the gate status on the pushed commit
 
 concurrency:
   group: catalog-refresh
@@ -303,6 +304,7 @@ jobs:
           } > "${RUNNER_TEMP}/pr-body.md"
 
       - name: Commit and force-update the refresh branch
+        id: publish
         if: steps.diff.outputs.changed == 'true'
         # One fixed branch, always rebuilt from origin/main: a refresh describes
         # the CURRENT upstream state, so stacking days on top would publish a
@@ -320,6 +322,23 @@ jobs:
           git add -A
           git commit -m "chore(catalog): refresh the provider catalog"
           git push --force origin "$BRANCH"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the gate status
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUSHED_SHA: ${{ steps.publish.outputs.sha }}
+        # The workflow token's push does not trigger CI, so the pushed commit
+        # needs its own visible check. No `always()`: a red typecheck/test gate
+        # stops the job above and this status is never posted.
+        run: |
+          set -euo pipefail
+          test -n "$PUSHED_SHA"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${PUSHED_SHA}" \
+            -f state=success \
+            -f context=catalog-refresh-gate \
+            -f description="typecheck and test gate passed"
 
       - name: Open or update the refresh PR
         if: steps.diff.outputs.changed == 'true'

@@ -73,8 +73,8 @@ async function world(): Promise<TestD1> {
   await seedMembership(db, TENANT_WS, "mallory", "member");
   db.raw
     .prepare(
-      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-       VALUES (?, 'pro', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES (?, 'pro', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`,
     )
     .run(TENANT_WS);
 

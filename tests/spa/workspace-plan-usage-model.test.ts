@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { BillingRead, ReviewUsage } from "../../src/spa/pages/data";
+import type { BillingCatalogPlan, BillingRead, ReviewUsage } from "../../src/spa/pages/data";
 import {
   deriveAllowanceSummary,
+  deriveBillingActions,
   derivePlanUsageView,
   deriveUsageBreakdown,
   nextUtcMonthStart,
@@ -87,6 +88,72 @@ describe("derivePlanUsageView", () => {
         billing: null,
       }),
     ).toEqual({ kind: "metered", planName: "Unlimited" });
+  });
+});
+
+describe("deriveBillingActions", () => {
+  const catalog: BillingCatalogPlan[] = [
+    {
+      id: "free",
+      name: "Free",
+      priceCents: 0,
+      includedMembers: 5,
+      includedCreditMicros: 100_000_000,
+      creditsUnlimited: false,
+      appsPerWorkspace: 0,
+      sharedBotAllowed: false,
+    },
+    {
+      id: "pro",
+      name: "Pro",
+      priceCents: 1200,
+      includedMembers: 5,
+      includedCreditMicros: 1_000_000_000,
+      creditsUnlimited: false,
+      appsPerWorkspace: 5,
+      sharedBotAllowed: true,
+    },
+  ];
+
+  test("checkoutOpen false hides checkout without touching portal or cancel", () => {
+    const activePaid = billing();
+    const metered = { kind: "metered", planName: "Pro" } as const;
+    expect(
+      deriveBillingActions({
+        view: metered,
+        subscription: activePaid.subscription,
+        catalog,
+        canManage: true,
+        checkoutOpen: false,
+      }),
+    ).toEqual({ portal: true, cancel: true, checkout: null });
+    expect(
+      deriveBillingActions({
+        view: metered,
+        subscription: { ...activePaid.subscription, cancelAtPeriodEnd: true },
+        catalog,
+        canManage: true,
+        checkoutOpen: false,
+      }),
+    ).toEqual({ portal: true, cancel: false, checkout: null });
+    expect(
+      deriveBillingActions({
+        view: { kind: "free", planName: "Free" },
+        subscription: activePaid.subscription,
+        catalog,
+        canManage: true,
+        checkoutOpen: false,
+      }).checkout,
+    ).toBeNull();
+    expect(
+      deriveBillingActions({
+        view: { kind: "free", planName: "Free" },
+        subscription: activePaid.subscription,
+        catalog,
+        canManage: true,
+        checkoutOpen: true,
+      }).checkout,
+    ).toEqual({ planId: "pro", planName: "Pro", priceCents: 1200 });
   });
 });
 

@@ -99,8 +99,8 @@ function seedBot(
 
 function subscribePro(db: TestD1): void {
   db.raw.run(
-    `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-     VALUES ('${WORKSPACE}', 'pro', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+     VALUES ('${WORKSPACE}', 'pro', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`,
   );
 }
 

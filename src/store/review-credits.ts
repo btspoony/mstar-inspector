@@ -188,7 +188,10 @@ export async function authorizeReviewExecution(
   const existing = await readHold(db, input.executionToken);
   if (existing !== null) return replayAuthorization(db, input, existing, at);
 
-  const plan = await resolveWorkspacePlan(db, input.workspaceId, input.mode, { includeAppCaps: false });
+  const plan = await resolveWorkspacePlan(db, input.workspaceId, input.mode, {
+    includeAppCaps: false,
+    now,
+  });
   if (plan.id === UNLIMITED_PLAN_ID) return { kind: "unlimited" };
 
   const multiplier = input.multiplier;
@@ -197,7 +200,7 @@ export async function authorizeReviewExecution(
   }
 
   const subscription = await readActiveSubscription(db, input.workspaceId);
-  const paid = !isFreeTierPlan(plan.id);
+  const paid = subscription !== null && !isFreeTierPlan(subscription.plan_id);
   if (
     paid &&
     (subscription === null ||

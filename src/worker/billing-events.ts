@@ -13,7 +13,12 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { bodyOf, statusOf } from "../contracts/billing-wire";
 import { applyBillingEvent, type BillingEventOutcome } from "../store/billing-events";
 import { writeWorkerLog } from "../observability/workers-log";
-import { billingGatewaySecret, verifyBillingRequest } from "./billing-gateway";
+import {
+  billingGatewaySecret,
+  billingLivemode,
+  livemodeAdmitted,
+  verifyBillingRequest,
+} from "./billing-gateway";
 
 /** Body cap for one canonical event; larger deliveries are refused unread. */
 export const BILLING_EVENT_BODY_LIMIT = 256_000;
@@ -22,6 +27,7 @@ export type BillingEventRouteEnv = {
   DB?: D1Database;
   DEPLOYMENT_MODE?: string;
   BILLING_GATEWAY_SECRET?: string;
+  BILLING_LIVEMODE?: string;
 };
 
 /** The sources the signed intake can prove; anything else is not logged. */
@@ -129,6 +135,17 @@ billingApp.post("/api/billing/events", async (c) => {
     event = JSON.parse(new TextDecoder().decode(rawBody));
   } catch {
     return c.json({ error: "invalid_body" }, 400);
+  }
+
+  const livemode =
+    typeof event === "object" && event !== null && "livemode" in event
+      ? event.livemode
+      : undefined;
+  if (
+    (livemode !== undefined && typeof livemode !== "boolean") ||
+    !livemodeAdmitted(billingLivemode(c.env), typeof livemode === "boolean" ? livemode : undefined)
+  ) {
+    return c.json({ error: "livemode_mismatch" }, 403);
   }
 
   let outcome: BillingEventOutcome;

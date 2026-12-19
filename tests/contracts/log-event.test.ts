@@ -62,6 +62,22 @@ describe("attempt event envelope", () => {
     expect(event.data).toEqual({});
   });
 
+  test("consumer_delivery_retry is a catalog event with a process_message handler", () => {
+    const retry = built({
+      source: "consumer",
+      event: "consumer_delivery_retry",
+      data: { handler: "process_message", delay_s: 15 },
+    });
+    expect(retry.event).toBe("consumer_delivery_retry");
+    expect(retry.data).toEqual({ handler: "process_message", delay_s: 15 });
+    expect(
+      buildAttemptEvent(
+        { source: "consumer", event: "consumer_delivery_retry", data: { handler: "maintenance" } },
+        NOW,
+      ),
+    ).toBeNull();
+  });
+
   test("rejects an unknown top-level input key", () => {
     const input = { ...BASE, extra: true } as unknown as AttemptEventInput;
     expect(buildAttemptEvent(input, NOW)).toBeNull();

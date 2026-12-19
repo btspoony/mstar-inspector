@@ -5,6 +5,7 @@ import {
   BYOK_RATE_MAX_BPS,
   CREDIT_MICROS_PER_CREDIT,
   DEFAULT_BYOK_RATE_BPS,
+  type BillingEventEnvelope,
   type BillingEventPayloads,
   type BillingEventSource,
   type BillingEventType,
@@ -185,6 +186,20 @@ describe("parseBillingEvent — a valid canonical event", () => {
 
     expect(offset.event.occurredAt).toBe("2026-12-01T00:00:00.000Z");
     expect(offset.payloadHash).toBe(utc.payloadHash);
+  });
+});
+
+describe("parseBillingEvent — livemode envelope field", () => {
+  test("the typed envelope reads and constructs livemode without changing the payload hash", async () => {
+    const baseline = await parsed();
+    expect(baseline.event.livemode).toBeUndefined();
+    for (const livemode of [true, false] as const) {
+      const { event, payloadHash } = await parsed({ livemode });
+      expect(event.livemode).toBe(livemode);
+      expect(payloadHash).toBe(baseline.payloadHash);
+    }
+    const constructed: BillingEventEnvelope = { ...baseline.event, livemode: true };
+    expect(constructed.livemode).toBe(true);
   });
 });
 

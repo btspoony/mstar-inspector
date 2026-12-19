@@ -13,6 +13,7 @@ const SESSION_SECRET = ["test", "billing", "routes", "session", "32-bytes!"].joi
 const GATEWAY_SECRET = "gateway-shared-secret-value";
 const HANDOFF_URL = "https://gateway.example.com/api/billing/handoff";
 const TS = "2026-10-01T00:00:00.000Z";
+const PAID_PERIOD_END = "2099-01-01T00:00:00.000Z";
 
 function envFor(db: TestD1, overrides: Partial<Env> = {}): Env {
   return {
@@ -82,9 +83,11 @@ function fixture(): TestD1 {
   seedMembership(db, "ws-other", seedUser(db, "olga"), "owner");
   seed(
     db,
-    "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES ('ws-acme', 'pro', 'active', ?, ?)",
+    "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_start, current_period_end) VALUES ('ws-acme', 'pro', 'active', ?, ?, ?, ?)",
     TS,
     TS,
+    TS,
+    PAID_PERIOD_END,
   );
   return db;
 }
@@ -248,9 +251,11 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
+      checkoutOpen: boolean;
       plans: Array<{ id: string; priceCents: number | null; includedCreditMicros: number | null }>;
     };
 
+    expect(body.checkoutOpen).toBe(true);
     expect(body.plans.map((plan) => plan.id)).toEqual(["free", "pro"]);
     expect(body.plans.find((plan) => plan.id === "pro")).toMatchObject({ priceCents: 2900 });
     expect(body.plans.find((plan) => plan.id === "free")).toMatchObject({ priceCents: 900 });
@@ -259,6 +264,25 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     }
     expect(JSON.stringify(body)).not.toContain("rp");
     expect(JSON.stringify(body)).not.toContain("unlimited");
+  });
+
+  test("the catalog reports checkout closed when the kill-switch is off", async () => {
+    const db = fixture();
+    await publishPlan(db, "pro", 2900);
+    seed(
+      db,
+      "INSERT INTO server_flags (key, enabled, updated_at, updated_by) VALUES ('billing_checkout_open', 0, ?, 'fixture')",
+      TS,
+    );
+    const res = await call(db, "/ws-acme/api/billing/catalog", {
+      login: "frank",
+      env: commandEnv(),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      checkoutOpen: false,
+      plans: [{ id: "pro", priceCents: 2900 }],
+    });
   });
 
   test("Pro's App capability is the live operator limit, not the frozen catalogue column", async () => {
@@ -362,6 +386,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
       expect(Number(decoded.exp) - Number(decoded.iat)).toBe(300);
       expect(decoded.version).toBe(1);
       expect(decoded.workspaceId).toBe("ws-acme");
+      expect(decoded.livemode).toBe(false);
       expect(JSON.stringify(decoded)).not.toContain("@");
     }
 
@@ -384,6 +409,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
         "returnUrl",
         "iat",
         "exp",
+        "livemode",
       ].sort(),
     );
     expect(decodeHandoff(portal!)).toMatchObject({
@@ -391,7 +417,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
       kind: "subscription.portal",
     });
     expect(Object.keys(decodeHandoff(portal!)).sort()).toEqual(
-      ["version", "commandId", "workspaceId", "kind", "returnUrl", "iat", "exp"].sort(),
+      ["version", "commandId", "workspaceId", "kind", "returnUrl", "iat", "exp", "livemode"].sort(),
     );
     expect(decodeHandoff(cancel!)).toMatchObject({
       commandId: cancel!.commandId,
@@ -406,7 +432,17 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
       expect(BillingHandoffPayloadSchema.parse(decodeHandoff(body)).kind).toBe(kind);
     }
     expect(Object.keys(decodeHandoff(cancel!)).sort()).toEqual(
-      ["version", "commandId", "workspaceId", "kind", "atPeriodEnd", "returnUrl", "iat", "exp"].sort(),
+      [
+        "version",
+        "commandId",
+        "workspaceId",
+        "kind",
+        "atPeriodEnd",
+        "returnUrl",
+        "iat",
+        "exp",
+        "livemode",
+      ].sort(),
     );
 
     const journal = db.raw
@@ -430,6 +466,60 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
     expect(
       db.raw.query("SELECT plan_id, cancel_at_period_end FROM workspace_subscriptions WHERE workspace_id = 'ws-acme'").get(),
     ).toEqual({ plan_id: "pro", cancel_at_period_end: 0 });
+  });
+
+  test("every command handoff stamps livemode from BILLING_LIVEMODE", async () => {
+    const db = fixture();
+    await publishPlan(db, "pro", 2900);
+    for (const [flag, expected] of [
+      ["true", true],
+      ["false", false],
+      [undefined, false],
+    ] as const) {
+      for (const [path, body] of [
+        ["checkout", { planId: "pro" }],
+        ["portal", {}],
+        ["cancel", { atPeriodEnd: true }],
+      ] as const) {
+        const res = await post(db, path, { ...body, intentKey: `intent-live-${flag ?? "none"}-${path}` }, {
+          env: flag === undefined ? commandEnv() : { ...commandEnv(), BILLING_LIVEMODE: flag },
+        });
+        expect(res.status).toBe(200);
+        expect(decodeHandoff((await res.json()) as HandoffBody).livemode).toBe(expected);
+      }
+    }
+  });
+
+  test("a closed checkout flag refuses checkout 403 but keeps portal and cancel writable", async () => {
+    const db = fixture();
+    await publishPlan(db, "pro", 2900);
+    seed(
+      db,
+      "INSERT INTO server_flags (key, enabled, updated_at, updated_by) VALUES ('billing_checkout_open', 0, ?, 'fixture')",
+      TS,
+    );
+
+    const member = await post(
+      db,
+      "checkout",
+      { planId: "pro", intentKey: "intent-closed-member" },
+      { login: "frank" },
+    );
+    expect(member.status).toBe(403);
+    expect(await member.json()).toMatchObject({ error: "forbidden" });
+
+    const closed = await post(db, "checkout", { planId: "pro", intentKey: "intent-closed-owner" });
+    expect(closed.status).toBe(403);
+    expect(await closed.json()).toMatchObject({ error: "billing_checkout_closed" });
+
+    expect((await post(db, "portal", { intentKey: "intent-closed-portal" })).status).toBe(200);
+    expect(
+      (await post(db, "cancel", { atPeriodEnd: true, intentKey: "intent-closed-cancel" })).status,
+    ).toBe(200);
+    const kinds = db.raw
+      .query("SELECT kind FROM billing_gateway_commands ORDER BY kind")
+      .all() as Array<{ kind: string }>;
+    expect(kinds.map((row) => row.kind)).toEqual(["subscription.cancel", "subscription.portal"]);
   });
 
   test("an owner and an admin may run a command; a member may not", async () => {

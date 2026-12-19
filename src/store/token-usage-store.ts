@@ -58,17 +58,34 @@ ON CONFLICT (attempt_id, provider, model) DO UPDATE SET
   occurred_at = excluded.occurred_at
 `;
 
+/** An extra predicate re-proving the row these usage writes ride on. */
+export type TokenUsageGuard = { sql: string; binds: readonly unknown[] };
+
 /**
  * The statements persisting one attempt's buckets, for the caller to put in the
  * SAME D1 batch as the launch completion — so a fault rolls back both sides and a
  * successful execution is never recorded as finished without its usage rows.
  */
-export function tokenUsageStatements(db: D1Like, write: ReviewTokenUsageWrite): D1StatementLike[] {
+export function tokenUsageStatements(
+  db: D1Like,
+  write: ReviewTokenUsageWrite,
+  guard?: TokenUsageGuard,
+): D1StatementLike[] {
+  const deleteGuard = guard === undefined ? "" : ` AND ${guard.sql}`;
+  // SQLite needs a WHERE clause before ON CONFLICT to read it as an upsert
+  // rather than a join, so the guarded INSERT selects its one row.
+  const upsertSql =
+    guard === undefined
+      ? UPSERT_TOKEN_USAGE_SQL
+      : UPSERT_TOKEN_USAGE_SQL.replace(
+          ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          `) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql}`,
+        );
   return [
-    db.prepare(DELETE_ATTEMPT_TOKEN_USAGE_SQL).bind(write.attemptId),
+    db.prepare(`${DELETE_ATTEMPT_TOKEN_USAGE_SQL}${deleteGuard}`).bind(write.attemptId, ...(guard?.binds ?? [])),
     ...write.buckets.map((bucket) =>
       db
-        .prepare(UPSERT_TOKEN_USAGE_SQL)
+        .prepare(upsertSql)
         .bind(
           write.attemptId,
           bucket.provider,
@@ -83,6 +100,7 @@ export function tokenUsageStatements(db: D1Like, write: ReviewTokenUsageWrite): 
           bucket.requests,
           bucket.costUsd,
           write.occurredAt,
+          ...(guard?.binds ?? []),
         ),
     ),
   ];

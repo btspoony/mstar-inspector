@@ -214,6 +214,7 @@ import {
   type InstallationAccount,
   type InstallationRepository,
 } from "./github-app-metadata";
+import { sameOriginGuard } from "./request-origin";
 import { SecretboxKeyError, createSecretbox } from "./secretbox";
 import {
   CLOUDFLARE_ACCOUNT_ID_PATTERN,
@@ -969,6 +970,7 @@ export const dashboardTenantGate: Handler<{
 };
 
 dashboardApp.use("*", dashboardTenantGate);
+dashboardApp.use("*", sameOriginGuard);
 
 const GUARD_EXEMPT_PATHS = new Set([
   "/dashboard/login",
@@ -1919,7 +1921,7 @@ const memberListRoute = async (c: DashboardContext) => {
     listWorkspaceMembersStatement(member.db, member.scope.workspaceId),
     countUsageEventsSinceStatement(member.db, member.scope.workspaceId, monthStart),
     countPendingInvitesStatement(member.db, member.scope.workspaceId, now.toISOString()),
-    ...(mode === "saas" ? [workspacePlanStatement(member.db, member.scope.workspaceId)] : []),
+    ...(mode === "saas" ? [workspacePlanStatement(member.db, member.scope.workspaceId, now)] : []),
   ];
   const results = await runD1Batch(member.db, statements);
   const members = results[0]!.results as WorkspaceMemberRow[];
@@ -2641,7 +2643,7 @@ async function appListResponse(
     officialWorkspaceIdStatement(gate.db),
     apps.platformAppStatement(),
     workspaceQuotaProfileWithPlansStatement(gate.db, workspaceId, month.month, now.toISOString()),
-    ...(mode === "saas" ? [workspacePlanStatement(gate.db, workspaceId)] : []),
+    ...(mode === "saas" ? [workspacePlanStatement(gate.db, workspaceId, now)] : []),
   ];
   const wave1 = await runD1Batch(gate.db, wave1Statements);
 
@@ -4215,7 +4217,7 @@ const appBotRoute = async (c: DashboardContext) => {
   let idxBotSections = -1;
   if (mode === "saas") {
     idxPlan = statements.length;
-    statements.push(workspacePlanStatement(member.db, workspaceId));
+    statements.push(workspacePlanStatement(member.db, workspaceId, now));
   }
   if (canManage) {
     idxOverrides = statements.length;

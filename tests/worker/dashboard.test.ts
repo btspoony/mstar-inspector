@@ -2105,8 +2105,8 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
   function seedPro(env: Env): void {
     dbOf(env)
       .raw.prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))`,
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+         VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z')`,
       )
       .run();
   }
@@ -4161,7 +4161,7 @@ describe("POST /dashboard/api/workspaces — workspace creation", () => {
       .run(user.id, now);
     db.raw
       .prepare(
-        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES ('ws_pro', 'pro', 'active', ?, ?)",
+        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES ('ws_pro', 'pro', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
       )
       .run(now, now);
 

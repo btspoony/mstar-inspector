@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
+  BILLING_CATALOG_MAX_FUTURE_SKEW_MS,
   INITIAL_SNAPSHOT_CLOCK_SKEW_MS,
   applyBillingCatalogSnapshot,
   ensureBillingCatalogSnapshot,
@@ -545,7 +546,7 @@ describe("the sale boundary never freezes an unpriced plan", () => {
     const active = await applyBillingCatalogSnapshot(
       database,
       syncSnapshot([planInput({ planId: "pro", priceCents: 2500 })], LATER),
-      SYNC_NOW,
+      new Date(LATER),
     );
     expect(active).toMatchObject({ kind: "applied", applied: 1 });
     expect(await quoteBillingPlan(database, "pro", LATER)).toMatchObject({
@@ -810,7 +811,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       [planInput({ planId: "ghost", priceCents: 500 })],
       LATER,
     );
-    const outcome = await applyBillingCatalogSnapshot(database, ignoredOnly, SYNC_NOW);
+    const outcome = await applyBillingCatalogSnapshot(database, ignoredOnly, new Date(LATER));
     expect(outcome).toEqual({
       kind: "applied",
       generatedAt: LATER,
@@ -819,7 +820,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       ignored: ["ghost"],
       catalogVersions: {},
     });
-    const retry = await applyBillingCatalogSnapshot(database, ignoredOnly, SYNC_NOW);
+    const retry = await applyBillingCatalogSnapshot(database, ignoredOnly, new Date(LATER));
     expect(retry).toEqual(outcome);
     expect(syncRows(database)).toEqual([
       { id: `pro:${AT}`, effective_from: AT, price_cents: 100 },
@@ -858,7 +859,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
     await applyBillingCatalogSnapshot(
       database,
       syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], LATER),
-      SYNC_NOW,
+      new Date(LATER),
     );
     const older = await applyBillingCatalogSnapshot(
       database,
@@ -908,7 +909,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
     await applyBillingCatalogSnapshot(
       database,
       syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], LATER),
-      SYNC_NOW,
+      new Date(LATER),
     );
     expect(() =>
       database.raw
@@ -949,7 +950,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
     const outcome = await applyBillingCatalogSnapshot(
       racing,
       syncSnapshot([planInput({ planId: "pro", priceCents: 2500 })], LATER),
-      SYNC_NOW,
+      new Date(LATER),
     );
     expect(outcome).toEqual({ kind: "stale" });
     expect(syncRows(base)).toHaveLength(1);
@@ -975,14 +976,14 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       batch: async (statements: Parameters<TestD1["batch"]>[0]) => {
         if (!interleaved) {
           interleaved = true;
-          const winner = await applyBillingCatalogSnapshot(base, t1Snapshot, SYNC_NOW);
+          const winner = await applyBillingCatalogSnapshot(base, t1Snapshot, new Date(t1));
           expect(winner).toMatchObject({ kind: "applied", applied: 1 });
         }
         return base.batch(statements);
       },
     };
 
-    const outcome = await applyBillingCatalogSnapshot(racing, t2Snapshot, SYNC_NOW);
+    const outcome = await applyBillingCatalogSnapshot(racing, t2Snapshot, new Date(t2));
     expect(interleaved).toBe(true);
     expect(outcome).toEqual({
       kind: "applied",
@@ -1021,14 +1022,14 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       batch: async (statements: Parameters<TestD1["batch"]>[0]) => {
         if (!interleaved) {
           interleaved = true;
-          const winner = await applyBillingCatalogSnapshot(base, joint, SYNC_NOW);
+          const winner = await applyBillingCatalogSnapshot(base, joint, new Date(t2));
           expect(winner).toMatchObject({ kind: "applied", applied: 1 });
         }
         return base.batch(statements);
       },
     };
 
-    const outcome = await applyBillingCatalogSnapshot(racing, joint, SYNC_NOW);
+    const outcome = await applyBillingCatalogSnapshot(racing, joint, new Date(t2));
     expect(interleaved).toBe(true);
     expect(outcome).toEqual({
       kind: "replay",
@@ -1074,7 +1075,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       },
     };
 
-    const outcome = await applyBillingCatalogSnapshot(racing, t2Snapshot, SYNC_NOW);
+    const outcome = await applyBillingCatalogSnapshot(racing, t2Snapshot, new Date(t2));
     expect(interleaved).toBe(true);
     expect(outcome).toEqual({ kind: "conflict" });
     expect(syncRows(base)).toEqual([
@@ -1084,5 +1085,84 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
     expect(
       base.raw.query("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'").get(),
     ).toEqual({ generated_at: t0 });
+  });
+
+  test("a snapshot beyond the five-minute future skew is refused and never moves the watermark", async () => {
+    const database = db();
+    const accepted = syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], AT);
+    expect(await applyBillingCatalogSnapshot(database, accepted, SYNC_NOW)).toMatchObject({
+      kind: "applied",
+      applied: 1,
+    });
+    const tooFutureAt = new Date(
+      SYNC_NOW.getTime() + BILLING_CATALOG_MAX_FUTURE_SKEW_MS + 1000,
+    ).toISOString();
+    const outcome = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2500 })], tooFutureAt),
+      SYNC_NOW,
+    );
+    expect(outcome).toEqual({ kind: "future_clock" });
+    expect(
+      database.raw.query("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'").get(),
+    ).toEqual({ generated_at: AT });
+    expect(syncRows(database)).toEqual([
+      { id: `pro:${AT}`, effective_from: AT, price_cents: 2000 },
+    ]);
+  });
+
+  test("a future snapshot on an empty sync state writes nothing", async () => {
+    const database = db();
+    const tooFutureAt = new Date(SYNC_NOW.getTime() + 60 * 60_000).toISOString();
+    expect(
+      await applyBillingCatalogSnapshot(
+        database,
+        syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], tooFutureAt),
+        SYNC_NOW,
+      ),
+    ).toEqual({ kind: "future_clock" });
+    expect(syncRows(database)).toHaveLength(0);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_sync").get(),
+    ).toEqual({ n: 0 });
+  });
+
+  test("a snapshot four minutes fifty-nine seconds ahead is accepted and becomes the watermark", async () => {
+    const database = db();
+    const generatedAt = new Date(
+      SYNC_NOW.getTime() + BILLING_CATALOG_MAX_FUTURE_SKEW_MS - 1000,
+    ).toISOString();
+    const outcome = await applyBillingCatalogSnapshot(
+      database,
+      syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], generatedAt),
+      SYNC_NOW,
+    );
+    expect(outcome).toEqual({
+      kind: "applied",
+      generatedAt,
+      applied: 1,
+      unchanged: 0,
+      ignored: [],
+      catalogVersions: { pro: `pro:${generatedAt}` },
+    });
+    expect(
+      database.raw.query("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'").get(),
+    ).toEqual({ generated_at: generatedAt });
+  });
+
+  test("livemode is not part of the catalog payload digest or replay identity", async () => {
+    const database = db();
+    const base = syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]);
+    expect(
+      await applyBillingCatalogSnapshot(database, { ...base, livemode: true }, SYNC_NOW),
+    ).toMatchObject({ kind: "applied", applied: 1 });
+    expect(await applyBillingCatalogSnapshot(database, base, SYNC_NOW)).toEqual({
+      kind: "replay",
+      generatedAt: AT,
+      applied: 0,
+      unchanged: 1,
+      ignored: [],
+      catalogVersions: { pro: `pro:${AT}` },
+    });
   });
 });

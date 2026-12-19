@@ -40,7 +40,10 @@ function snapshot(
   };
 }
 
-function saasEnv(db: TestD1 | undefined, extra: Partial<Env> = {}): Env {
+function saasEnv(
+  db: TestD1 | undefined,
+  extra: Partial<Env> & { BILLING_LIVEMODE?: string } = {},
+): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
@@ -500,5 +503,111 @@ describe("the catalog webhook applies, replays, rejects stale and conflicts", ()
     expect(JSON.parse(text)).toEqual({ error: "billing_catalog_unavailable" });
     expect(text).not.toContain("D1_ERROR");
     expect(text).not.toContain("ws_secret");
+  });
+});
+
+describe("the livemode admission gate and future clock bound", () => {
+  const MATRIX: Array<[string, boolean | undefined, boolean]> = [
+    ["true", true, true],
+    ["true", false, false],
+    ["true", undefined, false],
+    ["false", true, false],
+    ["false", false, true],
+    ["false", undefined, true],
+  ];
+
+  test("the six env × payload livemode cases admit only the matching deployment shape", async () => {
+    for (const [envMode, payload, admitted] of MATRIX) {
+      const db = createMigratedTestD1();
+      const body = JSON.stringify(snapshot(payload === undefined ? {} : { livemode: payload }));
+      const response = await signedPost(body, {
+        env: saasEnv(db, { BILLING_LIVEMODE: envMode }),
+      });
+      const label = `env=${envMode} livemode=${String(payload)}`;
+      expect(response.headers.get("cache-control"), label).toBe("no-store");
+      if (admitted) {
+        expect(response.status, label).toBe(200);
+        expect(countRows(db, "billing_catalog_sync"), label).toBe(1);
+      } else {
+        expect(response.status, label).toBe(403);
+        expect(await response.json(), label).toEqual({ error: "livemode_mismatch" });
+        expect(countRows(db, "billing_catalog_versions"), label).toBe(0);
+        expect(countRows(db, "billing_catalog_sync"), label).toBe(0);
+      }
+    }
+  });
+
+  test("a mismatch answers after signature verification and before any store call", async () => {
+    let touched = 0;
+    const spyDb = {
+      prepare: () => {
+        touched += 1;
+        throw new Error("the billing store must not be read");
+      },
+      batch: async () => {
+        touched += 1;
+        throw new Error("the billing store must not be written");
+      },
+    } as unknown as TestD1;
+    const body = JSON.stringify(snapshot({ livemode: true }));
+
+    const unsigned = await signedPost(body, {
+      env: saasEnv(spyDb, { BILLING_LIVEMODE: "false" }),
+      signature: "0".repeat(64),
+    });
+    expect(unsigned.status).toBe(401);
+    expect(await unsigned.json()).toEqual({ error: "invalid_signature" });
+
+    const mismatch = await signedPost(body, {
+      env: saasEnv(spyDb, { BILLING_LIVEMODE: "false" }),
+    });
+    expect(mismatch.status).toBe(403);
+    expect(mismatch.headers.get("cache-control")).toBe("no-store");
+    expect(await mismatch.json()).toEqual({ error: "livemode_mismatch" });
+    expect(touched).toBe(0);
+  });
+
+  test("a non-boolean livemode is an invalid catalog payload", async () => {
+    for (const livemode of ["true", 1, null]) {
+      const response = await signedPost(JSON.stringify(snapshot({ livemode })), {
+        env: saasEnv(createMigratedTestD1(), { BILLING_LIVEMODE: "false" }),
+      });
+      expect(response.status, JSON.stringify(livemode)).toBe(400);
+      expect(await response.json()).toEqual({ error: "invalid_catalog" });
+    }
+  });
+
+  test("a snapshot more than five minutes in the future is 409 catalog_clock_skew without moving the watermark", async () => {
+    const db = createMigratedTestD1();
+    const generatedAt = new Date(Date.now() + 5 * 60_000 + 60_000).toISOString();
+    const response = await signedPost(JSON.stringify(snapshot({ generatedAt })), {
+      env: saasEnv(db),
+    });
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ error: "catalog_clock_skew" });
+    expect(countRows(db, "billing_catalog_versions")).toBe(0);
+    expect(countRows(db, "billing_catalog_sync")).toBe(0);
+  });
+
+  test("a snapshot four minutes fifty-nine seconds in the future is applied", async () => {
+    const db = createMigratedTestD1();
+    const generatedAt = new Date(Date.now() + 5 * 60_000 - 1_000).toISOString();
+    const response = await signedPost(JSON.stringify(snapshot({ generatedAt })), {
+      env: saasEnv(db),
+    });
+    expect(response.status).toBe(200);
+    const body = BillingCatalogResponseSchema.parse(await response.json());
+    expect(body).toEqual({
+      ok: true,
+      generatedAt,
+      applied: 2,
+      unchanged: 0,
+      ignored: ["unlimited"],
+      catalogVersions: { free: `free:${generatedAt}`, pro: `pro:${generatedAt}` },
+    });
+    expect(
+      db.raw.query("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'").get(),
+    ).toEqual({ generated_at: generatedAt });
   });
 });

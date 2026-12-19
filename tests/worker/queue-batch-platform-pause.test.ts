@@ -261,7 +261,7 @@ describe("the platform switch ends a queued batch visibly", () => {
     openRouteGate(db);
     const payload = makePayload();
     await attachRun(db, payload, "pause-delivery-3");
-    const { batch, acks } = batchOf(payload);
+    const { batch, acks } = batchOf(payload, QUEUE_MAX_ATTEMPTS);
     const { kv } = kvDouble();
     const faulting = {
       prepare: (sql: string) => {
@@ -352,7 +352,7 @@ describe("the platform switch ends a queued batch visibly", () => {
     storeSwitch(db, 1);
     const payload = makePayload();
     await attachRun(db, payload, "pause-delivery-8");
-    const { batch, acks } = batchOf(payload);
+    const { batch, acks } = batchOf(payload, QUEUE_MAX_ATTEMPTS);
     const { kv } = kvDouble();
     // The gate's own point read fails; every other statement works.
     const gateFault = {

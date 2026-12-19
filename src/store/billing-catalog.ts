@@ -36,6 +36,12 @@ import type { D1Like, D1StatementLike } from "./types";
  */
 export const INITIAL_SNAPSHOT_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
+/**
+ * How far after the write clock a signed snapshot's `generatedAt` may be before
+ * the intake refuses it: a future-dated snapshot never becomes the watermark.
+ */
+export const BILLING_CATALOG_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
 type PlanRow = {
   id: string;
   monthly_price_cents: number | null;
@@ -617,6 +623,8 @@ export type BillingCatalogPlanInput = {
 export type BillingCatalogSnapshotInput = {
   version?: 1;
   generatedAt: string;
+  /** Deployment-mode stamp; not part of the canonical payload digest. */
+  livemode?: boolean;
   plans: readonly BillingCatalogPlanInput[];
 };
 
@@ -638,7 +646,8 @@ export type BillingCatalogApplyOutcome =
       catalogVersions: Record<string, string>;
     }
   | { kind: "stale" }
-  | { kind: "conflict" };
+  | { kind: "conflict" }
+  | { kind: "future_clock" };
 
 function canonicalCatalogSnapshot(snapshot: BillingCatalogSnapshotInput): string {
   const plans = [...snapshot.plans]
@@ -817,8 +826,11 @@ export async function applyBillingCatalogSnapshot(
   now: Date = new Date(),
 ): Promise<BillingCatalogApplyOutcome> {
   const generatedAt = snapshot.generatedAt;
-  const payloadDigest = await sha256Hex(canonicalCatalogSnapshot(snapshot));
   const nowIso = now.toISOString();
+  if (Date.parse(generatedAt) - now.getTime() > BILLING_CATALOG_MAX_FUTURE_SKEW_MS) {
+    return { kind: "future_clock" };
+  }
+  const payloadDigest = await sha256Hex(canonicalCatalogSnapshot(snapshot));
 
   for (let attempt = 0; attempt < SYNC_CAS_ATTEMPTS; attempt += 1) {
     const sync = await db

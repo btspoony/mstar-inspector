@@ -20,6 +20,7 @@ import {
   makePayload,
 } from "../helpers/consumer-harness";
 import type { TestD1 } from "../store/helpers";
+import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import { syncReviewBotColumn } from "../store/helpers";
 
 const { createReviewConsumer } = await loadConsumer();
@@ -105,6 +106,7 @@ const oversizedIncrementSandbox = () => ({
 
 describe("incremental review rounds: the increment capture", () => {
   test("an increment capture failure is a round failure, never a silent full-diff fallback", async () => {
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     h.sandbox.compareStatus = "ahead";
     h.sandbox.diffStdout = VALID_DIFF;
@@ -119,6 +121,7 @@ describe("incremental review rounds: the increment capture", () => {
   });
 
   test("an increment capture failure does not carry an exact secret", async () => {
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const secretToken = ["6b2d90f4", "a83c", "4e17", "8d05", "1f7a3c6be942"].join("-");
     h.commenterState.token = secretToken;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);

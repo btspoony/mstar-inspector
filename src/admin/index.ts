@@ -157,6 +157,7 @@ import {
   verifyDataUpgrade,
   type PreflightRecheck,
 } from "./data-upgrades";
+import { sameOriginGuard } from "../dashboard/request-origin";
 import { operatorLogin, type AdminContext } from "./gate";
 import { createRepoLookup } from "./installation-repositories";
 import { redactSecrets } from "../pipeline/redact";
@@ -1823,6 +1824,8 @@ const adminPrimarySessions = new WeakMap<Request, D1SessionResult<NonNullable<En
 function adminMutationDb(c: AdminContext): AdminPrimaryDb | undefined {
   return adminPrimarySessions.get(c.req.raw) ?? c.env.DB;
 }
+
+adminApp.use("*", sameOriginGuard);
 
 adminApp.use("*", async (c, next) => {
   if (!ADMIN_MUTATION_METHODS.has(c.req.method) || !c.env.DB) return next();

@@ -106,6 +106,19 @@ export function billingGatewaySecret(env: { BILLING_GATEWAY_SECRET?: string }): 
   return secret ? secret : null;
 }
 
+/** True only when this deployment opts in to live payments; every other value is test mode. */
+export function billingLivemode(env: { BILLING_LIVEMODE?: string }): boolean {
+  return env.BILLING_LIVEMODE === "true";
+}
+
+/**
+ * Fail closed: a live deployment admits only a live payload, and a test
+ * deployment admits an explicit false or an absent flag but never a live one.
+ */
+export function livemodeAdmitted(expected: boolean, actual: boolean | undefined): boolean {
+  return expected ? actual === true : actual === undefined || actual === false;
+}
+
 /**
  * Resolve the browser handoff configuration. A relative or plaintext URL and
  * an empty secret are treated as absent: neither can sign a payable handoff.
