@@ -843,6 +843,25 @@ describe("WorkspacePlanUsage — billing return banner", () => {
     }
   });
 
+  test("foreign-only query parameters are stripped on mount with no banner", async () => {
+    const view = await mount({
+      locale: "en",
+      url: `${PATH}?session_id=sess_provider_1&sig=provider_signature#records`,
+    });
+    try {
+      for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
+      expect(view.win.location.search).toBe("");
+      expect(view.win.location.hash).toBe("#records");
+      expect(view.win.location.pathname).toBe("/dashboard/ws_acme/settings");
+      expect(view.history.replaced).toEqual(["/dashboard/ws_acme/settings#records"]);
+      expect(view.history.pushed).toBe(0);
+      expect(view.text()).not.toContain("sess_provider_1");
+      expect(view.text()).not.toContain("provider_signature");
+    } finally {
+      await view.close();
+    }
+  });
+
   test("a clean mount shows no return banner and leaves the URL untouched", async () => {
     const view = await mount({ locale: "en" });
     try {

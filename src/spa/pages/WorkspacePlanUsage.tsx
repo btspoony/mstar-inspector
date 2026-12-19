@@ -59,11 +59,6 @@ function billingReturnNotice(locale: Locale): OpNotice | null {
   return { kind: entry.kind, message: t(locale, entry.key) };
 }
 
-function hasBillingReturnQuery(): boolean {
-  const params = new URLSearchParams(window.location.search);
-  return params.has("billing") || params.has("code");
-}
-
 function rewriteReturnQuery(keep: readonly string[]): void {
   const { pathname, search, hash } = window.location;
   const params = new URLSearchParams(search);
@@ -169,13 +164,11 @@ export function WorkspacePlanUsage({
   const [usageFailed, setUsageFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [initialNotice] = useState<OpNotice | null>(() => billingReturnNotice(locale));
-  const [returned] = useState(() => hasBillingReturnQuery());
 
   useEffect(() => {
-    if (!returned) return;
     stripForeignReturnQuery();
     if (initialNotice === null) stripBillingReturnQuery();
-  }, [initialNotice, returned]);
+  }, [initialNotice]);
 
   useEffect(() => {
     let live = true;
