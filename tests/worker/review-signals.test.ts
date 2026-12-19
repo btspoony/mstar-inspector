@@ -9,7 +9,10 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Queue } from "@cloudflare/workers-types";
+import { REVIEW_HALT_CODES } from "../../src/contracts/failure-codes";
 import { REDACTED } from "../../src/pipeline/redact";
 import {
   DERIVED_EVENT_ID_PREFIX,
@@ -753,6 +756,47 @@ describe("backfillReviewSignals", () => {
     expect(await backfill(db, 2)).toEqual({ settled_failures: 1, successes: 0, unowned_failures: 0 });
     expect(outbox(db).map((row) => row.event_id)).toEqual(["a-1", "a-2", "a-3"]);
     expect(await backfill(db, 2)).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 0 });
+  });
+
+  test("the backfill excludes every REVIEW_HALT_CODES member from settled and unowned failures", async () => {
+    const db = createMigratedTestD1();
+    for (const [index, code] of REVIEW_HALT_CODES.entries()) {
+      seedSettledHandoff(db, {
+        attemptId: `halt-a-${index}`,
+        settledMs: FROM_MS + 1_000 + index,
+        effects: ["failure-row"],
+      });
+      seedFailureRecord(db, { id: `halt-a-${index}`, code });
+      seedUnownedFailure(db, { id: `halt-u-${index}`, createdMs: FROM_MS + 2_000 + index, code });
+    }
+    seedUnownedFailure(db, {
+      id: "control-u",
+      createdMs: FROM_MS + 9_000,
+      code: "review.delivery.quota_exhausted",
+    });
+    // Model the pre-0171 history the backfill exists for: facts with no outbox row.
+    db.raw.prepare("DELETE FROM review_signal_outbox").run();
+
+    expect(await backfill(db)).toEqual({ settled_failures: 0, successes: 0, unowned_failures: 1 });
+    const rows = outbox(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      event_id: "rf:control-u",
+      cause: "review.delivery.quota_exhausted",
+      origin: "backfill",
+    });
+  });
+
+  test("migration 0171 pins every REVIEW_HALT_CODES member in its trigger and drain predicates", () => {
+    const sql = readFileSync(
+      join(import.meta.dir, "../../migrations/0171_review_signal_outbox_halt_codes.sql"),
+      "utf8",
+    );
+    for (const code of REVIEW_HALT_CODES) {
+      const occurrences = sql.split(`'${code}'`).length - 1;
+      // settled trigger, dead-letter trigger, unowned trigger, pending-row drain.
+      expect(occurrences).toBe(4);
+    }
   });
 
   test("a D1 fault degrades to one redacted warn and writes nothing", async () => {
