@@ -44,13 +44,17 @@ function seedSubscription(
     paymentStatus?: "current" | "past_due";
     graceUntil?: string | null;
     currentPeriodEnd?: string | null;
+    currentPeriodStart?: string | null;
+    subscriptionRef?: string | null;
+    catalogVersionId?: string | null;
   } = {},
 ): void {
   db.raw
     .prepare(
       `INSERT INTO workspace_subscriptions
-         (workspace_id, plan_id, status, created_at, updated_at, payment_status, grace_until, current_period_end)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (workspace_id, plan_id, status, created_at, updated_at, subscription_ref, catalog_version_id,
+          current_period_start, current_period_end, payment_status, grace_until)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       workspaceId,
@@ -58,9 +62,12 @@ function seedSubscription(
       status,
       TS,
       TS,
+      paid.subscriptionRef === undefined ? "sub-fixture" : paid.subscriptionRef,
+      paid.catalogVersionId ?? null,
+      paid.currentPeriodStart ?? null,
+      paid.currentPeriodEnd === undefined ? PAID_PERIOD_END : paid.currentPeriodEnd,
       paid.paymentStatus ?? "current",
       paid.graceUntil ?? null,
-      paid.currentPeriodEnd === undefined ? PAID_PERIOD_END : paid.currentPeriodEnd,
     );
 }
 
@@ -193,6 +200,20 @@ describe("resolveWorkspacePlan — paid window enforcement", () => {
     expect((await resolveWorkspacePlan(db, "default", "saas")).id).toBe("pro");
     db.raw.close();
   });
+
+  test("a period-less operator override stays on its paid plan", async () => {
+    for (const planId of ["pro", UNLIMITED_PLAN_ID]) {
+      const db = createMigratedTestD1();
+      seedSubscription(db, "default", planId, "active", {
+        currentPeriodEnd: null,
+        currentPeriodStart: null,
+        subscriptionRef: null,
+        catalogVersionId: null,
+      });
+      expect((await resolveWorkspacePlan(db, "default", "saas")).id).toBe(planId);
+      db.raw.close();
+    }
+  });
 });
 
 describe("isPaidRowEntitledAt", () => {
@@ -227,6 +248,38 @@ describe("isPaidRowEntitledAt", () => {
     ).toBe(false);
     expect(
       isPaidRowEntitledAt({ payment_status: "current", grace_until: after, current_period_end: null }, at),
+    ).toBe(false);
+  });
+
+  test("a period-less operator override is admitted unless past_due grace has expired", () => {
+    const override = {
+      subscription_ref: null,
+      catalog_version_id: null,
+      current_period_start: null,
+      current_period_end: null,
+    };
+    expect(isPaidRowEntitledAt({ ...override, payment_status: "current", grace_until: null }, at)).toBe(true);
+    expect(
+      isPaidRowEntitledAt({ ...override, payment_status: "past_due", grace_until: after }, at),
+    ).toBe(true);
+    expect(
+      isPaidRowEntitledAt({ ...override, payment_status: "past_due", grace_until: before }, at),
+    ).toBe(false);
+  });
+
+  test("a provider-bound row with a null period end is not entitled", () => {
+    expect(
+      isPaidRowEntitledAt(
+        {
+          payment_status: "current",
+          grace_until: null,
+          current_period_end: null,
+          subscription_ref: "sub-1",
+          catalog_version_id: null,
+          current_period_start: null,
+        },
+        at,
+      ),
     ).toBe(false);
   });
 });

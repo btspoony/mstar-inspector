@@ -112,7 +112,7 @@ export async function resolveWorkspacePlan(
   db: WorkspaceStoreD1,
   workspaceId: string,
   mode: DeploymentMode,
-  options?: { includeAppCaps?: boolean },
+  options?: { includeAppCaps?: boolean; now?: Date },
 ): Promise<PlanLimits> {
   return (await resolveWorkspacePlans(db, [workspaceId], mode, options)).get(workspaceId)!;
 }
@@ -184,7 +184,7 @@ export async function resolveWorkspacePlans(
   db: WorkspaceStoreD1,
   workspaceIds: readonly string[],
   mode: DeploymentMode,
-  options?: { includeAppCaps?: boolean },
+  options?: { includeAppCaps?: boolean; now?: Date },
 ): Promise<Map<string, PlanLimits>> {
   const resolved = new Map<string, PlanLimits>();
   if (workspaceIds.length === 0) return resolved;
@@ -193,7 +193,7 @@ export async function resolveWorkspacePlans(
     return resolved;
   }
 
-  const nowIso = new Date().toISOString();
+  const nowIso = (options?.now ?? new Date()).toISOString();
   for (let at = 0; at < workspaceIds.length; at += PLAN_QUERY_CHUNK) {
     const chunk = workspaceIds.slice(at, at + PLAN_QUERY_CHUNK);
     const placeholders = chunk.map(() => "?").join(", ");
@@ -202,7 +202,8 @@ export async function resolveWorkspacePlans(
         `SELECT s.workspace_id AS workspaceId, p.id AS id, p.name AS name, p.included_members AS includedMembers,
                 p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace,
                 s.payment_status AS payment_status, s.grace_until AS grace_until,
-                s.current_period_end AS current_period_end
+                s.current_period_end AS current_period_end, s.current_period_start AS current_period_start,
+                s.subscription_ref AS subscription_ref, s.catalog_version_id AS catalog_version_id
            FROM workspace_subscriptions s
            JOIN plans p ON p.id = s.plan_id
           WHERE s.workspace_id IN (${placeholders}) AND s.status = 'active'`,
@@ -214,6 +215,9 @@ export async function resolveWorkspacePlans(
           payment_status: string;
           grace_until: string | null;
           current_period_end: string | null;
+          current_period_start: string | null;
+          subscription_ref: string | null;
+          catalog_version_id: string | null;
         }
       >();
     for (const row of subscribed.results) {

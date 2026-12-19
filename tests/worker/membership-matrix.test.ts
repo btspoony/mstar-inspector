@@ -56,7 +56,7 @@ function world() {
   db.raw.prepare("UPDATE plans SET included_members = 10 WHERE id = 'pro'").run();
   db.raw
     .prepare(
-      "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, 'pro', 'active', ?, ?)",
+      "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES (?, 'pro', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
     )
     .run(WORKSPACE, new Date().toISOString(), new Date().toISOString());
   return { db, ids };

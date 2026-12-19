@@ -68,10 +68,10 @@ const botDetailPath = (botId: string) => `/dashboard/default/api/review-bots/${b
 function setPlan(db: TestD1, plan: "pro" | "unlimited"): void {
   db.raw
     .prepare(
-      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-       VALUES ('default', ?, 'active', datetime('now'), datetime('now'))
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES ('default', ?, 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z')
        ON CONFLICT(workspace_id) DO UPDATE SET plan_id = excluded.plan_id, status = 'active',
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at, current_period_end = excluded.current_period_end`,
     )
     .run(plan);
 }
