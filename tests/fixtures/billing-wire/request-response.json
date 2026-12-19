@@ -140,7 +140,7 @@
     },
     "portal": {
       "version": 1,
-      "commandId": "ws_1:subscription.checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      "commandId": "ws_1:subscription.portal:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
       "workspaceId": "ws_1",
       "kind": "subscription.portal",
       "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
@@ -149,7 +149,7 @@
     },
     "cancel": {
       "version": 1,
-      "commandId": "ws_1:subscription.checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      "commandId": "ws_1:subscription.cancel:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
       "workspaceId": "ws_1",
       "kind": "subscription.cancel",
       "atPeriodEnd": true,

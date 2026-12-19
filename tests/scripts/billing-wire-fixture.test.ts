@@ -38,6 +38,17 @@ async function quietly<T>(fn: () => Promise<T>): Promise<{ result: T; errors: st
   }
 }
 
+function reorderKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(reorderKeysDeep);
+  if (value !== null && typeof value === "object") {
+    const source = value as Record<string, unknown>;
+    const reordered: Record<string, unknown> = {};
+    for (const key of Object.keys(source).reverse()) reordered[key] = reorderKeysDeep(source[key]);
+    return reordered;
+  }
+  return value;
+}
+
 describe("the billing wire fixture checker", () => {
   test("a clean temp copy passes --check", async () => {
     await withTempCopy(async (paths) => {
@@ -89,6 +100,47 @@ describe("the billing wire fixture checker", () => {
       expect(changed.result).toBe(1);
       expect(changed.errors.join("\n")).toContain("wire fixture drift");
     });
+  });
+
+  test("--check <copy> ignores reordered response and receipt keys but fails on a changed value", async () => {
+    await withTempCopy(async (paths) => {
+      const copy = JSON.parse(await readFile(paths.fixturePath, "utf8")) as {
+        eventsResponse: { status: number; body: Record<string, unknown> };
+        eventReceipts: Array<{ status: number; body: Record<string, unknown> }>;
+        handoffResponse: Record<string, unknown>;
+        handoffPayloads: Record<string, unknown>;
+      };
+      const reordered = {
+        ...copy,
+        eventsResponse: reorderKeysDeep(copy.eventsResponse),
+        eventReceipts: copy.eventReceipts.map((receipt) => reorderKeysDeep(receipt)),
+        handoffResponse: reorderKeysDeep(copy.handoffResponse),
+        handoffPayloads: reorderKeysDeep(copy.handoffPayloads),
+      };
+      const reorderedPath = join(dirname(paths.fixturePath), "reordered.json");
+      await writeFile(reorderedPath, `${JSON.stringify(reordered, null, 2)}\n`, "utf8");
+      const equal = await quietly(() => run(["--check", reorderedPath], paths));
+      expect(equal.result, equal.errors.join("\n")).toBe(0);
+
+      const changed = structuredClone(copy);
+      changed.eventsResponse.body.sequence = 2;
+      const changedPath = join(dirname(paths.fixturePath), "changed.json");
+      await writeFile(changedPath, `${JSON.stringify(changed, null, 2)}\n`, "utf8");
+      const drift = await quietly(() => run(["--check", changedPath], paths));
+      expect(drift.result).toBe(1);
+      expect(drift.errors.join("\n")).toContain("wire fixture drift");
+    });
+  });
+
+  test("the handoff examples have distinct kind-scoped command ids", async () => {
+    const fixture = JSON.parse(await readFile(TRACKED_FIXTURE, "utf8")) as {
+      handoffPayloads: Record<"checkout" | "portal" | "cancel", { commandId: string; kind: string }>;
+    };
+    const ids = Object.values(fixture.handoffPayloads).map((payload) => payload.commandId);
+    expect(new Set(ids).size).toBe(3);
+    for (const payload of Object.values(fixture.handoffPayloads)) {
+      expect(payload.commandId.startsWith(`ws_1:${payload.kind}:`)).toBe(true);
+    }
   });
 
   test("--write reproduces the tracked fixture and pin bytes", async () => {

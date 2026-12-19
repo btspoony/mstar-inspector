@@ -93,12 +93,17 @@ const EVENT = {
 } as const;
 
 const HANDOFF = {
-  commandId: "ws_1:subscription.checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
   workspaceId: "ws_1",
   returnUrl: "https://inspector.test/dashboard/ws_ref/settings",
   iat: 1800000000,
   exp: 1800000300,
 } as const;
+
+const HANDOFF_INTENT_KEY = "8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11";
+
+function handoffCommandId(kind: BillingHandoffPayload["kind"]): string {
+  return `${HANDOFF.workspaceId}:${kind}:${HANDOFF_INTENT_KEY}`;
+}
 
 const RECEIPT_OUTCOMES: readonly BillingEventOutcome[] = [
   { kind: "applied", sequence: EVENT.sequence, type: EVENT.type },
@@ -211,6 +216,7 @@ export async function buildWireFixture(): Promise<WireFixture> {
     checkout: BillingHandoffPayloadSchema.parse(
       buildBillingHandoffPayload({
         ...HANDOFF,
+        commandId: handoffCommandId("subscription.checkout"),
         command: {
           kind: "subscription.checkout",
           planId: "pro",
@@ -221,12 +227,14 @@ export async function buildWireFixture(): Promise<WireFixture> {
     portal: BillingHandoffPayloadSchema.parse(
       buildBillingHandoffPayload({
         ...HANDOFF,
+        commandId: handoffCommandId("subscription.portal"),
         command: { kind: "subscription.portal" },
       }),
     ),
     cancel: BillingHandoffPayloadSchema.parse(
       buildBillingHandoffPayload({
         ...HANDOFF,
+        commandId: handoffCommandId("subscription.cancel"),
         command: { kind: "subscription.cancel", atPeriodEnd: true },
       }),
     ),
@@ -338,7 +346,7 @@ export function semanticView(fixture: WireFixture) {
       formBody: fixture.handoffRequest.formBody,
       payloadJson: sortedDeep(fixture.handoffRequest.payloadJson),
     },
-    handoffResponse: fixture.handoffResponse,
+    handoffResponse: sortedDeep(fixture.handoffResponse),
     eventsRequest: {
       method: fixture.eventsRequest.method,
       path: fixture.eventsRequest.path,
@@ -347,7 +355,7 @@ export function semanticView(fixture: WireFixture) {
       signatureHeader: fixture.eventsRequest.headers["x-billing-signature"],
       rawBody: fixture.eventsRequest.rawBody,
     },
-    eventsResponse: fixture.eventsResponse,
+    eventsResponse: sortedDeep(fixture.eventsResponse),
     eventReceipts: sortedDeep(fixture.eventReceipts),
     handoffPayloads: sortedDeep(fixture.handoffPayloads),
   };
