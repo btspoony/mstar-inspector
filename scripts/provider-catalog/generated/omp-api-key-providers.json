@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.8.0",
-    "extracted": "2026-12-18",
+    "version": "19.8.4",
+    "extracted": "2026-12-19",
     "upstream": [
       "src/compat/rules.json — `providers.<id>` seed rows (model ids, api, baseUrl) and `auth.providers` (login kind, display name, env keys)",
       "src/compat/rules/providers/<id>.kdl — authored provider contract (discovery label, seed api/base-url, default model)",
@@ -1346,6 +1346,7 @@
         "gemini-4-neon",
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
+        "gemini-helium",
         "gemini-live-2.5-flash",
         "gemini-live-2.5-flash-preview-native-audio",
         "gemini-nano-banana-3",
@@ -3640,6 +3641,17 @@
       ]
     },
     {
+      "id": "subq",
+      "label": "SubQ",
+      "env": "SUBQ_API_KEY",
+      "baseUrl": "https://api.subq.ai/v1",
+      "api": "openai-completions",
+      "models": [
+        "subq-savant-1.4",
+        "subq-savant-latest"
+      ]
+    },
+    {
       "id": "synthetic",
       "label": "Synthetic",
       "env": "SYNTHETIC_API_KEY",
@@ -3670,6 +3682,7 @@
       "api": "typesafe",
       "models": [
         "jev-1.14.0",
+        "jev-1.16.0",
         "jev-latest"
       ]
     },
@@ -4511,7 +4524,6 @@
     "firepass",
     "fireworks",
     "cline-pass",
-    "factory-droid",
     "commandcode",
     "charm-hyper",
     "deepseek",
@@ -4556,6 +4568,7 @@
     "typesafe",
     "liquid",
     "nace",
+    "subq",
     "ollama",
     "ollama-cloud",
     "lm-studio",
@@ -4620,6 +4633,7 @@
     "zenmux",
     "opencode-go",
     "liquid",
+    "subq",
     "ollama-cloud",
     "coralbricks",
     "modular",
@@ -4675,7 +4689,6 @@
       "devin",
       "devin-cli",
       "devin-windsurf",
-      "factory-droid",
       "gitlab-duo",
       "gitlab-duo-agent",
       "google-ai-ultra",
@@ -4707,6 +4720,7 @@
       "opencode-zen-gemini": "protocol google-generative-ai",
       "opencode-go-gemini": "protocol google-generative-ai",
       "nace": "protocol nace-systemone",
+      "subq-subq-systemone": "protocol subq-systemone",
       "bedrock-mantle": "url placeholder region",
       "openai-openai-decisions": "protocol openai-decisions",
       "openai-openai-embeddings": "protocol openai-embeddings",
