@@ -6,7 +6,8 @@
  * Signatures are computed over the exact bytes received — a verifier that
  * parsed and re-serialized would accept a body the sender never signed.
  */
-import { timingSafeEqual } from "../dashboard/session";
+import { base64urlEncode, timingSafeEqual } from "../dashboard/session";
+import { BILLING_SIGNATURE_PATTERN, type BillingHandoffPayload } from "../contracts/billing-wire";
 
 const enc = new TextEncoder();
 
@@ -15,8 +16,6 @@ export const BILLING_SIGNATURE_HEADER = "x-billing-signature";
 /** Skew allowance for a signed request, in seconds. */
 export const BILLING_TIMESTAMP_WINDOW_SEC = 300;
 
-/** Lowercase hex SHA-256 output: the only accepted signature spelling. */
-export const BILLING_SIGNATURE_PATTERN = /^[0-9a-f]{64}$/;
 const TIMESTAMP_PATTERN = /^\d{1,12}$/;
 
 async function hmacSha256(secret: string, data: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
@@ -129,4 +128,9 @@ function isHttpsUrl(value: string): boolean {
 /** Hex HMAC-SHA256 over the UTF-8 payload string, signed without a timestamp prefix. */
 export async function signBillingHandoffPayload(secret: string, payload: string): Promise<string> {
   return hexOf(await hmacSha256(secret, enc.encode(payload)));
+}
+
+/** One handoff payload as the unpadded base64url UTF-8 JSON the browser posts back. */
+export function encodeBillingHandoffPayload(payload: BillingHandoffPayload): string {
+  return base64urlEncode(enc.encode(JSON.stringify(payload)));
 }
