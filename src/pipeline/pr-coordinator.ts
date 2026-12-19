@@ -195,7 +195,20 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
       };
       return true;
     });
-    if (!applied) return;
+    if (!applied) {
+      const fresh = await this.load();
+      if (fresh.active === null || fresh.active.attemptId !== args.attemptId) {
+        await this.putTask("preempt", Date.now(), {
+          attemptId: args.attemptId,
+          generation: args.generation,
+          payload: args.payload,
+          usageWorkspaceId: args.usageWorkspaceId,
+          reason: "generation",
+        } satisfies PreemptTaskPayload);
+        await this.arm();
+      }
+      return;
+    }
     await this.putTask(`watchdog:${args.attemptId}`, args.startedAtMs + heartbeat.heartbeatTimeoutMs);
     await this.putTask(`progress:${args.attemptId}`, args.startedAtMs + progress.progressIntervalMs);
     await this.arm();
@@ -478,16 +491,15 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
 
   private async dispatchPreempt(payload: PreemptTaskPayload, now: number): Promise<void> {
     const claimed = await this.updateState((fresh) => {
-      if (
-        fresh.active === null ||
-        fresh.active.attemptId !== payload.attemptId ||
-        fresh.active.preemptedAtMs !== null
-      ) {
-        return false;
+      if (fresh.active !== null && fresh.active.attemptId === payload.attemptId) {
+        if (fresh.active.preemptedAtMs !== null) return false;
+        fresh.active.preemptedAtMs = now;
+        fresh.active.preemptReason = payload.reason;
+        return true;
       }
-      fresh.active.preemptedAtMs = now;
-      fresh.active.preemptReason = payload.reason;
-      return true;
+      // A rejected runner is not the tracked active attempt: stop it only when
+      // a newer generation has superseded its task, and never touch active.
+      return payload.generation < fresh.generation;
     });
     if (!claimed) return;
     await this.deleteTask(`watchdog:${payload.attemptId}`);

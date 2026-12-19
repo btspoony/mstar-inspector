@@ -12,6 +12,7 @@ import { FAILURE_SUMMARIES, isFailureCode, type FailureCode } from "../contracts
 import { ATTRIBUTION_EXCLUDED_STAGES, sqlStageList } from "../contracts/failure-stages";
 import { APP_VERSION } from "../version";
 import { assertFailureStage, settlementFailureRowStatement, type ReviewFailureInput } from "./failure-store";
+import { tokenUsageStatements, type ReviewTokenUsageWrite } from "./token-usage-store";
 import { REMOTE_OBSERVED_STATES_SQL, remoteObservedCheckPairSql } from "./check-pair-sql";
 import type { BudgetExhaustedOutcome, LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { D1Like, D1StatementLike } from "./types";
@@ -3440,6 +3441,8 @@ export async function landAdoptionExpiryFailure(
     expectedNextAttemptMs: number;
     nowMs: number;
     launchFailed?: D1StatementLike;
+    /** The attempt's attributable usage, landed only with the guarded INSERT. */
+    usage?: ReviewTokenUsageWrite | null;
   },
 ): Promise<{ inserted: boolean; marked: boolean }> {
   const plan = await settlementPlan(db, { attemptId: input.attemptId, landed: ["failure-row"] });
@@ -3481,7 +3484,18 @@ export async function landAdoptionExpiryFailure(
       input.expectedNextAttemptMs,
       input.expectedNextAttemptMs,
     );
-  const results = await db.batch([insert, mark, ...(input.launchFailed === undefined ? [] : [input.launchFailed]), started]);
+  const results = await db.batch([
+    insert,
+    mark,
+    ...(input.launchFailed === undefined ? [] : [input.launchFailed]),
+    ...(input.usage == null
+      ? []
+      : tokenUsageStatements(db, input.usage, {
+          sql: "EXISTS (SELECT 1 FROM review_failures WHERE id = ?)",
+          binds: [input.attemptId],
+        })),
+    started,
+  ]);
   // `marked` reads the mark's RETURNING row: D1's `meta.changes` also counts the
   // outbox row a trigger wrote (0167), so it can be 2 for this one-row update.
   const marked = results[1]?.results[0];

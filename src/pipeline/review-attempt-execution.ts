@@ -9606,20 +9606,31 @@ async function settleAttemptFailureCore(
     if (expiry !== undefined) {
       // The scheduled expiry path: the row and the mark land only if the
       // adoption shape AND this host's claim token still hold at INSERT time.
+      const nowMs = Date.now();
       const landed = await landAdoptionExpiryFailure(deps.env.DB, {
         attemptId,
-        nowMs: Date.now(),
+        nowMs,
         expectedNextAttemptMs: expiry.expectedNextAttemptMs,
         // The launch transition rides the SAME guarded batch as the row it
         // stands for; its own `changes() = 1` reads the mark, which already
         // proves the INSERT landed, so a losing guard transitions nothing.
         ...(paidStateObserved
           ? {
-              launchFailed: recordReviewFailureStatement(deps.env.DB as unknown as D1Like, attemptId, Date.now(), {
+              launchFailed: recordReviewFailureStatement(deps.env.DB as unknown as D1Like, attemptId, nowMs, {
                 onlyAfterLandedRow: true,
               }),
             }
           : {}),
+        usage:
+          failure.tokenUsage === undefined || usageWorkspaceId === undefined
+            ? null
+            : {
+                attemptId,
+                targetId: payload.targetId,
+                workspaceId: usageWorkspaceId,
+                occurredAt: new Date(nowMs).toISOString(),
+                buckets: failure.tokenUsage,
+              },
         failure: {
           target_id: payload.targetId,
           installation_id: payload.installation_id,

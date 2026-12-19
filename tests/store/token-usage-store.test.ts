@@ -310,4 +310,29 @@ describe("terminal settlement statements", () => {
       },
     ]);
   });
+
+  test("a guarded usage write applies only while its guard holds", async () => {
+    const db = seedTerminalDb();
+    await db.batch(write(db, ATTEMPT_A, [buckets()[0]!]));
+    const guarded = () =>
+      tokenUsageStatements(
+        db,
+        {
+          attemptId: ATTEMPT_A,
+          targetId: TARGET,
+          workspaceId: WORKSPACE,
+          occurredAt: "2026-11-25T10:05:00.000Z",
+          buckets: buckets(),
+        },
+        { sql: "EXISTS (SELECT 1 FROM review_failures WHERE id = ?)", binds: [ATTEMPT_A] },
+      );
+    await db.batch(guarded());
+    expect(rowsFor(db, ATTEMPT_A)).toHaveLength(1);
+    expect(rowsFor(db, ATTEMPT_A)[0]!.occurred_at).toBe("2026-11-25T10:00:00.000Z");
+
+    await db.batch([settlementFailureRowStatement(db, failureInput(ATTEMPT_A, "budget exhausted"), ATTEMPT_A)]);
+    await db.batch(guarded());
+    expect(rowsFor(db, ATTEMPT_A)).toHaveLength(2);
+    expect(rowsFor(db, ATTEMPT_A)[0]!.occurred_at).toBe("2026-11-25T10:05:00.000Z");
+  });
 });
