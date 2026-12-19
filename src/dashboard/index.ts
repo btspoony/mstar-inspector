@@ -214,6 +214,7 @@ import {
   type InstallationAccount,
   type InstallationRepository,
 } from "./github-app-metadata";
+import { sameOriginGuard } from "./request-origin";
 import { SecretboxKeyError, createSecretbox } from "./secretbox";
 import {
   CLOUDFLARE_ACCOUNT_ID_PATTERN,
@@ -969,6 +970,7 @@ export const dashboardTenantGate: Handler<{
 };
 
 dashboardApp.use("*", dashboardTenantGate);
+dashboardApp.use("*", sameOriginGuard);
 
 const GUARD_EXEMPT_PATHS = new Set([
   "/dashboard/login",

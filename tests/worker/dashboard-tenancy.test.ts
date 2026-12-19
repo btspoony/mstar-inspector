@@ -78,6 +78,7 @@ async function authedRequest(
     body?: string;
     accept?: string;
     extraCookies?: Record<string, string>;
+    headers?: Record<string, string>;
   } = {},
 ): Promise<Request> {
   const session = await createSessionValue(login, null, SESSION_SECRET);
@@ -86,6 +87,7 @@ async function authedRequest(
   const headers: Record<string, string> = { Cookie: cookies.join("; ") };
   if (init.accept !== undefined) headers["Accept"] = init.accept;
   if (init.body !== undefined) headers["Content-Type"] = "application/x-www-form-urlencoded";
+  for (const [name, value] of Object.entries(init.headers ?? {})) headers[name] = value;
   return new Request(`https://worker.local${path}`, {
     method: init.method ?? "GET",
     headers,
@@ -1831,5 +1833,82 @@ describe("last-workspace preference & anti-cross-workspace isolation", () => {
     );
     expect(opPost.status).toBe(403);
     expect(extractLastWorkspaceCookie(opPost)).toBeNull();
+  });
+});
+
+describe("same-origin mutation guard", () => {
+  test("cross-site mutating API requests answer 403 cross_origin_request", async () => {
+    const { db } = tenancyFixture();
+    const env = envFor(db);
+    for (const headers of [
+      { "Sec-Fetch-Site": "cross-site" },
+      { "Sec-Fetch-Site": "same-site" },
+      { Origin: "https://evil.example" },
+    ] as Array<Record<string, string>>) {
+      const res = await worker.fetch(
+        await authedRequest("/dashboard/acme/api/workspace-preference", "mallory", {
+          method: "POST",
+          headers,
+        }),
+        env,
+      );
+      expect(res.status, JSON.stringify(headers)).toBe(403);
+      expect(await res.json(), JSON.stringify(headers)).toEqual({ error: "cross_origin_request" });
+    }
+  });
+
+  test("a cross-site non-API mutation answers 403 text", async () => {
+    const { db } = tenancyFixture();
+    const res = await worker.fetch(
+      await authedRequest("/dashboard/acme/review-bots/app-acme/settings", "dana", {
+        method: "POST",
+        body: "op=save-sandbox-image&sandbox_image_id=omp",
+        headers: { "Sec-Fetch-Site": "cross-site" },
+      }),
+      envFor(db),
+    );
+    expect(res.status).toBe(403);
+    expect(res.headers.get("Content-Type")).toStartWith("text/plain");
+    expect(await res.text()).not.toContain("cross_origin_request");
+  });
+
+  test("same-origin, none, matching Origin and headerless mutations pass", async () => {
+    const { db } = tenancyFixture();
+    const env = envFor(db);
+    for (const headers of [
+      { "Sec-Fetch-Site": "same-origin" },
+      { "Sec-Fetch-Site": "none" },
+      { Origin: "https://worker.local" },
+      {},
+    ] as Array<Record<string, string>>) {
+      const res = await worker.fetch(
+        await authedRequest("/dashboard/acme/api/workspace-preference", "mallory", {
+          method: "POST",
+          headers,
+        }),
+        env,
+      );
+      expect(res.status, JSON.stringify(headers)).toBe(204);
+    }
+  });
+
+  test("safe methods and the OAuth callback pass regardless of origin", async () => {
+    const { db } = tenancyFixture();
+    const env = envFor(db);
+    const read = await worker.fetch(
+      await authedRequest("/dashboard/acme/api/members", "octocat", {
+        headers: { "Sec-Fetch-Site": "cross-site", Origin: "https://evil.example" },
+      }),
+      env,
+    );
+    expect(read.status).toBe(200);
+    const callback = await worker.fetch(
+      new Request("https://worker.local/dashboard/oauth/callback", {
+        headers: { "Sec-Fetch-Site": "cross-site", Origin: "https://evil.example" },
+      }),
+      env,
+    );
+    expect(callback.status).toBe(400);
+    expect(await callback.text()).not.toContain("cross_origin_request");
   });
 });
